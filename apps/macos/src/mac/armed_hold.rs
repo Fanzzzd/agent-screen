@@ -114,6 +114,18 @@ pub fn start(mode: Mode) -> bool {
         held: Vec::new(),
     };
     CGEvent::tap_enable(&tap.0, true);
+    // A tap macOS disabled, as after a timeout, may not come back on: then
+    // nothing holds the user's keys, and the mode opens no grant (#342).
+    if !CGEvent::tap_is_enabled(&tap.0) {
+        let mut s = state();
+        if matches!(*s, State::Armed { id: armed, .. } if armed == id) {
+            *s = State::Idle;
+        }
+        drop(s);
+        CGEvent::tap_enable(&tap.0, false);
+        log::warn!("armed hold: the tap didn't turn on; no grant");
+        return false;
+    }
     log::info!("armed hold: on ({})", mode.as_str());
     true
 }
@@ -303,40 +315,43 @@ fn install() -> Option<Tap> {
     ]
     .iter()
     .fold(0_u64, |mask, kind| mask | (1_u64 << kind.0));
-    let (ready, made) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("armed-hold".into())
-        .spawn(move || {
-            let tap = unsafe {
-                CGEvent::tap_create(
-                    CGEventTapLocation::HIDEventTap,
-                    CGEventTapPlacement::HeadInsertEventTap,
-                    CGEventTapOptions::Default,
-                    mask,
-                    Some(seen),
-                    std::ptr::null_mut(),
-                )
-            };
-            let Some(tap) = tap else {
-                let _ = ready.send(None);
-                return;
-            };
-            let (Some(source), Some(run_loop)) = (
-                CFMachPort::new_run_loop_source(None, Some(&tap), 0),
-                CFRunLoop::current(),
-            ) else {
-                let _ = ready.send(None);
-                return;
-            };
-            run_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
-            CGEvent::tap_enable(&tap, false);
-            let _ = ready.send(Some(Tap(tap)));
-            CFRunLoop::run();
-        });
-    if spawned.is_err() {
-        return None;
-    }
-    let tap = made.recv_timeout(Duration::from_secs(1)).ok().flatten();
+    // One install at a time: one that answers after its caller gave up
+    // keeps its thread and run loop, and serves the next hold instead of a
+    // second tap thread starting beside it (#342).
+    static INSTALLING: crate::try_once::InFlight<Tap> = crate::try_once::InFlight::new();
+    let start = move |ready: crate::try_once::Report<Tap>| {
+        std::thread::Builder::new()
+            .name("armed-hold".into())
+            .spawn(move || {
+                let tap = unsafe {
+                    CGEvent::tap_create(
+                        CGEventTapLocation::HIDEventTap,
+                        CGEventTapPlacement::HeadInsertEventTap,
+                        CGEventTapOptions::Default,
+                        mask,
+                        Some(seen),
+                        std::ptr::null_mut(),
+                    )
+                };
+                let Some(tap) = tap else {
+                    ready.made(None);
+                    return;
+                };
+                let (Some(source), Some(run_loop)) = (
+                    CFMachPort::new_run_loop_source(None, Some(&tap), 0),
+                    CFRunLoop::current(),
+                ) else {
+                    ready.made(None);
+                    return;
+                };
+                run_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
+                CGEvent::tap_enable(&tap, false);
+                ready.made(Some(Tap(tap)));
+                CFRunLoop::run();
+            })
+            .is_ok()
+    };
+    let tap = INSTALLING.get(Duration::from_secs(1), start);
     // Tried again at each hold: said once until one is made.
     static SAID: AtomicBool = AtomicBool::new(false);
     if tap.is_none() && !SAID.swap(true, Ordering::Relaxed) {

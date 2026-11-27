@@ -160,6 +160,11 @@ pub fn recover_observer() {
         return;
     }
     let has_tap = TAP.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    // Before Accessibility a key tap makes macOS ask for Input Monitoring:
+    // the launch's guard holds here too (#342).
+    if !has_tap && !super::ax::is_trusted() {
+        return;
+    }
     if RECOVERING.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -265,7 +270,19 @@ pub fn associate_mouse(connected: bool) -> bool {
 /// never wake the main UI thread and main-thread stalls never time out the
 /// tap. Waits until registration finishes so taps installed later still
 /// run ahead of this one. Failure to create the tap leaves execution disabled.
+/// The one installer of the input observer, at launch and when a later try
+/// recovers it: only once Accessibility is on, so macOS doesn't ask for
+/// Input Monitoring, and one install at a time, so two observers never run.
+/// Waits until the tap is registered or refused.
 pub fn watch() {
+    if !super::ax::is_trusted() {
+        return;
+    }
+    static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
+    if TAP.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return;
+    }
     unsafe extern "C-unwind" fn seen(
         _proxy: CGEventTapProxy,
         kind: CGEventType,

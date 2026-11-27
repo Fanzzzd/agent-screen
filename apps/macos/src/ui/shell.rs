@@ -5045,6 +5045,12 @@ impl Shell {
 
     /// What the menu's Autonomy items say now, for the menu and
     /// `debugAutonomy`.
+    /// The front app saved at the open grant's start, put back as it ends:
+    /// for `debugAutonomy`.
+    pub fn saved_front(&self) -> Option<i32> {
+        self.real_saved.and_then(|s| s.front)
+    }
+
     pub fn autonomy_items(&self, cx: &App) -> AutonomyItems {
         use agent_screen_model::autonomy::Mode;
         let autonomy = &self.core.read(cx).autonomy;

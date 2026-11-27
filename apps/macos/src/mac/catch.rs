@@ -364,17 +364,17 @@ fn timed_targets(
         .collect()
 }
 
-/// How long ago each of the user's kept presses came that could make `pid`
-/// open a window: in the app itself, or in Finder, the Dock, a launcher
-/// or nothing known (`new_window::adopts`).
-pub fn opener_press_ages(pid: i32) -> Vec<std::time::Duration> {
+/// When each of the user's kept presses came that could make `pid` open a
+/// window: in the app itself, or in Finder, the Dock, a launcher or
+/// nothing known (`new_window::adopts`).
+pub fn opener_presses(pid: i32) -> Vec<std::time::Instant> {
     timed_targets(|_| true)
         .into_iter()
         .filter(|(_, to)| match to {
             Some(p) => *p == pid || super::app::opens_things(*p),
             None => true,
         })
-        .map(|(at, _)| at.elapsed())
+        .map(|(at, _)| at)
         .collect()
 }
 

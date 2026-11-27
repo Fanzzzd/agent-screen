@@ -619,12 +619,59 @@ impl InputQueue {
     }
 
     /// The agent's call waits for `id` again, if it can run.
-    pub fn attach(&mut self, id: RequestId) {
-        if self.plans.contains_key(&id) || self.fronts.contains_key(&id) {
+    /// Whether this call now counts as one of the request's waiters: it
+    /// has a plan to run, and is still queued.
+    pub fn attach(&mut self, id: RequestId) -> bool {
+        let queued = self
+            .queue
+            .request(id)
+            .is_some_and(|r| r.status == Status::Queued);
+        if queued && (self.plans.contains_key(&id) || self.fronts.contains_key(&id)) {
             let now = self.now();
             self.queue.attach(id, now);
             self.tick();
+            return true;
         }
+        false
+    }
+
+    /// Whether a request counts the call that submitted it as a waiter: one
+    /// with a plan, still queued.
+    pub fn counts_submitter(&self, id: RequestId) -> bool {
+        self.plans.contains_key(&id)
+            && self
+                .queue
+                .request(id)
+                .is_some_and(|r| r.status == Status::Queued && r.attached())
+    }
+
+    /// One look by a call waiting on `id`: whether it keeps waiting. It
+    /// waits while the request does, until `expired`, and past it while a
+    /// started loan releases its inputs. A call that leaves, however it
+    /// leaves, first gives up its place among the waiters (`registered`),
+    /// so its request can't run after the call answered (#342).
+    pub fn wait_look(
+        &mut self,
+        id: Option<RequestId>,
+        waits: bool,
+        registered: &mut bool,
+        expired: bool,
+        paused: bool,
+    ) -> bool {
+        let waiting = waits && id.is_some_and(|r| self.awaits(r, paused));
+        let running = id.is_some_and(|r| {
+            self.queue
+                .request(r)
+                .is_some_and(|r| matches!(r.status, Status::Running | Status::Stopping(_)))
+        });
+        let keep = waiting && (running || !expired);
+        if !keep
+            && std::mem::take(registered)
+            && let Some(r) = id
+        {
+            self.detach(r);
+        }
+        keep
     }
 
     /// The agent's call gave up waiting; the request keeps its place.
@@ -1328,6 +1375,58 @@ mod tests {
                 && timing["allowedAt"].as_u64() >= timing["askedAt"].as_u64()
         );
         assert_eq!(seconds(1_250), 1.2);
+    }
+
+    #[test]
+    fn a_call_that_leaves_for_a_takeover_leaves_its_request_detached() {
+        let mut input = InputQueue::default();
+        input.register(1, &display_owner(1));
+        let owner = input.owner(1, 1).unwrap();
+        let id = input
+            .submit(owner.clone(), "a".into(), "Drag".into(), Some(drag(10.0)))
+            .unwrap();
+        let mut registered = input.counts_submitter(id);
+        assert!(registered);
+        assert!(input.wait_look(Some(id), true, &mut registered, false, false));
+        // The user takes the display over: the call answers input_pending,
+        // and gives up its place.
+        input.takeover(1, true);
+        assert!(!input.wait_look(Some(id), true, &mut registered, false, true));
+        assert!(!registered);
+        assert_eq!(input.queue.request(id).unwrap().waiters, 0);
+        // Leaving again changes nothing.
+        assert!(!input.wait_look(Some(id), true, &mut registered, true, false));
+        assert_eq!(input.queue.request(id).unwrap().waiters, 0);
+        // Handed back and allowed, the drag no call waits for doesn't run.
+        input.takeover(1, false);
+        assert!(input.approve(input.queue.approval()));
+        assert_eq!(input.start_loan(), None);
+        assert_eq!(input.queue.request(id).unwrap().status, Status::Queued);
+    }
+
+    #[test]
+    fn a_click_runs_only_while_a_call_still_waits_for_it() {
+        let mut input = InputQueue::default();
+        input.register(1, &display_owner(1));
+        let owner = input.owner(1, 1).unwrap();
+        let id = input
+            .submit(owner.clone(), "a".into(), "Drag".into(), Some(drag(10.0)))
+            .unwrap();
+        let mut first = input.counts_submitter(id);
+        let mut second = input.attach(id);
+        assert!(first && second);
+        // The second call's time is up; the first still waits.
+        assert!(!input.wait_look(Some(id), true, &mut second, true, false));
+        assert!(input.queue.request(id).unwrap().attached());
+        // Then the first's: one deadline decides that it leaves and that it
+        // detaches, before its answer is read.
+        assert!(!input.wait_look(Some(id), true, &mut first, true, false));
+        assert!(!input.queue.request(id).unwrap().attached());
+        assert!(input.approve(input.queue.approval()));
+        assert_eq!(input.start_loan(), None);
+        // A request with no plan never counted its caller.
+        let ask = input.submit(owner, "b".into(), "Ask".into(), None).unwrap();
+        assert!(!input.counts_submitter(ask) && !input.attach(ask));
     }
 
     #[test]

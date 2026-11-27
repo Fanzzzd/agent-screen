@@ -148,6 +148,10 @@ pub struct Grant {
     /// grant the user's but leaves this set, so cleanup still ends the
     /// hold (ADR 0025).
     pub armed: bool,
+    /// A loan ran in it: only then may cleanup put the pointer and front
+    /// app back. A grant that ends before any loan, as one the mode opened
+    /// whose Red Glow didn't show, moved nothing (#342).
+    pub loaned: bool,
     participants: BTreeSet<Owner>,
     done: BTreeSet<Owner>,
 }
@@ -161,11 +165,13 @@ impl Grant {
 }
 
 /// Kept until the platform has finished restoration or user-revocation
-/// cleanup. A subsequent user touch changes restore to false.
+/// cleanup. A subsequent user touch changes restore to false. `restore`
+/// is never set for a grant in which no loan ran.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GrantEnd {
     pub id: u64,
     pub restore: bool,
+    pub loaned: bool,
     pub opened: Opened,
     /// The grant's armed hold must end with it.
     pub armed: bool,
@@ -577,6 +583,7 @@ impl Queue {
             idle_since_ms: None,
             opened: Opened::User,
             armed: false,
+            loaned: false,
             participants,
             done: BTreeSet::new(),
         });
@@ -618,6 +625,7 @@ impl Queue {
             idle_since_ms: None,
             opened: Opened::Mode(mode),
             armed: true,
+            loaned: false,
             participants,
             done: BTreeSet::new(),
         });
@@ -658,6 +666,7 @@ impl Queue {
         grant.participants.insert(r.owner.clone());
         grant.done.remove(&r.owner);
         grant.idle_since_ms = None;
+        grant.loaned = true;
         self.active = Some(id);
         Some(id)
     }
@@ -792,7 +801,7 @@ impl Queue {
         self.approval = self.approval.saturating_add(1);
         self.end_grant(false);
         if let Some(end) = self.pending_end.as_mut() {
-            end.restore = matches!(end.opened, Opened::Mode(_));
+            end.restore = end.loaned && matches!(end.opened, Opened::Mode(_));
         }
         self.stop_active(Stop::User);
     }
@@ -803,7 +812,7 @@ impl Queue {
         self.approval = self.approval.saturating_add(1);
         self.end_grant(true);
         if let Some(end) = self.pending_end.as_mut() {
-            end.restore = true;
+            end.restore = end.loaned;
         }
         self.stop_active(Stop::User);
     }
@@ -920,7 +929,8 @@ impl Queue {
         if let Some(grant) = self.grant.take() {
             self.pending_end = Some(GrantEnd {
                 id: grant.id,
-                restore,
+                restore: restore && grant.loaned,
+                loaned: grant.loaned,
                 opened: grant.opened,
                 armed: grant.armed,
             });
@@ -2266,6 +2276,23 @@ mod tests {
         assert_eq!(q.start(2), Some(b));
         q.user_input();
         assert!(!q.pending_end().unwrap().restore);
+    }
+
+    #[test]
+    fn a_grant_that_ends_before_any_loan_restores_nothing() {
+        // The mode opened a grant, and its Red Glow didn't show: revoked
+        // before a loan ran, nothing moved the pointer or front app (#342).
+        for end in [Queue::user_input as fn(&mut Queue), Queue::stop] {
+            let mut q = queue();
+            let a = add(&mut q, "a", 1, "drag", 0);
+            assert!(q.open_by_mode(Mode::Auto, 0));
+            end(&mut q);
+            let ended = q.pending_end().unwrap();
+            assert!(!ended.restore && !ended.loaned && ended.armed);
+            restored(&mut q);
+            // The request waits for the next grant.
+            assert_eq!(q.request(a).unwrap().status, Status::Queued);
+        }
     }
 
     #[test]

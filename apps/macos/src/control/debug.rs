@@ -859,17 +859,20 @@ fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncApp) -> Value
     if let Some(shell) = crate::ui::shell::current() {
         let menu = shell.update(cx, |shell, cx| {
             let items = shell.autonomy_items(cx);
-            json!({
+            let menu = json!({
                 "stop": items.stop,
                 "title": items.title,
                 "modes": items.modes.iter().map(|(mode, title, checked)| json!({
                     "mode": mode.as_str(), "title": title, "checked": checked,
                 })).collect::<Vec<_>>(),
                 "ended": items.ended,
-            })
+            });
+            (menu, shell.saved_front())
         });
-        if let Ok(menu) = menu {
+        // The front app the open grant puts back as it ends.
+        if let Ok((menu, saved_front)) = menu {
             reply["menu"] = menu;
+            reply["savedFront"] = json!(saved_front);
         }
     }
     reply

@@ -21,6 +21,7 @@ use agent_screen_model::autonomy;
 use agent_screen_model::bring_out::Refusal as BringOutRefusal;
 use agent_screen_model::held::{self, Held};
 use agent_screen_model::input_queue::Action;
+use agent_screen_model::new_window::{self, Follow, Next};
 use agent_screen_model::placement::{self, AppSighting, Holder, NamedApp, PutAway, WindowSighting};
 use agent_screen_model::presence::Presence;
 use agent_screen_model::real_click;
@@ -31,7 +32,7 @@ use agent_screen_model::shared_app::{
 };
 use base64::Engine;
 use futures::FutureExt;
-use gpui::{App, AsyncApp, Entity};
+use gpui::{App, AsyncApp, Entity, WeakEntity};
 use objc2::MainThreadMarker;
 use serde_json::{Map, Value, json};
 use std::time::{Duration, Instant};
@@ -7678,8 +7679,29 @@ fn waited_long_enough(
 /// manager may not know about a window for a moment after it appears.
 async fn settle(
     core: &Entity<Core>,
+    target: WindowTarget,
+    id: DisplayId,
+    cx: &mut AsyncApp,
+) -> Result<windows::Window, ControlError> {
+    settle_following(core, target, id, Follow::App, cx).await
+}
+
+/// `settle` for this window only: if it closes, no other window of its
+/// app is placed instead (#342).
+async fn settle_exact(
+    core: &Entity<Core>,
+    target: WindowTarget,
+    id: DisplayId,
+    cx: &mut AsyncApp,
+) -> Result<windows::Window, ControlError> {
+    settle_following(core, target, id, Follow::Exact, cx).await
+}
+
+async fn settle_following(
+    core: &Entity<Core>,
     mut target: WindowTarget,
     id: DisplayId,
+    follow: Follow,
     cx: &mut AsyncApp,
 ) -> Result<windows::Window, ControlError> {
     if !takes_windows(core, id, cx) {
@@ -7705,14 +7727,24 @@ async fn settle(
         // An app given a file may close the window it opened first and show
         // the document in another, as Pages does importing text: follow the
         // app to that one.
-        if let Some(other) = replacement(core, target, cx).await {
-            log::info!(
-                "window {} closed while placing; following {} of the same app",
-                target.window_id,
-                other.window_id
-            );
-            target = other;
-            claim(core, id, target, Origin::Launched, cx);
+        let (closed, other) = replacement(core, target, follow, cx).await;
+        match new_window::next(follow, closed, other) {
+            Next::Keep => {}
+            Next::Switch(other) => {
+                log::info!(
+                    "window {} closed while placing; following {} of the same app",
+                    target.window_id,
+                    other.window_id
+                );
+                target = other;
+                claim(core, id, target, Origin::Launched, cx);
+            }
+            Next::Stop => {
+                return Err(ControlError::failed(format!(
+                    "window {} closed before it reached the display",
+                    target.window_id
+                )));
+            }
         }
         if let Err(e) = place(target, id, cx).await {
             last_error = Some(e);
@@ -7762,13 +7794,14 @@ async fn settle(
     )))
 }
 
-/// Another window of `target`'s app, once `target` has closed: one no
-/// display has, the newest first.
+/// Whether `target` has closed, and with `Follow::App` another window of
+/// its app then: one no display has, the newest first.
 async fn replacement(
     core: &Entity<Core>,
     target: WindowTarget,
+    follow: Follow,
     cx: &mut AsyncApp,
-) -> Option<WindowTarget> {
+) -> (bool, Option<WindowTarget>) {
     let claimed: std::collections::HashSet<u32> = core.read_with(cx, |c, _| {
         c.displays
             .list
@@ -7780,16 +7813,21 @@ async fn replacement(
         .spawn(async move {
             let all = windows::all();
             if all.iter().any(|w| w.target == target) || ax::window_element(target).is_some() {
-                return None;
+                return (false, None);
             }
-            all.into_iter()
+            if follow == Follow::Exact {
+                return (true, None);
+            }
+            let other = all
+                .into_iter()
                 .filter(|w| {
                     w.target.pid == target.pid
                         && w.layer == 0
                         && !claimed.contains(&w.target.window_id)
                 })
                 .map(|w| w.target)
-                .max_by_key(|t| t.window_id)
+                .max_by_key(|t| t.window_id);
+            (true, other)
         })
         .await
 }
@@ -7915,8 +7953,7 @@ async fn settle_display(core: &Entity<Core>, id: DisplayId, size: (f64, f64), cx
         };
         cx.background_executor().timer(left).await;
         // A later action has its own settle and its own last look.
-        let same = BEFORE.with(|b| b.borrow().get(&id).is_some_and(|(_, now)| *now == at));
-        if same {
+        if same_action(id, at) {
             adopt_opened(&core, id, cx).await;
         }
     })
@@ -8732,11 +8769,22 @@ async fn input_queue_action_as(
         return super::front_queue::wait(core, connection, id, request, cx).await;
     }
     // A wait on a drag makes it runnable again: its result comes back here.
-    if let Action::Wait(request) = action
-        && !counted
-    {
-        core.update(cx, |c, _| c.input_queue.attach(request));
-    }
+    // The call is one of the request's waiters until it leaves, however it
+    // leaves (#342).
+    let registered = match action {
+        Action::Wait(request) if !counted => core.update(cx, |c, _| c.input_queue.attach(request)),
+        // An internal caller's own submit counted it.
+        Action::Wait(request) => core.read_with(cx, |c, _| c.input_queue.counts_submitter(request)),
+        Action::Request => {
+            wait_for.is_some_and(|r| core.read_with(cx, |c, _| c.input_queue.counts_submitter(r)))
+        }
+        _ => false,
+    };
+    let mut waiter = Waiter {
+        core: core.downgrade(),
+        cx: cx.clone(),
+        request: wait_for.filter(|_| registered),
+    };
     let waits = matches!(action, Action::Request | Action::Wait(_));
     let timeout = if waits {
         p.number("timeout").unwrap_or(60.0).clamp(0.0, 60.0)
@@ -8757,27 +8805,23 @@ async fn input_queue_action_as(
             }
             let changed = c.input_queue.tick();
             let paused = c.displays.get(id).is_some_and(|d| d.takeover);
-            let waiting = waits && wait_for.is_some_and(|r| c.input_queue.awaits(r, paused));
-            // A started loan must release its inputs before this call
-            // returns, even if the approval wait's deadline has passed.
-            let running = wait_for.is_some_and(|r| {
-                c.input_queue.queue.request(r).is_some_and(|r| {
-                    matches!(r.status, agent_screen_model::input_queue::Status::Running
-                        | agent_screen_model::input_queue::Status::Stopping(_))
-                })
-            });
-            if waiting && !running
-                && Instant::now() >= until
-                && let Some(r) = wait_for
-            {
-                c.input_queue.detach(r);
+            // One deadline decision, for leaving and for detaching. A
+            // started loan must release its inputs before this call
+            // returns, even if the deadline has passed.
+            let expired = Instant::now() >= until;
+            let mut registered = waiter.request.is_some();
+            let keep = c
+                .input_queue
+                .wait_look(wait_for, waits, &mut registered, expired, paused);
+            if !registered {
+                waiter.request = None;
             }
-            // After a detach, so a timed-out call reads what it left.
+            // After a detach, so a call that leaves reads what it left.
             let state = c.input_queue.status(&owner, wait_for, paused);
             if changed {
                 cx.notify();
             }
-            Ok((state, waiting && (running || Instant::now() < until)))
+            Ok((state, keep))
         })?;
         let (state, waiting) = state;
         if !waiting {
@@ -8786,6 +8830,33 @@ async fn input_queue_action_as(
         cx.background_executor()
             .timer(Duration::from_millis(250))
             .await;
+    }
+}
+
+/// A call registered as one of an input request's waiters. Dropped before
+/// it left, as when its connection closes or an error ends it, it gives up
+/// its place on the next turn, so the request can't run after the call is
+/// gone (#342).
+struct Waiter {
+    core: WeakEntity<Core>,
+    cx: AsyncApp,
+    request: Option<agent_screen_model::input_queue::RequestId>,
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        let Some(request) = self.request.take() else {
+            return;
+        };
+        let core = self.core.clone();
+        self.cx
+            .spawn(async move |cx| {
+                let _ = core.update(cx, |c, cx| {
+                    c.input_queue.detach(request);
+                    cx.notify();
+                });
+            })
+            .detach();
     }
 }
 
@@ -9427,11 +9498,20 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+/// Whether the latest agent action on display `id` is still the one that
+/// started at `acted`.
+fn same_action(id: DisplayId, acted: Instant) -> bool {
+    BEFORE.with(|b| b.borrow().get(&id).is_some_and(|(_, at)| *at == acted))
+}
+
 /// Windows the latest action opened in an app that has windows on the
 /// display, such as TextEdit's new document after New Document, open where
 /// the app chooses: the user's screen. Bring them to the display. Windows on
 /// any Agent Display, the user's apps and older windows stay where they are.
 async fn adopt_opened(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) {
+    // When this look began: the presses are weighed against it and the
+    // action's start, instants of one clock (#342).
+    let look = Instant::now();
     let Some((before, acted)) = BEFORE.with(|b| {
         b.borrow()
             .get(&id)
@@ -9499,8 +9579,9 @@ async fn adopt_opened(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) {
                 // those of the last 3 s: the last look comes after them.
                 .partition::<Vec<_>, _>(|w| {
                     agent_screen_model::new_window::adopts(
-                        acted.elapsed(),
-                        &crate::mac::catch::opener_press_ages(w.pid),
+                        acted,
+                        look,
+                        &crate::mac::catch::opener_presses(w.pid),
                     )
                 })
         })
@@ -9521,13 +9602,21 @@ async fn adopt_opened(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) {
         });
     }
     for target in opened {
-        // Seen once is enough: a window that won't move isn't retried.
-        BEFORE.with(|b| {
-            if let Some((ids, _)) = b.borrow_mut().get_mut(&id) {
-                ids.insert(target.window_id);
-            }
-        });
-        if let Err(e) = settle(core, target, id, cx).await {
+        // A later action started while this one's windows moved: its own
+        // looks decide the rest.
+        if !same_action(id, acted) {
+            return;
+        }
+        // The user may have pressed something during the lookup or the
+        // windows moved before this one.
+        let presses = off(cx, move || crate::mac::catch::opener_presses(target.pid)).await;
+        if !agent_screen_model::new_window::adopts(acted, look, &presses) {
+            core.update(cx, |c, _| c.left_alone.push((id, target.window_id)));
+            continue;
+        }
+        // Only this window: if it closed, nothing of its app takes its
+        // place, as an older document of the user's.
+        if let Err(e) = settle_exact(core, target, id, cx).await {
             log::info!(
                 "could not bring an opened window to display {id}: {}",
                 e.message
