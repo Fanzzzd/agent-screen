@@ -717,8 +717,9 @@ async fn handle_one(
                     .iter()
                     .filter(|w| !recorded_ids.contains(&w.target.window_id))
                     .filter(|w| {
-                        agent_screen_model::placement::system_owned(
-                            app::bundle_path(w.target.pid).as_deref(),
+                        agent_screen_model::placement::system_dialog(
+                            app::bundle_id(w.target.pid).as_deref(),
+                            &w.app,
                         )
                     })
                     .map(|w| w.target.window_id)
@@ -4862,7 +4863,7 @@ async fn frame_window(
     // opened behind its main window, or one moved here from the user's
     // screen, is otherwise only in get_window_state, not in a screenshot.
     if !taken_back {
-        let raised = off(cx, move || windows::raise_on_display(target, id)).await;
+        let raised = off(cx, move || windows::raise_on_display(target, id, seen)).await;
         if raised != agent_screen_model::placement::RaiseStep::Front {
             log::info!(
                 "window {}: placed on display {id}, not raised: {raised:?}",
@@ -7891,6 +7892,8 @@ async fn settle_display(core: &Entity<Core>, id: DisplayId, size: (f64, f64), cx
     // Some apps resize after the display looked still: Calculator takes
     // over 300 ms to switch to Scientific. Look again a little later.
     let core = core.clone();
+    // The action this settle follows: its last look below is its own.
+    let action = BEFORE.with(|b| b.borrow().get(&id).map(|(_, at)| *at));
     cx.spawn(async move |cx: &mut AsyncApp| {
         for wait in [400, 800] {
             cx.background_executor()
@@ -7904,14 +7907,16 @@ async fn settle_display(core: &Entity<Core>, id: DisplayId, size: (f64, f64), cx
         // A window the action opens up to ADR 0007's 3 s after it is the
         // agent's too, as an image viewer that loads first (#342): look
         // once more as that time ends.
-        let left = BEFORE.with(|b| {
-            b.borrow().get(&id).and_then(|(_, at)| {
-                (agent_screen_model::new_window::ACTION_WINDOW + Duration::from_millis(250))
-                    .checked_sub(at.elapsed())
-            })
-        });
-        if let Some(left) = left {
-            cx.background_executor().timer(left).await;
+        let Some(at) = action else { return };
+        let Some(left) = (agent_screen_model::new_window::ACTION_WINDOW
+            + Duration::from_millis(250))
+        .checked_sub(at.elapsed()) else {
+            return;
+        };
+        cx.background_executor().timer(left).await;
+        // A later action has its own settle and its own last look.
+        let same = BEFORE.with(|b| b.borrow().get(&id).is_some_and(|(_, now)| *now == at));
+        if same {
             adopt_opened(&core, id, cx).await;
         }
     })
@@ -8645,6 +8650,20 @@ async fn input_queue_action(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
+    input_queue_action_as(core, connection, p, false, cx).await
+}
+
+/// `input_queue_action` for a call that already counts as one of its
+/// request's waiters (`counted`): the real_input call that submitted it.
+/// An agent's `input_queue wait` adds a waiter, and its timeout takes only
+/// that one away (#342).
+async fn input_queue_action_as(
+    core: &Entity<Core>,
+    connection: u64,
+    p: &Args<'_>,
+    counted: bool,
+    cx: &mut AsyncApp,
+) -> Result<Value, ControlError> {
     let id = display(core, p, true, cx)?;
     let owner = core
         .read_with(cx, |c, _| c.input_queue.owner(id, connection))
@@ -8713,7 +8732,9 @@ async fn input_queue_action(
         return super::front_queue::wait(core, connection, id, request, cx).await;
     }
     // A wait on a drag makes it runnable again: its result comes back here.
-    if let Action::Wait(request) = action {
+    if let Action::Wait(request) = action
+        && !counted
+    {
         core.update(cx, |c, _| c.input_queue.attach(request));
     }
     let waits = matches!(action, Action::Request | Action::Wait(_));
@@ -8736,7 +8757,6 @@ async fn input_queue_action(
             }
             let changed = c.input_queue.tick();
             let paused = c.displays.get(id).is_some_and(|d| d.takeover);
-            let state = c.input_queue.status(&owner, wait_for, paused);
             let waiting = waits && wait_for.is_some_and(|r| c.input_queue.awaits(r, paused));
             // A started loan must release its inputs before this call
             // returns, even if the approval wait's deadline has passed.
@@ -8752,6 +8772,8 @@ async fn input_queue_action(
             {
                 c.input_queue.detach(r);
             }
+            // After a detach, so a timed-out call reads what it left.
+            let state = c.input_queue.status(&owner, wait_for, paused);
             if changed {
                 cx.notify();
             }
@@ -8832,10 +8854,11 @@ async fn queued_drag(
         })
         .map_err(ControlError::invalid)?;
     let params = json!({ "displayId": id, "action": "wait", "requestId": request, "timeout": 60 });
-    let state = input_queue_action(
+    let state = input_queue_action_as(
         core,
         connection,
         &Args(params.as_object().expect("queue params")),
+        true,
         cx,
     )
     .await?;
@@ -9027,10 +9050,11 @@ async fn queued_click(
         })
         .map_err(ControlError::invalid)?;
     let params = json!({ "displayId": id, "action": "wait", "requestId": request, "timeout": 60 });
-    let state = input_queue_action(
+    let state = input_queue_action_as(
         core,
         connection,
         &Args(params.as_object().expect("queue params")),
+        true,
         cx,
     )
     .await?;
@@ -9153,10 +9177,11 @@ async fn queued_menu_press(
         })
         .map_err(ControlError::invalid)?;
     let params = json!({ "displayId": id, "action": "wait", "requestId": request, "timeout": 60 });
-    let state = input_queue_action(
+    let state = input_queue_action_as(
         core,
         connection,
         &Args(params.as_object().expect("queue params")),
+        true,
         cx,
     )
     .await?;
@@ -9407,11 +9432,11 @@ thread_local! {
 /// the app chooses: the user's screen. Bring them to the display. Windows on
 /// any Agent Display, the user's apps and older windows stay where they are.
 async fn adopt_opened(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) {
-    let Some(before) = BEFORE.with(|b| {
+    let Some((before, acted)) = BEFORE.with(|b| {
         b.borrow()
             .get(&id)
             .filter(|(_, at)| at.elapsed() < Duration::from_secs(10))
-            .map(|(ids, _)| ids.clone())
+            .map(|(ids, at)| (ids.clone(), *at))
     }) else {
         return;
     };
@@ -9470,7 +9495,14 @@ async fn adopt_opened(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) {
                         && !agent_areas.iter().any(|a| a.contains(w.bounds.mid()))
                 })
                 .map(|w| w.target)
-                .partition::<Vec<_>, _>(|w| !crate::mac::catch::user_acted_recently(w.pid))
+                // The user's presses from the action on count, not only
+                // those of the last 3 s: the last look comes after them.
+                .partition::<Vec<_>, _>(|w| {
+                    agent_screen_model::new_window::adopts(
+                        acted.elapsed(),
+                        &crate::mac::catch::opener_press_ages(w.pid),
+                    )
+                })
         })
         .await;
     let (opened, left) = opened;

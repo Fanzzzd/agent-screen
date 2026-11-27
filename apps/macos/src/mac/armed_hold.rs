@@ -20,8 +20,8 @@ use objc2_core_graphics::{
     CGEventTapProxy, CGEventType,
 };
 use std::ptr::NonNull;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Marks the user's events this module sends on: "ASAH".
@@ -75,7 +75,9 @@ struct Tap(CFRetained<CFMachPort>);
 // A mach port is a kernel object; enabling a tap works from any thread.
 unsafe impl Send for Tap {}
 unsafe impl Sync for Tap {}
-static TAP: OnceLock<Option<Tap>> = OnceLock::new();
+/// Made at the first hold that can make it: a refused tap is tried again
+/// at the next hold (#342).
+static TAP: crate::try_once::TryOnce<Tap> = crate::try_once::TryOnce::new();
 
 /// `debugAutonomy holdFails`, the e2e instance only: `start` fails as if
 /// the tap couldn't be made.
@@ -100,7 +102,7 @@ pub fn start(mode: Mode) -> bool {
     if DEBUG_FAIL.load(Ordering::Relaxed) {
         return false;
     }
-    let Some(tap) = TAP.get_or_init(install).as_ref() else {
+    let Some(tap) = TAP.get_or_try(install) else {
         return false;
     };
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -162,7 +164,7 @@ pub fn finish(pointer: Option<(f64, f64)>, confirmed: bool) {
             // Another finish is draining: it lets go.
             State::Draining { .. } => return,
             State::Idle => {
-                if let Some(Some(tap)) = TAP.get() {
+                if let Some(tap) = TAP.get() {
                     CGEvent::tap_enable(&tap.0, false);
                 }
                 return;
@@ -192,7 +194,7 @@ pub fn finish(pointer: Option<(f64, f64)>, confirmed: bool) {
                 State::Draining { held } if !held.is_empty() => std::mem::take(held),
                 _ => {
                     *s = State::Idle;
-                    if let Some(Some(tap)) = TAP.get() {
+                    if let Some(tap) = TAP.get() {
                         CGEvent::tap_enable(&tap.0, false);
                     }
                     break;
@@ -335,8 +337,10 @@ fn install() -> Option<Tap> {
         return None;
     }
     let tap = made.recv_timeout(Duration::from_secs(1)).ok().flatten();
-    if tap.is_none() {
-        log::warn!("armed hold: no tap; no mode opens a grant");
+    // Tried again at each hold: said once until one is made.
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if tap.is_none() && !SAID.swap(true, Ordering::Relaxed) {
+        log::warn!("armed hold: no tap; no mode opens a grant until one can be made");
     }
     tap
 }
@@ -372,7 +376,7 @@ unsafe extern "C-unwind" fn seen(
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
     ) {
         if armed()
-            && let Some(Some(tap)) = TAP.get()
+            && let Some(tap) = TAP.get()
         {
             CGEvent::tap_enable(&tap.0, true);
         }

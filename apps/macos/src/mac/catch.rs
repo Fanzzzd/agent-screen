@@ -329,12 +329,19 @@ pub fn recent_presses(pid: i32) -> Vec<agent_screen_model::agent_browser::Press>
 
 /// The apps the user's presses `when` went to, None where not known.
 fn recent_targets(when: impl Fn(std::time::Instant) -> bool) -> Vec<Option<i32>> {
-    let input: Vec<Towards> = USER_INPUT
+    timed_targets(when).into_iter().map(|(_, to)| to).collect()
+}
+
+/// As `recent_targets`, with when each press came.
+fn timed_targets(
+    when: impl Fn(std::time::Instant) -> bool,
+) -> Vec<(std::time::Instant, Option<i32>)> {
+    let input: Vec<(std::time::Instant, Towards)> = USER_INPUT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .filter(|(at, _)| when(*at))
-        .map(|(_, towards)| *towards)
+        .copied()
         .collect();
     if input.is_empty() {
         return Vec::new();
@@ -342,15 +349,32 @@ fn recent_targets(when: impl Fn(std::time::Instant) -> bool) -> Vec<Option<i32>>
     let shown = super::cg::on_screen_windows();
     input
         .into_iter()
-        .map(|towards| match towards {
-            Towards::App(p) => Some(p),
-            Towards::Window(id, front) => shown
-                .iter()
-                .find(|w| w.target.window_id == id)
-                .map(|w| w.target.pid)
-                .or(front),
-            Towards::Unknown => None,
+        .map(|(at, towards)| {
+            let to = match towards {
+                Towards::App(p) => Some(p),
+                Towards::Window(id, front) => shown
+                    .iter()
+                    .find(|w| w.target.window_id == id)
+                    .map(|w| w.target.pid)
+                    .or(front),
+                Towards::Unknown => None,
+            };
+            (at, to)
         })
+        .collect()
+}
+
+/// How long ago each of the user's kept presses came that could make `pid`
+/// open a window: in the app itself, or in Finder, the Dock, a launcher
+/// or nothing known (`new_window::adopts`).
+pub fn opener_press_ages(pid: i32) -> Vec<std::time::Duration> {
+    timed_targets(|_| true)
+        .into_iter()
+        .filter(|(_, to)| match to {
+            Some(p) => *p == pid || super::app::opens_things(*p),
+            None => true,
+        })
+        .map(|(at, _)| at.elapsed())
         .collect()
 }
 

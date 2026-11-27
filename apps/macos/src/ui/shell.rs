@@ -258,6 +258,12 @@ pub struct Shell {
     /// A next look for the mode is scheduled (`relook_mode`): one at a
     /// time, however often the queue is driven meanwhile.
     mode_relook: bool,
+    /// When the mode may try again after a blocker: no drive starts an
+    /// attempt sooner (`autonomy::Retry`).
+    mode_retry: agent_screen_model::autonomy::Retry,
+    /// The once-a-second tick is driving the queue now
+    /// (`DEBUG_TICK_OFF`).
+    tick_driving: bool,
     /// A look at the hands for a front hold the mode may start.
     front_opening: bool,
     /// Settings shows YOLO's confirmation; the glow preview Settings asked
@@ -888,7 +894,9 @@ fn spawn_housekeeping_loop(counted: WeakEntity<Shell>, cx: &mut App) {
                             cx.notify();
                         }
                     });
+                    shell.tick_driving = true;
                     shell.drive_queue(cx);
+                    shell.tick_driving = false;
                     shell.front_by_mode(cx);
                     shell.refresh_counts(cx);
                     if shell.icon_rect().is_some() {
@@ -920,6 +928,11 @@ fn spawn_housekeeping_loop(counted: WeakEntity<Shell>, cx: &mut App) {
     })
     .detach();
 }
+
+/// `debugAutonomy tickOff`, the e2e instance only: the once-a-second tick
+/// doesn't drive the mode's attempts, so a script sees its re-look alone.
+pub static DEBUG_TICK_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 impl Shell {
     fn new(core: Entity<Core>, streams: Entity<Streams>, icon: StatusIcon) -> Self {
@@ -981,6 +994,8 @@ impl Shell {
             mode_opened: None,
             mode_waiting: None,
             mode_relook: false,
+            mode_retry: Default::default(),
+            tick_driving: false,
             front_opening: false,
             yolo_confirm: false,
             glow_caption: false,
@@ -2060,6 +2075,14 @@ impl Shell {
             return;
         }
         if !self.sync_glow(cx) {
+            // No glow, no real input. A grant the mode opened doesn't stay
+            // open behind an armed hold with no glow: it ends, which lets
+            // the hold go and puts the front back, and the next try waits.
+            if self.core.read(cx).input_queue.queue.mode_grant().is_some() {
+                log::warn!("autonomy: the Red Glow didn't show; the grant the mode opened ends");
+                self.mode_blocked(agent_screen_model::autonomy::Blocker::Glow, cx);
+                self.revoke_input(cx);
+            }
             return;
         }
         self.sync_bar(true, cx);
@@ -2195,8 +2218,14 @@ impl Shell {
         use agent_screen_model::autonomy::{
             self, Blocker, Blockers, Busy, Crossing, Decision, ModeWait, OpenStep, Subject,
         };
+        // A script checks that the mode's own re-look opens the grant,
+        // with the tick out of the way (e2e instance only).
+        if self.tick_driving && DEBUG_TICK_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let mode = crate::autonomy::mode();
         let wanted = mode.acts() && self.core.read(cx).input_queue.mode_wanted();
+        let now_ms = self.core.read(cx).elapsed_ms();
         let blockers = Blockers {
             looking: self.mode_opening,
             loan_running: self.loan_running,
@@ -2207,15 +2236,21 @@ impl Shell {
         match autonomy::open_step(mode, wanted, blockers) {
             OpenStep::Idle => {
                 self.mode_waiting = None;
+                self.mode_retry.clear();
                 self.set_mode_wait(None, cx);
                 return;
             }
             OpenStep::Looking => return,
+            // Not before the blocker's retry time, whichever drive comes.
+            _ if self.mode_retry.wait_ms(now_ms) > 0 => {
+                let wait = self.mode_retry.wait_ms(now_ms);
+                self.relook_mode(wait, cx);
+                return;
+            }
             // Nothing else drives the queue when this clears: an observer
             // recovers on its own thread, a failed hold has no event.
             OpenStep::Blocked(blocker) => {
-                self.set_mode_wait(Some(ModeWait::Blocked(blocker)), cx);
-                self.relook_mode(blocker.retry_ms(), cx);
+                self.mode_blocked(blocker, cx);
                 return;
             }
             OpenStep::Look => {}
@@ -2275,11 +2310,15 @@ impl Shell {
                     shell.relook_mode(sample_ms, cx);
                     return;
                 }
+                // The observer may have gone during those reads: no glow,
+                // no real input.
+                if !real_input::watching() {
+                    shell.mode_blocked(Blocker::Observer, cx);
+                    return;
+                }
                 // Armed hold first: without it no grant opens.
                 if !armed_hold::start(mode) {
-                    let blocker = Blocker::ArmedHold;
-                    shell.set_mode_wait(Some(ModeWait::Blocked(blocker)), cx);
-                    shell.relook_mode(blocker.retry_ms(), cx);
+                    shell.mode_blocked(Blocker::ArmedHold, cx);
                     return;
                 }
                 real_input::arm(true);
@@ -2300,6 +2339,7 @@ impl Shell {
                     hands.idle_ms
                 );
                 shell.mode_waiting = None;
+                shell.mode_retry.clear();
                 shell.real_saved = Some(saved);
                 shell.mode_opened = Some(Instant::now());
                 shell.drive_queue(cx);
@@ -2307,6 +2347,22 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    /// A blocker stopped the mode's attempt: report it, and try again once
+    /// its retry time has passed.
+    fn mode_blocked(
+        &mut self,
+        blocker: agent_screen_model::autonomy::Blocker,
+        cx: &mut Context<Self>,
+    ) {
+        let now_ms = self.core.read(cx).elapsed_ms();
+        let wait = self.mode_retry.blocked(blocker, now_ms);
+        self.set_mode_wait(
+            Some(agent_screen_model::autonomy::ModeWait::Blocked(blocker)),
+            cx,
+        );
+        self.relook_mode(wait, cx);
     }
 
     /// What the requests waiting for the mode wait on, for `input_queue

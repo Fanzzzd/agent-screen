@@ -15,6 +15,7 @@ mod loan;
 #[cfg(target_os = "macos")]
 mod mac;
 mod reports;
+mod try_once;
 mod ui;
 mod web;
 

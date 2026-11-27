@@ -57,6 +57,13 @@ pub enum Status {
     Declined,
 }
 
+impl Request {
+    /// Whether any of the agent's calls waits to perform it now.
+    pub fn attached(&self) -> bool {
+        self.waiters > 0
+    }
+}
+
 impl Status {
     pub fn terminal(self) -> bool {
         matches!(self, Self::Stopped(_) | Self::Completed | Self::Declined)
@@ -71,9 +78,11 @@ pub struct Request {
     pub operation: String,
     pub reason: String,
     pub status: Status,
-    /// Whether the agent's call is waiting to perform it now. A call that
-    /// gave up waiting leaves its request queued but not runnable.
-    pub attached: bool,
+    /// How many of the agent's calls wait to perform it now: the call that
+    /// asked, a retry of it, an `input_queue wait`. A call that gives up
+    /// waiting leaves its request queued, and runnable only while another
+    /// still waits (#342).
+    pub waiters: u32,
     /// When, by the queue's clock, the agent asked, the user's approval
     /// came to cover it, its loan started, and its loan ended, so the agent
     /// can tell the user's time from the executor's.
@@ -409,7 +418,7 @@ impl Queue {
             // make the old grant busy again.
             self.tick(now);
             if let Some(r) = self.requests.get_mut(&id) {
-                r.attached = true;
+                r.waiters += 1;
             }
             self.refresh_idle(now);
             return Ok(id);
@@ -465,7 +474,7 @@ impl Queue {
                     operation,
                     reason,
                     status: Status::Queued,
-                    attached: true,
+                    waiters: 1,
                     times: Times {
                         asked: now,
                         ..Times::default()
@@ -493,7 +502,7 @@ impl Queue {
                 operation,
                 reason,
                 status: Status::Queued,
-                attached: true,
+                waiters: 1,
                 times: Times {
                     asked: now,
                     allowed,
@@ -926,7 +935,7 @@ impl Queue {
     /// The call that asked for it is waiting, and its display is not in
     /// a Takeover.
     pub fn runnable(&self, r: &Request) -> bool {
-        r.status == Status::Queued && r.attached && !self.takeovers.contains(&r.owner.display)
+        r.status == Status::Queued && r.attached() && !self.takeovers.contains(&r.owner.display)
     }
 
     /// Runnable, and the open grant covers it: a grant the mode opened
@@ -935,12 +944,12 @@ impl Queue {
         self.runnable(r) && !(r.ask_only && self.mode_grant().is_some())
     }
 
-    /// The agent's call waits for it again.
+    /// One more of the agent's calls waits for it.
     pub fn attach(&mut self, id: RequestId, now: u64) {
         if let Some(r) = self.requests.get_mut(&id)
             && r.status == Status::Queued
         {
-            r.attached = true;
+            r.waiters += 1;
         }
         self.refresh_idle(now);
     }
@@ -953,12 +962,13 @@ impl Queue {
         }
     }
 
-    /// The agent's call stopped waiting; the request keeps its place.
+    /// One of the agent's calls stopped waiting; the request keeps its
+    /// place, and is detached once the last waiting call leaves.
     pub fn detach(&mut self, id: RequestId, now: u64) {
         if let Some(r) = self.requests.get_mut(&id)
             && r.status == Status::Queued
         {
-            r.attached = false;
+            r.waiters = r.waiters.saturating_sub(1);
         }
         self.refresh_idle(now);
     }
@@ -1133,7 +1143,7 @@ mod tests {
             .enqueue_front(owner("a", 1), "key".into(), "Return in Dia".into(), 6)
             .unwrap();
         assert_eq!(again, id);
-        assert!(q.request(id).unwrap().attached);
+        assert!(q.request(id).unwrap().attached());
         q.detach(id, 6);
         // Its background run may send it with no call waiting.
         assert!(q.start_front(id, 7));
@@ -2029,6 +2039,39 @@ mod tests {
         assert!(q.pending_end().unwrap().restore);
     }
 
+    /// #342: an `input_queue wait` that timed out detached a request the
+    /// call that asked for it still waited on.
+    #[test]
+    fn a_request_is_detached_only_when_its_last_waiting_call_leaves() {
+        // The asking call times out first, then the wait.
+        let mut q = queue();
+        let a = add(&mut q, "a", 1, "drag", 0);
+        q.attach(a, 1);
+        q.detach(a, 2);
+        assert!(q.request(a).unwrap().attached(), "the wait still waits");
+        assert!(q.runnable(q.request(a).unwrap()));
+        q.detach(a, 3);
+        assert!(!q.request(a).unwrap().attached());
+        assert!(!q.runnable(q.request(a).unwrap()));
+        // The wait times out first, then the asking call.
+        let mut q = queue();
+        let b = add(&mut q, "b", 2, "drag", 0);
+        q.attach(b, 1);
+        q.detach(b, 2);
+        assert!(
+            q.request(b).unwrap().attached(),
+            "the asking call still waits"
+        );
+        q.detach(b, 3);
+        assert!(!q.request(b).unwrap().attached());
+        // A detach past the last waiter changes nothing; a retry attaches
+        // again.
+        q.detach(b, 4);
+        assert_eq!(q.request(b).unwrap().waiters, 0);
+        assert_eq!(add(&mut q, "b", 2, "drag", 5), b);
+        assert!(q.request(b).unwrap().attached());
+    }
+
     #[test]
     fn an_attached_retry_at_the_idle_deadline_does_not_revive_the_grant() {
         let mut q = queue();
@@ -2041,7 +2084,7 @@ mod tests {
         assert_eq!(add(&mut q, "b", 2, "drag", 1 + IDLE_MS), b);
         assert!(q.grant().is_none());
         assert_eq!(q.start(1 + IDLE_MS), None);
-        assert!(q.request(b).unwrap().attached);
+        assert!(q.request(b).unwrap().attached());
         restored(&mut q);
         assert!(q.allow(q.approval(), 2 + IDLE_MS));
         assert_eq!(q.start(2 + IDLE_MS), Some(b));

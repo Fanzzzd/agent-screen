@@ -370,9 +370,40 @@ pub fn retries_catch(tick: u32) -> bool {
     tick == 0 || tick.is_multiple_of(7) && (tick / 7).is_power_of_two()
 }
 
+/// Whether a window an agent action may have opened, found by a look
+/// `action_age` after the action, goes to the agent's display (#342): the
+/// look is within `ACTION_WINDOW` of the action, give or take the
+/// window's time to show, and no press of the user's that could make the
+/// window came from the action's start on, nor in the `ACTION_WINDOW`
+/// before the look. `press_ages` are how long ago each such press came: a
+/// key or click in the app, or in Finder, the Dock or a launcher. A press
+/// just after the action, as the user's Command-N, makes a window that
+/// shows 2 s later ambiguous, and it stays where it opened.
+pub fn adopts(action_age: Duration, press_ages: &[Duration]) -> bool {
+    let from = action_age.max(ACTION_WINDOW);
+    !press_ages.iter().any(|&age| age <= from)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_window_is_the_agents_only_with_no_press_since_its_action() {
+        let ms = Duration::from_millis;
+        // The child window 2 s after the agent's click, found at 3.25 s:
+        // nobody pressed anything.
+        assert!(adopts(ms(3250), &[]));
+        // A press long before the action doesn't count.
+        assert!(!adopts(ms(3250), &[ms(3250)]), "pressed as the agent acted");
+        assert!(adopts(ms(3250), &[ms(9000)]));
+        // The user's Command-N 0.2 s after the click, 3.05 s before the
+        // last look: the window that showed at 2 s may be theirs.
+        assert!(!adopts(ms(3250), &[ms(3050)]));
+        // A press in the last 3 s counts too, as for the first looks.
+        assert!(!adopts(ms(800), &[ms(2500)]));
+        assert!(adopts(ms(800), &[ms(3500)]));
+    }
 
     fn seen(agent: bool, user: bool, only_here: bool) -> Seen {
         Seen {

@@ -908,7 +908,7 @@ impl InputQueue {
     pub fn mode_wanted(&self) -> bool {
         self.queue
             .waiting()
-            .any(|r| self.mode_waits(r.id) && r.attached)
+            .any(|r| self.mode_waits(r.id) && r.attached())
     }
 
     /// The mode opens a grant: no card, no Allow.
@@ -928,7 +928,7 @@ impl InputQueue {
         };
         match r.status {
             Status::Queued if paused => false,
-            Status::Queued if r.front => r.attached,
+            Status::Queued if r.front => r.attached(),
             Status::Queued if self.queue.grant().is_some() => self.plans.contains_key(&id),
             Status::Queued => self.asks(id) || self.mode_waits(id),
             Status::Running | Status::Stopping(_) => true,
@@ -1047,7 +1047,7 @@ impl InputQueue {
                     "waitingOn": match state {
                         "queued" if self.mode_waits(request.id) => Some(
                             agent_screen_model::autonomy::mode_waiting_on(
-                                request.attached,
+                                request.attached(),
                                 self.waiting_on,
                             ),
                         ),

@@ -160,10 +160,33 @@ pub fn recover_observer() {
         return;
     }
     let has_tap = TAP.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-    if !has_tap {
+    if RECOVERING.swap(true, Ordering::AcqRel) {
         return;
     }
-    if RECOVERING.swap(true, Ordering::AcqRel) {
+    // The first try made no tap, as before Accessibility was granted: make
+    // it now (#342). `watch` waits until it's registered or refused.
+    if !has_tap {
+        // At most every 5 s: each try spawns the tap's thread.
+        static TRIED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let mut tried = TRIED.lock().unwrap_or_else(|e| e.into_inner());
+        if tried.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5)) {
+            RECOVERING.store(false, Ordering::Release);
+            return;
+        }
+        *tried = Some(std::time::Instant::now());
+        drop(tried);
+        let spawned = thread::Builder::new()
+            .name("agent-screen-tap-install".into())
+            .spawn(|| {
+                watch();
+                if watching() {
+                    log::info!("input queue: input observer installed late");
+                }
+                RECOVERING.store(false, Ordering::Release);
+            });
+        if spawned.is_err() {
+            RECOVERING.store(false, Ordering::Release);
+        }
         return;
     }
     let _ = thread::Builder::new()
@@ -298,7 +321,10 @@ pub fn watch() {
                     std::ptr::null_mut(),
                 )
             }) else {
-                log::warn!("input queue: input observer unavailable; real input is disabled");
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    log::warn!("input queue: input observer unavailable; real input is disabled");
+                }
                 let _ = ready_tx.send(());
                 return;
             };

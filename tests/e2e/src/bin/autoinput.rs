@@ -12,10 +12,12 @@
 //!   observer down (`observerDown`), a request at rest says why
 //!   (`armedHoldUnavailable`, `observerUnavailable`) and no grant opens;
 //!   once the blocker clears the grant opens by itself and the waiting
-//!   click runs, with no new call (#342).
+//!   click runs, with no new call (#342). The housekeeping tick is off
+//!   (`tickOff`) for this, so only the mode's own re-look can open it.
 //! - A key the user presses during a mode's loan, posted untagged, ends the
-//!   loan (a long drag); the armed hold delivers it to the stand-in's field, `interrupted`
-//!   is set, and the next grant waits.
+//!   loan (a long drag); the armed hold delivers it to the stand-in's
+//!   field, `interrupted` is set, and the next grant waits. The key goes
+//!   out only while the stand-in runs and the loan's glow is live.
 //! - A Protected App's target opens the card in Auto.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e autoinput
@@ -48,7 +50,7 @@ fn main() -> ExitCode {
     run(|| {
         allow_on_your_screen(
             "keyholder",
-            120_000,
+            180_000,
             "the stand-in for your front app, on your screen on purpose",
         );
         stop_test_app();
@@ -67,7 +69,7 @@ fn main() -> ExitCode {
             let _ = control.call("debugActivity", json!({ "clear": true }));
             let _ = control.call(
                 "debugAutonomy",
-                json!({ "holdFails": false, "observerDown": false }),
+                json!({ "holdFails": false, "observerDown": false, "tickOff": false }),
             );
             let _ = control.call("debugShow", json!({ "surface": "autonomy-ask" }));
             let _ = control.call(
@@ -141,6 +143,33 @@ fn frame(control: &Control, id: &Value, window: &Value) -> Result<Value> {
         .context("the fixture's window left the display")
 }
 
+/// The queued request in an `inputQueue status` reply.
+fn queued(queue: &Value) -> Value {
+    queue["requests"]
+        .as_array()
+        .and_then(|r| r.iter().find(|r| r["state"] == "queued"))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The request with this id in an `inputQueue status` reply.
+fn by_id(queue: &Value, request: &Value) -> Value {
+    queue["requests"]
+        .as_array()
+        .and_then(|r| r.iter().find(|r| r["requestId"] == *request))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Whether a process still runs.
+fn alive(pid: u32) -> bool {
+    std::process::Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 fn where_now() -> (f64, f64) {
     let at = hid(&["where"]).unwrap_or_default();
     let mut parts = at.split_whitespace().filter_map(|p| p.parse().ok());
@@ -170,7 +199,7 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
     };
 
     agent_screen_tests::countdown();
-    let holder = Holder::start(120)?;
+    let holder = Holder::start(180)?;
     sleep_ms(1500);
     holder.activate();
     sleep_ms(500);
@@ -239,7 +268,7 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
     )?;
     sleep_ms(1200);
     let queue = status()?;
-    let request = &queue["requests"][0];
+    let request = queued(&queue);
     check(
         "with the hands busy the request waits for them, with no grant",
         request["waitingOn"] == "userActive" && queue["grantActive"] == false,
@@ -255,7 +284,7 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
     activity(json!({ "idleMs": 9000 }))?;
     sleep_ms(1200);
     let queue = status()?;
-    let detached = &queue["requests"][0];
+    let detached = by_id(&queue, &request["requestId"]);
     check(
         "detached, with the hands at rest, the request says detached, not userActive, and no grant opens",
         detached["waitingOn"] == "detached"
@@ -273,7 +302,9 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
 
     // What keeps the mode from opening a grant is named, and once it
     // clears the grant opens by itself: the waiting click runs (#342).
+    // The tick is off, so the click can only run if the mode looks again.
     let mut real = 1;
+    control.call("debugAutonomy", json!({ "tickOff": true }))?;
     for (switch, reason) in [
         ("holdFails", "armedHoldUnavailable"),
         ("observerDown", "observerUnavailable"),
@@ -289,7 +320,7 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
         let queue = status()?;
         check(
             &format!("with {switch}, the request at rest says {reason} and no grant opens"),
-            queue["requests"][0]["waitingOn"] == reason
+            queued(&queue)["waitingOn"] == reason
                 && queue["grantActive"] == false
                 && seen(&title()?, "real") == real,
             queue.to_string(),
@@ -297,13 +328,18 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
         control.call("debugAutonomy", json!({ switch: false }))?;
         let reply = call.wait();
         real += 1;
+        let ran = reply.as_ref().is_ok_and(|r| r["route"] == "real_input")
+            && seen(&title()?, "real") == real;
         check(
             &format!("{switch} cleared, the grant opens by itself and the click runs"),
-            reply.as_ref().is_ok_and(|r| r["route"] == "real_input")
-                && seen(&title()?, "real") == real,
+            ran,
             format!("{reply:?}"),
         );
+        if !ran {
+            anyhow::bail!("{switch}: the waiting click didn't recover, stopping here");
+        }
     }
+    control.call("debugAutonomy", json!({ "tickOff": false }))?;
 
     // The user's key during a mode's loan: a long drag, and a key as it
     // goes out.
@@ -319,10 +355,19 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
                         "toX": middle.0 + 150, "toY": middle.1 }),
             )
         });
-        let live = wait_glow(control, "live", 8000);
-        let _ = hid(&["key", "0"]);
+        // The key is untagged and goes to whatever is in front: send it
+        // only into the stand-in, during the loan.
+        let live = wait_glow(control, "live", 8000)
+            && alive(holder.pid())
+            && status().is_ok_and(|q| q["grantActive"] == true);
+        if live {
+            let _ = hid(&["key", "0"]);
+        }
         (drag.join().expect("drag thread"), live)
     });
+    if !live {
+        anyhow::bail!("the loan's glow wasn't live with the stand-in running; sent no key");
+    }
     sleep_ms(1500);
     let queue = status()?;
     let state = control.call("debugAutonomy", json!({}))?;

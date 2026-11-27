@@ -1172,16 +1172,28 @@ pub fn write_frame_unless_returned<T>(
 
 /// Raise a window the agent placed above its app's other windows on Agent
 /// Display `display` (#342), with AXRaise, which orders it front and
-/// activates nothing (ADR 0022). Only a window whose middle is on that
-/// display, and not while its app is the user's front app
-/// (`placement::raise_step`). The step it took, read again after a raise:
-/// `Front` once it is in front of its app's windows there. Blocking.
-pub fn raise_on_display(target: WindowTarget, display: DisplayId) -> RaiseStep {
-    if cg::window_display_role(display) != crate::model::DisplayRole::Agent {
-        return RaiseStep::NotOnDisplay;
-    }
-    let area = cg::display_bounds(display);
+/// activates nothing (ADR 0022). In the window's lane, after any Take Back
+/// in flight, and not once it went home since `seen` (`times_returned`).
+/// The AX element is found first, as that may wait on the app; each raise
+/// then follows a fresh read of the display's bounds, the window list and
+/// the user's front app, and goes out only on `placement::raise_step`'s
+/// `Raise`: never for a window off the display, one whose app is the
+/// user's front app or a front app that can't be read. The step it ended
+/// at: `Front` once it is in front of its app's windows there. Blocking.
+pub fn raise_on_display(target: WindowTarget, display: DisplayId, seen: u64) -> RaiseStep {
+    LANES
+        .unless_returned_since(target.window_id, seen, false, || {
+            Ok(raise_in_lane(target, display))
+        })
+        .unwrap_or(RaiseStep::Returned)
+}
+
+fn raise_in_lane(target: WindowTarget, display: DisplayId) -> RaiseStep {
     let step = || {
+        if cg::window_display_role(display) != crate::model::DisplayRole::Agent {
+            return RaiseStep::NotOnDisplay;
+        }
+        let area = cg::display_bounds(display);
         let order: Vec<(u32, i32)> = all()
             .into_iter()
             .filter(|w| w.layer == 0 && area.contains(w.bounds.mid()))
@@ -1199,10 +1211,15 @@ pub fn raise_on_display(target: WindowTarget, display: DisplayId) -> RaiseStep {
         return first;
     }
     let Some(element) = ax::window_element(target) else {
-        return first;
+        return RaiseStep::NotOnDisplay;
     };
     let mut now = first;
     for _ in 0..3 {
+        // Read again right before the raise: the lookup may have waited.
+        now = step();
+        if now != RaiseStep::Raise {
+            return now;
+        }
         ax::perform(&element, "AXRaise");
         for _ in 0..5 {
             std::thread::sleep(std::time::Duration::from_millis(20));

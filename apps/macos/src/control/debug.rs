@@ -812,12 +812,17 @@ fn debug_card(cx: &mut AsyncApp) -> Result<Value, ControlError> {
 fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncApp) -> Value {
     // What a mode's grant waits on when Agent Screen can't open one:
     // `holdFails` makes the armed hold fail to start, `observerDown` makes
-    // the input observer read as not running. Neither sends input.
+    // the input observer read as not running. None of these sends input.
     if let Some(on) = p.bool("holdFails") {
         crate::mac::armed_hold::debug_fail(on);
     }
     if let Some(on) = p.bool("observerDown") {
         crate::mac::real_input::debug_down(on);
+    }
+    // The once-a-second tick doesn't drive the mode's attempts: only its
+    // own re-look does.
+    if let Some(on) = p.bool("tickOff") {
+        crate::ui::shell::DEBUG_TICK_OFF.store(on, std::sync::atomic::Ordering::Relaxed);
     }
     // Nothing drives the queue here: a grant must open by the shell's own
     // next look once the switch clears.
@@ -846,6 +851,7 @@ fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncApp) -> Value
         reply["debug"] = json!({
             "holdFails": armed_hold::debug_failing(),
             "observerDown": crate::mac::real_input::debug_is_down(),
+            "tickOff": crate::ui::shell::DEBUG_TICK_OFF.load(std::sync::atomic::Ordering::Relaxed),
         });
         reply
     });

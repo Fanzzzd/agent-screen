@@ -330,6 +330,9 @@ pub enum Blocker {
     /// The armed hold, which keeps the user's keys during a mode's grant,
     /// could not start.
     ArmedHold,
+    /// The Red Glow didn't show for a grant the mode opened, which then
+    /// ended.
+    Glow,
 }
 
 impl Blocker {
@@ -339,14 +342,15 @@ impl Blocker {
             Blocker::Observer => "observerUnavailable",
             Blocker::Busy => "inputBusy",
             Blocker::ArmedHold => "armedHoldUnavailable",
+            Blocker::Glow => "glowUnavailable",
         }
     }
 
-    /// How long until the next look. An armed hold that failed to start
+    /// How long until the next look. An armed hold or a glow that failed
     /// is not tried again at the monitor's fast pace.
     pub fn retry_ms(self) -> u64 {
         match self {
-            Blocker::ArmedHold => ARMED_HOLD_RETRY_MS,
+            Blocker::ArmedHold | Blocker::Glow => ARMED_HOLD_RETRY_MS,
             Blocker::Observer | Blocker::Busy => crate::user_activity::WAITING_SAMPLE_MS,
         }
     }
@@ -355,6 +359,35 @@ impl Blocker {
 /// The next look after an armed hold failed to start.
 pub const ARMED_HOLD_RETRY_MS: u64 = 1000;
 const _: () = assert!(ARMED_HOLD_RETRY_MS > crate::user_activity::WAITING_SAMPLE_MS);
+
+/// When the mode may try to open a grant again after a blocker: neither
+/// its own re-look nor the queue's other drives, such as the
+/// once-a-second tick or a loan's end, start an attempt sooner. Times are
+/// the caller's clock, in ms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Retry {
+    not_before_ms: Option<u64>,
+}
+
+impl Retry {
+    /// How long until an attempt may start; 0 when it may now.
+    pub fn wait_ms(&self, now_ms: u64) -> u64 {
+        self.not_before_ms.map_or(0, |at| at.saturating_sub(now_ms))
+    }
+
+    /// `blocker` stopped an attempt at `now_ms`: the next waits its retry
+    /// time, which this returns.
+    pub fn blocked(&mut self, blocker: Blocker, now_ms: u64) -> u64 {
+        let wait = blocker.retry_ms();
+        self.not_before_ms = Some(now_ms + wait);
+        wait
+    }
+
+    /// A grant opened, or nothing waits for the mode.
+    pub fn clear(&mut self) {
+        self.not_before_ms = None;
+    }
+}
 
 /// What the last look found for the requests that wait for the mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1119,6 +1152,53 @@ mod tests {
             "observerUnavailable"
         );
     }
+
+    /// #342: with the armed hold failing, the once-a-second tick and the
+    /// mode's own re-look both drive the queue; attempts still come no
+    /// faster than the hold's retry time.
+    #[test]
+    fn a_failing_armed_hold_is_tried_at_most_once_a_second_whatever_drives() {
+        let mut retry = Retry::default();
+        let mut attempts = Vec::new();
+        let mut relook_at = None;
+        // Drives every 50 ms of a 5 s wait: the tick each 1000 ms, the
+        // re-look when its time comes, and stray drives (a loan ending
+        // elsewhere, a status call) at 50 ms steps.
+        for now in (0..5000).step_by(50) {
+            let tick = now % 1000 == 0;
+            let relook = relook_at == Some(now);
+            if !(tick || relook || now % 150 == 0) {
+                continue;
+            }
+            let wait = retry.wait_ms(now);
+            if wait > 0 {
+                relook_at = Some(now + wait);
+                continue;
+            }
+            attempts.push(now);
+            relook_at = Some(now + retry.blocked(Blocker::ArmedHold, now));
+        }
+        assert_eq!(attempts, [0, 1000, 2000, 3000, 4000]);
+        assert!(
+            attempts
+                .windows(2)
+                .all(|w| w[1] - w[0] >= ARMED_HOLD_RETRY_MS)
+        );
+        // Without the deadline the same drives would have tried far more
+        // often.
+        assert!((0..5000).step_by(50).filter(|n| n % 150 == 0).count() > 30);
+        // An observer that's down is looked at again at the fast pace.
+        let mut retry = Retry::default();
+        assert_eq!(retry.blocked(Blocker::Observer, 100), WAITING_SAMPLE);
+        assert_eq!(retry.wait_ms(100 + WAITING_SAMPLE), 0);
+        assert_eq!(retry.wait_ms(150), WAITING_SAMPLE - 50);
+        retry.clear();
+        assert_eq!(retry.wait_ms(150), 0);
+        assert_eq!(Blocker::Glow.retry_ms(), ARMED_HOLD_RETRY_MS);
+        assert_eq!(Blocker::Glow.waiting_on(), "glowUnavailable");
+    }
+
+    const WAITING_SAMPLE: u64 = crate::user_activity::WAITING_SAMPLE_MS;
 
     #[test]
     fn a_blocked_mode_reports_why_and_looks_again() {
