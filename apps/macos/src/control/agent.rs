@@ -706,11 +706,24 @@ async fn handle_one(
             // The display's windows that show nowhere now stay listed, with
             // why: minimized, their app hidden, or on another Space.
             let recorded: Vec<_> = records.values().map(|r| r.target).collect();
-            let (shown, away) = off(cx, move || {
+            let recorded_ids: std::collections::HashSet<u32> = records.keys().copied().collect();
+            let (shown, away, system) = off(cx, move || {
                 let shown = windows::on_display(id);
                 let ids = shown.iter().map(|w| w.target.window_id).collect();
                 let away = windows::held_off_screen(id, &recorded, &ids, &not_its);
-                (shown, away)
+                // Windows no one placed here that belong to macOS itself,
+                // as a crash report that opened on the display (#342).
+                let system: std::collections::HashSet<u32> = shown
+                    .iter()
+                    .filter(|w| !recorded_ids.contains(&w.target.window_id))
+                    .filter(|w| {
+                        agent_screen_model::placement::system_owned(
+                            app::bundle_path(w.target.pid).as_deref(),
+                        )
+                    })
+                    .map(|w| w.target.window_id)
+                    .collect();
+                (shown, away, system)
             })
             .await;
             let advice: Vec<String> = away
@@ -746,9 +759,21 @@ async fn handle_one(
                     json["origin"] = json!(record.map_or(unrecorded, |r| r.origin.as_str()));
                     json["disposition"] =
                         json!(record.and_then(|r| r.disposition).map(Disposition::as_str));
+                    if system.contains(&w.target.window_id) && !started.contains(&w.target.pid) {
+                        json["systemDialog"] = json!(true);
+                    }
                     json
                 })
                 .chain(away_json)
+                .collect();
+            let system_notes: Vec<String> = shown
+                .iter()
+                .filter(|w| {
+                    system.contains(&w.target.window_id) && !started.contains(&w.target.pid)
+                })
+                .map(|w| {
+                    agent_screen_model::placement::system_window_note(w.target.window_id, &w.app)
+                })
                 .collect();
             let mut reply = json!({
                 "windows": list,
@@ -761,6 +786,7 @@ async fn handle_one(
                 notes.push(held::given_note(&given));
             }
             notes.extend(advice);
+            notes.extend(system_notes);
             if !notes.is_empty() {
                 reply["note"] = json!(notes.join(" "));
             }
@@ -4831,6 +4857,19 @@ async fn frame_window(
     })
     .await;
     let (frame, constrained) = frame.map_err(ControlError::failed)?;
+    // A window the agent placed goes above its app's other windows on the
+    // display, as a click on it would put it (#342): a child window an app
+    // opened behind its main window, or one moved here from the user's
+    // screen, is otherwise only in get_window_state, not in a screenshot.
+    if !taken_back {
+        let raised = off(cx, move || windows::raise_on_display(target, id)).await;
+        if raised != agent_screen_model::placement::RaiseStep::Front {
+            log::info!(
+                "window {}: placed on display {id}, not raised: {raised:?}",
+                target.window_id
+            );
+        }
+    }
     Ok(Map::from_iter([
         ("frameConstrained".into(), json!(constrained)),
         (
@@ -7862,6 +7901,19 @@ async fn settle_display(core: &Entity<Core>, id: DisplayId, size: (f64, f64), cx
                 .spawn(async move { windows::keep_inside(id) })
                 .await;
         }
+        // A window the action opens up to ADR 0007's 3 s after it is the
+        // agent's too, as an image viewer that loads first (#342): look
+        // once more as that time ends.
+        let left = BEFORE.with(|b| {
+            b.borrow().get(&id).and_then(|(_, at)| {
+                (agent_screen_model::new_window::ACTION_WINDOW + Duration::from_millis(250))
+                    .checked_sub(at.elapsed())
+            })
+        });
+        if let Some(left) = left {
+            cx.background_executor().timer(left).await;
+            adopt_opened(&core, id, cx).await;
+        }
     })
     .detach();
 }
@@ -8831,6 +8883,12 @@ fn mode_note(state: &Value) -> String {
     let mode = crate::autonomy::mode();
     let waiting = state["requests"][0]["waitingOn"].as_str();
     match waiting {
+        Some("approval") | None => String::new(),
+        // The call that waited on it timed out: nothing runs it now.
+        Some(on @ "detached") if mode.acts() => format!(
+            "The user's Autonomy Mode is {}: no card asks them, but your call stopped waiting (waitingOn: {on}), and the request runs only while a call waits on it: retry the same action or call input_queue wait. ",
+            mode.as_str()
+        ),
         Some(on) if mode.acts() => format!(
             "The user's Autonomy Mode is {}: no card asks them; the request runs once their hands rest (waitingOn: {on}), while the same call or input_queue wait waits. ",
             mode.as_str()

@@ -499,6 +499,16 @@ pub fn bundle_id(pid: i32) -> Option<String> {
         .map(|id| id.to_string())
 }
 
+/// Where a running app's bundle is, or its executable for a process with
+/// no bundle.
+pub fn bundle_path(pid: i32) -> Option<String> {
+    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+    app.bundleURL()
+        .or_else(|| app.executableURL())
+        .and_then(|url| url.path())
+        .map(|path| path.to_string())
+}
+
 /// An app the user named, by name or bundle id, as Window Access keeps it:
 /// a running app first, then one installed. None when no app has it.
 pub fn identify(app: &str) -> Option<agent_screen_model::access::AppId> {

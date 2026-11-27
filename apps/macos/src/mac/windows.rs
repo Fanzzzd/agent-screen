@@ -235,6 +235,7 @@ pub fn all() -> Vec<Window> {
     .collect()
 }
 
+use agent_screen_model::placement::{RaiseStep, raise_step};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, RwLock};
 
@@ -1167,6 +1168,51 @@ pub fn write_frame_unless_returned<T>(
     write: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
     LANES.unless_returned_since(window, seen, false, write)
+}
+
+/// Raise a window the agent placed above its app's other windows on Agent
+/// Display `display` (#342), with AXRaise, which orders it front and
+/// activates nothing (ADR 0022). Only a window whose middle is on that
+/// display, and not while its app is the user's front app
+/// (`placement::raise_step`). The step it took, read again after a raise:
+/// `Front` once it is in front of its app's windows there. Blocking.
+pub fn raise_on_display(target: WindowTarget, display: DisplayId) -> RaiseStep {
+    if cg::window_display_role(display) != crate::model::DisplayRole::Agent {
+        return RaiseStep::NotOnDisplay;
+    }
+    let area = cg::display_bounds(display);
+    let step = || {
+        let order: Vec<(u32, i32)> = all()
+            .into_iter()
+            .filter(|w| w.layer == 0 && area.contains(w.bounds.mid()))
+            .map(|w| (w.target.window_id, w.target.pid))
+            .collect();
+        raise_step(
+            &order,
+            target.window_id,
+            target.pid,
+            super::app::frontmost_pid(),
+        )
+    };
+    let first = step();
+    if first != RaiseStep::Raise {
+        return first;
+    }
+    let Some(element) = ax::window_element(target) else {
+        return first;
+    };
+    let mut now = first;
+    for _ in 0..3 {
+        ax::perform(&element, "AXRaise");
+        for _ in 0..5 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            now = step();
+            if now != RaiseStep::Raise {
+                return now;
+            }
+        }
+    }
+    now
 }
 
 pub fn place(

@@ -403,9 +403,99 @@ pub fn frame_write(before: Rect, asked: Rect, after: Rect) -> FrameWrite {
     }
 }
 
+/// What `place_window` does about a window's stacking once it is placed
+/// (#342): a window the agent placed goes above its app's other windows on
+/// the Agent Display, as a click on it would put it, so the agent's next
+/// screenshot shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RaiseStep {
+    /// Its middle isn't on the display: it may be on the user's screen,
+    /// where nothing of the agent's raises a window.
+    NotOnDisplay,
+    /// It is the front-most of its app's windows there already.
+    Front,
+    /// Its app is the user's front app: a raise could make it the key
+    /// window and take the user's typing.
+    UserFront,
+    /// AXRaise it: that orders it front and activates nothing.
+    Raise,
+}
+
+/// `order`: the normal windows on the display, front to back, as (window
+/// id, pid). `window` of `pid` is the one placed; `user_front` the pid of
+/// the user's front app.
+pub fn raise_step(
+    order: &[(u32, i32)],
+    window: u32,
+    pid: i32,
+    user_front: Option<i32>,
+) -> RaiseStep {
+    if !order.iter().any(|&(w, _)| w == window) {
+        RaiseStep::NotOnDisplay
+    } else if order.iter().find(|&&(_, p)| p == pid).map(|&(w, _)| w) == Some(window) {
+        RaiseStep::Front
+    } else if user_front == Some(pid) {
+        RaiseStep::UserFront
+    } else {
+        RaiseStep::Raise
+    }
+}
+
+/// Whether a window on an Agent Display that no one placed there belongs to
+/// macOS itself, by where its process's bundle is: a crash report, a
+/// permission prompt or another system dialog that opened on the display
+/// (#342). Apps in /System/Applications, such as Calculator, are apps an
+/// agent may start, not dialogs. `list_windows` labels it so an agent doesn't click or place it
+/// for its task.
+pub fn system_owned(bundle_path: Option<&str>) -> bool {
+    bundle_path.is_some_and(|p| p.starts_with("/System/Library/"))
+}
+
+/// What `list_windows` says about such a window.
+pub fn system_window_note(window: u32, app: &str) -> String {
+    format!(
+        "Window {window} ({app}) is a macOS system window that opened on this display; it isn't part of your task. Don't click, close or place it. If it covers what you need, call request_help so the user can deal with it."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_window_of_macos_itself_is_labelled_a_system_window() {
+        assert!(system_owned(Some(
+            "/System/Library/CoreServices/Problem Reporter.app"
+        )));
+        assert!(system_owned(Some(
+            "/System/Library/CoreServices/UserNotificationCenter.app"
+        )));
+        assert!(!system_owned(Some("/Applications/WeChat.app")));
+        // An app an agent may start with open -a, not a dialog.
+        assert!(!system_owned(Some("/System/Applications/Calculator.app")));
+        assert!(!system_owned(None));
+        let note = system_window_note(5, "Problem Reporter");
+        assert!(note.contains("request_help") && note.contains("Window 5"));
+    }
+
+    #[test]
+    fn a_placed_window_rises_above_its_own_apps_windows_on_the_display() {
+        // The main window 1 in front of the child 2, both of pid 7; another
+        // app's window 9 in front of both.
+        let order = [(9, 8), (1, 7), (2, 7)];
+        assert_eq!(raise_step(&order, 2, 7, None), RaiseStep::Raise);
+        assert_eq!(raise_step(&order, 2, 7, Some(8)), RaiseStep::Raise);
+        // In front of its app's windows already: another app's window
+        // above it is not its sibling.
+        assert_eq!(raise_step(&order, 1, 7, None), RaiseStep::Front);
+        // Not on the display: on the user's screen, never raised.
+        assert_eq!(raise_step(&order, 3, 7, None), RaiseStep::NotOnDisplay);
+        assert_eq!(raise_step(&[], 3, 7, None), RaiseStep::NotOnDisplay);
+        // The user is in that app: their key window stays theirs.
+        assert_eq!(raise_step(&order, 2, 7, Some(7)), RaiseStep::UserFront);
+        // Alone on the display.
+        assert_eq!(raise_step(&[(2, 7)], 2, 7, Some(7)), RaiseStep::Front);
+    }
 
     #[test]
     fn a_frame_write_is_judged_by_the_frame_after_it() {

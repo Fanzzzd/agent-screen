@@ -336,6 +336,12 @@ pub fn login_app() -> Result<PathBuf> {
     swift_app("login", "Login")
 }
 
+/// tools/childwindow.swift as an app: a window whose click opens a second
+/// window on the main screen, `CHILD_DELAY_MS` later.
+pub fn child_window_app() -> Result<PathBuf> {
+    swift_app("childwindow", "ChildWindow")
+}
+
 /// tools/latewindow.swift as an app: a loading window, then a main window
 /// on the main screen seconds later.
 pub fn late_window_app() -> Result<PathBuf> {

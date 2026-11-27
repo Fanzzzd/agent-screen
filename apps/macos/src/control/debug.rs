@@ -365,7 +365,7 @@ pub(super) async fn handle(
                     "debugAutonomy requires the isolated e2e instance",
                 )));
             }
-            Ok(debug_autonomy(core, cx))
+            Ok(debug_autonomy(core, p, cx))
         }
         // The e2e instance only: a release build with debug methods on the
         // default instance can't fake the user's idle time.
@@ -809,7 +809,18 @@ fn debug_card(cx: &mut AsyncApp) -> Result<Value, ControlError> {
 /// The Autonomy Mode as it is: the setting, whether the Stop chord is
 /// registered, the Kept Windows, the Protected Apps resolved and the
 /// clients' apps, and the monitor's tracker.
-fn debug_autonomy(core: &Entity<Core>, cx: &mut AsyncApp) -> Value {
+fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncApp) -> Value {
+    // What a mode's grant waits on when Agent Screen can't open one:
+    // `holdFails` makes the armed hold fail to start, `observerDown` makes
+    // the input observer read as not running. Neither sends input.
+    if let Some(on) = p.bool("holdFails") {
+        crate::mac::armed_hold::debug_fail(on);
+    }
+    if let Some(on) = p.bool("observerDown") {
+        crate::mac::real_input::debug_down(on);
+    }
+    // Nothing drives the queue here: a grant must open by the shell's own
+    // next look once the switch clears.
     let mut reply = core.read_with(cx, |c, _| {
         let a = &c.autonomy;
         let mut reply = a.json();
@@ -831,6 +842,11 @@ fn debug_autonomy(core: &Entity<Core>, cx: &mut AsyncApp) -> Value {
             })),
         });
         reply["grant"] = json!(c.input_queue.queue.mode_grant().map(|m| m.as_str()));
+        reply["waitingOn"] = json!(c.input_queue.waiting_on.map(|w| w.waiting_on()));
+        reply["debug"] = json!({
+            "holdFails": armed_hold::debug_failing(),
+            "observerDown": crate::mac::real_input::debug_is_down(),
+        });
         reply
     });
     // The menu bar icon's menu, as it would open now.

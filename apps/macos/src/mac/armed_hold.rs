@@ -20,7 +20,7 @@ use objc2_core_graphics::{
     CGEventTapProxy, CGEventType,
 };
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -77,6 +77,18 @@ unsafe impl Send for Tap {}
 unsafe impl Sync for Tap {}
 static TAP: OnceLock<Option<Tap>> = OnceLock::new();
 
+/// `debugAutonomy holdFails`, the e2e instance only: `start` fails as if
+/// the tap couldn't be made.
+static DEBUG_FAIL: AtomicBool = AtomicBool::new(false);
+
+pub fn debug_fail(on: bool) {
+    DEBUG_FAIL.store(on, Ordering::Relaxed);
+}
+
+pub fn debug_failing() -> bool {
+    DEBUG_FAIL.load(Ordering::Relaxed)
+}
+
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -85,6 +97,9 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 /// installed: a mode then opens no grant, as nothing would hold the
 /// user's keys.
 pub fn start(mode: Mode) -> bool {
+    if DEBUG_FAIL.load(Ordering::Relaxed) {
+        return false;
+    }
     let Some(tap) = TAP.get_or_init(install).as_ref() else {
         return false;
     };

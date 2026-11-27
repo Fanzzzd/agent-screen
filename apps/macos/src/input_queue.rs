@@ -78,10 +78,10 @@ pub struct InputQueue {
     /// How long a front request waits before its display's card says so:
     /// `WAITING_LINE_MS`, shorter in scripts (`debugFrontWait`).
     line_ms: u64,
-    /// In Auto or YOLO, what a request waiting for the mode waits on, as
-    /// `waitingOn` (`autonomy::Busy::waiting_on`), from the last look at
-    /// the hands.
-    pub waiting_on: Option<&'static str>,
+    /// In Auto or YOLO, what the last look found for the requests that
+    /// wait for the mode (`autonomy::mode_waiting_on`); none before the
+    /// first look.
+    pub waiting_on: Option<agent_screen_model::autonomy::ModeWait>,
     /// Displays `debugShow hands-wait` shows the hands line on.
     pub hands_preview: BTreeSet<DisplayId>,
 }
@@ -1045,9 +1045,12 @@ impl InputQueue {
                     "elapsedSeconds": seconds(request.times.elapsed_ms(self.now())),
                     "timing": self.timing(request.id, &request.times),
                     "waitingOn": match state {
-                        "queued" if self.mode_waits(request.id) => {
-                            Some(self.waiting_on.unwrap_or("userActive"))
-                        }
+                        "queued" if self.mode_waits(request.id) => Some(
+                            agent_screen_model::autonomy::mode_waiting_on(
+                                request.attached,
+                                self.waiting_on,
+                            ),
+                        ),
                         "queued" if self.asks(request.id) => Some("approval"),
                         "approved" => Some("turn"),
                         _ => None,
@@ -1066,7 +1069,7 @@ impl InputQueue {
             "elapsedSeconds": self.elapsed_seconds(),
             "waiting": self.queue.waiting().count(),
             "requests": requests,
-            "note": "Only completed means the action ran: with the user's pointer, or for waiting_for_app through the background route once the user's window of that app no longer had focus. waiting_for_app waits for that, for up to 10 minutes from its ask, and keeps its result for wait. approved means allowed and waiting its turn; a request made with input_queue's request action is then answered: retry the drag or click with real_input while the approval lasts. elapsedSeconds at the top is how long the current approval has lasted, null with none; a request's elapsedSeconds runs from your ask to its end, or to now. timing gives when it was asked, allowed, started and ended, in milliseconds since 1970: approvalMs is the user's time, turnMs the wait for its turn, runMs the run with the user's pointer.",
+            "note": "Only completed means the action ran: with the user's pointer, or for waiting_for_app through the background route once the user's window of that app no longer had focus. waiting_for_app waits for that, for up to 10 minutes from its ask, and keeps its result for wait. approved means allowed and waiting its turn; a request made with input_queue's request action is then answered: retry the drag or click with real_input while the approval lasts. elapsedSeconds at the top is how long the current approval has lasted, null with none; a request's elapsedSeconds runs from your ask to its end, or to now. timing gives when it was asked, allowed, started and ended, in milliseconds since 1970: approvalMs is the user's time, turnMs the wait for its turn, runMs the run with the user's pointer. In Auto or YOLO, waitingOn of a queued request says what keeps the mode from running it: userActive, composing, secureInput, systemPrompt or locked from the last look at the user's hands; observerUnavailable, armedHoldUnavailable or inputBusy while Agent Screen can't open a grant yet, and it looks again by itself; pending before the first look; detached when no call waits on it, so nothing runs it until you call input_queue wait or retry the same action.",
         })
     }
 }
@@ -1107,6 +1110,15 @@ mod tests {
         assert!(input.asks(id));
         assert!(!input.mode_waits(id));
         assert!(!input.mode_wanted());
+        assert_eq!(
+            input.status(&owner, Some(id), false)["requests"][0]["waitingOn"],
+            "approval"
+        );
+        // A look left from Auto or YOLO doesn't outlive the switch to
+        // Ask: the request asks for approval.
+        input.waiting_on = Some(agent_screen_model::autonomy::ModeWait::Hands(
+            agent_screen_model::autonomy::Busy::Active,
+        ));
         assert_eq!(
             input.status(&owner, Some(id), false)["requests"][0]["waitingOn"],
             "approval"

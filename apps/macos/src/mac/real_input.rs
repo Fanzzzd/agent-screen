@@ -86,7 +86,19 @@ pub fn arm(on: bool) {
 }
 
 pub fn watching() -> bool {
-    WATCHING.load(Ordering::SeqCst)
+    WATCHING.load(Ordering::SeqCst) && !DEBUG_DOWN.load(Ordering::SeqCst)
+}
+
+/// `debugAutonomy observerDown`, the e2e instance only: the observer reads
+/// as not running, and recovery leaves it so until the switch clears.
+static DEBUG_DOWN: AtomicBool = AtomicBool::new(false);
+
+pub fn debug_down(on: bool) {
+    DEBUG_DOWN.store(on, Ordering::SeqCst);
+}
+
+pub fn debug_is_down() -> bool {
+    DEBUG_DOWN.load(Ordering::SeqCst)
 }
 
 pub fn armed() -> bool {
@@ -144,7 +156,7 @@ pub fn observer_enabled() -> bool {
 /// releasing its inputs. Runs off the main thread so WindowServer event-tap
 /// IPC never stalls the UI thread. This restores observation, never permission.
 pub fn recover_observer() {
-    if watching() {
+    if watching() || debug_is_down() {
         return;
     }
     let has_tap = TAP.lock().unwrap_or_else(|e| e.into_inner()).is_some();

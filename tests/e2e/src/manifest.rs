@@ -338,6 +338,7 @@ pub const SCRIPTS: &[Script] = &[
     script("perf", &[Performance], Full, Agent, 6).manual(MEASURES),
     script("placebrowser", &[Windows, Browser], Full, Agent, 1),
     script("placeheld", &[Windows], Full, Agent, 2),
+    script("placefront", &[Windows, WindowAccess], Full, Hook, 2),
     script("placesize", &[Windows], Core, Agent, 1),
     script("onboarding", &[Settings], Full, Hook, 0).hands_off().env(&[("E2E_NOW", "1")]),
     script("pointer", &[Viewer], Full, Hook, 2)

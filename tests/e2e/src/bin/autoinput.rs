@@ -5,7 +5,14 @@
 //! - At rest, a `real_input` click on the HIDClick fixture runs with no
 //!   card: the Red Glow goes armed, live, off; `openedBy` is `mode`; the
 //!   pointer and the stand-in front app (keyholder) are back after.
-//! - With the hands busy the request waits, `waitingOn` `userActive`.
+//! - With the hands busy the request waits, `waitingOn` `userActive`. Once
+//!   no call waits on it, it says `detached`, never `userActive`, with the
+//!   hands at rest too, and no grant opens for it (#342).
+//! - With the armed hold failing (`debugAutonomy holdFails`) or the input
+//!   observer down (`observerDown`), a request at rest says why
+//!   (`armedHoldUnavailable`, `observerUnavailable`) and no grant opens;
+//!   once the blocker clears the grant opens by itself and the waiting
+//!   click runs, with no new call (#342).
 //! - A key the user presses during a mode's loan, posted untagged, ends the
 //!   loan (a long drag); the armed hold delivers it to the stand-in's field, `interrupted`
 //!   is set, and the next grant waits.
@@ -58,6 +65,10 @@ fn main() -> ExitCode {
             let id = made["displayId"].clone();
             let result = test(&control, &id, &mut pids);
             let _ = control.call("debugActivity", json!({ "clear": true }));
+            let _ = control.call(
+                "debugAutonomy",
+                json!({ "holdFails": false, "observerDown": false }),
+            );
             let _ = control.call("debugShow", json!({ "surface": "autonomy-ask" }));
             let _ = control.call(
                 "inputQueue",
@@ -234,6 +245,24 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
         request["waitingOn"] == "userActive" && queue["grantActive"] == false,
         queue.to_string(),
     );
+    // A wait that gives up leaves the request detached: nothing drives it,
+    // and with the hands at rest it still never says userActive (#342).
+    control.call(
+        "inputQueue",
+        json!({ "sessionKey": KEY, "displayId": id, "action": "wait",
+                "requestId": request["requestId"], "timeout": 0.3 }),
+    )?;
+    activity(json!({ "idleMs": 9000 }))?;
+    sleep_ms(1200);
+    let queue = status()?;
+    let detached = &queue["requests"][0];
+    check(
+        "detached, with the hands at rest, the request says detached, not userActive, and no grant opens",
+        detached["waitingOn"] == "detached"
+            && queue["grantActive"] == false
+            && seen(&title()?, "real") == 1,
+        queue.to_string(),
+    );
     withdraw(&request["requestId"])?;
     let reply = call.wait();
     check(
@@ -241,6 +270,40 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
         reply.is_err() && seen(&title()?, "real") == 1,
         format!("{reply:?}"),
     );
+
+    // What keeps the mode from opening a grant is named, and once it
+    // clears the grant opens by itself: the waiting click runs (#342).
+    let mut real = 1;
+    for (switch, reason) in [
+        ("holdFails", "armedHoldUnavailable"),
+        ("observerDown", "observerUnavailable"),
+    ] {
+        sleep_ms(1500);
+        control.call("debugAutonomy", json!({ switch: true }))?;
+        let call = control.begin(
+            "click",
+            json!({ "sessionKey": KEY, "displayId": id, "x": middle.0, "y": middle.1,
+                    "button": "left", "count": 1, "realInput": true }),
+        )?;
+        sleep_ms(1500);
+        let queue = status()?;
+        check(
+            &format!("with {switch}, the request at rest says {reason} and no grant opens"),
+            queue["requests"][0]["waitingOn"] == reason
+                && queue["grantActive"] == false
+                && seen(&title()?, "real") == real,
+            queue.to_string(),
+        );
+        control.call("debugAutonomy", json!({ switch: false }))?;
+        let reply = call.wait();
+        real += 1;
+        check(
+            &format!("{switch} cleared, the grant opens by itself and the click runs"),
+            reply.as_ref().is_ok_and(|r| r["route"] == "real_input")
+                && seen(&title()?, "real") == real,
+            format!("{reply:?}"),
+        );
+    }
 
     // The user's key during a mode's loan: a long drag, and a key as it
     // goes out.
