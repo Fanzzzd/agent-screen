@@ -365,7 +365,7 @@ pub(super) async fn handle(
                     "debugAutonomy requires the isolated e2e instance",
                 )));
             }
-            Ok(debug_autonomy(core, cx))
+            Ok(debug_autonomy(core, p, cx))
         }
         // The e2e instance only: a release build with debug methods on the
         // default instance can't fake the user's idle time.
@@ -809,7 +809,54 @@ fn debug_card(cx: &mut AsyncApp) -> Result<Value, ControlError> {
 /// The Autonomy Mode as it is: the setting, whether the Stop chord is
 /// registered, the Kept Windows, the Protected Apps resolved and the
 /// clients' apps, and the monitor's tracker.
-fn debug_autonomy(core: &Entity<Core>, cx: &mut AsyncApp) -> Value {
+fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncApp) -> Value {
+    // What a mode's grant waits on when Agent Screen can't open one:
+    // `holdFails` makes the armed hold fail to start, `observerDown` makes
+    // the input observer read as not running. None of these sends input.
+    if let Some(on) = p.bool("holdFails") {
+        crate::mac::armed_hold::debug_fail(on);
+    }
+    if let Some(on) = p.bool("observerDown") {
+        crate::mac::real_input::debug_down(on);
+    }
+    // The once-a-second tick doesn't drive the mode's attempts: only its
+    // own re-look does.
+    if let Some(on) = p.bool("tickOff") {
+        crate::ui::shell::DEBUG_TICK_OFF.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+    // A user key for the armed hold, posted nowhere: only while the hold
+    // is armed for a grant the mode opened and the expected request runs
+    // in it. All of that is read on the main thread, where a grant ends,
+    // so it still holds as the key goes in.
+    let injected = p.int("injectKey").map(|keycode| {
+        let expected = p.int("requestId").and_then(|r| u64::try_from(r).ok());
+        let refused = core.read_with(cx, |c, _| {
+            let queue = &c.input_queue.queue;
+            if queue.mode_grant().is_none() {
+                return Some("no grant the mode opened");
+            }
+            let running = queue.active().filter(|r| {
+                r.status == agent_screen_model::input_queue::Status::Running
+                    && Some(r.id) == expected
+            });
+            if running.is_none() {
+                return Some("the expected request isn't running");
+            }
+            if !crate::mac::armed_hold::armed() {
+                return Some("no armed hold");
+            }
+            None
+        });
+        match refused {
+            Some(why) => json!({ "kept": false, "refused": why }),
+            None => {
+                let kept = u16::try_from(keycode).is_ok_and(crate::mac::armed_hold::debug_key);
+                json!({ "kept": kept, "refused": (!kept).then_some("the hold didn't keep it") })
+            }
+        }
+    });
+    // Nothing drives the queue here: a grant must open by the shell's own
+    // next look once the switch clears.
     let mut reply = core.read_with(cx, |c, _| {
         let a = &c.autonomy;
         let mut reply = a.json();
@@ -831,23 +878,35 @@ fn debug_autonomy(core: &Entity<Core>, cx: &mut AsyncApp) -> Value {
             })),
         });
         reply["grant"] = json!(c.input_queue.queue.mode_grant().map(|m| m.as_str()));
+        reply["waitingOn"] = json!(c.input_queue.waiting_on.map(|w| w.waiting_on()));
+        if let Some(injected) = &injected {
+            reply["injected"] = injected.clone();
+        }
+        reply["debug"] = json!({
+            "holdFails": armed_hold::debug_failing(),
+            "observerDown": crate::mac::real_input::debug_is_down(),
+            "tickOff": crate::ui::shell::DEBUG_TICK_OFF.load(std::sync::atomic::Ordering::Relaxed),
+        });
         reply
     });
     // The menu bar icon's menu, as it would open now.
     if let Some(shell) = crate::ui::shell::current() {
         let menu = shell.update(cx, |shell, cx| {
             let items = shell.autonomy_items(cx);
-            json!({
+            let menu = json!({
                 "stop": items.stop,
                 "title": items.title,
                 "modes": items.modes.iter().map(|(mode, title, checked)| json!({
                     "mode": mode.as_str(), "title": title, "checked": checked,
                 })).collect::<Vec<_>>(),
                 "ended": items.ended,
-            })
+            });
+            (menu, shell.saved_front())
         });
-        if let Ok(menu) = menu {
+        // The front app the open grant puts back as it ends.
+        if let Ok((menu, saved_front)) = menu {
             reply["menu"] = menu;
+            reply["savedFront"] = json!(saved_front);
         }
     }
     reply

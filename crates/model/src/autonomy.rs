@@ -317,6 +317,151 @@ impl Busy {
     }
 }
 
+/// What, other than the hands, keeps a mode from opening the Input Grant
+/// for a request that waits for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blocker {
+    /// The observer that sees the user's touch isn't running: no glow, no
+    /// real input.
+    Observer,
+    /// A loan, a restoration or a Keyboard Borrow has the pointer or the
+    /// keyboard now.
+    Busy,
+    /// The armed hold, which keeps the user's keys during a mode's grant,
+    /// could not start.
+    ArmedHold,
+    /// The Red Glow didn't show for a grant the mode opened, which then
+    /// ended.
+    Glow,
+}
+
+impl Blocker {
+    /// `input_queue status`'s `waitingOn`.
+    pub fn waiting_on(self) -> &'static str {
+        match self {
+            Blocker::Observer => "observerUnavailable",
+            Blocker::Busy => "inputBusy",
+            Blocker::ArmedHold => "armedHoldUnavailable",
+            Blocker::Glow => "glowUnavailable",
+        }
+    }
+
+    /// How long until the next look. An armed hold or a glow that failed
+    /// is not tried again at the monitor's fast pace.
+    pub fn retry_ms(self) -> u64 {
+        match self {
+            Blocker::ArmedHold | Blocker::Glow => ARMED_HOLD_RETRY_MS,
+            Blocker::Observer | Blocker::Busy => crate::user_activity::WAITING_SAMPLE_MS,
+        }
+    }
+}
+
+/// The next look after an armed hold failed to start.
+pub const ARMED_HOLD_RETRY_MS: u64 = 1000;
+const _: () = assert!(ARMED_HOLD_RETRY_MS > crate::user_activity::WAITING_SAMPLE_MS);
+
+/// When the mode may try to open a grant again after a blocker: neither
+/// its own re-look nor the queue's other drives, such as the
+/// once-a-second tick or a loan's end, start an attempt sooner. Times are
+/// the caller's clock, in ms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Retry {
+    not_before_ms: Option<u64>,
+}
+
+impl Retry {
+    /// How long until an attempt may start; 0 when it may now.
+    pub fn wait_ms(&self, now_ms: u64) -> u64 {
+        self.not_before_ms.map_or(0, |at| at.saturating_sub(now_ms))
+    }
+
+    /// `blocker` stopped an attempt at `now_ms`: the next waits its retry
+    /// time, which this returns.
+    pub fn blocked(&mut self, blocker: Blocker, now_ms: u64) -> u64 {
+        let wait = blocker.retry_ms();
+        self.not_before_ms = Some(now_ms + wait);
+        wait
+    }
+
+    /// A grant opened, or nothing waits for the mode.
+    pub fn clear(&mut self) {
+        self.not_before_ms = None;
+    }
+}
+
+/// What the last look found for the requests that wait for the mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModeWait {
+    /// The hands are not free.
+    Hands(Busy),
+    Blocked(Blocker),
+}
+
+impl ModeWait {
+    pub fn waiting_on(self) -> &'static str {
+        match self {
+            ModeWait::Hands(busy) => busy.waiting_on(),
+            ModeWait::Blocked(blocker) => blocker.waiting_on(),
+        }
+    }
+}
+
+/// `waitingOn` of a queued request that waits for the mode, from whether a
+/// call waits on it (`attached`) and the last look. Only a look reports
+/// the user's hands: a request no call waits on is driven by nothing until
+/// the caller waits or retries, and one no look has reached yet is
+/// pending.
+pub fn mode_waiting_on(attached: bool, last: Option<ModeWait>) -> &'static str {
+    match (attached, last) {
+        (false, _) => "detached",
+        (true, None) => "pending",
+        (true, Some(wait)) => wait.waiting_on(),
+    }
+}
+
+/// What keeps the mode's look from starting, as the shell finds it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Blockers {
+    /// A look is already under way.
+    pub looking: bool,
+    pub loan_running: bool,
+    pub restoring: bool,
+    /// A Keyboard Borrow has the keyboard.
+    pub borrowing: bool,
+    /// The input observer runs.
+    pub watching: bool,
+}
+
+/// What a mode's attempt to open the Input Grant does now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenStep {
+    /// Nothing waits for the mode, or the mode is Ask: no reason, no
+    /// next look.
+    Idle,
+    /// A look under way reports and schedules what follows.
+    Looking,
+    /// Report the blocker and look again after `Blocker::retry_ms`.
+    Blocked(Blocker),
+    /// Read the hands and decide.
+    Look,
+}
+
+/// `wanted`: a request a call waits on waits for the mode. A grant is never
+/// opened without the observer, so its absence blocks first.
+pub fn open_step(mode: Mode, wanted: bool, blockers: Blockers) -> OpenStep {
+    if !mode.acts() || !wanted {
+        OpenStep::Idle
+    } else if blockers.looking {
+        OpenStep::Looking
+    } else if !blockers.watching {
+        OpenStep::Blocked(Blocker::Observer)
+    } else if blockers.loan_running || blockers.restoring || blockers.borrowing {
+        OpenStep::Blocked(Blocker::Busy)
+    } else {
+        OpenStep::Look
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     /// Today's behavior for this crossing: the card, the button, the rule.
@@ -391,6 +536,30 @@ pub fn replay_confirmed(
     front_now == Some(front) && window.is_none_or(|w| focused_now == Some(w))
 }
 
+/// How a mode's grant ends, for what its armed hold kept (#342).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantClose {
+    /// A loan ran: put the pointer and front app back, then send the
+    /// held events if the saved front is in front again.
+    Restore,
+    /// No loan ran, so nothing moved: restore nothing, but send the held
+    /// events only if the saved front is still in front, as focus may
+    /// have moved meanwhile.
+    Verify,
+    /// No saved front to check against: the held events are dropped.
+    Drop,
+}
+
+/// `saved_front`: the front app saved as the grant opened; `restore`:
+/// the grant's end puts it back, which only a loan that ran asks for.
+pub fn grant_close(saved_front: Option<i32>, restore: bool) -> GrantClose {
+    match (saved_front, restore) {
+        (None, _) => GrantClose::Drop,
+        (Some(_), true) => GrantClose::Restore,
+        (Some(_), false) => GrantClose::Verify,
+    }
+}
+
 /// `kVK_ANSI_Period`.
 pub const PERIOD_KEYCODE: u16 = 47;
 /// `CGEventFlags`' device-independent modifier bits.
@@ -444,6 +613,21 @@ impl Kept {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_keys_go_out_only_to_the_saved_front_even_with_no_loan() {
+        // A loan ran: the front comes back, then is checked.
+        assert_eq!(grant_close(Some(7), true), GrantClose::Restore);
+        // The grant ended before its first loan: nothing to put back, but
+        // the keys held meanwhile go only to the saved front.
+        assert_eq!(grant_close(Some(7), false), GrantClose::Verify);
+        assert!(replay_confirmed(7, Some(3), Some(7), Some(3)));
+        assert!(!replay_confirmed(7, Some(3), Some(9), Some(3)));
+        assert!(!replay_confirmed(7, Some(3), Some(7), Some(4)));
+        // No front saved: nothing to check the keys against.
+        assert_eq!(grant_close(None, false), GrantClose::Drop);
+        assert_eq!(grant_close(None, true), GrantClose::Drop);
+    }
     use crate::user_activity::{HOLD_GAP_MS, REST_MS, Sample, Tracker};
 
     const ALL: [Crossing; 6] = [
@@ -970,5 +1154,167 @@ mod tests {
         // No saved window: the front decides.
         assert!(replay_confirmed(7, None, Some(7), None));
         assert!(!replay_confirmed(7, None, Some(9), None));
+    }
+
+    /// Issue #342: a detached request reported `userActive` with the hands
+    /// at rest. Only a look names the hands.
+    #[test]
+    fn waiting_on_reports_what_the_last_look_found_and_never_guesses_the_hands() {
+        for busy in [
+            Busy::Active,
+            Busy::ButtonHeld,
+            Busy::Composing,
+            Busy::SecureInput,
+            Busy::SystemPrompt,
+            Busy::Locked,
+            Busy::HoldGap,
+        ] {
+            assert_eq!(
+                mode_waiting_on(true, Some(ModeWait::Hands(busy))),
+                busy.waiting_on()
+            );
+        }
+        // A call that gave up: nothing drives the request, whatever the
+        // last look said, in Auto and in YOLO alike (the rule takes no
+        // mode).
+        for last in [
+            None,
+            Some(ModeWait::Hands(Busy::Active)),
+            Some(ModeWait::Blocked(Blocker::ArmedHold)),
+        ] {
+            assert_eq!(mode_waiting_on(false, last), "detached");
+        }
+        // Before the first look.
+        assert_eq!(mode_waiting_on(true, None), "pending");
+        assert_eq!(
+            mode_waiting_on(true, Some(ModeWait::Blocked(Blocker::Observer))),
+            "observerUnavailable"
+        );
+    }
+
+    /// #342: with the armed hold failing, the once-a-second tick and the
+    /// mode's own re-look both drive the queue; attempts still come no
+    /// faster than the hold's retry time.
+    #[test]
+    fn a_failing_armed_hold_is_tried_at_most_once_a_second_whatever_drives() {
+        let mut retry = Retry::default();
+        let mut attempts = Vec::new();
+        let mut relook_at = None;
+        // Drives every 50 ms of a 5 s wait: the tick each 1000 ms, the
+        // re-look when its time comes, and stray drives (a loan ending
+        // elsewhere, a status call) at 50 ms steps.
+        for now in (0..5000).step_by(50) {
+            let tick = now % 1000 == 0;
+            let relook = relook_at == Some(now);
+            if !(tick || relook || now % 150 == 0) {
+                continue;
+            }
+            let wait = retry.wait_ms(now);
+            if wait > 0 {
+                relook_at = Some(now + wait);
+                continue;
+            }
+            attempts.push(now);
+            relook_at = Some(now + retry.blocked(Blocker::ArmedHold, now));
+        }
+        assert_eq!(attempts, [0, 1000, 2000, 3000, 4000]);
+        assert!(
+            attempts
+                .windows(2)
+                .all(|w| w[1] - w[0] >= ARMED_HOLD_RETRY_MS)
+        );
+        // Without the deadline the same drives would have tried far more
+        // often.
+        assert!((0..5000).step_by(50).filter(|n| n % 150 == 0).count() > 30);
+        // An observer that's down is looked at again at the fast pace.
+        let mut retry = Retry::default();
+        assert_eq!(retry.blocked(Blocker::Observer, 100), WAITING_SAMPLE);
+        assert_eq!(retry.wait_ms(100 + WAITING_SAMPLE), 0);
+        assert_eq!(retry.wait_ms(150), WAITING_SAMPLE - 50);
+        retry.clear();
+        assert_eq!(retry.wait_ms(150), 0);
+        assert_eq!(Blocker::Glow.retry_ms(), ARMED_HOLD_RETRY_MS);
+        assert_eq!(Blocker::Glow.waiting_on(), "glowUnavailable");
+    }
+
+    const WAITING_SAMPLE: u64 = crate::user_activity::WAITING_SAMPLE_MS;
+
+    #[test]
+    fn a_blocked_mode_reports_why_and_looks_again() {
+        let free = Blockers {
+            watching: true,
+            ..Blockers::default()
+        };
+        for mode in [Mode::Auto, Mode::Yolo] {
+            assert_eq!(open_step(mode, true, free), OpenStep::Look);
+            let cases = [
+                (
+                    Blockers {
+                        watching: false,
+                        ..free
+                    },
+                    Blocker::Observer,
+                ),
+                (
+                    Blockers {
+                        loan_running: true,
+                        ..free
+                    },
+                    Blocker::Busy,
+                ),
+                (
+                    Blockers {
+                        restoring: true,
+                        ..free
+                    },
+                    Blocker::Busy,
+                ),
+                (
+                    Blockers {
+                        borrowing: true,
+                        ..free
+                    },
+                    Blocker::Busy,
+                ),
+                // No observer outranks the rest: never a grant without it.
+                (
+                    Blockers {
+                        watching: false,
+                        loan_running: true,
+                        ..free
+                    },
+                    Blocker::Observer,
+                ),
+            ];
+            for (blockers, blocker) in cases {
+                assert_eq!(
+                    open_step(mode, true, blockers),
+                    OpenStep::Blocked(blocker),
+                    "{blockers:?}"
+                );
+                assert!(blocker.retry_ms() > 0);
+            }
+            // A look under way schedules its own next look.
+            let looking = Blockers {
+                looking: true,
+                watching: false,
+                ..free
+            };
+            assert_eq!(open_step(mode, true, looking), OpenStep::Looking);
+            // Nothing waits: no reason, no next look.
+            assert_eq!(open_step(mode, false, Blockers::default()), OpenStep::Idle);
+        }
+        // Ask never opens a grant, blocked or not.
+        assert_eq!(open_step(Mode::Ask, true, free), OpenStep::Idle);
+        assert_eq!(
+            open_step(Mode::Ask, true, Blockers::default()),
+            OpenStep::Idle
+        );
+        // A failed armed hold backs off; the rest follow the fast sample.
+        assert_eq!(Blocker::ArmedHold.retry_ms(), ARMED_HOLD_RETRY_MS);
+        assert_eq!(
+            Blocker::Observer.retry_ms(),
+            crate::user_activity::WAITING_SAMPLE_MS
+        );
     }
 }

@@ -403,9 +403,145 @@ pub fn frame_write(before: Rect, asked: Rect, after: Rect) -> FrameWrite {
     }
 }
 
+/// What `place_window` does about a window's stacking once it is placed
+/// (#342): a window the agent placed goes above its app's other windows on
+/// the Agent Display, as a click on it would put it, so the agent's next
+/// screenshot shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RaiseStep {
+    /// Its middle isn't on the display, or the window there is no longer
+    /// its app's: it may be on the user's screen, where nothing of the
+    /// agent's raises a window.
+    NotOnDisplay,
+    /// The user took it back meanwhile.
+    Returned,
+    /// It is the front-most of its app's windows there already.
+    Front,
+    /// Its app is the user's front app: a raise could make it the key
+    /// window and take the user's typing.
+    UserFront,
+    /// The user's front app can't be read: no raise, as it may be this
+    /// one.
+    FrontUnknown,
+    /// AXRaise it: that orders it front and activates nothing.
+    Raise,
+}
+
+/// `order`: the normal windows on the display, front to back, as (window
+/// id, pid). `window` of `pid` is the one placed; `user_front` the pid of
+/// the user's front app.
+pub fn raise_step(
+    order: &[(u32, i32)],
+    window: u32,
+    pid: i32,
+    user_front: Option<i32>,
+) -> RaiseStep {
+    if !order.iter().any(|&(w, p)| w == window && p == pid) {
+        RaiseStep::NotOnDisplay
+    } else if order.iter().find(|&&(_, p)| p == pid).map(|&(w, _)| w) == Some(window) {
+        RaiseStep::Front
+    } else if user_front.is_none() {
+        RaiseStep::FrontUnknown
+    } else if user_front == Some(pid) {
+        RaiseStep::UserFront
+    } else {
+        RaiseStep::Raise
+    }
+}
+
+/// The macOS processes that show dialogs on whichever screen they choose,
+/// an Agent Display included (#342): crash reports, permission and
+/// authorization prompts, file-opening warnings. Finder, Keychain Access
+/// and Apple's apps are ordinary apps an agent may use, and are not here.
+pub const DIALOG_HOSTS: &[&str] = &[
+    "com.apple.ProblemReporter",
+    "com.apple.DiagnosticsReporter",
+    "com.apple.UserNotificationCenter",
+    "com.apple.coreservices.uiagent",
+    "com.apple.SecurityAgent",
+    "com.apple.CoreLocationAgent",
+    "com.apple.IOUIAgent",
+    "com.apple.NetAuthAgent",
+    "com.apple.dock",
+];
+
+/// Process names of dialog hosts that may report no bundle id, as the
+/// issue's Problem Reporter showed as SpringBoard's.
+pub const DIALOG_HOST_NAMES: &[&str] = &["SpringBoard", "Problem Reporter", "SecurityAgent"];
+
+/// Whether a window on an Agent Display that no one placed there is a
+/// macOS system dialog, by its process's bundle id or, with none, its
+/// name. `list_windows` labels it so an agent doesn't click or place it
+/// for its task.
+pub fn system_dialog(bundle_id: Option<&str>, process: &str) -> bool {
+    match bundle_id {
+        Some(id) => DIALOG_HOSTS.contains(&id),
+        None => DIALOG_HOST_NAMES.contains(&process),
+    }
+}
+
+/// What `list_windows` says about such a window.
+pub fn system_window_note(window: u32, app: &str) -> String {
+    format!(
+        "Window {window} ({app}) is a macOS system window that opened on this display; it isn't part of your task. Don't click, close or place it. If it covers what you need, call request_help so the user can deal with it."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_macos_dialog_host_is_labelled_a_system_window() {
+        assert!(system_dialog(
+            Some("com.apple.ProblemReporter"),
+            "Problem Reporter"
+        ));
+        assert!(system_dialog(
+            Some("com.apple.UserNotificationCenter"),
+            "UserNotificationCenter"
+        ));
+        assert!(system_dialog(None, "SpringBoard"));
+        // Ordinary apps, under /System/Library or not.
+        assert!(!system_dialog(Some("com.apple.finder"), "Finder"));
+        assert!(!system_dialog(
+            Some("com.apple.keychainaccess"),
+            "Keychain Access"
+        ));
+        assert!(!system_dialog(Some("com.apple.calculator"), "Calculator"));
+        assert!(!system_dialog(Some("com.tencent.xinWeChat"), "WeChat"));
+        // A bundle id decides over a name that happens to match.
+        assert!(!system_dialog(
+            Some("com.example.springboard"),
+            "SpringBoard"
+        ));
+        assert!(!system_dialog(None, "Finder"));
+        let note = system_window_note(5, "Problem Reporter");
+        assert!(note.contains("request_help") && note.contains("Window 5"));
+    }
+
+    #[test]
+    fn a_placed_window_rises_above_its_own_apps_windows_on_the_display() {
+        // The main window 1 in front of the child 2, both of pid 7; another
+        // app's window 9 in front of both.
+        let order = [(9, 8), (1, 7), (2, 7)];
+        assert_eq!(raise_step(&order, 2, 7, Some(9)), RaiseStep::Raise);
+        assert_eq!(raise_step(&order, 2, 7, Some(8)), RaiseStep::Raise);
+        // In front of its app's windows already: another app's window
+        // above it is not its sibling.
+        assert_eq!(raise_step(&order, 1, 7, None), RaiseStep::Front);
+        // Not on the display: on the user's screen, never raised.
+        assert_eq!(raise_step(&order, 3, 7, None), RaiseStep::NotOnDisplay);
+        assert_eq!(raise_step(&[], 3, 7, None), RaiseStep::NotOnDisplay);
+        // The user is in that app: their key window stays theirs.
+        assert_eq!(raise_step(&order, 2, 7, Some(7)), RaiseStep::UserFront);
+        // Alone on the display.
+        assert_eq!(raise_step(&[(2, 7)], 2, 7, Some(7)), RaiseStep::Front);
+        // The front app can't be read: fail closed.
+        assert_eq!(raise_step(&order, 2, 7, None), RaiseStep::FrontUnknown);
+        // The window number now belongs to another app's window.
+        assert_eq!(raise_step(&order, 2, 6, Some(8)), RaiseStep::NotOnDisplay);
+    }
 
     #[test]
     fn a_frame_write_is_judged_by_the_frame_after_it() {

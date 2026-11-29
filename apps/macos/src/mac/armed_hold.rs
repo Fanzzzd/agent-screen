@@ -20,8 +20,8 @@ use objc2_core_graphics::{
     CGEventTapProxy, CGEventType,
 };
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Marks the user's events this module sends on: "ASAH".
@@ -75,7 +75,51 @@ struct Tap(CFRetained<CFMachPort>);
 // A mach port is a kernel object; enabling a tap works from any thread.
 unsafe impl Send for Tap {}
 unsafe impl Sync for Tap {}
-static TAP: OnceLock<Option<Tap>> = OnceLock::new();
+/// Made at the first hold that can make it: a refused tap is tried again
+/// at the next hold (#342).
+static TAP: crate::try_once::TryOnce<Tap> = crate::try_once::TryOnce::new();
+
+/// `debugAutonomy holdFails`, the e2e instance only: `start` fails as if
+/// the tap couldn't be made.
+static DEBUG_FAIL: AtomicBool = AtomicBool::new(false);
+
+pub fn debug_fail(on: bool) {
+    DEBUG_FAIL.store(on, Ordering::Relaxed);
+}
+
+pub fn debug_failing() -> bool {
+    DEBUG_FAIL.load(Ordering::Relaxed)
+}
+
+/// `debugAutonomy injectKey`, the e2e instance only: hand the armed hold a
+/// press and release of `keycode` as its tap would see the user's, with
+/// nothing posted to the system. True when the hold kept the press; a key
+/// it didn't keep goes nowhere.
+pub fn debug_key(keycode: u16) -> bool {
+    if !armed() {
+        return false;
+    }
+    let mut kept = false;
+    for (down, kind) in [(true, CGEventType::KeyDown), (false, CGEventType::KeyUp)] {
+        let Some(event) = CGEvent::new_keyboard_event(None, keycode, down) else {
+            return kept;
+        };
+        // SAFETY: `seen` reads the event and keeps a copy of what it holds;
+        // the proxy and context are unused.
+        let passed = unsafe {
+            seen(
+                std::ptr::null_mut(),
+                kind,
+                NonNull::from(&*event),
+                std::ptr::null_mut(),
+            )
+        };
+        if down {
+            kept = passed.is_null();
+        }
+    }
+    kept
+}
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -85,7 +129,10 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 /// installed: a mode then opens no grant, as nothing would hold the
 /// user's keys.
 pub fn start(mode: Mode) -> bool {
-    let Some(tap) = TAP.get_or_init(install).as_ref() else {
+    if DEBUG_FAIL.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some(tap) = TAP.get_or_try(install) else {
         return false;
     };
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -97,6 +144,18 @@ pub fn start(mode: Mode) -> bool {
         held: Vec::new(),
     };
     CGEvent::tap_enable(&tap.0, true);
+    // A tap macOS disabled, as after a timeout, may not come back on: then
+    // nothing holds the user's keys, and the mode opens no grant (#342).
+    if !CGEvent::tap_is_enabled(&tap.0) {
+        let mut s = state();
+        if matches!(*s, State::Armed { id: armed, .. } if armed == id) {
+            *s = State::Idle;
+        }
+        drop(s);
+        CGEvent::tap_enable(&tap.0, false);
+        log::warn!("armed hold: the tap didn't turn on; no grant");
+        return false;
+    }
     log::info!("armed hold: on ({})", mode.as_str());
     true
 }
@@ -147,7 +206,7 @@ pub fn finish(pointer: Option<(f64, f64)>, confirmed: bool) {
             // Another finish is draining: it lets go.
             State::Draining { .. } => return,
             State::Idle => {
-                if let Some(Some(tap)) = TAP.get() {
+                if let Some(tap) = TAP.get() {
                     CGEvent::tap_enable(&tap.0, false);
                 }
                 return;
@@ -177,7 +236,7 @@ pub fn finish(pointer: Option<(f64, f64)>, confirmed: bool) {
                 State::Draining { held } if !held.is_empty() => std::mem::take(held),
                 _ => {
                     *s = State::Idle;
-                    if let Some(Some(tap)) = TAP.get() {
+                    if let Some(tap) = TAP.get() {
                         CGEvent::tap_enable(&tap.0, false);
                     }
                     break;
@@ -286,42 +345,47 @@ fn install() -> Option<Tap> {
     ]
     .iter()
     .fold(0_u64, |mask, kind| mask | (1_u64 << kind.0));
-    let (ready, made) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("armed-hold".into())
-        .spawn(move || {
-            let tap = unsafe {
-                CGEvent::tap_create(
-                    CGEventTapLocation::HIDEventTap,
-                    CGEventTapPlacement::HeadInsertEventTap,
-                    CGEventTapOptions::Default,
-                    mask,
-                    Some(seen),
-                    std::ptr::null_mut(),
-                )
-            };
-            let Some(tap) = tap else {
-                let _ = ready.send(None);
-                return;
-            };
-            let (Some(source), Some(run_loop)) = (
-                CFMachPort::new_run_loop_source(None, Some(&tap), 0),
-                CFRunLoop::current(),
-            ) else {
-                let _ = ready.send(None);
-                return;
-            };
-            run_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
-            CGEvent::tap_enable(&tap, false);
-            let _ = ready.send(Some(Tap(tap)));
-            CFRunLoop::run();
-        });
-    if spawned.is_err() {
-        return None;
-    }
-    let tap = made.recv_timeout(Duration::from_secs(1)).ok().flatten();
-    if tap.is_none() {
-        log::warn!("armed hold: no tap; no mode opens a grant");
+    // One install at a time: one that answers after its caller gave up
+    // keeps its thread and run loop, and serves the next hold instead of a
+    // second tap thread starting beside it (#342).
+    static INSTALLING: crate::try_once::InFlight<Tap> = crate::try_once::InFlight::new();
+    let start = move |ready: crate::try_once::Report<Tap>| {
+        std::thread::Builder::new()
+            .name("armed-hold".into())
+            .spawn(move || {
+                let tap = unsafe {
+                    CGEvent::tap_create(
+                        CGEventTapLocation::HIDEventTap,
+                        CGEventTapPlacement::HeadInsertEventTap,
+                        CGEventTapOptions::Default,
+                        mask,
+                        Some(seen),
+                        std::ptr::null_mut(),
+                    )
+                };
+                let Some(tap) = tap else {
+                    ready.made(None);
+                    return;
+                };
+                let (Some(source), Some(run_loop)) = (
+                    CFMachPort::new_run_loop_source(None, Some(&tap), 0),
+                    CFRunLoop::current(),
+                ) else {
+                    ready.made(None);
+                    return;
+                };
+                run_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
+                CGEvent::tap_enable(&tap, false);
+                ready.made(Some(Tap(tap)));
+                CFRunLoop::run();
+            })
+            .is_ok()
+    };
+    let tap = INSTALLING.get(Duration::from_secs(1), start);
+    // Tried again at each hold: said once until one is made.
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if tap.is_none() && !SAID.swap(true, Ordering::Relaxed) {
+        log::warn!("armed hold: no tap; no mode opens a grant until one can be made");
     }
     tap
 }
@@ -357,7 +421,7 @@ unsafe extern "C-unwind" fn seen(
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
     ) {
         if armed()
-            && let Some(Some(tap)) = TAP.get()
+            && let Some(tap) = TAP.get()
         {
             CGEvent::tap_enable(&tap.0, true);
         }

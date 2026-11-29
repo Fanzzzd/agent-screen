@@ -86,7 +86,19 @@ pub fn arm(on: bool) {
 }
 
 pub fn watching() -> bool {
-    WATCHING.load(Ordering::SeqCst)
+    WATCHING.load(Ordering::SeqCst) && !DEBUG_DOWN.load(Ordering::SeqCst)
+}
+
+/// `debugAutonomy observerDown`, the e2e instance only: the observer reads
+/// as not running, and recovery leaves it so until the switch clears.
+static DEBUG_DOWN: AtomicBool = AtomicBool::new(false);
+
+pub fn debug_down(on: bool) {
+    DEBUG_DOWN.store(on, Ordering::SeqCst);
+}
+
+pub fn debug_is_down() -> bool {
+    DEBUG_DOWN.load(Ordering::SeqCst)
 }
 
 pub fn armed() -> bool {
@@ -144,14 +156,42 @@ pub fn observer_enabled() -> bool {
 /// releasing its inputs. Runs off the main thread so WindowServer event-tap
 /// IPC never stalls the UI thread. This restores observation, never permission.
 pub fn recover_observer() {
-    if watching() {
+    if watching() || debug_is_down() {
         return;
     }
     let has_tap = TAP.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-    if !has_tap {
+    // Before Accessibility a key tap makes macOS ask for Input Monitoring:
+    // the launch's guard holds here too (#342).
+    if !has_tap && !super::ax::is_trusted() {
         return;
     }
     if RECOVERING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // The first try made no tap, as before Accessibility was granted: make
+    // it now (#342). `watch` waits until it's registered or refused.
+    if !has_tap {
+        // At most every 5 s: each try spawns the tap's thread.
+        static TRIED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let mut tried = TRIED.lock().unwrap_or_else(|e| e.into_inner());
+        if tried.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5)) {
+            RECOVERING.store(false, Ordering::Release);
+            return;
+        }
+        *tried = Some(std::time::Instant::now());
+        drop(tried);
+        let spawned = thread::Builder::new()
+            .name("agent-screen-tap-install".into())
+            .spawn(|| {
+                watch();
+                if watching() {
+                    log::info!("input queue: input observer installed late");
+                }
+                RECOVERING.store(false, Ordering::Release);
+            });
+        if spawned.is_err() {
+            RECOVERING.store(false, Ordering::Release);
+        }
         return;
     }
     let _ = thread::Builder::new()
@@ -190,6 +230,9 @@ pub fn debug_observer_timeout() {
 pub fn user_event(kind: CGEventType) {
     user_buttons(kind);
     if ARMED.load(Ordering::SeqCst) && !TOUCHED.swap(true, Ordering::SeqCst) {
+        // Which input it was: a grant that ends "at the user's touch" says
+        // what touched it.
+        log::info!("input queue: the user's input ({}) ends the grant", kind.0);
         notify_user_took_input();
     }
 }
@@ -230,7 +273,19 @@ pub fn associate_mouse(connected: bool) -> bool {
 /// never wake the main UI thread and main-thread stalls never time out the
 /// tap. Waits until registration finishes so taps installed later still
 /// run ahead of this one. Failure to create the tap leaves execution disabled.
+/// The one installer of the input observer, at launch and when a later try
+/// recovers it: only once Accessibility is on, so macOS doesn't ask for
+/// Input Monitoring, and one install at a time, so two observers never run.
+/// Waits until the tap is registered or refused.
 pub fn watch() {
+    if !super::ax::is_trusted() {
+        return;
+    }
+    static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
+    if TAP.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return;
+    }
     unsafe extern "C-unwind" fn seen(
         _proxy: CGEventTapProxy,
         kind: CGEventType,
@@ -286,7 +341,10 @@ pub fn watch() {
                     std::ptr::null_mut(),
                 )
             }) else {
-                log::warn!("input queue: input observer unavailable; real input is disabled");
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    log::warn!("input queue: input observer unavailable; real input is disabled");
+                }
                 let _ = ready_tx.send(());
                 return;
             };
@@ -378,6 +436,21 @@ pub fn restore_by_mode(saved: Saved) -> bool {
     if before != Some(front) {
         std::thread::sleep(REPLAY_SETTLE);
     }
+    agent_screen_model::autonomy::replay_confirmed(
+        front,
+        saved.window,
+        super::app::frontmost_pid(),
+        saved.window.and(super::ax::focused_window_id(front)),
+    )
+}
+
+/// Whether `saved`'s front app and focused window are still in front, so
+/// what an armed hold kept may go out with nothing put back: the grant
+/// ended before any loan moved them (#342).
+pub fn still_front(saved: Saved) -> bool {
+    let Some(front) = saved.front else {
+        return false;
+    };
     agent_screen_model::autonomy::replay_confirmed(
         front,
         saved.window,

@@ -14,6 +14,9 @@
 //! Manual: it holds your keys for up to 3 s at a time and moves your
 //! pointer. Run it when you are away. Makes 1 display. Writes only the e2e
 //! instance's `autonomy-e2e.json`, and puts it back.
+//! With an input method current, as Pinyin, it selects a plain keyboard
+//! layout while it runs, so its keys aren't composed, and puts your input
+//! source back.
 
 use std::process::ExitCode;
 
@@ -47,6 +50,8 @@ fn main() -> ExitCode {
         let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
         let pointer = hid(&["where"])?;
         let front = probe(&["frontpid"])?;
+        // The keys it posts are typed as keys, not into an input method.
+        let source = agent_screen_tests::plain_keyboard();
         let mut pid = None;
         let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| {
             let control = Control::connect()?;
@@ -78,6 +83,7 @@ fn main() -> ExitCode {
         if probe(&["frontpid"]).unwrap_or_default() != front {
             let _ = probe(&["activate", front.trim()]);
         }
+        agent_screen_tests::restore_input_source(source);
         stop_test_app();
         put_back_autonomy(before);
         result

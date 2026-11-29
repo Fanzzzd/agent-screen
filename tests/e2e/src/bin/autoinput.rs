@@ -5,17 +5,36 @@
 //! - At rest, a `real_input` click on the HIDClick fixture runs with no
 //!   card: the Red Glow goes armed, live, off; `openedBy` is `mode`; the
 //!   pointer and the stand-in front app (keyholder) are back after.
-//! - With the hands busy the request waits, `waitingOn` `userActive`.
-//! - A key the user presses during a mode's loan, posted untagged, ends the
-//!   loan (a long drag); the armed hold delivers it to the stand-in's field, `interrupted`
-//!   is set, and the next grant waits.
+//! - With the hands busy the request waits, `waitingOn` `userActive`. A
+//!   second call's wait that times out leaves the click's own call
+//!   waiting; once that one times out too, with the hands still busy, it
+//!   says `detached`, never `userActive`, with the hands at rest too, and
+//!   no grant opens for it (#342).
+//! - With the armed hold failing (`debugAutonomy holdFails`) or the input
+//!   observer down (`observerDown`), a request at rest says why
+//!   (`armedHoldUnavailable`, `observerUnavailable`) and no grant opens;
+//!   once the blocker clears the grant opens by itself and the waiting
+//!   click runs, with no new call (#342). The housekeeping tick turns off
+//!   (`tickOff`) after the first attempt reports the blocker, so only the
+//!   mode's own retry can open it.
+//! - A key the user presses during a mode's loan, handed to the armed
+//!   hold's handler (`debugAutonomy injectKey`, posted nowhere), ends the
+//!   loan (a long drag); the armed hold delivers it to the stand-in's
+//!   field, `interrupted` is set, and the next grant waits. The key goes
+//!   in only with the stand-in in front at the drag's start, the drag
+//!   running under the mode's grant, the hold armed and the stand-in saved
+//!   as the front app to put back; otherwise the check is skipped, and
+//!   says so.
 //! - A Protected App's target opens the card in Auto.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e autoinput
 //!
 //! Makes 1 display. Moves your pointer and puts a small window in front on
-//! your screen for about a minute: keep your hands off the Mac. Writes only
+//! your screen for about three minutes: keep your hands off the Mac. Writes only
 //! the e2e instance's `autonomy-e2e.json`, and puts it back.
+//! With an input method current, as Pinyin, it selects a plain keyboard
+//! layout while it runs, so its keys aren't composed, and puts your input
+//! source back.
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,13 +60,15 @@ fn main() -> ExitCode {
     run(|| {
         allow_on_your_screen(
             "keyholder",
-            120_000,
+            240_000,
             "the stand-in for your front app, on your screen on purpose",
         );
         stop_test_app();
         let before = set_autonomy_file(&json!({ "mode": "ask", "protected": [GUARD_BUNDLE] }))?;
         let pointer = hid(&["where"])?;
         let front = probe(&["frontpid"])?;
+        // The keys it posts are typed as keys, not into an input method.
+        let source = agent_screen_tests::plain_keyboard();
         let mut pids = Vec::new();
         let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| {
             let control = Control::connect()?;
@@ -58,6 +79,10 @@ fn main() -> ExitCode {
             let id = made["displayId"].clone();
             let result = test(&control, &id, &mut pids);
             let _ = control.call("debugActivity", json!({ "clear": true }));
+            let _ = control.call(
+                "debugAutonomy",
+                json!({ "holdFails": false, "observerDown": false, "tickOff": false }),
+            );
             let _ = control.call("debugShow", json!({ "surface": "autonomy-ask" }));
             let _ = control.call(
                 "inputQueue",
@@ -78,6 +103,7 @@ fn main() -> ExitCode {
         if probe(&["frontpid"]).unwrap_or_default() != front {
             let _ = probe(&["activate", front.trim()]);
         }
+        agent_screen_tests::restore_input_source(source);
         stop_test_app();
         put_back_autonomy(before);
         result
@@ -130,6 +156,33 @@ fn frame(control: &Control, id: &Value, window: &Value) -> Result<Value> {
         .context("the fixture's window left the display")
 }
 
+/// The queued request in an `inputQueue status` reply.
+fn queued(queue: &Value) -> Value {
+    queue["requests"]
+        .as_array()
+        .and_then(|r| r.iter().find(|r| r["state"] == "queued"))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The request with this id in an `inputQueue status` reply.
+fn by_id(queue: &Value, request: &Value) -> Value {
+    queue["requests"]
+        .as_array()
+        .and_then(|r| r.iter().find(|r| r["requestId"] == *request))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Whether a process still runs.
+fn alive(pid: u32) -> bool {
+    std::process::Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 fn where_now() -> (f64, f64) {
     let at = hid(&["where"]).unwrap_or_default();
     let mut parts = at.split_whitespace().filter_map(|p| p.parse().ok());
@@ -159,7 +212,7 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
     };
 
     agent_screen_tests::countdown();
-    let holder = Holder::start(120)?;
+    let holder = Holder::start(240)?;
     sleep_ms(1500);
     holder.activate();
     sleep_ms(500);
@@ -228,26 +281,139 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
     )?;
     sleep_ms(1200);
     let queue = status()?;
-    let request = &queue["requests"][0];
+    let request = queued(&queue);
     check(
         "with the hands busy the request waits for them, with no grant",
         request["waitingOn"] == "userActive" && queue["grantActive"] == false,
         queue.to_string(),
     );
-    withdraw(&request["requestId"])?;
-    let reply = call.wait();
+    // A second call's wait that gives up leaves the click's own call
+    // waiting on it.
+    control.call(
+        "inputQueue",
+        json!({ "sessionKey": KEY, "displayId": id, "action": "wait",
+                "requestId": request["requestId"], "timeout": 0.3 }),
+    )?;
+    let queue = status()?;
     check(
-        "withdrawn, it sent nothing",
-        reply.is_err() && seen(&title()?, "real") == 1,
-        format!("{reply:?}"),
+        "a second call's timed-out wait leaves the click's call waiting",
+        by_id(&queue, &request["requestId"])["waitingOn"] == "userActive",
+        queue.to_string(),
     );
+    // The click's call gives up too, its 60 s over, with the hands still
+    // busy: nothing drives the request, and with the hands at rest it
+    // still never says userActive and never runs (#342).
+    let reply = call.wait();
+    let queue = status()?;
+    let detached = by_id(&queue, &request["requestId"]);
+    check(
+        "its last call timed out, the request says detached and sent nothing",
+        reply
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("input_pending"))
+            && detached["waitingOn"] == "detached"
+            && seen(&title()?, "real") == 1,
+        format!("{queue} {reply:?}"),
+    );
+    activity(json!({ "idleMs": 9000 }))?;
+    sleep_ms(1500);
+    let queue = status()?;
+    check(
+        "detached, with the hands at rest, it still says detached, no grant opens and no click runs",
+        by_id(&queue, &request["requestId"])["waitingOn"] == "detached"
+            && queue["grantActive"] == false
+            && seen(&title()?, "real") == 1,
+        queue.to_string(),
+    );
+    withdraw(&request["requestId"])?;
+
+    // What keeps the mode from opening a grant is named, and once it
+    // clears the grant opens by itself: the waiting click runs (#342).
+    let mut real = 1;
+    for (switch, reason) in [
+        ("holdFails", "armedHoldUnavailable"),
+        ("observerDown", "observerUnavailable"),
+    ] {
+        sleep_ms(1500);
+        control.call("debugAutonomy", json!({ switch: true, "tickOff": false }))?;
+        let call = control.begin(
+            "click",
+            json!({ "sessionKey": KEY, "displayId": id, "x": middle.0, "y": middle.1,
+                    "button": "left", "count": 1, "realInput": true }),
+        )?;
+        sleep_ms(1500);
+        let queue = status()?;
+        check(
+            &format!("with {switch}, the request at rest says {reason} and no grant opens"),
+            queued(&queue)["waitingOn"] == reason
+                && queue["grantActive"] == false
+                && seen(&title()?, "real") == real,
+            queue.to_string(),
+        );
+        // The first attempt reported the blocker. With the tick off, only
+        // the mode's own retry can open the grant once it clears.
+        control.call("debugAutonomy", json!({ "tickOff": true }))?;
+        control.call("debugAutonomy", json!({ switch: false }))?;
+        let reply = call.wait();
+        control.call("debugAutonomy", json!({ "tickOff": false }))?;
+        real += 1;
+        // The fixture's title, read through the window list, may lag its
+        // click by a moment.
+        let mut now = title()?;
+        for _ in 0..20 {
+            if seen(&now, "real") >= real {
+                break;
+            }
+            sleep_ms(100);
+            now = title()?;
+        }
+        let ran =
+            reply.as_ref().is_ok_and(|r| r["route"] == "real_input") && seen(&now, "real") == real;
+        check(
+            &format!("{switch} cleared, the grant opens by itself and the click runs"),
+            ran,
+            format!("{now:?} (expected real={real}) {reply:?}"),
+        );
+        if !ran {
+            anyhow::bail!("{switch}: the waiting click didn't recover, stopping here");
+        }
+    }
 
     // The user's key during a mode's loan: a long drag, and a key as it
     // goes out.
     activity(json!({ "idleMs": 9000 }))?;
     sleep_ms(400);
+    // The key is untagged and goes to whatever is in front: the stand-in
+    // must be, before the drag is asked for.
+    if probe(&["frontpid"])?.trim() != holder.pid().to_string() || !alive(holder.pid()) {
+        anyhow::bail!("the stand-in isn't in front before the drag; sent no key");
+    }
     let typed_before = holder.text();
-    let (dragged, live) = std::thread::scope(|scope| {
+    // The drag runs under the mode's grant, the hold is armed, and the
+    // stand-in is the front app the grant puts back: the running drag's
+    // request id, then.
+    let loan_ready = || -> Result<Option<Value>> {
+        let queue = status()?;
+        let state = control.call("debugAutonomy", json!({}))?;
+        let drag = queue["requests"].as_array().and_then(|r| {
+            r.iter().find(|r| {
+                r["state"] == "running"
+                    && r["reason"]
+                        .as_str()
+                        .is_some_and(|w| w.starts_with("Drag from"))
+            })
+        });
+        let ready = queue["openedBy"] == "mode"
+            && state["grant"] == "auto"
+            && state["armedHold"]["armed"] == true
+            && state["savedFront"].as_i64() == Some(i64::from(holder.pid()))
+            && alive(holder.pid());
+        Ok(drag.filter(|_| ready).map(|r| r["requestId"].clone()))
+    };
+    // The key goes to the armed hold's own handler, posted nowhere, and
+    // only while it holds for that drag: never a global key that could
+    // reach whatever is in front once the drag ends.
+    let (dragged, injected) = std::thread::scope(|scope| {
         let drag = scope.spawn(|| {
             control.call(
                 "drag",
@@ -256,50 +422,71 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
                         "toX": middle.0 + 150, "toY": middle.1 }),
             )
         });
-        let live = wait_glow(control, "live", 8000);
-        let _ = hid(&["key", "0"]);
-        (drag.join().expect("drag thread"), live)
+        let request = if wait_glow(control, "live", 8000) {
+            loan_ready().ok().flatten()
+        } else {
+            None
+        };
+        let injected = match request {
+            Some(request) => control
+                .call(
+                    "debugAutonomy",
+                    json!({ "injectKey": 0, "requestId": request }),
+                )
+                .map(|r| r["injected"].clone())
+                .unwrap_or_else(|e| json!({ "kept": false, "refused": e.to_string() })),
+            None => {
+                json!({ "kept": false, "refused": "the drag wasn't running under the mode's grant with the hold armed and the stand-in saved" })
+            }
+        };
+        (drag.join().expect("drag thread"), injected)
     });
-    sleep_ms(1500);
-    let queue = status()?;
-    let state = control.call("debugAutonomy", json!({}))?;
-    check(
-        "the drag ran in a loan the mode opened, and the user's key stopped it",
-        live && dragged.is_err(),
-        format!("live {live} {dragged:?}"),
-    );
-    check(
-        "the key ends the grant and marks the interruption",
-        queue["grantActive"] == false && state["tracker"]["hands"]["interrupted"] == true,
-        format!("{queue} {}", state["tracker"]["hands"]),
-    );
-    check(
-        "the armed hold delivers the key to the stand-in's field, which is in front again",
-        holder.text() == format!("{typed_before}a")
-            && probe(&["frontpid"])?.trim() == holder.pid().to_string(),
-        format!("{:?} -> {:?}", typed_before, holder.text()),
-    );
-    let call = control.begin(
-        "click",
-        json!({ "sessionKey": KEY, "displayId": id, "x": middle.0, "y": middle.1,
-                "button": "left", "count": 1, "realInput": true }),
-    )?;
-    sleep_ms(1200);
-    let queue = status()?;
-    let waiting = queue["requests"]
-        .as_array()
-        .and_then(|r| r.iter().find(|r| r["state"] == "queued"))
-        .cloned()
-        .unwrap_or_default();
-    check(
-        "after an interruption the next grant waits for a longer rest",
-        waiting["waitingOn"] == "userActive" && queue["grantActive"] == false,
-        queue.to_string(),
-    );
-    if !waiting["requestId"].is_null() {
-        withdraw(&waiting["requestId"])?;
+    if injected["kept"] != true {
+        // Without the hold's own handler there is no safe way to press a
+        // key: these checks don't run, and no key went out.
+        println!(
+            "skip: the user's key during a mode's loan: {}; sent no key",
+            injected["refused"]
+        );
+        let _ = dragged;
+    } else {
+        sleep_ms(1500);
+        let queue = status()?;
+        let state = control.call("debugAutonomy", json!({}))?;
+        check(
+            "the drag ran in a loan the mode opened, and the user's key stopped it",
+            dragged.is_err(),
+            format!("{dragged:?}"),
+        );
+        check(
+            "the key ends the grant and marks the interruption",
+            queue["grantActive"] == false && state["tracker"]["hands"]["interrupted"] == true,
+            format!("{queue} {}", state["tracker"]["hands"]),
+        );
+        check(
+            "the armed hold delivers the key to the stand-in's field, which is in front again",
+            holder.text() == format!("{typed_before}a")
+                && probe(&["frontpid"])?.trim() == holder.pid().to_string(),
+            format!("{:?} -> {:?}", typed_before, holder.text()),
+        );
+        let call = control.begin(
+            "click",
+            json!({ "sessionKey": KEY, "displayId": id, "x": middle.0, "y": middle.1,
+                    "button": "left", "count": 1, "realInput": true }),
+        )?;
+        sleep_ms(1200);
+        let queue = status()?;
+        let waiting = queued(&queue);
+        check(
+            "after an interruption the next grant waits for a longer rest",
+            waiting["waitingOn"] == "userActive" && queue["grantActive"] == false,
+            queue.to_string(),
+        );
+        if !waiting["requestId"].is_null() {
+            withdraw(&waiting["requestId"])?;
+        }
+        let _ = call.wait();
     }
-    let _ = call.wait();
 
     // A Protected App's target asks, in Auto too.
     let guard = tool_app_as("hidclick", "AutoGuardClick", "autoguardclick")?;

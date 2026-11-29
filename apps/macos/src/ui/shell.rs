@@ -255,6 +255,15 @@ pub struct Shell {
     mode_opening: bool,
     mode_opened: Option<Instant>,
     mode_waiting: Option<crate::mac::activity::Waiting>,
+    /// A next look for the mode is scheduled (`relook_mode`): one at a
+    /// time, however often the queue is driven meanwhile.
+    mode_relook: bool,
+    /// When the mode may try again after a blocker: no drive starts an
+    /// attempt sooner (`autonomy::Retry`).
+    mode_retry: agent_screen_model::autonomy::Retry,
+    /// The once-a-second tick is driving the queue now
+    /// (`DEBUG_TICK_OFF`).
+    tick_driving: bool,
     /// A look at the hands for a front hold the mode may start.
     front_opening: bool,
     /// Settings shows YOLO's confirmation; the glow preview Settings asked
@@ -885,7 +894,9 @@ fn spawn_housekeeping_loop(counted: WeakEntity<Shell>, cx: &mut App) {
                             cx.notify();
                         }
                     });
+                    shell.tick_driving = true;
                     shell.drive_queue(cx);
+                    shell.tick_driving = false;
                     shell.front_by_mode(cx);
                     shell.refresh_counts(cx);
                     if shell.icon_rect().is_some() {
@@ -917,6 +928,11 @@ fn spawn_housekeeping_loop(counted: WeakEntity<Shell>, cx: &mut App) {
     })
     .detach();
 }
+
+/// `debugAutonomy tickOff`, the e2e instance only: the once-a-second tick
+/// doesn't drive the mode's attempts, so a script sees its re-look alone.
+pub static DEBUG_TICK_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 impl Shell {
     fn new(core: Entity<Core>, streams: Entity<Streams>, icon: StatusIcon) -> Self {
@@ -977,6 +993,9 @@ impl Shell {
             mode_opening: false,
             mode_opened: None,
             mode_waiting: None,
+            mode_relook: false,
+            mode_retry: Default::default(),
+            tick_driving: false,
             front_opening: false,
             yolo_confirm: false,
             glow_caption: false,
@@ -2056,6 +2075,14 @@ impl Shell {
             return;
         }
         if !self.sync_glow(cx) {
+            // No glow, no real input. A grant the mode opened doesn't stay
+            // open behind an armed hold with no glow: it ends, which lets
+            // the hold go and puts the front back, and the next try waits.
+            if self.core.read(cx).input_queue.queue.mode_grant().is_some() {
+                log::warn!("autonomy: the Red Glow didn't show; the grant the mode opened ends");
+                self.mode_blocked(agent_screen_model::autonomy::Blocker::Glow, cx);
+                self.revoke_input(cx);
+            }
             return;
         }
         self.sync_bar(true, cx);
@@ -2188,24 +2215,45 @@ impl Shell {
     /// (ADR 0025).
     fn open_by_mode(&mut self, cx: &mut Context<Self>) {
         use crate::mac::{activity, armed_hold, real_input};
-        use agent_screen_model::autonomy::{self, Crossing, Decision, Subject};
-        let mode = crate::autonomy::mode();
-        let wanted = mode.acts() && self.core.read(cx).input_queue.mode_wanted();
-        if !wanted {
-            self.mode_waiting = None;
-            if self.core.read(cx).input_queue.waiting_on.is_some() {
-                self.core
-                    .update(cx, |core, _| core.input_queue.waiting_on = None);
-            }
+        use agent_screen_model::autonomy::{
+            self, Blocker, Blockers, Busy, Crossing, Decision, ModeWait, OpenStep, Subject,
+        };
+        // A script checks that the mode's own re-look opens the grant,
+        // with the tick out of the way (e2e instance only).
+        if self.tick_driving && DEBUG_TICK_OFF.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        if self.mode_opening
-            || self.loan_running
-            || self.restoring
-            || !real_input::watching()
-            || crate::mac::ime::borrowing()
-        {
-            return;
+        let mode = crate::autonomy::mode();
+        let wanted = mode.acts() && self.core.read(cx).input_queue.mode_wanted();
+        let now_ms = self.core.read(cx).elapsed_ms();
+        let blockers = Blockers {
+            looking: self.mode_opening,
+            loan_running: self.loan_running,
+            restoring: self.restoring,
+            borrowing: crate::mac::ime::borrowing(),
+            watching: real_input::watching(),
+        };
+        match autonomy::open_step(mode, wanted, blockers) {
+            OpenStep::Idle => {
+                self.mode_waiting = None;
+                self.mode_retry.clear();
+                self.set_mode_wait(None, cx);
+                return;
+            }
+            OpenStep::Looking => return,
+            // Not before the blocker's retry time, whichever drive comes.
+            _ if self.mode_retry.wait_ms(now_ms) > 0 => {
+                let wait = self.mode_retry.wait_ms(now_ms);
+                self.relook_mode(wait, cx);
+                return;
+            }
+            // Nothing else drives the queue when this clears: an observer
+            // recovers on its own thread, a failed hold has no event.
+            OpenStep::Blocked(blocker) => {
+                self.mode_blocked(blocker, cx);
+                return;
+            }
+            OpenStep::Look => {}
         }
         self.mode_waiting
             .get_or_insert_with(activity::Waiting::start);
@@ -2226,24 +2274,15 @@ impl Shell {
             };
             let _ = this.update(cx, |shell, cx| {
                 shell.mode_opening = false;
+                let sample_ms = agent_screen_model::user_activity::WAITING_SAMPLE_MS;
                 let Some(saved) = saved else {
-                    let waiting_on = match decision {
-                        Decision::WaitHands(busy) => Some(busy.waiting_on()),
+                    let wait = match decision {
+                        Decision::WaitHands(busy) => Some(ModeWait::Hands(busy)),
                         _ => None,
                     };
-                    shell
-                        .core
-                        .update(cx, |core, _| core.input_queue.waiting_on = waiting_on);
+                    shell.set_mode_wait(wait, cx);
                     // Look again soon: the monitor samples faster meanwhile.
-                    cx.spawn(async move |this, cx| {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(
-                                agent_screen_model::user_activity::WAITING_SAMPLE_MS,
-                            ))
-                            .await;
-                        let _ = this.update(cx, |shell, cx| shell.drive_queue(cx));
-                    })
-                    .detach();
+                    shell.relook_mode(sample_ms, cx);
                     return;
                 };
                 // The mode or the queue may have changed meanwhile.
@@ -2267,10 +2306,19 @@ impl Shell {
                     && activity::idle_ms_now() < hands.rest_ms()
                 {
                     log::info!("autonomy: the user touched after the sample; no grant yet");
-                    shell.drive_queue(cx);
+                    shell.set_mode_wait(Some(ModeWait::Hands(Busy::Active)), cx);
+                    shell.relook_mode(sample_ms, cx);
                     return;
                 }
+                // The observer may have gone during those reads: no glow,
+                // no real input.
+                if !real_input::watching() {
+                    shell.mode_blocked(Blocker::Observer, cx);
+                    return;
+                }
+                // Armed hold first: without it no grant opens.
                 if !armed_hold::start(mode) {
+                    shell.mode_blocked(Blocker::ArmedHold, cx);
                     return;
                 }
                 real_input::arm(true);
@@ -2282,6 +2330,7 @@ impl Shell {
                 if !opened {
                     armed_hold::finish(None, true);
                     real_input::arm(false);
+                    shell.relook_mode(sample_ms, cx);
                     return;
                 }
                 log::info!(
@@ -2290,10 +2339,72 @@ impl Shell {
                     hands.idle_ms
                 );
                 shell.mode_waiting = None;
+                shell.mode_retry.clear();
                 shell.real_saved = Some(saved);
                 shell.mode_opened = Some(Instant::now());
                 shell.drive_queue(cx);
                 shell.sync_card(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// A blocker stopped the mode's attempt: report it, and try again once
+    /// its retry time has passed.
+    fn mode_blocked(
+        &mut self,
+        blocker: agent_screen_model::autonomy::Blocker,
+        cx: &mut Context<Self>,
+    ) {
+        let now_ms = self.core.read(cx).elapsed_ms();
+        let wait = self.mode_retry.blocked(blocker, now_ms);
+        self.set_mode_wait(
+            Some(agent_screen_model::autonomy::ModeWait::Blocked(blocker)),
+            cx,
+        );
+        self.relook_mode(wait, cx);
+    }
+
+    /// What the requests waiting for the mode wait on, for `input_queue
+    /// status`. A blocker is logged as it starts and ends, not per look.
+    fn set_mode_wait(
+        &mut self,
+        wait: Option<agent_screen_model::autonomy::ModeWait>,
+        cx: &mut Context<Self>,
+    ) {
+        use agent_screen_model::autonomy::ModeWait;
+        let was = self.core.read(cx).input_queue.waiting_on;
+        if was == wait {
+            return;
+        }
+        match (was, wait) {
+            (_, Some(ModeWait::Blocked(blocker))) => {
+                log::info!("autonomy: the grant waits: {}", blocker.waiting_on());
+            }
+            (Some(ModeWait::Blocked(blocker)), _) => {
+                log::info!("autonomy: no longer {}", blocker.waiting_on());
+            }
+            _ => {}
+        }
+        self.core
+            .update(cx, |core, _| core.input_queue.waiting_on = wait);
+    }
+
+    /// Drive the queue again after `ms`, so a mode's grant opens as soon as
+    /// what blocked it clears. One look is scheduled at a time; it ends
+    /// with no request waiting for the mode (`open_step` is `Idle`).
+    fn relook_mode(&mut self, ms: u64, cx: &mut Context<Self>) {
+        if self.mode_relook {
+            return;
+        }
+        self.mode_relook = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(ms))
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.mode_relook = false;
+                shell.drive_queue(cx);
             });
         })
         .detach();
@@ -2398,7 +2509,11 @@ impl Shell {
     ) {
         use crate::mac::{activity, armed_hold, real_input};
         let touched = real_input::touched();
-        let saved = self.real_saved.take().filter(|_| end.restore);
+        // Kept even when nothing is put back: the held keys go out only to
+        // the saved front (#342).
+        let saved = self.real_saved.take();
+        let close =
+            agent_screen_model::autonomy::grant_close(saved.and_then(|s| s.front), end.restore);
         self.mode_opened = None;
         self.sync_bar(false, cx);
         self.restoring = true;
@@ -2407,7 +2522,17 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .spawn(async move {
-                    let confirmed = saved.is_none_or(real_input::restore_by_mode);
+                    use agent_screen_model::autonomy::GrantClose;
+                    let confirmed = match (close, saved) {
+                        (GrantClose::Restore, Some(saved)) => real_input::restore_by_mode(saved),
+                        (GrantClose::Verify, Some(saved)) => real_input::still_front(saved),
+                        _ => false,
+                    };
+                    if !confirmed && armed_hold::held() > 0 {
+                        log::info!(
+                            "autonomy: the saved front isn't in front; held keys are dropped"
+                        );
+                    }
                     armed_hold::finish(saved.map(|s| s.pointer), confirmed);
                     activity::hold_ended();
                     if !touched {
@@ -4934,6 +5059,12 @@ impl Shell {
 
     /// What the menu's Autonomy items say now, for the menu and
     /// `debugAutonomy`.
+    /// The front app saved at the open grant's start, put back as it ends:
+    /// for `debugAutonomy`.
+    pub fn saved_front(&self) -> Option<i32> {
+        self.real_saved.and_then(|s| s.front)
+    }
+
     pub fn autonomy_items(&self, cx: &App) -> AutonomyItems {
         use agent_screen_model::autonomy::Mode;
         let autonomy = &self.core.read(cx).autonomy;

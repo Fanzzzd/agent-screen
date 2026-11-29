@@ -336,6 +336,12 @@ pub fn login_app() -> Result<PathBuf> {
     swift_app("login", "Login")
 }
 
+/// tools/childwindow.swift as an app: a window whose click opens a second
+/// window on the main screen, `CHILD_DELAY_MS` later.
+pub fn child_window_app() -> Result<PathBuf> {
+    swift_app("childwindow", "ChildWindow")
+}
+
 /// tools/latewindow.swift as an app: a loading window, then a main window
 /// on the main screen seconds later.
 pub fn late_window_app() -> Result<PathBuf> {
@@ -527,6 +533,37 @@ fn swift_app_as(tool_name: &str, name: &str, id: &str) -> Result<PathBuf> {
 
 pub fn probe(args: &[&str]) -> Result<String> {
     sh(tool("probe")?, args)
+}
+
+/// Select a plain keyboard layout for a script whose posted keys must
+/// reach a field as typed: with an input method current, as Pinyin, a key
+/// starts a composition instead, and the text arrives later, if at all.
+/// The source it replaced, for [`restore_input_source`]; None when a
+/// layout was already current.
+pub fn plain_keyboard() -> Option<String> {
+    let source = probe(&["source"]).ok()?.trim().to_string();
+    if source.starts_with("com.apple.keylayout.") {
+        return None;
+    }
+    let picked = ["com.apple.keylayout.ABC", "com.apple.keylayout.US"]
+        .iter()
+        .any(|layout| {
+            hid(&["source", layout]).is_ok()
+                && probe(&["source"]).is_ok_and(|now| now.trim() == *layout)
+        });
+    if !picked {
+        println!("note: no plain keyboard layout to select; {source} stays current");
+    }
+    Some(source)
+}
+
+/// Put back the input source [`plain_keyboard`] replaced.
+pub fn restore_input_source(source: Option<String>) {
+    if let Some(source) = source
+        && probe(&["source"]).is_ok_and(|now| now.trim() != source)
+    {
+        let _ = hid(&["source", &source]);
+    }
 }
 
 // MARK: The sign

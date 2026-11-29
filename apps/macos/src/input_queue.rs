@@ -78,10 +78,10 @@ pub struct InputQueue {
     /// How long a front request waits before its display's card says so:
     /// `WAITING_LINE_MS`, shorter in scripts (`debugFrontWait`).
     line_ms: u64,
-    /// In Auto or YOLO, what a request waiting for the mode waits on, as
-    /// `waitingOn` (`autonomy::Busy::waiting_on`), from the last look at
-    /// the hands.
-    pub waiting_on: Option<&'static str>,
+    /// In Auto or YOLO, what the last look found for the requests that
+    /// wait for the mode (`autonomy::mode_waiting_on`); none before the
+    /// first look.
+    pub waiting_on: Option<agent_screen_model::autonomy::ModeWait>,
     /// Displays `debugShow hands-wait` shows the hands line on.
     pub hands_preview: BTreeSet<DisplayId>,
 }
@@ -619,12 +619,59 @@ impl InputQueue {
     }
 
     /// The agent's call waits for `id` again, if it can run.
-    pub fn attach(&mut self, id: RequestId) {
-        if self.plans.contains_key(&id) || self.fronts.contains_key(&id) {
+    /// Whether this call now counts as one of the request's waiters: it
+    /// has a plan to run, and is still queued.
+    pub fn attach(&mut self, id: RequestId) -> bool {
+        let queued = self
+            .queue
+            .request(id)
+            .is_some_and(|r| r.status == Status::Queued);
+        if queued && (self.plans.contains_key(&id) || self.fronts.contains_key(&id)) {
             let now = self.now();
             self.queue.attach(id, now);
             self.tick();
+            return true;
         }
+        false
+    }
+
+    /// Whether a request counts the call that submitted it as a waiter: one
+    /// with a plan, still queued.
+    pub fn counts_submitter(&self, id: RequestId) -> bool {
+        self.plans.contains_key(&id)
+            && self
+                .queue
+                .request(id)
+                .is_some_and(|r| r.status == Status::Queued && r.attached())
+    }
+
+    /// One look by a call waiting on `id`: whether it keeps waiting. It
+    /// waits while the request does, until `expired`, and past it while a
+    /// started loan releases its inputs. A call that leaves, however it
+    /// leaves, first gives up its place among the waiters (`registered`),
+    /// so its request can't run after the call answered (#342).
+    pub fn wait_look(
+        &mut self,
+        id: Option<RequestId>,
+        waits: bool,
+        registered: &mut bool,
+        expired: bool,
+        paused: bool,
+    ) -> bool {
+        let waiting = waits && id.is_some_and(|r| self.awaits(r, paused));
+        let running = id.is_some_and(|r| {
+            self.queue
+                .request(r)
+                .is_some_and(|r| matches!(r.status, Status::Running | Status::Stopping(_)))
+        });
+        let keep = waiting && (running || !expired);
+        if !keep
+            && std::mem::take(registered)
+            && let Some(r) = id
+        {
+            self.detach(r);
+        }
+        keep
     }
 
     /// The agent's call gave up waiting; the request keeps its place.
@@ -908,7 +955,7 @@ impl InputQueue {
     pub fn mode_wanted(&self) -> bool {
         self.queue
             .waiting()
-            .any(|r| self.mode_waits(r.id) && r.attached)
+            .any(|r| self.mode_waits(r.id) && r.attached())
     }
 
     /// The mode opens a grant: no card, no Allow.
@@ -928,7 +975,7 @@ impl InputQueue {
         };
         match r.status {
             Status::Queued if paused => false,
-            Status::Queued if r.front => r.attached,
+            Status::Queued if r.front => r.attached(),
             Status::Queued if self.queue.grant().is_some() => self.plans.contains_key(&id),
             Status::Queued => self.asks(id) || self.mode_waits(id),
             Status::Running | Status::Stopping(_) => true,
@@ -1045,9 +1092,12 @@ impl InputQueue {
                     "elapsedSeconds": seconds(request.times.elapsed_ms(self.now())),
                     "timing": self.timing(request.id, &request.times),
                     "waitingOn": match state {
-                        "queued" if self.mode_waits(request.id) => {
-                            Some(self.waiting_on.unwrap_or("userActive"))
-                        }
+                        "queued" if self.mode_waits(request.id) => Some(
+                            agent_screen_model::autonomy::mode_waiting_on(
+                                request.attached(),
+                                self.waiting_on,
+                            ),
+                        ),
                         "queued" if self.asks(request.id) => Some("approval"),
                         "approved" => Some("turn"),
                         _ => None,
@@ -1066,7 +1116,7 @@ impl InputQueue {
             "elapsedSeconds": self.elapsed_seconds(),
             "waiting": self.queue.waiting().count(),
             "requests": requests,
-            "note": "Only completed means the action ran: with the user's pointer, or for waiting_for_app through the background route once the user's window of that app no longer had focus. waiting_for_app waits for that, for up to 10 minutes from its ask, and keeps its result for wait. approved means allowed and waiting its turn; a request made with input_queue's request action is then answered: retry the drag or click with real_input while the approval lasts. elapsedSeconds at the top is how long the current approval has lasted, null with none; a request's elapsedSeconds runs from your ask to its end, or to now. timing gives when it was asked, allowed, started and ended, in milliseconds since 1970: approvalMs is the user's time, turnMs the wait for its turn, runMs the run with the user's pointer.",
+            "note": "Only completed means the action ran: with the user's pointer, or for waiting_for_app through the background route once the user's window of that app no longer had focus. waiting_for_app waits for that, for up to 10 minutes from its ask, and keeps its result for wait. approved means allowed and waiting its turn; a request made with input_queue's request action is then answered: retry the drag or click with real_input while the approval lasts. elapsedSeconds at the top is how long the current approval has lasted, null with none; a request's elapsedSeconds runs from your ask to its end, or to now. timing gives when it was asked, allowed, started and ended, in milliseconds since 1970: approvalMs is the user's time, turnMs the wait for its turn, runMs the run with the user's pointer. In Auto or YOLO, waitingOn of a queued request says what keeps the mode from running it: userActive, composing, secureInput, systemPrompt or locked from the last look at the user's hands; observerUnavailable, armedHoldUnavailable or inputBusy while Agent Screen can't open a grant yet, and it looks again by itself; pending before the first look; detached when no call waits on it, so nothing runs it until you call input_queue wait or retry the same action.",
         })
     }
 }
@@ -1107,6 +1157,15 @@ mod tests {
         assert!(input.asks(id));
         assert!(!input.mode_waits(id));
         assert!(!input.mode_wanted());
+        assert_eq!(
+            input.status(&owner, Some(id), false)["requests"][0]["waitingOn"],
+            "approval"
+        );
+        // A look left from Auto or YOLO doesn't outlive the switch to
+        // Ask: the request asks for approval.
+        input.waiting_on = Some(agent_screen_model::autonomy::ModeWait::Hands(
+            agent_screen_model::autonomy::Busy::Active,
+        ));
         assert_eq!(
             input.status(&owner, Some(id), false)["requests"][0]["waitingOn"],
             "approval"
@@ -1316,6 +1375,58 @@ mod tests {
                 && timing["allowedAt"].as_u64() >= timing["askedAt"].as_u64()
         );
         assert_eq!(seconds(1_250), 1.2);
+    }
+
+    #[test]
+    fn a_call_that_leaves_for_a_takeover_leaves_its_request_detached() {
+        let mut input = InputQueue::default();
+        input.register(1, &display_owner(1));
+        let owner = input.owner(1, 1).unwrap();
+        let id = input
+            .submit(owner.clone(), "a".into(), "Drag".into(), Some(drag(10.0)))
+            .unwrap();
+        let mut registered = input.counts_submitter(id);
+        assert!(registered);
+        assert!(input.wait_look(Some(id), true, &mut registered, false, false));
+        // The user takes the display over: the call answers input_pending,
+        // and gives up its place.
+        input.takeover(1, true);
+        assert!(!input.wait_look(Some(id), true, &mut registered, false, true));
+        assert!(!registered);
+        assert_eq!(input.queue.request(id).unwrap().waiters, 0);
+        // Leaving again changes nothing.
+        assert!(!input.wait_look(Some(id), true, &mut registered, true, false));
+        assert_eq!(input.queue.request(id).unwrap().waiters, 0);
+        // Handed back and allowed, the drag no call waits for doesn't run.
+        input.takeover(1, false);
+        assert!(input.approve(input.queue.approval()));
+        assert_eq!(input.start_loan(), None);
+        assert_eq!(input.queue.request(id).unwrap().status, Status::Queued);
+    }
+
+    #[test]
+    fn a_click_runs_only_while_a_call_still_waits_for_it() {
+        let mut input = InputQueue::default();
+        input.register(1, &display_owner(1));
+        let owner = input.owner(1, 1).unwrap();
+        let id = input
+            .submit(owner.clone(), "a".into(), "Drag".into(), Some(drag(10.0)))
+            .unwrap();
+        let mut first = input.counts_submitter(id);
+        let mut second = input.attach(id);
+        assert!(first && second);
+        // The second call's time is up; the first still waits.
+        assert!(!input.wait_look(Some(id), true, &mut second, true, false));
+        assert!(input.queue.request(id).unwrap().attached());
+        // Then the first's: one deadline decides that it leaves and that it
+        // detaches, before its answer is read.
+        assert!(!input.wait_look(Some(id), true, &mut first, true, false));
+        assert!(!input.queue.request(id).unwrap().attached());
+        assert!(input.approve(input.queue.approval()));
+        assert_eq!(input.start_loan(), None);
+        // A request with no plan never counted its caller.
+        let ask = input.submit(owner, "b".into(), "Ask".into(), None).unwrap();
+        assert!(!input.counts_submitter(ask) && !input.attach(ask));
     }
 
     #[test]
