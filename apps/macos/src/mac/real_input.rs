@@ -230,6 +230,9 @@ pub fn debug_observer_timeout() {
 pub fn user_event(kind: CGEventType) {
     user_buttons(kind);
     if ARMED.load(Ordering::SeqCst) && !TOUCHED.swap(true, Ordering::SeqCst) {
+        // Which input it was: a grant that ends "at the user's touch" says
+        // what touched it.
+        log::info!("input queue: the user's input ({}) ends the grant", kind.0);
         notify_user_took_input();
     }
 }

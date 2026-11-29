@@ -535,6 +535,37 @@ pub fn probe(args: &[&str]) -> Result<String> {
     sh(tool("probe")?, args)
 }
 
+/// Select a plain keyboard layout for a script whose posted keys must
+/// reach a field as typed: with an input method current, as Pinyin, a key
+/// starts a composition instead, and the text arrives later, if at all.
+/// The source it replaced, for [`restore_input_source`]; None when a
+/// layout was already current.
+pub fn plain_keyboard() -> Option<String> {
+    let source = probe(&["source"]).ok()?.trim().to_string();
+    if source.starts_with("com.apple.keylayout.") {
+        return None;
+    }
+    let picked = ["com.apple.keylayout.ABC", "com.apple.keylayout.US"]
+        .iter()
+        .any(|layout| {
+            hid(&["source", layout]).is_ok()
+                && probe(&["source"]).is_ok_and(|now| now.trim() == *layout)
+        });
+    if !picked {
+        println!("note: no plain keyboard layout to select; {source} stays current");
+    }
+    Some(source)
+}
+
+/// Put back the input source [`plain_keyboard`] replaced.
+pub fn restore_input_source(source: Option<String>) {
+    if let Some(source) = source
+        && probe(&["source"]).is_ok_and(|now| now.trim() != source)
+    {
+        let _ = hid(&["source", &source]);
+    }
+}
+
 // MARK: The sign
 
 /// The sign `run` shows on every real screen (`tools/overlay.swift`): a

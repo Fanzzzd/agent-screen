@@ -32,6 +32,9 @@
 //! Makes 1 display. Moves your pointer and puts a small window in front on
 //! your screen for about three minutes: keep your hands off the Mac. Writes only
 //! the e2e instance's `autonomy-e2e.json`, and puts it back.
+//! With an input method current, as Pinyin, it selects a plain keyboard
+//! layout while it runs, so its keys aren't composed, and puts your input
+//! source back.
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,6 +67,8 @@ fn main() -> ExitCode {
         let before = set_autonomy_file(&json!({ "mode": "ask", "protected": [GUARD_BUNDLE] }))?;
         let pointer = hid(&["where"])?;
         let front = probe(&["frontpid"])?;
+        // The keys it posts are typed as keys, not into an input method.
+        let source = agent_screen_tests::plain_keyboard();
         let mut pids = Vec::new();
         let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| {
             let control = Control::connect()?;
@@ -98,6 +103,7 @@ fn main() -> ExitCode {
         if probe(&["frontpid"]).unwrap_or_default() != front {
             let _ = probe(&["activate", front.trim()]);
         }
+        agent_screen_tests::restore_input_source(source);
         stop_test_app();
         put_back_autonomy(before);
         result
@@ -351,12 +357,22 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
         let reply = call.wait();
         control.call("debugAutonomy", json!({ "tickOff": false }))?;
         real += 1;
-        let ran = reply.as_ref().is_ok_and(|r| r["route"] == "real_input")
-            && seen(&title()?, "real") == real;
+        // The fixture's title, read through the window list, may lag its
+        // click by a moment.
+        let mut now = title()?;
+        for _ in 0..20 {
+            if seen(&now, "real") >= real {
+                break;
+            }
+            sleep_ms(100);
+            now = title()?;
+        }
+        let ran =
+            reply.as_ref().is_ok_and(|r| r["route"] == "real_input") && seen(&now, "real") == real;
         check(
             &format!("{switch} cleared, the grant opens by itself and the click runs"),
             ran,
-            format!("{reply:?}"),
+            format!("{now:?} (expected real={real}) {reply:?}"),
         );
         if !ran {
             anyhow::bail!("{switch}: the waiting click didn't recover, stopping here");
