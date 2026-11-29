@@ -441,6 +441,21 @@ pub fn restore_by_mode(saved: Saved) -> bool {
     )
 }
 
+/// Whether `saved`'s front app and focused window are still in front, so
+/// what an armed hold kept may go out with nothing put back: the grant
+/// ended before any loan moved them (#342).
+pub fn still_front(saved: Saved) -> bool {
+    let Some(front) = saved.front else {
+        return false;
+    };
+    agent_screen_model::autonomy::replay_confirmed(
+        front,
+        saved.window,
+        super::app::frontmost_pid(),
+        saved.window.and(super::ax::focused_window_id(front)),
+    )
+}
+
 fn restore_with(saved: Saved, touched: fn() -> bool) {
     let now = CGEvent::new(None).map(|e| CGEvent::location(Some(&e)));
     log::info!(

@@ -2509,7 +2509,11 @@ impl Shell {
     ) {
         use crate::mac::{activity, armed_hold, real_input};
         let touched = real_input::touched();
-        let saved = self.real_saved.take().filter(|_| end.restore);
+        // Kept even when nothing is put back: the held keys go out only to
+        // the saved front (#342).
+        let saved = self.real_saved.take();
+        let close =
+            agent_screen_model::autonomy::grant_close(saved.and_then(|s| s.front), end.restore);
         self.mode_opened = None;
         self.sync_bar(false, cx);
         self.restoring = true;
@@ -2518,7 +2522,17 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .spawn(async move {
-                    let confirmed = saved.is_none_or(real_input::restore_by_mode);
+                    use agent_screen_model::autonomy::GrantClose;
+                    let confirmed = match (close, saved) {
+                        (GrantClose::Restore, Some(saved)) => real_input::restore_by_mode(saved),
+                        (GrantClose::Verify, Some(saved)) => real_input::still_front(saved),
+                        _ => false,
+                    };
+                    if !confirmed && armed_hold::held() > 0 {
+                        log::info!(
+                            "autonomy: the saved front isn't in front; held keys are dropped"
+                        );
+                    }
                     armed_hold::finish(saved.map(|s| s.pointer), confirmed);
                     activity::hold_ended();
                     if !touched {

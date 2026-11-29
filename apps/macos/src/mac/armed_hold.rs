@@ -91,6 +91,36 @@ pub fn debug_failing() -> bool {
     DEBUG_FAIL.load(Ordering::Relaxed)
 }
 
+/// `debugAutonomy injectKey`, the e2e instance only: hand the armed hold a
+/// press and release of `keycode` as its tap would see the user's, with
+/// nothing posted to the system. True when the hold kept the press; a key
+/// it didn't keep goes nowhere.
+pub fn debug_key(keycode: u16) -> bool {
+    if !armed() {
+        return false;
+    }
+    let mut kept = false;
+    for (down, kind) in [(true, CGEventType::KeyDown), (false, CGEventType::KeyUp)] {
+        let Some(event) = CGEvent::new_keyboard_event(None, keycode, down) else {
+            return kept;
+        };
+        // SAFETY: `seen` reads the event and keeps a copy of what it holds;
+        // the proxy and context are unused.
+        let passed = unsafe {
+            seen(
+                std::ptr::null_mut(),
+                kind,
+                NonNull::from(&*event),
+                std::ptr::null_mut(),
+            )
+        };
+        if down {
+            kept = passed.is_null();
+        }
+    }
+    kept
+}
+
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }

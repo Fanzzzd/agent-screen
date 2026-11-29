@@ -5,6 +5,7 @@
 //! too busy to answer Accessibility, as WeCom's main window is, or before
 //! the app takes observers.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 /// How long after an action a new window counts as its result.
@@ -376,15 +377,59 @@ pub fn retries_catch(tick: u32) -> bool {
 /// user's presses came that could make the window: a key or click in the
 /// app, or in Finder, the Dock or a launcher. All three are instants of
 /// one clock, so a slow lookup between them can't shift one against the
-/// other. A press from the action's start on, or in the `ACTION_WINDOW`
-/// before the look, leaves the window where it opened: the user's
-/// Command-N just after the action makes a window that shows 2 s later
+/// other. A press from `ACTION_WINDOW` before the action through the
+/// look leaves the window where it opened: the user's Command-N just
+/// before or after the action makes a window that shows 2.9 s later
 /// ambiguous.
 pub fn adopts(acted: Instant, look: Instant, presses: &[Instant]) -> bool {
-    let from = look
-        .checked_sub(ACTION_WINDOW)
-        .map_or(acted, |w| w.min(acted));
+    let from = [acted, look]
+        .iter()
+        .map(|at| at.checked_sub(ACTION_WINDOW).unwrap_or(*at))
+        .min()
+        .unwrap_or(acted);
     !presses.iter().any(|&at| at >= from)
+}
+
+/// One agent action's looks for the windows it opened (#342). Only a
+/// window seen by `ACTION_WINDOW` after the action may be adopted: one
+/// that first shows later may be the user's, whatever opened it. The
+/// action's start names it: a newer action on the display supersedes it.
+#[derive(Clone, Debug)]
+pub struct LateScan {
+    acted: Instant,
+    seen: HashSet<u32>,
+}
+
+impl LateScan {
+    pub fn new(acted: Instant) -> Self {
+        Self {
+            acted,
+            seen: HashSet::new(),
+        }
+    }
+
+    /// When the action started.
+    pub fn acted(&self) -> Instant {
+        self.acted
+    }
+
+    /// The window ids a look read at `at`: kept only by the deadline.
+    pub fn observe(&mut self, at: Instant, ids: impl IntoIterator<Item = u32>) {
+        if at <= self.acted + ACTION_WINDOW {
+            self.seen.extend(ids);
+        }
+    }
+
+    /// Whether a look may adopt window `id`: it was seen by the deadline.
+    pub fn may_adopt(&self, id: u32) -> bool {
+        self.seen.contains(&id)
+    }
+
+    /// Whether this scan's action is still the display's latest, which
+    /// started at `latest`: checked before each claim and move.
+    pub fn current(&self, latest: Option<Instant>) -> bool {
+        latest == Some(self.acted)
+    }
 }
 
 /// Which window a placing follows once the one it places has closed.
@@ -425,6 +470,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_late_look_adopts_only_windows_seen_by_the_deadline() {
+        let acted = Instant::now();
+        let at = |ms: u64| acted + Duration::from_millis(ms);
+        let mut scan = LateScan::new(acted);
+        scan.observe(at(900), [5]);
+        scan.observe(at(2900), [5, 6]);
+        // First shown at 3.1 s, after ADR 0007's 3 s: the user's to keep,
+        // though the look at 3.25 s finds it.
+        scan.observe(at(3100), [5, 6, 7]);
+        assert!(scan.may_adopt(5) && scan.may_adopt(6));
+        assert!(!scan.may_adopt(7));
+        assert!(!LateScan::new(acted).may_adopt(5));
+    }
+
+    #[test]
+    fn a_newer_action_supersedes_a_scan_before_it_moves_anything() {
+        let acted = Instant::now();
+        let scan = LateScan::new(acted);
+        assert!(scan.current(Some(acted)));
+        // The agent acted again during the press lookup: the older scan
+        // claims and moves nothing.
+        let newer = LateScan::new(acted + Duration::from_millis(1200));
+        assert!(!scan.current(Some(newer.acted())));
+        assert!(!scan.current(None));
+    }
+
+    #[test]
     fn an_adopted_window_that_closes_is_not_replaced_by_another_of_its_app() {
         // The late child closed while it moved: the user's older document
         // of the same app stays where it is.
@@ -451,12 +523,18 @@ mod tests {
             "pressed as the agent acted"
         );
         assert!(adopts(acted, at(3250), &[before(5750)]));
+        // The user's Command-N 0.5 s before the click, their document at
+        // 2.9 s: it stays with them.
+        assert!(!adopts(acted, at(3250), &[before(500)]));
+        assert!(!adopts(acted, at(3250), &[before(2900)]));
+        assert!(adopts(acted, at(3250), &[before(3100)]));
         // The user's Command-N 0.2 s after the click: the window that
         // showed at 2 s may be theirs.
         assert!(!adopts(acted, at(3250), &[at(200)]));
         // A press in the 3 s before an early look counts too.
         assert!(!adopts(acted, at(800), &[before(1700)]));
-        assert!(adopts(acted, at(800), &[before(2700)]));
+        assert!(!adopts(acted, at(800), &[before(2700)]));
+        assert!(adopts(acted, at(800), &[before(3500)]));
     }
 
     #[test]
@@ -472,7 +550,7 @@ mod tests {
         // The verdict depends on the instants alone, not on when it's asked.
         std::thread::sleep(Duration::from_millis(5));
         assert!(!adopts(acted, look, &[at(200)]));
-        assert!(adopts(acted, look, &[acted - Duration::from_millis(1)]));
+        assert!(adopts(acted, look, &[acted - Duration::from_millis(3500)]));
     }
 
     fn seen(agent: bool, user: bool, only_here: bool) -> Seen {

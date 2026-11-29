@@ -536,6 +536,30 @@ pub fn replay_confirmed(
     front_now == Some(front) && window.is_none_or(|w| focused_now == Some(w))
 }
 
+/// How a mode's grant ends, for what its armed hold kept (#342).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantClose {
+    /// A loan ran: put the pointer and front app back, then send the
+    /// held events if the saved front is in front again.
+    Restore,
+    /// No loan ran, so nothing moved: restore nothing, but send the held
+    /// events only if the saved front is still in front, as focus may
+    /// have moved meanwhile.
+    Verify,
+    /// No saved front to check against: the held events are dropped.
+    Drop,
+}
+
+/// `saved_front`: the front app saved as the grant opened; `restore`:
+/// the grant's end puts it back, which only a loan that ran asks for.
+pub fn grant_close(saved_front: Option<i32>, restore: bool) -> GrantClose {
+    match (saved_front, restore) {
+        (None, _) => GrantClose::Drop,
+        (Some(_), true) => GrantClose::Restore,
+        (Some(_), false) => GrantClose::Verify,
+    }
+}
+
 /// `kVK_ANSI_Period`.
 pub const PERIOD_KEYCODE: u16 = 47;
 /// `CGEventFlags`' device-independent modifier bits.
@@ -589,6 +613,21 @@ impl Kept {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_keys_go_out_only_to_the_saved_front_even_with_no_loan() {
+        // A loan ran: the front comes back, then is checked.
+        assert_eq!(grant_close(Some(7), true), GrantClose::Restore);
+        // The grant ended before its first loan: nothing to put back, but
+        // the keys held meanwhile go only to the saved front.
+        assert_eq!(grant_close(Some(7), false), GrantClose::Verify);
+        assert!(replay_confirmed(7, Some(3), Some(7), Some(3)));
+        assert!(!replay_confirmed(7, Some(3), Some(9), Some(3)));
+        assert!(!replay_confirmed(7, Some(3), Some(7), Some(4)));
+        // No front saved: nothing to check the keys against.
+        assert_eq!(grant_close(None, false), GrantClose::Drop);
+        assert_eq!(grant_close(None, true), GrantClose::Drop);
+    }
     use crate::user_activity::{HOLD_GAP_MS, REST_MS, Sample, Tracker};
 
     const ALL: [Crossing; 6] = [
