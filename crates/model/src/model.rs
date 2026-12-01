@@ -234,6 +234,11 @@ pub struct Record {
     pub origin: Origin,
     pub disposition: Option<Disposition>,
     pub home: Option<Home>,
+    /// A regather saw the window leave this display on its own, moved by
+    /// its app or the user and not by a display change. It is a stray, and
+    /// later regathers leave it where it is until it is home or placed here
+    /// again (`regather`).
+    pub left: bool,
 }
 
 /// Where the Agent Session last pointed or clicked, in display points.
@@ -400,11 +405,13 @@ impl<H> Display<H> {
     pub fn claim(&mut self, target: WindowTarget, origin: Origin, home: Option<Home>) {
         // Back on this display: no longer given away.
         self.given.remove(&target.window_id);
-        if self
+        if let Some(handed) = self
             .records
-            .get(&target.window_id)
-            .is_some_and(|r| r.origin == Origin::HandedOver)
+            .get_mut(&target.window_id)
+            .filter(|r| r.origin == Origin::HandedOver)
         {
+            // Placed here again: no longer away on its own.
+            handed.left = false;
             return;
         }
         // Handed over again after a take-back: the agent's once more.
@@ -416,6 +423,7 @@ impl<H> Display<H> {
                 origin,
                 disposition: None,
                 home,
+                left: false,
             },
         );
     }
@@ -521,6 +529,7 @@ impl<H> Display<H> {
                 origin: Origin::Found,
                 disposition: None,
                 home: None,
+                left: false,
             })
             .disposition = Some(disposition);
     }
@@ -799,6 +808,14 @@ impl<H> Displays<H> {
         }
     }
 
+    /// A regather saw `window`, recorded on `id`, leave on its own (`left`)
+    /// or come home again.
+    pub fn mark_left_on(&mut self, id: DisplayId, window: WindowId, left: bool) {
+        if let Some(record) = self.get_mut(id).and_then(|d| d.records.get_mut(&window)) {
+            record.left = left;
+        }
+    }
+
     pub fn forget_on(&mut self, id: DisplayId, window: WindowId) {
         if let Some(d) = self.get_mut(id) {
             d.forget(window);
@@ -814,10 +831,15 @@ impl<H> Displays<H> {
         restored
     }
 
+    /// A placement of `window` on `id` failed: put its record back as it
+    /// was before, `record`. A mark a regather put on the record while the
+    /// placement ran stays: the window left on its own meanwhile, and that
+    /// regather may be over.
     pub fn restore_record_on(&mut self, id: DisplayId, window: WindowId, record: Option<Record>) {
         if let Some(d) = self.get_mut(id) {
             match record {
-                Some(record) => {
+                Some(mut record) => {
+                    record.left |= d.records.get(&window).is_some_and(|r| r.left);
                     d.records.insert(window, record);
                 }
                 None => d.forget(window),
@@ -1640,13 +1662,21 @@ impl<H> Displays<H> {
             },
             disposition: None,
             home: None,
+            left: false,
         });
         if let Some(d) = self.get_mut(from) {
             d.forget(target.window_id);
         }
         if let Some(d) = self.get_mut(to) {
-            d.records
-                .insert(target.window_id, Record { target, ..moved });
+            // Placed on `to` now, wherever it had gone from `from`.
+            d.records.insert(
+                target.window_id,
+                Record {
+                    target,
+                    left: false,
+                    ..moved
+                },
+            );
             // Its own window again on this display (ADR 0017).
             d.given.remove(&target.window_id);
         }
@@ -3072,6 +3102,71 @@ mod tests {
         d.begin_takeover(8);
         let refused = d.move_between(8, 7, launched(2), true).unwrap_err();
         assert!(refused.contains("operating display 8"), "{refused}");
+    }
+
+    /// The mark a regather leaves on a window that left on its own lasts
+    /// while the window is away: a placement that fails puts the record
+    /// back with it, and one that claims the window again drops it.
+    #[test]
+    fn a_window_that_left_on_its_own_stays_marked_until_placed_again() {
+        let mut d = two_of_one_session();
+        d.get_mut(7).unwrap().started.insert(5);
+        d.claim_on(7, launched(1), Origin::Launched, None);
+        d.claim_on(7, users(2), Origin::HandedOver, None);
+        let left = |d: &Displays<()>, id, window| d.get(id).unwrap().records[&window].left;
+        assert!(!left(&d, 7, 1) && !left(&d, 7, 2));
+        d.mark_left_on(7, 1, true);
+        d.mark_left_on(7, 2, true);
+        d.mark_left_on(7, 3, true);
+        assert!(left(&d, 7, 1) && left(&d, 7, 2));
+        assert!(!d.get(7).unwrap().records.contains_key(&3), "no record");
+        // Still a stray the agent can place.
+        assert!(d.get(7).unwrap().is_stray(launched(1), false));
+
+        // place_window claims it, the app refuses, the record comes back.
+        let before = d.get(7).unwrap().records.get(&1).cloned();
+        d.claim_on(7, launched(1), Origin::Placed, None);
+        assert!(!left(&d, 7, 1), "placed again");
+        d.restore_record_on(7, 1, before);
+        assert!(left(&d, 7, 1), "it didn't stay: away as before");
+
+        // A Handover placed again keeps its record and loses the mark.
+        d.claim_on(7, users(2), Origin::Placed, None);
+        let record = &d.get(7).unwrap().records[&2];
+        assert!(record.origin == Origin::HandedOver && !record.left);
+
+        // Moved to the session's other display: placed there.
+        d.move_between(7, 8, launched(1), true).unwrap();
+        assert!(!left(&d, 8, 1));
+        // Home again, as a regather saw.
+        d.mark_left_on(8, 1, true);
+        d.mark_left_on(8, 1, false);
+        assert!(!left(&d, 8, 1));
+    }
+
+    /// place_window reads the record, claims the window and holds it for
+    /// over a second. A regather that marks the record meanwhile saw the
+    /// window leave on its own: a placement that then fails puts the old
+    /// record back and keeps that mark.
+    #[test]
+    fn a_mark_made_while_a_placement_ran_outlasts_its_failure() {
+        let mut d = two_of_one_session();
+        d.get_mut(7).unwrap().started.insert(5);
+        d.claim_on(7, launched(1), Origin::Launched, None);
+        let before = d.get(7).unwrap().records.get(&1).cloned();
+        assert!(before.as_ref().is_some_and(|r| !r.left));
+        d.claim_on(7, launched(1), Origin::Placed, None);
+        d.mark_left_on(7, 1, true);
+        d.restore_record_on(7, 1, before);
+        let record = &d.get(7).unwrap().records[&1];
+        assert!(record.left, "the regather's mark stays");
+        assert!(record.origin == Origin::Launched, "the record from before");
+
+        // A window with no record before has none after, mark or not.
+        d.claim_on(7, launched(3), Origin::Placed, None);
+        d.mark_left_on(7, 3, true);
+        d.restore_record_on(7, 3, None);
+        assert!(!d.get(7).unwrap().records.contains_key(&3));
     }
 
     #[test]

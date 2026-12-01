@@ -6848,6 +6848,11 @@ open -a AeroSpace";
     /// and this regather still the latest: a Take Back or a newer display
     /// change meanwhile wins. A window that doesn't leave on its return
     /// keeps its record.
+    ///
+    /// A window its app or the user moves to the user's screen meanwhile is
+    /// left there and its record marked. Each look reads the mark from the
+    /// record, so this regather and the next leave the window there, and a
+    /// placement that drops the mark meanwhile is heeded at the next look.
     fn schedule_regather(&mut self, cx: &mut Context<Self>) {
         use agent_screen_model::regather::{self, Regather, Step};
         self.regather_generation += 1;
@@ -6881,15 +6886,32 @@ open -a AeroSpace";
                         Some(false) => continue,
                         Some(true) => {}
                     }
-                    let (own, frame) = cx
+                    let (own, users, frame) = cx
                         .background_executor()
                         .spawn(async move {
                             // By owner too: a remote panel may miss a
                             // targeted lookup while the full list has it.
-                            (cg::display_bounds(id), cg::routing_window_bounds(target))
+                            (
+                                cg::display_bounds(id),
+                                user_screens(),
+                                cg::routing_window_bounds(target),
+                            )
                         })
                         .await;
-                    match state.step(window, id, regather::place(frame, own)) {
+                    // The mark as the step is decided, with no wait between
+                    // this and marking: a placement may have dropped it
+                    // during the look.
+                    let marked = this
+                        .update(cx, |shell, cx| shell.regather_record(generation, id, target, cx))
+                        .ok()
+                        .flatten();
+                    let Some(marked) = marked else {
+                        return;
+                    };
+                    let Some(marked) = marked else {
+                        continue;
+                    };
+                    match state.step(window, id, regather::place(frame, own, &users), marked) {
                         Step::Stay => {}
                         Step::Back => log::info!(
                             "window {window} is back on display {id} after the displays changed"
@@ -6912,10 +6934,22 @@ open -a AeroSpace";
                             let Some(seen) = seen else {
                                 continue;
                             };
-                            let moved = cx
+                            // Where the move left it, read at once: home
+                            // now and on the user's screen at a later pass,
+                            // its app moved it away.
+                            let (moved, after) = cx
                                 .background_executor()
-                                .spawn(async move { windows::put_back_unless_returned(target, own, seen) })
+                                .spawn(async move {
+                                    let moved = windows::put_back_unless_returned(target, own, seen);
+                                    let after = regather::place(
+                                        cg::routing_window_bounds(target),
+                                        cg::display_bounds(id),
+                                        &users,
+                                    );
+                                    (moved, after)
+                                })
                                 .await;
+                            state.after_put_back(window, id, after);
                             log::info!(
                                 "window {window} fell off display {id} as the displays changed, now at {frame:?}; put back (try {}): {moved:?}",
                                 state.tries(window, id)
@@ -6927,6 +6961,26 @@ open -a AeroSpace";
                             );
                             if owns(&this, cx) == Some(true) {
                                 let _ = this.update(cx, |shell, cx| shell.regather_forget(id, window, cx));
+                            }
+                        }
+                        // Marked only while this regather is the latest:
+                        // a newer display change may have moved it.
+                        Step::Left => {
+                            if owns(&this, cx) == Some(true) {
+                                log::info!(
+                                    "window {window} left display {id} on its own after the displays changed, now at {frame:?}: its app or the user moved it, and it stays there as a stray"
+                                );
+                                let _ = this
+                                    .update(cx, |shell, cx| shell.regather_mark(id, window, true, cx));
+                            }
+                        }
+                        Step::Returned => {
+                            log::info!(
+                                "window {window}, which had left display {id} on its own, is home again"
+                            );
+                            if owns(&this, cx) == Some(true) {
+                                let _ = this
+                                    .update(cx, |shell, cx| shell.regather_mark(id, window, false, cx));
                             }
                         }
                         Step::HandToUser => {
@@ -7062,6 +7116,20 @@ open -a AeroSpace";
         target: WindowTarget,
         cx: &App,
     ) -> Option<bool> {
+        self.regather_record(generation, id, target, cx)
+            .map(|record| record.is_some())
+    }
+
+    /// None once a newer regather started; else `target`'s record on live
+    /// display `id`, if it is still there: whether it is marked as having
+    /// left on its own.
+    fn regather_record(
+        &self,
+        generation: u64,
+        id: DisplayId,
+        target: WindowTarget,
+        cx: &App,
+    ) -> Option<Option<bool>> {
         if self.regather_generation != generation {
             return None;
         }
@@ -7072,7 +7140,8 @@ open -a AeroSpace";
                 .get(id)
                 .filter(|d| !d.is_ended())
                 .and_then(|d| d.records.get(&target.window_id))
-                .is_some_and(|r| r.target == target),
+                .filter(|r| r.target == target)
+                .map(|r| r.left),
         )
     }
 
@@ -7091,6 +7160,13 @@ open -a AeroSpace";
             core.displays.forget_on(id, window);
             cx.notify();
         });
+    }
+
+    /// A regather saw `window` leave display `id` on its own (`left`), or
+    /// come home again.
+    fn regather_mark(&mut self, id: DisplayId, window: u32, left: bool, cx: &mut Context<Self>) {
+        self.core
+            .update(cx, |core, _| core.displays.mark_left_on(id, window, left));
     }
 
     /// For `debugRegather`: the latest display change's regather and
@@ -7244,6 +7320,16 @@ fn name(app: &str, title: &str) -> String {
 
 fn main_screen_name() -> Option<String> {
     app::screen_name(cg::main_display(), MainThreadMarker::new()?)
+}
+
+/// The frames of the user's screens: the online displays that are neither
+/// Agent Screen's nor AeroSpace's closet. Blocking.
+fn user_screens() -> Vec<Rect> {
+    cg::active_displays()
+        .into_iter()
+        .filter(|&id| cg::window_display_role(id) == crate::model::DisplayRole::User)
+        .map(cg::display_bounds)
+        .collect()
 }
 
 fn beep() {

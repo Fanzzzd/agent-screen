@@ -6,11 +6,23 @@
 //! resizing its window past a small display does: once when told, then
 //! each time 300 ms after it lands on another screen.
 //!
+//! The regather that making the display starts (#291) looks for 12 s and
+//! more, all through this script. It put Field's window back at its
+//! passes, against Field and beside place_window, and the checks here
+//! passed or failed by when a pass fell. Field's window was home at that
+//! regather's first looks and then moved by Field, so the regather must
+//! leave it: the last check watches the window until the regather is
+//! over. The app
+//! never counts you idle here (AGENTSCREEN_IDLE_SECS), so no spare is made
+//! while Field moves: a display change in the same second as an app's own
+//! move can't be told from a fall, and is put back once.
+//!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e placeheld
 //!
 //! Makes 2 displays. Field moves between the target and the user stand-in stage.
 
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
     Control, McpClient, check, field_app, instance, json, open_user_stage, pid_of, run, sh_lenient,
@@ -25,7 +37,10 @@ fn main() -> ExitCode {
     }
     run(|| {
         let field = field_app()?;
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+        start_test_app(&[
+            ("AGENTSCREEN_LANG", "en"),
+            ("AGENTSCREEN_IDLE_SECS", "1000000"),
+        ])?;
         // Field moves to the user stand-in stage.
         let mut process = FieldProcess::default();
         let result = test(field.to_str().unwrap(), &mut process);
@@ -156,6 +171,29 @@ fn test(field: &str, process: &mut FieldProcess) -> Result<()> {
         "the window is still a stray to place, not a request to the user",
         stray(&client, id, window)?,
         format!("window {window}"),
+    );
+
+    sign_step("the regather leaves Field's own move alone / 显示器变化后的归位不动 Field");
+    // Field still moves its window back 300 ms after each landing, so a
+    // put back shows on the display for that long: look every 100 ms.
+    let start = Instant::now();
+    let mut put_back = false;
+    let mut settled = false;
+    while start.elapsed() < Duration::from_secs(30) {
+        put_back |= on_display(&client, id, window)?;
+        if stage.call("debugRegather", json!({}))?["running"] == false {
+            settled = true;
+            break;
+        }
+        sleep_ms(100);
+    }
+    check(
+        "the regather of the display's creation never puts back the window Field moved away",
+        settled && !put_back && stray(&client, id, window)?,
+        format!(
+            "settled: {settled}, seen on the display: {put_back}, at {}",
+            process.whereabouts()
+        ),
     );
     process.signal("-TERM");
     process.pid = None;
