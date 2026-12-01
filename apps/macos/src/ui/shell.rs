@@ -6850,29 +6850,16 @@ open -a AeroSpace";
     /// keeps its record.
     ///
     /// A window its app or the user moves to the user's screen meanwhile is
-    /// left there and its record marked, so the next regather, which starts
-    /// from the marks read here, leaves it too.
+    /// left there and its record marked. Each look reads the mark from the
+    /// record, so this regather and the next leave the window there, and a
+    /// placement that drops the mark meanwhile is heeded at the next look.
     fn schedule_regather(&mut self, cx: &mut Context<Self>) {
         use agent_screen_model::regather::{self, Regather, Step};
         self.regather_generation += 1;
         let generation = self.regather_generation;
         self.regather_running = Some(generation);
-        let marked: Vec<regather::Key> = self
-            .core
-            .read(cx)
-            .displays
-            .list
-            .iter()
-            .filter(|d| !d.is_ended())
-            .flat_map(|d| {
-                d.records
-                    .values()
-                    .filter(|r| r.left)
-                    .map(move |r| (r.target.window_id, d.id))
-            })
-            .collect();
         cx.spawn(async move |this, cx| {
-            let mut state = Regather::after_change(marked);
+            let mut state = Regather::new();
             let mut pass = 0;
             while state.runs(pass) {
                 cx.background_executor()
@@ -6911,7 +6898,20 @@ open -a AeroSpace";
                             )
                         })
                         .await;
-                    match state.step(window, id, regather::place(frame, own, &users)) {
+                    // The mark as the step is decided, with no wait between
+                    // this and marking: a placement may have dropped it
+                    // during the look.
+                    let marked = this
+                        .update(cx, |shell, cx| shell.regather_record(generation, id, target, cx))
+                        .ok()
+                        .flatten();
+                    let Some(marked) = marked else {
+                        return;
+                    };
+                    let Some(marked) = marked else {
+                        continue;
+                    };
+                    match state.step(window, id, regather::place(frame, own, &users), marked) {
                         Step::Stay => {}
                         Step::Back => log::info!(
                             "window {window} is back on display {id} after the displays changed"
@@ -7116,6 +7116,20 @@ open -a AeroSpace";
         target: WindowTarget,
         cx: &App,
     ) -> Option<bool> {
+        self.regather_record(generation, id, target, cx)
+            .map(|record| record.is_some())
+    }
+
+    /// None once a newer regather started; else `target`'s record on live
+    /// display `id`, if it is still there: whether it is marked as having
+    /// left on its own.
+    fn regather_record(
+        &self,
+        generation: u64,
+        id: DisplayId,
+        target: WindowTarget,
+        cx: &App,
+    ) -> Option<Option<bool>> {
         if self.regather_generation != generation {
             return None;
         }
@@ -7126,7 +7140,8 @@ open -a AeroSpace";
                 .get(id)
                 .filter(|d| !d.is_ended())
                 .and_then(|d| d.records.get(&target.window_id))
-                .is_some_and(|r| r.target == target),
+                .filter(|r| r.target == target)
+                .map(|r| r.left),
         )
     }
 

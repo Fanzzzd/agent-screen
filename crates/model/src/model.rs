@@ -831,10 +831,15 @@ impl<H> Displays<H> {
         restored
     }
 
+    /// A placement of `window` on `id` failed: put its record back as it
+    /// was before, `record`. A mark a regather put on the record while the
+    /// placement ran stays: the window left on its own meanwhile, and that
+    /// regather may be over.
     pub fn restore_record_on(&mut self, id: DisplayId, window: WindowId, record: Option<Record>) {
         if let Some(d) = self.get_mut(id) {
             match record {
-                Some(record) => {
+                Some(mut record) => {
+                    record.left |= d.records.get(&window).is_some_and(|r| r.left);
                     d.records.insert(window, record);
                 }
                 None => d.forget(window),
@@ -3137,6 +3142,31 @@ mod tests {
         d.mark_left_on(8, 1, true);
         d.mark_left_on(8, 1, false);
         assert!(!left(&d, 8, 1));
+    }
+
+    /// place_window reads the record, claims the window and holds it for
+    /// over a second. A regather that marks the record meanwhile saw the
+    /// window leave on its own: a placement that then fails puts the old
+    /// record back and keeps that mark.
+    #[test]
+    fn a_mark_made_while_a_placement_ran_outlasts_its_failure() {
+        let mut d = two_of_one_session();
+        d.get_mut(7).unwrap().started.insert(5);
+        d.claim_on(7, launched(1), Origin::Launched, None);
+        let before = d.get(7).unwrap().records.get(&1).cloned();
+        assert!(before.as_ref().is_some_and(|r| !r.left));
+        d.claim_on(7, launched(1), Origin::Placed, None);
+        d.mark_left_on(7, 1, true);
+        d.restore_record_on(7, 1, before);
+        let record = &d.get(7).unwrap().records[&1];
+        assert!(record.left, "the regather's mark stays");
+        assert!(record.origin == Origin::Launched, "the record from before");
+
+        // A window with no record before has none after, mark or not.
+        d.claim_on(7, launched(3), Origin::Placed, None);
+        d.mark_left_on(7, 3, true);
+        d.restore_record_on(7, 3, None);
+        assert!(!d.get(7).unwrap().records.contains_key(&3));
     }
 
     #[test]
