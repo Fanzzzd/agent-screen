@@ -184,12 +184,18 @@ fn twins_ours(id: u32) -> bool {
 
 /// Release kept twins that share a unit number with a display of Agent
 /// Screen's: the displays changed, and a filler that filled a gap may now
-/// pair with one in use.
-pub fn release_fillers_twinning_ours() {
+/// pair with one in use. One frozen on the old side stays: it takes part in
+/// the arrangement, and a busy display may hang on it (ADR 0026).
+/// `virtual_ids` are this instance's displays.
+pub fn release_fillers_twinning_ours(virtual_ids: &[u32]) {
+    if filler_ids().is_empty() {
+        return;
+    }
+    let old = old_side(virtual_ids);
     let mut fillers = FILLERS.lock().unwrap_or_else(|e| e.into_inner());
     let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *fillers)
         .into_iter()
-        .partition(|f| twins_ours(f.id));
+        .partition(|f| twins_ours(f.id) && !old.frozen(f.id));
     *fillers = kept;
     drop(fillers);
     for filler in gone {
@@ -201,12 +207,19 @@ pub fn release_fillers_twinning_ours() {
     }
 }
 
-/// Release the kept twins, once Agent Screen has no other display.
-pub fn release_fillers() {
-    let fillers = std::mem::take(&mut *FILLERS.lock().unwrap_or_else(|e| e.into_inner()));
-    for filler in fillers {
+/// Release the kept twins, once Agent Screen has no other display, but
+/// those `old` keeps on the old side (`OldSide::stays`). Whether one went.
+pub fn release_fillers(old: &arrangement::OldSide) -> bool {
+    let mut fillers = FILLERS.lock().unwrap_or_else(|e| e.into_inner());
+    let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut *fillers)
+        .into_iter()
+        .partition(|f| old.stays(f.id));
+    *fillers = kept;
+    drop(fillers);
+    for filler in &gone {
         crate::lifecycle::note("released", filler.id, "filler");
     }
+    !gone.is_empty()
 }
 
 impl VirtualDisplay {
@@ -1116,7 +1129,7 @@ fn unmirror(new: &[u32], others: &[u32], before: &[arrangement::Screen]) -> bool
             },
         });
     }
-    let parked = plan(&screens);
+    let parked = plan(&screens, new);
     let mirrors_now: Vec<(u32, u32)> = online
         .iter()
         .filter_map(|&d| cg::mirrors(d).map(|m| (d, m)))
@@ -1351,7 +1364,7 @@ pub async fn create_parked(
         let online = cg::online().len();
         let previous_fillers = filler_ids();
         let made = VirtualDisplay::create(&name, width, height, serial, &others, &before_screens);
-        let parked = made.and_then(|made| park_owned(made, others, &before, &before_screens));
+        let parked = made.and_then(|made| park_owned(made, others, &before, &before_screens, true));
         match &parked {
             Ok(_) => record(Outcome::Parked),
             Err(NotMade::OnUser { unit }) => record(Outcome::Mirrored {
@@ -1428,7 +1441,7 @@ pub async fn reuse_parked(
             record(Outcome::Reused);
             return Some(handle);
         }
-        let parked = park_owned(handle, ids, &before, &before_screens);
+        let parked = park_owned(handle, ids, &before, &before_screens, false);
         match &parked {
             Ok(_) => record(Outcome::Reused),
             Err(NotMade::OnUser { unit }) => record(Outcome::Mirrored {
@@ -1448,21 +1461,33 @@ fn others_of(ids: &[u32], id: u32) -> Vec<u32> {
     ids.iter().copied().filter(|&d| d != id).collect()
 }
 
-/// Runs only on the display worker, for a new handle or a resized spare.
-/// macOS may put a display in a mirror set a moment after making it: one
-/// that lands on the user's screen meanwhile is unmirrored once
+/// Runs only on the display worker, for a new handle (`new`) or a resized
+/// spare. macOS may put a display in a mirror set a moment after making it:
+/// one that lands on the user's screen meanwhile is unmirrored once
 /// (`unmirror`), and goes at once if that fails or the mirror comes back.
+///
+/// A new display parks on the current side, wherever macOS put it: one it
+/// restored to a spot on the frozen old side is not kept there (ADR 0026).
 fn park_owned(
     made: VirtualDisplay,
     mut ids: Vec<u32>,
     before: &[(u32, (f64, f64))],
     before_screens: &[arrangement::Screen],
+    new: bool,
 ) -> Result<VirtualDisplay, NotMade> {
     let id = made.id;
-    ids.push(id);
     // Include fillers retained during this creation, not just the ones
     // known when the UI queued the job.
     let fillers = filler_ids();
+    // The displays that came with this creation, the twins kept for it too.
+    let arriving: Vec<u32> = if new {
+        std::iter::once(id)
+            .chain(fillers.iter().copied().filter(|f| !ids.contains(f)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    ids.push(id);
     ids.extend(fillers.iter().copied());
     ids.sort_unstable();
     ids.dedup();
@@ -1482,17 +1507,17 @@ fn park_owned(
             return Err(NotMade::OnUser { unit });
         }
         crate::core::park_fillers(&ids);
-        if tuck_away_restoring(id, &ids, before)
-            && is_tucked(id, &ids)
+        if tuck_away_restoring(id, &ids, before, &arriving)
+            && tucked(id, &ids, &arriving)
             && fillers
                 .iter()
-                .all(|&f| !cg::is_online(f) || is_tucked(f, &ids))
+                .all(|&f| !cg::is_online(f) || tucked(f, &ids, &arriving))
         {
             crate::lifecycle::note("parked", id, &format!("tries={}", attempt + 1));
             return Ok(made);
         }
     }
-    let why = parking_failure(id, &ids, &fillers, before);
+    let why = parking_failure(id, &ids, &fillers, before, &arriving);
     log::warn!("display {id}: macOS did not verify a safe position ({why}); releasing it");
     crate::lifecycle::note("released", id, &format!("parking failed: {why}"));
     Err(NotMade::Unparked)
@@ -1501,7 +1526,13 @@ fn park_owned(
 /// Why the last parking check failed, for the display log: each display
 /// not back where it was before, whether `id` and each filler is out of
 /// the way, and where every display is.
-fn parking_failure(id: u32, ids: &[u32], fillers: &[u32], before: &[(u32, (f64, f64))]) -> String {
+fn parking_failure(
+    id: u32,
+    ids: &[u32],
+    fillers: &[u32],
+    before: &[(u32, (f64, f64))],
+    arriving: &[u32],
+) -> String {
     // The closet included, which macOS may move too.
     let online = cg::online();
     let rect = |d: u32| {
@@ -1530,7 +1561,7 @@ fn parking_failure(id: u32, ids: &[u32], fillers: &[u32], before: &[(u32, (f64, 
         .collect();
     let untucked: Vec<String> = fillers
         .iter()
-        .filter(|&&f| cg::is_online(f) && !is_tucked(f, ids))
+        .filter(|&&f| cg::is_online(f) && !tucked(f, ids, arriving))
         .map(|f| f.to_string())
         .collect();
     let all: Vec<String> = online
@@ -1539,7 +1570,7 @@ fn parking_failure(id: u32, ids: &[u32], fillers: &[u32], before: &[(u32, (f64, 
         .collect();
     format!(
         "tucked={} not restored=[{}] untucked fillers=[{}] online=[{}]",
-        is_tucked(id, ids),
+        tucked(id, ids, arriving),
         moved.join("; "),
         untucked.join(", "),
         all.join("; ")
@@ -1559,7 +1590,7 @@ pub fn tuck_away(id: u32, virtual_ids: &[u32]) -> bool {
     if knob("AGENTSCREEN_NO_PARK").is_some() {
         return true;
     }
-    tuck_away_restoring(id, virtual_ids, &[])
+    tuck_away_restoring(id, virtual_ids, &[], &[])
 }
 
 /// Where every display is now, to put back with `tuck_away_restoring`.
@@ -1577,8 +1608,15 @@ pub fn origins() -> Vec<(u32, (f64, f64))> {
 /// where `before` had them in the same change. macOS adds a display beside
 /// the main one and moves a display already there out of its way, then
 /// remembers that arrangement for this set of displays: without this, the
-/// user's monitor would stay moved, and move again each time.
-pub fn tuck_away_restoring(id: u32, virtual_ids: &[u32], before: &[(u32, (f64, f64))]) -> bool {
+/// user's monitor would stay moved, and move again each time. `arriving`
+/// are the displays just made, which park on the current side wherever
+/// macOS put them (`OldSide::arriving`).
+fn tuck_away_restoring(
+    id: u32,
+    virtual_ids: &[u32],
+    before: &[(u32, (f64, f64))],
+    arriving: &[u32],
+) -> bool {
     if knob("AGENTSCREEN_NO_PARK").is_some() {
         return true;
     }
@@ -1592,7 +1630,7 @@ pub fn tuck_away_restoring(id: u32, virtual_ids: &[u32], before: &[(u32, (f64, f
         })
         .collect();
     let screens = screens(&online, virtual_ids, &restore);
-    let mut moves: Vec<(u32, (f64, f64))> = plan(&screens)
+    let mut moves: Vec<(u32, (f64, f64))> = plan(&screens, arriving)
         .into_iter()
         .filter(|&(d, (x, y))| {
             let now = cg::display_bounds(d);
@@ -1626,24 +1664,30 @@ pub fn tuck_away_restoring(id: u32, virtual_ids: &[u32], before: &[(u32, (f64, f
         let now = cg::display_bounds(d);
         !after.contains(&d) || (now.x, now.y) == (x, y)
     });
-    !parking_refused() && restored && placed(id, &self::screens(&after, virtual_ids, &[]))
+    !parking_refused() && restored && placed(id, &self::screens(&after, virtual_ids, &[]), arriving)
 }
 
 /// The side Agent Screen's displays park on, and the displays of ours that
 /// are busy: with a session (`in_use`), or with windows left on a spare or
 /// ended display (`with_windows`). While one of them sits on the old side
 /// after a change of side, that side is frozen (`arrangement::OldSide`).
-/// `Core` sets them; the display worker reads them.
+/// `Core` sets them; the display worker reads them, and so does every
+/// release and hand-out path, at the moment it acts (`old_side`).
 struct Parking {
     side: arrangement::Side,
     in_use: Vec<u32>,
     with_windows: Vec<u32>,
+    /// False from a change of side until a probe has counted the windows on
+    /// the unused displays: till then the old side stays whole
+    /// (`OldSide::unprobed`).
+    probed: bool,
 }
 
 static PARKING: std::sync::Mutex<Parking> = std::sync::Mutex::new(Parking {
     side: arrangement::Side::Right,
     in_use: Vec::new(),
     with_windows: Vec::new(),
+    probed: true,
 });
 
 fn parking() -> std::sync::MutexGuard<'static, Parking> {
@@ -1655,54 +1699,76 @@ pub fn side() -> arrangement::Side {
     parking().side
 }
 
+/// The side at launch, from the setting's file.
 pub fn set_side(side: arrangement::Side) {
     parking().side = side;
 }
 
-/// The displays of ours with a session, and the unused ones with windows.
-pub fn set_busy(in_use: Vec<u32>, with_windows: Vec<u32>) {
+/// The user changed the side. What the last probe counted on the unused
+/// displays was counted for the other side, or not at all: the old side
+/// stays whole until the next probe (`set_strays`).
+pub fn switch_side(side: arrangement::Side) {
     let mut p = parking();
-    p.in_use = in_use;
+    p.side = side;
+    p.probed = false;
+}
+
+/// The displays of ours with a session, as `Core` has them now. Set on the
+/// UI thread only, so a probe that started earlier never puts back an
+/// older list.
+pub fn set_in_use(in_use: Vec<u32>) {
+    parking().in_use = in_use;
+}
+
+/// The unused displays of ours a probe found windows on.
+pub fn set_strays(with_windows: Vec<u32>) {
+    let mut p = parking();
     p.with_windows = with_windows;
+    p.probed = true;
 }
 
 fn old_side_in(screens: &[arrangement::Screen]) -> (arrangement::OldSide, arrangement::Side) {
     let p = parking();
-    (
-        arrangement::OldSide::new(screens, p.side, &p.in_use, &p.with_windows),
-        p.side,
-    )
+    let old = if p.probed {
+        arrangement::OldSide::new(screens, p.side, &p.in_use, &p.with_windows)
+    } else {
+        arrangement::OldSide::unprobed(screens, p.side, &p.in_use)
+    };
+    (old, p.side)
 }
 
 /// The old side as the displays stand now, among `virtual_ids`, the
 /// displays of this instance: what every release and hand-out path asks
-/// before it lets a display go (ADR 0026).
+/// at the moment it lets a display go (ADR 0026). A few display queries
+/// and the model's rule, cheap enough for the UI thread.
 pub fn old_side(virtual_ids: &[u32]) -> arrangement::OldSide {
     let online = cg::active_displays();
     old_side_in(&screens(&online, virtual_ids, &[])).0
 }
 
 /// `screens` as the plan sees them for the current side, and the frozen
-/// displays of ours on the other side.
+/// displays of ours on the other side. The `arriving` ones, just made, are
+/// never among them.
 fn for_side(
     screens: &[arrangement::Screen],
+    arriving: &[u32],
 ) -> (Vec<arrangement::Screen>, arrangement::Side, Vec<u32>) {
     let (old, side) = old_side_in(screens);
-    let frozen = old.frozen_ids();
+    let frozen = old.arriving(arriving).frozen_ids();
     (arrangement::as_fixed(screens, &frozen), side, frozen)
 }
 
 /// `arrangement::plan` on the current side, the frozen old side kept where
 /// it is.
-fn plan(screens: &[arrangement::Screen]) -> Vec<(u32, (f64, f64))> {
-    let (screens, side, _) = for_side(screens);
+fn plan(screens: &[arrangement::Screen], arriving: &[u32]) -> Vec<(u32, (f64, f64))> {
+    let (screens, side, _) = for_side(screens, arriving);
     arrangement::plan(&screens, side)
 }
 
 /// Whether display `id` of ours sits where it belongs: parked safely on the
 /// current side, or frozen on the other side, where it was parked safely.
-fn placed(id: u32, screens: &[arrangement::Screen]) -> bool {
-    let (screens, side, kept) = for_side(screens);
+fn placed(id: u32, screens: &[arrangement::Screen], arriving: &[u32]) -> bool {
+    let (screens, side, kept) = for_side(screens, arriving);
     kept.contains(&id) || arrangement::parked_safely(id, &screens, side)
 }
 
@@ -1746,6 +1812,12 @@ fn screens(
 /// the user's displays and touching them at most at a corner. The user may have
 /// dragged it elsewhere in System Settings.
 pub fn is_tucked(id: u32, virtual_ids: &[u32]) -> bool {
+    tucked(id, virtual_ids, &[])
+}
+
+/// `is_tucked`, with the displays just made (`arriving`) held to the
+/// current side.
+fn tucked(id: u32, virtual_ids: &[u32], arriving: &[u32]) -> bool {
     if parking_refused() {
         return false;
     }
@@ -1757,7 +1829,7 @@ pub fn is_tucked(id: u32, virtual_ids: &[u32]) -> bool {
     if !online.contains(&id) || !virtual_ids.contains(&id) {
         return false;
     }
-    placed(id, &screens(&online, virtual_ids, &[]))
+    placed(id, &screens(&online, virtual_ids, &[]), arriving)
 }
 
 /// Whether every online virtual display of ours in `virtual_ids` reaches a

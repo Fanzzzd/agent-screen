@@ -2790,7 +2790,7 @@ async fn create_display(
             if let Some(why) = crate::mac::display::creation_refusal() {
                 return Err(ControlError::failed(why));
             }
-            if let Err(why) = core.update(cx, |c, _| c.budget_allows(&spare_snap.old_side)) {
+            if let Err(why) = core.update(cx, |c, _| c.budget_allows()) {
                 return Err(ControlError::failed(why));
             }
             if let Err(wait) = core.update(cx, |c, _| c.may_make()) {

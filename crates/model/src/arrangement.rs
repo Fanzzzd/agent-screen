@@ -205,6 +205,9 @@ pub struct OldSide {
     in_use: Vec<u32>,
     /// Those of them without one that still have windows on them.
     with_windows: Vec<u32>,
+    /// Nobody has counted the windows on the unused displays since the
+    /// user last changed the side (`unprobed`).
+    unprobed: bool,
 }
 
 impl OldSide {
@@ -235,11 +238,47 @@ impl OldSide {
             parked,
             in_use,
             with_windows,
+            unprobed: false,
+        }
+    }
+
+    /// The old side when the windows on its unused displays have not been
+    /// counted since the user last changed the side: a probe from before
+    /// the change says nothing about them. Every display there stays, and
+    /// none is released or crosses, until a probe has counted them.
+    pub fn unprobed(screens: &[Screen], side: Side, in_use: &[u32]) -> OldSide {
+        OldSide {
+            unprobed: true,
+            ..OldSide::new(screens, side, in_use, &[])
+        }
+    }
+
+    /// The old side as a display just made or handed out sees it: the
+    /// displays in `ids` are no part of it, wherever macOS put them. A new
+    /// display that macOS restores to a spot on the old side parks on the
+    /// current side like any other; it is never frozen where it landed.
+    pub fn arriving(&self, ids: &[u32]) -> OldSide {
+        let rest = |of: &[u32]| -> Vec<u32> {
+            of.iter().copied().filter(|id| !ids.contains(id)).collect()
+        };
+        OldSide {
+            parked: rest(&self.parked),
+            in_use: rest(&self.in_use),
+            with_windows: rest(&self.with_windows),
+            unprobed: self.unprobed,
         }
     }
 
     fn busy(&self) -> bool {
-        !self.in_use.is_empty() || !self.with_windows.is_empty()
+        !self.parked.is_empty()
+            && (self.unprobed || !self.in_use.is_empty() || !self.with_windows.is_empty())
+    }
+
+    /// The displays that keep the old side frozen: those with a session
+    /// first, then the unused ones with windows. What a refusal names, so
+    /// its reader knows what has to end.
+    pub fn busy_ids(&self) -> Vec<u32> {
+        [self.in_use.as_slice(), self.with_windows.as_slice()].concat()
     }
 
     /// The rule: a frozen display is not released, expired, moved or
@@ -274,7 +313,16 @@ impl OldSide {
     /// those windows to the user's screen, as releasing a display always
     /// does; moving the display would leave them off every display.
     pub fn releases(&self, id: u32) -> bool {
-        self.in_use.is_empty() && !self.with_windows.is_empty() && self.parked.contains(&id)
+        !self.unprobed
+            && self.in_use.is_empty()
+            && !self.with_windows.is_empty()
+            && self.parked.contains(&id)
+    }
+
+    /// Whether display `id` stays when idle tidy would let it go: frozen,
+    /// and not going with the whole old side (`releases`).
+    pub fn stays(&self, id: u32) -> bool {
+        self.frozen(id) && !self.releases(id)
     }
 
     /// Whether idle displays wait on the old side with nothing busy there:
@@ -1952,5 +2000,90 @@ mod tests {
         // On the side the user picked, nothing is ever frozen.
         let old = OldSide::new(&parked_right(), R, &[21], &[20]);
         assert!(old.frozen_ids().is_empty() && !old.thawed());
+    }
+
+    #[test]
+    fn a_new_display_restored_to_the_frozen_side_parks_on_the_current_side() {
+        // 21 holds a session on the right. macOS restores the new display
+        // 30 to the spot above 21, parked safely as the old side goes.
+        let mut s = parked_right();
+        s.push(at(30, 3840., -1600., 1280., 800.));
+        let old = OldSide::new(&s, L, &[21], &[]);
+        // Left to itself the old side would keep it: handed to an agent
+        // there, or a spare that counts toward no pool.
+        assert!(old.frozen(30));
+        let arriving = old.arriving(&[30]);
+        assert!(!arriving.frozen(30));
+        assert_eq!(arriving.frozen_ids(), vec![20, 21, 22]);
+        // The plan moves it, and only it, to the left.
+        let planned = plan(&as_fixed(&s, &arriving.frozen_ids()), L);
+        assert_eq!(planned, vec![(30, (-1280., -800.))]);
+        let after = with_origins(&s, &planned);
+        assert!(parked_safely(
+            30,
+            &as_fixed(&after, &arriving.frozen_ids()),
+            L
+        ));
+        // Where macOS put it, it is not parked: the caller tries again or
+        // releases it as unparked.
+        assert!(!parked_safely(30, &as_fixed(&s, &arriving.frozen_ids()), L));
+        // A new display alone there with nothing busy is not on a frozen
+        // side either way.
+        let s = vec![
+            user(1, 0., 0., 2560., 1440.),
+            at(30, 2560., -800., 1280., 800.),
+        ];
+        let old = OldSide::new(&s, L, &[], &[]).arriving(&[30]);
+        assert!(!old.frozen(30) && !old.thawed());
+        // Arriving on a side whose only busy display it would be: nothing
+        // else there is frozen for its sake.
+        let old = OldSide::new(&parked_right(), L, &[21], &[]).arriving(&[21]);
+        assert!(old.frozen_ids().is_empty() && old.thawed());
+    }
+
+    #[test]
+    fn an_old_side_nobody_probed_since_the_change_stays_whole() {
+        // The user changed the side while a probe was under way: its
+        // window counts are from before, when nothing was on an old side.
+        let s = parked_right();
+        let old = OldSide::unprobed(&s, L, &[]);
+        // A fresh probe might find a window on any of them: none is handed
+        // out, released or moved, and the old side neither goes nor crosses.
+        assert_eq!(old.frozen_ids(), vec![20, 21, 22]);
+        assert!([20, 21, 22].iter().all(|&id| old.stays(id)));
+        assert!(!old.releases(20) && !old.thawed());
+        assert!(old.ending(21, false).frozen(21));
+        assert!(old.busy_ids().is_empty());
+        // The sessions it knows of are named all the same.
+        assert_eq!(OldSide::unprobed(&s, L, &[21]).busy_ids(), vec![21]);
+        // With nothing of ours on the old side there is nothing to keep.
+        let s = vec![
+            user(1, 0., 0., 2560., 1440.),
+            at(20, -1280., -800., 1280., 800.),
+        ];
+        let old = OldSide::unprobed(&s, L, &[20]);
+        assert!(old.frozen_ids().is_empty() && !old.stays(20) && !old.thawed());
+    }
+
+    #[test]
+    fn tidy_leaves_a_frozen_display_and_lets_the_whole_old_side_go() {
+        let s = parked_right();
+        // A session on 21: the spare 20, the ended 22 and a filler beside
+        // them all stay.
+        let old = OldSide::new(&s, L, &[21], &[]);
+        assert!([20, 21, 22].iter().all(|&id| old.stays(id)));
+        assert!(!old.stays(30));
+        assert_eq!(old.busy_ids(), vec![21]);
+        // Only a stray window on 20 keeps the side: all of it goes at once.
+        let old = OldSide::new(&s, L, &[], &[20]);
+        assert!(
+            [20, 21, 22]
+                .iter()
+                .all(|&id| old.frozen(id) && !old.stays(id))
+        );
+        assert_eq!(old.busy_ids(), vec![20]);
+        // Nothing busy: nothing stays, and the displays cross.
+        let old = OldSide::new(&s, L, &[], &[]);
+        assert!(!old.stays(20) && old.busy_ids().is_empty());
     }
 }
