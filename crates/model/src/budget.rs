@@ -5,6 +5,7 @@
 //! added once WindowServer's color request would take longer than
 //! `BUDGET_MS`.
 
+use crate::arrangement::OldSide;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -94,6 +95,29 @@ impl ColorState {
             return Budget::Release { spares: true };
         }
         Budget::Refuse
+    }
+
+    /// The displays to release for one display more with `online`
+    /// online, among the ended ones in `retiring` and the `spares`; None to
+    /// refuse. A display `old` keeps frozen on the old side is never
+    /// released and frees nothing (ADR 0026).
+    pub fn release_for_one_more(
+        &self,
+        online: usize,
+        retiring: &[u32],
+        spares: &[u32],
+        old: &OldSide,
+    ) -> Option<Vec<u32>> {
+        let free = |ids: &[u32]| -> Vec<u32> {
+            ids.iter().copied().filter(|&id| !old.frozen(id)).collect()
+        };
+        let (retiring, spares) = (free(retiring), free(spares));
+        match self.allows(online, retiring.len(), spares.len()) {
+            Budget::Allow => Some(Vec::new()),
+            Budget::Release { spares: false } => Some(retiring),
+            Budget::Release { spares: true } => Some([retiring, spares].concat()),
+            Budget::Refuse => None,
+        }
     }
 }
 
@@ -223,5 +247,52 @@ mod tests {
         };
         assert_eq!(without.allows(2, 0, 0), Budget::Refuse);
         assert_eq!(with.allows(2, 0, 0), Budget::Allow);
+    }
+
+    #[test]
+    fn color_budget_never_releases_a_frozen_display() {
+        use crate::arrangement::{Role, Screen, Side};
+        use crate::model::Rect;
+        // After a switch to the left, 20 holds a session on the right; the
+        // ended 21 and the spare 22 beside it are frozen with it. 30 is a
+        // spare on the new side.
+        let ours = |id, x, y, order| Screen {
+            id,
+            rect: Rect::new(x, y, 1280., 800.),
+            role: Role::Ours { order },
+        };
+        let screens = [
+            Screen {
+                id: 1,
+                rect: Rect::new(0., 0., 2560., 1440.),
+                role: Role::User,
+            },
+            ours(20, 2560., -800., 1),
+            ours(21, 3840., -800., 2),
+            ours(22, 2560., -1600., 3),
+            ours(30, -1280., -800., 4),
+        ];
+        let old = OldSide::new(&screens, Side::Left, &[20], &[]);
+        // 100 records, no helper: 21 ms a display, so 1 fits and 2 don't.
+        let state = ColorState {
+            records: Some(100),
+            helper_ready: false,
+        };
+        // Five online: freeing the frozen two would not be enough anyway.
+        assert_eq!(state.release_for_one_more(5, &[21], &[22, 30], &old), None);
+        // One online: 30 alone makes room; 21 and 22 stay.
+        assert_eq!(
+            state.release_for_one_more(1, &[21], &[22, 30], &old),
+            Some(vec![30])
+        );
+        // Only frozen ones to release: refused, never released.
+        assert_eq!(state.release_for_one_more(1, &[21], &[22], &old), None);
+        // Once nothing on the old side is busy, they go as before.
+        let thawed = OldSide::new(&screens, Side::Left, &[], &[]);
+        assert_eq!(
+            state.release_for_one_more(1, &[21], &[22], &thawed),
+            Some(vec![21])
+        );
+        assert_eq!(state.release_for_one_more(1, &[], &[], &old), None);
     }
 }

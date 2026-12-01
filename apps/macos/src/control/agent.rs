@@ -2771,8 +2771,8 @@ async fn create_display(
     // reconfiguration every app handles, so agents get only so many.
     // A spare of another size takes this one: a mode change, where a new
     // display would add one more for every later display change to cost.
-    let (spare_ids, virtual_ids) = core.read_with(cx, |c, _| (c.spare_ids(), c.virtual_ids()));
-    let spare_snap = off(cx, move || Core::probe_spares(&spare_ids, &virtual_ids)).await;
+    let (spare_ids, scope) = core.read_with(cx, |c, _| (c.spare_ids(), c.park_scope()));
+    let spare_snap = off(cx, move || Core::probe_spares(&spare_ids, &scope)).await;
     let spare = match core.update(cx, |c, _| c.take_spare_with((width, height), &spare_snap)) {
         Some((handle, name, resize)) => {
             let others = core.read_with(cx, |c, _| c.virtual_ids());
@@ -2790,7 +2790,7 @@ async fn create_display(
             if let Some(why) = crate::mac::display::creation_refusal() {
                 return Err(ControlError::failed(why));
             }
-            if let Err(why) = core.update(cx, |c, _| c.budget_allows()) {
+            if let Err(why) = core.update(cx, |c, _| c.budget_allows(&spare_snap.old_side)) {
                 return Err(ControlError::failed(why));
             }
             if let Err(wait) = core.update(cx, |c, _| c.may_make()) {

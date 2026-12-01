@@ -185,95 +185,108 @@ pub fn outer_edge_is_users(screens: &[Screen], side: Side) -> bool {
     }
 }
 
-/// How a change of side reaches displays already parked: the displays of
-/// ours that stay where they are, on the other side, until they end.
+/// The displays of ours left parked on the other side after the user
+/// changed `side`, and the one rule every path that releases, expires,
+/// moves or hands out a display consults (ADR 0026).
 ///
-/// A display in `held`, one with a session or windows, keeps its place:
-/// moving it across the user's screens moves only its viewport, and every
-/// window on it would need an Accessibility move to follow, leaving any
-/// that fail off every display (#204, ADR 0018). A spare on the other side
-/// stays too while a held display there would float without it, since
-/// macOS would then move displays itself. Every other display of ours,
-/// spares and new ones, goes to `side` at once. The spares are dropped
-/// from the far end first, as `plan` unpins.
-pub fn kept_on_other_side(screens: &[Screen], side: Side, held: &[u32]) -> Vec<u32> {
-    let other = side.other();
-    let parked_there = |s: &&Screen| {
-        matches!(s.role, Role::Ours { .. }) && out_of_the_way(&s.rect, screens, other)
-    };
-    let mut kept: Vec<u32> = screens
-        .iter()
-        .filter(parked_there)
-        .filter(|s| held.contains(&s.id))
-        .map(|s| s.id)
-        .collect();
-    if kept.is_empty() {
-        return kept;
-    }
-    let held_there = kept.clone();
-    // The spares there, the far end first: highest, then outermost.
-    let mut spares: Vec<Screen> = facing(screens, other)
-        .into_iter()
-        .filter(|s| !held.contains(&s.id))
-        .filter(|s| {
-            screens
-                .iter()
-                .find(|o| o.id == s.id)
-                .is_some_and(|o| parked_there(&o))
-        })
-        .collect();
-    spares.sort_by(|a, b| {
-        (a.rect.y, -a.rect.x)
-            .partial_cmp(&(b.rect.y, -b.rect.x))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    kept.extend(spares.iter().map(|s| s.id));
-    for spare in &spares {
-        let without: Vec<Screen> = screens
+/// While any of them is busy, with a session or windows, the old side is
+/// frozen: none of its displays goes anywhere. Moving a busy display moves
+/// only its viewport and leaves its windows off every display (#204, ADR
+/// 0018), and releasing or moving an idle one there could leave a busy one
+/// floating, which macOS answers by moving displays itself. A frozen spare
+/// is no spare: no session takes it and it counts toward no spare target,
+/// so a new display goes to the new side. Once nothing on the old side is
+/// busy, its idle displays all go at once.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OldSide {
+    /// Ours parked safely on the side opposite the current one.
+    parked: Vec<u32>,
+    /// Those of them with a session.
+    in_use: Vec<u32>,
+    /// Those of them without one that still have windows on them.
+    with_windows: Vec<u32>,
+}
+
+impl OldSide {
+    /// The old side as `screens` show it. `in_use` are the displays with a
+    /// session; `with_windows` the others that still have windows on them,
+    /// spares or ended displays holding a stray window.
+    pub fn new(screens: &[Screen], side: Side, in_use: &[u32], with_windows: &[u32]) -> OldSide {
+        let other = side.other();
+        let parked: Vec<u32> = screens
             .iter()
-            .filter(|s| match s.role {
-                Role::User | Role::Fixed => true,
-                Role::Ours { .. } => s.id != spare.id && kept.contains(&s.id),
-            })
-            .copied()
+            .filter(|s| matches!(s.role, Role::Ours { .. }))
+            .filter(|s| out_of_the_way(&s.rect, screens, other))
+            .map(|s| s.id)
             .collect();
-        let reached = reachable_from_user(&without);
-        if held_there.iter().all(|id| reached.contains(id)) {
-            kept.retain(|&id| id != spare.id);
+        let among = |ids: &[u32]| -> Vec<u32> {
+            parked
+                .iter()
+                .copied()
+                .filter(|id| ids.contains(id))
+                .collect()
+        };
+        let in_use = among(in_use);
+        let with_windows = among(with_windows)
+            .into_iter()
+            .filter(|id| !in_use.contains(id))
+            .collect();
+        OldSide {
+            parked,
+            in_use,
+            with_windows,
         }
     }
-    kept
-}
 
-/// The displays of ours `kept_on_other_side` keeps that nothing uses: the
-/// spares and ended displays that attach a held display on the other side
-/// to the user's screens. Releasing one would leave that display floating,
-/// so they stay until it ends, and no new session takes one, which would
-/// hold the old edge longer.
-pub fn bridges(screens: &[Screen], side: Side, held: &[u32]) -> Vec<u32> {
-    kept_on_other_side(screens, side, held)
-        .into_iter()
-        .filter(|id| !held.contains(id))
-        .collect()
-}
+    fn busy(&self) -> bool {
+        !self.in_use.is_empty() || !self.with_windows.is_empty()
+    }
 
-/// The displays of ours a change of side leaves in place (`held` in
-/// `kept_on_other_side`): every display a session uses, and any other one,
-/// a spare or an ended display, that still has windows on it. Moving such
-/// a display would leave its windows at their old coordinates, off every
-/// display.
-pub fn busy(in_use: &[u32], window_counts: &[(u32, usize)]) -> Vec<u32> {
-    let mut busy = in_use.to_vec();
-    for &(id, count) in window_counts {
-        if count > 0 && !busy.contains(&id) {
-            busy.push(id);
+    /// The rule: a frozen display is not released, expired, moved or
+    /// handed out by any path, and counts toward no spare target.
+    pub fn frozen(&self, id: u32) -> bool {
+        self.busy() && self.parked.contains(&id)
+    }
+
+    /// Every frozen display, which `plan` sees as Fixed.
+    pub fn frozen_ids(&self) -> Vec<u32> {
+        if self.busy() {
+            self.parked.clone()
+        } else {
+            Vec::new()
         }
     }
-    busy
+
+    /// The old side once display `id`'s session ends, `windows` left on
+    /// it: frozen still if anything else there is busy, or if windows stay.
+    pub fn ending(&self, id: u32, windows: bool) -> OldSide {
+        let mut next = self.clone();
+        next.in_use.retain(|&d| d != id);
+        if windows && self.parked.contains(&id) && !next.with_windows.contains(&id) {
+            next.with_windows.push(id);
+        }
+        next
+    }
+
+    /// Whether display `id` goes now, with the rest of the old side, in one
+    /// display change, by release: nothing there has a session, and only
+    /// windows idle tidy couldn't move back keep it busy. Releasing brings
+    /// those windows to the user's screen, as releasing a display always
+    /// does; moving the display would leave them off every display.
+    pub fn releases(&self, id: u32) -> bool {
+        self.in_use.is_empty() && !self.with_windows.is_empty() && self.parked.contains(&id)
+    }
+
+    /// Whether idle displays wait on the old side with nothing busy there:
+    /// `Core` parks again, and they all cross in one display change.
+    pub fn thawed(&self) -> bool {
+        !self.busy() && !self.parked.is_empty()
+    }
 }
 
 /// `screens` with the displays in `ids` as `Role::Fixed`: displays of ours
-/// that `plan` keeps clear of and never moves, as `kept_on_other_side`'s.
+/// that `plan` keeps clear of and never moves, as the frozen ones of
+/// `OldSide`.
 pub fn as_fixed(screens: &[Screen], ids: &[u32]) -> Vec<Screen> {
     screens
         .iter()
@@ -1833,97 +1846,111 @@ mod tests {
     }
 
     #[test]
-    fn switching_sides_moves_every_display_when_none_is_held() {
+    fn switching_sides_moves_every_display_when_none_is_busy() {
         let s = parked_right();
-        assert!(kept_on_other_side(&s, L, &[]).is_empty());
-        let planned = plan(&s, L);
+        let old = OldSide::new(&s, L, &[], &[]);
+        assert!(old.frozen_ids().is_empty());
+        assert!(old.thawed());
+        assert!(!old.releases(20));
+        let planned = plan(&as_fixed(&s, &old.frozen_ids()), L);
         let after = with_origins(&s, &planned);
+        assert_eq!(planned.len(), 3);
         assert!(planned.iter().all(|&(_, (x, _))| x < 0.), "{planned:?}");
         assert!(outer_edge_is_users(&after, L));
         assert_plan_safe(&s);
     }
 
     #[test]
-    fn a_held_display_stays_on_its_side_and_free_spares_cross() {
-        // 21 holds a session; 20 bridges it to the user's screen, 22 does
-        // nothing for it.
+    fn a_busy_display_freezes_the_whole_old_side() {
+        // 21 holds a session. 20 attaches it to the user's screen; 22
+        // attaches nothing. All three stay, and only a new display moves.
         let s = parked_right();
-        let kept = kept_on_other_side(&s, L, &[21]);
-        assert_eq!(kept, vec![21, 20]);
-        let s2 = as_fixed(&s, &kept);
-        let planned = plan(&s2, L);
-        assert_eq!(planned, vec![(22, (-1280., -800.))]);
-        let after = with_origins(&s, &planned);
+        let old = OldSide::new(&s, L, &[21], &[]);
+        assert_eq!(old.frozen_ids(), vec![20, 21, 22]);
+        assert!(!old.thawed() && !old.releases(20));
+        assert!(plan(&as_fixed(&s, &old.frozen_ids()), L).is_empty());
+        let mut s2 = s.clone();
+        s2.push(ours(30, 1, 1280., 800.));
+        let planned = plan(&as_fixed(&s2, &old.frozen_ids()), L);
+        assert_eq!(planned, vec![(30, (-1280., -800.))]);
+        let after = with_origins(&s2, &planned);
         assert!(connected(&after));
-        for id in [20, 21] {
-            let was = s.iter().find(|d| d.id == id).unwrap().rect;
-            assert_eq!(after.iter().find(|d| d.id == id).unwrap().rect, was);
+        for d in &s {
+            assert_eq!(after.iter().find(|a| a.id == d.id).unwrap().rect, d.rect);
         }
-        // A held display at the corner needs no spare: both spares cross.
-        let kept = kept_on_other_side(&s, L, &[20]);
-        assert_eq!(kept, vec![20]);
-        let planned = plan(&as_fixed(&s, &kept), L);
-        assert_eq!(planned.len(), 2);
-        assert!(planned.iter().all(|&(_, (x, _))| x < 0.), "{planned:?}");
-        assert!(connected(&with_origins(&s, &planned)));
-        // A new display goes to the new side too.
-        let mut s3 = s.clone();
-        s3.push(ours(30, 1, 1280., 800.));
-        let kept = kept_on_other_side(&s3, L, &[20, 21, 22]);
-        assert_eq!(kept, vec![20, 21, 22]);
-        assert_eq!(plan(&as_fixed(&s3, &kept), L), vec![(30, (-1280., -800.))]);
+        // A busy display at the corner freezes the spares beside it too.
+        let old = OldSide::new(&s, L, &[20], &[]);
+        assert!([20, 21, 22].iter().all(|&id| old.frozen(id)));
+        // A display of ours not parked there is never frozen.
+        assert!(!old.frozen(30));
     }
 
     #[test]
-    fn a_held_display_in_the_users_way_is_not_kept() {
+    fn a_spare_with_a_stray_window_is_frozen_with_the_rest() {
+        // 20 holds a stray window and attaches 21, which holds a session.
+        // Tidy may not release 20 when it can't move the window back.
+        let s = parked_right();
+        let old = OldSide::new(&s, L, &[21], &[20]);
+        assert!(old.frozen(20) && old.frozen(21) && old.frozen(22));
+        assert!(!old.releases(20));
+        // Only stray windows keep the old side: it goes all at once, by
+        // release, so they come to the user's screen.
+        let old = OldSide::new(&s, L, &[], &[21]);
+        assert_eq!(old.frozen_ids(), vec![20, 21, 22]);
+        assert!([20, 21, 22].iter().all(|&id| old.releases(id)));
+        assert!(!old.releases(30) && !old.thawed());
+    }
+
+    #[test]
+    fn the_last_busy_display_ending_thaws_the_old_side() {
+        let s = parked_right();
+        let old = OldSide::new(&s, L, &[20, 21], &[]);
+        // 21 ends while 20 still has a session: 21 stays, frozen.
+        assert!(old.ending(21, false).frozen(21));
+        // Both end: nothing busy is left, and everything crosses.
+        let after = old.ending(21, false).ending(20, false);
+        assert!(!after.frozen(21) && after.thawed());
+        // 21 ends with a window left on it: frozen, then released with the
+        // rest once no session is left.
+        let windowed = OldSide::new(&s, L, &[21], &[]).ending(21, true);
+        assert!(windowed.frozen(21) && windowed.releases(22));
+        // A display on the new side ending changes nothing there.
+        assert!(old.ending(30, true).frozen(20));
+        assert!(!old.ending(30, true).releases(20));
+    }
+
+    #[test]
+    fn a_busy_display_in_the_users_way_is_not_on_the_old_side() {
         // Dragged against the user's right edge: unsafe on either side, so
         // the plan parks it as before.
         let s = vec![
             user(1, 0., 0., 2560., 1440.),
             at(20, 2560., 0., 1280., 800.),
         ];
-        assert!(kept_on_other_side(&s, L, &[20]).is_empty());
+        let old = OldSide::new(&s, L, &[20], &[]);
+        assert!(old.frozen_ids().is_empty() && !old.thawed());
         assert_eq!(plan(&s, L), vec![(20, (-1280., -800.))]);
-        // Already on the new side, held or not: nothing to keep.
+        // Already on the new side, busy or not: nothing is frozen.
         let s = vec![
             user(1, 0., 0., 2560., 1440.),
             at(20, -1280., -800., 1280., 800.),
         ];
-        assert!(kept_on_other_side(&s, L, &[20]).is_empty());
+        assert!(OldSide::new(&s, L, &[20], &[]).frozen_ids().is_empty());
         assert_eq!(plan(&s, L), vec![(20, (-1280., -800.))]);
     }
 
     #[test]
     fn switching_back_mirrors_the_rule() {
-        let s = mirrored(&parked_right());
-        assert_eq!(kept_on_other_side(&s, R, &[21]), vec![21, 20]);
-        assert_eq!(plan(&as_fixed(&s, &[21, 20]), R), vec![(22, (0., -800.))]);
-    }
-
-    #[test]
-    fn a_spare_attaching_a_held_display_is_a_bridge() {
-        let s = parked_right();
-        // 21 holds a session and reaches the user's screen only through 20.
-        assert_eq!(bridges(&s, L, &[21]), vec![20]);
-        assert_eq!(bridges(&mirrored(&s), R, &[21]), vec![20]);
-        // 20 at the corner needs nothing; with nothing held nothing bridges.
-        assert!(bridges(&s, L, &[20]).is_empty());
-        assert!(bridges(&s, L, &[]).is_empty());
-        // Both in use: neither is a bridge, though both stay.
-        assert!(bridges(&s, L, &[20, 21]).is_empty());
-        // On the side the user picked, nothing bridges.
-        assert!(bridges(&s, R, &[21]).is_empty());
-    }
-
-    #[test]
-    fn a_display_with_windows_is_busy_like_one_in_use() {
-        assert_eq!(busy(&[20], &[(21, 0), (22, 2)]), vec![20, 22]);
-        assert_eq!(busy(&[20], &[(20, 1)]), vec![20]);
-        assert!(busy(&[], &[(21, 0)]).is_empty());
-        // A spare with a stray window stays where it is, and keeps its own
-        // bridge, so the window never lands off every display.
-        let s = parked_right();
-        let held = busy(&[], &[(20, 0), (21, 1), (22, 0)]);
-        assert_eq!(kept_on_other_side(&s, L, &held), vec![21, 20]);
+        let mut s = mirrored(&parked_right());
+        let old = OldSide::new(&s, R, &[21], &[]);
+        assert_eq!(old.frozen_ids(), vec![20, 21, 22]);
+        s.push(ours(30, 1, 1280., 800.));
+        assert_eq!(
+            plan(&as_fixed(&s, &old.frozen_ids()), R),
+            vec![(30, (0., -800.))]
+        );
+        // On the side the user picked, nothing is ever frozen.
+        let old = OldSide::new(&parked_right(), R, &[21], &[20]);
+        assert!(old.frozen_ids().is_empty() && !old.thawed());
     }
 }

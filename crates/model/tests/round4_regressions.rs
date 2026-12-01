@@ -45,7 +45,7 @@ fn r4_overhanging_and_covered_spares_cause_zero_tidy_churn_while_pick_spare_skip
                     expired,
                     has_windows: false,
                     physically_covered: covered,
-                    bridging: false,
+                    frozen: false,
                 },
                 SpareInfo {
                     size: (1280.0, 800.0),
@@ -53,7 +53,7 @@ fn r4_overhanging_and_covered_spares_cause_zero_tidy_churn_while_pick_spare_skip
                     expired,
                     has_windows: false,
                     physically_covered: false,
-                    bridging: false,
+                    frozen: false,
                 },
             ];
             let keep = keep_spares(&pool, true, READY, MAX_SPARES, &[7]);

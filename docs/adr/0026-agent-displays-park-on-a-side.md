@@ -18,13 +18,17 @@ Settings > Agent Displays > Side of Your Screens, Left or Right, default Right. 
 
 ## Switching sides
 
-Moving a live display across the user's screens moves only its viewport. WindowServer leaves its windows at their global coordinates until Accessibility moves each one, and a window whose move fails is left off every display (#204, ADR 0018). So `arrangement::kept_on_other_side` decides:
+Moving a live display across the user's screens moves only its viewport. WindowServer leaves its windows at their global coordinates until Accessibility moves each one, and a window whose move fails is left off every display (#204, ADR 0018). Releasing or moving an idle display beside a busy one can leave the busy one floating, and macOS then moves displays itself. So the old side freezes as a whole:
 
-- A display of ours with a session or windows that is parked safely on the old side stays where it is until it ends. `arrangement::busy` counts a spare or ended display with a stray window as held too, since no window move follows it.
-- A spare or ended display on the old side stays too while a held display there would float without it, since macOS would then move displays itself. Spares are dropped from the far end first. Such a bridge (`arrangement::bridges`) is never released while idle and never handed to a new session, which would hold the old edge longer; the session gets a display on the new side instead.
-- Every other display of ours, spares, retiring ones and new ones, goes to the new side at once, in the parking configuration the setting change starts.
+- While any display of ours parked safely on the old side is busy, with a session or with windows left on a spare or ended display, the old side is frozen. No path releases, expires, moves or hands out a display there: idle tidy, the ColorSync budget (ADR 0009), spare reuse, `retire_instead`, or the end of a session. A frozen spare counts toward no spare target, so the warm pool makes its spare on the new side instead of dropping and remaking spares, and a new display goes to the new side. A display that ends there stays as a retiring display, windows and all.
+- Once no display there has a session and only stray windows that tidy could not move back keep it busy, tidy releases the whole old side at once, and those windows come to the user's screen, as with any released display.
+- Once nothing there is busy, `Core` parks again and the idle displays all cross in one display configuration.
 
-The kept displays enter `plan` as Fixed, so the plan keeps clear of them and never moves them. While the switch is under way, Agent Displays may sit on both sides. When a held display ends, `Core` parks again and it crosses. Settings says so: "Displays in use move when they end".
+`arrangement::OldSide` holds this rule, and `OldSide::frozen(id)` is the one question every release and hand-out path asks. `Core` works it out off the UI thread with the window counts of spares and ended displays, and the parking plan sees the frozen displays as Fixed, so it keeps clear of them and never moves them.
+
+An earlier draft kept only the "bridges", the idle displays on the old side that alone attached a busy one, and exempted them path by path. Each new release path (the ColorSync budget, a spare with a stray window, warm retention) needed its own exception. Freezing the whole side keeps one or two idle displays there a little longer, which costs nothing the user sees, and no release path can miss it.
+
+While the switch is under way, Agent Displays may sit on both sides. Settings says so: "Displays in use move when they end".
 
 ## Not done here
 

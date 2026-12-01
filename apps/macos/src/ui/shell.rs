@@ -3299,12 +3299,12 @@ impl Shell {
         // A spare of the size, or a new display: macOS takes about half a
         // second for that, off the main thread, so Peek keeps drawing.
         let spare_ids = self.core.read(cx).spare_ids();
-        let virtual_ids = self.core.read(cx).virtual_ids();
+        let scope = self.core.read(cx).park_scope();
         let grown = peek::RESIZE + Duration::from_millis(40);
         cx.spawn(async move |shell, cx| {
             let snap = cx
                 .background_executor()
-                .spawn(async move { crate::core::Core::probe_spares(&spare_ids, &virtual_ids) })
+                .spawn(async move { crate::core::Core::probe_spares(&spare_ids, &scope) })
                 .await;
             let Ok(choice) = shell.update(cx, |shell, cx| {
                 let spare = shell
@@ -4606,19 +4606,19 @@ impl Shell {
                     }
                 }
             }
-            let Ok((mut probe_ids, virtual_ids)) = this.update(cx, |shell, cx| {
+            let Ok((mut probe_ids, scope)) = this.update(cx, |shell, cx| {
                 let mut ids = shell.core.read(cx).spare_ids();
                 if !ids.contains(&id) {
                     ids.push(id);
                 }
-                (ids, shell.core.read(cx).virtual_ids())
+                (ids, shell.core.read(cx).park_scope())
             }) else {
                 return;
             };
             let snap = cx
                 .background_executor()
                 .spawn(async move {
-                    let snap = crate::core::Core::probe_spares(&probe_ids, &virtual_ids);
+                    let snap = crate::core::Core::probe_spares(&probe_ids, &scope);
                     probe_ids.clear();
                     snap
                 })

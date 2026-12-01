@@ -1551,7 +1551,8 @@ fn parking_failure(id: u32, ids: &[u32], fillers: &[u32], before: &[(u32, (f64, 
 /// user picked (`side`), out of the real cursor's way.
 ///
 /// True once display `id` sits somewhere `arrangement::out_of_the_way`
-/// accepts, or stays held on the other side (`Parking::held`), the plan or wherever macOS attached it instead. A display
+/// accepts, or stays frozen on the other side (`arrangement::OldSide`), the
+/// plan or wherever macOS attached it instead. A display
 /// WindowServer has only just added ignores the configuration, so callers
 /// try again.
 pub fn tuck_away(id: u32, virtual_ids: &[u32]) -> bool {
@@ -1628,18 +1629,21 @@ pub fn tuck_away_restoring(id: u32, virtual_ids: &[u32], before: &[(u32, (f64, f
     !parking_refused() && restored && placed(id, &self::screens(&after, virtual_ids, &[]))
 }
 
-/// The side Agent Screen's displays park on, and the displays of ours
-/// that keep their place when it changes: those with a session or windows
-/// (`arrangement::kept_on_other_side`). `Core` sets both; the display
-/// worker reads them.
+/// The side Agent Screen's displays park on, and the displays of ours that
+/// are busy: with a session (`in_use`), or with windows left on a spare or
+/// ended display (`with_windows`). While one of them sits on the old side
+/// after a change of side, that side is frozen (`arrangement::OldSide`).
+/// `Core` sets them; the display worker reads them.
 struct Parking {
     side: arrangement::Side,
-    held: Vec<u32>,
+    in_use: Vec<u32>,
+    with_windows: Vec<u32>,
 }
 
 static PARKING: std::sync::Mutex<Parking> = std::sync::Mutex::new(Parking {
     side: arrangement::Side::Right,
-    held: Vec::new(),
+    in_use: Vec::new(),
+    with_windows: Vec::new(),
 });
 
 fn parking() -> std::sync::MutexGuard<'static, Parking> {
@@ -1655,49 +1659,48 @@ pub fn set_side(side: arrangement::Side) {
     parking().side = side;
 }
 
-/// The displays of ours with a session or windows, which a change of side
-/// leaves where they are until they end.
-pub fn set_held(ids: Vec<u32>) {
-    parking().held = ids;
+/// The displays of ours with a session, and the unused ones with windows.
+pub fn set_busy(in_use: Vec<u32>, with_windows: Vec<u32>) {
+    let mut p = parking();
+    p.in_use = in_use;
+    p.with_windows = with_windows;
 }
 
-/// `screens` as the plan sees them for the current side, and the displays
-/// of ours that stay on the other side.
+fn old_side_in(screens: &[arrangement::Screen]) -> (arrangement::OldSide, arrangement::Side) {
+    let p = parking();
+    (
+        arrangement::OldSide::new(screens, p.side, &p.in_use, &p.with_windows),
+        p.side,
+    )
+}
+
+/// The old side as the displays stand now, among `virtual_ids`, the
+/// displays of this instance: what every release and hand-out path asks
+/// before it lets a display go (ADR 0026).
+pub fn old_side(virtual_ids: &[u32]) -> arrangement::OldSide {
+    let online = cg::active_displays();
+    old_side_in(&screens(&online, virtual_ids, &[])).0
+}
+
+/// `screens` as the plan sees them for the current side, and the frozen
+/// displays of ours on the other side.
 fn for_side(
     screens: &[arrangement::Screen],
 ) -> (Vec<arrangement::Screen>, arrangement::Side, Vec<u32>) {
-    let (side, held) = {
-        let p = parking();
-        (p.side, p.held.clone())
-    };
-    let kept = arrangement::kept_on_other_side(screens, side, &held);
-    (arrangement::as_fixed(screens, &kept), side, kept)
+    let (old, side) = old_side_in(screens);
+    let frozen = old.frozen_ids();
+    (arrangement::as_fixed(screens, &frozen), side, frozen)
 }
 
-/// The unused displays of ours, among `virtual_ids`, that attach a held
-/// display on the other side to the user's screens
-/// (`arrangement::bridges`): idle tidy keeps them and no session takes one.
-pub fn bridges(virtual_ids: &[u32]) -> Vec<u32> {
-    let (side, held) = {
-        let p = parking();
-        (p.side, p.held.clone())
-    };
-    if held.is_empty() {
-        return Vec::new();
-    }
-    let online = cg::active_displays();
-    arrangement::bridges(&screens(&online, virtual_ids, &[]), side, &held)
-}
-
-/// `arrangement::plan` on the current side, displays held on the other
-/// side kept where they are.
+/// `arrangement::plan` on the current side, the frozen old side kept where
+/// it is.
 fn plan(screens: &[arrangement::Screen]) -> Vec<(u32, (f64, f64))> {
     let (screens, side, _) = for_side(screens);
     arrangement::plan(&screens, side)
 }
 
 /// Whether display `id` of ours sits where it belongs: parked safely on the
-/// current side, or held on the other side, where it was parked safely.
+/// current side, or frozen on the other side, where it was parked safely.
 fn placed(id: u32, screens: &[arrangement::Screen]) -> bool {
     let (screens, side, kept) = for_side(screens);
     kept.contains(&id) || arrangement::parked_safely(id, &screens, side)
