@@ -1134,6 +1134,36 @@ async fn debug_show(
             Ok(())
         })?;
     }
+    // The side Agent Displays park on (ADR 0026), as a click on that
+    // segment of Settings' row, without opening Settings; or Settings
+    // opened at the row. The e2e instance only: a test never moves the
+    // developer's displays.
+    if let Some(side) = match surface.as_str() {
+        "setup-displays" => Some(None),
+        "displays-left" => Some(Some(agent_screen_model::arrangement::Side::Left)),
+        "displays-right" => Some(Some(agent_screen_model::arrangement::Side::Right)),
+        _ => None,
+    } {
+        if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
+            return Err(ControlError::invalid(
+                "Agent Display side previews require the isolated e2e instance",
+            ));
+        }
+        let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
+        let changed = shell
+            .update(cx, |shell, cx| match side {
+                Some(side) => shell.choose_park_side(side, cx),
+                None => {
+                    shell.open_setup(cx);
+                    false
+                }
+            })
+            .map_err(|e| ControlError::failed(e.to_string()))?;
+        return Ok(json!({
+            "changed": changed,
+            "side": crate::mac::display::side().as_str(),
+        }));
+    }
     // The mode, as the user would change it, on the e2e instance only:
     // a test never changes the developer's mode (ADR 0025).
     if let Some(change) = autonomy_surface(&surface) {

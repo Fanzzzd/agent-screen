@@ -1780,6 +1780,19 @@ impl Shell {
         self.drive_queue(cx);
     }
 
+    /// The side Agent Displays park on, as Settings' segment sets it.
+    pub fn choose_park_side(
+        &mut self,
+        side: agent_screen_model::arrangement::Side,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let changed = self
+            .core
+            .update(cx, |core, cx| core.set_park_side(side, cx));
+        self.push_setup(cx);
+        changed
+    }
+
     /// Turn On YOLO, in the confirmation: the glow previews once for 2 s.
     pub fn confirm_yolo(&mut self, source: crate::autonomy::Source, cx: &mut Context<Self>) {
         self.yolo_confirm = false;
@@ -5952,6 +5965,7 @@ impl Shell {
         let aerospace = self.aerospace;
         let pinned: Vec<String> = self.conflicts.iter().map(|(w, _)| w.clone()).collect();
         let wallpaper = crate::mac::app::custom_wallpaper();
+        let park_side = crate::mac::display::side();
         let reports_on = self.reports.automatic;
         let spaces_shared = self.spaces_shared || self.spaces_preview;
         let temporary = if self.location_preview {
@@ -5975,6 +5989,7 @@ impl Shell {
                 setup.aerospace = aerospace;
                 setup.pinned = pinned;
                 setup.wallpaper = wallpaper;
+                setup.park_side = park_side;
                 setup.reports_on = reports_on;
                 setup.spaces_shared = spaces_shared;
                 setup.temporary = temporary;

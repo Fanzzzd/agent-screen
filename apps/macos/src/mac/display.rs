@@ -1116,7 +1116,7 @@ fn unmirror(new: &[u32], others: &[u32], before: &[arrangement::Screen]) -> bool
             },
         });
     }
-    let parked = arrangement::plan(&screens);
+    let parked = plan(&screens);
     let mirrors_now: Vec<(u32, u32)> = online
         .iter()
         .filter_map(|&d| cg::mirrors(d).map(|m| (d, m)))
@@ -1547,11 +1547,11 @@ fn parking_failure(id: u32, ids: &[u32], fillers: &[u32], before: &[(u32, (f64, 
 }
 
 /// Park Agent Screen's displays where `arrangement::plan` puts them: a
-/// compact grid off the top-right corner of the rightmost user display,
-/// out of the real cursor's way.
+/// compact grid off a top corner of the user's displays, on the side the
+/// user picked (`side`), out of the real cursor's way.
 ///
 /// True once display `id` sits somewhere `arrangement::out_of_the_way`
-/// accepts, the plan or wherever macOS attached it instead. A display
+/// accepts, or stays held on the other side (`Parking::held`), the plan or wherever macOS attached it instead. A display
 /// WindowServer has only just added ignores the configuration, so callers
 /// try again.
 pub fn tuck_away(id: u32, virtual_ids: &[u32]) -> bool {
@@ -1591,7 +1591,7 @@ pub fn tuck_away_restoring(id: u32, virtual_ids: &[u32], before: &[(u32, (f64, f
         })
         .collect();
     let screens = screens(&online, virtual_ids, &restore);
-    let mut moves: Vec<(u32, (f64, f64))> = arrangement::plan(&screens)
+    let mut moves: Vec<(u32, (f64, f64))> = plan(&screens)
         .into_iter()
         .filter(|&(d, (x, y))| {
             let now = cg::display_bounds(d);
@@ -1625,9 +1625,67 @@ pub fn tuck_away_restoring(id: u32, virtual_ids: &[u32], before: &[(u32, (f64, f
         let now = cg::display_bounds(d);
         !after.contains(&d) || (now.x, now.y) == (x, y)
     });
-    !parking_refused()
-        && restored
-        && arrangement::parked_safely(id, &self::screens(&after, virtual_ids, &[]))
+    !parking_refused() && restored && placed(id, &self::screens(&after, virtual_ids, &[]))
+}
+
+/// The side Agent Screen's displays park on, and the displays of ours
+/// that keep their place when it changes: those with a session or windows
+/// (`arrangement::kept_on_other_side`). `Core` sets both; the display
+/// worker reads them.
+struct Parking {
+    side: arrangement::Side,
+    held: Vec<u32>,
+}
+
+static PARKING: std::sync::Mutex<Parking> = std::sync::Mutex::new(Parking {
+    side: arrangement::Side::Right,
+    held: Vec::new(),
+});
+
+fn parking() -> std::sync::MutexGuard<'static, Parking> {
+    PARKING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The side the user picked for Agent Displays.
+pub fn side() -> arrangement::Side {
+    parking().side
+}
+
+pub fn set_side(side: arrangement::Side) {
+    parking().side = side;
+}
+
+/// The displays of ours with a session or windows, which a change of side
+/// leaves where they are until they end.
+pub fn set_held(ids: Vec<u32>) {
+    parking().held = ids;
+}
+
+/// `screens` as the plan sees them for the current side, and the displays
+/// of ours that stay on the other side.
+fn for_side(
+    screens: &[arrangement::Screen],
+) -> (Vec<arrangement::Screen>, arrangement::Side, Vec<u32>) {
+    let (side, held) = {
+        let p = parking();
+        (p.side, p.held.clone())
+    };
+    let kept = arrangement::kept_on_other_side(screens, side, &held);
+    (arrangement::as_fixed(screens, &kept), side, kept)
+}
+
+/// `arrangement::plan` on the current side, displays held on the other
+/// side kept where they are.
+fn plan(screens: &[arrangement::Screen]) -> Vec<(u32, (f64, f64))> {
+    let (screens, side, _) = for_side(screens);
+    arrangement::plan(&screens, side)
+}
+
+/// Whether display `id` of ours sits where it belongs: parked safely on the
+/// current side, or held on the other side, where it was parked safely.
+fn placed(id: u32, screens: &[arrangement::Screen]) -> bool {
+    let (screens, side, kept) = for_side(screens);
+    kept.contains(&id) || arrangement::parked_safely(id, &screens, side)
 }
 
 /// Exercise an unverified parking result without leaving a test display
@@ -1666,8 +1724,8 @@ fn screens(
         .collect()
 }
 
-/// Whether display `id` is still out of the cursor's way, right of the
-/// user's displays and touching them at most at a corner. The user may have
+/// Whether display `id` is still out of the cursor's way, on its side of
+/// the user's displays and touching them at most at a corner. The user may have
 /// dragged it elsewhere in System Settings.
 pub fn is_tucked(id: u32, virtual_ids: &[u32]) -> bool {
     if parking_refused() {
@@ -1681,7 +1739,7 @@ pub fn is_tucked(id: u32, virtual_ids: &[u32]) -> bool {
     if !online.contains(&id) || !virtual_ids.contains(&id) {
         return false;
     }
-    arrangement::out_of_the_way(&cg::display_bounds(id), &screens(&online, virtual_ids, &[]))
+    placed(id, &screens(&online, virtual_ids, &[]))
 }
 
 /// Whether every online virtual display of ours in `virtual_ids` reaches a

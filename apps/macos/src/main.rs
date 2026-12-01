@@ -14,6 +14,7 @@ mod lifecycle;
 mod loan;
 #[cfg(target_os = "macos")]
 mod mac;
+mod park_side;
 mod reports;
 mod try_once;
 mod ui;

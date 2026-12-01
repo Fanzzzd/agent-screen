@@ -48,6 +48,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/mac/colorsync.rs", &[Displays]),
     ("apps/macos/src/mac/devtools.rs", &[Browser]),
     ("apps/macos/src/mac/display.rs", &[Displays]),
+    ("apps/macos/src/park_side.rs", &[Displays, Settings]),
     ("apps/macos/src/mac/hang.rs", &[Performance]),
     ("apps/macos/src/mac/hotkey.rs", &[Autonomy]),
     ("apps/macos/src/mac/ime.rs", &[InputMethod]),

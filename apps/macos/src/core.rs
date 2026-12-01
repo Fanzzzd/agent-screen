@@ -133,6 +133,9 @@ pub struct Core {
     spares: Vec<Spare>,
     /// Ended displays to release once the user is idle.
     retiring: Vec<VirtualDisplay>,
+    /// The user changed the side Agent Displays park on in this run: each
+    /// display that ends may now cross to it (ADR 0026).
+    side_switched: bool,
     /// Monotonic origin for session activity and disconnect grace timestamps.
     started_at: Instant,
     /// In-flight calls whose `handle` future dropped mid-await (L8).
@@ -164,6 +167,7 @@ const RECLAIM_EVERY: Duration = Duration::from_secs(30 * 60);
 
 impl Core {
     pub fn new() -> Self {
+        display::set_side(crate::park_side::load());
         let mut displays = Displays::default();
         displays.bind_recorded_owners(windows::recorded_owners_handle());
         Core {
@@ -192,6 +196,7 @@ impl Core {
             left_alone: Vec::new(),
             spares: Vec::new(),
             retiring: Vec::new(),
+            side_switched: false,
             started_at: Instant::now(),
             dropped_calls: Default::default(),
             last_used: None,
@@ -760,6 +765,7 @@ impl Core {
     /// window writes (`M3`), then run a serialized window-shift pass (`H1`, `L2`).
     pub fn repark(&mut self, cx: &mut Context<Self>) {
         let virtual_ids = self.virtual_ids();
+        display::set_held(self.displays.list.iter().map(|d| d.id).collect());
         let now = mono_ms();
         // Every display of ours that was parked: spares and retiring ones
         // too, which no session uses but which still take the pointer if
@@ -1212,6 +1218,28 @@ impl Core {
         changed
     }
 
+    /// The side of the user's screens Agent Displays park on, as the user
+    /// picked it in Settings (ADR 0026). Spares and new displays go there
+    /// at once; a display with a session or windows stays where it is
+    /// until it ends (`arrangement::kept_on_other_side`). True when it
+    /// changed.
+    pub fn set_park_side(
+        &mut self,
+        side: agent_screen_model::arrangement::Side,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if display::side() == side {
+            return false;
+        }
+        crate::park_side::save(side);
+        display::set_side(side);
+        log::info!("Agent Displays park on the {} now", side.as_str());
+        self.side_switched = true;
+        self.repark(cx);
+        cx.notify();
+        true
+    }
+
     /// Stop in Auto or YOLO: the chord, the Input Bar's Stop or the menu's.
     /// The mode goes to Ask.
     pub fn stop_autonomy(
@@ -1522,6 +1550,10 @@ impl Core {
             self.forwarders.remove(&id);
             self.elements.retain(|(display, _), _| *display != id);
             self.tucked.remove(&id);
+            // Kept on the other side only while it was in use.
+            if self.side_switched {
+                self.repark(cx);
+            }
             self.repark_state.remove_display(id);
             self.reparks.succeeded(&id);
             self.remodes.succeeded(&id);

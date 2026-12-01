@@ -331,6 +331,7 @@ pub const SCRIPTS: &[Script] = &[
     script("oneclick", &[ViewerInput], Core, Real, 2).hands_off(),
     script("openpanel", &[AgentInput, Elements], Full, Agent, 1).hands_off(),
     script("parksafe", &[Displays], Full, Agent, 2),
+    script("parkside", &[Displays, Settings], Full, Hook, 2),
     script("peekanim", &[Peek], Full, Hook, 2).hands_off(),
     script("peekhover", &[Peek], Core, Hook, 1).hands_off(),
     script("peekmisroute", &[Peek, Displays], Full, Hook, 1),

@@ -1,0 +1,243 @@
+//! Agent Displays park on the side of the user's screens Settings picks
+//! (ADR 0026). Set to left, a new display touches the leftmost user
+//! display only at its top-left corner, shares no edge with a user display,
+//! and leaves the right outer edge to the displays already there, where
+//! Universal Control attaches a Mac linked on the right. Set back to right
+//! while it is in use, it stays where it is; once it ends, it crosses to
+//! the right, and the next display parks there.
+//!
+//!     AGENTSCREEN_INSTANCE=e2e cargo e2e parkside
+//!
+//! Makes 2 displays at most, one at a time; the second is usually the
+//! first, reused. The e2e instance's side is right again at the end.
+
+use std::process::ExitCode;
+
+use agent_screen_tests::{
+    Control, check, instance, json, run, sh, sleep_ms, start_test_app, stop_test_app,
+};
+use anyhow::{Context, Result};
+
+fn main() -> ExitCode {
+    if instance().is_none() {
+        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        return ExitCode::FAILURE;
+    }
+    run(|| {
+        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+        let result = test();
+        // Right again, whatever happened, for the scripts after this one.
+        if let Ok(control) = Control::connect() {
+            let _ = set_side(&control, "right");
+        }
+        stop_test_app();
+        result
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Shown {
+    id: u64,
+    vendor: u32,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+impl Shown {
+    fn max_x(&self) -> f64 {
+        self.x + self.width
+    }
+    fn max_y(&self) -> f64 {
+        self.y + self.height
+    }
+}
+
+/// Every online display, AeroSpace's closet left out.
+fn online() -> Result<Vec<Shown>> {
+    let out = sh(
+        "/usr/bin/swift",
+        &[
+            "-e",
+            "import CoreGraphics
+var ids = [CGDirectDisplayID](repeating: 0, count: 32); var n: UInt32 = 0
+CGGetOnlineDisplayList(32, &ids, &n)
+for d in ids.prefix(Int(n)) { let b = CGDisplayBounds(d)
+print(d, CGDisplayVendorNumber(d), CGDisplayModelNumber(d), b.origin.x, b.origin.y, b.width, b.height) }",
+        ],
+    )?;
+    Ok(out
+        .lines()
+        .filter_map(|l| {
+            let v: Vec<f64> = l
+                .split_whitespace()
+                .filter_map(|p| p.parse().ok())
+                .collect();
+            let [id, vendor, model, x, y, width, height] = v[..] else {
+                return None;
+            };
+            let closet = vendor as u32 == 0x4145 && model as u32 == 1;
+            (!closet).then_some(Shown {
+                id: id as u64,
+                vendor: vendor as u32,
+                x,
+                y,
+                width,
+                height,
+            })
+        })
+        .collect())
+}
+
+fn set_side(control: &Control, side: &str) -> Result<String> {
+    let reply = control.call(
+        "debugShow",
+        json!({ "surface": format!("displays-{side}") }),
+    )?;
+    Ok(reply["side"].as_str().unwrap_or_default().to_string())
+}
+
+fn create(control: &Control, key: &str) -> Result<u64> {
+    control.call(
+        "createDisplay",
+        json!({ "sessionKey": key, "title": key, "width": 1280, "height": 800 }),
+    )?["displayId"]
+        .as_u64()
+        .context("display id")
+}
+
+/// Touching along a segment of positive length, not just at a corner.
+fn shares_edge(a: &Shown, b: &Shown) -> bool {
+    let overlap = |a0: f64, a1: f64, b0: f64, b1: f64| a1.min(b1) > a0.max(b0);
+    ((a.x == b.max_x() || a.max_x() == b.x) && overlap(a.y, a.max_y(), b.y, b.max_y()))
+        || ((a.y == b.max_y() || a.max_y() == b.y) && overlap(a.x, a.max_x(), b.x, b.max_x()))
+}
+
+fn test() -> Result<()> {
+    let control = Control::connect()?;
+    // A run that stopped halfway may have left the e2e instance on left.
+    set_side(&control, "right")?;
+    let users: Vec<Shown> = online()?
+        .into_iter()
+        .filter(|d| d.vendor != 0x5353)
+        .collect();
+    let left = users.iter().map(|d| d.x).fold(f64::MAX, f64::min);
+    let right = users.iter().map(Shown::max_x).fold(f64::MIN, f64::max);
+    // The top of the leftmost and of the rightmost user display, the
+    // topmost one's when several end there.
+    let top_at = |edge: &dyn Fn(&Shown) -> bool| {
+        users
+            .iter()
+            .filter(|d| edge(d))
+            .map(|d| d.y)
+            .fold(f64::MAX, f64::min)
+    };
+    let top_left = top_at(&|d| d.x == left);
+    let top_right = top_at(&|d| d.max_x() == right);
+
+    let side = set_side(&control, "left")?;
+    check("Settings' side is left", side == "left", &side);
+
+    let a = Control::connect()?;
+    let first = create(&a, "a")?;
+    sleep_ms(1500);
+    let after = online()?;
+    let one = after
+        .iter()
+        .find(|d| d.id == first)
+        .copied()
+        .context("first display")?;
+    check(
+        "the display is left of the user's displays, no lower than the leftmost's top",
+        one.max_x() <= left && one.max_y() <= top_left,
+        format!("{one:?}, user's displays span x {left}..{right}, leftmost top {top_left}"),
+    );
+    check(
+        "it touches the leftmost user display only at its top-left corner",
+        one.max_x() == left && one.max_y() == top_left,
+        format!("{one:?}"),
+    );
+    check(
+        "it shares no edge with a user display",
+        users.iter().all(|u| !shares_edge(&one, u)),
+        format!("{one:?} {users:?}"),
+    );
+    let widest = after.iter().map(Shown::max_x).fold(f64::MIN, f64::max);
+    check(
+        "it doesn't hold the right outer edge",
+        one.max_x() < widest,
+        format!("{one:?}, rightmost edge {widest}"),
+    );
+    // The default instance's displays park by its own setting.
+    let others_right: Vec<&Shown> = after
+        .iter()
+        .filter(|d| d.vendor == 0x5353 && d.id != first && d.max_x() == widest)
+        .collect();
+    if !others_right.is_empty() {
+        println!("  note: another instance's display holds the right edge: {others_right:?}");
+    }
+
+    let side = set_side(&control, "right")?;
+    check("Settings' side is right again", side == "right", &side);
+    sleep_ms(1500);
+    let still = online()?.into_iter().find(|d| d.id == first);
+    check(
+        "the display in use stays where it is",
+        still == Some(one),
+        format!("{still:?}, was {one:?}"),
+    );
+
+    a.call(
+        "endDisplay",
+        json!({ "sessionKey": "a", "displayId": first }),
+    )?;
+    // Ended, it is released or kept as a spare; a spare crosses over.
+    let mut ended = None;
+    for _ in 0..40 {
+        sleep_ms(250);
+        ended = online()?.into_iter().find(|d| d.id == first);
+        if ended.is_none_or(|d| d.x >= right) {
+            break;
+        }
+    }
+    check(
+        "once it ends it is gone or parked right of the user's displays",
+        ended.is_none_or(|d| d.x >= right && d.max_y() <= top_right),
+        format!("{ended:?}, user's displays end at x {right}, rightmost top {top_right}"),
+    );
+    if let Some(d) = ended {
+        check(
+            "the spare shares no edge with a user display",
+            users.iter().all(|u| !shares_edge(&d, u)),
+            format!("{d:?} {users:?}"),
+        );
+    }
+
+    let b = Control::connect()?;
+    let second = create(&b, "b")?;
+    sleep_ms(1500);
+    let two = online()?
+        .into_iter()
+        .find(|d| d.id == second)
+        .context("second display")?;
+    check(
+        "the next display parks right of the user's displays",
+        two.x >= right && two.max_y() <= top_right,
+        format!("{two:?}, user's displays end at x {right}, rightmost top {top_right}"),
+    );
+    check(
+        "it shares no edge with a user display",
+        users.iter().all(|u| !shares_edge(&two, u)),
+        format!("{two:?} {users:?}"),
+    );
+    println!(
+        "  second display {} the first",
+        if second == first { "reused" } else { "is not" }
+    );
+    b.call(
+        "endDisplay",
+        json!({ "sessionKey": "b", "displayId": second }),
+    )?;
+    Ok(())
+}
