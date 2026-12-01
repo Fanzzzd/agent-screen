@@ -245,6 +245,33 @@ pub fn kept_on_other_side(screens: &[Screen], side: Side, held: &[u32]) -> Vec<u
     kept
 }
 
+/// The displays of ours `kept_on_other_side` keeps that nothing uses: the
+/// spares and ended displays that attach a held display on the other side
+/// to the user's screens. Releasing one would leave that display floating,
+/// so they stay until it ends, and no new session takes one, which would
+/// hold the old edge longer.
+pub fn bridges(screens: &[Screen], side: Side, held: &[u32]) -> Vec<u32> {
+    kept_on_other_side(screens, side, held)
+        .into_iter()
+        .filter(|id| !held.contains(id))
+        .collect()
+}
+
+/// The displays of ours a change of side leaves in place (`held` in
+/// `kept_on_other_side`): every display a session uses, and any other one,
+/// a spare or an ended display, that still has windows on it. Moving such
+/// a display would leave its windows at their old coordinates, off every
+/// display.
+pub fn busy(in_use: &[u32], window_counts: &[(u32, usize)]) -> Vec<u32> {
+    let mut busy = in_use.to_vec();
+    for &(id, count) in window_counts {
+        if count > 0 && !busy.contains(&id) {
+            busy.push(id);
+        }
+    }
+    busy
+}
+
 /// `screens` with the displays in `ids` as `Role::Fixed`: displays of ours
 /// that `plan` keeps clear of and never moves, as `kept_on_other_side`'s.
 pub fn as_fixed(screens: &[Screen], ids: &[u32]) -> Vec<Screen> {
@@ -1871,5 +1898,32 @@ mod tests {
         let s = mirrored(&parked_right());
         assert_eq!(kept_on_other_side(&s, R, &[21]), vec![21, 20]);
         assert_eq!(plan(&as_fixed(&s, &[21, 20]), R), vec![(22, (0., -800.))]);
+    }
+
+    #[test]
+    fn a_spare_attaching_a_held_display_is_a_bridge() {
+        let s = parked_right();
+        // 21 holds a session and reaches the user's screen only through 20.
+        assert_eq!(bridges(&s, L, &[21]), vec![20]);
+        assert_eq!(bridges(&mirrored(&s), R, &[21]), vec![20]);
+        // 20 at the corner needs nothing; with nothing held nothing bridges.
+        assert!(bridges(&s, L, &[20]).is_empty());
+        assert!(bridges(&s, L, &[]).is_empty());
+        // Both in use: neither is a bridge, though both stay.
+        assert!(bridges(&s, L, &[20, 21]).is_empty());
+        // On the side the user picked, nothing bridges.
+        assert!(bridges(&s, R, &[21]).is_empty());
+    }
+
+    #[test]
+    fn a_display_with_windows_is_busy_like_one_in_use() {
+        assert_eq!(busy(&[20], &[(21, 0), (22, 2)]), vec![20, 22]);
+        assert_eq!(busy(&[20], &[(20, 1)]), vec![20]);
+        assert!(busy(&[], &[(21, 0)]).is_empty());
+        // A spare with a stray window stays where it is, and keeps its own
+        // bridge, so the window never lands off every display.
+        let s = parked_right();
+        let held = busy(&[], &[(20, 0), (21, 1), (22, 0)]);
+        assert_eq!(kept_on_other_side(&s, L, &held), vec![21, 20]);
     }
 }

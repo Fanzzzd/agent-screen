@@ -22,6 +22,20 @@ pub struct SpareInfo {
     /// handing the spare out in [`pick_spare`] without causing [`keep_spares`]
     /// to release and recreate spares on idle tidy ticks (`M1`).
     pub physically_covered: bool,
+    /// True when this spare, left on the old side after the user changed
+    /// the side Agent Displays park on, is what attaches a display with a
+    /// session or windows there to the user's screens
+    /// (`arrangement::bridges`). It stays where it is: [`keep_spares`]
+    /// keeps it and [`pick_spare`] never hands it out, so a new session
+    /// starts on the current side instead of holding the old edge (ADR 0026).
+    pub bridging: bool,
+}
+
+impl SpareInfo {
+    /// Whether a new session may take this spare.
+    fn free(&self) -> bool {
+        !self.has_windows && !self.physically_covered && !self.bridging
+    }
 }
 
 /// Whether `window_bounds` physically covers `spare_area`: either its center
@@ -49,18 +63,19 @@ fn unit_key(unit: Option<u32>, index: usize) -> (u32, usize) {
 /// the lowest unit number, or when none matches `wanted`, the windowless spare
 /// with the lowest unit number overall so the caller can resize it. A spare
 /// holding a stray window or physically covered by another display's window is
-/// never handed to a new session.
+/// never handed to a new session, nor is one that `bridging` keeps on the
+/// old side.
 pub fn pick_spare(spares: &[SpareInfo], wanted: (f64, f64)) -> Option<usize> {
     spares
         .iter()
         .enumerate()
-        .filter(|(_, s)| !s.has_windows && !s.physically_covered && s.size == wanted)
+        .filter(|(_, s)| s.free() && s.size == wanted)
         .min_by_key(|&(i, s)| unit_key(s.unit, i))
         .or_else(|| {
             spares
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| !s.has_windows && !s.physically_covered)
+                .filter(|(_, s)| s.free())
                 .min_by_key(|&(i, s)| unit_key(s.unit, i))
         })
         .map(|(i, _)| i)
@@ -82,9 +97,7 @@ pub fn retire_instead(
     spares
         .iter()
         .enumerate()
-        .filter(|(_, s)| {
-            !s.has_windows && !s.physically_covered && s.unit.is_none_or(|u| u > incoming)
-        })
+        .filter(|(_, s)| s.free() && s.unit.is_none_or(|u| u > incoming))
         .max_by_key(|&(i, s)| unit_key(s.unit, i))
         .map(|(i, _)| i)
 }
@@ -99,6 +112,8 @@ pub fn retire_instead(
 /// - `physically_covered` spares (covered by another live display's recorded
 ///   window) stay in the pool rather than releasing onto the user's screen or
 ///   triggering 15-second remake churn (`M1`).
+/// - A `bridging` spare stays, expired or not: releasing it would leave a
+///   display in use floating on the old side.
 /// - Unexpired windowless spares stay.
 /// - While `warm`, up to `ready` spares stay, preferring the lowest unit
 ///   numbers so higher units release from the top down.
@@ -113,7 +128,7 @@ pub fn keep_spares(
 ) -> Vec<bool> {
     let mut keep: Vec<bool> = spares
         .iter()
-        .map(|s| !s.has_windows && (!s.expired || s.physically_covered))
+        .map(|s| s.bridging || (!s.has_windows && (!s.expired || s.physically_covered)))
         .collect();
     let mut kept_count = keep.iter().filter(|&&k| k).count();
 
@@ -180,6 +195,7 @@ mod tests {
                 expired: false,
                 has_windows: false,
                 physically_covered: false,
+                bridging: false,
             },
             SpareInfo {
                 size: DEFAULT,
@@ -187,6 +203,7 @@ mod tests {
                 expired: false,
                 has_windows: false,
                 physically_covered: false,
+                bridging: false,
             },
             SpareInfo {
                 size: WIDE,
@@ -194,6 +211,7 @@ mod tests {
                 expired: false,
                 has_windows: false,
                 physically_covered: false,
+                bridging: false,
             },
         ];
         assert_eq!(pick_spare(&spares, DEFAULT), Some(1));
@@ -213,6 +231,7 @@ mod tests {
                 expired: true,
                 has_windows: false,
                 physically_covered: false,
+                bridging: false,
             },
             SpareInfo {
                 size: DEFAULT,
@@ -220,6 +239,7 @@ mod tests {
                 expired: true,
                 has_windows: false,
                 physically_covered: false,
+                bridging: false,
             },
         ];
         assert_eq!(keep_spares(&spares, true, 1, 3, &[]), vec![true, false]);
@@ -234,6 +254,7 @@ mod tests {
                 expired: true,
                 has_windows: false,
                 physically_covered: false,
+                bridging: false,
             },
             SpareInfo {
                 size: DEFAULT,
@@ -241,6 +262,7 @@ mod tests {
                 expired: true,
                 has_windows: false,
                 physically_covered: false,
+                bridging: false,
             },
         ];
         assert_eq!(
@@ -258,6 +280,7 @@ mod tests {
                 expired: false,
                 has_windows: true,
                 physically_covered: false,
+                bridging: false,
             },
             SpareInfo {
                 size: WIDE,
@@ -265,6 +288,7 @@ mod tests {
                 expired: false,
                 has_windows: false,
                 physically_covered: false,
+                bridging: false,
             },
         ];
         // Unit 7 matches DEFAULT and has the lower unit, yet holds a window:
@@ -278,5 +302,36 @@ mod tests {
         // brings the window back onto the user's screen.
         assert_eq!(keep_spares(&spares, true, 2, 3, &[10]), vec![false, true]);
         assert_eq!(retire_instead(&spares, 2, Some(8)), Some(1));
+    }
+
+    #[test]
+    fn a_bridging_spare_is_never_handed_out_and_never_released() {
+        // Unit 7 attaches a display in use on the old side to the user's
+        // screens after a change of side; unit 9 is free on the new side.
+        let bridge = SpareInfo {
+            size: DEFAULT,
+            unit: Some(7),
+            expired: true,
+            has_windows: false,
+            physically_covered: false,
+            bridging: true,
+        };
+        let free = SpareInfo {
+            size: WIDE,
+            unit: Some(9),
+            expired: true,
+            has_windows: false,
+            physically_covered: false,
+            bridging: false,
+        };
+        let spares = [bridge, free];
+        // A matching size and a lower unit, yet the session gets unit 9.
+        assert_eq!(pick_spare(&spares, DEFAULT), Some(1));
+        assert_eq!(pick_spare(&spares[..1], DEFAULT), None);
+        // Expired and cold: the bridge stays, the free spare goes.
+        assert_eq!(keep_spares(&spares, false, 1, 3, &[]), vec![true, false]);
+        assert_eq!(keep_spares(&spares[..1], false, 0, 0, &[]), vec![true]);
+        // Never retired in favor of an ending display either.
+        assert_eq!(retire_instead(&spares[..1], 1, Some(3)), None);
     }
 }

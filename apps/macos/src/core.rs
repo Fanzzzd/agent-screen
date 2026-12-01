@@ -58,6 +58,9 @@ pub struct SpareSnapshot {
     pub counts: HashMap<DisplayId, usize>,
     pub physically_occupied: HashSet<DisplayId>,
     pub untwinned: HashSet<DisplayId>,
+    /// Displays of ours that attach a display in use on the old side to
+    /// the user's screens (`arrangement::bridges`).
+    pub bridges: HashSet<DisplayId>,
 }
 
 /// An ended display kept connected for the next one of its size. Nothing
@@ -355,6 +358,7 @@ impl Core {
         online: &[DisplayId],
         counts: &HashMap<DisplayId, usize>,
         physically_occupied: &HashSet<DisplayId>,
+        bridges: &HashSet<DisplayId>,
     ) -> Vec<agent_screen_model::spares::SpareInfo> {
         spares
             .iter()
@@ -365,14 +369,17 @@ impl Core {
                     expired,
                     has_windows: counts.get(&id).copied().unwrap_or(0) > 0,
                     physically_covered: physically_occupied.contains(&id),
+                    bridging: bridges.contains(&id),
                 },
             )
             .collect()
     }
 
-    /// Gather online displays, window counts, physical occupancy, and twin
-    /// status off the UI thread for `take_spare_with` and `remove_with` (L3, L4).
-    pub fn probe_spares(ids: &[DisplayId]) -> SpareSnapshot {
+    /// Gather online displays, window counts, physical occupancy, twin
+    /// status and bridges off the UI thread for `take_spare_with` and
+    /// `remove_with` (L3, L4). `virtual_ids` are all of this instance's
+    /// displays, which the bridges are worked out among.
+    pub fn probe_spares(ids: &[DisplayId], virtual_ids: &[DisplayId]) -> SpareSnapshot {
         let online = crate::mac::cg::active_displays();
         let (counts, physically_occupied) = windows::counts_and_physical(ids);
         let untwinned = ids
@@ -385,6 +392,7 @@ impl Core {
             counts,
             physically_occupied,
             untwinned,
+            bridges: display::bridges(virtual_ids).into_iter().collect(),
         }
     }
 
@@ -404,8 +412,13 @@ impl Core {
                 .iter()
                 .map(|s| (s.handle.id, s.size, false))
                 .collect();
-            let infos =
-                Self::spare_infos_with(&raw, &snap.online, &snap.counts, &snap.physically_occupied);
+            let infos = Self::spare_infos_with(
+                &raw,
+                &snap.online,
+                &snap.counts,
+                &snap.physically_occupied,
+                &snap.bridges,
+            );
             let index = agent_screen_model::spares::pick_spare(&infos, size)?;
             let spare = self.spares.remove(index);
             let id = spare.handle.id;
@@ -466,24 +479,34 @@ impl Core {
         if !crate::mac::cg::users_awake() {
             return;
         }
-        let mut released = false;
-        for display in std::mem::take(&mut self.retiring) {
-            crate::lifecycle::note("released", display.id, "ended, released while idle");
-            released = true;
-        }
         let spare_ids = self.spare_ids();
+        let retiring_ids: Vec<DisplayId> = self.retiring.iter().map(|d| d.id).collect();
         let live_ids: Vec<DisplayId> = self.displays.list.iter().map(|d| d.id).collect();
+        let virtual_ids = self.virtual_ids();
         cx.spawn(async move |this, cx| {
-            let (online, counts, physical) = cx
+            let (online, counts, physical, bridges) = cx
                 .background_executor()
                 .spawn(async move {
                     evacuate_spare_windows(&spare_ids);
                     let online = crate::mac::cg::active_displays();
                     let (counts, physical) = windows::counts_and_physical(&spare_ids);
-                    (online, counts, physical)
+                    let bridges: HashSet<DisplayId> =
+                        display::bridges(&virtual_ids).into_iter().collect();
+                    (online, counts, physical, bridges)
                 })
                 .await;
             let _ = this.update(cx, |core, cx| {
+                // An ended display that attaches a display in use on the old
+                // side to the user's screens waits for it (ADR 0026).
+                let mut released = false;
+                core.retiring.retain(|display| {
+                    if !retiring_ids.contains(&display.id) || bridges.contains(&display.id) {
+                        return true;
+                    }
+                    crate::lifecycle::note("released", display.id, "ended, released while idle");
+                    released = true;
+                    false
+                });
                 if !core.launching.is_empty() {
                     if released {
                         core.reclaim_soon(cx);
@@ -496,7 +519,7 @@ impl Core {
                     .iter()
                     .map(|s| (s.handle.id, s.size, s.since.elapsed() >= SPARE_LIFE))
                     .collect();
-                let infos = Self::spare_infos_with(&raw, &online, &counts, &physical);
+                let infos = Self::spare_infos_with(&raw, &online, &counts, &physical, &bridges);
                 let live_units: Vec<u32> = live_ids
                     .iter()
                     .filter_map(|&id| Self::online_unit_in(id, &online))
@@ -525,9 +548,14 @@ impl Core {
                 if released {
                     core.reclaim_soon(cx);
                 }
-                // One at a time, a tidy apart.
+                // One at a time, a tidy apart. A bridge is no spare to hand out.
+                let ready = core
+                    .spares
+                    .iter()
+                    .filter(|s| !bridges.contains(&s.handle.id))
+                    .count();
                 if warm
-                    && core.spares.len() < READY
+                    && ready < READY
                     && !core.warming
                     && display::creation_refusal().is_none()
                     && core.budget_allows().is_ok()
@@ -765,7 +793,19 @@ impl Core {
     /// window writes (`M3`), then run a serialized window-shift pass (`H1`, `L2`).
     pub fn repark(&mut self, cx: &mut Context<Self>) {
         let virtual_ids = self.virtual_ids();
-        display::set_held(self.displays.list.iter().map(|d| d.id).collect());
+        let in_use: Vec<DisplayId> = self.displays.list.iter().map(|d| d.id).collect();
+        // After a change of side, a spare or ended display with windows on
+        // it stays put like one in use (`arrangement::busy`). Before one,
+        // nothing sits on the other side, so the window query is skipped.
+        let unused: Vec<DisplayId> = if self.side_switched {
+            self.spares
+                .iter()
+                .map(|s| s.handle.id)
+                .chain(self.retiring.iter().map(|d| d.id))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let now = mono_ms();
         // Every display of ours that was parked: spares and retiring ones
         // too, which no session uses but which still take the pointer if
@@ -789,6 +829,9 @@ impl Core {
             let (tucked_ok, retried) = cx
                 .background_executor()
                 .spawn(async move {
+                    let (counts, _) = windows::counts_and_physical(&unused);
+                    let counts: Vec<(DisplayId, usize)> = counts.into_iter().collect();
+                    display::set_held(agent_screen_model::arrangement::busy(&in_use, &counts));
                     display::configure(move || {
                         // With the user's displays asleep no spot can be
                         // verified out of their way; their wake is a
@@ -1519,6 +1562,7 @@ impl Core {
                         &snap.online,
                         &snap.counts,
                         &snap.physically_occupied,
+                        &snap.bridges,
                     );
                     agent_screen_model::spares::retire_instead(
                         &infos,
@@ -1590,10 +1634,11 @@ impl Core {
                 probe_ids.push(id);
             }
         }
+        let virtual_ids = self.virtual_ids();
         cx.spawn(async move |this, cx| {
             let snap = cx
                 .background_executor()
-                .spawn(async move { Self::probe_spares(&probe_ids) })
+                .spawn(async move { Self::probe_spares(&probe_ids, &virtual_ids) })
                 .await;
             let _ = this.update(cx, |core, cx| {
                 for id in ended {
@@ -1980,7 +2025,7 @@ mod tests {
         let counts = HashMap::from([(9, 0usize), (10, 0usize)]);
         let mut physical = HashSet::new();
         physical.insert(9);
-        let infos = Core::spare_infos_with(&raw, &[], &counts, &physical);
+        let infos = Core::spare_infos_with(&raw, &[], &counts, &physical, &HashSet::new());
         assert!(!infos[0].has_windows);
         assert!(infos[0].physically_covered);
         assert!(!infos[1].physically_covered);

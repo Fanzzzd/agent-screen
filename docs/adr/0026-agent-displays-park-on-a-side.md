@@ -20,8 +20,8 @@ Settings > Agent Displays > Side of Your Screens, Left or Right, default Right. 
 
 Moving a live display across the user's screens moves only its viewport. WindowServer leaves its windows at their global coordinates until Accessibility moves each one, and a window whose move fails is left off every display (#204, ADR 0018). So `arrangement::kept_on_other_side` decides:
 
-- A display of ours with a session or windows (`Core`'s display list) that is parked safely on the old side stays where it is until it ends.
-- A spare on the old side stays too while a held display there would float without it, since macOS would then move displays itself. Spares are dropped from the far end first.
+- A display of ours with a session or windows that is parked safely on the old side stays where it is until it ends. `arrangement::busy` counts a spare or ended display with a stray window as held too, since no window move follows it.
+- A spare or ended display on the old side stays too while a held display there would float without it, since macOS would then move displays itself. Spares are dropped from the far end first. Such a bridge (`arrangement::bridges`) is never released while idle and never handed to a new session, which would hold the old edge longer; the session gets a display on the new side instead.
 - Every other display of ours, spares, retiring ones and new ones, goes to the new side at once, in the parking configuration the setting change starts.
 
 The kept displays enter `plan` as Fixed, so the plan keeps clear of them and never moves them. While the switch is under way, Agent Displays may sit on both sides. When a held display ends, `Core` parks again and it crosses. Settings says so: "Displays in use move when they end".

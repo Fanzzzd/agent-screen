@@ -1674,6 +1674,21 @@ fn for_side(
     (arrangement::as_fixed(screens, &kept), side, kept)
 }
 
+/// The unused displays of ours, among `virtual_ids`, that attach a held
+/// display on the other side to the user's screens
+/// (`arrangement::bridges`): idle tidy keeps them and no session takes one.
+pub fn bridges(virtual_ids: &[u32]) -> Vec<u32> {
+    let (side, held) = {
+        let p = parking();
+        (p.side, p.held.clone())
+    };
+    if held.is_empty() {
+        return Vec::new();
+    }
+    let online = cg::active_displays();
+    arrangement::bridges(&screens(&online, virtual_ids, &[]), side, &held)
+}
+
 /// `arrangement::plan` on the current side, displays held on the other
 /// side kept where they are.
 fn plan(screens: &[arrangement::Screen]) -> Vec<(u32, (f64, f64))> {
