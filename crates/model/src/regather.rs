@@ -22,6 +22,37 @@
 //! user's screen, and its record is dropped only once that return is
 //! confirmed. A window missing from two passes in a row is logged and
 //! forgotten.
+//!
+//! A regather puts back only what the display change moved. The passes go
+//! on for 12 s and more, and in that time an app moves its own window: UTM
+//! puts a VM window back on the user's screen, and `placeheld`'s Field does
+//! the same (#47). The regather took that for a fall and moved the window
+//! onto the display again, up to `MAX_TRIES` times, against its app. Two
+//! rules tell the two apart:
+//!
+//! - A window seen home since the change, at a pass or right after a put
+//!   back, that is on a user's screen at a later look was moved there by
+//!   its app or the user. It gets no put back. There at the next look too,
+//!   it left on its own (`Step::Left`): its record stays, so it is a stray
+//!   the agent can place again, and the record is marked.
+//! - A marked window is left on the user's screen by later regathers too,
+//!   until it is home again (`Step::Returned`) or placed again.
+//!
+//! Apps and users move windows to a user's screen. A window on a spare, a
+//! unit twin, another session's display or no display, where no one sees
+//! it, fell there, and is put back whatever was seen of it before.
+//!
+//! A new display change starts a new regather, which keeps the marks and
+//! nothing else of the last one's looks. So a window that falls onto the
+//! user's screen as the displays change again is put back too. A look can't
+//! tell a fall from a move made before it, and two cases stay wrong:
+//!
+//! - A window its app moved to the user's screen before any regather
+//!   looked is taken for a fall and put back once at the next display
+//!   change. It is marked when its app moves it away again.
+//! - A marked window its app brought home while no regather looked, which
+//!   the next display change then drops on the user's screen, stays there.
+//!   The agent can place it again.
 
 use crate::model::{DisplayId, Rect, WindowId};
 use std::collections::{HashMap, HashSet};
@@ -49,17 +80,21 @@ pub enum Place {
     Gone,
     /// Its center is on the display it is recorded on.
     Home,
-    /// Anywhere else: the user's screen, a spare, a unit twin, another
+    /// Its center is on a user's screen: where a display change may drop
+    /// it, and where its app or the user may move it.
+    Users,
+    /// Anywhere else, where no one sees it: a spare, a unit twin, another
     /// session's display, or no display at all.
     Off,
 }
 
 /// Where the window with `frame` is, given the frame of the display it is
-/// recorded on.
-pub fn place(frame: Option<Rect>, own: Rect) -> Place {
+/// recorded on and those of the user's screens.
+pub fn place(frame: Option<Rect>, own: Rect, users: &[Rect]) -> Place {
     match frame {
         None => Place::Gone,
         Some(frame) if own.contains(frame.mid()) => Place::Home,
+        Some(frame) if users.iter().any(|u| u.contains(frame.mid())) => Place::Users,
         Some(_) => Place::Off,
     }
 }
@@ -107,12 +142,14 @@ fn intersection(a: Rect, b: Rect) -> Option<Rect> {
 /// What a pass does with one window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// Nothing: it is home, it was missing from one pass only, or its
-    /// return to the user's screen failed and it stays as it is.
+    /// Nothing: it is home, it was missing from one pass only, its app or
+    /// the user moved it away, or its return to the user's screen failed
+    /// and it stays as it is.
     Stay,
     /// It was off and is home again: say so.
     Back,
-    /// Move it onto its own display.
+    /// Move it onto its own display, then tell `after_put_back` where it
+    /// is.
     PutBack,
     /// It was in no window list two passes in a row: its app closed it.
     /// Say so and forget its record.
@@ -121,6 +158,14 @@ pub enum Step {
     /// so it isn't left on a spare or tiled into the user's workspace as
     /// the agent's. Its record goes only if `handed` says so.
     HandToUser,
+    /// It was home after the displays changed and has been on a user's
+    /// screen for two looks since: its app or the user moved it, not the
+    /// display change. Say so, leave it there and mark its record, which
+    /// stays.
+    Left,
+    /// A window marked as having left on its own is home again: drop the
+    /// mark.
+    Returned,
 }
 
 /// A window as recorded on a display: a window whose record moves to
@@ -135,11 +180,28 @@ pub struct Regather {
     /// Windows whose return to the user's screen wasn't confirmed: left
     /// where they are, record and all, for the rest of this regather.
     stuck: HashSet<Key>,
+    /// Windows seen home since the displays changed.
+    home: HashSet<Key>,
+    /// Of those, the ones seen on a user's screen since they were last
+    /// home. The next such look says they left.
+    away: HashSet<Key>,
+    /// Windows that left on their own, in this regather or as their
+    /// records say.
+    left: HashSet<Key>,
 }
 
 impl Regather {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The regather a display change starts, given the windows whose
+    /// records are marked then as having left on their own.
+    pub fn after_change(marked: impl IntoIterator<Item = Key>) -> Self {
+        Self {
+            left: marked.into_iter().collect(),
+            ..Self::default()
+        }
     }
 
     /// The step for `window`, recorded on `display`, seen at `place` in
@@ -159,19 +221,39 @@ impl Regather {
                 // Once: a forgotten record isn't looked at again.
                 if *seen == 2 {
                     self.tries.remove(&window);
+                    self.away.remove(&window);
                     Step::Vanished
                 } else {
                     Step::Stay
                 }
             }
             Place::Home => {
-                if self.tries.remove(&window).is_some() {
+                self.home.insert(window);
+                self.away.remove(&window);
+                let tried = self.tries.remove(&window).is_some();
+                if self.left.remove(&window) {
+                    Step::Returned
+                } else if tried {
                     Step::Back
                 } else {
                     Step::Stay
                 }
             }
-            Place::Off => {
+            Place::Users if self.left.contains(&window) => Step::Stay,
+            // Home since the change, so the change didn't move it. A newer
+            // change between this look and the next starts a new regather,
+            // which puts it back: only a second look says it left.
+            Place::Users if self.home.contains(&window) => {
+                if self.away.insert(window) {
+                    Step::Stay
+                } else {
+                    self.away.remove(&window);
+                    self.tries.remove(&window);
+                    self.left.insert(window);
+                    Step::Left
+                }
+            }
+            Place::Users | Place::Off => {
                 let tries = self.tries.entry(window).or_default();
                 if *tries < MAX_TRIES {
                     *tries += 1;
@@ -181,6 +263,17 @@ impl Regather {
                     Step::HandToUser
                 }
             }
+        }
+    }
+
+    /// `window` was seen at `place` right after its put back. Home, the
+    /// move landed: on a user's screen at a later look, its app or the
+    /// user moved it away, and no further put back follows. Not home, the
+    /// move failed, and the next pass tries again (#291).
+    pub fn after_put_back(&mut self, window: WindowId, display: DisplayId, place: Place) {
+        let window = (window, display);
+        if place == Place::Home {
+            self.home.insert(window);
         }
     }
 
@@ -203,6 +296,9 @@ impl Regather {
         self.tries.retain(|w, _| recorded.contains(w));
         self.missing.retain(|w, _| recorded.contains(w));
         self.stuck.retain(|w| recorded.contains(w));
+        self.home.retain(|w| recorded.contains(w));
+        self.away.retain(|w| recorded.contains(w));
+        self.left.retain(|w| recorded.contains(w));
     }
 
     /// How many times `window` was put back on `display` in this regather
@@ -212,11 +308,13 @@ impl Regather {
     }
 
     /// Whether pass `next` runs: every pass of `PASSES_MS`, then more while
-    /// a window waits for a check after a put back or for a second look
-    /// after it was missing, up to `MAX_PASSES`.
+    /// a window waits for a check after a put back, for a second look
+    /// after it was missing, or for the look that says it left on its own,
+    /// up to `MAX_PASSES`.
     pub fn runs(&self, next: usize) -> bool {
         next < PASSES_MS.len()
-            || (next < MAX_PASSES && (!self.tries.is_empty() || !self.missing.is_empty()))
+            || (next < MAX_PASSES
+                && (!self.tries.is_empty() || !self.missing.is_empty() || !self.away.is_empty()))
     }
 }
 
@@ -305,25 +403,28 @@ mod tests {
 
     #[test]
     fn a_window_on_its_own_display_is_home() {
-        assert_eq!(place(at(8300.0, -2100.0), OWN), Place::Home);
+        assert_eq!(place(at(8300.0, -2100.0), OWN, &[MAIN]), Place::Home);
     }
 
     #[test]
     fn a_window_on_another_display_of_the_app_is_off() {
         // Another session's display, a spare or a twin, right of its own:
         // the agent moving a window there would have moved its record.
-        assert_eq!(place(at(9500.0, -2100.0), OWN), Place::Off);
+        assert_eq!(place(at(9500.0, -2100.0), OWN, &[MAIN]), Place::Off);
     }
 
     #[test]
-    fn a_window_on_the_users_screen_or_nowhere_is_off() {
-        assert_eq!(place(at(400.0, 300.0), OWN), Place::Off);
-        assert_eq!(place(at(-90000.0, 0.0), OWN), Place::Off);
+    fn a_window_on_a_users_screen_is_there_and_one_on_no_display_is_off() {
+        assert_eq!(place(at(400.0, 300.0), OWN, &[MAIN, LEFT]), Place::Users);
+        assert_eq!(place(at(-900.0, 300.0), OWN, &[MAIN, LEFT]), Place::Users);
+        assert_eq!(place(at(-90000.0, 0.0), OWN, &[MAIN, LEFT]), Place::Off);
+        // Half over the main screen's edge, its center past it.
+        assert_eq!(place(at(2400.0, 300.0), OWN, &[MAIN]), Place::Off);
     }
 
     #[test]
     fn a_window_in_no_list_is_gone() {
-        assert_eq!(place(None, OWN), Place::Gone);
+        assert_eq!(place(None, OWN, &[MAIN]), Place::Gone);
     }
 
     #[test]
@@ -350,6 +451,8 @@ mod tests {
         assert_eq!(r.tries(7, D), 0);
     }
 
+    /// Home at every look and then where no one sees it: a fall, however
+    /// late, with every try, in passes past `PASSES_MS`.
     #[test]
     fn a_window_first_seen_off_in_the_last_pass_is_put_back_not_handed_over() {
         let mut r = Regather::new();
@@ -358,7 +461,6 @@ mod tests {
             assert_eq!(r.step(7, D, Place::Home), Step::Stay);
         }
         assert_eq!(r.step(7, D, Place::Off), Step::PutBack);
-        // The regather goes on past `PASSES_MS` for its remaining tries.
         let mut pass = last + 1;
         while r.runs(pass) {
             match r.step(7, D, Place::Off) {
@@ -372,25 +474,160 @@ mod tests {
         assert!(!r.runs(pass + 1));
     }
 
+    /// `placeheld`: Field opened on the display 1.6 s after the display was
+    /// made and was home at that change's looks at 2 and 5 s. Then Field
+    /// moved its window to the user's screen, and the looks at 11 and 12 s
+    /// put it back. Home since the change, it gets no put back, and after
+    /// a second look it has left.
     #[test]
-    fn a_window_recorded_mid_regather_gets_every_try() {
+    fn a_window_home_after_the_change_that_goes_off_left_on_its_own() {
         let mut r = Regather::new();
-        for pass in 0..3 {
-            r.step(1, D, Place::Home);
-            assert!(r.runs(pass + 1));
+        assert_eq!(r.step(7, D, Place::Home), Step::Stay);
+        assert_eq!(r.step(7, D, Place::Home), Step::Stay);
+        assert_eq!(r.step(7, D, Place::Users), Step::Stay);
+        assert_eq!(r.tries(7, D), 0);
+        assert_eq!(r.step(7, D, Place::Users), Step::Left);
+        // Said once, and left alone from then on.
+        for _ in 0..MAX_PASSES {
+            assert_eq!(r.step(7, D, Place::Users), Step::Stay);
         }
-        let mut steps = Vec::new();
-        let mut pass = 3;
-        while r.runs(pass) {
-            steps.push(r.step(2, D, Place::Off));
-            if steps.last() == Some(&Step::HandToUser) {
-                break;
-            }
-            pass += 1;
+        assert_eq!(r.tries(7, D), 0);
+        assert!(!r.runs(PASSES_MS.len()));
+    }
+
+    #[test]
+    fn a_window_off_at_the_last_pass_gets_the_look_that_says_it_left() {
+        let mut r = Regather::new();
+        let last = PASSES_MS.len() - 1;
+        for _ in 0..last {
+            assert_eq!(r.step(7, D, Place::Home), Step::Stay);
         }
-        let tries = steps.iter().filter(|s| **s == Step::PutBack).count();
-        assert_eq!(tries as u32, MAX_TRIES);
-        assert_eq!(steps.last(), Some(&Step::HandToUser));
+        assert_eq!(r.step(7, D, Place::Users), Step::Stay);
+        assert!(r.runs(last + 1), "one more look");
+        assert_eq!(wait_before(last + 1), EXTRA_PASS_MS);
+        assert_eq!(r.step(7, D, Place::Users), Step::Left);
+        assert!(!r.runs(last + 2));
+    }
+
+    /// On the user's screen for one look only, as when its app shows it
+    /// there and brings it back: it never left.
+    #[test]
+    fn a_window_off_for_one_look_and_home_again_did_not_leave() {
+        let mut r = Regather::new();
+        assert_eq!(r.step(7, D, Place::Home), Step::Stay);
+        assert_eq!(r.step(7, D, Place::Users), Step::Stay);
+        assert_eq!(r.step(7, D, Place::Home), Step::Stay);
+        assert_eq!(r.step(7, D, Place::Users), Step::Stay);
+        assert_eq!(r.step(7, D, Place::Home), Step::Stay);
+        assert!(!r.runs(PASSES_MS.len()));
+    }
+
+    /// The #291 guarantee: a newer display change starts a new regather,
+    /// and a window that falls off with that change is put back, though
+    /// the regather before saw it home.
+    #[test]
+    fn a_window_that_falls_off_as_the_displays_change_again_is_put_back() {
+        let mut first = Regather::new();
+        assert_eq!(first.step(7, D, Place::Home), Step::Stay);
+        // The spare's display change drops it; its regather starts fresh.
+        assert_eq!(first.step(7, D, Place::Users), Step::Stay);
+        let mut second = Regather::new();
+        assert_eq!(second.step(7, D, Place::Users), Step::PutBack);
+        second.after_put_back(7, D, Place::Home);
+        assert_eq!(second.step(7, D, Place::Home), Step::Back);
+    }
+
+    /// Field after SIGUSR2, or UTM: off when the displays change, put back
+    /// once, and moved away again by its app 300 ms later. The move
+    /// landed, so the regather doesn't fight the app with three more.
+    #[test]
+    fn a_put_back_that_landed_and_was_undone_is_not_tried_again() {
+        let mut r = Regather::new();
+        assert_eq!(r.step(7, D, Place::Users), Step::PutBack);
+        r.after_put_back(7, D, Place::Home);
+        assert_eq!(r.step(7, D, Place::Users), Step::Stay);
+        assert!(r.runs(PASSES_MS.len()), "a second look is due");
+        assert_eq!(r.step(7, D, Place::Users), Step::Left);
+        assert_eq!(r.tries(7, D), 0);
+        assert_eq!(r.step(7, D, Place::Users), Step::Stay);
+        assert!(!r.runs(PASSES_MS.len()));
+    }
+
+    /// The run of #291: the move answered but the window stayed off. A
+    /// look right after it that finds the window off changes nothing.
+    #[test]
+    fn a_put_back_that_did_not_land_is_tried_again() {
+        let mut r = Regather::new();
+        for n in 1..=MAX_TRIES {
+            assert_eq!(r.step(7, D, Place::Off), Step::PutBack);
+            r.after_put_back(7, D, Place::Off);
+            assert_eq!(r.tries(7, D), n);
+        }
+        assert_eq!(r.step(7, D, Place::Off), Step::HandToUser);
+    }
+
+    /// A stray from before: its record says it left on its own, so the
+    /// next display change's regather leaves it on the user's screen.
+    #[test]
+    fn a_window_marked_as_left_is_left_alone_by_the_next_regather() {
+        let mut r = Regather::after_change([(7, D)]);
+        for _ in 0..MAX_PASSES {
+            assert_eq!(r.step(7, D, Place::Users), Step::Stay);
+        }
+        assert_eq!(r.tries(7, D), 0);
+        assert!(!r.runs(PASSES_MS.len()));
+        // The other window still falls off and is put back.
+        assert_eq!(r.step(8, D, Place::Users), Step::PutBack);
+    }
+
+    /// Its app, or a placement whose record kept the mark, brought it
+    /// home: the mark goes, and it is watched as any window again.
+    #[test]
+    fn a_marked_window_that_is_home_again_loses_the_mark() {
+        let mut r = Regather::after_change([(7, D)]);
+        assert_eq!(r.step(7, D, Place::Users), Step::Stay);
+        assert_eq!(r.step(7, D, Place::Home), Step::Returned);
+        assert_eq!(r.step(7, D, Place::Home), Step::Stay);
+        // Home since the change: off again is its own doing once more.
+        assert_eq!(r.step(7, D, Place::Users), Step::Stay);
+        assert_eq!(r.step(7, D, Place::Users), Step::Left);
+    }
+
+    /// Apps and users move windows to a user's screen. On a spare, a twin,
+    /// another session's display or no display, no one sees the window:
+    /// it fell there, though it was home since the change or is marked.
+    #[test]
+    fn a_window_where_no_one_sees_it_is_put_back_whatever_was_seen_before() {
+        let mut r = Regather::after_change([(8, D)]);
+        assert_eq!(r.step(7, D, Place::Home), Step::Stay);
+        assert_eq!(r.step(7, D, Place::Off), Step::PutBack);
+        r.after_put_back(7, D, Place::Off);
+        assert_eq!(r.step(7, D, Place::Off), Step::PutBack);
+        assert_eq!(r.step(7, D, Place::Home), Step::Back);
+        // On the user's screen and then gone from it to a spare.
+        assert_eq!(r.step(7, D, Place::Users), Step::Stay);
+        assert_eq!(r.step(7, D, Place::Off), Step::PutBack);
+        // The marked one: left on the user's screen, fetched from a spare.
+        assert_eq!(r.step(8, D, Place::Users), Step::Stay);
+        assert_eq!(r.step(8, D, Place::Off), Step::PutBack);
+        r.after_put_back(8, D, Place::Home);
+        assert_eq!(r.step(8, D, Place::Home), Step::Returned);
+    }
+
+    #[test]
+    fn a_marked_window_that_closed_vanishes_as_any_other() {
+        let mut r = Regather::after_change([(7, D)]);
+        assert_eq!(r.step(7, D, Place::Gone), Step::Stay);
+        assert_eq!(r.step(7, D, Place::Gone), Step::Vanished);
+    }
+
+    #[test]
+    fn a_window_that_left_and_then_closed_vanishes() {
+        let mut r = Regather::new();
+        assert_eq!(r.step(7, D, Place::Home), Step::Stay);
+        assert_eq!(r.step(7, D, Place::Users), Step::Stay);
+        assert_eq!(r.step(7, D, Place::Gone), Step::Stay);
+        assert_eq!(r.step(7, D, Place::Gone), Step::Vanished);
     }
 
     #[test]
@@ -472,7 +709,8 @@ mod tests {
     }
 
     /// Its record moved to display 2 meanwhile, as the agent moving it
-    /// does: it gets every try there, not a hand-over with none.
+    /// does: it gets every try there, not a hand-over with none. What was
+    /// seen of it on display 1 says nothing of it there.
     #[test]
     fn a_window_whose_record_moved_gets_fresh_tries_on_its_new_display() {
         let mut r = Regather::new();
@@ -483,6 +721,10 @@ mod tests {
         assert_eq!(r.tries(7, D), 0);
         assert_eq!(r.step(7, 2, Place::Off), Step::PutBack);
         assert_eq!(r.tries(7, 2), 1);
+        // Home on display 1 and then moved by the agent to display 2,
+        // where it has yet to land on the user's screen: a fall there.
+        assert_eq!(r.step(8, D, Place::Home), Step::Stay);
+        assert_eq!(r.step(8, 2, Place::Users), Step::PutBack);
     }
 
     #[test]

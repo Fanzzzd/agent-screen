@@ -344,6 +344,7 @@ impl<H> Displays<H> {
             },
             disposition: None,
             home: handover.and_then(|r| r.home.clone()),
+            left: false,
         };
         // The asker's session has the window now: none of its displays
         // counts it as given away any more, so they hold it again.
