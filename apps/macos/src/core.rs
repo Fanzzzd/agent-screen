@@ -1121,6 +1121,7 @@ impl Core {
                 forwarder.stop_agent(true);
             }
             crate::control::agent::release_hold(id);
+            crate::control::agent::forget_display(id);
             // An ended display takes no more windows, from catches either.
             // An app it handed to a live display of the session is caught
             // there instead.
@@ -1463,6 +1464,9 @@ impl Core {
         #[cfg(debug_assertions)]
         crate::mac::cg::clear_user_stage(id);
         stop_recording(id, cx);
+        // Here too, not only in `finished`: a call that was waiting as
+        // the display ended may have kept one since. A Spare has none.
+        crate::control::agent::forget_display(id);
         if let Some(display) = self.displays.remove(id) {
             let size = (display.width, display.height);
             let is_empty = snap.counts.get(&id).copied().unwrap_or(0) == 0;

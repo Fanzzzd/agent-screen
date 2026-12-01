@@ -7954,12 +7954,14 @@ async fn settle_display(core: &Entity<Core>, id: DisplayId, size: (f64, f64), cx
     // over 300 ms to switch to Scientific. Look again a little later.
     let core = core.clone();
     // The action this settle follows: its last look below is its own.
-    let action = BEFORE.with(|b| b.borrow().get(&id).map(|(_, scan)| scan.acted()));
+    let action = BEFORE.with(|b| b.borrow().get(&id).map(|a| a.scan.acted()));
     cx.spawn(async move |cx: &mut AsyncApp| {
+        let mut looked = Instant::now();
         for wait in [400, 800] {
             cx.background_executor()
                 .timer(Duration::from_millis(wait))
                 .await;
+            looked = Instant::now();
             adopt_opened(&core, id, cx).await;
             cx.background_executor()
                 .spawn(async move { windows::keep_inside(id) })
@@ -7967,23 +7969,23 @@ async fn settle_display(core: &Entity<Core>, id: DisplayId, size: (f64, f64), cx
         }
         // A window the action opens up to ADR 0007's 3 s after it is the
         // agent's too, as an image viewer that loads first (#342): look
-        // once more as that time ends.
-        // Only a window seen by that time may go: one more reading of
-        // the window ids just before it, then the look a moment after,
-        // once the window has had time to finish showing.
+        // once more a moment after that time ends, once the window has
+        // had time to finish showing.
+        // Only a window seen by that time may go. The action's readings
+        // say which were (`read_windows`): they run off the main thread
+        // from the action on, so neither this settle's waits nor a display
+        // change that keeps this thread busy, and makes the app show its
+        // window late, loses one. Each look takes them in.
         let Some(at) = action else { return };
-        let Some(left) =
-            (new_window::ACTION_WINDOW - Duration::from_millis(100)).checked_sub(at.elapsed())
-        else {
+        let Some(last) = BEFORE.with(|b| {
+            let mut b = b.borrow_mut();
+            let a = b.get_mut(&id).filter(|a| a.scan.acted() == at)?;
+            a.scan.last_look(looked)
+        }) else {
             return;
         };
-        cx.background_executor().timer(left).await;
-        if !same_action(id, at) {
-            return;
-        }
-        observe_windows(id, at, cx).await;
         cx.background_executor()
-            .timer(Duration::from_millis(350))
+            .timer(last.saturating_duration_since(Instant::now()))
             .await;
         // A later action has its own settle and its own last look.
         if same_action(id, at) {
@@ -9361,8 +9363,8 @@ pub(super) fn display(
     })
 }
 
-/// A display the Agent Session may send input to right now.
-async fn input_display(
+/// A live display the user isn't operating.
+fn acting_display(
     core: &Entity<Core>,
     p: &Args<'_>,
     cx: &mut AsyncApp,
@@ -9373,15 +9375,50 @@ async fn input_display(
             "the user is operating display {id}. Call wait_for_control to wait until they hand it back."
         )));
     }
+    Ok(id)
+}
+
+/// A display the Agent Session may send input to right now.
+async fn input_display(
+    core: &Entity<Core>,
+    p: &Args<'_>,
+    cx: &mut AsyncApp,
+) -> Result<DisplayId, ControlError> {
+    let id = acting_display(core, p, cx)?;
+    let session = core.read_with(cx, |c, _| {
+        c.displays
+            .get(id)
+            .and_then(|d| d.session().map(str::to_owned))
+    });
     // Remember the windows before the action, so the settle after it can
     // tell which windows the action opened.
     let before = cx
         .background_executor()
         .spawn(async { cg::all_ids() })
         .await;
+    // The display may have ended during that read, and its id may be
+    // another session's by now, as a Spare reused under it: then nothing
+    // is sent, and no action is kept for a display that has none.
+    acting_display(core, p, cx)?;
+    if !core.read_with(cx, |c, _| c.displays.in_use_by(id, session.as_deref())) {
+        return Err(ControlError::not_found(format!(
+            "display {id} belongs to another session; call create_display to get yours"
+        )));
+    }
+    // The action starts here, and so do the readings of what it opens:
+    // the settle after it may wait out its whole 3 s (`LateScan`).
+    let acted = Instant::now();
+    let (readings, reader) = read_windows(acted, cx);
     BEFORE.with(|b| {
-        b.borrow_mut()
-            .insert(id, (before, new_window::LateScan::new(Instant::now())))
+        b.borrow_mut().insert(
+            id,
+            Acted {
+                before,
+                scan: new_window::LateScan::new(acted),
+                readings,
+                _reader: reader,
+            },
+        )
     });
     Ok(id)
 }
@@ -9529,33 +9566,79 @@ async fn pipe_drag(
 thread_local! {
     static GRAB: std::cell::RefCell<std::collections::HashMap<DisplayId, Grab>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
-    /// Window ids before each display's latest agent action.
-    static BEFORE: std::cell::RefCell<std::collections::HashMap<DisplayId, (std::collections::HashSet<u32>, new_window::LateScan)>> =
+    /// Each display's latest agent action, while the display is in use
+    /// (`forget_display`).
+    static BEFORE: std::cell::RefCell<std::collections::HashMap<DisplayId, Acted>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// Note the windows on screen now in the scan of the action that started
-/// at `acted`, if it is still the display's latest: kept only by its
-/// deadline (`LateScan::observe`).
-async fn observe_windows(id: DisplayId, acted: Instant, cx: &mut AsyncApp) {
-    let shown = off(cx, cg::on_screen_ids).await;
-    // Read after the ids, so a window that showed past the deadline
-    // isn't taken as seen before it.
-    let read = Instant::now();
-    BEFORE.with(|b| {
-        if let Some((_, scan)) = b.borrow_mut().get_mut(&id)
-            && scan.acted() == acted
-        {
-            scan.observe(read, shown);
+/// Display `id` ended, or closed: its latest action goes with it, which
+/// stops that action's readings and looks, and so does a title bar the
+/// agent held there. A display that closed empty stays connected as a
+/// Spare, and the next session's display of its size has its id: it takes
+/// over neither, so it adopts no window the earlier session's action
+/// opened and drags none of its windows.
+pub fn forget_display(id: DisplayId) {
+    BEFORE.with(|b| b.borrow_mut().remove(&id));
+    GRAB.with(|g| g.borrow_mut().remove(&id));
+}
+
+/// What an action's readings off the main thread have seen, shared with
+/// the looks on it.
+type Readings = std::sync::Arc<std::sync::Mutex<new_window::LateScan>>;
+
+/// A display's latest agent action and what it may have opened.
+struct Acted {
+    /// Window ids before the action.
+    before: std::collections::HashSet<u32>,
+    /// What the looks on the main thread saw by the action's deadline,
+    /// and the readings each look took in.
+    scan: new_window::LateScan,
+    /// What the readings off the main thread have seen by the deadline.
+    readings: Readings,
+    /// The readings themselves: they stop when a newer action takes this
+    /// one's place.
+    _reader: gpui::Task<()>,
+}
+
+/// Read the on-screen window ids from the action that started at `acted`
+/// until its deadline, when `LateScan::next_reading` says. The first of
+/// the pair holds what was seen by then, as it comes; dropping the second
+/// stops the readings. All off the main thread, the clock included: a
+/// reading is dated right after the ids are read, where they are read, so
+/// a busy main thread neither delays a reading nor dates it late.
+fn read_windows(acted: Instant, cx: &AsyncApp) -> (Readings, gpui::Task<()>) {
+    let readings = Readings::new(std::sync::Mutex::new(new_window::LateScan::new(acted)));
+    let seen = readings.clone();
+    let executor = cx.background_executor().clone();
+    let reader = cx.background_executor().spawn(async move {
+        loop {
+            let shown = cg::on_screen_ids();
+            // Read after the ids, so a window that showed past the
+            // deadline isn't taken as seen before it.
+            let read = Instant::now();
+            let next = {
+                let mut scan = seen.lock().unwrap_or_else(|e| e.into_inner());
+                scan.observe(read, shown);
+                scan.next_reading(read)
+            };
+            let Some(next) = next else { return };
+            executor
+                .timer(next.saturating_duration_since(Instant::now()))
+                .await;
         }
     });
+    (readings, reader)
 }
 
 /// Whether the latest agent action on display `id` is still the one that
 /// started at `acted`.
 fn same_action(id: DisplayId, acted: Instant) -> bool {
-    let latest = BEFORE.with(|b| b.borrow().get(&id).map(|(_, scan)| scan.acted()));
-    latest == Some(acted)
+    BEFORE.with(|b| {
+        b.borrow()
+            .get(&id)
+            .is_some_and(|a| a.scan.current(Some(acted)))
+    })
 }
 
 /// Windows the latest action opened in an app that has windows on the
@@ -9569,8 +9652,8 @@ async fn adopt_opened(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) {
     let Some((before, acted)) = BEFORE.with(|b| {
         b.borrow()
             .get(&id)
-            .filter(|(_, scan)| scan.acted().elapsed() < Duration::from_secs(10))
-            .map(|(ids, scan)| (ids.clone(), scan.acted()))
+            .filter(|a| a.scan.acted().elapsed() < Duration::from_secs(10))
+            .map(|a| (a.before.clone(), a.scan.acted()))
     }) else {
         return;
     };
@@ -9579,16 +9662,29 @@ async fn adopt_opened(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) {
     if shown.is_subset(&before) {
         return;
     }
-    // Seen by this look: kept if it came by the action's deadline.
+    // Seen by this look: kept if it came by the action's deadline. A look
+    // that comes after it takes what the readings saw in time.
     let read = Instant::now();
     let Some(scan) = BEFORE.with(|b| {
         let mut b = b.borrow_mut();
-        let (_, scan) = b.get_mut(&id).filter(|(_, scan)| scan.acted() == acted)?;
-        scan.observe(read, shown.iter().copied());
-        Some(scan.clone())
+        let a = b.get_mut(&id).filter(|a| a.scan.acted() == acted)?;
+        a.scan.observe(read, shown.iter().copied());
+        a.scan
+            .absorb(&a.readings.lock().unwrap_or_else(|e| e.into_inner()));
+        Some(a.scan.clone())
     }) else {
         return;
     };
+    if log::log_enabled!(log::Level::Debug) {
+        let mut new: Vec<u32> = shown.difference(&before).copied().collect();
+        new.sort_unstable();
+        let in_time: Vec<u32> = new.iter().copied().filter(|w| scan.may_adopt(*w)).collect();
+        log::debug!(
+            "late window: display {id} looked {} ms after its action: new on screen {new:?}, seen within {} ms {in_time:?}",
+            read.duration_since(acted).as_millis(),
+            new_window::ACTION_WINDOW.as_millis()
+        );
+    }
     let agent_areas: Vec<Rect> = core.read_with(cx, |c, _| {
         c.displays
             .list
@@ -9660,13 +9756,17 @@ async fn adopt_opened(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) {
             c.left_alone.extend(left.iter().map(|w| (id, w.window_id)))
         });
     }
-    for target in left.iter().chain(&opened) {
-        BEFORE.with(|b| {
-            if let Some((ids, _)) = b.borrow_mut().get_mut(&id) {
-                ids.insert(target.window_id);
-            }
-        });
-    }
+    // Decided for this action: its later looks pass them by. A newer
+    // action that began during the lookup has its own windows from before
+    // it, and its own looks decide what showed since.
+    BEFORE.with(|b| {
+        if let Some(a) = b.borrow_mut().get_mut(&id)
+            && a.scan.current(Some(acted))
+        {
+            a.before
+                .extend(left.iter().chain(&opened).map(|w| w.window_id));
+        }
+    });
     for target in opened {
         // A later action started while this one's windows moved: its own
         // looks decide the rest.
