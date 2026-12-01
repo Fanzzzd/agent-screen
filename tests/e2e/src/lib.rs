@@ -1626,15 +1626,18 @@ fn with_idle_secs(env: &[(&str, &str)]) -> Vec<(String, String)> {
     all
 }
 
-/// Where `start_test_app` notes the idle value it started the instance with.
-fn idle_marker() -> PathBuf {
+/// Where `start_test_app` notes the env it started the instance with.
+fn env_marker() -> PathBuf {
     let mut p = socket_path().into_os_string();
-    p.push(".idle");
+    p.push(".env");
     PathBuf::from(p)
 }
 
-fn started_idle_secs() -> Option<String> {
-    std::fs::read_to_string(idle_marker()).ok()
+/// `env` as the marker holds it: one `key=value` line each, sorted.
+fn env_note(env: &[(String, String)]) -> String {
+    let mut lines: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    lines.sort();
+    lines.join("\n")
 }
 
 /// The debug app as a second instance beside the user's Agent Screen, which
@@ -1643,8 +1646,11 @@ fn started_idle_secs() -> Option<String> {
 /// to the user's pointer and keyboard.
 ///
 /// The app starts with AGENTSCREEN_IDLE_SECS=1000000 unless `env` sets it,
-/// so the idle tidy never moves displays mid-script. A running instance
-/// started with another value is restarted, so each script's value applies.
+/// so the idle tidy never moves displays mid-script. A running instance is
+/// kept only when the marker beside its socket shows it started with this
+/// very env; otherwise it is restarted, so each script's env applies. The
+/// marker is written once the new instance listens, and removed before any
+/// stop or start, so a stale one never vouches for another instance.
 pub fn start_test_app(env: &[(&str, &str)]) -> Result<()> {
     if instance().is_none() {
         bail!("set AGENTSCREEN_INSTANCE to run beside the user's app");
@@ -1656,23 +1662,28 @@ pub fn start_test_app(env: &[(&str, &str)]) -> Result<()> {
     if listening() && !current_instance() {
         stop_test_app();
     }
-    let idle = idle_secs_of(env);
-    // A running instance with another idle value would ignore the script's
-    // env, so the idle tidy's Spares would move displays mid-script (or
-    // never come, for a script that tests them).
-    if listening() && started_idle_secs().as_deref() != Some(idle.as_str()) {
-        stop_test_app();
-    }
-    if listening() {
-        return Ok(());
-    }
     let all = with_idle_secs(env);
+    let note = env_note(&all);
+    // A running instance started with another env would ignore the
+    // script's: the idle tidy's Spares would move displays mid-script, or
+    // never come for a script that tests them.
+    if listening() {
+        if std::fs::read_to_string(env_marker()).ok().as_deref() == Some(note.as_str()) {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(env_marker());
+        stop_test_app();
+        if listening() {
+            bail!("the running test app didn't quit, so the script's env can't apply");
+        }
+    }
+    let _ = std::fs::remove_file(env_marker());
     let all: Vec<(&str, &str)> = all.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     spawn_debug(&all)?;
-    let _ = std::fs::write(idle_marker(), &idle);
     if !wait_listening() {
         bail!("the test app didn't start");
     }
+    std::fs::write(env_marker(), &note).context("note the test app's env")?;
     Ok(())
 }
 
