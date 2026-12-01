@@ -12,6 +12,7 @@ use crate::mac::aerospace::Ignoring;
 use crate::mac::native::{self, MenuAction, Native};
 use crate::mac::notify;
 use crate::mac::permissions::{Permission, Status};
+use agent_screen_model::arrangement::Side;
 use agent_screen_model::autonomy::{Mode, YoloEnd};
 use agent_screen_model::location::Temporary;
 use gpui::{
@@ -70,6 +71,8 @@ pub struct Setup {
     pub pinned: Vec<String>,
     /// The picture the user chose for Agent Displays.
     pub wallpaper: Option<PathBuf>,
+    /// The side of the user's screens Agent Displays park on (ADR 0026).
+    pub park_side: Side,
     /// Whether agents may report Agent Screen bugs (ADR 0024).
     pub reports_on: bool,
     /// Every display shares one macOS Space ("Displays have separate
@@ -246,6 +249,7 @@ impl Setup {
             aerospace: None,
             pinned: Vec::new(),
             wallpaper: None,
+            park_side: crate::mac::display::side(),
             reports_on: true,
             spaces_shared: false,
             temporary: None,
@@ -350,6 +354,7 @@ impl Render for Setup {
         let mut displays = vec![self.colorsync_row(&theme).into_any_element()];
         if ready {
             displays.push(self.wallpaper_row(&theme).into_any_element());
+            displays.push(self.side_row(&theme).into_any_element());
             if self.aerospace.is_some() || !self.pinned.is_empty() {
                 displays.push(self.aerospace_row(&theme).into_any_element());
             }
@@ -1177,6 +1182,70 @@ impl Setup {
             detail.into(),
             None,
             action,
+            theme,
+        )
+    }
+
+    /// Which side of the user's screens Agent Displays park on (ADR 0026):
+    /// left keeps the right edge free for a Mac linked by Universal Control.
+    fn side_row(&self, theme: &Theme) -> impl IntoElement {
+        let segments = [
+            (Side::Left, t("Left", "左侧")),
+            (Side::Right, t("Right", "右侧")),
+        ];
+        let control = div()
+            .flex()
+            .flex_none()
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded_full()
+            .bg(theme.card)
+            .children(segments.map(|(side, label)| {
+                let chosen = self.park_side == side;
+                let shell = self.shell.clone();
+                div()
+                    .id(gpui::ElementId::Name(
+                        format!("setup-displays-{}", side.as_str()).into(),
+                    ))
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .h(px(24.))
+                    .px(px(14.))
+                    .flex()
+                    .items_center()
+                    .rounded_full()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(chosen, |d| {
+                        d.bg(theme.accent.opacity(0.9)).text_color(gpui::white())
+                    })
+                    .when(!chosen, |d| {
+                        d.text_color(theme.label)
+                            .hover(|s| s.bg(theme.control_hover))
+                    })
+                    .active(|s| s.opacity(0.7))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .keyboard(
+                        move |cx| {
+                            tell(&shell, cx, move |shell, cx| {
+                                shell.choose_park_side(side, cx);
+                            })
+                        },
+                        theme,
+                    )
+                    .child(label)
+            }))
+            .into_any_element();
+        item(
+            badge("icons/display.svg", theme.accent, false),
+            t("Side of Your Screens", "放在屏幕哪一侧").into(),
+            t(
+                "Displays in use move when they end",
+                "使用中的显示器结束后再移过去",
+            )
+            .into(),
+            None,
+            control,
             theme,
         )
     }

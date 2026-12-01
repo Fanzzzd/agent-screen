@@ -5,6 +5,7 @@
 //! added once WindowServer's color request would take longer than
 //! `BUDGET_MS`.
 
+use crate::arrangement::OldSide;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -95,6 +96,108 @@ impl ColorState {
         }
         Budget::Refuse
     }
+
+    /// The displays to release for one display more with `online`
+    /// online, among the ended ones in `retiring` and the `spares`. A
+    /// display `old` keeps frozen on the old side is never released and
+    /// frees nothing (ADR 0026); a refusal says which of them would have
+    /// made room.
+    pub fn release_for_one_more(
+        &self,
+        online: usize,
+        retiring: &[u32],
+        spares: &[u32],
+        old: &OldSide,
+    ) -> Result<Vec<u32>, Refused> {
+        let split = |ids: &[u32]| -> (Vec<u32>, Vec<u32>) {
+            ids.iter().copied().partition(|&id| !old.frozen(id))
+        };
+        let ((free_retiring, held_retiring), (free_spares, held_spares)) =
+            (split(retiring), split(spares));
+        match self.allows(online, free_retiring.len(), free_spares.len()) {
+            Budget::Allow => Ok(Vec::new()),
+            Budget::Release { spares: false } => Ok(free_retiring),
+            Budget::Release { spares: true } => Ok([free_retiring, free_spares].concat()),
+            Budget::Refuse => {
+                let would_fit = self.allows(online, retiring.len(), spares.len()) != Budget::Refuse;
+                Err(Refused {
+                    held: if would_fit {
+                        [held_retiring, held_spares].concat()
+                    } else {
+                        Vec::new()
+                    },
+                })
+            }
+        }
+    }
+}
+
+/// One display more was refused (`ColorState::release_for_one_more`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Refused {
+    /// The ended displays and spares frozen on the old side whose release
+    /// would have made room. Empty when even they would not.
+    pub held: Vec<u32>,
+}
+
+/// Why a display keeps the old side frozen, as a refusal tells an agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keeps {
+    /// A session uses it: that session can end it.
+    Session,
+    /// A Review Display: only the user decides where its windows go.
+    Review,
+}
+
+/// A display that keeps the old side frozen, with the label the user knows
+/// it by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Keeper {
+    pub id: u32,
+    pub label: String,
+    pub keeps: Keeps,
+}
+
+/// What an agent reads when the color budget refuses its display, with
+/// `online` displays online. When frozen displays would have made room
+/// (`refused.held`), it names each of the `keepers` that hold them there and
+/// what ends that: a Review Display nobody finishes would otherwise refuse
+/// displays for good with nothing an agent could do about it. English only:
+/// agents read it.
+pub fn refusal(online: usize, refused: &Refused, keepers: &[Keeper]) -> String {
+    let why = format!(
+        "This Mac has {online} displays online, and with another, macOS would take longer than it allows to look up their color profiles on every display change, so every app would stutter."
+    );
+    let own = "Keep working on a display you have, or end one you no longer need with end_display.";
+    if refused.held.is_empty() {
+        return format!("{why} {own}");
+    }
+    let held = match refused.held.len() {
+        1 => "1 unused Agent Display would make room, but it waits".to_string(),
+        n => format!("{n} unused Agent Displays would make room, but they wait"),
+    };
+    let steps: Vec<String> = keepers
+        .iter()
+        .map(|k| match k.keeps {
+            Keeps::Session => format!(
+                "end display {} (\"{}\") with end_display if it is yours",
+                k.id, k.label
+            ),
+            Keeps::Review => format!(
+                "ask the user to finish reviewing display {} (\"{}\") in Agent Screen",
+                k.id, k.label
+            ),
+        })
+        .collect();
+    let free = if steps.is_empty() {
+        "Agent Screen makes that room itself once the user is idle: call create_display again in a minute."
+            .to_string()
+    } else {
+        format!("To make that room, {}.", steps.join(", and "))
+    };
+    format!(
+        "{why} {held} on the side of the user's screens that Agent Displays parked on before the user changed it, until no display there is in use. {free} {own}"
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,5 +326,176 @@ mod tests {
         };
         assert_eq!(without.allows(2, 0, 0), Budget::Refuse);
         assert_eq!(with.allows(2, 0, 0), Budget::Allow);
+    }
+
+    #[test]
+    fn color_budget_never_releases_a_frozen_display() {
+        use crate::arrangement::{Role, Screen, Side};
+        use crate::model::Rect;
+        // After a switch to the left, 20 holds a session on the right; the
+        // ended 21 and the spare 22 beside it are frozen with it. 30 is a
+        // spare on the new side.
+        let ours = |id, x, y, order| Screen {
+            id,
+            rect: Rect::new(x, y, 1280., 800.),
+            role: Role::Ours { order },
+        };
+        let screens = [
+            Screen {
+                id: 1,
+                rect: Rect::new(0., 0., 2560., 1440.),
+                role: Role::User,
+            },
+            ours(20, 2560., -800., 1),
+            ours(21, 3840., -800., 2),
+            ours(22, 2560., -1600., 3),
+            ours(30, -1280., -800., 4),
+        ];
+        let old = OldSide::new(&screens, Side::Left, &[20], &[]);
+        // 100 records, no helper: 21 ms a display, so 1 fits and 2 don't.
+        let state = ColorState {
+            records: Some(100),
+            helper_ready: false,
+        };
+        // Five online: freeing the frozen two would not be enough anyway.
+        assert_eq!(
+            state.release_for_one_more(5, &[21], &[22, 30], &old),
+            Err(Refused::default())
+        );
+        // One online: 30 alone makes room; 21 and 22 stay.
+        assert_eq!(
+            state.release_for_one_more(1, &[21], &[22, 30], &old),
+            Ok(vec![30])
+        );
+        // Only frozen ones to release: refused, never released, and the
+        // refusal says they would have made room.
+        assert_eq!(
+            state.release_for_one_more(1, &[21], &[22], &old),
+            Err(Refused { held: vec![21, 22] })
+        );
+        // Once nothing on the old side is busy, they go as before.
+        let thawed = OldSide::new(&screens, Side::Left, &[], &[]);
+        assert_eq!(
+            state.release_for_one_more(1, &[21], &[22], &thawed),
+            Ok(vec![21])
+        );
+        assert_eq!(
+            state.release_for_one_more(1, &[], &[], &old),
+            Err(Refused::default())
+        );
+    }
+
+    #[test]
+    fn a_refusal_at_the_budget_boundary_names_what_holds_the_room() {
+        use crate::arrangement::{Role, Screen, Side};
+        use crate::model::Rect;
+        let ours = |id, x, y, order| Screen {
+            id,
+            rect: Rect::new(x, y, 1280., 800.),
+            role: Role::Ours { order },
+        };
+        // The user switched to the left. On the right, 20 is a Review
+        // Display the user has not finished, and the spare 22 beside it is
+        // frozen with it. 30 has a session on the left.
+        let screens = [
+            Screen {
+                id: 1,
+                rect: Rect::new(0., 0., 2560., 1440.),
+                role: Role::User,
+            },
+            ours(20, 2560., -800., 1),
+            ours(22, 3840., -800., 2),
+            ours(30, -1280., -800., 3),
+        ];
+        let old = OldSide::new(&screens, Side::Left, &[20, 30], &[]);
+        // 45 records, no helper: 10 ms a display against 40 ms. The four
+        // online fit exactly; a fifth doesn't, unless one goes first.
+        let state = ColorState {
+            records: Some(45),
+            helper_ready: false,
+        };
+        assert_eq!(state.request_ms(4), BUDGET_MS);
+        assert!(state.request_ms(5) > BUDGET_MS);
+        // Releasing the spare 22 would make the room, as it did before the
+        // freeze. It stays, and the refusal carries it.
+        assert_eq!(
+            state.allows(4, 0, 1),
+            Budget::Release { spares: true },
+            "without the freeze the spare goes and the display is made"
+        );
+        let refused = state
+            .release_for_one_more(4, &[], &[22], &old)
+            .expect_err("the frozen spare is not released");
+        assert_eq!(refused, Refused { held: vec![22] });
+        // The agent hears which display to have finished, by its handle.
+        assert_eq!(old.busy_ids(), vec![20]);
+        let text = refusal(
+            4,
+            &refused,
+            &[Keeper {
+                id: 20,
+                label: "Claude · build".into(),
+                keeps: Keeps::Review,
+            }],
+        );
+        assert!(
+            text.contains(
+                "ask the user to finish reviewing display 20 (\"Claude · build\") in Agent Screen"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("1 unused Agent Display would make room"));
+        assert!(text.contains("end one you no longer need with end_display"));
+        assert!(
+            text.replace("Claude · build", "").is_ascii(),
+            "English only: {text}"
+        );
+        // The user finishes the review: 20 is gone, 22 thaws and makes room.
+        let left = [screens[0], screens[2], screens[3]];
+        let after = OldSide::new(&left, Side::Left, &[30], &[]);
+        assert!(!after.frozen(22));
+        assert_eq!(
+            state.release_for_one_more(3, &[], &[22], &after),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            state.release_for_one_more(4, &[], &[22], &after),
+            Ok(vec![22])
+        );
+    }
+
+    #[test]
+    fn a_refusal_names_each_keeper_and_what_ends_it() {
+        let held = Refused { held: vec![21, 22] };
+        let text = refusal(
+            6,
+            &held,
+            &[
+                Keeper {
+                    id: 20,
+                    label: "Codex · docs".into(),
+                    keeps: Keeps::Session,
+                },
+                Keeper {
+                    id: 23,
+                    label: "Claude · build".into(),
+                    keeps: Keeps::Review,
+                },
+            ],
+        );
+        assert!(text.starts_with("This Mac has 6 displays online"));
+        assert!(text.contains("2 unused Agent Displays would make room, but they wait"));
+        assert!(text.contains(
+            "To make that room, end display 20 (\"Codex · docs\") with end_display if it is yours, and ask the user to finish reviewing display 23 (\"Claude · build\") in Agent Screen."
+        ));
+        // Only stray windows, or nothing counted yet, keep the side: no
+        // display to name, and Agent Screen releases it by itself.
+        let text = refusal(6, &held, &[]);
+        assert!(text.contains("call create_display again in a minute"));
+        // Nothing frozen would have helped: the refusal is as it was.
+        assert_eq!(
+            refusal(6, &Refused::default(), &[]),
+            "This Mac has 6 displays online, and with another, macOS would take longer than it allows to look up their color profiles on every display change, so every app would stutter. Keep working on a display you have, or end one you no longer need with end_display."
+        );
     }
 }

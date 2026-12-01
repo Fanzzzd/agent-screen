@@ -1780,6 +1780,19 @@ impl Shell {
         self.drive_queue(cx);
     }
 
+    /// The side Agent Displays park on, as Settings' segment sets it.
+    pub fn choose_park_side(
+        &mut self,
+        side: agent_screen_model::arrangement::Side,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let changed = self
+            .core
+            .update(cx, |core, cx| core.set_park_side(side, cx));
+        self.push_setup(cx);
+        changed
+    }
+
     /// Turn On YOLO, in the confirmation: the glow previews once for 2 s.
     pub fn confirm_yolo(&mut self, source: crate::autonomy::Source, cx: &mut Context<Self>) {
         self.yolo_confirm = false;
@@ -3286,11 +3299,12 @@ impl Shell {
         // A spare of the size, or a new display: macOS takes about half a
         // second for that, off the main thread, so Peek keeps drawing.
         let spare_ids = self.core.read(cx).spare_ids();
+        let scope = self.core.read(cx).park_scope();
         let grown = peek::RESIZE + Duration::from_millis(40);
         cx.spawn(async move |shell, cx| {
             let snap = cx
                 .background_executor()
-                .spawn(async move { crate::core::Core::probe_spares(&spare_ids) })
+                .spawn(async move { crate::core::Core::probe_spares(&spare_ids, &scope) })
                 .await;
             let Ok(choice) = shell.update(cx, |shell, cx| {
                 let spare = shell
@@ -4592,19 +4606,19 @@ impl Shell {
                     }
                 }
             }
-            let Ok(mut probe_ids) = this.update(cx, |shell, cx| {
+            let Ok((mut probe_ids, scope)) = this.update(cx, |shell, cx| {
                 let mut ids = shell.core.read(cx).spare_ids();
                 if !ids.contains(&id) {
                     ids.push(id);
                 }
-                ids
+                (ids, shell.core.read(cx).park_scope())
             }) else {
                 return;
             };
             let snap = cx
                 .background_executor()
                 .spawn(async move {
-                    let snap = crate::core::Core::probe_spares(&probe_ids);
+                    let snap = crate::core::Core::probe_spares(&probe_ids, &scope);
                     probe_ids.clear();
                     snap
                 })
@@ -5952,6 +5966,7 @@ impl Shell {
         let aerospace = self.aerospace;
         let pinned: Vec<String> = self.conflicts.iter().map(|(w, _)| w.clone()).collect();
         let wallpaper = crate::mac::app::custom_wallpaper();
+        let park_side = crate::mac::display::side();
         let reports_on = self.reports.automatic;
         let spaces_shared = self.spaces_shared || self.spaces_preview;
         let temporary = if self.location_preview {
@@ -5975,6 +5990,7 @@ impl Shell {
                 setup.aerospace = aerospace;
                 setup.pinned = pinned;
                 setup.wallpaper = wallpaper;
+                setup.park_side = park_side;
                 setup.reports_on = reports_on;
                 setup.spaces_shared = spaces_shared;
                 setup.temporary = temporary;

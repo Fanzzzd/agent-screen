@@ -2,22 +2,31 @@
 //! global coordinates (top-left origin, y down).
 //!
 //! The user's displays never move. Agent Screen's own sit in a compact grid
-//! off the top-right corner of the rightmost user display: the first one's
-//! bottom-left corner meets that corner, and each further row stacks on the
-//! one below. macOS won't leave a display floating unattached, so the grid
-//! grows from a corner a user display actually has, not from the corner of
-//! their union, which is empty when the screens' tops don't line up (#155).
-//! A row is as wide as the user's displays, so the whole arrangement stays
-//! close to square and System Settings shows the user's displays at a
-//! usable size. Unparked displays go in serial order; displays already
-//! parked safely stay put so windows on them keep their session (#204).
+//! off a top corner of the user's displays, on the `Side` the user picks:
+//! by default right, off the top-right corner of the rightmost user display;
+//! or left, its mirror image, off the top-left corner of the leftmost one.
+//! The first display's bottom corner meets that corner, and each further row
+//! stacks on the one below. macOS won't leave a display floating
+//! unattached, so the grid grows from a corner a user display actually has,
+//! not from the corner of their union, which is empty when the screens' tops
+//! don't line up (#155). A row is as wide as the user's displays, so the
+//! whole arrangement stays close to square and System Settings shows the
+//! user's displays at a usable size. Unparked displays go in serial order;
+//! displays already parked safely stay put so windows on them keep their
+//! session (#204).
 //!
 //! An Agent Display is safe where it overlaps no user display and touches
 //! one at most at a single corner point, never along an edge, so the real
-//! cursor can't slide onto it (#132). It must also sit right of every user
-//! display and no lower than the top of the rightmost one: never between
-//! them, and not in a bottom corner, where AeroSpace hides the windows of
-//! other workspaces and a display would show them to agents.
+//! cursor can't slide onto it (#132). It must also sit beyond every user
+//! display on its side and no lower than the top of the outermost one: never
+//! between them, and not in a bottom corner, where AeroSpace hides the
+//! windows of other workspaces and a display would show them to agents.
+//!
+//! The side matters to Universal Control: it attaches a linked Mac to the
+//! outermost display on the left or right of all displays, Agent Displays
+//! included (ADR 0026). Parked left, the user's rightmost display keeps the
+//! right edge (`outer_edge_is_users`). `Left` runs the `Right` rule on the
+//! screens mirrored around x = 0, so every rule above holds on both sides.
 
 use crate::model::{DisplayId, Rect, WindowTarget};
 use std::collections::BTreeMap;
@@ -49,11 +58,302 @@ pub fn user_bounds(screens: &[Screen]) -> Option<Rect> {
         .reduce(|a, b| a.union(&b))
 }
 
-/// The corner Agent Screen's displays grow from: the top-right corner of
-/// the rightmost user display, the topmost one when several end at the
-/// same x. Every user display ends at or left of it, and none of those
-/// ending there reaches above it.
-fn corner(screens: &[Screen]) -> Option<(f64, f64)> {
+/// The side of the user's displays Agent Screen's displays park on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
+pub enum Side {
+    /// Off the top-left corner of the leftmost user display, growing
+    /// leftward and upward.
+    Left,
+    /// Off the top-right corner of the rightmost user display, growing
+    /// rightward and upward.
+    #[default]
+    Right,
+}
+
+impl Side {
+    pub const ALL: [Side; 2] = [Side::Left, Side::Right];
+
+    /// The name the setting's file and the control socket use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Side::Left => "left",
+            Side::Right => "right",
+        }
+    }
+
+    /// A side from `as_str`'s names. None for anything else, such as a
+    /// value a later version writes.
+    pub fn parse(text: &str) -> Option<Side> {
+        match text.trim() {
+            "left" => Some(Side::Left),
+            "right" => Some(Side::Right),
+            _ => None,
+        }
+    }
+
+    pub fn other(self) -> Side {
+        match self {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+        }
+    }
+}
+
+/// `rect` mirrored around x = 0. Mirroring twice gives `rect` back.
+fn mirror(rect: &Rect) -> Rect {
+    Rect::new(flip(rect.x, rect.width), rect.y, rect.width, rect.height)
+}
+
+/// The mirrored x of a span starting at `x`, `width` wide; never -0.
+fn flip(x: f64, width: f64) -> f64 {
+    -(x + width) + 0.0
+}
+
+/// `screens` as the `Right` rule sees them for `side`: as they are for
+/// `Right`, mirrored around x = 0 for `Left`.
+fn facing(screens: &[Screen], side: Side) -> Vec<Screen> {
+    screens
+        .iter()
+        .map(|&s| match side {
+            Side::Right => s,
+            Side::Left => Screen {
+                rect: mirror(&s.rect),
+                ..s
+            },
+        })
+        .collect()
+}
+
+/// The corner Agent Screen's displays grow from on `side`: the top corner
+/// of the outermost user display there, the topmost one when several end
+/// at the same x. Every user display ends at or inside it, and none of
+/// those ending there reaches above it.
+pub fn corner(screens: &[Screen], side: Side) -> Option<(f64, f64)> {
+    let (x, y) = corner_right(&facing(screens, side))?;
+    Some(match side {
+        Side::Right => (x, y),
+        Side::Left => (flip(x, 0.), y),
+    })
+}
+
+/// Where each of Agent Screen's displays goes on `side`, as origins. Empty
+/// when the user has no display of their own to arrange around. `Right` is
+/// `plan_right`; `Left` is its mirror image.
+pub fn plan(screens: &[Screen], side: Side) -> Vec<(u32, (f64, f64))> {
+    match side {
+        Side::Right => plan_right(screens),
+        Side::Left => plan_right(&facing(screens, side))
+            .into_iter()
+            .map(|(id, (x, y))| {
+                let width = screens
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map_or(0., |s| s.rect.width);
+                (id, (flip(x, width), y))
+            })
+            .collect(),
+    }
+}
+
+/// Whether an Agent Display at `rect` is out of the cursor's way on
+/// `side`: beyond every user display there, no lower than the top of the
+/// outermost one, over none of them, and touching each at most at a corner
+/// point. One the user dragged elsewhere is not. False without a user
+/// display.
+pub fn out_of_the_way(rect: &Rect, screens: &[Screen], side: Side) -> bool {
+    match side {
+        Side::Right => out_of_the_way_right(rect, screens),
+        Side::Left => out_of_the_way_right(&mirror(rect), &facing(screens, side)),
+    }
+}
+
+/// The invariant `Side` exists for: the edge of all displays' bounding box
+/// opposite `side` belongs to a user display, so Universal Control attaches
+/// a Mac linked on that side to the user's display, not an Agent Display.
+/// Fixed displays are left out: another instance parks by its own setting,
+/// and AeroSpace places its closet. False without a user display.
+pub fn outer_edge_is_users(screens: &[Screen], side: Side) -> bool {
+    let edge = |s: &Screen| match side {
+        Side::Left => s.rect.max_x(),
+        Side::Right => -s.rect.x,
+    };
+    let counted = screens.iter().filter(|s| s.role != Role::Fixed);
+    let users = counted.clone().filter(|s| s.role == Role::User).map(edge);
+    match users.reduce(f64::max) {
+        Some(user) => counted.map(edge).all(|e| e <= user),
+        None => false,
+    }
+}
+
+/// The displays of ours left parked on the other side after the user
+/// changed `side`, and the one rule every path that releases, expires,
+/// moves or hands out a display consults (ADR 0026).
+///
+/// While any of them is busy, with a session or windows, the old side is
+/// frozen: none of its displays goes anywhere. Moving a busy display moves
+/// only its viewport and leaves its windows off every display (#204, ADR
+/// 0018), and releasing or moving an idle one there could leave a busy one
+/// floating, which macOS answers by moving displays itself. A frozen spare
+/// is no spare: no session takes it and it counts toward no spare target,
+/// so a new display goes to the new side. Once nothing on the old side is
+/// busy, its idle displays all go at once.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OldSide {
+    /// Ours parked safely on the side opposite the current one.
+    parked: Vec<u32>,
+    /// Those of them with a session.
+    in_use: Vec<u32>,
+    /// Those of them without one that still have windows on them.
+    with_windows: Vec<u32>,
+    /// Nobody has counted the windows on the unused displays since the
+    /// user last changed the side (`unprobed`).
+    unprobed: bool,
+}
+
+impl OldSide {
+    /// The old side as `screens` show it. `in_use` are the displays with a
+    /// session; `with_windows` the others that still have windows on them,
+    /// spares or ended displays holding a stray window.
+    pub fn new(screens: &[Screen], side: Side, in_use: &[u32], with_windows: &[u32]) -> OldSide {
+        let other = side.other();
+        let parked: Vec<u32> = screens
+            .iter()
+            .filter(|s| matches!(s.role, Role::Ours { .. }))
+            .filter(|s| out_of_the_way(&s.rect, screens, other))
+            .map(|s| s.id)
+            .collect();
+        let among = |ids: &[u32]| -> Vec<u32> {
+            parked
+                .iter()
+                .copied()
+                .filter(|id| ids.contains(id))
+                .collect()
+        };
+        let in_use = among(in_use);
+        let with_windows = among(with_windows)
+            .into_iter()
+            .filter(|id| !in_use.contains(id))
+            .collect();
+        OldSide {
+            parked,
+            in_use,
+            with_windows,
+            unprobed: false,
+        }
+    }
+
+    /// The old side when the windows on its unused displays have not been
+    /// counted since the user last changed the side: a probe from before
+    /// the change says nothing about them. Every display there stays, and
+    /// none is released or crosses, until a probe has counted them.
+    pub fn unprobed(screens: &[Screen], side: Side, in_use: &[u32]) -> OldSide {
+        OldSide {
+            unprobed: true,
+            ..OldSide::new(screens, side, in_use, &[])
+        }
+    }
+
+    /// The old side as a display just made or handed out sees it: the
+    /// displays in `ids` are no part of it, wherever macOS put them. A new
+    /// display that macOS restores to a spot on the old side parks on the
+    /// current side like any other; it is never frozen where it landed.
+    pub fn arriving(&self, ids: &[u32]) -> OldSide {
+        let rest = |of: &[u32]| -> Vec<u32> {
+            of.iter().copied().filter(|id| !ids.contains(id)).collect()
+        };
+        OldSide {
+            parked: rest(&self.parked),
+            in_use: rest(&self.in_use),
+            with_windows: rest(&self.with_windows),
+            unprobed: self.unprobed,
+        }
+    }
+
+    fn busy(&self) -> bool {
+        !self.parked.is_empty()
+            && (self.unprobed || !self.in_use.is_empty() || !self.with_windows.is_empty())
+    }
+
+    /// The displays that keep the old side frozen: those with a session
+    /// first, then the unused ones with windows. What a refusal names, so
+    /// its reader knows what has to end.
+    pub fn busy_ids(&self) -> Vec<u32> {
+        [self.in_use.as_slice(), self.with_windows.as_slice()].concat()
+    }
+
+    /// The rule: a frozen display is not released, expired, moved or
+    /// handed out by any path, and counts toward no spare target.
+    pub fn frozen(&self, id: u32) -> bool {
+        self.busy() && self.parked.contains(&id)
+    }
+
+    /// Every frozen display, which `plan` sees as Fixed.
+    pub fn frozen_ids(&self) -> Vec<u32> {
+        if self.busy() {
+            self.parked.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The old side once display `id`'s session ends, `windows` left on
+    /// it: frozen still if anything else there is busy, or if windows stay.
+    pub fn ending(&self, id: u32, windows: bool) -> OldSide {
+        let mut next = self.clone();
+        next.in_use.retain(|&d| d != id);
+        if windows && self.parked.contains(&id) && !next.with_windows.contains(&id) {
+            next.with_windows.push(id);
+        }
+        next
+    }
+
+    /// Whether display `id` goes now, with the rest of the old side, in one
+    /// display change, by release: nothing there has a session, and only
+    /// windows idle tidy couldn't move back keep it busy. Releasing brings
+    /// those windows to the user's screen, as releasing a display always
+    /// does; moving the display would leave them off every display.
+    pub fn releases(&self, id: u32) -> bool {
+        !self.unprobed
+            && self.in_use.is_empty()
+            && !self.with_windows.is_empty()
+            && self.parked.contains(&id)
+    }
+
+    /// Whether display `id` stays when idle tidy would let it go: frozen,
+    /// and not going with the whole old side (`releases`).
+    pub fn stays(&self, id: u32) -> bool {
+        self.frozen(id) && !self.releases(id)
+    }
+
+    /// Whether idle displays wait on the old side with nothing busy there:
+    /// `Core` parks again, and they all cross in one display change.
+    pub fn thawed(&self) -> bool {
+        !self.busy() && !self.parked.is_empty()
+    }
+}
+
+/// `screens` with the displays in `ids` as `Role::Fixed`: displays of ours
+/// that `plan` keeps clear of and never moves, as the frozen ones of
+/// `OldSide`.
+pub fn as_fixed(screens: &[Screen], ids: &[u32]) -> Vec<Screen> {
+    screens
+        .iter()
+        .map(|&s| {
+            if ids.contains(&s.id) {
+                Screen {
+                    role: Role::Fixed,
+                    ..s
+                }
+            } else {
+                s
+            }
+        })
+        .collect()
+}
+
+/// The `Right` rule's corner: the top-right corner of the rightmost user
+/// display, the topmost one when several end at the same x.
+fn corner_right(screens: &[Screen]) -> Option<(f64, f64)> {
     screens
         .iter()
         .filter(|s| s.role == Role::User)
@@ -67,8 +367,8 @@ fn corner(screens: &[Screen]) -> Option<(f64, f64)> {
         })
 }
 
-/// Where each of Agent Screen's displays goes, as origins. Empty when the
-/// user has no display of their own to arrange around.
+/// The `Right` rule's plan: where each of Agent Screen's displays goes, as
+/// origins.
 ///
 /// Displays of ours that are already `out_of_the_way`, overlap neither a fixed
 /// display nor an earlier display of ours, and stay attached to the user's
@@ -79,8 +379,8 @@ fn corner(screens: &[Screen]) -> Option<(f64, f64)> {
 /// would refuse the layout and move displays itself, so `plan` unpins one
 /// disconnected display at a time from the far end until every display is
 /// connected to a user screen.
-pub fn plan(screens: &[Screen]) -> Vec<(u32, (f64, f64))> {
-    let (Some(user), Some((right, top))) = (user_bounds(screens), corner(screens)) else {
+fn plan_right(screens: &[Screen]) -> Vec<(u32, (f64, f64))> {
+    let (Some(user), Some((right, top))) = (user_bounds(screens), corner_right(screens)) else {
         return Vec::new();
     };
     // Keep clear of fixed displays above the corner: another instance's
@@ -154,7 +454,7 @@ fn place_grid(
     let mut unparked: Vec<(u64, u32, Rect)> = Vec::new();
     for &(order, id, rect) in ours {
         if pinned_allowed.contains(&id)
-            && out_of_the_way(&rect, screens)
+            && out_of_the_way_right(&rect, screens)
             && obstacles.iter().all(|o| !rect.intersects(o))
         {
             obstacles.push(rect);
@@ -620,23 +920,21 @@ fn window_shifts_with_owner(
 }
 
 /// A parking attempt succeeds once display `id`, one of Agent Screen's,
-/// appears in the current arrangement out of the cursor's way, wherever
-/// macOS put it. macOS may move a display off its planned origin, as it
-/// attaches one it won't leave floating; only the safety rule counts. An
-/// absent display or user screen is unverified, not success.
-pub fn parked_safely(id: u32, screens: &[Screen]) -> bool {
+/// appears in the current arrangement out of the cursor's way on `side`,
+/// wherever macOS put it. macOS may move a display off its planned origin,
+/// as it attaches one it won't leave floating; only the safety rule counts.
+/// An absent display or user screen is unverified, not success.
+pub fn parked_safely(id: u32, screens: &[Screen], side: Side) -> bool {
     screens
         .iter()
         .find(|s| s.id == id && matches!(s.role, Role::Ours { .. }))
-        .is_some_and(|s| out_of_the_way(&s.rect, screens))
+        .is_some_and(|s| out_of_the_way(&s.rect, screens, side))
 }
 
-/// Whether an Agent Display at `rect` is out of the cursor's way: right of
-/// every user display, no lower than the top of the rightmost one, over
-/// none of them, and touching each at most at a corner point. One the user
-/// dragged elsewhere is not. False without a user display.
-pub fn out_of_the_way(rect: &Rect, screens: &[Screen]) -> bool {
-    let Some((right, top)) = corner(screens) else {
+/// `out_of_the_way` for `Right`: right of every user display, no lower than
+/// the top of the rightmost one.
+fn out_of_the_way_right(rect: &Rect, screens: &[Screen]) -> bool {
+    let Some((right, top)) = corner_right(screens) else {
         return false;
     };
     rect.x >= right
@@ -659,6 +957,9 @@ fn shares_edge(a: &Rect, b: &Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const R: Side = Side::Right;
+    const L: Side = Side::Left;
 
     fn user(id: u32, x: f64, y: f64, w: f64, h: f64) -> Screen {
         Screen {
@@ -695,7 +996,7 @@ mod tests {
     fn one_display_touches_the_users_only_at_the_top_right_corner() {
         let mut s = desk();
         s.push(ours(10, 1, 1280., 800.));
-        assert_eq!(plan(&s), vec![(10, (2923., -1880.))]);
+        assert_eq!(plan(&s, R), vec![(10, (2923., -1880.))]);
     }
 
     #[test]
@@ -704,7 +1005,7 @@ mod tests {
         for i in 0..5 {
             s.push(ours(10 + i, i as u64, 1280., 800.));
         }
-        let placed = rects(&s, &plan(&s));
+        let placed = rects(&s, &plan(&s, R));
         // Two to a row on a desk 2923 wide: three rows, not a strip 6400 wide.
         assert_eq!(
             placed.iter().map(|r| (r.x, r.y)).collect::<Vec<_>>(),
@@ -717,7 +1018,7 @@ mod tests {
             ]
         );
         for (i, r) in placed.iter().enumerate() {
-            assert!(out_of_the_way(r, &s));
+            assert!(out_of_the_way(r, &s, R));
             assert!(s[..2].iter().all(|u| !r.intersects(&u.rect)));
             assert!(placed[i + 1..].iter().all(|o| !r.intersects(o)));
         }
@@ -733,19 +1034,22 @@ mod tests {
         ]);
         let mut b = a.clone();
         b.reverse();
-        let (mut pa, mut pb) = (plan(&a), plan(&b));
+        let (mut pa, mut pb) = (plan(&a, R), plan(&b, R));
         pa.sort_by_key(|p| p.0);
         pb.sort_by_key(|p| p.0);
         assert_eq!(pa, pb);
         // Serial order: 11 first, at the corner.
-        assert_eq!(plan(&a)[0], (11, (2923., -2197.)));
+        assert_eq!(plan(&a, R)[0], (11, (2923., -2197.)));
     }
 
     #[test]
     fn a_display_wider_than_a_row_still_gets_a_row_of_its_own() {
         let mut s = vec![user(1, 0., 0., 1000., 800.)];
         s.extend([ours(10, 1, 1728., 1117.), ours(11, 2, 1728., 1117.)]);
-        assert_eq!(plan(&s), vec![(10, (1000., -1117.)), (11, (1000., -2234.))]);
+        assert_eq!(
+            plan(&s, R),
+            vec![(10, (1000., -1117.)), (11, (1000., -2234.))]
+        );
     }
 
     #[test]
@@ -763,19 +1067,19 @@ mod tests {
             role: Role::Fixed,
         });
         s.push(ours(10, 1, 1280., 800.));
-        assert_eq!(plan(&s), vec![(10, (4203., -1880.))]);
+        assert_eq!(plan(&s, R), vec![(10, (4203., -1880.))]);
     }
 
     #[test]
     fn nothing_moves_without_a_user_display_to_arrange_around() {
-        assert!(plan(&[ours(10, 1, 1280., 800.)]).is_empty());
+        assert!(plan(&[ours(10, 1, 1280., 800.)], R).is_empty());
     }
 
     #[test]
     fn parking_requires_the_target_and_user_to_be_enumerated() {
-        assert!(!parked_safely(10, &desk()));
-        assert!(!parked_safely(10, &[ours(10, 1, 1280., 800.)]));
-        assert!(!parked_safely(1, &desk()));
+        assert!(!parked_safely(10, &desk(), R));
+        assert!(!parked_safely(10, &[ours(10, 1, 1280., 800.)], R));
+        assert!(!parked_safely(1, &desk(), R));
     }
 
     fn at(id: u32, x: f64, y: f64, w: f64, h: f64) -> Screen {
@@ -794,20 +1098,50 @@ mod tests {
             user(2, 2560., 190., 1728., 1117.),
         ]
     }
-    /// Every planned display is safe, connected to a user display, and
-    /// overlaps none of the others.
+    /// On both sides, every planned display is safe, connected to a user
+    /// display, overlaps none of the others, and leaves the opposite outer
+    /// edge to the user's displays. `Left`'s plan for the mirrored screens
+    /// is the mirror image of `Right`'s.
     fn assert_plan_safe(s: &[Screen]) {
-        let planned = plan(s);
+        for side in Side::ALL {
+            assert_side_safe(s, side);
+            assert_side_safe(&mirrored(s), side);
+        }
+        assert_mirrors(s);
+    }
+    fn assert_side_safe(s: &[Screen], side: Side) {
+        let planned = plan(s, side);
         let placed = rects(s, &planned);
         assert!(!placed.is_empty());
+        let after = with_origins(s, &planned);
         assert!(
-            connected(&with_origins(s, &planned)),
-            "disconnected plan {planned:?} for {s:?}"
+            connected(&after),
+            "disconnected {side:?} plan {planned:?} for {s:?}"
+        );
+        assert!(
+            outer_edge_is_users(&after, side),
+            "{side:?} plan {planned:?} takes the user's outer edge in {s:?}"
         );
         for (i, r) in placed.iter().enumerate() {
-            assert!(out_of_the_way(r, s), "{r:?} is in the way of {s:?}");
+            assert!(
+                out_of_the_way(r, s, side),
+                "{side:?}: {r:?} is in the way of {s:?}"
+            );
             assert!(placed[i + 1..].iter().all(|o| !r.intersects(o)));
         }
+    }
+    /// `s` mirrored around x = 0.
+    fn mirrored(s: &[Screen]) -> Vec<Screen> {
+        facing(s, L)
+    }
+    /// `Left` on the mirrored screens is `Right` mirrored, display by display.
+    fn assert_mirrors(s: &[Screen]) {
+        let width = |id: u32| s.iter().find(|d| d.id == id).unwrap().rect.width;
+        let expected: Vec<(u32, (f64, f64))> = plan(s, R)
+            .into_iter()
+            .map(|(id, (x, y))| (id, (flip(x, width(id)), y)))
+            .collect();
+        assert_eq!(plan(&mirrored(s), L), expected, "mirror of {s:?}");
     }
 
     #[test]
@@ -818,8 +1152,8 @@ mod tests {
         for (h, y) in [(800., -610.), (720., -530.)] {
             let mut s = unaligned();
             s.push(at(10, 4288., y, 1280., h));
-            assert!(parked_safely(10, &s), "{h} tall at 4288,{y}");
-            assert_eq!(plan(&s), vec![(10, (4288., y))]);
+            assert!(parked_safely(10, &s, R), "{h} tall at 4288,{y}");
+            assert_eq!(plan(&s, R), vec![(10, (4288., y))]);
         }
     }
 
@@ -830,7 +1164,7 @@ mod tests {
             s.push(ours(10 + i, i as u64, 1280., 800.));
         }
         assert_eq!(
-            plan(&s).iter().map(|p| p.1).collect::<Vec<_>>(),
+            plan(&s, R).iter().map(|p| p.1).collect::<Vec<_>>(),
             vec![
                 (4288., -610.),
                 (5568., -610.),
@@ -849,7 +1183,7 @@ mod tests {
             user(2, 2560., 0., 1728., 1117.),
         ];
         s.push(ours(10, 1, 1280., 800.));
-        assert_eq!(plan(&s), vec![(10, (4288., -800.))]);
+        assert_eq!(plan(&s, R), vec![(10, (4288., -800.))]);
         assert_plan_safe(&s);
     }
 
@@ -861,7 +1195,7 @@ mod tests {
             user(2, 2560., -300., 1080., 1920.),
         ];
         s.push(ours(10, 1, 1280., 800.));
-        assert_eq!(plan(&s), vec![(10, (3640., -1100.))]);
+        assert_eq!(plan(&s, R), vec![(10, (3640., -1100.))]);
         assert_plan_safe(&s);
         // Shorter and lower than the main display's bottom.
         let mut s = vec![
@@ -869,7 +1203,7 @@ mod tests {
             user(2, 2560., 1000., 1728., 1117.),
         ];
         s.push(ours(10, 1, 1280., 800.));
-        assert_eq!(plan(&s), vec![(10, (4288., 200.))]);
+        assert_eq!(plan(&s, R), vec![(10, (4288., 200.))]);
         assert_plan_safe(&s);
     }
 
@@ -881,7 +1215,7 @@ mod tests {
             user(2, 0., 0., 2560., 1440.),
         ];
         s.push(ours(10, 1, 1280., 800.));
-        assert_eq!(plan(&s), vec![(10, (2560., -800.))]);
+        assert_eq!(plan(&s, R), vec![(10, (2560., -800.))]);
         assert_plan_safe(&s);
         // A narrower screen above: the one below is rightmost.
         let mut s = vec![
@@ -889,7 +1223,7 @@ mod tests {
             user(2, 320., -1080., 1920., 1080.),
         ];
         s.push(ours(10, 1, 1280., 800.));
-        assert_eq!(plan(&s), vec![(10, (2560., -800.))]);
+        assert_eq!(plan(&s, R), vec![(10, (2560., -800.))]);
         assert_plan_safe(&s);
         // Two of the same width, flush right: the top one's corner.
         let mut s = vec![
@@ -897,7 +1231,7 @@ mod tests {
             user(2, 0., -1080., 1728., 1080.),
         ];
         s.push(ours(10, 1, 1280., 800.));
-        assert_eq!(plan(&s), vec![(10, (1728., -1880.))]);
+        assert_eq!(plan(&s, R), vec![(10, (1728., -1880.))]);
         assert_plan_safe(&s);
     }
 
@@ -911,7 +1245,7 @@ mod tests {
         for i in 0..4 {
             s.push(ours(10 + i, i as u64, 1280., 800.));
         }
-        assert_eq!(plan(&s)[0], (10, (6208., -500.)));
+        assert_eq!(plan(&s, R)[0], (10, (6208., -500.)));
         assert_plan_safe(&s);
     }
 
@@ -933,22 +1267,34 @@ mod tests {
             (4288., 1307.),
         ] {
             let r = Rect::new(x, y, 1280., 800.);
-            assert!(!out_of_the_way(&r, &s), "{r:?}");
+            assert!(!out_of_the_way(&r, &s, R), "{r:?}");
             let mut placed = s.clone();
             placed.push(at(10, x, y, 1280., 800.));
-            assert!(!parked_safely(10, &placed), "{r:?}");
+            assert!(!parked_safely(10, &placed, R), "{r:?}");
         }
         // One pixel more and it shares no edge: macOS's corner placement.
-        assert!(out_of_the_way(&Rect::new(4288., -610., 1280., 800.), &s));
-        assert!(!out_of_the_way(&Rect::new(4288., -609., 1280., 800.), &s));
+        assert!(out_of_the_way(&Rect::new(4288., -610., 1280., 800.), &s, R));
+        assert!(!out_of_the_way(
+            &Rect::new(4288., -609., 1280., 800.),
+            &s,
+            R
+        ));
     }
 
     #[test]
     fn a_display_dragged_next_to_the_users_is_in_the_way() {
         let s = desk();
-        assert!(out_of_the_way(&Rect::new(2923., -1880., 1280., 800.), &s));
-        assert!(!out_of_the_way(&Rect::new(1728., 0., 1280., 800.), &s));
-        assert!(!out_of_the_way(&Rect::new(-1280., -800., 1280., 800.), &s));
+        assert!(out_of_the_way(
+            &Rect::new(2923., -1880., 1280., 800.),
+            &s,
+            R
+        ));
+        assert!(!out_of_the_way(&Rect::new(1728., 0., 1280., 800.), &s, R));
+        assert!(!out_of_the_way(
+            &Rect::new(-1280., -800., 1280., 800.),
+            &s,
+            R
+        ));
     }
 
     #[test]
@@ -974,7 +1320,7 @@ mod tests {
                 role: Role::Ours { order: 1 },
             },
         ];
-        let planned = plan(&s);
+        let planned = plan(&s, R);
         assert!(planned.contains(&(379, (4288., -800.))), "{planned:?}");
         assert!(planned.contains(&(381, (5568., -800.))), "{planned:?}");
         assert!(planned.contains(&(638, (6848., -800.))), "{planned:?}");
@@ -985,7 +1331,7 @@ mod tests {
         // moving 379 or 381.
         s[2].rect = Rect::new(5568., -800., 1280., 800.);
         s[3].rect = Rect::new(6848., -800., 1280., 800.);
-        let planned = plan(&s);
+        let planned = plan(&s, R);
         assert!(planned.contains(&(638, (4288., -800.))), "{planned:?}");
         assert!(planned.contains(&(379, (5568., -800.))), "{planned:?}");
         assert!(planned.contains(&(381, (6848., -800.))), "{planned:?}");
@@ -1009,7 +1355,7 @@ mod tests {
             },
         ];
         assert!(!connected(&s));
-        let planned = plan(&s);
+        let planned = plan(&s, R);
         assert!(planned.contains(&(381, (4288., -800.))), "{planned:?}");
         assert!(planned.contains(&(379, (5568., -800.))), "{planned:?}");
         assert_plan_safe(&s);
@@ -1023,7 +1369,7 @@ mod tests {
             },
         ];
         assert!(!connected(&single));
-        assert_eq!(plan(&single), vec![(379, (2560., -800.))]);
+        assert_eq!(plan(&single, R), vec![(379, (2560., -800.))]);
         assert_plan_safe(&single);
     }
 
@@ -1033,7 +1379,7 @@ mod tests {
         // Create four displays in a row with serials 1..=4.
         for (id, serial) in [(10, 1), (11, 2), (12, 3), (13, 4)] {
             s.push(ours(id, serial, 1280., 800.));
-            let planned = plan(&s);
+            let planned = plan(&s, R);
             s = with_origins(&s, &planned);
             assert_plan_safe(&s);
         }
@@ -1043,7 +1389,7 @@ mod tests {
         // End the two middle/far displays (13, then 10 at the corner), then
         // create 14 with recycled serial 1.
         s.retain(|d| d.id != 13);
-        let planned = plan(&s);
+        let planned = plan(&s, R);
         s = with_origins(&s, &planned);
         assert_plan_safe(&s);
         assert_eq!(s.iter().find(|d| d.id == 11).unwrap().rect, d11_before);
@@ -1052,7 +1398,7 @@ mod tests {
         // Ending corner display 10 moves only the furthest display (12) into
         // the corner bridge so 11 never moves.
         s.retain(|d| d.id != 10);
-        let planned = plan(&s);
+        let planned = plan(&s, R);
         s = with_origins(&s, &planned);
         assert_plan_safe(&s);
         assert_eq!(s.iter().find(|d| d.id == 11).unwrap().rect, d11_before);
@@ -1062,7 +1408,7 @@ mod tests {
         let d12_bridged = s.iter().find(|d| d.id == 12).unwrap().rect;
         for (id, serial) in [(14, 1), (15, 3)] {
             s.push(ours(id, serial, 1280., 800.));
-            let planned = plan(&s);
+            let planned = plan(&s, R);
             s = with_origins(&s, &planned);
             assert_plan_safe(&s);
         }
@@ -1092,7 +1438,7 @@ mod tests {
         ];
         // Old origins now overlap/lie left of the new rightmost user edge 4288,
         // so `plan` moves both into safe connected slots starting at 4288,-800.
-        let planned = plan(&after_hotplug);
+        let planned = plan(&after_hotplug, R);
         assert_plan_safe(&after_hotplug);
         let settled = with_origins(&after_hotplug, &planned);
         let new_d1 = settled.iter().find(|s| s.id == 379).unwrap().rect;
@@ -1178,7 +1524,7 @@ mod tests {
             },
             ours(638, 1, 1280., 800.),
         ];
-        let planned = plan(&s);
+        let planned = plan(&s, R);
         assert!(planned.contains(&(379, (4288., -800.))), "{planned:?}");
         assert!(planned.contains(&(381, (5568., -800.))), "{planned:?}");
         // 6848 is taken by Fixed 900, and 8128 + 1280 > 4288 + 4288, so 638
@@ -1206,7 +1552,7 @@ mod tests {
             },
             ours(380, 1, 1280., 800.),
         ];
-        let planned = plan(&s);
+        let planned = plan(&s, R);
         assert!(planned.contains(&(379, (3840., -800.))), "{planned:?}");
         assert_plan_safe(&s);
     }
@@ -1370,5 +1716,374 @@ mod tests {
         // Window back on user display 1 -> owned by no Agent Display even with record.
         let on_user = Rect::new(200., 200., 500., 400.);
         assert_eq!(effective_agent_display(&on_user, &displays, Some(7)), None);
+    }
+
+    // Side: Left mirrors Right.
+
+    fn fixed(id: u32, x: f64, y: f64, w: f64, h: f64) -> Screen {
+        Screen {
+            id,
+            rect: Rect::new(x, y, w, h),
+            role: Role::Fixed,
+        }
+    }
+
+    #[test]
+    fn one_display_touches_the_users_only_at_the_top_left_corner() {
+        let mut s = desk();
+        s.push(ours(10, 1, 1280., 800.));
+        // The built-in display is leftmost; its top-left corner is 0,0.
+        assert_eq!(corner(&s, L), Some((0., 0.)));
+        assert_eq!(plan(&s, L), vec![(10, (-1280., -800.))]);
+        let r = Rect::new(-1280., -800., 1280., 800.);
+        assert!(out_of_the_way(&r, &s, L));
+        assert!(!out_of_the_way(&r, &s, R));
+        assert!(desk().iter().all(|u| !shares_edge(&r, &u.rect)));
+        assert_plan_safe(&s);
+    }
+
+    /// The placement tests above that pin coordinates, run mirrored.
+    #[test]
+    fn every_placement_test_holds_mirrored_on_the_left() {
+        let mut scenarios: Vec<Vec<Screen>> = Vec::new();
+        for n in [1, 5] {
+            let mut s = desk();
+            for i in 0..n {
+                s.push(ours(10 + i, u64::from(i), 1280., 800.));
+            }
+            scenarios.push(s);
+        }
+        let mut s = desk();
+        s.extend([
+            ours(10, 3, 1280., 800.),
+            ours(11, 1, 1728., 1117.),
+            ours(12, 2, 1280., 800.),
+        ]);
+        scenarios.push(s);
+        let mut s = vec![user(1, 0., 0., 1000., 800.)];
+        s.extend([ours(10, 1, 1728., 1117.), ours(11, 2, 1728., 1117.)]);
+        scenarios.push(s);
+        let mut s = desk();
+        s.push(fixed(50, 2923., -1880., 1280., 800.));
+        s.push(fixed(82, 1728., 1117., 1728., 1117.));
+        s.push(ours(10, 1, 1280., 800.));
+        scenarios.push(s);
+        for (h, y) in [(800., -610.), (720., -530.)] {
+            let mut s = unaligned();
+            s.push(at(10, 4288., y, 1280., h));
+            assert!(parked_safely(10, &mirrored(&s), L), "{h} tall");
+            scenarios.push(s);
+        }
+        for s in &scenarios {
+            assert_plan_safe(s);
+        }
+        // Mirrored, another instance's display at the corner is kept clear
+        // of, and the closet below is not in the way.
+        let m = mirrored(&scenarios[4]);
+        assert_eq!(plan(&m, L), vec![(10, (-5483., -1880.))]);
+        // The same set lands in the same places whatever the order listed.
+        let a = mirrored(&scenarios[2]);
+        let mut b = a.clone();
+        b.reverse();
+        let (mut pa, mut pb) = (plan(&a, L), plan(&b, L));
+        pa.sort_by_key(|p| p.0);
+        pb.sort_by_key(|p| p.0);
+        assert_eq!(pa, pb);
+        assert!(plan(&[ours(10, 1, 1280., 800.)], L).is_empty());
+    }
+
+    #[test]
+    fn on_the_left_a_display_sharing_an_edge_overlapping_or_between_screens_is_refused() {
+        let s = mirrored(&unaligned());
+        for (x, y) in [
+            (-1280., 0.),
+            (4288., -400.),
+            (2560., -610.),
+            (4000., -500.),
+            (2560., -800.),
+            (4288., 1307.),
+        ] {
+            let r = mirror(&Rect::new(x, y, 1280., 800.));
+            assert!(!out_of_the_way(&r, &s, L), "{r:?}");
+            let mut placed = s.clone();
+            placed.push(at(10, r.x, r.y, 1280., 800.));
+            assert!(!parked_safely(10, &placed, L), "{r:?}");
+        }
+        assert!(out_of_the_way(
+            &mirror(&Rect::new(4288., -610., 1280., 800.)),
+            &s,
+            L
+        ));
+        assert!(!out_of_the_way(
+            &mirror(&Rect::new(4288., -609., 1280., 800.)),
+            &s,
+            L
+        ));
+        // Dragged next to the user's displays, or parked on the right.
+        let d = desk();
+        assert!(!out_of_the_way(&Rect::new(-1280., 0., 1280., 800.), &d, L));
+        assert!(!out_of_the_way(
+            &Rect::new(2923., -1880., 1280., 800.),
+            &d,
+            L
+        ));
+        assert!(!parked_safely(10, &d, L));
+        assert!(!parked_safely(1, &d, L));
+    }
+
+    #[test]
+    fn the_left_corner_follows_the_leftmost_screen() {
+        // A screen left of the main one, lower: its own top-left corner.
+        let mut s = vec![
+            user(1, -1920., 300., 1920., 1080.),
+            user(2, 0., 0., 2560., 1440.),
+        ];
+        s.push(ours(10, 1, 1280., 800.));
+        assert_eq!(plan(&s, L), vec![(10, (-3200., -500.))]);
+        assert_plan_safe(&s);
+        // Two flush left: the top one's corner.
+        let mut s = vec![
+            user(1, 0., 0., 1728., 1117.),
+            user(2, 0., -1080., 1920., 1080.),
+        ];
+        s.push(ours(10, 1, 1280., 800.));
+        assert_eq!(plan(&s, L), vec![(10, (-1280., -1880.))]);
+        assert_plan_safe(&s);
+    }
+
+    #[test]
+    fn the_outer_edge_belongs_to_the_user_only_on_the_side_away_from_ours() {
+        let mut s = desk();
+        s.push(ours(10, 1, 1280., 800.));
+        let right = with_origins(&s, &plan(&s, R));
+        assert!(outer_edge_is_users(&right, R));
+        assert!(!outer_edge_is_users(&right, L));
+        let left = with_origins(&s, &plan(&s, L));
+        assert!(outer_edge_is_users(&left, L));
+        assert!(!outer_edge_is_users(&left, R));
+        // Another instance's grid and the closet on the right follow their
+        // own rules; ours on the left still leave the edge to the user.
+        let mut s = desk();
+        s.push(fixed(50, 2923., -1880., 1280., 800.));
+        s.push(fixed(82, 1728., 1117., 1728., 1117.));
+        s.push(ours(10, 1, 1280., 800.));
+        assert!(outer_edge_is_users(&with_origins(&s, &plan(&s, L)), L));
+        assert!(!outer_edge_is_users(&[ours(10, 1, 1280., 800.)], L));
+    }
+
+    #[test]
+    fn the_side_reads_and_writes_its_names() {
+        for side in Side::ALL {
+            assert_eq!(Side::parse(side.as_str()), Some(side));
+            assert_eq!(side.other().other(), side);
+        }
+        assert_eq!(Side::default(), R);
+        assert_eq!(Side::parse("auto"), None);
+        assert_eq!(Side::parse(""), None);
+    }
+
+    /// The user's screen with three displays of ours parked on the right:
+    /// 20 at the corner, 21 beside it, 22 above 20.
+    fn parked_right() -> Vec<Screen> {
+        vec![
+            user(1, 0., 0., 2560., 1440.),
+            at(20, 2560., -800., 1280., 800.),
+            at(21, 3840., -800., 1280., 800.),
+            at(22, 2560., -1600., 1280., 800.),
+        ]
+    }
+
+    #[test]
+    fn switching_sides_moves_every_display_when_none_is_busy() {
+        let s = parked_right();
+        let old = OldSide::new(&s, L, &[], &[]);
+        assert!(old.frozen_ids().is_empty());
+        assert!(old.thawed());
+        assert!(!old.releases(20));
+        let planned = plan(&as_fixed(&s, &old.frozen_ids()), L);
+        let after = with_origins(&s, &planned);
+        assert_eq!(planned.len(), 3);
+        assert!(planned.iter().all(|&(_, (x, _))| x < 0.), "{planned:?}");
+        assert!(outer_edge_is_users(&after, L));
+        assert_plan_safe(&s);
+    }
+
+    #[test]
+    fn a_busy_display_freezes_the_whole_old_side() {
+        // 21 holds a session. 20 attaches it to the user's screen; 22
+        // attaches nothing. All three stay, and only a new display moves.
+        let s = parked_right();
+        let old = OldSide::new(&s, L, &[21], &[]);
+        assert_eq!(old.frozen_ids(), vec![20, 21, 22]);
+        assert!(!old.thawed() && !old.releases(20));
+        assert!(plan(&as_fixed(&s, &old.frozen_ids()), L).is_empty());
+        let mut s2 = s.clone();
+        s2.push(ours(30, 1, 1280., 800.));
+        let planned = plan(&as_fixed(&s2, &old.frozen_ids()), L);
+        assert_eq!(planned, vec![(30, (-1280., -800.))]);
+        let after = with_origins(&s2, &planned);
+        assert!(connected(&after));
+        for d in &s {
+            assert_eq!(after.iter().find(|a| a.id == d.id).unwrap().rect, d.rect);
+        }
+        // A busy display at the corner freezes the spares beside it too.
+        let old = OldSide::new(&s, L, &[20], &[]);
+        assert!([20, 21, 22].iter().all(|&id| old.frozen(id)));
+        // A display of ours not parked there is never frozen.
+        assert!(!old.frozen(30));
+    }
+
+    #[test]
+    fn a_spare_with_a_stray_window_is_frozen_with_the_rest() {
+        // 20 holds a stray window and attaches 21, which holds a session.
+        // Tidy may not release 20 when it can't move the window back.
+        let s = parked_right();
+        let old = OldSide::new(&s, L, &[21], &[20]);
+        assert!(old.frozen(20) && old.frozen(21) && old.frozen(22));
+        assert!(!old.releases(20));
+        // Only stray windows keep the old side: it goes all at once, by
+        // release, so they come to the user's screen.
+        let old = OldSide::new(&s, L, &[], &[21]);
+        assert_eq!(old.frozen_ids(), vec![20, 21, 22]);
+        assert!([20, 21, 22].iter().all(|&id| old.releases(id)));
+        assert!(!old.releases(30) && !old.thawed());
+    }
+
+    #[test]
+    fn the_last_busy_display_ending_thaws_the_old_side() {
+        let s = parked_right();
+        let old = OldSide::new(&s, L, &[20, 21], &[]);
+        // 21 ends while 20 still has a session: 21 stays, frozen.
+        assert!(old.ending(21, false).frozen(21));
+        // Both end: nothing busy is left, and everything crosses.
+        let after = old.ending(21, false).ending(20, false);
+        assert!(!after.frozen(21) && after.thawed());
+        // 21 ends with a window left on it: frozen, then released with the
+        // rest once no session is left.
+        let windowed = OldSide::new(&s, L, &[21], &[]).ending(21, true);
+        assert!(windowed.frozen(21) && windowed.releases(22));
+        // A display on the new side ending changes nothing there.
+        assert!(old.ending(30, true).frozen(20));
+        assert!(!old.ending(30, true).releases(20));
+    }
+
+    #[test]
+    fn a_busy_display_in_the_users_way_is_not_on_the_old_side() {
+        // Dragged against the user's right edge: unsafe on either side, so
+        // the plan parks it as before.
+        let s = vec![
+            user(1, 0., 0., 2560., 1440.),
+            at(20, 2560., 0., 1280., 800.),
+        ];
+        let old = OldSide::new(&s, L, &[20], &[]);
+        assert!(old.frozen_ids().is_empty() && !old.thawed());
+        assert_eq!(plan(&s, L), vec![(20, (-1280., -800.))]);
+        // Already on the new side, busy or not: nothing is frozen.
+        let s = vec![
+            user(1, 0., 0., 2560., 1440.),
+            at(20, -1280., -800., 1280., 800.),
+        ];
+        assert!(OldSide::new(&s, L, &[20], &[]).frozen_ids().is_empty());
+        assert_eq!(plan(&s, L), vec![(20, (-1280., -800.))]);
+    }
+
+    #[test]
+    fn switching_back_mirrors_the_rule() {
+        let mut s = mirrored(&parked_right());
+        let old = OldSide::new(&s, R, &[21], &[]);
+        assert_eq!(old.frozen_ids(), vec![20, 21, 22]);
+        s.push(ours(30, 1, 1280., 800.));
+        assert_eq!(
+            plan(&as_fixed(&s, &old.frozen_ids()), R),
+            vec![(30, (0., -800.))]
+        );
+        // On the side the user picked, nothing is ever frozen.
+        let old = OldSide::new(&parked_right(), R, &[21], &[20]);
+        assert!(old.frozen_ids().is_empty() && !old.thawed());
+    }
+
+    #[test]
+    fn a_new_display_restored_to_the_frozen_side_parks_on_the_current_side() {
+        // 21 holds a session on the right. macOS restores the new display
+        // 30 to the spot above 21, parked safely as the old side goes.
+        let mut s = parked_right();
+        s.push(at(30, 3840., -1600., 1280., 800.));
+        let old = OldSide::new(&s, L, &[21], &[]);
+        // Left to itself the old side would keep it: handed to an agent
+        // there, or a spare that counts toward no pool.
+        assert!(old.frozen(30));
+        let arriving = old.arriving(&[30]);
+        assert!(!arriving.frozen(30));
+        assert_eq!(arriving.frozen_ids(), vec![20, 21, 22]);
+        // The plan moves it, and only it, to the left.
+        let planned = plan(&as_fixed(&s, &arriving.frozen_ids()), L);
+        assert_eq!(planned, vec![(30, (-1280., -800.))]);
+        let after = with_origins(&s, &planned);
+        assert!(parked_safely(
+            30,
+            &as_fixed(&after, &arriving.frozen_ids()),
+            L
+        ));
+        // Where macOS put it, it is not parked: the caller tries again or
+        // releases it as unparked.
+        assert!(!parked_safely(30, &as_fixed(&s, &arriving.frozen_ids()), L));
+        // A new display alone there with nothing busy is not on a frozen
+        // side either way.
+        let s = vec![
+            user(1, 0., 0., 2560., 1440.),
+            at(30, 2560., -800., 1280., 800.),
+        ];
+        let old = OldSide::new(&s, L, &[], &[]).arriving(&[30]);
+        assert!(!old.frozen(30) && !old.thawed());
+        // Arriving on a side whose only busy display it would be: nothing
+        // else there is frozen for its sake.
+        let old = OldSide::new(&parked_right(), L, &[21], &[]).arriving(&[21]);
+        assert!(old.frozen_ids().is_empty() && old.thawed());
+    }
+
+    #[test]
+    fn an_old_side_nobody_probed_since_the_change_stays_whole() {
+        // The user changed the side while a probe was under way: its
+        // window counts are from before, when nothing was on an old side.
+        let s = parked_right();
+        let old = OldSide::unprobed(&s, L, &[]);
+        // A fresh probe might find a window on any of them: none is handed
+        // out, released or moved, and the old side neither goes nor crosses.
+        assert_eq!(old.frozen_ids(), vec![20, 21, 22]);
+        assert!([20, 21, 22].iter().all(|&id| old.stays(id)));
+        assert!(!old.releases(20) && !old.thawed());
+        assert!(old.ending(21, false).frozen(21));
+        assert!(old.busy_ids().is_empty());
+        // The sessions it knows of are named all the same.
+        assert_eq!(OldSide::unprobed(&s, L, &[21]).busy_ids(), vec![21]);
+        // With nothing of ours on the old side there is nothing to keep.
+        let s = vec![
+            user(1, 0., 0., 2560., 1440.),
+            at(20, -1280., -800., 1280., 800.),
+        ];
+        let old = OldSide::unprobed(&s, L, &[20]);
+        assert!(old.frozen_ids().is_empty() && !old.stays(20) && !old.thawed());
+    }
+
+    #[test]
+    fn tidy_leaves_a_frozen_display_and_lets_the_whole_old_side_go() {
+        let s = parked_right();
+        // A session on 21: the spare 20, the ended 22 and a filler beside
+        // them all stay.
+        let old = OldSide::new(&s, L, &[21], &[]);
+        assert!([20, 21, 22].iter().all(|&id| old.stays(id)));
+        assert!(!old.stays(30));
+        assert_eq!(old.busy_ids(), vec![21]);
+        // Only a stray window on 20 keeps the side: all of it goes at once.
+        let old = OldSide::new(&s, L, &[], &[20]);
+        assert!(
+            [20, 21, 22]
+                .iter()
+                .all(|&id| old.frozen(id) && !old.stays(id))
+        );
+        assert_eq!(old.busy_ids(), vec![20]);
+        // Nothing busy: nothing stays, and the displays cross.
+        let old = OldSide::new(&s, L, &[], &[]);
+        assert!(!old.stays(20) && old.busy_ids().is_empty());
     }
 }

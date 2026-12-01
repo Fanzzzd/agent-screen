@@ -8,7 +8,8 @@ use crate::mac::input::Forwarder;
 use crate::mac::windows;
 use crate::model::{DisplayId, Displays, EndReason, Owner, WindowId};
 use crate::numbers::Numbers;
-use agent_screen_model::budget::{Budget, ColorState, MadeLimit};
+use agent_screen_model::arrangement::OldSide;
+use agent_screen_model::budget::{ColorState, Keeper, Keeps, MadeLimit};
 use agent_screen_model::request::{Answer, Effect, Kind, RequestId, Unanswered};
 use agent_screen_model::retry::Backoff;
 use gpui::{App, AsyncApp, Context, Entity};
@@ -58,6 +59,13 @@ pub struct SpareSnapshot {
     pub counts: HashMap<DisplayId, usize>,
     pub physically_occupied: HashSet<DisplayId>,
     pub untwinned: HashSet<DisplayId>,
+}
+
+/// The unused displays whose windows `Core::probe_strays` counts off the UI
+/// thread for the old side: spares and ended displays. None before any
+/// change of side, when nothing of ours sits on the other side.
+pub struct ParkScope {
+    unused: Option<Vec<DisplayId>>,
 }
 
 /// An ended display kept connected for the next one of its size. Nothing
@@ -133,6 +141,9 @@ pub struct Core {
     spares: Vec<Spare>,
     /// Ended displays to release once the user is idle.
     retiring: Vec<VirtualDisplay>,
+    /// The user changed the side Agent Displays park on in this run: each
+    /// display that ends may now cross to it (ADR 0026).
+    side_switched: bool,
     /// Monotonic origin for session activity and disconnect grace timestamps.
     started_at: Instant,
     /// In-flight calls whose `handle` future dropped mid-await (L8).
@@ -164,6 +175,7 @@ const RECLAIM_EVERY: Duration = Duration::from_secs(30 * 60);
 
 impl Core {
     pub fn new() -> Self {
+        display::set_side(crate::park_side::load());
         let mut displays = Displays::default();
         displays.bind_recorded_owners(windows::recorded_owners_handle());
         Core {
@@ -192,6 +204,7 @@ impl Core {
             left_alone: Vec::new(),
             spares: Vec::new(),
             retiring: Vec::new(),
+            side_switched: false,
             started_at: Instant::now(),
             dropped_calls: Default::default(),
             last_used: None,
@@ -283,7 +296,10 @@ impl Core {
 
     /// Whether one display more keeps WindowServer's color request in
     /// time (ADR 0009). Releases spares when that is what it takes.
+    /// A display frozen on the old side stays (ADR 0026): the freeze is
+    /// asked here, as the displays go, never taken from an earlier probe.
     pub fn budget_allows(&mut self) -> Result<(), String> {
+        let old = self.old_side();
         let state = ColorState {
             records: self.reclaim.records,
             helper_ready: self.reclaim.helper == Some(colorsync::Helper::Ready),
@@ -291,23 +307,50 @@ impl Core {
         let online = crate::mac::cg::online().len();
         // Retiring displays are ended ones that wait for the user to be idle
         // before they go: they cost the budget as much as spares (#286).
-        match state.allows(online, self.retiring.len(), self.spares.len()) {
-            Budget::Allow => Ok(()),
-            Budget::Release { spares } => {
-                for display in std::mem::take(&mut self.retiring) {
-                    crate::lifecycle::note("released", display.id, "retiring, over budget");
-                }
-                if spares {
-                    for spare in std::mem::take(&mut self.spares) {
+        let retiring: Vec<DisplayId> = self.retiring.iter().map(|d| d.id).collect();
+        match state.release_for_one_more(online, &retiring, &self.spare_ids(), &old) {
+            Ok(release) => {
+                self.retiring.retain(|display| {
+                    let keep = !release.contains(&display.id);
+                    if !keep {
+                        crate::lifecycle::note("released", display.id, "retiring, over budget");
+                    }
+                    keep
+                });
+                self.spares.retain(|spare| {
+                    let keep = !release.contains(&spare.handle.id);
+                    if !keep {
                         crate::lifecycle::note("released", spare.handle.id, "spare over budget");
                     }
-                }
+                    keep
+                });
                 Ok(())
             }
-            Budget::Refuse => Err(format!(
-                "This Mac has {online} displays online, and with another, macOS would take longer than it allows to look up their color profiles on every display change, so every app would stutter. Keep working on a display you have, or end one you no longer need with end_display."
+            Err(refused) => Err(agent_screen_model::budget::refusal(
+                online,
+                &refused,
+                &self.keepers(&old),
             )),
         }
+    }
+
+    /// The displays that keep the old side frozen, as a refusal names them
+    /// to an agent: a Review Display waits for the user, any other for its
+    /// session.
+    fn keepers(&self, old: &OldSide) -> Vec<Keeper> {
+        old.busy_ids()
+            .into_iter()
+            .filter_map(|id| self.displays.get(id))
+            .map(|d| Keeper {
+                id: d.id,
+                label: d.label(),
+                keeps: if d.is_ended() {
+                    Keeps::Review
+                } else {
+                    Keeps::Session
+                },
+            })
+            .collect()
     }
 
     /// Ids of every virtual display of this app, spares included: they
@@ -350,6 +393,7 @@ impl Core {
         online: &[DisplayId],
         counts: &HashMap<DisplayId, usize>,
         physically_occupied: &HashSet<DisplayId>,
+        old: &OldSide,
     ) -> Vec<agent_screen_model::spares::SpareInfo> {
         spares
             .iter()
@@ -360,14 +404,65 @@ impl Core {
                     expired,
                     has_windows: counts.get(&id).copied().unwrap_or(0) > 0,
                     physically_covered: physically_occupied.contains(&id),
+                    frozen: old.frozen(id),
                 },
             )
             .collect()
     }
 
-    /// Gather online displays, window counts, physical occupancy, and twin
-    /// status off the UI thread for `take_spare_with` and `remove_with` (L3, L4).
-    pub fn probe_spares(ids: &[DisplayId]) -> SpareSnapshot {
+    /// What `probe_strays` counts, and the displays with a session as they
+    /// are now, for the display worker's plan. The window query on unused
+    /// displays runs only after a change of side: before one, nothing of
+    /// ours sits on the other side.
+    pub fn park_scope(&self) -> ParkScope {
+        self.note_in_use();
+        ParkScope {
+            unused: self.side_switched.then(|| {
+                self.spare_ids()
+                    .into_iter()
+                    .chain(self.retiring.iter().map(|d| d.id))
+                    .collect()
+            }),
+        }
+    }
+
+    /// Tell the parking state which displays have a session now. From the
+    /// UI thread only, where `displays` changes.
+    fn note_in_use(&self) {
+        display::set_in_use(self.displays.list.iter().map(|d| d.id).collect());
+    }
+
+    /// The old side as the displays stand now, which every release and
+    /// hand-out path asks at the moment it acts, after any await (ADR
+    /// 0026): the side, the sessions and the displays' places are read here,
+    /// so a change of side during a probe freezes what the probe saw free.
+    /// Only the window counts on unused displays come from the last probe,
+    /// and one from before the change keeps the whole old side
+    /// (`OldSide::unprobed`).
+    pub fn old_side(&self) -> OldSide {
+        self.note_in_use();
+        display::old_side(&self.virtual_ids())
+    }
+
+    /// Count the windows on the unused displays, off the UI thread, for
+    /// `old_side` and the display worker's plan.
+    pub fn probe_strays(scope: &ParkScope) {
+        let Some(unused) = &scope.unused else {
+            return;
+        };
+        let (counts, _) = windows::counts_and_physical(unused);
+        let with_windows = counts
+            .into_iter()
+            .filter(|&(_, n)| n > 0)
+            .map(|(id, _)| id)
+            .collect();
+        display::set_strays(with_windows);
+    }
+
+    /// Gather online displays, window counts, physical occupancy and twin
+    /// status off the UI thread for `take_spare_with` and `remove_with`
+    /// (L3, L4), and count the old side's stray windows (`probe_strays`).
+    pub fn probe_spares(ids: &[DisplayId], scope: &ParkScope) -> SpareSnapshot {
         let online = crate::mac::cg::active_displays();
         let (counts, physically_occupied) = windows::counts_and_physical(ids);
         let untwinned = ids
@@ -375,6 +470,7 @@ impl Core {
             .copied()
             .filter(|&id| online.contains(&id) && crate::mac::cg::unit_twin(id).is_none())
             .collect();
+        Self::probe_strays(scope);
         SpareSnapshot {
             online,
             counts,
@@ -387,20 +483,27 @@ impl Core {
     /// `size` with the lowest unit number, or else the lowest-unit spare,
     /// which the caller resizes. Spares holding stray windows stay untouched
     /// so a new session never inherits another window; offline or twinned
-    /// spares are released instead. Uses an off-thread `SpareSnapshot` (L3).
+    /// spares are released instead. Uses an off-thread `SpareSnapshot` (L3),
+    /// and asks the old side now: a spare frozen since the probe stays.
     pub fn take_spare_with(
         &mut self,
         size: (f64, f64),
         snap: &SpareSnapshot,
     ) -> Option<(VirtualDisplay, String, bool)> {
+        let old = self.old_side();
         loop {
             let raw: Vec<_> = self
                 .spares
                 .iter()
                 .map(|s| (s.handle.id, s.size, false))
                 .collect();
-            let infos =
-                Self::spare_infos_with(&raw, &snap.online, &snap.counts, &snap.physically_occupied);
+            let infos = Self::spare_infos_with(
+                &raw,
+                &snap.online,
+                &snap.counts,
+                &snap.physically_occupied,
+                &old,
+            );
             let index = agent_screen_model::spares::pick_spare(&infos, size)?;
             let spare = self.spares.remove(index);
             let id = spare.handle.id;
@@ -461,13 +564,9 @@ impl Core {
         if !crate::mac::cg::users_awake() {
             return;
         }
-        let mut released = false;
-        for display in std::mem::take(&mut self.retiring) {
-            crate::lifecycle::note("released", display.id, "ended, released while idle");
-            released = true;
-        }
         let spare_ids = self.spare_ids();
         let live_ids: Vec<DisplayId> = self.displays.list.iter().map(|d| d.id).collect();
+        let scope = self.park_scope();
         cx.spawn(async move |this, cx| {
             let (online, counts, physical) = cx
                 .background_executor()
@@ -475,23 +574,46 @@ impl Core {
                     evacuate_spare_windows(&spare_ids);
                     let online = crate::mac::cg::active_displays();
                     let (counts, physical) = windows::counts_and_physical(&spare_ids);
+                    Self::probe_strays(&scope);
                     (online, counts, physical)
                 })
                 .await;
             let _ = this.update(cx, |core, cx| {
+                // An app may have started while the windows were probed:
+                // nothing goes until it has its window (#123).
                 if !core.launching.is_empty() {
-                    if released {
-                        core.reclaim_soon(cx);
-                    }
                     return;
                 }
+                // The old side goes as one: all of it released when only
+                // stray windows keep it, none of it while a display there is
+                // busy, and all of it parked anew once nothing is (ADR 0026).
+                // Asked now, after the probe: the user may have changed the
+                // side meanwhile.
+                let old = core.old_side();
+                let mut released = false;
+                core.retiring.retain(|display| {
+                    if old.stays(display.id) {
+                        return true;
+                    }
+                    crate::lifecycle::note("released", display.id, "ended, released while idle");
+                    released = true;
+                    false
+                });
+                core.spares.retain(|spare| {
+                    if !old.releases(spare.handle.id) {
+                        return true;
+                    }
+                    crate::lifecycle::note("released", spare.handle.id, "old side, windows left");
+                    released = true;
+                    false
+                });
                 let warm = core.last_used.is_some_and(|t| t.elapsed() < WARM);
                 let raw: Vec<_> = core
                     .spares
                     .iter()
                     .map(|s| (s.handle.id, s.size, s.since.elapsed() >= SPARE_LIFE))
                     .collect();
-                let infos = Self::spare_infos_with(&raw, &online, &counts, &physical);
+                let infos = Self::spare_infos_with(&raw, &online, &counts, &physical, &old);
                 let live_units: Vec<u32> = live_ids
                     .iter()
                     .filter_map(|&id| Self::online_unit_in(id, &online))
@@ -504,9 +626,15 @@ impl Core {
                     &live_units,
                 );
                 let mut kept = Vec::new();
-                for (spare, stay) in std::mem::take(&mut core.spares).into_iter().zip(keep) {
+                let mut kept_infos = Vec::new();
+                for ((spare, info), stay) in std::mem::take(&mut core.spares)
+                    .into_iter()
+                    .zip(infos)
+                    .zip(keep)
+                {
                     if stay {
                         kept.push(spare);
+                        kept_infos.push(info);
                     } else {
                         crate::lifecycle::note("released", spare.handle.id, "spare unused");
                         released = true;
@@ -514,15 +642,16 @@ impl Core {
                 }
                 core.spares = kept;
                 if !warm && core.displays.list.is_empty() && core.spares.is_empty() {
-                    released |= !display::filler_ids().is_empty();
-                    display::release_fillers();
+                    released |= display::release_fillers(&old);
                 }
                 if released {
                     core.reclaim_soon(cx);
+                } else if old.thawed() {
+                    core.repark(cx);
                 }
-                // One at a time, a tidy apart.
+                // One at a time, a tidy apart. A frozen spare is no spare.
                 if warm
-                    && core.spares.len() < READY
+                    && agent_screen_model::spares::pool(&kept_infos) < READY
                     && !core.warming
                     && display::creation_refusal().is_none()
                     && core.budget_allows().is_ok()
@@ -760,6 +889,9 @@ impl Core {
     /// window writes (`M3`), then run a serialized window-shift pass (`H1`, `L2`).
     pub fn repark(&mut self, cx: &mut Context<Self>) {
         let virtual_ids = self.virtual_ids();
+        // After a change of side, the old side stays frozen while a display
+        // there has a session or windows (`arrangement::OldSide`).
+        let scope = self.park_scope();
         let now = mono_ms();
         // Every display of ours that was parked: spares and retiring ones
         // too, which no session uses but which still take the pointer if
@@ -783,6 +915,7 @@ impl Core {
             let (tucked_ok, retried) = cx
                 .background_executor()
                 .spawn(async move {
+                    Self::probe_strays(&scope);
                     display::configure(move || {
                         // With the user's displays asleep no spot can be
                         // verified out of their way; their wake is a
@@ -1212,6 +1345,28 @@ impl Core {
         changed
     }
 
+    /// The side of the user's screens Agent Displays park on, as the user
+    /// picked it in Settings (ADR 0026). New displays go there at once,
+    /// and the old side's displays too unless one of them has a session or
+    /// windows: then the old side stays as it is until none has
+    /// (`arrangement::OldSide`). True when it changed.
+    pub fn set_park_side(
+        &mut self,
+        side: agent_screen_model::arrangement::Side,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if display::side() == side {
+            return false;
+        }
+        crate::park_side::save(side);
+        display::switch_side(side);
+        log::info!("Agent Displays park on the {} now", side.as_str());
+        self.side_switched = true;
+        self.repark(cx);
+        cx.notify();
+        true
+    }
+
     /// Stop in Auto or YOLO: the chord, the Input Bar's Stop or the menu's.
     /// The mode goes to Ask.
     pub fn stop_autonomy(
@@ -1467,11 +1622,31 @@ impl Core {
         // Here too, not only in `finished`: a call that was waiting as
         // the display ended may have kept one since. A Spare has none.
         crate::control::agent::forget_display(id);
+        // Asked now, while the display still has its session: the probe is
+        // from before, and the user may have changed the side since.
+        let old = self.old_side();
         if let Some(display) = self.displays.remove(id) {
             let size = (display.width, display.height);
             let is_empty = snap.counts.get(&id).copied().unwrap_or(0) == 0;
             let empty_untwinned = is_empty && snap.untwinned.contains(&id);
-            if empty_untwinned && self.spares.len() < SPARES {
+            let raw: Vec<_> = self
+                .spares
+                .iter()
+                .map(|s| (s.handle.id, s.size, s.since.elapsed() >= SPARE_LIFE))
+                .collect();
+            let infos = Self::spare_infos_with(
+                &raw,
+                &snap.online,
+                &snap.counts,
+                &snap.physically_occupied,
+                &old,
+            );
+            if old.ending(id, !is_empty).frozen(id) {
+                // On the old side while a display there is still busy: it
+                // stays, windows and all, and goes with the rest (ADR 0026).
+                crate::lifecycle::note("kept", id, "retiring, old side frozen");
+                self.retiring.push(display.handle);
+            } else if empty_untwinned && agent_screen_model::spares::pool(&infos) < SPARES {
                 crate::lifecycle::note("kept", id, "spare");
                 self.spares.push(Spare {
                     handle: display.handle,
@@ -1480,24 +1655,11 @@ impl Core {
                     since: Instant::now(),
                 });
             } else if empty_untwinned
-                && let Some(evict) = {
-                    let raw: Vec<_> = self
-                        .spares
-                        .iter()
-                        .map(|s| (s.handle.id, s.size, s.since.elapsed() >= SPARE_LIFE))
-                        .collect();
-                    let infos = Self::spare_infos_with(
-                        &raw,
-                        &snap.online,
-                        &snap.counts,
-                        &snap.physically_occupied,
-                    );
-                    agent_screen_model::spares::retire_instead(
-                        &infos,
-                        SPARES,
-                        Self::online_unit_in(id, &snap.online),
-                    )
-                }
+                && let Some(evict) = agent_screen_model::spares::retire_instead(
+                    &infos,
+                    SPARES,
+                    Self::online_unit_in(id, &snap.online),
+                )
             {
                 let higher = self.spares.remove(evict);
                 crate::lifecycle::note("kept", higher.handle.id, "retiring");
@@ -1522,6 +1684,10 @@ impl Core {
             self.forwarders.remove(&id);
             self.elements.retain(|(display, _), _| *display != id);
             self.tucked.remove(&id);
+            // The old side may have thawed: what waits there crosses.
+            if self.side_switched {
+                self.repark(cx);
+            }
             self.repark_state.remove_display(id);
             self.reparks.succeeded(&id);
             self.remodes.succeeded(&id);
@@ -1558,10 +1724,11 @@ impl Core {
                 probe_ids.push(id);
             }
         }
+        let scope = self.park_scope();
         cx.spawn(async move |this, cx| {
             let snap = cx
                 .background_executor()
-                .spawn(async move { Self::probe_spares(&probe_ids) })
+                .spawn(async move { Self::probe_spares(&probe_ids, &scope) })
                 .await;
             let _ = this.update(cx, |core, cx| {
                 for id in ended {
@@ -1792,7 +1959,7 @@ fn mono_ms() -> u64 {
 
 /// Park the kept twins out of the way like any display of Agent Screen's.
 pub fn park_fillers(virtual_ids: &[DisplayId]) {
-    display::release_fillers_twinning_ours();
+    display::release_fillers_twinning_ours(virtual_ids);
     for id in display::filler_ids() {
         if !display::is_tucked(id, virtual_ids) {
             display::tuck_away(id, virtual_ids);
@@ -1948,7 +2115,7 @@ mod tests {
         let counts = HashMap::from([(9, 0usize), (10, 0usize)]);
         let mut physical = HashSet::new();
         physical.insert(9);
-        let infos = Core::spare_infos_with(&raw, &[], &counts, &physical);
+        let infos = Core::spare_infos_with(&raw, &[], &counts, &physical, &OldSide::default());
         assert!(!infos[0].has_windows);
         assert!(infos[0].physically_covered);
         assert!(!infos[1].physically_covered);

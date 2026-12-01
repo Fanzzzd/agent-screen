@@ -22,6 +22,25 @@ pub struct SpareInfo {
     /// handing the spare out in [`pick_spare`] without causing [`keep_spares`]
     /// to release and recreate spares on idle tidy ticks (`M1`).
     pub physically_covered: bool,
+    /// True when this spare sits on the old side after the user changed
+    /// the side Agent Displays park on while something there is busy
+    /// (`arrangement::OldSide::frozen`). It is no spare until then:
+    /// [`keep_spares`] keeps it, [`pick_spare`] and [`retire_instead`]
+    /// never take it, and it counts toward neither `ready` nor
+    /// `max_spares` (ADR 0026).
+    pub frozen: bool,
+}
+
+impl SpareInfo {
+    /// Whether a new session may take this spare.
+    fn free(&self) -> bool {
+        !self.has_windows && !self.physically_covered && !self.frozen
+    }
+}
+
+/// How many of `spares` count as spares: all but the frozen ones.
+pub fn pool(spares: &[SpareInfo]) -> usize {
+    spares.iter().filter(|s| !s.frozen).count()
 }
 
 /// Whether `window_bounds` physically covers `spare_area`: either its center
@@ -49,24 +68,24 @@ fn unit_key(unit: Option<u32>, index: usize) -> (u32, usize) {
 /// the lowest unit number, or when none matches `wanted`, the windowless spare
 /// with the lowest unit number overall so the caller can resize it. A spare
 /// holding a stray window or physically covered by another display's window is
-/// never handed to a new session.
+/// never handed to a new session, nor is a `frozen` one.
 pub fn pick_spare(spares: &[SpareInfo], wanted: (f64, f64)) -> Option<usize> {
     spares
         .iter()
         .enumerate()
-        .filter(|(_, s)| !s.has_windows && !s.physically_covered && s.size == wanted)
+        .filter(|(_, s)| s.free() && s.size == wanted)
         .min_by_key(|&(i, s)| unit_key(s.unit, i))
         .or_else(|| {
             spares
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| !s.has_windows && !s.physically_covered)
+                .filter(|(_, s)| s.free())
                 .min_by_key(|&(i, s)| unit_key(s.unit, i))
         })
         .map(|(i, _)| i)
 }
 
-/// When `spares` is full (`spares.len() >= max_spares`) and an empty display
+/// When `spares` is full (`pool(spares) >= max_spares`) and an empty display
 /// with `incoming_unit` ends, return the index of a windowless spare with a
 /// higher unit number to retire in its place so the lower unit stays in the
 /// pool.
@@ -75,16 +94,14 @@ pub fn retire_instead(
     max_spares: usize,
     incoming_unit: Option<u32>,
 ) -> Option<usize> {
-    if spares.len() < max_spares {
+    if pool(spares) < max_spares {
         return None;
     }
     let incoming = incoming_unit?;
     spares
         .iter()
         .enumerate()
-        .filter(|(_, s)| {
-            !s.has_windows && !s.physically_covered && s.unit.is_none_or(|u| u > incoming)
-        })
+        .filter(|(_, s)| s.free() && s.unit.is_none_or(|u| u > incoming))
         .max_by_key(|&(i, s)| unit_key(s.unit, i))
         .map(|(i, _)| i)
 }
@@ -99,6 +116,8 @@ pub fn retire_instead(
 /// - `physically_covered` spares (covered by another live display's recorded
 ///   window) stay in the pool rather than releasing onto the user's screen or
 ///   triggering 15-second remake churn (`M1`).
+/// - A `frozen` spare stays, expired or not, and counts toward neither
+///   `ready` nor `max_spares` (`arrangement::OldSide`).
 /// - Unexpired windowless spares stay.
 /// - While `warm`, up to `ready` spares stay, preferring the lowest unit
 ///   numbers so higher units release from the top down.
@@ -113,9 +132,11 @@ pub fn keep_spares(
 ) -> Vec<bool> {
     let mut keep: Vec<bool> = spares
         .iter()
-        .map(|s| !s.has_windows && (!s.expired || s.physically_covered))
+        .map(|s| s.frozen || (!s.has_windows && (!s.expired || s.physically_covered)))
         .collect();
-    let mut kept_count = keep.iter().filter(|&&k| k).count();
+    let mut kept_count = (0..spares.len())
+        .filter(|&i| keep[i] && !spares[i].frozen)
+        .count();
 
     let mut expired_low_first: Vec<usize> = (0..spares.len())
         .filter(|&i| !keep[i] && !spares[i].has_windows)
@@ -180,6 +201,7 @@ mod tests {
                 expired: false,
                 has_windows: false,
                 physically_covered: false,
+                frozen: false,
             },
             SpareInfo {
                 size: DEFAULT,
@@ -187,6 +209,7 @@ mod tests {
                 expired: false,
                 has_windows: false,
                 physically_covered: false,
+                frozen: false,
             },
             SpareInfo {
                 size: WIDE,
@@ -194,6 +217,7 @@ mod tests {
                 expired: false,
                 has_windows: false,
                 physically_covered: false,
+                frozen: false,
             },
         ];
         assert_eq!(pick_spare(&spares, DEFAULT), Some(1));
@@ -213,6 +237,7 @@ mod tests {
                 expired: true,
                 has_windows: false,
                 physically_covered: false,
+                frozen: false,
             },
             SpareInfo {
                 size: DEFAULT,
@@ -220,6 +245,7 @@ mod tests {
                 expired: true,
                 has_windows: false,
                 physically_covered: false,
+                frozen: false,
             },
         ];
         assert_eq!(keep_spares(&spares, true, 1, 3, &[]), vec![true, false]);
@@ -234,6 +260,7 @@ mod tests {
                 expired: true,
                 has_windows: false,
                 physically_covered: false,
+                frozen: false,
             },
             SpareInfo {
                 size: DEFAULT,
@@ -241,6 +268,7 @@ mod tests {
                 expired: true,
                 has_windows: false,
                 physically_covered: false,
+                frozen: false,
             },
         ];
         assert_eq!(
@@ -258,6 +286,7 @@ mod tests {
                 expired: false,
                 has_windows: true,
                 physically_covered: false,
+                frozen: false,
             },
             SpareInfo {
                 size: WIDE,
@@ -265,6 +294,7 @@ mod tests {
                 expired: false,
                 has_windows: false,
                 physically_covered: false,
+                frozen: false,
             },
         ];
         // Unit 7 matches DEFAULT and has the lower unit, yet holds a window:
@@ -278,5 +308,63 @@ mod tests {
         // brings the window back onto the user's screen.
         assert_eq!(keep_spares(&spares, true, 2, 3, &[10]), vec![false, true]);
         assert_eq!(retire_instead(&spares, 2, Some(8)), Some(1));
+    }
+
+    fn frozen_and_free() -> [SpareInfo; 2] {
+        // Unit 7 is frozen on the old side after a change of side; unit 9
+        // is free on the new side.
+        let frozen = SpareInfo {
+            size: DEFAULT,
+            unit: Some(7),
+            expired: true,
+            has_windows: false,
+            physically_covered: false,
+            frozen: true,
+        };
+        let free = SpareInfo {
+            size: WIDE,
+            unit: Some(9),
+            expired: true,
+            has_windows: false,
+            physically_covered: false,
+            frozen: false,
+        };
+        [frozen, free]
+    }
+
+    #[test]
+    fn a_frozen_spare_is_never_handed_out_and_never_released() {
+        let spares = frozen_and_free();
+        // A matching size and a lower unit, yet the session gets unit 9.
+        assert_eq!(pick_spare(&spares, DEFAULT), Some(1));
+        assert_eq!(pick_spare(&spares[..1], DEFAULT), None);
+        // Expired and cold: the frozen one stays, the free spare goes.
+        assert_eq!(keep_spares(&spares, false, 1, 3, &[]), vec![true, false]);
+        assert_eq!(keep_spares(&spares[..1], false, 0, 0, &[]), vec![true]);
+        // A stray window that tidy couldn't move doesn't release it either.
+        let windowed = SpareInfo {
+            has_windows: true,
+            ..spares[0]
+        };
+        assert_eq!(keep_spares(&[windowed], false, 0, 0, &[]), vec![true]);
+        assert_eq!(pick_spare(&[windowed], DEFAULT), None);
+        // Never retired in favor of an ending display either.
+        assert_eq!(retire_instead(&spares[..1], 0, Some(3)), None);
+    }
+
+    #[test]
+    fn a_frozen_spare_counts_toward_no_spare_target() {
+        let spares = frozen_and_free();
+        assert_eq!(pool(&spares), 1);
+        // Warm with one ready wanted: the free spare stays as the ready
+        // one, though the frozen one is kept too. Counting the frozen one
+        // would release unit 9 and make a new spare on the next tidy.
+        assert_eq!(keep_spares(&spares, true, 1, 3, &[]), vec![true, true]);
+        // Warm, room for one spare: the frozen one leaves it to unit 9.
+        assert_eq!(keep_spares(&spares, true, 1, 1, &[]), vec![true, true]);
+        // The pool is not full with only the frozen spare in it.
+        assert_eq!(retire_instead(&spares[..1], 1, Some(3)), None);
+        let full = [spares[0], spares[1]];
+        assert_eq!(retire_instead(&full, 1, Some(3)), Some(1));
     }
 }
