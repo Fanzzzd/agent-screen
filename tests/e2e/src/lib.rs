@@ -1602,28 +1602,97 @@ pub fn stop_debug_app() {
     stop_app(&debug_app());
 }
 
+/// How long the test app waits before it counts the user idle and tidies
+/// with Spares. Never, unless a script asks: a Spare made mid-script moves
+/// displays under it.
+const DEFAULT_IDLE_SECS: &str = "1000000";
+
+/// The AGENTSCREEN_IDLE_SECS a script's env asks for, else the default.
+fn idle_secs_of(env: &[(&str, &str)]) -> String {
+    env.iter()
+        .find(|(k, _)| *k == "AGENTSCREEN_IDLE_SECS")
+        .map_or(DEFAULT_IDLE_SECS, |(_, v)| v)
+        .to_string()
+}
+
+/// `env` with AGENTSCREEN_IDLE_SECS set.
+fn with_idle_secs(env: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut all: Vec<(String, String)> = env
+        .iter()
+        .filter(|(k, _)| *k != "AGENTSCREEN_IDLE_SECS")
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    all.push(("AGENTSCREEN_IDLE_SECS".into(), idle_secs_of(env)));
+    all
+}
+
+/// Where `start_test_app` notes the env it started the instance with.
+fn env_marker() -> PathBuf {
+    let mut p = socket_path().into_os_string();
+    p.push(".env");
+    PathBuf::from(p)
+}
+
+/// The marker for the app process `pid` started with `env`: the pid and
+/// the env as the process gets it (the last value of a key wins, as with
+/// `Command::envs`), as JSON so no value can pass for another.
+fn env_note(pid: u32, env: &[(String, String)]) -> String {
+    let env: std::collections::BTreeMap<&str, &str> =
+        env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    json!({ "pid": pid, "env": env }).to_string()
+}
+
+/// Whether the running test app is the one the marker names, started with
+/// `env`.
+fn started_with(env: &[(String, String)]) -> bool {
+    let Some(pid) = debug_pid() else {
+        return false;
+    };
+    std::fs::read_to_string(env_marker()).is_ok_and(|note| note == env_note(pid, env))
+}
+
 /// The debug app as a second instance beside the user's Agent Screen, which
 /// keeps running with its displays. Needs AGENTSCREEN_INSTANCE. Agent-side
 /// tests run this way at any time: their input goes to app processes, not
 /// to the user's pointer and keyboard.
+///
+/// The app starts with AGENTSCREEN_IDLE_SECS=1000000 unless `env` sets it,
+/// so the idle tidy never moves displays mid-script. A running instance is
+/// kept only when the marker beside its socket shows it started with this
+/// very env, and is current and the process the marker names; otherwise it
+/// is restarted, and a quit that fails stops the script. The marker is
+/// written once the new instance listens, and removed before any stop or
+/// start.
 pub fn start_test_app(env: &[(&str, &str)]) -> Result<()> {
     if instance().is_none() {
         bail!("set AGENTSCREEN_INSTANCE to run beside the user's app");
     }
     bundle_debug()?;
+    let all = with_idle_secs(env);
     // An instance another checkout left, or this checkout's from before the
-    // build, would answer for code the script doesn't test. Scripts run one
-    // at a time under the shared lock, so none is using it.
-    if listening() && !current_instance() {
-        stop_test_app();
-    }
+    // build, would answer for code the script doesn't test. One started
+    // with another env would ignore the script's: the idle tidy's Spares
+    // would move displays mid-script, or never come for a script that tests
+    // them. Scripts run one at a time under the shared lock, so none is
+    // using it.
     if listening() {
-        return Ok(());
+        if current_instance() && started_with(&all) {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(env_marker());
+        stop_test_app();
+        if listening() {
+            bail!("the running test app didn't quit, so the script's build and env can't apply");
+        }
     }
-    spawn_debug(env)?;
+    let _ = std::fs::remove_file(env_marker());
+    let envs: Vec<(&str, &str)> = all.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    spawn_debug(&envs)?;
     if !wait_listening() {
         bail!("the test app didn't start");
     }
+    let pid = debug_pid().context("find the test app's pid")?;
+    std::fs::write(env_marker(), env_note(pid, &all)).context("note the test app's env")?;
     Ok(())
 }
 

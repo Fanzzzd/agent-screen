@@ -141,11 +141,23 @@ mod tests {
         let flight: &'static InFlight<u32> = Box::leak(Box::new(InFlight::new()));
         let runs: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
         let short = Duration::from_millis(20);
+        // An install that answers only when the test lets it, so a slow
+        // machine can't make it answer before the callers give up.
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let slow = move |report: Report<u32>| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let _ = gate.recv();
+                report.made(Some(7));
+            });
+            true
+        };
         // The caller gives up before the install answers.
-        assert_eq!(flight.get(short, installer(runs, 150, Some(7))), None);
+        assert_eq!(flight.get(short, slow), None);
         // A caller meanwhile starts no second install.
         assert_eq!(flight.get(short, installer(runs, 0, Some(8))), None);
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+        release.send(()).unwrap();
         // The late tap goes to the next caller, made once.
         let long = Duration::from_secs(2);
         assert_eq!(flight.get(long, installer(runs, 0, Some(9))), Some(7));

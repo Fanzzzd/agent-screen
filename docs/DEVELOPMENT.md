@@ -176,6 +176,8 @@ fixture is included or run until that pre-show containment is available.
 
 The frame-placement regression injects the actual AX writer callback to check reserved-strip constraints without touching a window. The scroll regression constructs synthetic CGEvents through the production constructor and reads their fields. It does not post them or inspect a browser. These tests do not verify Dia's real zoom, focus or virtualized-list behavior.
 
+`start_test_app` starts the test app with `AGENTSCREEN_IDLE_SECS=1000000`, so the idle tidy never makes a Spare that moves displays mid-script. A script that tests the tidy passes its own value (`sparewindow`, `warmspare`); a running instance started with another value is restarted.
+
 ```sh
 cargo test                    # unit and isolated integration tests
 cargo test -p agent-screen-mcp --test diagnostics # CLI/MCP over an isolated endpoint; no app, display or input
