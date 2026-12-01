@@ -15,15 +15,24 @@
 //!   it. ChildWindow opens "Child 1" 2 s later, on the main screen: inside
 //!   ADR 0007's 3 s, with only the agent acting, it is the agent's and
 //!   comes to the display. Placed, it goes in front of "Main".
-//! - Another session asks for a display 2.5 s after that click, once the
+//! - Another session asks for a display 2.3 s after that click, as the
 //!   child shows. Making it changes the displays and keeps Agent Screen's
 //!   main thread busy through the end of the 3 s: the child still comes to
 //!   the display.
+//! - That the main thread was that late is checked, not assumed, since a
+//!   run where it was free proves nothing. The app's log says when each
+//!   look after the click came and what it found: no look inside the 3 s
+//!   found the child, so none took it before the displays changed, and
+//!   the look that took it came after them. And a request sent before
+//!   2.9 s after the click, when Agent Screen used to read the window ids
+//!   from the main thread for the last time, was answered only after the
+//!   3 s: that reading would have counted for nothing.
 //!
 //! Every move goes through the control methods agents use (`placeWindow`,
-//! `click`, `settle`, `createDisplay`), no debug hook. The app never counts
-//! you idle here (AGENTSCREEN_IDLE_SECS), so the idle tidy makes no spare
-//! and the other session's display is the only display change.
+//! `click`, `settle`, `createDisplay`), no debug hook; `debugStreams` only
+//! times the main thread. The app never counts you idle here
+//! (AGENTSCREEN_IDLE_SECS), so the idle tidy makes no spare and the other
+//! session's display is the only display change.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e placefront
 //!
@@ -31,12 +40,13 @@
 //! ChildWindow's child shows on your main screen for up to 3 s. No real
 //! pointer or keyboard input.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
     Control, allow_on_your_screen, check, child_window_app, instance, json, kill_ours, login_app,
-    open_user_stage, our_binary, probe, run, sleep_ms, start_test_app, stop_test_app,
+    open_user_stage, our_binary, out, probe, run, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -44,16 +54,29 @@ use serde_json::Value;
 const KEY: &str = "placefront";
 /// The session whose new display changes the displays after the click.
 const OTHER: &str = "placefront-other";
-/// How long after the click the other session asks for its display: after
-/// the child shows, 2 s in, and early enough that making the display keeps
-/// the app busy as the click's 3 s end.
-const CHANGE_AFTER: Duration = Duration::from_millis(2500);
+/// How long after the click the other session asks for its display. The
+/// app's main thread then goes busy 0.1 to 0.4 s later, for 0.8 to 1.5 s:
+/// asked 2.3 s in, it is busy from before 2.9 s until after the 3 s.
+/// Asked 2.5 s in, it was once still free at 2.9 s.
+const CHANGE_AFTER: Duration = Duration::from_millis(2300);
+/// ADR 0007's 3 s after an action, and when in them Agent Screen used to
+/// read the window ids for the last time, from the main thread.
+const ACTION_WINDOW: Duration = Duration::from_millis(3000);
+const OLD_READING: Duration = Duration::from_millis(2900);
+
+/// The test app's own log, where each look that finds a new window says
+/// when it came. E2E_LOG names another file for it.
+fn app_log() -> PathBuf {
+    std::env::var_os("E2E_LOG").map_or_else(|| out().join("placefront-app.log"), PathBuf::from)
+}
 
 fn main() -> ExitCode {
     if instance().as_deref() != Some("e2e") {
         eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
+    // SAFETY: set before any thread starts.
+    unsafe { std::env::set_var("E2E_LOG", app_log()) };
     run(|| {
         allow_on_your_screen(
             "ChildWindow",
@@ -208,6 +231,63 @@ fn change_displays(clicked: Instant) -> std::thread::JoinHandle<Result<Change>> 
     })
 }
 
+/// The app's main thread from before the displays change until after the
+/// click's 3 s: when each request to it was sent and answered, from the
+/// click. `debugStreams` only reads what the main thread holds, so its
+/// answer takes as long as that thread is busy.
+fn time_main_thread(
+    clicked: Instant,
+) -> std::thread::JoinHandle<Result<Vec<(Duration, Duration)>>> {
+    std::thread::spawn(move || {
+        let control = Control::connect()?;
+        std::thread::sleep(
+            (CHANGE_AFTER - Duration::from_millis(200)).saturating_sub(clicked.elapsed()),
+        );
+        let mut turns = Vec::new();
+        while clicked.elapsed() < ACTION_WINDOW + Duration::from_millis(300) {
+            let sent = clicked.elapsed();
+            control.call("debugStreams", json!({}))?;
+            turns.push((sent, clicked.elapsed()));
+            sleep_ms(20);
+        }
+        Ok(turns)
+    })
+}
+
+/// A look after an action on a display that found new windows, as the
+/// app's log tells it: how long after the action it came, the new windows
+/// on screen, and those seen within the action's 3 s.
+struct Look {
+    after: Duration,
+    new: Vec<u64>,
+    in_time: Vec<u64>,
+}
+
+/// The looks on display `id` in the app's log.
+fn looks(log: &str, id: u64) -> Vec<Look> {
+    let ids = |list: &str| -> Vec<u64> {
+        let inside = list.split_once('[').map_or("", |(_, rest)| rest);
+        let inside = inside.split_once(']').map_or(inside, |(ids, _)| ids);
+        inside
+            .split(',')
+            .filter_map(|n| n.trim().parse().ok())
+            .collect()
+    };
+    let mark = format!("late window: display {id} looked ");
+    log.lines()
+        .filter_map(|l| l.split_once(mark.as_str()))
+        .filter_map(|(_, rest)| {
+            let (ms, rest) = rest.split_once(" ms after its action: new on screen ")?;
+            let (new, in_time) = rest.split_once(", seen within ")?;
+            Some(Look {
+                after: Duration::from_millis(ms.parse().ok()?),
+                new: ids(new),
+                in_time: ids(in_time),
+            })
+        })
+        .collect()
+}
+
 /// A handed-over app's window opens a child window 2 s after the agent's
 /// click, and the displays change before the click's 3 s end: it comes to
 /// the display, and placed, it is in front.
@@ -254,10 +334,13 @@ fn child_on(control: &Control, id: u64, stage_id: u64, front: &str) -> Result<()
     );
     let clicked = Instant::now();
     let change = change_displays(clicked);
+    let turns = time_main_thread(clicked);
     control.call(
         "click",
         json!({ "sessionKey": KEY, "displayId": id, "x": x, "y": y }),
     )?;
+    // The app's action began between the request and its answer.
+    let answered = clicked.elapsed();
     // As computer does after a click: wait for the display to settle and
     // hear of strays.
     let settled = control.call(
@@ -276,12 +359,86 @@ fn child_on(control: &Control, id: u64, stage_id: u64, front: &str) -> Result<()
         sleep_ms(250);
     }
     sleep_ms(800);
-    let result = child_shown(control, id, pid, front, &settled, &change);
+    let turns = turns
+        .join()
+        .map_err(|_| anyhow::anyhow!("the thread timing the main thread panicked"))?
+        .context("timing the app's main thread")?;
+    let late = Late { answered, turns };
+    let result = child_shown(control, id, pid, front, &settled, &change, &late);
     let _ = control.call(
         "endDisplay",
         json!({ "sessionKey": OTHER, "displayId": change.id }),
     );
     result
+}
+
+/// What says the main thread was late for the click's 3 s.
+struct Late {
+    /// From the click's request to its answer: the action began between.
+    answered: Duration,
+    /// When each request to the main thread was sent and answered.
+    turns: Vec<(Duration, Duration)>,
+}
+
+/// The run is the case this script is for: main-thread code alone would
+/// have left the child on the user's screen.
+fn late_for_the_3_s(id: u64, child_id: u64, late: &Late) {
+    let log = String::from_utf8_lossy(&std::fs::read(app_log()).unwrap_or_default()).to_string();
+    let with_child: Vec<Look> = looks(&log, id)
+        .into_iter()
+        .filter(|l| l.new.contains(&child_id))
+        .collect();
+    let told: Vec<String> = with_child
+        .iter()
+        .map(|l| {
+            format!(
+                "{} ms{}",
+                l.after.as_millis(),
+                if l.in_time.contains(&child_id) {
+                    ", seen in time"
+                } else {
+                    ""
+                }
+            )
+        })
+        .collect();
+    check(
+        "no look inside the click's 3 s found the child: the one that took it came after them, and knew it had shown in time",
+        with_child
+            .first()
+            .is_some_and(|l| l.in_time.contains(&child_id))
+            && with_child.iter().all(|l| l.after > ACTION_WINDOW),
+        format!(
+            "looks that found window {child_id}: {told:?}, in {}",
+            app_log().display()
+        ),
+    );
+    // The action began by `answered`, so its old reading was due by
+    // `answered` + 2.9 s and its 3 s ended by `answered` + 3 s.
+    let stall = late
+        .turns
+        .iter()
+        .filter(|(sent, _)| *sent < OLD_READING)
+        .max_by_key(|(_, answered)| *answered);
+    check(
+        "the main thread was busy from before 2.9 s after the click until after its 3 s, so one reading made from it then would have come too late",
+        stall.is_some_and(|(_, answered)| *answered > late.answered + ACTION_WINDOW),
+        format!(
+            "{}; the click was answered in {} ms; {} requests",
+            stall.map_or(
+                "no request sent before 2.9 s".to_string(),
+                |(sent, answered)| {
+                    format!(
+                        "a request sent {} ms after the click was answered at {} ms",
+                        sent.as_millis(),
+                        answered.as_millis()
+                    )
+                }
+            ),
+            late.answered.as_millis(),
+            late.turns.len()
+        ),
+    );
 }
 
 fn child_shown(
@@ -291,6 +448,7 @@ fn child_shown(
     front: &str,
     settled: &Value,
     change: &Change,
+    late: &Late,
 ) -> Result<()> {
     ensure!(
         change.asked < Duration::from_millis(2900),
@@ -315,6 +473,7 @@ fn child_shown(
         return Ok(());
     };
     let child_id = child["windowId"].as_u64().context("child's id")?;
+    late_for_the_3_s(id, child_id, late);
     // Behind Main, as an app may put it, then placed over it.
     let main = titled(control, Some(KEY), id, "Main").context("Main left the display")?;
     let placed = control.call(
