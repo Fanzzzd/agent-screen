@@ -1602,10 +1602,49 @@ pub fn stop_debug_app() {
     stop_app(&debug_app());
 }
 
+/// How long the test app waits before it counts the user idle and tidies
+/// with Spares. Never, unless a script asks: a Spare made mid-script moves
+/// displays under it.
+const DEFAULT_IDLE_SECS: &str = "1000000";
+
+/// The AGENTSCREEN_IDLE_SECS a script's env asks for, else the default.
+fn idle_secs_of(env: &[(&str, &str)]) -> String {
+    env.iter()
+        .find(|(k, _)| *k == "AGENTSCREEN_IDLE_SECS")
+        .map_or(DEFAULT_IDLE_SECS, |(_, v)| v)
+        .to_string()
+}
+
+/// `env` with AGENTSCREEN_IDLE_SECS set.
+fn with_idle_secs(env: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut all: Vec<(String, String)> = env
+        .iter()
+        .filter(|(k, _)| *k != "AGENTSCREEN_IDLE_SECS")
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    all.push(("AGENTSCREEN_IDLE_SECS".into(), idle_secs_of(env)));
+    all
+}
+
+/// Where `start_test_app` notes the idle value it started the instance with.
+fn idle_marker() -> PathBuf {
+    let mut p = socket_path().into_os_string();
+    p.push(".idle");
+    PathBuf::from(p)
+}
+
+fn started_idle_secs() -> Option<String> {
+    std::fs::read_to_string(idle_marker()).ok()
+}
+
 /// The debug app as a second instance beside the user's Agent Screen, which
 /// keeps running with its displays. Needs AGENTSCREEN_INSTANCE. Agent-side
 /// tests run this way at any time: their input goes to app processes, not
 /// to the user's pointer and keyboard.
+///
+/// The app starts with AGENTSCREEN_IDLE_SECS=1000000 unless `env` sets it,
+/// so the idle tidy never moves displays mid-script. A running instance
+/// started with another value is restarted, so each script's value applies.
 pub fn start_test_app(env: &[(&str, &str)]) -> Result<()> {
     if instance().is_none() {
         bail!("set AGENTSCREEN_INSTANCE to run beside the user's app");
@@ -1617,10 +1656,20 @@ pub fn start_test_app(env: &[(&str, &str)]) -> Result<()> {
     if listening() && !current_instance() {
         stop_test_app();
     }
+    let idle = idle_secs_of(env);
+    // A running instance with another idle value would ignore the script's
+    // env, so the idle tidy's Spares would move displays mid-script (or
+    // never come, for a script that tests them).
+    if listening() && started_idle_secs().as_deref() != Some(idle.as_str()) {
+        stop_test_app();
+    }
     if listening() {
         return Ok(());
     }
-    spawn_debug(env)?;
+    let all = with_idle_secs(env);
+    let all: Vec<(&str, &str)> = all.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    spawn_debug(&all)?;
+    let _ = std::fs::write(idle_marker(), &idle);
     if !wait_listening() {
         bail!("the test app didn't start");
     }
