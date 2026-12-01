@@ -9363,8 +9363,8 @@ pub(super) fn display(
     })
 }
 
-/// A display the Agent Session may send input to right now.
-async fn input_display(
+/// A live display the user isn't operating.
+fn acting_display(
     core: &Entity<Core>,
     p: &Args<'_>,
     cx: &mut AsyncApp,
@@ -9375,12 +9375,36 @@ async fn input_display(
             "the user is operating display {id}. Call wait_for_control to wait until they hand it back."
         )));
     }
+    Ok(id)
+}
+
+/// A display the Agent Session may send input to right now.
+async fn input_display(
+    core: &Entity<Core>,
+    p: &Args<'_>,
+    cx: &mut AsyncApp,
+) -> Result<DisplayId, ControlError> {
+    let id = acting_display(core, p, cx)?;
+    let session = core.read_with(cx, |c, _| {
+        c.displays
+            .get(id)
+            .and_then(|d| d.session().map(str::to_owned))
+    });
     // Remember the windows before the action, so the settle after it can
     // tell which windows the action opened.
     let before = cx
         .background_executor()
         .spawn(async { cg::all_ids() })
         .await;
+    // The display may have ended during that read, and its id may be
+    // another session's by now, as a Spare reused under it: then nothing
+    // is sent, and no action is kept for a display that has none.
+    acting_display(core, p, cx)?;
+    if !core.read_with(cx, |c, _| c.displays.in_use_by(id, session.as_deref())) {
+        return Err(ControlError::not_found(format!(
+            "display {id} belongs to another session; call create_display to get yours"
+        )));
+    }
     // The action starts here, and so do the readings of what it opens:
     // the settle after it may wait out its whole 3 s (`LateScan`).
     let acted = Instant::now();
@@ -9542,9 +9566,21 @@ async fn pipe_drag(
 thread_local! {
     static GRAB: std::cell::RefCell<std::collections::HashMap<DisplayId, Grab>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
-    /// Each display's latest agent action.
+    /// Each display's latest agent action, while the display is in use
+    /// (`forget_display`).
     static BEFORE: std::cell::RefCell<std::collections::HashMap<DisplayId, Acted>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Display `id` ended, or closed: its latest action goes with it, which
+/// stops that action's readings and looks, and so does a title bar the
+/// agent held there. A display that closed empty stays connected as a
+/// Spare, and the next session's display of its size has its id: it takes
+/// over neither, so it adopts no window the earlier session's action
+/// opened and drags none of its windows.
+pub fn forget_display(id: DisplayId) {
+    BEFORE.with(|b| b.borrow_mut().remove(&id));
+    GRAB.with(|g| g.borrow_mut().remove(&id));
 }
 
 /// What an action's readings off the main thread have seen, shared with

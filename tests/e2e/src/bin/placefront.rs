@@ -83,6 +83,9 @@ fn main() -> ExitCode {
             4000,
             "its child window opens on the main screen, as an app that centers a new window does, before Agent Screen brings it to the display",
         );
+        // A fresh instance: one left running would be used as it is, with
+        // neither this log nor this idle time.
+        stop_test_app();
         start_test_app(&[
             ("AGENTSCREEN_LANG", "en"),
             ("AGENTSCREEN_IDLE_SECS", "1000000"),

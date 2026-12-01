@@ -924,6 +924,16 @@ impl<H> Displays<H> {
         self.list.iter_mut().find(|d| d.id == id)
     }
 
+    /// Whether display `id` is still in the use a call found it in, when
+    /// `session` used it: live, and that Agent Session's. A call that
+    /// waited asks again before it acts for the display. An id outlives
+    /// its display: one that closed empty stays connected as a Spare, and
+    /// the next session's display of its size has its id.
+    pub fn in_use_by(&self, id: DisplayId, session: Option<&str>) -> bool {
+        self.get(id)
+            .is_some_and(|d| !d.is_ended() && d.session() == session)
+    }
+
     /// Why display `id` ended: a listed one's own reason, or the one kept
     /// after it was removed. `None` while it is live, or for an id this
     /// app never ended.
@@ -2673,6 +2683,35 @@ mod tests {
             rx.try_recv().unwrap().map(|w| w.resolution),
             Some(crate::request::Resolution::Withdrawn)
         );
+    }
+
+    #[test]
+    fn a_display_is_in_use_by_its_session_until_it_ends_and_not_under_a_reused_id() {
+        let mut d = displays();
+        assert!(d.in_use_by(7, Some("s")));
+        assert!(!d.in_use_by(7, Some("t")), "another session's call");
+        assert!(!d.in_use_by(7, None));
+        assert!(!d.in_use_by(8, Some("s")), "never there");
+        assert!(d.end(7, EndReason::Finished));
+        assert!(!d.in_use_by(7, Some("s")), "ended, a Review Display");
+        assert!(!d.in_use_by(7, None), "ended: no session uses it");
+        d.remove(7);
+        assert!(!d.in_use_by(7, Some("s")), "closed");
+        // It closed empty and stayed connected as a Spare: the next
+        // session's display has its id.
+        let next = Owner {
+            session_key: "t".into(),
+            client: "Codex".into(),
+            title: "Next".into(),
+            connection: 2,
+        };
+        d.add(7, "Agent Screen 1".into(), DEFAULT_SIZE, Some(next), ());
+        assert!(!d.in_use_by(7, Some("s")), "the earlier session's call");
+        assert!(d.in_use_by(7, Some("t")));
+        // A display the user made in Peek has no session.
+        d.add(9, "Agent Screen 2".into(), DEFAULT_SIZE, None, ());
+        assert!(d.in_use_by(9, None));
+        assert!(!d.in_use_by(9, Some("s")));
     }
 
     #[test]
