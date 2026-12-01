@@ -7953,8 +7953,16 @@ async fn settle_display(core: &Entity<Core>, id: DisplayId, size: (f64, f64), cx
     // Some apps resize after the display looked still: Calculator takes
     // over 300 ms to switch to Scientific. Look again a little later.
     let core = core.clone();
-    // The action this settle follows: its last look below is its own.
-    let action = BEFORE.with(|b| b.borrow().get(&id).map(|(_, scan)| scan.acted()));
+    // The action this settle follows: its last look below is its own, and
+    // so are the readings of the window ids until its 3 s end, which the
+    // first settle after the action starts.
+    let readings = BEFORE
+        .with(|b| {
+            let mut b = b.borrow_mut();
+            let (_, scan) = b.get_mut(&id)?;
+            scan.begin_readings(Instant::now()).then(|| scan.acted())
+        })
+        .map(|at| (at, read_windows(at, cx)));
     cx.spawn(async move |cx: &mut AsyncApp| {
         for wait in [400, 800] {
             cx.background_executor()
@@ -7968,22 +7976,28 @@ async fn settle_display(core: &Entity<Core>, id: DisplayId, size: (f64, f64), cx
         // A window the action opens up to ADR 0007's 3 s after it is the
         // agent's too, as an image viewer that loads first (#342): look
         // once more as that time ends.
-        // Only a window seen by that time may go: one more reading of
-        // the window ids just before it, then the look a moment after,
-        // once the window has had time to finish showing.
-        let Some(at) = action else { return };
-        let Some(left) =
-            (new_window::ACTION_WINDOW - Duration::from_millis(100)).checked_sub(at.elapsed())
-        else {
+        // Only a window seen by that time may go. The readings say which
+        // were: they ran off the main thread until that time, so a display
+        // change that keeps this thread busy, and makes the app show its
+        // window late, loses none (`LateScan`). Then the look a moment
+        // after, once the window has had time to finish showing.
+        let Some((at, readings)) = readings else {
             return;
         };
-        cx.background_executor().timer(left).await;
-        if !same_action(id, at) {
+        let readings = readings.await;
+        let ours = BEFORE.with(|b| {
+            let mut b = b.borrow_mut();
+            let Some((_, scan)) = b.get_mut(&id).filter(|(_, scan)| scan.acted() == at) else {
+                return false;
+            };
+            scan.absorb(&readings);
+            true
+        });
+        if !ours {
             return;
         }
-        observe_windows(id, at, cx).await;
         cx.background_executor()
-            .timer(Duration::from_millis(350))
+            .timer(Duration::from_millis(250))
             .await;
         // A later action has its own settle and its own last look.
         if same_action(id, at) {
@@ -9534,21 +9548,29 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// Note the windows on screen now in the scan of the action that started
-/// at `acted`, if it is still the display's latest: kept only by its
-/// deadline (`LateScan::observe`).
-async fn observe_windows(id: DisplayId, acted: Instant, cx: &mut AsyncApp) {
-    let shown = off(cx, cg::on_screen_ids).await;
-    // Read after the ids, so a window that showed past the deadline
-    // isn't taken as seen before it.
-    let read = Instant::now();
-    BEFORE.with(|b| {
-        if let Some((_, scan)) = b.borrow_mut().get_mut(&id)
-            && scan.acted() == acted
-        {
+/// Read the on-screen window ids until the deadline of the action that
+/// started at `acted`, when `LateScan::next_reading` says, and answer with
+/// what was seen by then. All off the main thread, the clock included: a
+/// reading is dated right after the ids are read, where they are read, so
+/// a busy main thread neither delays a reading nor dates it late.
+fn read_windows(acted: Instant, cx: &AsyncApp) -> gpui::Task<new_window::LateScan> {
+    let executor = cx.background_executor().clone();
+    cx.background_executor().spawn(async move {
+        let mut scan = new_window::LateScan::new(acted);
+        loop {
+            let shown = cg::on_screen_ids();
+            // Read after the ids, so a window that showed past the
+            // deadline isn't taken as seen before it.
+            let read = Instant::now();
             scan.observe(read, shown);
+            let Some(next) = scan.next_reading(read) else {
+                return scan;
+            };
+            executor
+                .timer(next.saturating_duration_since(Instant::now()))
+                .await;
         }
-    });
+    })
 }
 
 /// Whether the latest agent action on display `id` is still the one that
@@ -9589,6 +9611,16 @@ async fn adopt_opened(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) {
     }) else {
         return;
     };
+    if log::log_enabled!(log::Level::Debug) {
+        let mut new: Vec<u32> = shown.difference(&before).copied().collect();
+        new.sort_unstable();
+        let in_time: Vec<u32> = new.iter().copied().filter(|w| scan.may_adopt(*w)).collect();
+        log::debug!(
+            "late window: display {id} looked {} ms after its action: new on screen {new:?}, seen within {} ms {in_time:?}",
+            read.duration_since(acted).as_millis(),
+            new_window::ACTION_WINDOW.as_millis()
+        );
+    }
     let agent_areas: Vec<Rect> = core.read_with(cx, |c, _| {
         c.displays
             .list

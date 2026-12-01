@@ -390,14 +390,33 @@ pub fn adopts(acted: Instant, look: Instant, presses: &[Instant]) -> bool {
     !presses.iter().any(|&at| at >= from)
 }
 
+/// How often an action's window ids are read between its looks, until
+/// the last `LAST_STRETCH` before its deadline.
+pub const READ_EVERY: Duration = Duration::from_millis(100);
+
+/// The end of an action's `ACTION_WINDOW`, where its window ids are read
+/// every `LAST_READ_EVERY`: a window that shows just inside the 3 s is
+/// read in time, and one that shows just past them never is.
+pub const LAST_STRETCH: Duration = Duration::from_millis(100);
+
+/// How often the window ids are read in the `LAST_STRETCH`.
+pub const LAST_READ_EVERY: Duration = Duration::from_millis(10);
+
 /// One agent action's looks for the windows it opened (#342). Only a
 /// window seen by `ACTION_WINDOW` after the action may be adopted: one
 /// that first shows later may be the user's, whatever opened it. The
 /// action's start names it: a newer action on the display supersedes it.
+///
+/// The looks run on the main thread, which a display change keeps busy
+/// for up to a second, and an app shows its window late then too. So the
+/// window ids are also read off the main thread through the whole
+/// `ACTION_WINDOW` (`next_reading`), each reading dated where it is read:
+/// a look that comes late still knows what showed in time.
 #[derive(Clone, Debug)]
 pub struct LateScan {
     acted: Instant,
     seen: HashSet<u32>,
+    reading: bool,
 }
 
 impl LateScan {
@@ -405,6 +424,7 @@ impl LateScan {
         Self {
             acted,
             seen: HashSet::new(),
+            reading: false,
         }
     }
 
@@ -413,10 +433,48 @@ impl LateScan {
         self.acted
     }
 
-    /// The window ids a look read at `at`: kept only by the deadline.
+    /// The last instant a window may first be seen at and still be the
+    /// action's.
+    pub fn deadline(&self) -> Instant {
+        self.acted + ACTION_WINDOW
+    }
+
+    /// The window ids read at `at`: kept only by the deadline. `at` is
+    /// taken on the thread that read the ids, right after them, so a busy
+    /// main thread can't date a reading later than it was.
     pub fn observe(&mut self, at: Instant, ids: impl IntoIterator<Item = u32>) {
-        if at <= self.acted + ACTION_WINDOW {
+        if at <= self.deadline() {
             self.seen.extend(ids);
+        }
+    }
+
+    /// Start the action's readings off the main thread at `now`: true the
+    /// first time. False once they run, as when the agent settles twice
+    /// after one action, and past the deadline, when no reading counts.
+    pub fn begin_readings(&mut self, now: Instant) -> bool {
+        now <= self.deadline() && !std::mem::replace(&mut self.reading, true)
+    }
+
+    /// When to read the window ids again after a reading that ended at
+    /// `now`: every `READ_EVERY`, and every `LAST_READ_EVERY` in the
+    /// `LAST_STRETCH`. None once the next reading would come past the
+    /// deadline, where it would be dropped.
+    pub fn next_reading(&self, now: Instant) -> Option<Instant> {
+        let deadline = self.deadline();
+        let stretch = deadline.checked_sub(LAST_STRETCH).unwrap_or(self.acted);
+        let next = if now >= stretch {
+            now + LAST_READ_EVERY
+        } else {
+            (now + READ_EVERY).min(stretch)
+        };
+        (next <= deadline).then_some(next)
+    }
+
+    /// Take in what the same action's readings off the main thread saw by
+    /// the deadline. Another action's readings add nothing.
+    pub fn absorb(&mut self, readings: &LateScan) {
+        if readings.acted == self.acted {
+            self.seen.extend(&readings.seen);
         }
     }
 
@@ -482,6 +540,113 @@ mod tests {
         assert!(scan.may_adopt(5) && scan.may_adopt(6));
         assert!(!scan.may_adopt(7));
         assert!(!LateScan::new(acted).may_adopt(5));
+    }
+
+    /// The readings of an action that settled `from` ms after it, with
+    /// `shown` saying which ids are on screen at each: when each was made.
+    fn read_through(
+        scan: &mut LateScan,
+        from: u64,
+        shown: impl Fn(Duration) -> Vec<u32>,
+    ) -> Vec<Duration> {
+        let acted = scan.acted();
+        let mut at = acted + Duration::from_millis(from);
+        let mut made = Vec::new();
+        loop {
+            scan.observe(at, shown(at - acted));
+            made.push(at - acted);
+            match scan.next_reading(at) {
+                Some(next) => at = next,
+                None => return made,
+            }
+        }
+    }
+
+    #[test]
+    fn the_ids_are_read_through_the_action_window_and_closely_as_it_ends() {
+        let mut scan = LateScan::new(Instant::now());
+        let made = read_through(&mut scan, 620, |_| vec![]);
+        let ms: Vec<u128> = made.iter().map(Duration::as_millis).collect();
+        assert_eq!(ms[..3], [620, 720, 820]);
+        // Never more than READ_EVERY apart, so a stall can lose only the
+        // readings that fall inside it.
+        assert!(made.windows(2).all(|w| w[1] - w[0] <= READ_EVERY));
+        // The last stretch starts on time and is read every 10 ms, up to
+        // the deadline itself and never past it.
+        let last: Vec<u128> = ms.iter().copied().filter(|&t| t >= 2900).collect();
+        assert_eq!(last, (0..=10).map(|i| 2900 + 10 * i).collect::<Vec<u128>>());
+        assert_eq!(scan.next_reading(scan.deadline()), None);
+        assert_eq!(
+            scan.next_reading(scan.deadline() + Duration::from_millis(400)),
+            None,
+            "a reading that returned late, as while WindowServer changes the displays, is the last"
+        );
+    }
+
+    #[test]
+    fn a_window_shown_late_in_the_3_s_is_the_agents_and_one_after_them_is_not() {
+        // A display change made the app show its child 2.95 s after the
+        // click instead of 2 s: the one reading at 2.9 s missed it.
+        let on_screen = |shows: u64| {
+            move |at: Duration| {
+                if at >= Duration::from_millis(shows) {
+                    vec![5, 9]
+                } else {
+                    vec![5]
+                }
+            }
+        };
+        let mut scan = LateScan::new(Instant::now());
+        read_through(&mut scan, 620, on_screen(2950));
+        assert!(scan.may_adopt(9));
+        let mut scan = LateScan::new(Instant::now());
+        read_through(&mut scan, 620, on_screen(2995));
+        assert!(scan.may_adopt(9));
+        // ADR 0007's 3 s stay 3 s: a window first shown past them is
+        // refused, though the look at 3.25 s finds it.
+        let mut scan = LateScan::new(Instant::now());
+        read_through(&mut scan, 620, on_screen(3005));
+        scan.observe(scan.acted() + Duration::from_millis(3250), [5, 9]);
+        assert!(!scan.may_adopt(9));
+    }
+
+    #[test]
+    fn a_look_delayed_past_the_deadline_still_knows_what_showed_in_time() {
+        let acted = Instant::now();
+        let at = |ms: u64| acted + Duration::from_millis(ms);
+        let mut scan = LateScan::new(acted);
+        scan.observe(at(1900), [5]);
+        // The child showed at 2.1 s. Another session's new display kept
+        // the main thread busy from 2.5 s to 3.3 s, so its next look read
+        // the ids only then: too late to count.
+        scan.observe(at(3300), [5, 9]);
+        assert!(!scan.may_adopt(9));
+        // The readings off the main thread saw it at 2.2 s, and a window
+        // that showed during the stall at 3.1 s only after the deadline.
+        let mut readings = LateScan::new(acted);
+        readings.observe(at(2200), [5, 9]);
+        readings.observe(at(3100), [5, 9, 12]);
+        scan.absorb(&readings);
+        assert!(scan.may_adopt(9));
+        assert!(!scan.may_adopt(12));
+    }
+
+    #[test]
+    fn readings_start_once_per_action_and_count_for_their_own_action_only() {
+        let acted = Instant::now();
+        let at = |ms: u64| acted + Duration::from_millis(ms);
+        let mut scan = LateScan::new(acted);
+        assert!(scan.begin_readings(at(600)));
+        // The agent settled again after the same action.
+        assert!(!scan.begin_readings(at(1400)));
+        // A settle that comes after the 3 s, as a screenshot much later:
+        // nothing read now could count.
+        assert!(!LateScan::new(acted).begin_readings(at(3200)));
+        // Readings of the action before, still running as this one began.
+        let mut older = LateScan::new(acted - Duration::from_millis(800));
+        older.observe(acted + Duration::from_millis(100), [9]);
+        scan.absorb(&older);
+        assert!(!scan.may_adopt(9));
     }
 
     #[test]

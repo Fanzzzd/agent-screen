@@ -15,16 +15,24 @@
 //!   it. ChildWindow opens "Child 1" 2 s later, on the main screen: inside
 //!   ADR 0007's 3 s, with only the agent acting, it is the agent's and
 //!   comes to the display. Placed, it goes in front of "Main".
+//! - Another session asks for a display 2.5 s after that click, once the
+//!   child shows. Making it changes the displays and keeps Agent Screen's
+//!   main thread busy through the end of the 3 s: the child still comes to
+//!   the display.
 //!
 //! Every move goes through the control methods agents use (`placeWindow`,
-//! `click`, `settle`), no debug hook.
+//! `click`, `settle`, `createDisplay`), no debug hook. The app never counts
+//! you idle here (AGENTSCREEN_IDLE_SECS), so the idle tidy makes no spare
+//! and the other session's display is the only display change.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e placefront
 //!
-//! Makes 2 displays: the agent's and the stage. ChildWindow's child shows on
-//! your main screen for up to 3 s. No real pointer or keyboard input.
+//! Makes 3 displays: the agent's, the stage and the other session's.
+//! ChildWindow's child shows on your main screen for up to 3 s. No real
+//! pointer or keyboard input.
 
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
     Control, allow_on_your_screen, check, child_window_app, instance, json, kill_ours, login_app,
@@ -34,6 +42,12 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 const KEY: &str = "placefront";
+/// The session whose new display changes the displays after the click.
+const OTHER: &str = "placefront-other";
+/// How long after the click the other session asks for its display: after
+/// the child shows, 2 s in, and early enough that making the display keeps
+/// the app busy as the click's 3 s end.
+const CHANGE_AFTER: Duration = Duration::from_millis(2500);
 
 fn main() -> ExitCode {
     if instance().as_deref() != Some("e2e") {
@@ -46,7 +60,10 @@ fn main() -> ExitCode {
             4000,
             "its child window opens on the main screen, as an app that centers a new window does, before Agent Screen brings it to the display",
         );
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+        start_test_app(&[
+            ("AGENTSCREEN_LANG", "en"),
+            ("AGENTSCREEN_IDLE_SECS", "1000000"),
+        ])?;
         let result = test();
         kill_ours(our_binary("Login"));
         kill_ours(our_binary("ChildWindow"));
@@ -161,8 +178,39 @@ fn stacking(control: &Control, id: u64, front: &str) -> Result<()> {
     Ok(())
 }
 
+/// The other session's display, made while the click's 3 s run.
+struct Change {
+    /// Kept open, so the display stays the session's until the script ends.
+    _control: Control,
+    id: u64,
+    /// From the click to the request for the display, and to its answer.
+    asked: Duration,
+    made: Duration,
+}
+
+/// Have another session ask for a display `CHANGE_AFTER` after the click.
+fn change_displays(clicked: Instant) -> std::thread::JoinHandle<Result<Change>> {
+    std::thread::spawn(move || {
+        let control = Control::connect()?;
+        std::thread::sleep(CHANGE_AFTER.saturating_sub(clicked.elapsed()));
+        let asked = clicked.elapsed();
+        let made = control.call(
+            "createDisplay",
+            json!({ "sessionKey": OTHER, "title": "Place front, another session",
+                    "width": 1280, "height": 800 }),
+        )?;
+        Ok(Change {
+            id: made["displayId"].as_u64().context("the other displayId")?,
+            asked,
+            made: clicked.elapsed(),
+            _control: control,
+        })
+    })
+}
+
 /// A handed-over app's window opens a child window 2 s after the agent's
-/// click: it comes to the display, and placed, it is in front.
+/// click, and the displays change before the click's 3 s end: it comes to
+/// the display, and placed, it is in front.
 fn child(control: &Control, id: u64, front: &str) -> Result<()> {
     let stage_id = open_user_stage(control)?;
     let result = child_on(control, id, stage_id, front);
@@ -204,6 +252,8 @@ fn child_on(control: &Control, id: u64, stage_id: u64, front: &str) -> Result<()
         f("x") + f("width") / 2.0,
         f("y") + 28.0 + (f("height") - 28.0) / 2.0,
     );
+    let clicked = Instant::now();
+    let change = change_displays(clicked);
     control.call(
         "click",
         json!({ "sessionKey": KEY, "displayId": id, "x": x, "y": y }),
@@ -214,15 +264,52 @@ fn child_on(control: &Control, id: u64, stage_id: u64, front: &str) -> Result<()
         "settle",
         json!({ "sessionKey": KEY, "displayId": id, "news": true }),
     )?;
-    sleep_ms(3500);
+    let change = change
+        .join()
+        .map_err(|_| anyhow::anyhow!("the other session's thread panicked"))?
+        .context("the other session's display")?;
+    // The last look comes as the click's 3 s end, or once the main thread
+    // is free again after the display change, and then the window moves.
+    while titled(control, Some(KEY), id, "Child 1").is_none()
+        && clicked.elapsed() < Duration::from_secs(7)
+    {
+        sleep_ms(250);
+    }
+    sleep_ms(800);
+    let result = child_shown(control, id, pid, front, &settled, &change);
+    let _ = control.call(
+        "endDisplay",
+        json!({ "sessionKey": OTHER, "displayId": change.id }),
+    );
+    result
+}
+
+fn child_shown(
+    control: &Control,
+    id: u64,
+    pid: u64,
+    front: &str,
+    settled: &Value,
+    change: &Change,
+) -> Result<()> {
+    ensure!(
+        change.asked < Duration::from_millis(2900),
+        "setup: the other session asked for its display {} ms after the click, too late to change the displays inside its 3 s",
+        change.asked.as_millis()
+    );
     let child = titled(control, Some(KEY), id, "Child 1");
     let clicks = titled(control, Some(KEY), id, "Main")
         .and_then(|w| w["title"].as_str().map(str::to_string))
         .unwrap_or_default();
     check(
-        "the child window the agent's click opened 2 s later comes to the display",
+        "the child window the agent's click opened 2 s later comes to the display, though the displays changed before the click's 3 s ended",
         child.is_some(),
-        format!("{clicks:?}, child {child:?}, settle {settled}"),
+        format!(
+            "{clicks:?}, child {child:?}, settle {settled}; display {} asked for {} ms after the click, made by {} ms",
+            change.id,
+            change.asked.as_millis(),
+            change.made.as_millis()
+        ),
     );
     let Some(child) = child else {
         return Ok(());
