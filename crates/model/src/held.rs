@@ -399,16 +399,29 @@ impl<H> Displays<H> {
     }
 
     /// The window didn't reach display `to`: put the records back, unless
-    /// the user took the window back or it was placed again since.
+    /// the user took the window back or it was placed again since. A
+    /// regather may have marked the record as left on its own meanwhile
+    /// (`mark_left_on`): that is still the transfer's record, and the mark
+    /// is kept.
     pub fn undo_transfer(&mut self, transfer: Transfer) {
         let window = transfer.target.window_id;
         self.finish_transfer(&transfer);
         if let Some(d) = self.get_mut(transfer.to)
-            && d.records.get(&window) == Some(&transfer.record)
+            && let Some(left) = d
+                .records
+                .get(&window)
+                .filter(|r| {
+                    Record {
+                        left: transfer.record.left,
+                        ..(*r).clone()
+                    } == transfer.record
+                })
+                .map(|r| r.left)
             && !d.returned.contains(&window)
         {
             match transfer.before_to {
-                Some(record) => {
+                Some(mut record) => {
+                    record.left |= left;
                     d.records.insert(window, record);
                 }
                 None => d.forget(window),
@@ -878,6 +891,21 @@ mod tests {
         d.undo_transfer(moved);
         assert_eq!(d.get(7).unwrap().records.get(&1), Some(&before));
         assert!(d.get(7).unwrap().given.is_empty());
+        assert!(!d.get(8).unwrap().records.contains_key(&1));
+    }
+
+    #[test]
+    fn a_failed_move_marked_by_a_regather_still_puts_both_records_back() {
+        let mut d = two_sessions();
+        d.get_mut(7)
+            .unwrap()
+            .claim(wechat(1), Origin::Launched, None);
+        let before = d.get(7).unwrap().records[&1].clone();
+        let moved = d.transfer(7, 8, wechat(1), "WeChat").unwrap();
+        // A regather on display 8 marks the window while the move runs.
+        d.mark_left_on(8, 1, true);
+        d.undo_transfer(moved);
+        assert_eq!(d.get(7).unwrap().records.get(&1), Some(&before));
         assert!(!d.get(8).unwrap().records.contains_key(&1));
     }
 
