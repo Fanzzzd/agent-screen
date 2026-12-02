@@ -8200,19 +8200,37 @@ async fn launch_now(
             cx,
         );
     }
+    // Another session may have the app's window: name it, as the early
+    // stop does, instead of advising the user to quit the app.
+    let turns = if was_running {
+        held_turn(core, id, pid, cx).await
+    } else {
+        None
+    };
     // The URL waits for the new window, which never came: opening it now
     // would add a tab to whatever window the user has in front.
     if was_running && is_url {
-        return Err(ControlError::failed(format!(
-            "{name} opened no new window, so the URL was not opened. Ask the user to hand its window over with place_window, then call launch_app again with the same open. Or ask the user to quit {name}, then call launch_app again."
-        )));
+        let mut text = match &turns {
+            Some(turn) => format!(
+                "{name} opened no new window, so the URL was not opened. Another agent session has its window {}: call place_window with that window_id to ask for it, then call launch_app again with the same open. Don't ask the user to quit {name}.",
+                turn.w
+            ),
+            None => format!(
+                "{name} opened no new window, so the URL was not opened. Ask the user to hand its window over with place_window, then call launch_app again with the same open. Or ask the user to quit {name}, then call launch_app again."
+            ),
+        };
+        if let Some(turn) = turns {
+            text.push('\n');
+            text.push_str(&window_turn::line(&[turn]));
+        }
+        return Err(ControlError::failed(text));
     }
     Ok(Launched {
         window: None,
         was_running,
         pid: (!was_running).then_some(pid),
         shared: false,
-        turns: None,
+        turns,
         reason: Some(if !was_running {
             "still_starting"
         } else if asked_for_window {

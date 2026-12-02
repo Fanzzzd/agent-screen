@@ -2522,7 +2522,7 @@ fn launch_output(reply: &Value) -> Value {
     let mut out = launch_reason(reply);
     if let Some(turns) = reply
         .get("turns")
-        .filter(|t| out["window"].is_null() && t.is_array())
+        .filter(|t| out["window"].is_null() && t.as_array().is_some_and(|a| !a.is_empty()))
     {
         out["turns"] = turns.clone();
         out["note"] = json!(HELD_NOTE);
