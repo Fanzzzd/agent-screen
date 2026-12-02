@@ -164,7 +164,16 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTextViewDelegate {
     if away == "minimize" || away == "hide" {
       NSApp.hide(nil)
     }
-    window.makeKeyAndOrderFront(nil)
+    // FIELD_FRONT shows the first window as other apps do: "regardless"
+    // orders it front without making it key, as a sign-in app does
+    // (#358); "activate" brings the app to the front first.
+    switch env["FIELD_FRONT"] {
+    case "regardless": window.orderFrontRegardless()
+    case "activate":
+      NSApp.activate(ignoringOtherApps: true)
+      window.makeKeyAndOrderFront(nil)
+    default: window.makeKeyAndOrderFront(nil)
+    }
     if env["FIELD_SECOND"] == "1" {
       let second = NSWindow(contentRect: NSRect(x: -30000, y: -30000, width: 30, height: 30),
                             styleMask: [.borderless], backing: .buffered, defer: false)
