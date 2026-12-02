@@ -244,6 +244,10 @@ pub fn press_reaches(aim: u32, hit: Option<(u32, u32)>) -> bool {
     hit.is_some_and(|(target, host)| target == aim || host == aim)
 }
 
+/// Why a loan with the user's pointer pressed nothing: its click or drag
+/// was aimed at a pop-up that is no longer at its point (`press_reaches`).
+pub const AIM_GONE: &str = "the pop-up it was aimed at is no longer at its point";
+
 /// Whether text the agent typed went to an open menu rather than a field:
 /// a menu was open before the keys and still is. Type-ahead in a menu
 /// moves its highlight and chooses nothing.

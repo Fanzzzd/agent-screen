@@ -32,9 +32,16 @@ pub const OPENS_LOOK_MS: u64 = 20;
 pub const HELD_LOOK_MS: u64 = 200;
 
 /// How long a background click's pop-up is watched for, in ms, and how
-/// often to look.
+/// often to look for one to open. A look reads only which windows are on
+/// screen, so it can come more than once in a frame of the display: a
+/// pop-up on screen for a frame is seen, however soon its app closed it.
 pub const WATCH_MS: u64 = 600;
-pub const WATCH_LOOK_MS: u64 = 15;
+pub const WATCH_LOOK_MS: u64 = 5;
+
+/// How often to look once a pop-up is open, in ms: what is left to see is
+/// that it closes, and a window that left the screen stays gone, so a
+/// later look sees it as surely as an early one.
+pub const WATCH_OPEN_LOOK_MS: u64 = 25;
 
 /// A pop-up of the agent's app on its display, in global points.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -101,6 +108,40 @@ pub fn is_next_input(method: &str) -> bool {
         method,
         "click" | "mouseUp" | "drag" | "scroll" | "key" | "holdKey" | "type" | "elementAction"
     )
+}
+
+/// What came of an input the holding session sent to the held display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Input {
+    /// It went out, whole or in part: it chose in the pop-up, or went
+    /// elsewhere.
+    Sent,
+    /// Nothing went out: it was refused first, as a click whose target
+    /// changed, or it waits.
+    Nothing,
+}
+
+/// What a hold does once its session's next input is over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// It goes on, for the input the agent sends instead, until another of
+    /// its ends: the pop-up closes, the user touches, the cap.
+    Stays,
+    /// It is over: the grant ends and the user's front app comes back
+    /// before anything else runs.
+    Ends,
+}
+
+/// Whether a hold goes on after its session's next input on the display,
+/// which did not open a pop-up of its own (`after_click` holds for that
+/// one). An input that sent something ends it, whatever waits in the
+/// queue. One that sent nothing chose nothing: the pop-up is still what
+/// the agent acts on next.
+pub fn after_next_input(input: Input) -> Held {
+    match input {
+        Input::Sent => Held::Ends,
+        Input::Nothing => Held::Stays,
+    }
 }
 
 /// What a background click's reply adds about the app's pop-ups.
@@ -176,20 +217,34 @@ pub struct HoldEnd {
     pub open_before: bool,
     /// The pop-up's app was the front app then.
     pub front_before: bool,
-    /// Another app is in front after: the user's front app came back, as
-    /// macOS names it, not only as asked for.
-    pub front_left: bool,
+    /// The app the grant's end put back in front, when it did and macOS
+    /// confirmed it. None when the end only checked the front app, when
+    /// the restore failed or was not confirmed, and when the app to put
+    /// back is not known.
+    pub restored_to: Option<i32>,
+    /// The front app after that, as macOS names it. None when it names
+    /// none.
+    pub front_after: Option<i32>,
     /// The pop-up is still open after that.
     pub open_after: bool,
 }
 
-/// Whether a hold's end taught the same: the pop-up was open, with its app
-/// in front, until the front app changed to another, and gone after, with
-/// no input of the session's to close it. A grant whose end only checked
-/// the user's front app, or whose restore failed, changed no front app and
-/// teaches nothing: the pop-up closed for another reason.
-pub fn learned_from_hold(end: HoldEnd) -> bool {
-    !end.acted && end.open_before && end.front_before && end.front_left && !end.open_after
+/// Whether a hold's end taught that app `owner` shows its pop-ups only in
+/// front: the pop-up was open, with its app in front, until a confirmed
+/// restore put another, known app in front, which is still there, and the
+/// pop-up is gone, with no input of the session's to close it. A grant
+/// whose end only checked the user's front app, whose restore failed, or
+/// after which macOS names no front app or the pop-up's own, changed no
+/// front app for sure and teaches nothing: the pop-up closed for another
+/// reason.
+pub fn learned_from_hold(owner: i32, end: HoldEnd) -> bool {
+    !end.acted
+        && end.open_before
+        && end.front_before
+        && end
+            .restored_to
+            .is_some_and(|to| to != owner && end.front_after == Some(to))
+        && !end.open_after
 }
 
 /// What happened to the app's pop-ups after a background click, from looks
@@ -200,13 +255,34 @@ pub struct Watch {
     pub seen_closed: bool,
     /// A pop-up of the app opened off the display.
     pub elsewhere: bool,
+    /// The app was in front at the look that saw its pop-up gone: it
+    /// closed for another reason than the background.
+    closed_in_front: bool,
+    /// The watch ran its whole time (`end`), and whether the app was in
+    /// front then.
+    over: Option<bool>,
+    /// The session's next input cut the watch short (`cut`).
+    cut: bool,
     appeared: Vec<u32>,
 }
 
 impl Watch {
     /// One look: `before` is the window list before the click, `now` the
-    /// list now, both front to back.
-    pub fn look(&mut self, before: &[Listed], now: &[Listed], pid: i32, display: Rect) {
+    /// list now, both front to back. `app_front` tells whether the app is
+    /// in front, and is asked only at the look that first sees a pop-up
+    /// gone: the front app is read with the change it explains, not when
+    /// a reply comes for it. A watch that is over looks no more.
+    pub fn look(
+        &mut self,
+        before: &[Listed],
+        now: &[Listed],
+        pid: i32,
+        display: Rect,
+        app_front: impl FnOnce() -> bool,
+    ) {
+        if self.over.is_some() || self.cut {
+            return;
+        }
         for (i, w) in now.iter().enumerate() {
             if w.pid != pid
                 || w.alpha <= 0.0
@@ -224,10 +300,24 @@ impl Watch {
                 self.appeared.push(w.window);
             }
         }
-        self.seen_closed |= self
+        let closed = self
             .appeared
             .iter()
             .any(|a| !now.iter().any(|w| w.window == *a));
+        if closed && !self.seen_closed {
+            self.seen_closed = true;
+            self.closed_in_front = app_front();
+        }
+    }
+
+    /// How long until the next look, in ms: short while a pop-up may come
+    /// and go between two looks, longer while one is open.
+    pub fn look_in_ms(&self) -> u64 {
+        if self.seen_open && !self.seen_closed {
+            WATCH_OPEN_LOOK_MS
+        } else {
+            WATCH_LOOK_MS
+        }
     }
 
     /// Nothing more to learn by looking again.
@@ -235,22 +325,52 @@ impl Watch {
         self.seen_open && self.seen_closed
     }
 
-    /// Whether a reply takes this click's watch away with its note: once
-    /// what it saw settles the note (a pop-up came and went, or opened off
-    /// the display), or its time is up (`over`). Until then the watch
-    /// stays for a later reply, so a pop-up that opens and closes after the
-    /// click's own screenshot is still told.
-    pub fn taken(&self, over: bool) -> bool {
-        over || self.elsewhere || self.settled()
+    /// The watch's time is up: it looks no more. `app_front` is whether
+    /// the app is in front now, for a watch that saw nothing open.
+    pub fn end(&mut self, app_front: bool) {
+        if !self.cut {
+            self.over.get_or_insert(app_front);
+        }
     }
 
-    /// The note for the click's reply (`background_note`): a pop-up off
-    /// the display comes first, as it is still open there.
-    pub fn note(&self, app_front: bool, learned: bool) -> Option<BackgroundNote> {
+    /// The session's next input went out, which may close a pop-up itself:
+    /// the watch looks no more. What it saw stays. That nothing opened it
+    /// can no longer say, its time not being up.
+    pub fn cut(&mut self) {
+        self.cut |= self.over.is_none();
+    }
+
+    /// Whether the watch has its result: a pop-up came and went, one
+    /// opened off the display, or it looks no more. Only then does a reply
+    /// take it, with its note. Until then it has none, so a pop-up that
+    /// opens late is not told as one that never opened, and one that
+    /// closes after the click's own screenshot is still told, with a later
+    /// reply.
+    pub fn finished(&self) -> bool {
+        self.over.is_some() || self.cut || self.elsewhere || self.settled()
+    }
+
+    /// The note for the click's reply (`background_note`), None while the
+    /// watch is not `finished`: a pop-up off the display comes first, as
+    /// it is still open there. The app counts as in front by what the
+    /// watch read with the change: at the look that saw the pop-up gone,
+    /// or as the watch's time was up with nothing opened.
+    pub fn note(&self, learned: bool) -> Option<BackgroundNote> {
         if self.elsewhere {
             return Some(BackgroundNote::Elsewhere);
         }
-        background_note(self.seen_open, self.seen_closed, app_front, learned)
+        if self.settled() {
+            return background_note(true, true, self.closed_in_front, learned);
+        }
+        // That nothing opened, or that what opened stayed, is known only
+        // once the watch ran its whole time.
+        background_note(self.seen_open, self.seen_closed, self.over?, learned)
+    }
+
+    /// Whether the watch taught that the app closes its pop-ups in the
+    /// background (`learns`).
+    pub fn teaches(&self) -> bool {
+        learns(self.seen_open, self.seen_closed, self.closed_in_front)
     }
 }
 
@@ -437,82 +557,225 @@ mod tests {
     }
 
     #[test]
-    fn a_hold_teaches_only_when_the_front_app_changed_under_an_open_pop_up() {
-        // Open, in front, until the user's front app came back; gone after.
+    fn an_input_that_sent_something_ends_the_hold_and_one_that_sent_nothing_keeps_it() {
+        assert_eq!(after_next_input(Input::Sent), Held::Ends);
+        // Refused before its press, as a click whose target changed: the
+        // pop-up is still what the agent acts on next.
+        assert_eq!(after_next_input(Input::Nothing), Held::Stays);
+    }
+
+    #[test]
+    fn a_hold_teaches_only_when_a_confirmed_restore_changed_the_front_app() {
+        // Open, in front, until the user's app 9 was put back and is in
+        // front; gone after.
         let taught = HoldEnd {
             acted: false,
             open_before: true,
             front_before: true,
-            front_left: true,
+            restored_to: Some(9),
+            front_after: Some(9),
             open_after: false,
         };
-        assert!(learned_from_hold(taught));
+        assert!(learned_from_hold(7, taught));
         // Already closed before the front went back, or still open after.
-        assert!(!learned_from_hold(HoldEnd {
-            open_before: false,
-            ..taught
-        }));
-        assert!(!learned_from_hold(HoldEnd {
-            open_after: true,
-            ..taught
-        }));
-        // The grant's end only checked the user's front app, or the restore
-        // failed: no front app changed, so the pop-up closed another way.
-        assert!(!learned_from_hold(HoldEnd {
-            front_left: false,
-            ..taught
-        }));
+        assert!(!learned_from_hold(
+            7,
+            HoldEnd {
+                open_before: false,
+                ..taught
+            }
+        ));
+        assert!(!learned_from_hold(
+            7,
+            HoldEnd {
+                open_after: true,
+                ..taught
+            }
+        ));
+        // The grant's end only checked the user's front app, the restore
+        // failed or was not confirmed, or the app to put back is unknown.
+        assert!(!learned_from_hold(
+            7,
+            HoldEnd {
+                restored_to: None,
+                ..taught
+            }
+        ));
+        // macOS names no front app after: unknown is no change.
+        assert!(!learned_from_hold(
+            7,
+            HoldEnd {
+                front_after: None,
+                ..taught
+            }
+        ));
+        // Another app than the one put back is in front after.
+        assert!(!learned_from_hold(
+            7,
+            HoldEnd {
+                front_after: Some(11),
+                ..taught
+            }
+        ));
+        // The pop-up's own app was the one put back, or came back.
+        assert!(!learned_from_hold(
+            7,
+            HoldEnd {
+                restored_to: Some(7),
+                front_after: Some(7),
+                ..taught
+            }
+        ));
+        assert!(!learned_from_hold(
+            7,
+            HoldEnd {
+                front_after: Some(7),
+                ..taught
+            }
+        ));
         // The app was no longer in front as the hold ended.
-        assert!(!learned_from_hold(HoldEnd {
-            front_before: false,
-            ..taught
-        }));
+        assert!(!learned_from_hold(
+            7,
+            HoldEnd {
+                front_before: false,
+                ..taught
+            }
+        ));
         // The agent's next input ran: a choice in the pop-up closes it.
-        assert!(!learned_from_hold(HoldEnd {
-            acted: true,
-            ..taught
-        }));
-        assert!(!learned_from_hold(HoldEnd::default()));
+        assert!(!learned_from_hold(
+            7,
+            HoldEnd {
+                acted: true,
+                ..taught
+            }
+        ));
+        assert!(!learned_from_hold(7, HoldEnd::default()));
     }
+
+    const BACK: fn() -> bool = || false;
+    const FRONT: fn() -> bool = || true;
 
     #[test]
     fn a_watch_sees_a_pop_up_appear_and_go() {
         let mut watch = Watch::default();
         let before = [main()];
-        watch.look(&before, &[main()], 7, DISPLAY);
+        watch.look(&before, &[main()], 7, DISPLAY, BACK);
         assert!(!watch.seen_open && !watch.seen_closed);
-        watch.look(&before, &[card(2), main()], 7, DISPLAY);
+        watch.look(&before, &[card(2), main()], 7, DISPLAY, BACK);
         assert!(watch.seen_open && !watch.seen_closed && !watch.settled());
-        watch.look(&before, &[main()], 7, DISPLAY);
+        watch.look(&before, &[main()], 7, DISPLAY, BACK);
         assert!(watch.seen_closed && watch.settled());
-        assert_eq!(watch.note(false, false), Some(BackgroundNote::ClosedAtOnce));
-        assert_eq!(watch.note(true, false), None);
+        assert_eq!(watch.note(false), Some(BackgroundNote::ClosedAtOnce));
+        assert!(watch.teaches());
     }
 
     #[test]
-    fn a_reply_takes_a_watch_only_once_it_is_settled_or_over() {
+    fn the_front_app_is_read_with_the_look_that_saw_the_pop_up_gone() {
+        let before = [main()];
+        // In front as its pop-up closed: it closed for another reason,
+        // whatever is in front when the reply comes.
+        let mut watch = Watch::default();
+        watch.look(&before, &[card(2), main()], 7, DISPLAY, || {
+            panic!("asked before the pop-up was gone")
+        });
+        watch.look(&before, &[main()], 7, DISPLAY, FRONT);
+        assert_eq!(watch.note(false), None);
+        assert_eq!(watch.note(true), None);
+        assert!(!watch.teaches());
+        // Asked once: a later look does not read it again.
+        watch.look(&before, &[main()], 7, DISPLAY, || {
+            panic!("asked a second time")
+        });
+        // In the background then, and brought forward only after: told.
+        let mut watch = Watch::default();
+        watch.look(&before, &[card(2), main()], 7, DISPLAY, FRONT);
+        watch.look(&before, &[main()], 7, DISPLAY, BACK);
+        watch.end(true);
+        assert_eq!(watch.note(false), Some(BackgroundNote::ClosedAtOnce));
+        assert!(watch.teaches());
+    }
+
+    #[test]
+    fn a_watch_looks_often_for_a_pop_up_to_open_and_less_often_for_it_to_close() {
+        let before = [main()];
+        let mut watch = Watch::default();
+        // Nothing yet: a pop-up may come and go between two looks.
+        watch.look(&before, &[main()], 7, DISPLAY, BACK);
+        assert_eq!(watch.look_in_ms(), WATCH_LOOK_MS);
+        // Open: its close stays to be seen.
+        watch.look(&before, &[card(2), main()], 7, DISPLAY, BACK);
+        assert_eq!(watch.look_in_ms(), WATCH_OPEN_LOOK_MS);
+        const { assert!(WATCH_OPEN_LOOK_MS > WATCH_LOOK_MS) };
+        watch.look(&before, &[main()], 7, DISPLAY, BACK);
+        assert!(watch.finished());
+    }
+
+    #[test]
+    fn a_watch_has_no_note_until_it_is_finished() {
         let mut watch = Watch::default();
         let before = [main()];
-        // Nothing yet, 200 ms after the click: the watch stays.
-        watch.look(&before, &[main()], 7, DISPLAY);
-        assert!(!watch.taken(false));
-        // The pop-up shows in the click's own screenshot: still watched.
-        watch.look(&before, &[card(2), main()], 7, DISPLAY);
-        assert!(!watch.taken(false));
-        assert_eq!(watch.note(false, false), None);
+        // Nothing yet, 200 ms after the click, in an app known for it: the
+        // pop-up may still open, so the watch stays and says nothing.
+        watch.look(&before, &[main()], 7, DISPLAY, BACK);
+        assert!(!watch.finished());
+        assert_eq!(watch.note(true), None);
+        // It opens late, and shows in the click's own screenshot: still
+        // watched, still nothing to say.
+        watch.look(&before, &[card(2), main()], 7, DISPLAY, BACK);
+        assert!(!watch.finished());
+        assert_eq!(watch.note(true), None);
         // It closes after that reply: the next reply tells.
-        watch.look(&before, &[main()], 7, DISPLAY);
-        assert!(watch.taken(false));
-        assert_eq!(watch.note(false, false), Some(BackgroundNote::ClosedAtOnce));
-        // Nothing ever opened: taken when its time is up.
-        let quiet = Watch::default();
-        assert!(!quiet.taken(false));
-        assert!(quiet.taken(true));
+        watch.look(&before, &[main()], 7, DISPLAY, BACK);
+        assert!(watch.finished());
+        assert_eq!(watch.note(true), Some(BackgroundNote::ClosedAtOnce));
+        // Nothing ever opened: finished when its time is up, and only
+        // then known for it.
+        let mut quiet = Watch::default();
+        quiet.look(&before, &[main()], 7, DISPLAY, BACK);
+        assert!(!quiet.finished());
+        assert_eq!(quiet.note(true), None);
+        quiet.end(false);
+        assert!(quiet.finished());
+        assert_eq!(quiet.note(true), Some(BackgroundNote::Known));
+        assert_eq!(quiet.note(false), None);
+        // In front as its time was up: an app in front shows its pop-ups.
+        let mut front = Watch::default();
+        front.end(true);
+        assert_eq!(front.note(true), None);
         // A pop-up off the display settles it at once.
         let mut away = Watch::default();
         let menu = window(5, 7, MENU_LAYER, Rect::new(300.0, 300.0, 180.0, 90.0));
-        away.look(&before, &[menu, main()], 7, DISPLAY);
-        assert!(away.taken(false));
+        away.look(&before, &[menu, main()], 7, DISPLAY, BACK);
+        assert!(away.finished());
+    }
+
+    #[test]
+    fn a_watch_the_next_input_cut_short_does_not_say_nothing_opened() {
+        let before = [main()];
+        let mut watch = Watch::default();
+        watch.look(&before, &[main()], 7, DISPLAY, BACK);
+        watch.cut();
+        // Finished, so a reply takes it away, with no note: its time was
+        // not up, and the pop-up might have opened yet.
+        assert!(watch.finished());
+        assert_eq!(watch.note(true), None);
+        // It looks no more: the input may close a pop-up itself.
+        watch.look(&before, &[card(2), main()], 7, DISPLAY, BACK);
+        watch.look(&before, &[main()], 7, DISPLAY, BACK);
+        assert!(!watch.seen_open && !watch.seen_closed);
+        watch.end(false);
+        assert_eq!(watch.note(true), None);
+        // What it saw before the input stays.
+        let mut seen = Watch::default();
+        seen.look(&before, &[card(2), main()], 7, DISPLAY, BACK);
+        seen.look(&before, &[main()], 7, DISPLAY, BACK);
+        seen.cut();
+        assert_eq!(seen.note(false), Some(BackgroundNote::ClosedAtOnce));
+        // An ended watch stays ended.
+        let mut ended = Watch::default();
+        ended.end(false);
+        ended.cut();
+        assert_eq!(ended.note(true), Some(BackgroundNote::Known));
     }
 
     #[test]
@@ -520,32 +783,36 @@ mod tests {
         let mut watch = Watch::default();
         let before = [card(2), main()];
         // The card open before the click closes: the click closed it.
-        watch.look(&before, &[main()], 7, DISPLAY);
+        watch.look(&before, &[main()], 7, DISPLAY, BACK);
         // Another app's panel comes and goes.
         watch.look(
             &before,
             &[window(4, 9, 0, card(4).bounds), main()],
             7,
             DISPLAY,
+            BACK,
         );
-        watch.look(&before, &[main()], 7, DISPLAY);
+        watch.look(&before, &[main()], 7, DISPLAY, BACK);
         assert_eq!(watch, Watch::default());
-        assert_eq!(watch.note(false, false), None);
+        assert_eq!(watch.note(false), None);
     }
 
     #[test]
     fn a_watch_reports_a_menu_that_opened_off_the_display() {
         let mut watch = Watch::default();
         let away = window(5, 7, MENU_LAYER, Rect::new(300.0, 300.0, 180.0, 90.0));
-        watch.look(&[main()], &[away, main()], 7, DISPLAY);
+        watch.look(&[main()], &[away, main()], 7, DISPLAY, BACK);
         assert!(watch.elsewhere && !watch.seen_open);
-        assert_eq!(watch.note(false, false), Some(BackgroundNote::Elsewhere));
+        assert_eq!(watch.note(false), Some(BackgroundNote::Elsewhere));
         // In front too: the pointer is the user's either way.
-        assert_eq!(watch.note(true, false), Some(BackgroundNote::Elsewhere));
+        let mut watch = Watch::default();
+        watch.look(&[main()], &[away, main()], 7, DISPLAY, FRONT);
+        watch.end(true);
+        assert_eq!(watch.note(false), Some(BackgroundNote::Elsewhere));
         // A new document window elsewhere is not a pop-up.
         let mut watch = Watch::default();
         let document = window(6, 7, 0, Rect::new(100.0, 100.0, 600.0, 400.0));
-        watch.look(&[main()], &[document, main()], 7, DISPLAY);
+        watch.look(&[main()], &[document, main()], 7, DISPLAY, BACK);
         assert!(!watch.elsewhere);
     }
 }

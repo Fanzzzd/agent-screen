@@ -327,6 +327,46 @@ pub fn on_screen_listed() -> Vec<agent_screen_model::open_menu::Listed> {
     out
 }
 
+/// Ids of the windows `on_screen_listed` reads, front to back, and those of
+/// Agent Screen's own among them, without their descriptions: a fraction
+/// of its cost, for looking often (`popups`).
+pub fn on_screen_ids_ordered() -> Vec<u32> {
+    let options =
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let Some(list) = CGWindowListCreate(options, 0) else {
+        return Vec::new();
+    };
+    // The array holds the CGWindowIDs themselves, not CFNumbers.
+    let count = unsafe { cf::CFArrayGetCount(&list) };
+    (0..count)
+        .map(|i| unsafe { cf::CFArrayGetValueAtIndex(&list, i) } as usize as u32)
+        .collect()
+}
+
+/// Window `window` alone, as `on_screen_listed` reads one, on screen or
+/// not, Agent Screen's own included. None when WindowServer's lookup by
+/// id has no such window, as a closed one.
+pub fn listed(window: u32) -> Option<agent_screen_model::open_menu::Listed> {
+    let mut out = None;
+    list_raw(
+        CGWindowListOption::OptionIncludingWindow,
+        window,
+        |pid, id, layer, bounds, info| {
+            if id == window {
+                let alpha = unsafe { cf::float(info, cf::kCGWindowAlpha) }.unwrap_or(1.0);
+                out = Some(agent_screen_model::open_menu::Listed {
+                    window,
+                    pid,
+                    layer,
+                    alpha,
+                    bounds,
+                });
+            }
+        },
+    );
+    out
+}
+
 /// On-screen windows input can reach, front to back, without reading window
 /// titles. Filters by layer, alpha and owner before allocating anything.
 pub fn on_screen_hit_candidates(menu: i64, status: i64) -> Vec<(WindowTarget, i64, Rect)> {

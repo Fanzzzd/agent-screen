@@ -2217,9 +2217,12 @@ impl Shell {
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 shell.loan_running = false;
-                let failure = match outcome {
-                    Outcome::Done => None,
-                    Outcome::Refused(why) | Outcome::Stopped(why) => Some(why.to_string()),
+                // What the loan sent decides a pop-up hold it ran under
+                // (`Queue::finish`): refused, nothing was pressed.
+                let (failure, sent) = match outcome {
+                    Outcome::Done => (None, true),
+                    Outcome::Stopped(why) => (Some(why.to_string()), true),
+                    Outcome::Refused(why) => (Some(why.to_string()), false),
                 };
                 log::info!("input queue: request {id} ended: {outcome:?}");
                 let held = shell.core.update(cx, |core, cx| {
@@ -2228,7 +2231,7 @@ impl Shell {
                     }
                     let held = popup
                         .filter(|(pid, popup)| core.input_queue.popup_opened(id, *pid, *popup));
-                    core.input_queue.finish_loan(id, failure);
+                    core.input_queue.finish_loan(id, failure, sent);
                     cx.notify();
                     held
                 });
@@ -2621,11 +2624,15 @@ impl Shell {
                         (GrantClose::Verify, Some(saved)) => real_input::still_front(saved),
                         _ => false,
                     };
-                    // Only a front app that did change teaches: a grant
-                    // whose end only checked the front, or could not put
-                    // it back, closed no pop-up that way.
+                    // Only a confirmed restore to a known app teaches: a
+                    // grant whose end only checked the front, or could not
+                    // put it back, closed no pop-up that way
+                    // (`popup_hold::learned_from_hold`).
                     if let Some(popup) = popup {
-                        popup.learn_after();
+                        let restored_to = saved
+                            .filter(|_| close == GrantClose::Restore && confirmed)
+                            .and_then(|saved| saved.front);
+                        popup.learn_after(restored_to);
                     }
                     if !confirmed && armed_hold::held() > 0 {
                         log::info!(

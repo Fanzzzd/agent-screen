@@ -1093,6 +1093,7 @@ async fn debug_show(
                     from: at(from),
                     to: at(to),
                     flags: 0,
+                    aim: None,
                 })
             });
             let click = p.int("presses").map(|presses| {
@@ -1538,6 +1539,7 @@ fn preview_click(
         look: Vec::new(),
         element: None,
         asked_ms: now,
+        aim: None,
     }
 }
 

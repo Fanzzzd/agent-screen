@@ -122,14 +122,16 @@ pub async fn handle(
         let closed = CLOSED.with(|m| m.borrow_mut().remove(&id).unwrap_or_default());
         until_faded(&core, id, closed, cx).await;
         menu_still_open(id, method, cx).await?;
-        // The pop-up the click is aimed at goes with it to the press, and
-        // into the Input Queue with a click that waits there: each checks
-        // again that the pop-up is what it hits (#348).
-        if matches!(method, "click" | "mouseDown")
-            && let Some(aim) = popup_still_open(&core, id, &p, cx).await?
-        {
-            p.insert(AIMED_POPUP.into(), json!(aim));
-        }
+    }
+    // The pop-up a click, a press or a drag's press is aimed at goes with
+    // the call to whichever route takes it, and into the Input Queue with
+    // one that waits there: each checks again, as it presses, that the
+    // pop-up is what it hits (#348, `aimed_at`).
+    if matches!(method, "click" | "mouseDown" | "drag")
+        && let Some(id) = shown
+        && let Some(aim) = popup_still_open(&core, id, method, &p, cx).await?
+    {
+        p.insert(AIMED_POPUP.into(), aim.to_json());
     }
     // A pop-up an earlier click opened may close by this input: the
     // watches of those clicks end here (ADR 0028).
@@ -245,16 +247,17 @@ pub async fn handle(
         }
         MENUS.with(|m| m.borrow_mut().insert(id, menus));
     }
-    // The session's next input on the display has run: the grant its real
-    // click's pop-up held open ends, and the user's front app comes back.
-    // Run or cut short, it may have closed the pop-up itself.
+    // The session's next input on the display is over: once it ran, the
+    // grant its real click's pop-up held open ends, and the user's front
+    // app comes back. One that was refused, or waits, sent nothing, and
+    // the hold goes on (`Queue::next_input`). Run or cut short, it may
+    // have closed the pop-up itself.
     if let Some(request) = held
         && agent_screen_model::popup_hold::is_next_input(method)
     {
-        let ran = reply.is_ok();
+        let sent = reply.is_ok();
         core.update(cx, |c, cx| {
-            c.input_queue.popup_acted(request);
-            if ran && c.input_queue.release_popup(request) {
+            if c.input_queue.next_input(request, sent) {
                 log::info!("input queue: the next input ran; the pop-up's hold ends");
                 cx.notify();
             }
@@ -298,25 +301,120 @@ use agent_screen_model::open_menu::{Listed, Menu};
 /// windows a press can reach, front to back.
 type Shot = (Vec<Menu>, Vec<Listed>);
 
-/// The parameter that carries the pop-up a click or press is aimed at, by
-/// its window, from `handle` to the press: `open_menu::aimed_popup` of the
-/// agent's last screenshot. Set by `handle` only.
+/// The parameter that carries the pop-up a click, a press or a drag's
+/// press is aimed at from `handle` to the press (`Aimed`). Set by `handle`
+/// only.
 pub(super) const AIMED_POPUP: &str = "aimedPopup";
 
-/// The pop-up a click or press is aimed at (`AIMED_POPUP`), if any.
-fn aimed_popup(p: &Args<'_>) -> Option<u32> {
-    p.0.get(AIMED_POPUP)?.as_u64().map(|w| w as u32)
+/// The pop-up a press is aimed at: `open_menu::aimed_popup` of the agent's
+/// last screenshot, at the press's point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Aimed {
+    /// The pop-up's window.
+    window: u32,
+    /// Where the press goes, in global points, as `press_point` resolved
+    /// it for the look that found the pop-up.
+    at: (f64, f64),
 }
 
-/// The refusal of a click or press aimed at a pop-up that is no longer at
-/// its point, with nothing sent.
+impl Aimed {
+    fn to_json(self) -> Value {
+        json!({ "window": self.window, "x": self.at.0, "y": self.at.1 })
+    }
+}
+
+/// The pop-up a click, press or drag is aimed at (`AIMED_POPUP`), if any.
+fn aimed_popup(p: &Args<'_>) -> Option<Aimed> {
+    let aim = p.0.get(AIMED_POPUP)?;
+    Some(Aimed {
+        window: aim.get("window")?.as_u64()? as u32,
+        at: (aim.get("x")?.as_f64()?, aim.get("y")?.as_f64()?),
+    })
+}
+
+/// Where the Agent Pointer is on display `id`, in global points: where a
+/// press without coordinates goes.
+fn pointer_point(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) -> Option<(f64, f64)> {
+    let bounds = cg::display_bounds(id);
+    core.read_with(cx, |c, _| {
+        c.displays
+            .get(id)
+            .and_then(|d| d.pointer)
+            .map(|p| (p.x, p.y))
+    })
+    .map(|(x, y)| (bounds.x + x, bounds.y + y))
+}
+
+/// Where the press of a click, a press or a drag goes, in global points:
+/// its coordinates, a drag's start, and for a press without coordinates
+/// the Agent Pointer. Resolved here for every such call, so the look for
+/// the pop-up it is aimed at is at the point the press goes to. None when
+/// the call has no such point, which is its own error.
+fn press_point(
+    core: &Entity<Core>,
+    id: DisplayId,
+    method: &str,
+    p: &Args<'_>,
+    cx: &mut AsyncApp,
+) -> Option<(f64, f64)> {
+    let (x, y) = match method {
+        "drag" => (p.number("fromX"), p.number("fromY")),
+        _ => (p.number("x"), p.number("y")),
+    };
+    match (x, y) {
+        (Some(x), Some(y)) => global(core, id, x, y, cx).ok(),
+        _ if method == "mouseDown" => pointer_point(core, id, cx),
+        _ => None,
+    }
+}
+
+/// The refusal of a click, press or drag aimed at a pop-up that is no
+/// longer at its point, with nothing sent.
 fn popup_closed(id: DisplayId, p: &Args<'_>) -> ControlError {
+    let (action, x, y) = match (p.number("fromX"), p.number("fromY")) {
+        (Some(x), Some(y)) => ("drag", Some(x), Some(y)),
+        _ => ("click", p.number("x"), p.number("y")),
+    };
+    let at = match (x, y) {
+        (Some(x), Some(y)) => format!(" at ({}, {})", x as i64, y as i64),
+        _ => " under the pointer".into(),
+    };
     ControlError::failed(format!(
-        "{} It was a pop-up the app drew at ({}, {}), and the click would have landed on the window under it. Some apps show their pop-ups only while they are in front, and close them when the user's front app comes back. Take a screenshot and open the pop-up again, with real_input: true if a background click opens none: Agent Screen then keeps the app in front until your next action on this display. Choose in the pop-up in that next call",
-        menu_closed(id, "click"),
-        p.number("x").unwrap_or(0.0) as i64,
-        p.number("y").unwrap_or(0.0) as i64
+        "{} It was a pop-up the app drew{at}, and the {action} would have landed on the window under it. Some apps show their pop-ups only while they are in front, and close them when the user's front app comes back. Take a screenshot and open the pop-up again, with real_input: true if a background click opens none: Agent Screen then keeps the app in front until your next action on this display. Choose in the pop-up in that next call",
+        menu_closed(id, action),
     ))
+}
+
+/// The one check of a press aimed at a pop-up, which every route a press
+/// can take makes just before it presses: an accessibility press, a
+/// title-bar grab, a press or drag through the DevTools pipe, a slider's
+/// drag, and a request for the user's pointer, whose loan makes it again
+/// before each event (`loan`). What a press at `at` hits now must be the
+/// pop-up (`open_menu::press_reaches`), by the hit test and the rule the
+/// input thread uses for a posted press as it goes out
+/// (`Forwarder::click_in`, `button`, `drag`). Otherwise the pop-up closed
+/// or moved since `handle`'s first look, the route would press the window
+/// under it, and the call is refused with nothing sent.
+async fn aimed_at(
+    id: DisplayId,
+    p: &Args<'_>,
+    aim: Option<Aimed>,
+    at: (f64, f64),
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
+    let Some(aim) = aim else {
+        return Ok(());
+    };
+    let hit = off(cx, move || crate::mac::input::press_hit_at(at)).await;
+    if agent_screen_model::open_menu::press_reaches(aim.window, hit) {
+        return Ok(());
+    }
+    log::info!(
+        "input: a press at {at:?} now finds {hit:?} there, not the pop-up {} it is aimed at; nothing sent",
+        aim.window
+    );
+    forget_shown(id);
+    Err(popup_closed(id, p))
 }
 
 /// Wait until no menu the agent's last input closed (`closed`) is still
@@ -389,25 +487,24 @@ fn menu_closed(id: DisplayId, action: &str) -> String {
     )
 }
 
-/// The pop-up a click is aimed at, by its window: one its app drew itself,
-/// as a chat app's profile card or its "more" menu, that the agent's last
-/// screenshot showed in front at the click's point
-/// (`open_menu::aimed_popup`). Refused when it has closed since: the click
-/// would land on the window under it (#348). Such an app closes its
-/// pop-ups when it leaves the front, as when a grant the Autonomy Mode
-/// opened ends. This is the first look; the press looks again as it goes
-/// out (`Forwarder::click_in`).
+/// The pop-up a click, a press or a drag's press is aimed at: one its app
+/// drew itself, as a chat app's profile card or its "more" menu, that the
+/// agent's last screenshot showed in front at the point the press goes to
+/// (`press_point`, `open_menu::aimed_popup`). Refused when it has closed
+/// since: the press would land on the window under it (#348). Such an app
+/// closes its pop-ups when it leaves the front, as when a grant the
+/// Autonomy Mode opened ends. This is the first look; the route that
+/// presses looks again as it does (`aimed_at`).
 async fn popup_still_open(
     core: &Entity<Core>,
     id: DisplayId,
+    method: &str,
     p: &Params,
     cx: &mut AsyncApp,
-) -> Result<Option<u32>, ControlError> {
-    let (Some(x), Some(y)) = (Args(p).number("x"), Args(p).number("y")) else {
-        return Ok(None);
-    };
-    // A point outside the screenshot is the click's own error.
-    let Ok(at) = global(core, id, x, y, cx) else {
+) -> Result<Option<Aimed>, ControlError> {
+    // A release aims at nothing, and a point outside the screenshot is
+    // the call's own error.
+    let Some(at) = press_point(core, id, method, &Args(p), cx) else {
         return Ok(None);
     };
     let aim = SHOWN.with(|m| {
@@ -420,7 +517,10 @@ async fn popup_still_open(
     };
     let now = off(cx, crate::mac::input::reachable_listed).await;
     if agent_screen_model::open_menu::aim_holds(&aim, at, &now) {
-        return Ok(Some(aim.window));
+        return Ok(Some(Aimed {
+            window: aim.window,
+            at,
+        }));
     }
     forget_shown(id);
     Err(popup_closed(id, &Args(p)))
@@ -1452,16 +1552,11 @@ async fn click_action(
         }
         Ok(window) => window,
     };
-    // The routes below press this window by itself: only the pop-up the
-    // click is aimed at. A pop-up no route names is checked as the posted
-    // press goes out.
-    if let Some(aim) = aim
-        && let Some((window, _)) = hit_window
-        && window.window_id != aim
-    {
-        forget_shown(id);
-        return Err(popup_closed(id, p));
-    }
+    // The accessibility routes below press the window found here by
+    // itself: for a click aimed at a pop-up, only while the pop-up is what
+    // a press at the point hits. The posted press checks again as it goes
+    // out.
+    aimed_at(id, p, aim, point, cx).await?;
     // A queued element action's click: only to the element's own window,
     // found by the window that hosts what is at the point, as the queue
     // kept it and as the press checks it going out.
@@ -1533,7 +1628,15 @@ async fn click_action(
         None => None,
     };
     let clicked = forwarder
-        .click_in(point, button, count, modifiers, own, check_front, aim)
+        .click_in(
+            point,
+            button,
+            count,
+            modifiers,
+            own,
+            check_front,
+            aim.map(|aim| aim.window),
+        )
         .await;
     let (hit, stopped) = (clicked.hit, clicked.stopped);
     if let Some(watching) = watching {
@@ -1607,6 +1710,10 @@ async fn drag_action(
     guard_agent_point(core, id, from, cx).await?;
     guard_agent_point(core, id, to, cx).await?;
     let modifiers = modifiers(p)?;
+    // The pop-up the agent's screenshot showed at the drag's start, if it
+    // is aimed at one: no route presses anything else (#348).
+    let aim = aimed_popup(p);
+    let aimed = (aim, p);
     if p.flag("realInput") {
         return Ok(Arm::Early(
             queued_drag(
@@ -1616,6 +1723,7 @@ async fn drag_action(
                 (from, Some(to)),
                 modifiers,
                 "Requested real-input retry",
+                aimed,
                 cx,
             )
             .await,
@@ -1623,7 +1731,8 @@ async fn drag_action(
     }
     // A drag on a title bar moves the window, which posted events
     // can't do.
-    if let Some(grab) = title_bar_at(id, from, cx).await {
+    if let Some(grab) = title_bar_for(id, from, aim, cx).await {
+        aimed_at(id, p, aim, from, cx).await?;
         show_pointer(core, id, to, false, cx);
         if !drag_to(grab, to, cx).await {
             return Err(ControlError::failed(
@@ -1652,6 +1761,7 @@ async fn drag_action(
                 (from, Some(to)),
                 modifiers,
                 agent_screen_model::real_drag::BETWEEN_WINDOWS,
+                aimed,
                 cx,
             )
             .await,
@@ -1661,6 +1771,7 @@ async fn drag_action(
     // not at all (#37, ADR 0010).
     let refused = match web_route(from, cx).await {
         Route::Pipe(page) => {
+            aimed_at(id, p, aim, from, cx).await?;
             return Ok(Arm::Early(
                 pipe_drag(core, id, page, from, to, modifiers, cx).await,
             ));
@@ -1670,6 +1781,8 @@ async fn drag_action(
         Route::Posted => None,
     };
     if let Some((target, _)) = off(cx, move || crate::mac::input::window_at(from)).await {
+        // A slider's drag sets its value through accessibility.
+        aimed_at(id, p, aim, from, cx).await?;
         let forwarder = core.update(cx, |c, _| c.forwarder(id));
         let guard = forwarder.clone();
         let changed = off(cx, move || {
@@ -1698,6 +1811,7 @@ async fn drag_action(
                 (from, Some(to)),
                 modifiers,
                 &devtools::refused_message(&app),
+                aimed,
                 cx,
             )
             .await,
@@ -1705,7 +1819,13 @@ async fn drag_action(
     }
     shared_app::posted_press_allowed(from, "drag", cx).await?;
     let forwarder = show_pointer(core, id, from, true, cx);
-    let dragged = forwarder.drag(from, to, modifiers).await;
+    let Ok(dragged) = forwarder
+        .drag(from, to, modifiers, aim.map(|aim| aim.window))
+        .await
+    else {
+        forget_shown(id);
+        return Err(popup_closed(id, p));
+    };
     if dragged == Sent::Nowhere && forwarder.agent_stopped() {
         return Err(stopped_input(id, "the drag", false));
     }
@@ -1737,27 +1857,25 @@ async fn mouse_button_action(
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
     let id = input_display(core, p, cx).await?;
-    // Without a point the button acts where the Agent Pointer is.
-    let point = match (p.number("x"), p.number("y")) {
-        (Some(x), Some(y)) => global(core, id, x, y, cx)?,
-        _ => {
-            let bounds = cg::display_bounds(id);
-            core.read_with(cx, |c, _| {
-                c.displays
-                    .get(id)
-                    .and_then(|d| d.pointer)
-                    .map(|p| (p.x, p.y))
-            })
-            .map(|(x, y)| (bounds.x + x, bounds.y + y))
-            .ok_or_else(|| ControlError::invalid("no pointer position yet; give a coordinate"))?
-        }
+    // The pop-up the agent's screenshot showed where the press goes, if it
+    // is aimed at one: no route presses anything else (#348).
+    let aim = aimed_popup(p).filter(|_| down);
+    let aimed = (aim, p);
+    // Without a point the button acts where the Agent Pointer is. A press
+    // aimed at a pop-up goes where `handle` looked for it.
+    let point = match (aim, p.number("x"), p.number("y")) {
+        (Some(aim), ..) => aim.at,
+        (None, Some(x), Some(y)) => global(core, id, x, y, cx)?,
+        _ => pointer_point(core, id, cx)
+            .ok_or_else(|| ControlError::invalid("no pointer position yet; give a coordinate"))?,
     };
     if down {
         outside_menu_bar(id, point)?;
         guard_agent_point(core, id, point, cx).await?;
     }
     let grabbed = GRAB.with(|g| g.borrow_mut().remove(&id));
-    if down && let Some(grab) = title_bar_at(id, point, cx).await {
+    if down && let Some(grab) = title_bar_for(id, point, aim, cx).await {
+        aimed_at(id, p, aim, point, cx).await?;
         show_pointer(core, id, point, true, cx);
         let window = grab.target.window_id;
         GRAB.with(|g| g.borrow_mut().insert(id, grab));
@@ -1795,6 +1913,7 @@ async fn mouse_button_action(
                 (point, None),
                 modifiers,
                 "Requested real-input press",
+                aimed,
                 cx,
             )
             .await,
@@ -1808,6 +1927,7 @@ async fn mouse_button_action(
                         "the user took over display {id}, so the press was not sent. Call wait_for_control to wait until they hand it back."
                     )));
                 }
+                aimed_at(id, p, aim, point, cx).await?;
                 // Keys go to the window pressed, as after a click.
                 let window = page.window();
                 show_pointer(core, id, point, true, cx).focus(window).await;
@@ -1831,6 +1951,7 @@ async fn mouse_button_action(
                         (point, None),
                         modifiers,
                         &devtools::refused_message(&app),
+                        aimed,
                         cx,
                     )
                     .await,
@@ -1840,9 +1961,8 @@ async fn mouse_button_action(
         }
         shared_app::posted_press_allowed(point, "press", cx).await?;
     }
-    let aim = aimed_popup(p).filter(|_| down);
     let Ok(hit) = show_pointer(core, id, point, down, cx)
-        .button(point, down, modifiers, aim)
+        .button(point, down, modifiers, aim.map(|aim| aim.window))
         .await
     else {
         forget_shown(id);
@@ -3410,8 +3530,7 @@ fn undecided_strays(c: &mut Core, id: DisplayId) -> Vec<Value> {
 /// that opened and closed at once, or one the app put at the user's
 /// pointer (ADR 0028). Main thread.
 fn add_popup_note(id: DisplayId, result: &mut Value) {
-    let front = crate::mac::app::frontmost_pid();
-    if let Some(note) = crate::mac::popups::take_note(id, |pid| front == Some(pid)) {
+    if let Some(note) = crate::mac::popups::take_note(id) {
         log::info!("popups: display {id}: the reply says {note:?}");
         result["popupNote"] = json!(note.text());
     }
@@ -9109,6 +9228,7 @@ impl Drop for Waiter {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn queued_drag(
     core: &Entity<Core>,
     connection: u64,
@@ -9116,9 +9236,14 @@ async fn queued_drag(
     path: ((f64, f64), Option<(f64, f64)>),
     modifiers: crate::keychord::Modifiers,
     why: &str,
+    aimed: (Option<Aimed>, &Args<'_>),
     cx: &mut AsyncApp,
 ) -> Reply {
     let (from, to) = path;
+    // A press aimed at a pop-up asks for the user's pointer only while
+    // the pop-up is at its point, and the loan presses only then (#348).
+    let (aim, p) = aimed;
+    aimed_at(id, p, aim, from, cx).await?;
     let (target, frame) = off(cx, move || crate::mac::input::real_drag_window_at(from))
         .await
         .ok_or_else(|| ControlError::not_found("no window at the drag's start"))?;
@@ -9152,6 +9277,7 @@ async fn queued_drag(
         from,
         to,
         flags: crate::mac::input::flags(modifiers).0,
+        aim: aim.map(|aim| aim.window),
     });
     let operation = format!(
         "drag:{}:{from:?}:{to:?}:{}",
@@ -9192,6 +9318,14 @@ async fn queued_drag(
                 "timing": r["timing"],
                 "note": "The drag ran with the user's pointer, which stays on this display until the approval ends. Call input_queue done when you need no more drags with it: the pointer and the user's front app then come back at once, instead of 30 s after your last drag.",
             }))
+        }
+        // The pop-up at its start closed while the drag waited: nothing
+        // was pressed.
+        Some("stopped")
+            if r["failure"].as_str() == Some(agent_screen_model::open_menu::AIM_GONE) =>
+        {
+            forget_shown(id);
+            Err(popup_closed(id, p))
         }
         Some("stopped") if r["stopReason"] != "Replaced" && r["stopReason"] != "Withdrawn" => {
             Err(ControlError::failed(format!(
@@ -9270,10 +9404,13 @@ async fn queued_click(
     at: (f64, f64),
     click: real_click::Click,
     modifiers: crate::keychord::Modifiers,
-    aim: Option<u32>,
+    aim: Option<Aimed>,
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Reply {
+    // A click aimed at a pop-up asks for the user's pointer only while the
+    // pop-up is at its point, and the loan clicks only then (#348).
+    aimed_at(id, p, aim, at, cx).await?;
     let area = cg::display_bounds(id);
     let (x, y) = real_click::display_point(at, area);
     let hit = off(cx, move || {
@@ -9291,12 +9428,6 @@ async fn queued_click(
         )));
     };
     let target = hit.window;
-    // The loan clicks this window, and compares what it shows first: only
-    // the pop-up the click is aimed at (#348).
-    if aim.is_some_and(|aim| target.window_id != aim) {
-        forget_shown(id);
-        return Err(popup_closed(id, p));
-    }
     let hit_frame = hit.menu.map_or(frame, |(_, mf)| mf);
     if !real_click::contained(at, area, hit_frame) {
         return Err(ControlError::invalid(
@@ -9356,6 +9487,7 @@ async fn queued_click(
         look,
         element: element.map(Box::new),
         asked_ms: 0,
+        aim: aim.map(|aim| aim.window),
     };
     let operation = real_click::operation(target.window_id, at, click, modifier_bits(modifiers));
     let token = operation.clone();
@@ -9478,6 +9610,11 @@ async fn queued_click(
         return Err(ControlError::failed(format!(
             "Nothing was clicked: what is under ({x}, {y}) changed again while the request waited, {waited} s this time, so that area keeps changing, as a video or an animation does. Asking again would likely end the same way, and asks the user again. Use act_on_element on the element there instead, or call request_help."
         )));
+    }
+    // The pop-up closed while the click waited: nothing was pressed.
+    if r["failure"].as_str() == Some(agent_screen_model::open_menu::AIM_GONE) {
+        forget_shown(id);
+        return Err(popup_closed(id, p));
     }
     if changed {
         return Err(ControlError::failed(format!(
@@ -9692,6 +9829,25 @@ async fn title_bar_at(id: DisplayId, at: (f64, f64), cx: &mut AsyncApp) -> Optio
     cx.background_executor()
         .spawn(async move { Grab::on_display(id, at) })
         .await
+}
+
+/// `title_bar_at` for a press that may be aimed at a pop-up (`aim`): the
+/// press takes a window by its title bar only when that window is the
+/// pop-up. Any other window there lies under the pop-up, or took its
+/// place: the press goes on to the routes that press what is at the
+/// point, which refuse it once the pop-up is gone (`aimed_at`).
+async fn title_bar_for(
+    id: DisplayId,
+    at: (f64, f64),
+    aim: Option<Aimed>,
+    cx: &mut AsyncApp,
+) -> Option<Grab> {
+    title_bar_at(id, at, cx).await.filter(|grab| {
+        let window = grab.target.window_id;
+        aim.is_none_or(|aim| {
+            agent_screen_model::open_menu::press_reaches(aim.window, Some((window, window)))
+        })
+    })
 }
 
 /// Move a held window as far as the pointer moved from the press.

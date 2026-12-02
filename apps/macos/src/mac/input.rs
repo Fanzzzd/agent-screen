@@ -906,16 +906,33 @@ impl Forwarder {
     /// A press-move-release that apps take as a drag: a hold before moving,
     /// so the press doesn't read as a click, small steps, and a pause at the
     /// end so drop targets see the pointer arrive before the release.
-    pub async fn drag(&self, from: (f64, f64), to: (f64, f64), m: Modifiers) -> Sent {
+    ///
+    /// A drag aimed at a pop-up (`aim`, as for `click_in`) presses only
+    /// that pop-up: `Err` when it was no longer at `from`, and nothing was
+    /// sent.
+    pub async fn drag(
+        &self,
+        from: (f64, f64),
+        to: (f64, f64),
+        m: Modifiers,
+        aim: Option<u32>,
+    ) -> Result<Sent, PopupClosed> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             // A takeover since the agent asked: nothing is pressed. The
             // caller reads `agent_stopped`.
             if stopped.load(std::sync::atomic::Ordering::Relaxed) {
-                return Sent::Nowhere;
+                return Ok(Sent::Nowhere);
             }
-            if w.mouse_down(from, Button::Left, 1, flags(m)).is_none() {
-                return Sent::Nowhere;
+            w.aim = aim;
+            w.closed = false;
+            let pressed = w.mouse_down(from, Button::Left, 1, flags(m));
+            w.aim = None;
+            if std::mem::take(&mut w.closed) {
+                return Err(PopupClosed);
+            }
+            if pressed.is_none() {
+                return Ok(Sent::Nowhere);
             }
             thread::sleep(Duration::from_millis(100));
             const STEPS: i32 = 20;
@@ -929,16 +946,16 @@ impl Forwarder {
                 // though still inside a large one.
                 if stopped.load(std::sync::atomic::Ordering::Relaxed) {
                     w.mouse_up(at, Button::Left, 1, flags(m));
-                    return Sent::Stopped(at);
+                    return Ok(Sent::Stopped(at));
                 }
                 thread::sleep(Duration::from_millis(16));
             }
             thread::sleep(Duration::from_millis(100));
             w.mouse_up(to, Button::Left, 1, flags(m));
-            Sent::All
+            Ok(Sent::All)
         })
         .await
-        .unwrap_or(Sent::Nowhere)
+        .unwrap_or(Ok(Sent::Nowhere))
     }
 
     /// Half a click, for drags an agent drives step by step. The window hit
@@ -3045,6 +3062,20 @@ fn resolve_menu_pids(
         }
     }
     pids
+}
+
+/// What a press at `at` hits now: the window that takes it and the app's
+/// window hosting it, for `open_menu::press_reaches`. The look every route
+/// of a press aimed at a pop-up takes just before it presses, by the hit
+/// test of the posted press itself (`Worker::still_goes`).
+pub fn press_hit_at(at: (f64, f64)) -> Option<(u32, u32)> {
+    topmost_hit_in(&hits(), at).map(|h| (h.target.window_id, h.host.window_id))
+}
+
+/// Whether a press at `at` may go out: it is aimed at no pop-up, or at
+/// pop-up `aim`, which it still hits (`press_hit_at`).
+pub fn aimed_press_reaches(aim: Option<u32>, at: (f64, f64)) -> bool {
+    aim.is_none_or(|aim| press_reaches(aim, press_hit_at(at)))
 }
 
 /// The windows a press can reach, front to back, as

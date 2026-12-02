@@ -24,6 +24,9 @@
 //!   and before its press, which a test hook holds back
 //!   (`debugPressDelay`). The click is refused the same way and nothing
 //!   is sent.
+//! - A2: a press without coordinates, with the Agent Pointer left over the
+//!   card's "more" and the card closed since, is refused the same way, and
+//!   so is a drag that starts there.
 //! - A2: with the card open again, a background click on "more" opens the
 //!   menu at the real pointer, off the display. The reply says so.
 //! - A3, printed only: whether a click in the main window after the card
@@ -193,6 +196,12 @@ fn click(client: &McpClient, id: u64, at: [f64; 2], real: bool) -> Result<ToolRe
     if real {
         args["real_input"] = json!(true);
     }
+    client.tool("computer", args)
+}
+
+/// One `computer` action on display `id`.
+fn computer(client: &McpClient, id: u64, mut args: Value) -> Result<ToolResult> {
+    args["display_id"] = json!(id);
     client.tool("computer", args)
 }
 
@@ -370,6 +379,81 @@ fn background(
             && late.text().contains("closed before this click")
             && title.contains("got=none"),
         format!("{title:?} / {}", late.first_text()),
+    );
+
+    // A2. A press without coordinates goes to the Agent Pointer, which a
+    // move left over the card's "more". The card closes, and the press is
+    // refused like the click.
+    let opened = click(client, id, avatar, false)?;
+    sleep_ms(300);
+    ensure!(
+        !opened.is_error && cursor.title(client, id).contains("card=1"),
+        "setup: PopupsCursor's card didn't open for the press: {}",
+        opened.first_text()
+    );
+    let moved = computer(
+        client,
+        id,
+        json!({ "action": "mouse_move", "coordinate": more }),
+    )?;
+    ensure!(
+        !moved.is_error && cursor.title(client, id).contains("card=1"),
+        "setup: the move over the card: {}",
+        moved.first_text()
+    );
+    cursor.close_popups();
+    sleep_ms(400);
+    ensure!(
+        cursor.title(client, id).contains("card=0"),
+        "setup: SIGUSR1 didn't close the card before the press"
+    );
+    let press = computer(client, id, json!({ "action": "left_mouse_down" }))?;
+    if !press.is_error {
+        let _ = computer(client, id, json!({ "action": "left_mouse_up" }));
+    }
+    sleep_ms(300);
+    let title = cursor.title(client, id);
+    check(
+        "A2: a press without coordinates, with the Agent Pointer where a pop-up closed, is refused, and nothing reaches the window under it",
+        press.is_error
+            && press.text().contains("closed before this click")
+            && press.text().contains("under the pointer")
+            && title.contains("got=none"),
+        format!("{title:?} / {}", press.first_text()),
+    );
+
+    // A2. A drag that starts on the card, which closed since the
+    // screenshot, is refused the same way.
+    let opened = click(client, id, avatar, false)?;
+    sleep_ms(300);
+    ensure!(
+        !opened.is_error && cursor.title(client, id).contains("card=1"),
+        "setup: PopupsCursor's card didn't open for the drag: {}",
+        opened.first_text()
+    );
+    cursor.close_popups();
+    sleep_ms(400);
+    ensure!(
+        cursor.title(client, id).contains("card=0"),
+        "setup: SIGUSR1 didn't close the card before the drag"
+    );
+    let drag = computer(
+        client,
+        id,
+        json!({
+            "action": "left_click_drag",
+            "start_coordinate": more,
+            "coordinate": [more[0] + 60.0, more[1] + 40.0]
+        }),
+    )?;
+    sleep_ms(300);
+    let title = cursor.title(client, id);
+    check(
+        "A2: a drag that starts on a pop-up that closed since the screenshot is refused, and nothing reaches the window under it",
+        drag.is_error
+            && drag.text().contains("closed before this drag")
+            && title.contains("got=none"),
+        format!("{title:?} / {}", drag.first_text()),
     );
 
     // A2. The menu opens at the real pointer, off the display.

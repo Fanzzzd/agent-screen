@@ -152,6 +152,10 @@ pub struct Drag {
     pub to: (f64, f64),
     /// CGEventFlags bits.
     pub flags: u64,
+    /// The pop-up the agent's screenshot showed at `from`, when the drag
+    /// is aimed at one: the loan presses only while it is still there
+    /// (`open_menu::press_reaches`, #348).
+    pub aim: Option<u32>,
 }
 
 /// An item of an Electron app's menu bar, chosen with a real click on the
@@ -196,6 +200,10 @@ pub struct Click {
     pub element: Option<Box<agent_screen_model::real_click::Identity>>,
     /// When the agent first asked, by the queue's clock.
     pub asked_ms: u64,
+    /// The pop-up the agent's screenshot showed at `at`, when the click is
+    /// aimed at one: the loan presses only while it is still there
+    /// (`open_menu::press_reaches`, #348).
+    pub aim: Option<u32>,
 }
 
 impl Plan {
@@ -724,21 +732,27 @@ impl InputQueue {
         if plan.is_none() {
             // Not reachable: a request without a plan is never attached.
             self.queue.fail(id);
-            self.queue.finish(id, now);
+            self.queue.finish_unsent(id, now);
         }
         self.tick();
         plan.map(|plan| (id, plan))
     }
 
     /// The executor let go of everything the loan held. `failure` says why
-    /// it could not carry the loan out, if it couldn't.
-    pub fn finish_loan(&mut self, id: RequestId, failure: Option<String>) {
+    /// it could not carry the loan out, if it couldn't, and `sent` whether
+    /// it sent anything: a loan refused before its press sent nothing, and
+    /// leaves a pop-up hold it ran under on (`Queue::finish_unsent`).
+    pub fn finish_loan(&mut self, id: RequestId, failure: Option<String>, sent: bool) {
         if let Some(why) = failure {
             self.queue.fail(id);
             self.failures.insert(id, why);
         }
         let now = self.now();
-        self.queue.finish(id, now);
+        if sent {
+            self.queue.finish(id, now);
+        } else {
+            self.queue.finish_unsent(id, now);
+        }
         if self
             .queue
             .request(id)
@@ -795,13 +809,31 @@ impl InputQueue {
         self.opened.get(&id).copied()
     }
 
-    /// The hold real click `request` began is over
+    /// The hold real click `request` began is over: its pop-up closed
     /// (`Queue::release_popup`). Whether it was still on.
     pub fn release_popup(&mut self, request: RequestId) -> bool {
         let now = self.now();
         let released = self.queue.release_popup(request, now);
         self.tick();
         released
+    }
+
+    /// The session's next input on the display whose pop-up real click
+    /// `request` opened is over, one that took no loan, and sent
+    /// something or nothing (`sent`): the pop-up may have closed by it,
+    /// and the hold ends or goes on by what it sent
+    /// (`Queue::next_input`). Whether the hold ended.
+    pub fn next_input(&mut self, request: RequestId, sent: bool) -> bool {
+        self.popup_acted(request);
+        let input = if sent {
+            popup_hold::Input::Sent
+        } else {
+            popup_hold::Input::Nothing
+        };
+        let now = self.now();
+        let ended = self.queue.next_input(request, input, now);
+        self.tick();
+        ended
     }
 
     /// A grant that ended and waits for the executor's cleanup, once no
@@ -1388,6 +1420,7 @@ mod tests {
             from: (x, 100.0),
             to: (x + 50.0, 200.0),
             flags: 0,
+            aim: None,
         })
     }
 
@@ -1413,7 +1446,7 @@ mod tests {
     fn a_pop_up_a_real_click_opened_holds_the_modes_grant_past_the_clicks_reply() {
         let (mut input, owner, click) = loan_in_auto();
         assert!(input.popup_opened(click, 7, CARD));
-        input.finish_loan(click, None);
+        input.finish_loan(click, None, true);
         assert_eq!(input.popup_of(click), Some((CARD, true)));
         // The click's call read its result and declared the session done:
         // the grant stays, for the agent's next action in the pop-up.
@@ -1437,7 +1470,7 @@ mod tests {
     fn input_queue_done_ends_the_hold() {
         let (mut input, owner, click) = loan_in_auto();
         assert!(input.popup_opened(click, 7, CARD));
-        input.finish_loan(click, None);
+        input.finish_loan(click, None, true);
         input.loan_done(&owner, click);
         input.done(&owner);
         assert!(input.queue.grant().is_none());
@@ -1455,7 +1488,7 @@ mod tests {
         assert!(input.approve(input.queue.approval()));
         assert_eq!(input.start_loan().map(|(id, _)| id), Some(click));
         assert!(!input.popup_opened(click, 7, CARD));
-        input.finish_loan(click, None);
+        input.finish_loan(click, None, true);
         assert_eq!(input.popup_of(click), Some((CARD, false)));
         assert!(input.queue.popup_hold().is_none());
         // Nothing held, nothing for the grant's end to learn from.
@@ -1468,7 +1501,7 @@ mod tests {
         // the session sent nothing since.
         let (mut input, owner, click) = loan_in_auto();
         assert!(input.popup_opened(click, 7, CARD));
-        input.finish_loan(click, None);
+        input.finish_loan(click, None, true);
         input.loan_done(&owner, click);
         assert!(input.release_popup(click));
         let held = input.take_held().unwrap();
@@ -1479,19 +1512,20 @@ mod tests {
         // The session's next input ran: it may have closed the pop-up.
         let (mut input, owner, click) = loan_in_auto();
         assert!(input.popup_opened(click, 7, CARD));
-        input.finish_loan(click, None);
+        input.finish_loan(click, None, true);
         input.loan_done(&owner, click);
-        // Another hold's input marks nothing.
-        input.popup_acted(click + 1);
+        // Another hold's input marks nothing, and ends nothing.
+        assert!(!input.next_input(click + 1, true));
         assert!(!input.held.unwrap().acted);
-        input.popup_acted(click);
-        assert!(input.release_popup(click));
+        assert!(input.queue.popup_hold().is_some());
+        assert!(input.next_input(click, true));
+        assert!(input.queue.grant().is_none());
         assert!(input.take_held().unwrap().acted);
 
         // Its next real click, in the same grant, too.
         let (mut input, owner, click) = loan_in_auto();
         assert!(input.popup_opened(click, 7, CARD));
-        input.finish_loan(click, None);
+        input.finish_loan(click, None, true);
         let more = input
             .submit(owner, "b".into(), "Click".into(), Some(drag(20.0)))
             .unwrap();
@@ -1500,10 +1534,57 @@ mod tests {
     }
 
     #[test]
+    fn a_next_input_that_sent_nothing_leaves_the_hold_on() {
+        // A background click, refused before its press: the hold stays for
+        // the click the agent sends instead.
+        let (mut input, owner, click) = loan_in_auto();
+        assert!(input.popup_opened(click, 7, CARD));
+        input.finish_loan(click, None, true);
+        input.loan_done(&owner, click);
+        assert!(!input.next_input(click, false));
+        assert!(input.queue.grant().is_some());
+        assert_eq!(
+            input.status(&owner, None, false)["popupHold"]["windowId"],
+            77
+        );
+        // It may still have closed the pop-up: nothing is learned from it.
+        assert!(input.held.unwrap().acted);
+        assert!(input.next_input(click, true));
+        assert!(input.queue.grant().is_none());
+        assert!(input.ending().is_some_and(|end| end.restore));
+
+        // A real click, refused by the loan before its press, as when what
+        // is under the point changed: the same.
+        let (mut input, owner, click) = loan_in_auto();
+        assert!(input.popup_opened(click, 7, CARD));
+        input.finish_loan(click, None, true);
+        let more = input
+            .submit(owner.clone(), "b".into(), "Click".into(), Some(drag(20.0)))
+            .unwrap();
+        assert_eq!(input.start_loan().map(|(id, _)| id), Some(more));
+        input.finish_loan(more, Some("the content changed".into()), false);
+        input.loan_done(&owner, more);
+        assert!(input.queue.grant().is_some());
+        assert_eq!(
+            input.queue.popup_hold().map(|hold| hold.request),
+            Some(click)
+        );
+        assert!(input.ending().is_none());
+        // One that ran, and opened no pop-up of its own, ends the grant.
+        let again = input
+            .submit(owner, "c".into(), "Click".into(), Some(drag(30.0)))
+            .unwrap();
+        assert_eq!(input.start_loan().map(|(id, _)| id), Some(again));
+        input.finish_loan(again, None, true);
+        assert!(input.queue.grant().is_none());
+        assert!(input.ending().is_some_and(|end| end.restore));
+    }
+
+    #[test]
     fn a_grants_end_forgets_the_pop_up_it_was_held_for() {
         let (mut input, owner, click) = loan_in_auto();
         assert!(input.popup_opened(click, 7, CARD));
-        input.finish_loan(click, None);
+        input.finish_loan(click, None, true);
         input.loan_done(&owner, click);
         assert!(input.release_popup(click));
         let end = input.ending().unwrap();
@@ -1552,7 +1633,7 @@ mod tests {
         assert!(input.ran().is_empty());
         assert!(input.approve(input.queue.approval()));
         assert_eq!(input.start_loan().map(|(id, _)| id), Some(a));
-        input.finish_loan(a, None);
+        input.finish_loan(a, None, true);
         // The agent read its result: the request goes, its step stays.
         input.loan_done(&first, a);
         assert!(input.queue.request(a).is_none());
@@ -1563,7 +1644,7 @@ mod tests {
             .map(|(id, d, p)| (*id, *d, p.clone()))
             .collect();
         assert_eq!(ran, vec![(a, 1, drag(10.0)), (b, 2, drag(20.0))]);
-        input.finish_loan(b, None);
+        input.finish_loan(b, None, true);
         input.revoke();
         assert!(input.queue.grant().is_none());
         assert!(input.ran().is_empty());
@@ -1585,7 +1666,7 @@ mod tests {
         assert!(asked["elapsedSeconds"].as_f64().is_some());
         assert!(input.approve(input.queue.approval()));
         assert_eq!(input.start_loan().map(|(id, _)| id), Some(id));
-        input.finish_loan(id, None);
+        input.finish_loan(id, None, true);
         let state = input.status(&owner, Some(id), false);
         let r = &state["requests"][0];
         assert_eq!(r["state"], "completed");
