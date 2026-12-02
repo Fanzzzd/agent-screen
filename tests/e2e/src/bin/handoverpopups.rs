@@ -20,6 +20,10 @@
 //!   agent's screenshot, closes behind the agent's back (SIGUSR1). A click
 //!   aimed at the card's "more" is refused and nothing is sent: it would
 //!   have landed on the main window under the card.
+//! - A2: with the card open again, it closes after the click's first look
+//!   and before its press, which a test hook holds back
+//!   (`debugPressDelay`). The click is refused the same way and nothing
+//!   is sent.
 //! - A2: with the card open again, a background click on "more" opens the
 //!   menu at the real pointer, off the display. The reply says so.
 //! - A3, printed only: whether a click in the main window after the card
@@ -249,7 +253,7 @@ fn test(part_a: bool, part_b: bool) -> Result<()> {
 
     let result = (|| -> Result<()> {
         if part_a {
-            background(&client, id, &popups, &cursor)?;
+            background(&stage, &client, id, &popups, &cursor)?;
         }
         if part_b {
             real_pointer(&stage, &client, id, &popups)?;
@@ -269,7 +273,13 @@ fn test(part_a: bool, part_b: bool) -> Result<()> {
 }
 
 /// Part A: background input only.
-fn background(client: &McpClient, id: u64, popups: &Fixture, cursor: &Fixture) -> Result<()> {
+fn background(
+    stage: &Control,
+    client: &McpClient,
+    id: u64,
+    popups: &Fixture,
+    cursor: &Fixture,
+) -> Result<()> {
     // A1. Popups is not the front app: its card closes as it opens.
     let avatar = popups.point(client, id, "avatar", (40.0, 40.0))?;
     let reply = click(client, id, avatar, false)?;
@@ -314,6 +324,52 @@ fn background(client: &McpClient, id: u64, popups: &Fixture, cursor: &Fixture) -
             && stale.text().contains("closed before this click")
             && title.contains("got=none"),
         format!("{title:?} / {}", stale.first_text()),
+    );
+
+    // A2. A card still open as the click arrives closes before the press:
+    // the click's first look finds it, and the press must look again.
+    let opened = click(client, id, avatar, false)?;
+    sleep_ms(300);
+    ensure!(
+        !opened.is_error && cursor.title(client, id).contains("card=1"),
+        "setup: PopupsCursor's card didn't open for the late close: {}",
+        opened.first_text()
+    );
+    // An empty spot of the card: under it is the main window, which says
+    // `got=main` when pressed. The press waits on the input thread
+    // (debugPressDelay), and the card closes meanwhile.
+    let spot = cursor.point(client, id, "card", (40.0, 120.0))?;
+    let closes = cursor.log().matches("close card why=signal").count();
+    stage.call("debugPressDelay", json!({ "ms": 1200 }))?;
+    let pid = cursor.pid.to_string();
+    let closer = std::thread::spawn(move || {
+        sleep_ms(500);
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-USR1", &pid])
+            .status();
+    });
+    let asked = std::time::Instant::now();
+    let late = click(client, id, spot, false);
+    let took = asked.elapsed();
+    let _ = closer.join();
+    stage.call("debugPressDelay", json!({ "ms": 0 }))?;
+    let late = late?;
+    sleep_ms(300);
+    let title = cursor.title(client, id);
+    let log = cursor.log();
+    // Refused at the click's first look, it would have answered at once.
+    ensure!(
+        log.matches("close card why=signal").count() == closes + 1 && took.as_millis() >= 1000,
+        "setup: the card didn't close while the press waited ({} ms): {title:?} / {}\n{log}",
+        took.as_millis(),
+        late.first_text()
+    );
+    check(
+        "A2: a click whose pop-up closes after its first look, as the press goes out, is refused, and nothing reaches the window under it",
+        late.is_error
+            && late.text().contains("closed before this click")
+            && title.contains("got=none"),
+        format!("{title:?} / {}", late.first_text()),
     );
 
     // A2. The menu opens at the real pointer, off the display.

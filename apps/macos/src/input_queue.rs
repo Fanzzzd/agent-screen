@@ -55,6 +55,9 @@ pub struct InputQueue {
     /// The pop-up each real click opened, and whether it holds the grant
     /// open (ADR 0028), for the click's reply.
     opened: BTreeMap<RequestId, (Transient, bool)>,
+    /// The pop-up the open grant was last held for, until the grant's end
+    /// has read it (`take_held`).
+    held: Option<HeldPopup>,
     /// Per session's display, the last click refused because what was
     /// under its point changed, and how many times in a row.
     changed: BTreeMap<Owner, (String, u32)>,
@@ -224,6 +227,20 @@ impl MenuItem {
     }
 }
 
+/// A pop-up a grant was held for (ADR 0028), for what the grant's end
+/// teaches about its app (`popup_hold::learned_from_hold`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldPopup {
+    /// The real click that opened it.
+    pub request: RequestId,
+    /// Its app.
+    pub pid: i32,
+    pub window: u32,
+    /// The session acted on the display since: that input may have closed
+    /// the pop-up, as a choice in a menu does.
+    pub acted: bool,
+}
+
 impl Default for InputQueue {
     fn default() -> Self {
         Self {
@@ -235,6 +252,7 @@ impl Default for InputQueue {
             fronts: BTreeMap::new(),
             failures: BTreeMap::new(),
             opened: BTreeMap::new(),
+            held: None,
             changed: BTreeMap::new(),
             loan_ok: Arc::default(),
             ran: Vec::new(),
@@ -693,6 +711,11 @@ impl InputQueue {
         }
         let now = self.now();
         let id = self.queue.start(now)?;
+        // In a held grant this is its session's next input, and may close
+        // the pop-up.
+        if let Some(held) = self.held.as_mut() {
+            held.acted = true;
+        }
         let plan = self.plans.get(&id).cloned();
         self.follow_grant();
         if let (Some(plan), Some(request)) = (&plan, self.queue.request(id)) {
@@ -727,11 +750,11 @@ impl InputQueue {
         self.tick();
     }
 
-    /// The running real click `id` opened `popup`: in a grant the Autonomy
-    /// Mode opened, the grant is held open for it once the loan is over
-    /// (`popup_hold::after_click`, ADR 0028). Call it before `finish_loan`.
-    /// Whether the grant is held.
-    pub fn popup_opened(&mut self, id: RequestId, popup: Transient) -> bool {
+    /// The running real click `id` opened `popup` of app `pid`: in a grant
+    /// the Autonomy Mode opened, the grant is held open for it once the
+    /// loan is over (`popup_hold::after_click`, ADR 0028). Call it before
+    /// `finish_loan`. Whether the grant is held.
+    pub fn popup_opened(&mut self, id: RequestId, pid: i32, popup: Transient) -> bool {
         let now = self.now();
         let held = self
             .queue
@@ -742,7 +765,29 @@ impl InputQueue {
                 popup_hold::After::Restore => false,
             });
         self.opened.insert(id, (popup, held));
+        if held {
+            self.held = Some(HeldPopup {
+                request: id,
+                pid,
+                window: popup.window,
+                acted: false,
+            });
+        }
         held
+    }
+
+    /// The session sent an input to the display whose pop-up real click
+    /// `request` opened: from now on the pop-up may have closed by it.
+    pub fn popup_acted(&mut self, request: RequestId) {
+        if let Some(held) = self.held.as_mut().filter(|held| held.request == request) {
+            held.acted = true;
+        }
+    }
+
+    /// The pop-up the grant was held for, once: read as the grant ends,
+    /// before the user's front app is put back.
+    pub fn take_held(&mut self) -> Option<HeldPopup> {
+        self.held.take()
     }
 
     /// The pop-up real click `id` opened, and whether it held the grant.
@@ -769,6 +814,8 @@ impl InputQueue {
 
     pub fn ended(&mut self, end: GrantEnd) {
         self.queue.acknowledge_end(end.id);
+        // The next grant starts with no pop-up of the last one's.
+        self.held = None;
         self.tick();
     }
 
@@ -1365,7 +1412,7 @@ mod tests {
     #[test]
     fn a_pop_up_a_real_click_opened_holds_the_modes_grant_past_the_clicks_reply() {
         let (mut input, owner, click) = loan_in_auto();
-        assert!(input.popup_opened(click, CARD));
+        assert!(input.popup_opened(click, 7, CARD));
         input.finish_loan(click, None);
         assert_eq!(input.popup_of(click), Some((CARD, true)));
         // The click's call read its result and declared the session done:
@@ -1389,7 +1436,7 @@ mod tests {
     #[test]
     fn input_queue_done_ends_the_hold() {
         let (mut input, owner, click) = loan_in_auto();
-        assert!(input.popup_opened(click, CARD));
+        assert!(input.popup_opened(click, 7, CARD));
         input.finish_loan(click, None);
         input.loan_done(&owner, click);
         input.done(&owner);
@@ -1407,10 +1454,61 @@ mod tests {
             .unwrap();
         assert!(input.approve(input.queue.approval()));
         assert_eq!(input.start_loan().map(|(id, _)| id), Some(click));
-        assert!(!input.popup_opened(click, CARD));
+        assert!(!input.popup_opened(click, 7, CARD));
         input.finish_loan(click, None);
         assert_eq!(input.popup_of(click), Some((CARD, false)));
         assert!(input.queue.popup_hold().is_none());
+        // Nothing held, nothing for the grant's end to learn from.
+        assert_eq!(input.take_held(), None);
+    }
+
+    #[test]
+    fn the_grants_end_reads_the_held_pop_up_and_whether_the_session_acted() {
+        // The cap, the user's touch or the closed pop-up ended the hold:
+        // the session sent nothing since.
+        let (mut input, owner, click) = loan_in_auto();
+        assert!(input.popup_opened(click, 7, CARD));
+        input.finish_loan(click, None);
+        input.loan_done(&owner, click);
+        assert!(input.release_popup(click));
+        let held = input.take_held().unwrap();
+        assert_eq!((held.pid, held.window, held.acted), (7, 77, false));
+        // Read once.
+        assert_eq!(input.take_held(), None);
+
+        // The session's next input ran: it may have closed the pop-up.
+        let (mut input, owner, click) = loan_in_auto();
+        assert!(input.popup_opened(click, 7, CARD));
+        input.finish_loan(click, None);
+        input.loan_done(&owner, click);
+        // Another hold's input marks nothing.
+        input.popup_acted(click + 1);
+        assert!(!input.held.unwrap().acted);
+        input.popup_acted(click);
+        assert!(input.release_popup(click));
+        assert!(input.take_held().unwrap().acted);
+
+        // Its next real click, in the same grant, too.
+        let (mut input, owner, click) = loan_in_auto();
+        assert!(input.popup_opened(click, 7, CARD));
+        input.finish_loan(click, None);
+        let more = input
+            .submit(owner, "b".into(), "Click".into(), Some(drag(20.0)))
+            .unwrap();
+        assert_eq!(input.start_loan().map(|(id, _)| id), Some(more));
+        assert!(input.take_held().unwrap().acted);
+    }
+
+    #[test]
+    fn a_grants_end_forgets_the_pop_up_it_was_held_for() {
+        let (mut input, owner, click) = loan_in_auto();
+        assert!(input.popup_opened(click, 7, CARD));
+        input.finish_loan(click, None);
+        input.loan_done(&owner, click);
+        assert!(input.release_popup(click));
+        let end = input.ending().unwrap();
+        input.ended(end);
+        assert_eq!(input.take_held(), None);
     }
 
     #[test]

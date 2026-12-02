@@ -12,6 +12,7 @@ use super::windows::Grab;
 use crate::keychord::{KeyChord, Modifiers};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::key_window::{AppWindow, KeyWindow, key_window};
+use agent_screen_model::open_menu::press_reaches;
 use agent_screen_model::shared_app::{ClickEnd, bound_click_reaches, click_end, press_still_bound};
 use agent_screen_model::viewer_keys::{Focus, Look, Secrecy, look_again_unanswered, settled};
 use futures::channel::oneshot;
@@ -150,6 +151,9 @@ pub struct Clicked {
     /// A press of a click bound to an element's window was held back: the
     /// window there was no longer the element's.
     pub moved: bool,
+    /// A press of a click aimed at a pop-up was held back: the pop-up was
+    /// no longer at the point (`open_menu::press_reaches`).
+    pub closed: bool,
 }
 
 impl Clicked {
@@ -835,7 +839,11 @@ impl Forwarder {
     /// `check_front`, each goes out only if posted input reaches no window
     /// of the user's then (`posts_to`), checked after the wait for another
     /// display's input, just before it goes out. Else nothing is sent and
-    /// the hit is None.
+    /// the hit is None. When `aim` names the pop-up the agent's screenshot
+    /// showed at `at`, each press goes out only if it hits that window
+    /// (`open_menu::press_reaches`): one that closed since gets nothing,
+    /// and neither does the window under it (#348).
+    #[allow(clippy::too_many_arguments)]
     pub async fn click_in(
         &self,
         at: (f64, f64),
@@ -844,16 +852,23 @@ impl Forwarder {
         m: Modifiers,
         own: Option<Vec<u32>>,
         check_front: bool,
+        aim: Option<u32>,
     ) -> Clicked {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             w.expect = own;
             w.check_front = check_front;
+            w.aim = aim;
             w.front_took = None;
             w.moved = false;
+            w.closed = false;
             let count = count.max(1);
             let mut hit = None;
             let mut stopped_now = false;
+            let delay = PRESS_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed);
+            if aim.is_some() && delay > 0 {
+                thread::sleep(Duration::from_millis(delay));
+            }
             for index in 1..=count {
                 // A takeover since the agent asked: no press of its lands on
                 // the display the user now operates (#287).
@@ -875,11 +890,13 @@ impl Forwarder {
             }
             w.expect = None;
             w.check_front = false;
+            w.aim = None;
             Clicked {
                 hit,
                 stopped: stopped_now,
                 front_took: std::mem::take(&mut w.front_took),
                 moved: std::mem::take(&mut w.moved),
+                closed: std::mem::take(&mut w.closed),
             }
         })
         .await
@@ -926,28 +943,44 @@ impl Forwarder {
 
     /// Half a click, for drags an agent drives step by step. The window hit
     /// by the press, or None when there is nothing under the point.
-    pub async fn button(&self, at: (f64, f64), down: bool, m: Modifiers) -> Option<WindowTarget> {
+    ///
+    /// A press aimed at a pop-up (`aim`, as for `click_in`) goes out only
+    /// onto that pop-up: `Err` when it was no longer at the point, and
+    /// nothing was sent.
+    pub async fn button(
+        &self,
+        at: (f64, f64),
+        down: bool,
+        m: Modifiers,
+        aim: Option<u32>,
+    ) -> Result<Option<WindowTarget>, PopupClosed> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             // A takeover since the agent asked: its press must not land
             // after the release the takeover sent.
             if down && stopped.load(std::sync::atomic::Ordering::Relaxed) {
-                return None;
+                return Ok(None);
             }
             if down {
+                w.aim = aim;
+                w.closed = false;
                 let hit = w.mouse_down(at, Button::Left, 1, flags(m));
+                w.aim = None;
+                if std::mem::take(&mut w.closed) {
+                    return Err(PopupClosed);
+                }
                 if let Some(g) = &mut w.gesture {
                     g.agent = true;
                 }
-                hit
+                Ok(hit)
             } else {
                 let target = w.gesture.as_ref().map(|g| g.target);
                 w.mouse_up(at, Button::Left, 1, flags(m));
-                target
+                Ok(target)
             }
         })
         .await
-        .flatten()
+        .unwrap_or(Ok(None))
     }
 
     /// The agent moves the pointer: a drag while it holds the button down.
@@ -1679,7 +1712,28 @@ struct Worker {
     /// Set when a bound click's press was held back because the element's
     /// window was no longer at the point.
     moved: bool,
+    /// For an agent's press aimed at a pop-up its screenshot showed: that
+    /// pop-up's window. A press that would hit another window goes nowhere
+    /// (`open_menu::press_reaches`).
+    aim: Option<u32>,
+    /// Set when a press was held back because the pop-up it was aimed at
+    /// was no longer at the point.
+    closed: bool,
     seed: u64,
+}
+
+/// A press aimed at a pop-up found it gone: nothing was sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PopupClosed;
+
+/// Test hook (`debugPressDelay`): how long a click aimed at a pop-up
+/// waits on the input thread before its first press, in milliseconds, so a
+/// script can close the pop-up between the click's first look and the
+/// press. 0 is none.
+static PRESS_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn set_press_delay_for_tests(ms: u64) {
+    PRESS_DELAY_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[derive(Clone, Copy)]
@@ -1731,6 +1785,8 @@ impl Worker {
             user_press: false,
             expect: None,
             check_front: false,
+            aim: None,
+            closed: false,
             front_took: None,
             moved: false,
             seed: std::process::id() as u64 ^ 0x9e37_79b9_7f4a_7c15,
@@ -1930,6 +1986,18 @@ impl Worker {
             self.moved = true;
             return None;
         }
+        // A press aimed at a pop-up goes only onto it, checked here, as the
+        // press goes out: once it closed, the window under it gets nothing.
+        if let Some(aim) = self.aim
+            && !press_reaches(aim, hit.map(|h| (h.target.window_id, h.host.window_id)))
+        {
+            log::info!(
+                "input: press at {at:?} found {:?} there, not the pop-up {aim} it was aimed at; nothing sent",
+                hit.map(|h| h.target.window_id)
+            );
+            self.closed = true;
+            return None;
+        }
         let popup_menu = CGWindowLevelForKey(CGWindowLevelKey::PopUpMenuWindowLevelKey) as i64;
         let Some(hit) = hit else {
             // Clicking empty space on a display where an NSMenu (`layer == 101`)
@@ -2056,6 +2124,18 @@ impl Worker {
     /// posted input reaches no window of the user's (`posts_to`). On a miss
     /// it records why, and nothing is sent. Any other click goes on.
     fn still_goes(&mut self, at: (f64, f64), hit: Hit) -> bool {
+        // A press aimed at a pop-up: the pop-up may have closed during the
+        // wait, as when the grant that held its app in front ended.
+        if let Some(aim) = self.aim {
+            let now = topmost_hit_in(&hits(), at).map(|h| (h.target.window_id, h.host.window_id));
+            if !press_reaches(aim, now) {
+                log::info!(
+                    "input: press at {at:?} now finds {now:?} there, not the pop-up {aim} it was aimed at; nothing sent"
+                );
+                self.closed = true;
+                return false;
+            }
+        }
         if let Some(own) = &self.expect {
             let ids = |h: &Hit| (h.target.window_id, h.host.window_id);
             let now = topmost_hit_in(&hits(), at).map(|h| ids(&h));
@@ -2965,6 +3045,15 @@ fn resolve_menu_pids(
         }
     }
     pids
+}
+
+/// The windows a press can reach, front to back, as
+/// `agent_screen_model::open_menu` reads them: what a screenshot shows at a
+/// point, and what is there now (`aimed_popup`, `aim_holds`).
+pub fn reachable_listed() -> Vec<agent_screen_model::open_menu::Listed> {
+    let menu = CGWindowLevelForKey(CGWindowLevelKey::MainMenuWindowLevelKey) as i64;
+    let status = CGWindowLevelForKey(CGWindowLevelKey::StatusWindowLevelKey) as i64;
+    cg::on_screen_hit_listed(menu, status)
 }
 
 /// Windows input can reach, front to back, without scanning off-screen

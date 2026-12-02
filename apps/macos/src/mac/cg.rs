@@ -330,12 +330,28 @@ pub fn on_screen_listed() -> Vec<agent_screen_model::open_menu::Listed> {
 /// On-screen windows input can reach, front to back, without reading window
 /// titles. Filters by layer, alpha and owner before allocating anything.
 pub fn on_screen_hit_candidates(menu: i64, status: i64) -> Vec<(WindowTarget, i64, Rect)> {
+    on_screen_hit_listed(menu, status)
+        .into_iter()
+        .map(|w| {
+            let target = WindowTarget {
+                pid: w.pid,
+                window_id: w.window,
+            };
+            (target, w.layer, w.bounds)
+        })
+        .collect()
+}
+
+/// The same windows, the ones a press can reach, front to back, with their
+/// alpha: what a screenshot shows at a point, for
+/// `agent_screen_model::open_menu::aimed_popup`.
+pub fn on_screen_hit_listed(menu: i64, status: i64) -> Vec<agent_screen_model::open_menu::Listed> {
     let me = std::process::id() as i32;
     let mut out = Vec::new();
     list_raw(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         0,
-        |pid, window_id, layer, bounds, info| {
+        |pid, window, layer, bounds, info| {
             if pid == me || !(0..1000).contains(&layer) || layer == menu || layer == status {
                 return;
             }
@@ -347,7 +363,13 @@ pub fn on_screen_hit_candidates(menu: i64, status: i64) -> Vec<(WindowTarget, i6
             if owner == "Window Server" || owner == "Dock" {
                 return;
             }
-            out.push((WindowTarget { pid, window_id }, layer, bounds));
+            out.push(agent_screen_model::open_menu::Listed {
+                window,
+                pid,
+                layer,
+                alpha,
+                bounds,
+            });
         },
     );
     out

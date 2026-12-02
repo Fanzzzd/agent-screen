@@ -244,9 +244,6 @@ pub struct Shell {
     /// grant start, whether a loan runs, and whether cleanup after a grant
     /// is under way.
     real_saved: Option<crate::mac::real_input::Saved>,
-    /// The app and window of the pop-up the open grant is held for, if any
-    /// (ADR 0028).
-    popup_held: Option<(i32, u32)>,
     loan_running: bool,
     restoring: bool,
     /// The first loan of a grant waits for the user's hand to rest; a
@@ -991,7 +988,6 @@ impl Shell {
             permissions: permissions::status(),
             notifications: notify::Auth::Unknown,
             real_saved: None,
-            popup_held: None,
             loan_running: false,
             quiet_check: false,
             mode_opening: false,
@@ -2230,7 +2226,8 @@ impl Shell {
                     if real_input::touched() && core.input_queue.queue.grant().is_some() {
                         core.input_queue.revoke();
                     }
-                    let held = popup.filter(|(_, popup)| core.input_queue.popup_opened(id, *popup));
+                    let held = popup
+                        .filter(|(pid, popup)| core.input_queue.popup_opened(id, *pid, *popup));
                     core.input_queue.finish_loan(id, failure);
                     cx.notify();
                     held
@@ -2240,7 +2237,6 @@ impl Shell {
                         "input queue: request {id} opened pop-up {} of app {pid}; the grant is held for it",
                         popup.window
                     );
-                    shell.popup_held = Some((pid, popup.window));
                     shell.watch_popup_hold(id, popup.window, cx);
                 }
                 shell.drive_queue(cx);
@@ -2597,10 +2593,11 @@ impl Shell {
     ) {
         use crate::mac::{activity, armed_hold, real_input};
         let touched = real_input::touched();
-        // A pop-up the grant was held for, still open as the user's front
-        // app comes back and gone right after, teaches that its app shows
-        // pop-ups only in front (`popup_hold::learned_from_hold`).
-        let popup = self.popup_held.take();
+        // A pop-up the grant was held for, still open as the front app
+        // changes from its app to the user's and gone right after, teaches
+        // that its app shows pop-ups only in front, unless the session's
+        // own input may have closed it (`popup_hold::learned_from_hold`).
+        let popup = self.core.update(cx, |core, _| core.input_queue.take_held());
         // Kept even when nothing is put back: the held keys go out only to
         // the saved front (#342).
         let saved = self.real_saved.take();
@@ -2615,25 +2612,20 @@ impl Shell {
             cx.background_executor()
                 .spawn(async move {
                     use agent_screen_model::autonomy::GrantClose;
-                    let popup = popup.filter(|(_, window)| crate::mac::popups::open(*window));
+                    // Read before anything is put back.
+                    let popup = popup.map(|held| {
+                        crate::mac::popups::Held::at_end(held.pid, held.window, held.acted)
+                    });
                     let confirmed = match (close, saved) {
                         (GrantClose::Restore, Some(saved)) => real_input::restore_by_mode(saved),
                         (GrantClose::Verify, Some(saved)) => real_input::still_front(saved),
                         _ => false,
                     };
-                    if let Some((pid, window)) = popup {
-                        // Off this thread: the held keys must not wait.
-                        std::thread::spawn(move || {
-                            std::thread::sleep(Duration::from_millis(
-                                agent_screen_model::popup_hold::OPENS_WAIT_MS,
-                            ));
-                            if agent_screen_model::popup_hold::learned_from_hold(
-                                true,
-                                crate::mac::popups::open(window),
-                            ) {
-                                crate::mac::popups::learn(pid);
-                            }
-                        });
+                    // Only a front app that did change teaches: a grant
+                    // whose end only checked the front, or could not put
+                    // it back, closed no pop-up that way.
+                    if let Some(popup) = popup {
+                        popup.learn_after();
                     }
                     if !confirmed && armed_hold::held() > 0 {
                         log::info!(

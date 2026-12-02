@@ -118,16 +118,6 @@ pub fn popups(listed: &[Listed], display: Rect) -> Vec<Menu> {
         .collect()
 }
 
-/// The pop-ups an app drew itself among `listed`: what a screenshot shows
-/// of them, for `click_may_go`.
-pub fn transients(listed: &[Menu]) -> Vec<Menu> {
-    listed
-        .iter()
-        .filter(|m| m.kind == Kind::Transient)
-        .copied()
-        .collect()
-}
-
 /// How long, after an input, a menu that was open at the agent's last
 /// call gets to start fading out, in ms: the chosen item's flash and some
 /// margin.
@@ -192,22 +182,66 @@ pub fn input_may_go(seen: &[u32], listed: &[Menu]) -> bool {
     seen.is_empty() || open(listed).iter().any(|w| seen.contains(w))
 }
 
+/// The pop-up a click is aimed at: the window the agent's last screenshot
+/// showed at the click's point, when that is a pop-up its app drew itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Aim {
+    pub window: u32,
+    /// As the screenshot showed it.
+    pub alpha: f64,
+}
+
+/// The front-most visible window at `at` among `listed`, front to back, and
+/// the windows behind it.
+fn front_at(listed: &[Listed], at: (f64, f64)) -> Option<(&Listed, &[Listed])> {
+    let index = listed
+        .iter()
+        .position(|w| w.alpha > 0.0 && w.bounds.contains(at))?;
+    Some((&listed[index], &listed[index + 1..]))
+}
+
+/// What a click at `at`, global points, is aimed at, when that is a pop-up
+/// its app drew itself: the front-most visible window at the point in what
+/// the agent's last screenshot showed (`shown`, the windows a press can
+/// reach, front to back). None for any other window there, and for a
+/// pop-up behind one: a sheet or a document that covers a pop-up is what
+/// the agent saw and clicks, whatever becomes of the pop-up under it.
+pub fn aimed_popup(shown: &[Listed], at: (f64, f64)) -> Option<Aim> {
+    let (front, under) = front_at(shown, at)?;
+    let popup = Menu::of(front, under)?;
+    (popup.kind == Kind::Transient).then_some(Aim {
+        window: popup.window,
+        alpha: popup.alpha,
+    })
+}
+
+/// Whether a click at `at` still reaches the pop-up it is aimed at, in
+/// the windows a press can reach now (`now`, front to back): the front-most
+/// visible window at the point is that pop-up, no fainter than it was
+/// shown. Told by the window alone, not by its shape again: a pop-up whose
+/// larger window moved or shrank is still the pop-up. Otherwise it closed,
+/// moved off the point, as a panel the app reuses for the next card, is
+/// fading out, or another window covers it.
+pub fn aim_holds(aim: &Aim, at: (f64, f64), now: &[Listed]) -> bool {
+    front_at(now, at)
+        .is_some_and(|(front, _)| front.window == aim.window && front.alpha >= aim.alpha * 0.99)
+}
+
 /// Whether a click at `at`, global points, may go out: it is not aimed at a
-/// pop-up the app drew itself that the agent's last screenshot showed
-/// (`shown`, front to back) and that is gone now (`listed`). Aimed at one
-/// means inside the front-most of them at the point. Gone means no longer
-/// listed, moved off the point, as a panel the app reuses for the next
-/// card, or fainter than it was shown, so fading out.
-pub fn click_may_go(shown: &[Menu], at: (f64, f64), listed: &[Menu]) -> bool {
-    let Some(aimed) = shown
-        .iter()
-        .find(|m| m.kind == Kind::Transient && m.bounds.contains(at))
-    else {
-        return true;
-    };
-    listed
-        .iter()
-        .any(|m| m.window == aimed.window && m.bounds.contains(at) && m.alpha >= aimed.alpha * 0.99)
+/// pop-up the agent's last screenshot showed (`aimed_popup`) that is no
+/// longer at the point (`aim_holds`), where it would land on the window
+/// under it.
+pub fn click_may_go(shown: &[Listed], at: (f64, f64), now: &[Listed]) -> bool {
+    aimed_popup(shown, at).is_none_or(|aim| aim_holds(&aim, at, now))
+}
+
+/// Whether a press aimed at pop-up `aim` may go out, as it is about to:
+/// the window it hits (`hit`, the window that takes the press and the
+/// app's window hosting it) is that pop-up. Checked after every wait
+/// before the press, so one that closed meanwhile gets nothing, and
+/// neither does the window under it.
+pub fn press_reaches(aim: u32, hit: Option<(u32, u32)>) -> bool {
+    hit.is_some_and(|(target, host)| target == aim || host == aim)
 }
 
 /// Whether text the agent typed went to an open menu rather than a field:
@@ -249,10 +283,6 @@ mod tests {
     /// A chat app's profile card over its main window.
     fn card(id: u32) -> Listed {
         window(id, 7, 0, Rect::new(2300.0, 150.0, 240.0, 180.0))
-    }
-
-    fn shown(listed: &[Listed]) -> Vec<Menu> {
-        transients(&popups(listed, DISPLAY))
     }
 
     #[test]
@@ -319,8 +349,6 @@ mod tests {
             ..card(2)
         };
         assert_eq!(popups(&[clear, main()], DISPLAY), vec![]);
-        // Only the app's own pop-ups are `transients`.
-        assert_eq!(transients(&got).len(), 1);
     }
 
     #[test]
@@ -340,78 +368,121 @@ mod tests {
 
     #[test]
     fn a_click_aimed_at_a_pop_up_that_closed_is_refused() {
-        let seen = shown(&[card(2), main()]);
+        let seen = [card(2), main()];
         let inside = (2400.0, 200.0);
         let beside = (2700.0, 500.0);
+        assert_eq!(
+            aimed_popup(&seen, inside),
+            Some(Aim {
+                window: 2,
+                alpha: 1.0
+            })
+        );
         // Still open: the click goes out.
-        assert!(click_may_go(
-            &seen,
-            inside,
-            &popups(&[card(2), main()], DISPLAY)
-        ));
+        assert!(click_may_go(&seen, inside, &[card(2), main()]));
         // Closed since the screenshot: the click would land on the window
         // under it.
-        assert!(!click_may_go(&seen, inside, &popups(&[main()], DISPLAY)));
+        assert!(!click_may_go(&seen, inside, &[main()]));
         // A click elsewhere in the window goes out either way.
-        assert!(click_may_go(&seen, beside, &popups(&[main()], DISPLAY)));
+        assert_eq!(aimed_popup(&seen, beside), None);
+        assert!(click_may_go(&seen, beside, &[main()]));
         // Nothing was shown.
         assert!(click_may_go(&[], inside, &[]));
     }
 
     #[test]
     fn a_pop_up_that_moved_or_fades_is_gone_for_the_click() {
-        let seen = shown(&[card(2), main()]);
+        let seen = [card(2), main()];
         let inside = (2400.0, 200.0);
         // The app reuses the panel for another card, elsewhere.
         let moved = window(2, 7, 0, Rect::new(2600.0, 400.0, 240.0, 180.0));
-        assert!(!click_may_go(
-            &seen,
-            inside,
-            &popups(&[moved, main()], DISPLAY)
-        ));
+        assert!(!click_may_go(&seen, inside, &[moved, main()]));
         // Fading out.
         let fading = Listed {
             alpha: 0.4,
             ..card(2)
         };
-        assert!(!click_may_go(
-            &seen,
-            inside,
-            &popups(&[fading, main()], DISPLAY)
-        ));
+        assert!(!click_may_go(&seen, inside, &[fading, main()]));
         // Translucent by design, shown and still so.
         let glass = Listed {
             alpha: 0.9,
             ..card(2)
         };
-        let seen = shown(&[glass, main()]);
-        assert!(click_may_go(
-            &seen,
-            inside,
-            &popups(&[glass, main()], DISPLAY)
-        ));
+        assert!(click_may_go(&[glass, main()], inside, &[glass, main()]));
     }
 
     #[test]
     fn the_front_most_pop_up_at_the_point_is_the_one_aimed_at() {
         // A menu the card opened, over the card.
         let more = window(5, 7, 0, Rect::new(2380.0, 180.0, 180.0, 90.0));
-        let seen = shown(&[more, card(2), main()]);
-        assert_eq!(seen.len(), 2);
+        let seen = [more, card(2), main()];
         let on_menu = (2400.0, 200.0);
+        assert_eq!(aimed_popup(&seen, on_menu).map(|a| a.window), Some(5));
         // The menu closed and the card stayed: a click on an item would
         // press the card.
-        assert!(!click_may_go(
-            &seen,
-            on_menu,
-            &popups(&[card(2), main()], DISPLAY)
-        ));
+        assert!(!click_may_go(&seen, on_menu, &[card(2), main()]));
         // A click on the card beside the menu goes out.
-        assert!(click_may_go(
-            &seen,
-            (2320.0, 300.0),
-            &popups(&[card(2), main()], DISPLAY)
-        ));
+        assert!(click_may_go(&seen, (2320.0, 300.0), &[card(2), main()]));
+    }
+
+    #[test]
+    fn a_window_over_the_pop_up_is_what_the_click_is_aimed_at() {
+        // A second document of the app covers the card in the screenshot:
+        // the agent saw the document there, not the card.
+        let document = window(8, 7, 0, Rect::new(2150.0, 120.0, 780.0, 590.0));
+        let seen = [document, card(2), main()];
+        let inside = (2400.0, 200.0);
+        assert_eq!(aimed_popup(&seen, inside), None);
+        // The hidden card closes: the click on the document still goes out.
+        assert!(click_may_go(&seen, inside, &[document, main()]));
+        // Another app's window over it, the same.
+        let theirs = window(9, 9, 0, Rect::new(2200.0, 100.0, 500.0, 400.0));
+        let seen = [theirs, card(2), main()];
+        assert_eq!(aimed_popup(&seen, inside), None);
+        assert!(click_may_go(&seen, inside, &[theirs, main()]));
+        // A window ordered in but invisible covers nothing.
+        let clear = Listed {
+            alpha: 0.0,
+            ..document
+        };
+        assert_eq!(
+            aimed_popup(&[clear, card(2), main()], inside).map(|a| a.window),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn a_pop_up_still_there_holds_whatever_its_larger_window_does() {
+        let seen = [card(2), main()];
+        let inside = (2400.0, 200.0);
+        // The app's main window moved away under the card, shrank, or went:
+        // the card is still what is at the point.
+        let moved = window(1, 7, 0, Rect::new(3000.0, 100.0, 800.0, 600.0));
+        assert!(click_may_go(&seen, inside, &[card(2), moved]));
+        let shrunk = window(1, 7, 0, Rect::new(2300.0, 150.0, 250.0, 190.0));
+        assert!(click_may_go(&seen, inside, &[card(2), shrunk]));
+        assert!(click_may_go(&seen, inside, &[card(2)]));
+    }
+
+    #[test]
+    fn a_window_that_came_over_the_pop_up_takes_the_click_from_it() {
+        let seen = [card(2), main()];
+        let inside = (2400.0, 200.0);
+        // A sheet opened over the card since the screenshot: the press
+        // would go to the sheet.
+        let sheet = window(6, 7, 0, Rect::new(2250.0, 120.0, 400.0, 300.0));
+        assert!(!click_may_go(&seen, inside, &[sheet, card(2), main()]));
+    }
+
+    #[test]
+    fn a_press_goes_out_only_onto_the_pop_up_it_is_aimed_at() {
+        // The pop-up takes the press itself.
+        assert!(press_reaches(2, Some((2, 2))));
+        // A view another process draws in it.
+        assert!(press_reaches(2, Some((30, 2))));
+        // It closed: the window under it is there, or nothing.
+        assert!(!press_reaches(2, Some((1, 1))));
+        assert!(!press_reaches(2, None));
     }
 
     #[test]

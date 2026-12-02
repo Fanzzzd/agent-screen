@@ -166,10 +166,30 @@ pub fn learns(seen_open: bool, seen_closed: bool, app_front: bool) -> bool {
     background_note(seen_open, seen_closed, app_front, false) == Some(BackgroundNote::ClosedAtOnce)
 }
 
-/// Whether a hold's end taught the same: the pop-up was open until the
-/// user's front app came back, and gone after.
-pub fn learned_from_hold(open_before_restore: bool, open_after: bool) -> bool {
-    open_before_restore && !open_after
+/// How a hold ended, for `learned_from_hold`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HoldEnd {
+    /// The session acted on the display after the click that opened the
+    /// pop-up: that input may have closed it, as a choice in a menu does.
+    pub acted: bool,
+    /// The pop-up was open as the hold ended, before anything was put back.
+    pub open_before: bool,
+    /// The pop-up's app was the front app then.
+    pub front_before: bool,
+    /// Another app is in front after: the user's front app came back, as
+    /// macOS names it, not only as asked for.
+    pub front_left: bool,
+    /// The pop-up is still open after that.
+    pub open_after: bool,
+}
+
+/// Whether a hold's end taught the same: the pop-up was open, with its app
+/// in front, until the front app changed to another, and gone after, with
+/// no input of the session's to close it. A grant whose end only checked
+/// the user's front app, or whose restore failed, changed no front app and
+/// teaches nothing: the pop-up closed for another reason.
+pub fn learned_from_hold(end: HoldEnd) -> bool {
+    !end.acted && end.open_before && end.front_before && end.front_left && !end.open_after
 }
 
 /// What happened to the app's pop-ups after a background click, from looks
@@ -213,6 +233,15 @@ impl Watch {
     /// Nothing more to learn by looking again.
     pub fn settled(&self) -> bool {
         self.seen_open && self.seen_closed
+    }
+
+    /// Whether a reply takes this click's watch away with its note: once
+    /// what it saw settles the note (a pop-up came and went, or opened off
+    /// the display), or its time is up (`over`). Until then the watch
+    /// stays for a later reply, so a pop-up that opens and closes after the
+    /// click's own screenshot is still told.
+    pub fn taken(&self, over: bool) -> bool {
+        over || self.elsewhere || self.settled()
     }
 
     /// The note for the click's reply (`background_note`): a pop-up off
@@ -405,10 +434,45 @@ mod tests {
         assert!(!learns(true, true, true));
         assert!(!learns(true, false, false));
         assert!(!learns(false, false, false));
-        assert!(learned_from_hold(true, false));
+    }
+
+    #[test]
+    fn a_hold_teaches_only_when_the_front_app_changed_under_an_open_pop_up() {
+        // Open, in front, until the user's front app came back; gone after.
+        let taught = HoldEnd {
+            acted: false,
+            open_before: true,
+            front_before: true,
+            front_left: true,
+            open_after: false,
+        };
+        assert!(learned_from_hold(taught));
         // Already closed before the front went back, or still open after.
-        assert!(!learned_from_hold(false, false));
-        assert!(!learned_from_hold(true, true));
+        assert!(!learned_from_hold(HoldEnd {
+            open_before: false,
+            ..taught
+        }));
+        assert!(!learned_from_hold(HoldEnd {
+            open_after: true,
+            ..taught
+        }));
+        // The grant's end only checked the user's front app, or the restore
+        // failed: no front app changed, so the pop-up closed another way.
+        assert!(!learned_from_hold(HoldEnd {
+            front_left: false,
+            ..taught
+        }));
+        // The app was no longer in front as the hold ended.
+        assert!(!learned_from_hold(HoldEnd {
+            front_before: false,
+            ..taught
+        }));
+        // The agent's next input ran: a choice in the pop-up closes it.
+        assert!(!learned_from_hold(HoldEnd {
+            acted: true,
+            ..taught
+        }));
+        assert!(!learned_from_hold(HoldEnd::default()));
     }
 
     #[test]
@@ -423,6 +487,32 @@ mod tests {
         assert!(watch.seen_closed && watch.settled());
         assert_eq!(watch.note(false, false), Some(BackgroundNote::ClosedAtOnce));
         assert_eq!(watch.note(true, false), None);
+    }
+
+    #[test]
+    fn a_reply_takes_a_watch_only_once_it_is_settled_or_over() {
+        let mut watch = Watch::default();
+        let before = [main()];
+        // Nothing yet, 200 ms after the click: the watch stays.
+        watch.look(&before, &[main()], 7, DISPLAY);
+        assert!(!watch.taken(false));
+        // The pop-up shows in the click's own screenshot: still watched.
+        watch.look(&before, &[card(2), main()], 7, DISPLAY);
+        assert!(!watch.taken(false));
+        assert_eq!(watch.note(false, false), None);
+        // It closes after that reply: the next reply tells.
+        watch.look(&before, &[main()], 7, DISPLAY);
+        assert!(watch.taken(false));
+        assert_eq!(watch.note(false, false), Some(BackgroundNote::ClosedAtOnce));
+        // Nothing ever opened: taken when its time is up.
+        let quiet = Watch::default();
+        assert!(!quiet.taken(false));
+        assert!(quiet.taken(true));
+        // A pop-up off the display settles it at once.
+        let mut away = Watch::default();
+        let menu = window(5, 7, MENU_LAYER, Rect::new(300.0, 300.0, 180.0, 90.0));
+        away.look(&before, &[menu, main()], 7, DISPLAY);
+        assert!(away.taken(false));
     }
 
     #[test]
