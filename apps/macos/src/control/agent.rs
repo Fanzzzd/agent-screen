@@ -1489,7 +1489,7 @@ async fn handle_one(
                 c.displays.get(id).map_or((false, false), |d| {
                     (
                         d.requests.is_open(Kind::Help) && !d.takeover,
-                        d.requests.is_open(Kind::Control),
+                        d.requests.agent_asked_control(),
                     )
                 })
             });

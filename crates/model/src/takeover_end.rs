@@ -215,6 +215,12 @@ impl Watch {
     /// and the quiet starts over.
     pub fn input(&mut self, at: Instant) {
         self.last_input = Some(self.last_input.map_or(at, |t| t.max(at)));
+        // Input that drains after the Viewer left was on its way before:
+        // it counts for the touch guard, but withdraws neither the
+        // departure's signal nor a Keep.
+        if self.away {
+            return;
+        }
         self.quiet_since = Some(self.quiet_since.map_or(at, |t| t.max(at)));
         self.left = None;
         self.kept = false;
@@ -793,6 +799,45 @@ mod tests {
         );
     }
 
+    /// Review r5: input already on its way when the Viewer left drains
+    /// after it. It keeps the touch guard current but withdraws neither
+    /// the collapse signal nor a Keep.
+    #[test]
+    fn input_draining_after_the_viewer_left_keeps_the_signal_and_keep() {
+        let t = Instant::now();
+        let mut w = Watch::default();
+        w.input(t);
+        w.viewer_left(t + secs(1), Departure::Collapsed);
+        w.input(t + secs(1));
+        w.press(t + secs(1), true);
+        assert_eq!(
+            signal(&w, t + secs(1) + RESUME_GUARD),
+            Some(Signal::ViewerClosed),
+            "the collapse still stands"
+        );
+        assert_eq!(w.last_input, Some(t + secs(1)));
+        w.viewer_back(t + secs(2));
+        w.input(t + secs(2));
+        w.keep();
+        w.viewer_left(t + secs(3), Departure::Collapsed);
+        w.input(t + secs(3));
+        assert!(w.kept, "a late input does not undo Keep");
+    }
+
+    /// Review r5: Agent Screen's own card is not the agent's request, so
+    /// a withdraw leaves it and a timed-out wait is not on it.
+    #[test]
+    fn the_agents_withdraw_leaves_agent_screens_card() {
+        let t = Instant::now();
+        let mut d = displays();
+        d.begin_takeover(7);
+        d.note_viewer_left(7, t, Departure::Collapsed);
+        assert!(left_ask(&d));
+        assert_eq!(d.waiting_on(7), None);
+        assert!(!d.withdraw_control_request(7));
+        assert!(left_ask(&d), "the card stays");
+    }
+
     /// GH#352 reviews 2 and 3: Keep keeps the Takeover and withdraws every
     /// signal; no signal, ask or resume comes until fresh input.
     #[test]
@@ -849,6 +894,8 @@ mod tests {
             Some(Signal::ViewerClosed),
             "it stands"
         );
+        // Viewer input comes only with the Viewer back on the display.
+        w.viewer_back(t + secs(10));
         w.input(t + secs(10));
         assert_eq!(
             take(&mut w, t + secs(10) + IDLE_DONE).map(|c| c.signal),

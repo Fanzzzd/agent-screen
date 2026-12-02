@@ -363,6 +363,12 @@ impl Requests {
         }
     }
 
+    /// Whether the agent itself has a Control Request open, not the card
+    /// Agent Screen shows because the user left the Viewer.
+    pub fn agent_asked_control(&self) -> bool {
+        matches!(self.control(), Some((_, false)))
+    }
+
     pub fn window(&self) -> Option<&NamedWindow> {
         match &self.get(Kind::Window)?.ask {
             Ask::Window { window, .. } => Some(window),
@@ -603,9 +609,10 @@ impl<H> Displays<H> {
     /// and so does a wait for it.
     pub fn withdraw_control_request(&mut self, id: DisplayId) -> bool {
         self.get_mut(id).is_some_and(|d| {
-            d.requests
-                .resolve(Kind::Control, Resolution::Withdrawn)
-                .is_some()
+            d.requests.agent_asked_control()
+                && d.requests
+                    .resolve(Kind::Control, Resolution::Withdrawn)
+                    .is_some()
         })
     }
 
@@ -804,7 +811,7 @@ impl<H> Displays<H> {
     /// the user, who is still operating the display: None.
     pub fn waiting_on(&self, id: DisplayId) -> Option<Kind> {
         let d = self.get(id)?;
-        if d.requests.is_open(Kind::Control) {
+        if d.requests.agent_asked_control() {
             Some(Kind::Control)
         } else {
             (d.requests.is_open(Kind::Help) && !d.takeover).then_some(Kind::Help)
