@@ -53,7 +53,9 @@ pub(super) async fn handle(
         // Test hook: what the Takeover's watch hears (ADR 0027), as the
         // Viewer would tell it. `signal`: viewerClosed or viewerSwitched
         // fire that Done Signal; idle notes input IDLE_DONE ago, which
-        // fires the idle one; input notes the user's input `agoMs` ago.
+        // fires the idle one; input notes the user's input `agoMs` ago;
+        // press and release note a press going down or up `agoMs` ago;
+        // viewerBack reopens the Viewer on the display.
         "debugDoneSignal" => {
             use agent_screen_model::takeover_end::{IDLE_DONE, Signal};
             let id = match display(core, p, false, cx) {
@@ -73,6 +75,14 @@ pub(super) async fn handle(
                         )),
                     ),
                     "idle" => d.note_takeover_input(id, ago(IDLE_DONE)),
+                    "press" | "release" => d.note_takeover_press(
+                        id,
+                        ago(Duration::from_millis(
+                            p.int("agoMs").unwrap_or(0).max(0) as u64
+                        )),
+                        signal == "press",
+                    ),
+                    "viewerBack" => d.note_viewer_back(id, now),
                     other => match Signal::parse(other) {
                         Some(Signal::ViewerClosed) => d.note_viewer_left(id, false),
                         Some(Signal::ViewerSwitched) => d.note_viewer_left(id, true),
@@ -84,11 +94,14 @@ pub(super) async fn handle(
             });
             if !known {
                 return Some(Err(ControlError::invalid(
-                    "signal is viewerClosed, viewerSwitched, idle or input",
+                    "signal is viewerClosed, viewerSwitched, viewerBack, idle, input, press or release",
                 )));
             }
             let current = core.read_with(cx, |c, _| c.displays.done_signal(id, now));
-            Ok(json!({ "current": current.map(|s| s.tag()) }))
+            Ok(json!({
+                "current": current.map(|c| c.signal.tag()),
+                "signalId": current.map(|c| c.id),
+            }))
         }
         // Move any window, by pid and id, to a global point: a test puts a
         // system alert on an agent display with it.

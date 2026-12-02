@@ -45,7 +45,7 @@ A state of an Agent Display in which the user operates it and the owning Agent S
 _Avoid_: pause, lock, manual mode
 
 **Done Signal**:
-During a Takeover, a sign that the user may be done: they collapsed the Viewer or switched it to another display, or they used the display and then left it alone for 20 s. It wakes the Agent Session's wait once, with a screenshot. It never ends the Takeover by itself: the session looks, and only when it sees its step done may it end the Takeover, never within 5 s of the user's last input on the display. The user then sees the Resumed card (已继续) with Take Over (ADR 0027).
+During a Takeover, a sign that the user may be done: they collapsed the Viewer or switched it to another display, or they used the display and then left it alone for 20 s. Reopening the Viewer or any input withdraws it. It wakes the Agent Session's wait once, with a screenshot and its id, once 5 s have passed since the user's last input. It never ends the Takeover by itself: the session looks, and only when it sees its step done may it end the Takeover, on the signal it heard, never within 5 s of the user's last input on the display. The user then sees the Resumed card (已继续) with Take Over (ADR 0027).
 _Avoid_: auto hand-back, timeout
 
 **Help Request** (求助):

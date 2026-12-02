@@ -3,7 +3,8 @@
 //! (ADR 0027). It names the agent and gives its reason, with Take Over,
 //! which opens the display and takes it over again, and OK. It leaves
 //! after `RESUMED_NOTICE`, or when the user takes the display over again
-//! another way. It waits while the Help Card or Peek shows.
+//! another way. Notices from several displays show one after another;
+//! one waits while the Help Card or Peek shows.
 
 use super::help_card::{
     self, BUTTONS, GAP, PADDING, RADIUS, REASON, TITLE, Tone, card_button, reason_text, title_row,
@@ -52,6 +53,7 @@ impl Render for ResumedCard {
             return div().id("resumed-card");
         };
         let (take, ok) = (self.shell.clone(), self.shell.clone());
+        let display = shown.display;
         let title = tf!("{} continued", "{} 已继续", shown.agent);
         div()
             .id("resumed-card")
@@ -98,14 +100,16 @@ impl Render for ResumedCard {
                         )
                         .flex_1()
                         .on_click(move |_, _, cx| {
-                            tell(&take, cx, |shell, cx| shell.resumed_take_over(cx))
+                            tell(&take, cx, move |shell, cx| {
+                                shell.resumed_take_over(display, cx)
+                            })
                         }),
                     )
                     .child(
                         card_button("resumed-ok", t("OK", "好"), Tone::Plain, &theme)
                             .px(px(14.))
                             .on_click(move |_, _, cx| {
-                                tell(&ok, cx, |shell, cx| shell.dismiss_resumed(cx))
+                                tell(&ok, cx, move |shell, cx| shell.dismiss_resumed(display, cx))
                             }),
                     ),
             )

@@ -2,10 +2,12 @@
 //! An agent waits during a Takeover; the user collapsing the Viewer
 //! (debugDoneSignal, no real Viewer) wakes the wait with
 //! user_may_be_done and a screenshot, once. request_control with resume
-//! then ends the Takeover and the Resumed card shows. With the user's
-//! input a second before, the resume is refused; with no signal, it asks
-//! the user instead. A request_help wait hears the idle signal, and a new
-//! Takeover puts the card away. Captures the card under target/e2e. The
+//! and its signal_id then ends the Takeover and the Resumed card shows.
+//! With the user's input a second before, the resume is refused; with no
+//! signal, it asks the user instead; on a signal the user withdrew by
+//! reopening the Viewer, it is refused as stale. A held press is never
+//! idle. A request_help wait hears the idle signal, and a new Takeover
+//! puts the card away. Captures the card under target/e2e. The
 //! card shows on the user's screen for a few seconds; no pointer or keys.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e takeoverend
@@ -78,10 +80,10 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
         }
     };
     let wait = |timeout: u64| json!({ "display_id": display_id, "timeout_seconds": timeout });
-    let resume = || {
+    let resume = |signal_id: &Value| {
         client.call(
             "request_control",
-            json!({ "display_id": display_id, "resume": "The inbox shows, so the sign-in is done.", "timeout_seconds": 1 }),
+            json!({ "display_id": display_id, "resume": "The inbox shows, so the sign-in is done.", "signal_id": signal_id, "timeout_seconds": 1 }),
         )
     };
 
@@ -103,9 +105,11 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
         r.get("state") == "user_may_be_done"
             && r.get("control") == "user"
             && r.get("signal") == "viewerClosed"
+            && r.get("signal_id").is_u64()
             && image,
         r.text(),
     );
+    let heard = r.get("signal_id").clone();
     let r = client.call("wait_for_control", wait(1))?;
     check(
         "the next wait doesn't hear the same signal again",
@@ -114,7 +118,7 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
     );
 
     // 2. The agent saw its step done: resume ends the Takeover.
-    let r = resume()?;
+    let r = resume(&heard)?;
     check(
         "resume ends the Takeover",
         r.get("control") == "agent" && r.get("resumed") == true,
@@ -160,11 +164,12 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
         gone.to_string(),
     );
 
-    // 3. Input a second before the Viewer closed: refused.
+    // 3. Input a second before the Viewer closed: no wait hears it yet,
+    //    and a resume on it is refused.
     takeover(true)?;
     signal("input", 0)?;
-    signal("viewerClosed", 0)?;
-    let r = resume()?;
+    let closed = signal("viewerClosed", 0)?;
+    let r = resume(&closed["signalId"])?;
     check(
         "resume within seconds of the user's input is refused",
         r.get("control") == "user"
@@ -177,7 +182,7 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
 
     // 4. Input after the signal withdraws it: resume asks the user instead.
     signal("input", 6000)?;
-    let r = resume()?;
+    let r = resume(&closed["signalId"])?;
     check(
         "with no signal, resume asks the user with a Control Request",
         r.get("control") == "user" && r.get("resumed") == false && r.text().contains("no sign"),
@@ -187,9 +192,40 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
         "request_control",
         json!({ "display_id": display_id, "withdraw": true }),
     )?;
+
+    // 5. The user reopened the Viewer after the signal the agent heard:
+    //    a later signal doesn't let the old one resume.
+    let first = signal("viewerClosed", 0)?;
+    let back = signal("viewerBack", 0)?;
+    check(
+        "reopening the Viewer withdraws the signal, idle included",
+        back["current"].is_null(),
+        back.to_string(),
+    );
+    let second = signal("viewerClosed", 0)?;
+    let r = resume(&first["signalId"])?;
+    check(
+        "resume on a signal the user withdrew is refused as stale",
+        r.get("control") == "user" && r.get("resumed") == false && r.get("refused") == "stale",
+        format!("{} then {}: {}", first, second, r.text()),
+    );
+
+    // 6. A held press is never idle, however long.
+    let held = signal("press", 30_000)?;
+    check(
+        "no Done Signal while a press is held",
+        held["current"].is_null(),
+        held.to_string(),
+    );
+    let released = signal("release", 0)?;
+    check(
+        "the release starts the quiet over",
+        released["current"].is_null(),
+        released.to_string(),
+    );
     takeover(false)?;
 
-    // 5. request_help's wait hears the idle signal; a new Takeover puts
+    // 7. request_help's wait hears the idle signal; a new Takeover puts
     //    the card away.
     let waiting = client.begin(
         "request_help",
@@ -204,7 +240,7 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
         r.get("state") == "user_may_be_done" && r.get("signal") == "idle",
         r.text(),
     );
-    let r = resume()?;
+    let r = resume(r.get("signal_id"))?;
     check(
         "resume after the idle signal ends the Takeover",
         r.get("resumed") == true,

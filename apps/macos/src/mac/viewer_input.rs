@@ -1375,6 +1375,17 @@ fn handle(event: &NSEvent, mtm: MainThreadMarker) -> bool {
     }
     let mut after = None;
     let handled = handle_in(event, mtm, list_press, &mut after);
+    // Every event the Viewer took (press, drag, release, scroll, key) is
+    // the user at the display: a Takeover's watch hears it, and whether a
+    // press is still held, so a long drag never reads as idle (ADR 0027).
+    if handled
+        && let Some((display, held)) = STATE.with(|s| {
+            let s = s.borrow();
+            s.display.as_ref().map(|(d, _)| (*d, s.pressed.is_some()))
+        })
+    {
+        native::send(Native::ViewerInput { display, held });
+    }
     // A release the handler let go, as with a sheet up mid-press, ends a
     // list's key hold too.
     if is_release(event.r#type()) {

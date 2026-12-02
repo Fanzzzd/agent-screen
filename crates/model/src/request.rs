@@ -602,7 +602,7 @@ impl<H> Displays<H> {
         match self.live_mut(id) {
             Some(d) if !d.takeover => {
                 d.takeover = true;
-                d.takeover_watch = Default::default();
+                d.takeover_watch.reset();
                 vec![Effect::Takeover {
                     display: id,
                     on: true,
@@ -624,7 +624,7 @@ impl<H> Displays<H> {
             return Vec::new();
         };
         d.takeover = false;
-        d.takeover_watch = Default::default();
+        d.takeover_watch.reset();
         let control = d
             .requests
             .resolve(Kind::Control, Resolution::HandedBack)

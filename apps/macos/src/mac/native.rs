@@ -85,6 +85,12 @@ pub enum Native {
     ScreenTouched {
         display: u32,
     },
+    /// The Viewer forwarded any input to `display`, and a press is `held`
+    /// after it: a Takeover's watch for Done Signals hears it.
+    ViewerInput {
+        display: u32,
+        held: bool,
+    },
     /// A left click on the menu bar strip of the display image, `x` in
     /// Viewer window points from its left edge.
     MenuBarClick {

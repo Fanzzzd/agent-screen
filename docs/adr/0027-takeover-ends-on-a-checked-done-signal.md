@@ -11,9 +11,9 @@ So Agent Screen tells the agent when the user may be done, and the agent decides
 During a Takeover, `agent_screen_model::takeover_end` watches for:
 
 - the user collapsing the Viewer, or switching it to another display, after their last input on this display;
-- the user giving the display input, then none for 20 s (`IDLE_DONE`).
+- the user giving the display input, then none for 20 s (`IDLE_DONE`), with no button held.
 
-A Takeover the user started with Take Over and never touched is never idle. Reopening the Viewer on the display withdraws a Viewer signal, and any input on the display withdraws every signal. Each signal wakes the agent's wait once, so a wait that follows doesn't return at once with the same news.
+Every event the Viewer forwards counts as input: a press, each step of a drag, a release, a scroll, a key. A Takeover the user started with Take Over and never touched is never idle. Reopening the Viewer on the display, or any input on it, withdraws every signal and starts the 20 s over, so an old input can't signal the moment the user is back to watch. Each signal has an id, new with every change, and wakes the agent's wait once, and only after the guard below has passed, so a wait that follows doesn't return at once with the same news, and a signal heard too early isn't lost. After its screenshot the MCP server checks the signal still stands; if the user came back, handed back, or the display ended meanwhile, the wait goes on and answers that instead.
 
 We left out signals tied to what is on screen, such as a login sheet closing. They need the app to say what the step was, and the agent can already see it in the screenshot.
 
@@ -21,16 +21,17 @@ A Done Signal is never a hand-back by itself. A wait for control that hears one 
 
 ## The agent's resume
 
-When the agent sees its step done, it calls `request_control` with `resume` and what it saw. That ends the Takeover through the hand-back's transition: a Help Request ends as tookOver, a Control Request as handedBack, and a paused Window Authorization resumes. Agent Screen refuses it:
+When the agent sees its step done, it calls `request_control` with `resume`, what it saw, and the `signal_id` it heard. That ends the Takeover through the hand-back's transition: a Help Request ends as tookOver, a Control Request as handedBack, and a paused Window Authorization resumes. Agent Screen refuses it:
 
 - with no current Done Signal: the call then asks the user with a Control Request, as `reason` does;
-- while the user touched the display in the last 5 s (`RESUME_GUARD`), as when they typed a key and collapsed the Viewer a second later.
+- when the current signal isn't the one the agent heard: the user came back since, and the agent waits again;
+- while the user holds a press, or touched the display in the last 5 s (`RESUME_GUARD`).
 
 The app logs each resume and refusal, and a recording's timeline marks the resume.
 
 ## The notice
 
-When the agent resumes, the Resumed card drops from the menu bar icon, in the Help Card's family: the agent's name, its reason, Take Over and OK. Take Over opens the display and takes it over again, as the Help Card's Take Over does. The card leaves after 15 s (`RESUMED_NOTICE`), on OK, or when the user takes the display over another way. Any input in the Viewer still takes the display over at once, as it always did.
+When the agent resumes, the Resumed card drops from the menu bar icon, in the Help Card's family: the agent's name, its reason, Take Over and OK. Take Over opens the display and takes it over again, as the Help Card's Take Over does. Each display has its own notice. They queue and show one at a time, each for its whole 15 s (`RESUMED_NOTICE`) with Take Over for its display; one that would show under the Help Card or Peek waits for them and then gets its whole time. A notice leaves after its time, on OK, or when the user takes its display over another way or the display ends. Any input in the Viewer still takes the display over at once, as it always did.
 
 ## What stays from ADR 0004
 

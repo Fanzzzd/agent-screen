@@ -1362,7 +1362,11 @@ async fn handle_one(
             // Takeover itself (ADR 0027). Refused, it says why, and the
             // MCP server asks the user instead when there is no signal.
             if let Some(why) = p.string("resume").filter(|r| !r.trim().is_empty()) {
-                return resume_control(&core, id, why, cx).and_then(reply);
+                let signal = p
+                    .int("signalId")
+                    .and_then(|n| u64::try_from(n).ok())
+                    .ok_or_else(|| ControlError::invalid("signalId is required with resume"))?;
+                return resume_control(&core, id, signal, why, cx).and_then(reply);
             }
             let reason = p
                 .string("reason")
@@ -1391,6 +1395,25 @@ async fn handle_one(
                 withdrawn
             });
             Ok(json!({ "withdrawn": withdrawn }))
+        }
+        // The Done Signal that stands on a display now, for the MCP server
+        // to check after its screenshot that the one its wait heard still
+        // does (ADR 0027).
+        "doneSignal" => {
+            let id = display(&core, &p, false, cx)?;
+            let (takeover, current) = core.read_with(cx, |c, _| {
+                (
+                    c.displays
+                        .get(id)
+                        .is_some_and(|d| d.takeover && d.is_live()),
+                    c.displays.done_signal(id, std::time::Instant::now()),
+                )
+            });
+            Ok(json!({
+                "takeover": takeover,
+                "signal": current.map(|c| c.signal.tag()),
+                "signalId": current.map(|c| c.id),
+            }))
         }
         "waitForControl" => {
             let id = display(&core, &p, false, cx)?;
@@ -1435,8 +1458,9 @@ async fn handle_one(
                                 });
                                 if let Some(signal) = signal {
                                     log::info!(
-                                        "display {id}: a wait for control hears a Done Signal: {}",
-                                        signal.tag()
+                                        "display {id}: a wait for control hears Done Signal {}: {}",
+                                        signal.id,
+                                        signal.signal.tag()
                                     );
                                     done = Some(signal);
                                     let open = core.read_with(cx, |c, _| c.displays.waiting_on(id));
@@ -1476,10 +1500,11 @@ async fn handle_one(
             out["helpOpen"] = json!(help_open);
             out["controlAsked"] = json!(control_asked);
             out["userIdleSeconds"] = json!(idle);
-            if let Some(signal) = done {
+            if let Some(done) = done {
                 out["resolution"] = json!("userMayBeDone");
-                out["signal"] = json!(signal.tag());
-                out["signalReason"] = json!(signal.reason());
+                out["signal"] = json!(done.signal.tag());
+                out["signalId"] = json!(done.id);
+                out["signalReason"] = json!(done.signal.reason());
             }
             Ok(out)
         }
@@ -4847,11 +4872,12 @@ const DONE_SIGNAL_TICK: Duration = Duration::from_millis(250);
 fn resume_control(
     core: &Entity<Core>,
     id: DisplayId,
+    signal: u64,
     why: String,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     use agent_screen_model::takeover_end::Refused;
-    let resumed = core.update(cx, |c, cx| c.agent_resume(id, &why, cx));
+    let resumed = core.update(cx, |c, cx| c.agent_resume(id, signal, &why, cx));
     match resumed {
         Ok(signal) => {
             crate::mac::recording::note(
