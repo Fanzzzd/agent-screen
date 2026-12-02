@@ -50,6 +50,36 @@ pub(super) async fn handle(
             });
             Ok(json!({}))
         }
+        // Test hook: the user's input on a display in a Takeover (ADR 0027),
+        // as the Viewer reports it: `signal` input notes it `agoMs` ago;
+        // press and release note a press going down or up then. The
+        // Viewer leaving or coming back goes through debugShow viewer and
+        // collapse, the real path.
+        "debugDoneSignal" => {
+            let id = match display(core, p, false, cx) {
+                Ok(id) => id,
+                Err(e) => return Some(Err(e)),
+            };
+            let signal = p.string("signal").unwrap_or_default();
+            let now = std::time::Instant::now();
+            let ago = Duration::from_millis(p.int("agoMs").unwrap_or(0).max(0) as u64);
+            let at = now.checked_sub(ago).unwrap_or(now);
+            core.update(cx, |c, cx| {
+                let d = &mut c.displays;
+                match signal.as_str() {
+                    "input" => d.note_takeover_input(id, at),
+                    "press" | "release" => d.note_takeover_press(id, at, signal == "press"),
+                    _ => return Err(ControlError::invalid("signal is input, press or release")),
+                }
+                cx.notify();
+                let current = d.done_signal(id, now);
+                Ok(json!({
+                    "current": current.map(|c| c.signal.tag()),
+                    "signalId": current.map(|c| c.id),
+                    "held": d.takeover_press_held(id),
+                }))
+            })
+        }
         // Move any window, by pid and id, to a global point: a test puts a
         // system alert on an agent display with it.
         "debugMoveWindow" => {
@@ -823,8 +853,12 @@ fn debug_card(cx: &mut AsyncApp) -> Result<Value, ControlError> {
     let spaces = crate::ui::shell::current()
         .and_then(|shell| shell.read_with(cx, |shell, _| shell.debug_spaces()).ok())
         .unwrap_or(Value::Null);
+    let resumed = crate::ui::shell::current()
+        .and_then(|shell| shell.read_with(cx, |shell, _| shell.debug_resumed()).ok())
+        .unwrap_or(Value::Null);
     Ok(json!({
         "report": report,
+        "resumed": resumed,
         "spaces": spaces,
         "width": width,
         "buttons": buttons,

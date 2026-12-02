@@ -58,8 +58,10 @@ pub enum Ask {
         steps: Vec<String>,
         answers: bool,
     },
-    /// During a Takeover, hand the display back.
-    Control { reason: String },
+    /// During a Takeover, hand the display back. `left`: Agent Screen
+    /// asks itself, as the user left the Viewer (ADR 0027), and the card
+    /// says so in their language; `reason` is then empty.
+    Control { reason: String, left: bool },
     /// One of the user's windows, one the agent didn't start (ADR 0007),
     /// or one another Agent Session holds, which `held` names (ADR 0017).
     Window {
@@ -352,11 +354,19 @@ impl Requests {
         )
     }
 
-    pub fn control_reason(&self) -> Option<&str> {
+    /// The open Control Request's reason, and whether Agent Screen asks
+    /// because the user left the Viewer.
+    pub fn control(&self) -> Option<(&str, bool)> {
         match &self.get(Kind::Control)?.ask {
-            Ask::Control { reason } => Some(reason),
+            Ask::Control { reason, left } => Some((reason, *left)),
             _ => None,
         }
+    }
+
+    /// Whether the agent itself has a Control Request open, not the card
+    /// Agent Screen shows because the user left the Viewer.
+    pub fn agent_asked_control(&self) -> bool {
+        matches!(self.control(), Some((_, false)))
     }
 
     pub fn window(&self) -> Option<&NamedWindow> {
@@ -388,7 +398,11 @@ impl Requests {
     }
 
     /// Open a request, replacing one of its kind, which ends as Replaced.
-    fn open(&mut self, ask: Ask, answer: Option<oneshot::Sender<Resolution>>) -> RequestId {
+    pub(crate) fn open(
+        &mut self,
+        ask: Ask,
+        answer: Option<oneshot::Sender<Resolution>>,
+    ) -> RequestId {
         let kind = ask.kind();
         self.resolve(kind, Resolution::Replaced);
         self.last_id += 1;
@@ -572,16 +586,21 @@ impl<H> Displays<H> {
     /// During a Takeover, ask the user to hand the display back. One
     /// request per display: asking again while one is open changes
     /// nothing, so the user isn't notified twice, and the agent waits on.
+    /// The agent's ask takes the place of the one Agent Screen opened when
+    /// the user left the Viewer (ADR 0027).
     pub fn request_control(&mut self, id: DisplayId, reason: String) -> ControlAsk {
         match self.live_mut(id) {
-            Some(d) if d.takeover => {
-                if d.requests.is_open(Kind::Control) {
-                    ControlAsk::AlreadyAsked
-                } else {
-                    d.requests.open(Ask::Control { reason }, None);
+            Some(d) if d.takeover => match d.requests.get(Kind::Control).map(|r| &r.ask) {
+                Some(Ask::Control { left: false, .. }) => ControlAsk::AlreadyAsked,
+                _ => {
+                    let ask = Ask::Control {
+                        reason,
+                        left: false,
+                    };
+                    d.requests.open(ask, None);
                     ControlAsk::Asked
                 }
-            }
+            },
             _ => ControlAsk::NotNeeded,
         }
     }
@@ -590,9 +609,10 @@ impl<H> Displays<H> {
     /// and so does a wait for it.
     pub fn withdraw_control_request(&mut self, id: DisplayId) -> bool {
         self.get_mut(id).is_some_and(|d| {
-            d.requests
-                .resolve(Kind::Control, Resolution::Withdrawn)
-                .is_some()
+            d.requests.agent_asked_control()
+                && d.requests
+                    .resolve(Kind::Control, Resolution::Withdrawn)
+                    .is_some()
         })
     }
 
@@ -602,6 +622,7 @@ impl<H> Displays<H> {
         match self.live_mut(id) {
             Some(d) if !d.takeover => {
                 d.takeover = true;
+                d.takeover_watch.reset();
                 vec![Effect::Takeover {
                     display: id,
                     on: true,
@@ -623,6 +644,7 @@ impl<H> Displays<H> {
             return Vec::new();
         };
         d.takeover = false;
+        d.takeover_watch.reset();
         let control = d
             .requests
             .resolve(Kind::Control, Resolution::HandedBack)
@@ -715,6 +737,11 @@ impl<H> Displays<H> {
             _ => return Err(Unanswered::Unfit),
         };
         d.requests.resolve(kind, resolution.clone());
+        // The user keeps control on purpose: no Done Signal issued before
+        // it can end the Takeover (ADR 0027).
+        if resolution == Resolution::Kept {
+            d.takeover_watch.keep();
+        }
         d.requests.wake(Woken::of(Some(kind), resolution));
         Ok(Vec::new())
     }
@@ -784,7 +811,7 @@ impl<H> Displays<H> {
     /// the user, who is still operating the display: None.
     pub fn waiting_on(&self, id: DisplayId) -> Option<Kind> {
         let d = self.get(id)?;
-        if d.requests.is_open(Kind::Control) {
+        if d.requests.agent_asked_control() {
             Some(Kind::Control)
         } else {
             (d.requests.is_open(Kind::Help) && !d.takeover).then_some(Kind::Help)

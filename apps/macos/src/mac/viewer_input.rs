@@ -69,6 +69,41 @@ struct State {
     /// A wait ran out before any lookup answered: keys go as keys until
     /// one does, or the focus may have moved again.
     gave_up: bool,
+    /// The last time a Takeover's watch heard of input here: the display,
+    /// whether a press was held, and when (`report_input`).
+    reported: Option<(u32, bool, Instant)>,
+}
+
+/// How often a stream of motion, scrolls or keys reaches a Takeover's
+/// watch. A press going down or up reaches it at once.
+const REPORT_EVERY: Duration = Duration::from_millis(100);
+
+/// The user's input reached the Viewer's display: a Takeover's watch hears
+/// it, with whether a press is still held, so a long drag never reads as
+/// idle (ADR 0027). Every forwarded event, AppKit's or not, and every
+/// change of `pressed` while the Viewer shows the display comes through
+/// here. When the Viewer stops showing a display, the shell's
+/// `note_viewer_left` ends the hold there instead. The one input source
+/// for Done Signals: Viewer Passthrough swaps it for HID idle here.
+fn report_input(s: &mut State) {
+    let Some(display) = s.display.as_ref().map(|(d, _)| *d) else {
+        return;
+    };
+    let held = s.pressed.is_some();
+    let now = Instant::now();
+    if s.reported.is_some_and(|(d, h, at)| {
+        d == display && h == held && now.saturating_duration_since(at) < REPORT_EVERY
+    }) {
+        return;
+    }
+    s.reported = Some((display, held, now));
+    native::send(Native::ViewerInput { display, held });
+}
+
+/// The press the user holds on the picture changes: the watch hears it.
+fn set_pressed(s: &mut State, pressed: Option<Button>) {
+    s.pressed = pressed;
+    report_input(s);
 }
 
 /// A key event waiting for the lookup, with what it was typed with.
@@ -1193,7 +1228,9 @@ pub fn show(display: Option<(u32, Forwarder)>) {
             release_all(&mut s);
         }
         s.display = display;
+        // No report: the shell notes the Viewer leaving or coming back.
         s.pressed = None;
+        s.reported = None;
         s.click = None;
         // A press on a list that never comes up holds no key.
         s.front_after_release = None;
@@ -1375,6 +1412,16 @@ fn handle(event: &NSEvent, mtm: MainThreadMarker) -> bool {
     }
     let mut after = None;
     let handled = handle_in(event, mtm, list_press, &mut after);
+    // Every event the Viewer took (press, drag, release, scroll, key) is
+    // the user at the display. Motion, which AppKit gets too, reports
+    // where it is forwarded.
+    if handled {
+        STATE.with(|s| {
+            if let Ok(mut s) = s.try_borrow_mut() {
+                report_input(&mut s);
+            }
+        });
+    }
     // A release the handler let go, as with a sheet up mid-press, ends a
     // list's key hold too.
     if is_release(event.r#type()) {
@@ -1562,7 +1609,7 @@ fn handle_in(
                 super::catch::agent_acted(display);
                 // The focus may move: a new wait may begin.
                 s.gave_up = false;
-                s.pressed = Some(button);
+                set_pressed(&mut s, Some(button));
                 s.last_remote = Some(at);
                 s.click = click;
                 forwarder.mouse_down(at, button, event.clickCount() as i64, flags(event), click);
@@ -1583,9 +1630,10 @@ fn handle_in(
             NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp => {
                 // Release whatever went down, even if a modifier changed
                 // what the system calls this button meanwhile.
-                let Some(pressed) = s.pressed.take() else {
+                let Some(pressed) = s.pressed else {
                     return false;
                 };
+                set_pressed(&mut s, None);
                 let last_remote = s.last_remote.take();
                 let click = s.click.take();
                 if let Some(at) = diagnostics::within(click, Phase::Up, || {
@@ -1616,6 +1664,9 @@ fn handle_in(
                         remote(event, &window, content, display, false, s.frame_pixels)
                 {
                     forwarder.mouse_moved(at, flags(event));
+                    // AppKit gets the motion too, but the user is at the
+                    // display all the same.
+                    report_input(&mut s);
                 }
                 false
             }
@@ -1982,7 +2033,9 @@ fn release_lost_press() {
         let Ok(mut s) = s.try_borrow_mut() else {
             return None;
         };
-        let pressed = s.pressed.take()?;
+        let pressed = s.pressed?;
+        // The watch hears the release too, or idle waits forever.
+        set_pressed(&mut s, None);
         let at = s.last_remote.take();
         let click = s.click.take();
         if let (Some(at), Some((display, forwarder))) = (at, &s.display) {

@@ -8,6 +8,7 @@ use super::peek::{self, Peek};
 use super::pointer;
 use super::recordings::Recordings;
 use super::report_card::{self, ReportCard};
+use super::resumed_card::{self, ResumedCard};
 use super::setup::{self, Setup};
 use super::spaces_card::{self, SpacesCard};
 use super::stream::Streams;
@@ -29,6 +30,7 @@ use agent_screen_model::report::{Filed, Filing, Reports, Via};
 use agent_screen_model::request::{
     Answer, Ask, Kind, NamedWindow, REPLY_CHARS, RequestId, Unanswered,
 };
+use agent_screen_model::takeover_end::{Notice, Notices};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
@@ -306,6 +308,11 @@ pub struct Shell {
     report_shown: Option<report_card::Shown>,
     /// The card shows the whole report, not just its title.
     report_expanded: bool,
+    /// The Resumed card (ADR 0027), the notices it shows in turn, and
+    /// whether it shows.
+    resumed_card: Option<(WindowHandle<ResumedCard>, Retained<NSWindow>)>,
+    notices: Notices,
+    resumed_card_shown: bool,
     /// The Spaces card, and whether it shows.
     spaces_card: Option<(WindowHandle<SpacesCard>, Retained<NSWindow>)>,
     spaces_card_shown: bool,
@@ -700,6 +707,18 @@ fn open_panels(
     // Bar: its buttons leave the user's app in front.
     native::style_panel(&report_ns, native::LEVEL_POP_UP_MENU);
     native::set_keyable(&report_ns, false);
+    let resumed = {
+        let weak = weak.clone();
+        cx.open_window(panel_options(), move |_, cx| {
+            cx.new(|_| ResumedCard::new(weak))
+        })?
+    };
+    let resumed_ns = resumed
+        .update(cx, |_, window, _| native::ns_window(window))?
+        .expect("Resumed card window");
+    // Never takes the keyboard: its buttons leave the user's app in front.
+    native::style_panel(&resumed_ns, native::LEVEL_POP_UP_MENU);
+    native::set_keyable(&resumed_ns, false);
     let spaces = {
         let weak = weak.clone();
         cx.open_window(panel_options(), move |_, cx| {
@@ -746,6 +765,7 @@ fn open_panels(
         shell.card = Some((card, card_ns));
         shell.report_card = Some((report, report_ns));
         shell.spaces_card = Some((spaces, spaces_ns));
+        shell.resumed_card = Some((resumed, resumed_ns));
         shell.bar = Some((bar, bar_ns));
         shell.check_aerospace(cx);
         shell.check_spaces(cx);
@@ -1019,6 +1039,9 @@ impl Shell {
             report_card: None,
             report_shown: None,
             report_expanded: false,
+            resumed_card: None,
+            notices: Notices::default(),
+            resumed_card_shown: false,
             spaces_card: None,
             spaces_card_shown: false,
             spaces_shared: false,
@@ -1163,7 +1186,14 @@ impl Shell {
                 self.sync_card(cx);
             }
             Native::NotificationAuth(auth) => self.notification_auth(auth, cx),
-            Native::ScreenTouched { display } => self.user_input(display, cx),
+            Native::ScreenTouched { display } => {
+                self.core
+                    .update(cx, |core, cx| core.user_touched(display, cx));
+            }
+            Native::ViewerInput { display, held } => {
+                self.core
+                    .update(cx, |core, _| core.viewer_input(display, held));
+            }
             Native::LauncherTyped => self.launcher_typed(cx),
             Native::Activated { pid, previous } => self.activated(pid, previous, cx),
             Native::UserClicked { x, y } => self.user_clicked((x, y), cx).detach(),
@@ -1308,7 +1338,15 @@ impl Shell {
                 _ => notify::withdraw_window(display.id),
             }
             match open(Kind::Control) {
-                Some((_, Ask::Control { reason })) => notify::update(
+                // The ask from the user leaving the Viewer is only the card:
+                // they were just there.
+                Some((
+                    _,
+                    Ask::Control {
+                        reason,
+                        left: false,
+                    },
+                )) => notify::update(
                     display.id,
                     display.agent_name(),
                     task,
@@ -1383,8 +1421,8 @@ impl Shell {
             self.viewer_display = None;
             let next = peek::ordered(self.core.read(cx)).first().copied();
             match next {
-                Some(next) if self.viewer_open => self.open_viewer(next, cx),
-                _ => self.close_viewer(cx),
+                Some(next) if self.viewer_open => self.open_viewer(next, By::App, cx),
+                _ => self.close_viewer(By::App, cx),
             }
         }
         if newly_ended {
@@ -1412,8 +1450,135 @@ impl Shell {
     /// Show the Help Card, or the Bug Report Card when no Help Card shows.
     fn sync_card(&mut self, cx: &mut Context<Self>) {
         self.sync_help_card(cx);
+        self.sync_resumed_card(cx);
         self.sync_report_card(cx);
         self.sync_spaces_card(cx);
+    }
+
+    // MARK: Resumed card
+
+    /// The agent ended the Takeover of display `id` itself after a Done
+    /// Signal (ADR 0027): its notice joins the queue, and the Resumed card
+    /// shows each in turn, with its reason, for `RESUMED_NOTICE`.
+    pub fn agent_resumed(&mut self, id: DisplayId, reason: String, cx: &mut Context<Self>) {
+        let agent = self
+            .core
+            .read(cx)
+            .displays
+            .get(id)
+            .map(|d| d.agent_name().to_string())
+            .unwrap_or_else(|| "Agent".into());
+        self.notices.push(Notice {
+            display: id,
+            agent,
+            reason,
+        });
+        self.sync_card(cx);
+    }
+
+    /// OK on display `id`'s notice: it goes, and the next one shows.
+    pub fn dismiss_resumed(&mut self, id: DisplayId, cx: &mut Context<Self>) {
+        self.notices.dismiss(id);
+        self.sync_card(cx);
+    }
+
+    /// Take Over on display `id`'s notice: the display opens and is the
+    /// user's again, as the Help Card's Take Over does.
+    pub fn resumed_take_over(&mut self, id: DisplayId, cx: &mut Context<Self>) {
+        if self.notices.dismiss(id).is_none() {
+            return;
+        }
+        log::info!("display {id}: the user took the display over again from the Resumed card");
+        self.open_for_help(id, cx);
+        self.sync_card(cx);
+    }
+
+    /// Show the front notice while no Help Card or Peek shows, or hide it
+    /// until they go; it gets its whole time when it shows. A Takeover of
+    /// a notice's display, or the display ending, ends that notice.
+    fn sync_resumed_card(&mut self, cx: &mut Context<Self>) {
+        let Some((card, window)) = self.resumed_card.clone() else {
+            return;
+        };
+        let core = self.core.read(cx);
+        self.notices.retain(|id| {
+            core.displays
+                .get(id)
+                .is_some_and(|d| d.is_live() && !d.takeover)
+        });
+        let want = !self.notices.is_empty() && self.card_shown.is_none() && !self.peek_shown;
+        let now = std::time::Instant::now();
+        if !want {
+            self.notices.hide();
+        } else if let Some(deadline) = self.notices.show(now) {
+            // A notice starts its time: the card drops again with it.
+            self.resumed_card_shown = false;
+            self.after(deadline.saturating_duration_since(now), cx, |shell, cx| {
+                // The timer may fire a hair early.
+                let now = std::time::Instant::now() + Duration::from_millis(100);
+                if shell.notices.expire(now) {
+                    shell.sync_card(cx);
+                }
+            });
+        }
+        let shown = self
+            .notices
+            .front()
+            .filter(|_| want)
+            .map(|n| resumed_card::Shown {
+                display: n.display,
+                agent: n.agent.clone(),
+                reason: n.reason.clone(),
+            });
+        let _ = card.update(cx, |card, _, cx| {
+            if card.shown != shown {
+                card.shown = shown;
+                cx.notify();
+            }
+        });
+        if want == self.resumed_card_shown {
+            return;
+        }
+        self.resumed_card_shown = want;
+        if !want {
+            native::order_out(&window);
+            return;
+        }
+        let Some((screen, _)) = self.host_screen() else {
+            log::debug!("resumed card: no screen to show it on");
+            self.resumed_card_shown = false;
+            return;
+        };
+        let (w, h) = (
+            f64::from(help_card::WIDTH),
+            f64::from(resumed_card::height()),
+        );
+        let anchor = self.anchor();
+        let (mid, top) = (
+            anchor.origin.x + anchor.size.width / 2.0,
+            anchor.origin.y - 6.0,
+        );
+        let x = (mid - w / 2.0)
+            .min(screen.origin.x + screen.size.width - w - 8.0)
+            .max(screen.origin.x + 8.0);
+        let frame = rect(x.round(), (top - h).round(), w, h);
+        native::later(move || {
+            native::set_alpha(&window, 0.0);
+            native::set_frame(&window, offset(frame, 10.0));
+            native::order_front(&window);
+            native::animate(&window, frame, 1.0, 0.24);
+        });
+    }
+
+    /// The Resumed card for `debugCard`.
+    pub fn debug_resumed(&self) -> serde_json::Value {
+        serde_json::json!({
+            "shown": self.resumed_card_shown,
+            "display": self.notices.front().map(|n| n.display),
+            "agent": self.notices.front().map(|n| n.agent.clone()),
+            "reason": self.notices.front().map(|n| n.reason.clone()),
+            "waiting": self.notices.len(),
+        })
     }
 
     // MARK: Spaces card
@@ -1483,6 +1648,7 @@ impl Shell {
         };
         let want = self.spaces_wanted
             && self.card_shown.is_none()
+            && !self.resumed_card_shown
             && self.report_shown.is_none()
             && !self.peek_shown;
         if want == self.spaces_card_shown {
@@ -2866,7 +3032,7 @@ impl Shell {
     /// notification does.
     pub fn card_open(&mut self, id: DisplayId, cx: &mut Context<Self>) {
         self.hide_peek(cx);
-        self.open_viewer(id, cx);
+        self.open_viewer(id, By::User, cx);
     }
 
     /// Later: put this Help Request off. The orange icon and Peek still
@@ -3361,7 +3527,7 @@ impl Shell {
     pub fn select(&mut self, id: DisplayId, cx: &mut Context<Self>) {
         let from = self.tile_rect(id, cx);
         self.hide_peek(cx);
-        self.open_viewer_from(id, from, cx);
+        self.open_viewer_from(id, from, By::User, cx);
     }
 
     /// The thumbnail of a display in Peek, in Cocoa coordinates.
@@ -3493,7 +3659,7 @@ impl Shell {
                 // Peek stays up and grows a tile; the Viewer opens on the
                 // new display, or switches to it when already open.
                 shell.after(Duration::from_millis(500), cx, move |shell, cx| {
-                    shell.open_viewer(id, cx)
+                    shell.open_viewer(id, By::App, cx)
                 });
             });
         })
@@ -3531,16 +3697,19 @@ impl Shell {
 
     // MARK: Viewer
 
-    pub fn open_viewer(&mut self, id: DisplayId, cx: &mut Context<Self>) {
-        self.open_viewer_from(id, None, cx);
+    pub fn open_viewer(&mut self, id: DisplayId, by: By, cx: &mut Context<Self>) {
+        self.open_viewer_from(id, None, by, cx);
     }
 
     /// Open the Viewer on a display. It grows out of `from`, or out of the
-    /// menu bar icon.
+    /// menu bar icon. Only the user's switch away from a Takeover is a
+    /// Done Signal there; the Viewer coming back withdraws one, whoever
+    /// opens it, since the user may be watching again (ADR 0027).
     pub fn open_viewer_from(
         &mut self,
         id: DisplayId,
         from: Option<NSRect>,
+        by: By,
         cx: &mut Context<Self>,
     ) {
         let Some((viewer, window)) = self.viewer.clone() else {
@@ -3564,7 +3733,19 @@ impl Shell {
         {
             self.streams
                 .update(cx, |s, cx| s.want(old, "viewer", 0, (0, 0), cx));
+            if self.viewer_open {
+                self.viewer_left(old, by, true, cx);
+            }
         }
+        self.core.update(cx, |core, cx| {
+            if core
+                .displays
+                .note_viewer_back(id, std::time::Instant::now())
+            {
+                log::info!("display {id}: the user is back; the Control Request goes");
+                cx.notify();
+            }
+        });
         let forwarder = self.core.update(cx, |core, _| core.forwarder(id));
         self.viewer_display = Some(id);
         let count = self
@@ -3669,9 +3850,27 @@ impl Shell {
         }
     }
 
+    /// The open Viewer stops showing display `id`: collapsed, or
+    /// `switched` to another display. Every way it goes ends a press the
+    /// user held there, since no release reaches the display any more;
+    /// only the user's own collapse or switch is a Done Signal, and asks
+    /// them at once with the Control Request card (ADR 0027).
+    fn viewer_left(&mut self, id: DisplayId, by: By, switched: bool, cx: &mut Context<Self>) {
+        let how = agent_screen_model::takeover_end::Departure::of(by == By::User, switched);
+        self.core.update(cx, |core, cx| {
+            if core
+                .displays
+                .note_viewer_left(id, std::time::Instant::now(), how)
+            {
+                log::info!("display {id}: the user left the Viewer in a Takeover; asking them");
+                cx.notify();
+            }
+        });
+    }
+
     /// Collapse the Viewer. A Takeover stays: only 让 … 继续 hands the
-    /// display back.
-    pub fn close_viewer(&mut self, cx: &mut Context<Self>) {
+    /// display back. The user's collapse is a Done Signal there.
+    pub fn close_viewer(&mut self, by: By, cx: &mut Context<Self>) {
         let Some((viewer, window)) = self.viewer.clone() else {
             return;
         };
@@ -3690,6 +3889,9 @@ impl Shell {
         }
         self.remember_resting(&window);
         self.viewer_open = false;
+        if let Some(id) = self.viewer_display {
+            self.viewer_left(id, by, false, cx);
+        }
         self.sync_card(cx);
         viewer_input::show(None);
         if let Some(id) = self.viewer_display {
@@ -3775,7 +3977,7 @@ impl Shell {
     /// Open the display that asked for help, ready to operate.
     pub fn open_for_help(&mut self, id: DisplayId, cx: &mut Context<Self>) {
         self.hide_peek(cx);
-        self.open_viewer(id, cx);
+        self.open_viewer(id, By::User, cx);
         self.user_input(id, cx);
     }
 
@@ -4030,12 +4232,25 @@ impl Shell {
             // The Viewer's and Peek's Revoke, as a click presses it.
             "access-revoke" => self.revoke_access(id, cx),
             // The Viewer on a display, showing its Window Access line.
-            "access" => self.open_viewer(id, cx),
+            "access" => self.open_viewer(id, By::User, cx),
             "connect" => self.menu(MenuAction::ConnectAgents, cx),
             "wallpaper" => self.choose_wallpaper(cx),
             // The Bug Report Card with a report from no agent, and its
             // buttons as a click presses them. Nothing opens.
             "report-card" => self.preview_report(cx),
+            "resumed-card" => self.agent_resumed(
+                id,
+                "The inbox shows, so the sign-in is done; I'll go on with the order.".into(),
+                cx,
+            ),
+            "resumed-take-over" => {
+                let front = self.notices.front().map_or(id, |n| n.display);
+                self.resumed_take_over(front, cx)
+            }
+            "resumed-ok" => {
+                let front = self.notices.front().map_or(id, |n| n.display);
+                self.dismiss_resumed(front, cx)
+            }
             "spaces-card" => self.preview_spaces_card(cx),
             "spaces-card-later" => self.dismiss_spaces_card(cx),
             "report-card-open" | "report-card-later" => {
@@ -4067,7 +4282,15 @@ impl Shell {
             "menu" => self.status_menu(cx),
             "display-menu" => self.display_menu(id, None, cx),
             "hide" => self.hide_peek(cx),
-            "collapse" => self.close_viewer(cx),
+            "collapse" => self.close_viewer(By::User, cx),
+            // The Control Request card Agent Screen opens when the user
+            // leaves the Viewer during a Takeover (ADR 0027), the real way:
+            // open, touch, collapse.
+            "collapse-card" => {
+                self.open_viewer(id, By::User, cx);
+                self.core.update(cx, |core, cx| core.user_touched(id, cx));
+                self.close_viewer(By::User, cx);
+            }
             "create" => self.create_display(cx),
             // The paused state as a display landing on the user's screen
             // leaves it, in this instance only, with the menu that says so.
@@ -4100,12 +4323,12 @@ impl Shell {
                 let _ = viewer.update(cx, |viewer, _, cx| viewer.answer(id != 0, cx));
             }
             "focus" => self.take_keyboard(),
-            "viewer" => self.open_viewer(id, cx),
+            "viewer" => self.open_viewer(id, By::User, cx),
             // The input method's marked text over the display image, as
             // while the user composes; `debugViewerInput` mark and commit
             // drive the real input method calls.
             "marked" => {
-                self.open_viewer(id, cx);
+                self.open_viewer(id, By::User, cx);
                 if let Some((viewer, _)) = self.viewer.clone() {
                     let _ = viewer.update(cx, |viewer, _, cx| viewer.show_marked("nǐ hǎo", cx));
                 }
@@ -4408,7 +4631,7 @@ impl Shell {
             frame.origin.y + frame.size.height - (bounds[1] + bounds[3]),
         );
         // Choosing from the agent app's menu is the user operating it.
-        self.user_input(id, cx);
+        self.core.update(cx, |core, cx| core.user_touched(id, cx));
         let title = bar.titles.get(index).cloned().unwrap_or_default();
         let pid = bar.pid;
         cx.spawn(async move |_, cx| {
@@ -4585,7 +4808,7 @@ impl Shell {
                 .is_ok_and(|v| v.sheet.as_ref().is_some_and(|s| s.display == id))
         });
         if asking {
-            self.open_viewer(id, cx);
+            self.open_viewer(id, By::User, cx);
             self.take_keyboard();
             return;
         }
@@ -4605,7 +4828,7 @@ impl Shell {
             live: display.is_live(),
         };
         // The question appears on the Viewer; Peek stays up.
-        self.open_viewer(id, cx);
+        self.open_viewer(id, By::User, cx);
         let Some((viewer, window)) = self.viewer.clone() else {
             return;
         };
@@ -4669,7 +4892,7 @@ impl Shell {
             // those windows have closed. One left open without a sheet, as
             // after Cancel, stays on the display, which waits for review.
             if !asking.is_empty() {
-                let _ = this.update(cx, |shell, cx| shell.open_viewer(id, cx));
+                let _ = this.update(cx, |shell, cx| shell.open_viewer(id, By::App, cx));
                 let mut calm = 0;
                 loop {
                     cx.background_executor()
@@ -5052,7 +5275,7 @@ impl Shell {
         let Some((card, window)) = self.report_card.clone() else {
             return;
         };
-        let free = self.card_shown.is_none() && !self.peek_shown;
+        let free = self.card_shown.is_none() && !self.resumed_card_shown && !self.peek_shown;
         // Another report starts with its details folded.
         let front = self.reports.pending().map(|p| p.id);
         if front != self.report_shown.as_ref().map(|s| s.id) {
@@ -7367,6 +7590,16 @@ open -a AeroSpace";
         })
         .detach();
     }
+}
+
+/// Who moves the Viewer: the user, by a click or a debug script standing
+/// in for one, or the app on its own, as when a display ends or a window
+/// asks to save. Only the user's move away from a Takeover is a Done
+/// Signal (ADR 0027).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    User,
+    App,
 }
 
 #[derive(Debug, PartialEq)]

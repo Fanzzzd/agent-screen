@@ -307,6 +307,8 @@ pub struct Display<H> {
     pub released: std::collections::BTreeSet<i32>,
     /// The user is operating the display in the Viewer; agent input is refused.
     pub takeover: bool,
+    /// The Takeover's watch for Done Signals (ADR 0027).
+    pub(crate) takeover_watch: crate::takeover_end::Watch,
     /// The open Help, Control and Window Requests, and the agent's waits
     /// for the user.
     pub requests: Requests,
@@ -905,6 +907,7 @@ impl<H> Displays<H> {
             user_made: Default::default(),
             released: Default::default(),
             takeover: false,
+            takeover_watch: Default::default(),
             requests: Requests::default(),
             keyboard_borrows: 0,
             pointer: None,

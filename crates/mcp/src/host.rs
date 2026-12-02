@@ -225,6 +225,10 @@ impl ServerHandler for Host {
                 })
             }
             Ok(Output::Content(content)) => json!({ "content": content }),
+            Ok(Output::ObjectWithImage(object, image)) => json!({
+                "content": [text(object.to_string()), image],
+                "structuredContent": object
+            }),
             // Domain failures go back to the model as tool errors it can act on.
             Err(error) => json!({ "isError": true, "content": [text(error.to_string())] }),
         };
