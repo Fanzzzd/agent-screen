@@ -1470,6 +1470,34 @@ impl Core {
         changed
     }
 
+    /// The user's input on display `id` in the Viewer: it takes the
+    /// display over, and the Takeover's watch notes it (ADR 0027).
+    pub fn user_touched(&mut self, id: DisplayId, cx: &mut Context<Self>) -> bool {
+        let changed = self.take_over(id, cx);
+        self.displays
+            .note_takeover_input(id, std::time::Instant::now());
+        changed
+    }
+
+    /// The agent saw its step done after a Done Signal and ends the
+    /// Takeover itself; the hand-back's transition (ADR 0027).
+    pub fn agent_resume(
+        &mut self,
+        id: DisplayId,
+        reason: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<agent_screen_model::takeover_end::Signal, agent_screen_model::takeover_end::Refused>
+    {
+        let (signal, effects) = self.displays.agent_resume(id, std::time::Instant::now())?;
+        log::info!(
+            "display {id}: the agent ended the Takeover after a Done Signal ({}): {reason:?}",
+            signal.tag()
+        );
+        self.apply(effects, cx);
+        cx.notify();
+        Ok(signal)
+    }
+
     /// The user answers display `id`'s request of `kind`, from the card, a
     /// notification or the conversation. The model decides what ends; this
     /// applies what it needs from the platform.

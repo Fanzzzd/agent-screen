@@ -10,10 +10,12 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 /// What a tool returns: content blocks, or one JSON object that is sent as
-/// both text and `structuredContent`.
+/// both text and `structuredContent`, or such an object with a screenshot
+/// after it.
 pub enum Output {
     Content(Vec<Value>),
     Object(Value),
+    ObjectWithImage(Value, Value),
 }
 
 pub fn text(value: impl Into<String>) -> Value {
@@ -346,6 +348,8 @@ pub fn definitions() -> Vec<Value> {
             &[
                 "Block until the user stops operating your display (a Takeover) and hands it back, or until the timeout.",
                 "Call it after any tool fails with a takeover error. Returns at once if you already have control.",
+                "When the user collapses the Viewer or stops touching the display, it returns state: user_may_be_done",
+                "with a screenshot: check your step, then call request_control with resume if it is done, or wait again.",
             ],
             object(
                 json!({ "display_id": display_id(), "timeout_seconds": timeout() }),
@@ -364,7 +368,8 @@ pub fn definitions() -> Vec<Value> {
                 "them for this step). Take a screenshot before you go on. On a timeout the request stays open; call",
                 "wait_for_control to keep waiting. If you got past it yourself, call it with withdraw: true. When the user",
                 "answers in this chat instead (\"done, go on\"), pass their words as user_instruction to close the request;",
-                "use it only for an explicit answer the user gave in this chat.",
+                "use it only for an explicit answer the user gave in this chat. After a Takeover it can return",
+                "state: user_may_be_done; see request_control's resume.",
             ],
             object(
                 json!({
@@ -391,12 +396,16 @@ pub fn definitions() -> Vec<Value> {
                 "When the user tells you in this chat to continue (\"go ahead\"), pass their words as user_instruction:",
                 "the Takeover ends at once. When they tell you to stop and let them take over, pass their words with",
                 "control: user. Use user_instruction only for an explicit instruction from the user, never on your own judgment.",
+                "After a wait returns state: user_may_be_done, and only once you see your step done on screen, pass resume",
+                "with what you saw: the Takeover ends, and the user sees a notice with Take Over. It is refused while the",
+                "user is still touching the display; with no sign they are done, it asks them as reason would.",
             ],
             object(
                 json!({
                     "display_id": display_id(),
                     "reason": { "type": "string", "description": "Why you need the display back, in one short sentence." },
                     "withdraw": { "type": "boolean", "description": "Take back the open request instead; reason is then not needed." },
+                    "resume": { "type": "string", "description": "After state: user_may_be_done, what you saw that shows your step is done, in one short sentence. Ends the Takeover; reason is then not needed." },
                     "user_instruction": user_instruction("continue, or to stop and let them take over"),
                     "control": { "type": "string", "enum": ["agent", "user"], "description": "With user_instruction: agent (default) hands the display back to you; user starts a Takeover." },
                     "timeout_seconds": timeout()
@@ -822,13 +831,13 @@ pub async fn run(
             }))
         }
         "wait_for_control" => {
-            let reply = control
-                .call(
-                    "waitForControl",
-                    json!({ "displayId": a.require_int("display_id")?, "timeoutSeconds": a.number("timeout_seconds")? }),
-                )
-                .await?;
-            Ok(Output::Object(describe_wait(&reply)))
+            let (out, shot) = wait_for_control(
+                control,
+                a.require_int("display_id")?,
+                a.number("timeout_seconds")?,
+            )
+            .await?;
+            Ok(with_shot(out, shot))
         }
         "request_help" => request_help(&a, control).await,
         "request_control" => request_control(&a, control).await,
@@ -1044,13 +1053,8 @@ async fn request_help(a: &Args<'_>, control: &Control) -> Result<Output, Control
         out["answeredEarlier"] = json!(true);
         return Ok(Output::Object(out));
     }
-    let reply = control
-        .call(
-            "waitForControl",
-            json!({ "displayId": display, "timeoutSeconds": a.number("timeout_seconds")? }),
-        )
-        .await?;
-    Ok(Output::Object(describe_wait(&reply)))
+    let (out, shot) = wait_for_control(control, display, a.number("timeout_seconds")?).await?;
+    Ok(with_shot(out, shot))
 }
 
 async fn request_control(a: &Args<'_>, control: &Control) -> Result<Output, ControlError> {
@@ -1078,26 +1082,128 @@ async fn request_control(a: &Args<'_>, control: &Control) -> Result<Output, Cont
         let withdrawn = reply.get("withdrawn") == Some(&Value::Bool(true));
         return Ok(Output::Object(json!({ "withdrawn": withdrawn })));
     }
-    let reason = a
-        .string("reason")?
-        .ok_or_else(|| ControlError::invalid("reason is required"))?;
-    let asked = control
-        .call(
+    let resume = a.string("resume")?.filter(|r| !r.trim().is_empty());
+    let reason = match (&resume, a.string("reason")?) {
+        (Some(why), _) => why.clone(),
+        (None, Some(reason)) => reason,
+        (None, None) => return Err(ControlError::invalid("reason is required")),
+    };
+    let ask = || {
+        control.call(
             "requestControl",
             json!({ "displayId": display, "reason": reason }),
         )
-        .await?;
-    let reply = control
-        .call(
-            "waitForControl",
-            json!({ "displayId": display, "timeoutSeconds": a.number("timeout_seconds")? }),
-        )
-        .await?;
-    let mut out = describe_wait(&reply);
+    };
+    // resume: the agent saw its step done after the user seemed done, and
+    // ends the Takeover itself (ADR 0027). Without a sign that they are
+    // done, the user is asked as before.
+    let mut asked_instead = false;
+    let asked = match &resume {
+        Some(why) => {
+            let reply = control
+                .call(
+                    "requestControl",
+                    json!({ "displayId": display, "resume": why, "reason": why }),
+                )
+                .await?;
+            match reply.get("resumed").and_then(Value::as_bool) {
+                Some(true) => return Ok(Output::Object(resumed_output(&reply))),
+                Some(false) => match reply.get("refused").and_then(Value::as_str) {
+                    Some("noSignal") => {
+                        asked_instead = true;
+                        ask().await?
+                    }
+                    _ => return Ok(Output::Object(resumed_output(&reply))),
+                },
+                // An app built before ADR 0027 read it as a Control Request.
+                None => {
+                    asked_instead = true;
+                    reply
+                }
+            }
+        }
+        None => ask().await?,
+    };
+    let (mut out, shot) = wait_for_control(control, display, a.number("timeout_seconds")?).await?;
     if asked.get("alreadyAsked") == Some(&Value::Bool(true)) {
         out["alreadyAsked"] = json!(true);
     }
-    Ok(Output::Object(out))
+    if asked_instead {
+        out["resumed"] = json!(false);
+        let note = out.get("note").and_then(Value::as_str).unwrap_or_default();
+        out["note"] = json!(format!(
+            "There was no sign the user is done (they haven't left the Viewer or gone quiet), so the Takeover went on and you asked them to hand the display back instead. {note}"
+        ));
+    }
+    Ok(with_shot(out, shot))
+}
+
+/// Wait for control, telling the app this server hears Done Signals
+/// (ADR 0027). When the user may be done, a screenshot of the display
+/// comes along, so the agent can check its step at once.
+async fn wait_for_control(
+    control: &Control,
+    display: i64,
+    timeout: Option<f64>,
+) -> Result<(Value, Option<Value>), ControlError> {
+    let reply = control
+        .call(
+            "waitForControl",
+            json!({ "displayId": display, "timeoutSeconds": timeout, "doneSignals": true }),
+        )
+        .await?;
+    let out = describe_wait(&reply);
+    if out.get("state").and_then(Value::as_str) != Some("user_may_be_done") {
+        return Ok((out, None));
+    }
+    // Looking is allowed during a Takeover; a failed look still leaves
+    // the news.
+    let shot = control
+        .call("screenshot", json!({ "displayId": display }))
+        .await
+        .ok()
+        .map(|shot| {
+            let get = |key: &str| shot.get(key).cloned().unwrap_or(Value::Null);
+            image(&get("data"), &get("mimeType"))
+        });
+    Ok((out, shot))
+}
+
+fn with_shot(out: Value, shot: Option<Value>) -> Output {
+    match shot {
+        Some(image) => Output::ObjectWithImage(out, image),
+        None => Output::Object(out),
+    }
+}
+
+/// What request_control with resume did: the Takeover ended, or why not.
+fn resumed_output(reply: &Object) -> Value {
+    match (
+        reply.get("resumed").and_then(Value::as_bool),
+        reply.get("refused").and_then(Value::as_str),
+    ) {
+        (Some(true), _) => json!({
+            "control": "agent",
+            "resumed": true,
+            "signal": reply.get("signal").cloned().unwrap_or(Value::Null),
+            "note": "You ended the Takeover on your own check that the user's step is done. They see a notice with Take Over: if a tool fails with a takeover error, call wait_for_control. Take a screenshot before you continue."
+        }),
+        (_, Some("recentInput")) => {
+            let ago = reply
+                .get("inputSecondsAgo")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            json!({
+                "control": "user",
+                "resumed": false,
+                "refused": "recent_input",
+                "note": format!("The user touched the display {ago:.0} s ago, so they may still be at it; the Takeover goes on. Call wait_for_control, and check again when it says they may be done.")
+            })
+        }
+        _ => {
+            json!({ "control": "agent", "resumed": false, "note": "You had control already; nothing changed." })
+        }
+    }
 }
 
 async fn place_window(a: &Args<'_>, control: &Control) -> Result<Output, ControlError> {
@@ -1666,6 +1772,18 @@ fn wait_outcome(reply: &Object, resolution: &str, request: Option<&str>) -> Valu
         }
         ("handedBack", _) => {
             json!({ "control": "agent", "note": "You have control. Take a screenshot before you continue." })
+        }
+        ("userMayBeDone", _) => {
+            let why = reply
+                .get("signalReason")
+                .and_then(Value::as_str)
+                .unwrap_or("the user may have finished");
+            json!({
+                "control": "user",
+                "state": "user_may_be_done",
+                "signal": reply.get("signal").cloned().unwrap_or(Value::Null),
+                "note": format!("The user may be done: {why}. They still have control. Check the screenshot below, or get_window_state, for whether your step is done. If it is, call request_control with resume set to what you saw: the Takeover ends and the user sees a notice with Take Over. If it isn't, call wait_for_control to keep waiting. Never resume on a guess.")
+            })
         }
         ("withdrawn", _) => {
             json!({ "control": "agent", "withdrawn": true, "note": "Your Help Request was withdrawn before the user answered it; nobody stepped in. Carry on yourself, or call request_help again if you still need them." })
@@ -2891,6 +3009,54 @@ mod tests {
         assert_eq!(busy["userIdleSeconds"], 3);
         let none = describe_wait(&waiting(Value::Null, json!("help")));
         assert!(none.get("userIdleSeconds").is_none());
+    }
+
+    #[test]
+    fn a_done_signal_says_check_then_resume() {
+        let reply = json!({ "resolution": "userMayBeDone", "request": "help", "outcome": "timedOut", "signal": "viewerClosed", "signalReason": "the user collapsed the Viewer", "userIdleSeconds": 40 })
+            .as_object()
+            .unwrap()
+            .clone();
+        let out = describe_wait(&reply);
+        assert_eq!(out["state"], "user_may_be_done");
+        assert_eq!(out["control"], "user");
+        assert_eq!(out["signal"], "viewerClosed");
+        let note = out["note"].as_str().unwrap();
+        assert!(
+            note.contains("collapsed the Viewer")
+                && note.contains("resume")
+                && note.contains("Never resume on a guess")
+                && !note.contains("for 40 s"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn resume_outputs_say_what_happened() {
+        let obj = |v: Value| v.as_object().unwrap().clone();
+        let done = resumed_output(&obj(json!({ "resumed": true, "signal": "idle" })));
+        assert_eq!(done["control"], "agent");
+        assert_eq!(done["resumed"], true);
+        assert!(done["note"].as_str().unwrap().contains("Take Over"));
+        let busy = resumed_output(&obj(
+            json!({ "resumed": false, "refused": "recentInput", "inputSecondsAgo": 1.2 }),
+        ));
+        assert_eq!(busy["control"], "user");
+        assert_eq!(busy["refused"], "recent_input");
+        assert!(busy["note"].as_str().unwrap().contains("1 s ago"));
+        let had = resumed_output(&obj(
+            json!({ "resumed": false, "refused": "notInTakeover" }),
+        ));
+        assert_eq!(had["control"], "agent");
+        let tools = definitions();
+        let control = tools
+            .iter()
+            .find(|t| t["name"] == "request_control")
+            .unwrap();
+        assert_eq!(
+            control["inputSchema"]["properties"]["resume"]["type"],
+            "string"
+        );
     }
 
     #[test]

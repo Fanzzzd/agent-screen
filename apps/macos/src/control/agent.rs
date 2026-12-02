@@ -1358,6 +1358,12 @@ async fn handle_one(
                     .and_then(reply);
             }
             let id = display(&core, &p, false, cx)?;
+            // The agent saw its step done after a Done Signal and ends the
+            // Takeover itself (ADR 0027). Refused, it says why, and the
+            // MCP server asks the user instead when there is no signal.
+            if let Some(why) = p.string("resume").filter(|r| !r.trim().is_empty()) {
+                return resume_control(&core, id, why, cx).and_then(reply);
+            }
             let reason = p
                 .string("reason")
                 .filter(|r| !r.is_empty())
@@ -1392,19 +1398,51 @@ async fn handle_one(
                 .number("timeoutSeconds")
                 .unwrap_or(100.0)
                 .clamp(1.0, 600.0);
+            // The MCP server tells the agent when the user may be done
+            // with a Takeover (ADR 0027). One built earlier doesn't know
+            // that answer, and hears only the hand-back.
+            let signals = p.flag("doneSignals");
             let wait = core.update(cx, |c, _| c.displays.wait_for_control(id));
+            let mut done = None;
             let woken = match wait {
                 Wait::Now(woken) => woken,
                 Wait::Later(rx) => {
-                    let timer = cx
-                        .background_executor()
-                        .timer(Duration::from_secs_f64(seconds));
-                    futures::select! {
-                        woken = rx.fuse() => woken.unwrap_or(Woken::of(None, Resolution::Ended)),
-                        _ = FutureExt::fuse(timer) => {
-                            // What still waits for the user.
-                            let open = core.read_with(cx, |c, _| c.displays.waiting_on(id));
-                            Woken::of(open, Resolution::TimedOut)
+                    let mut rx = rx.fuse();
+                    let timer = FutureExt::fuse(
+                        cx.background_executor()
+                            .timer(Duration::from_secs_f64(seconds)),
+                    );
+                    futures::pin_mut!(timer);
+                    // Without Done Signals, only the answer or the timeout.
+                    let every = if signals {
+                        DONE_SIGNAL_TICK
+                    } else {
+                        Duration::from_secs(3600)
+                    };
+                    loop {
+                        let tick = FutureExt::fuse(cx.background_executor().timer(every));
+                        futures::pin_mut!(tick);
+                        futures::select! {
+                            woken = rx => break woken.unwrap_or(Woken::of(None, Resolution::Ended)),
+                            _ = timer => {
+                                // What still waits for the user.
+                                let open = core.read_with(cx, |c, _| c.displays.waiting_on(id));
+                                break Woken::of(open, Resolution::TimedOut);
+                            }
+                            _ = tick => {
+                                let signal = core.update(cx, |c, _| {
+                                    c.displays.take_done_signal(id, std::time::Instant::now())
+                                });
+                                if let Some(signal) = signal {
+                                    log::info!(
+                                        "display {id}: a wait for control hears a Done Signal: {}",
+                                        signal.tag()
+                                    );
+                                    done = Some(signal);
+                                    let open = core.read_with(cx, |c, _| c.displays.waiting_on(id));
+                                    break Woken::of(open, Resolution::TimedOut);
+                                }
+                            }
                         }
                     }
                 }
@@ -1438,6 +1476,11 @@ async fn handle_one(
             out["helpOpen"] = json!(help_open);
             out["controlAsked"] = json!(control_asked);
             out["userIdleSeconds"] = json!(idle);
+            if let Some(signal) = done {
+                out["resolution"] = json!("userMayBeDone");
+                out["signal"] = json!(signal.tag());
+                out["signalReason"] = json!(signal.reason());
+            }
             Ok(out)
         }
         other => match super::debug::handle(&core, connection, other, &p, cx).await {
@@ -4793,6 +4836,45 @@ async fn hand_over(
         ("title".into(), json!(title)),
         ("fromDock".into(), json!(from_dock)),
     ]))
+}
+
+/// How often a wait for control looks for a Done Signal (ADR 0027).
+const DONE_SIGNAL_TICK: Duration = Duration::from_millis(250);
+
+/// requestControl with `resume`: the agent ends the Takeover itself after
+/// a Done Signal, having seen its step done (ADR 0027). The user sees the
+/// Resumed card with Take Over.
+fn resume_control(
+    core: &Entity<Core>,
+    id: DisplayId,
+    why: String,
+    cx: &mut AsyncApp,
+) -> Result<Value, ControlError> {
+    use agent_screen_model::takeover_end::Refused;
+    let resumed = core.update(cx, |c, cx| c.agent_resume(id, &why, cx));
+    match resumed {
+        Ok(signal) => {
+            crate::mac::recording::note(
+                id,
+                json!({ "action": "agentResumed", "signal": signal.tag(), "reason": why }),
+            );
+            if let Some(shell) = crate::ui::shell::current() {
+                let _ = shell.update(cx, |shell, cx| shell.agent_resumed(id, why, cx));
+            }
+            Ok(json!({ "resumed": true, "signal": signal.tag() }))
+        }
+        Err(refused) => {
+            log::info!(
+                "display {id}: the agent's resume was refused: {}",
+                refused.tag()
+            );
+            let mut out = json!({ "resumed": false, "refused": refused.tag() });
+            if let Refused::RecentInput(ago) = refused {
+                out["inputSecondsAgo"] = json!(ago.as_secs_f64());
+            }
+            Ok(out)
+        }
+    }
 }
 
 /// requestControl on the user's word: hand the display back, or take it

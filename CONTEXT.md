@@ -41,8 +41,12 @@ A read-only local browser page (`http://127.0.0.1:<port>/d/<token>`) that shows 
 _Avoid_: remote desktop, screen share, web viewer
 
 **Takeover** (接手):
-A state of an Agent Display in which the user operates it and the owning Agent Session's input is refused. It begins with the user's first input in the Viewer, or Take Over (接手操作). It pauses any Window Authorization for that display. It ends only when the user hands control back, through the interface or an explicit instruction in the conversation that the Agent Session relays. Collapsing the Viewer, switching displays or waiting keeps it. No Autonomy Mode ends, shortens or works around it.
+A state of an Agent Display in which the user operates it and the owning Agent Session's input is refused. It begins with the user's first input in the Viewer, or Take Over (接手操作). It pauses any Window Authorization for that display. It ends when the user hands control back, through the interface or an explicit instruction in the conversation that the Agent Session relays, or when the Agent Session ends it itself after a Done Signal, having seen its step done (ADR 0027). Collapsing the Viewer, switching displays or waiting alone keeps it. No Autonomy Mode ends, shortens or works around it.
 _Avoid_: pause, lock, manual mode
+
+**Done Signal**:
+During a Takeover, a sign that the user may be done: they collapsed the Viewer or switched it to another display, or they used the display and then left it alone for 20 s. It wakes the Agent Session's wait once, with a screenshot. It never ends the Takeover by itself: the session looks, and only when it sees its step done may it end the Takeover, never within 5 s of the user's last input on the display. The user then sees the Resumed card (已继续) with Take Over (ADR 0027).
+_Avoid_: auto hand-back, timeout
 
 **Help Request** (求助):
 An Agent Session asking the user to step in on its Agent Display, with a reason (a login, a captcha) and up to five steps. The user answers it in one of four ways: a Takeover, which answers it when they hand control back; Continue, which lets the session go on without a Takeover; a Handover of one of their windows to that display with Give; or a Reply. Only a session whose MCP server says it understands these answers is offered the last three. During a Takeover only the hand-back answers it. It also ends when the session withdraws it or the display ends (ADR 0015).

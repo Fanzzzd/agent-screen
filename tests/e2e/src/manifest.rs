@@ -388,6 +388,7 @@ pub const SCRIPTS: &[Script] = &[
     script("subtreestate", &[Elements], Full, Agent, 1).hands_off(),
     script("suite", &[], Full, Agent, 0).no_app().manual("a tool: it runs the others"),
     script("takeover", &[Takeover, ViewerInput], Core, Hook, 2).hands_off(),
+    script("takeoverend", &[Takeover], Core, Hook, 1).hands_off(),
     script("timing", &[Performance, Displays], Full, Agent, 11).hands_off().manual(MEASURES),
     script("typedrops", &[AgentInput, Browser], Full, Agent, 1),
     script("unmirror", &[Displays], Full, Agent, 4),

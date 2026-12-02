@@ -8,6 +8,7 @@ pub mod queue_card;
 pub mod recordings;
 pub mod reply_field;
 pub mod report_card;
+pub mod resumed_card;
 pub mod setup;
 pub mod shell;
 pub mod spaces_card;
