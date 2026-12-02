@@ -154,6 +154,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
         &[ViewerInput, InputMethod],
     ),
     ("crates/model/src/watch.rs", &[Elements]),
+    ("crates/model/src/window_turn.rs", &[WindowAccess]),
     (
         "crates/model/src/web_preview.rs",
         &[Viewer, Screenshots, Displays],

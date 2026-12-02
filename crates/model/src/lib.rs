@@ -62,6 +62,7 @@ pub mod user_activity;
 pub mod viewer_keys;
 pub mod viewer_press;
 pub mod watch;
+pub mod window_turn;
 
 pub mod diagnostics;
 pub mod peek;

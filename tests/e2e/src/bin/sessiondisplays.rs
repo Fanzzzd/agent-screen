@@ -12,6 +12,9 @@
 //! - launches Field on A and moves its window to B with place_window, which
 //!   asks the user nothing and keeps the window's origin;
 //! - ends A with end_display, while B goes on;
+//! - from a second session, launches Field again and asks for its window:
+//!   launch_app, the timed-out request and the user's Keep each name the
+//!   session that has it in a `turns` entry;
 //! - closes its connection, after which B has ended too. A second client
 //!   of the same session, which joined by reusing B, sees it.
 //!
@@ -75,6 +78,25 @@ fn on(pid: u32, window: u64, display: u64) -> bool {
         let (cx, cy) = (f.x + f.width / 2.0, f.y + f.height / 2.0);
         f.id == window && cx >= x && cy >= y && cx < x + w && cy < y + h
     })
+}
+
+/// The `turns: [...]` line at the end of an error's text.
+fn turn_line(text: &str) -> Option<serde_json::Value> {
+    let line = text.lines().last()?.strip_prefix("turns: ")?;
+    serde_json::from_str(line).ok()
+}
+
+/// A turns entry for Field's `window`, in form `st`, naming the holder
+/// session "Two screens" as using it or idle.
+fn is_turn(turn: &serde_json::Value, window: u64, st: &str) -> bool {
+    turn["w"].as_u64() == Some(window)
+        && turn["st"] == st
+        && turn["app"].as_str().is_some()
+        && turn["peer"]
+            .as_str()
+            .is_some_and(|p| p.contains(" · Two screens"))
+        && matches!(turn["pst"].as_str(), Some("use" | "idle"))
+        && turn["s"].as_u64().is_some()
 }
 
 fn test(tag: &str) -> Result<()> {
@@ -216,6 +238,21 @@ fn test(tag: &str) -> Result<()> {
     let c = c_reply
         .display_id()
         .context("other session create_display gave no display_id")?;
+    // Field has no New Window: launch_app names the session that has its
+    // window in a `held` turns entry, and doesn't say to quit the app.
+    let launched_again = other.tool(
+        "launch_app",
+        json!({ "display_id": c, "app": out().join("Field.app") }),
+    )?;
+    let turn = &launched_again.get("turns")[0];
+    check(
+        "launch_app names the session that has Field's window, with no quit advice",
+        !launched_again.is_error
+            && launched_again.get("window").is_null()
+            && is_turn(turn, window, "held")
+            && !launched_again.text().contains("Ask the user to quit"),
+        launched_again.text(),
+    );
     let held_err = other.tool(
         "place_window",
         json!({ "display_id": c, "app": "Field", "timeout_seconds": 1 }),
@@ -227,6 +264,32 @@ fn test(tag: &str) -> Result<()> {
             && held_err.text().contains("[session ")
             && held_err.text().contains("connection open]"),
         held_err.text(),
+    );
+    check(
+        "the timed-out request ends with a wait turns line naming the holder",
+        turn_line(held_err.text()).is_some_and(|t| is_turn(&t[0], window, "wait")),
+        held_err.text(),
+    );
+    // The user keeps it with the card's Keep.
+    let keep = std::thread::spawn(move || {
+        sleep_ms(800);
+        Control::connect()?.call(
+            "debugAnswerWindow",
+            json!({ "displayId": c, "give": false }),
+        )
+    });
+    let kept = other.tool(
+        "place_window",
+        json!({ "display_id": c, "window_id": window, "timeout_seconds": 20 }),
+    )?;
+    let answered = keep.join().map_err(|_| anyhow::anyhow!("Keep thread"))?;
+    check(
+        "Keep's error ends with a wait turns line naming the holder",
+        answered.is_ok()
+            && kept.is_error
+            && kept.text().contains("kept")
+            && turn_line(kept.text()).is_some_and(|t| is_turn(&t[0], window, "wait")),
+        kept.text(),
     );
     other.call("end_display", json!({ "display_id": c }))?;
     other.close();

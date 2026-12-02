@@ -31,6 +31,7 @@ use agent_screen_model::shared_app::{
     Center, ClickEnd, ElementPress, Front, bound_click_reaches, element_press,
 };
 use agent_screen_model::takeover_end::{Hearing, Step};
+use agent_screen_model::window_turn;
 use base64::Engine;
 use futures::FutureExt;
 use gpui::{App, AsyncApp, Entity, WeakEntity};
@@ -1115,6 +1116,9 @@ async fn handle_one(
             };
             if launched.shared {
                 reply["shared"] = json!(true);
+            }
+            if let Some(turn) = &launched.turns {
+                reply["turns"] = window_turn::value(std::slice::from_ref(turn));
             }
             // The app this display started, which the MCP server hands to
             // the session's next display if this app quits.
@@ -4419,6 +4423,31 @@ async fn after_hand_over(
     }
 }
 
+/// `text` with the `turns` line of a window place_window asked for that
+/// another live session still holds: who has it and what it is doing.
+fn with_turn(
+    core: &Entity<Core>,
+    held: &Held,
+    target: WindowTarget,
+    app: &str,
+    text: String,
+    cx: &AsyncApp,
+) -> String {
+    let turn = core.read_with(cx, |c, _| {
+        c.displays.turn_entry(
+            held,
+            target.window_id,
+            app,
+            window_turn::St::Wait,
+            c.elapsed_ms(),
+        )
+    });
+    match turn {
+        Some(turn) => format!("{text}\n{}", window_turn::line(&[turn])),
+        None => text,
+    }
+}
+
 /// One Window Request, and what came of the user's answer.
 async fn ask_window(
     core: &Entity<Core>,
@@ -4480,7 +4509,10 @@ async fn ask_window(
             if held.place == held::Place::Review {
                 core.update(cx, |c, _| c.autonomy.keep(target.window_id));
             }
-            return Err(ControlError::failed(held::declined_message(&app, held)));
+            let text = held::declined_message(&app, held);
+            return Err(ControlError::failed(with_turn(
+                core, held, target, &app, text, cx,
+            )));
         }
         (Resolution::Declined, None) => {
             // Keep: no Autonomy Mode takes it again (ADR 0025).
@@ -4490,11 +4522,11 @@ async fn ask_window(
             )));
         }
         (Resolution::TimedOut, _) => {
-            return Err(ControlError::failed(held::timed_out_message(
-                &app,
-                seconds,
-                held.as_ref(),
-            )));
+            let text = held::timed_out_message(&app, seconds, held.as_ref());
+            return Err(ControlError::failed(match &held {
+                Some(held) => with_turn(core, held, target, &app, text, cx),
+                None => text,
+            }));
         }
         (Resolution::Replaced, _) => {
             return Err(ControlError::failed(format!(
@@ -6165,6 +6197,57 @@ fn user_key_window(pid: i32) -> Option<WindowTarget> {
     (!crate::mac::input::on_agent_display_at(window.bounds)).then_some(window.target)
 }
 
+/// The window of running app `pid` that another live Agent Session holds
+/// on its display, as display `id`'s session reads it in `turns`.
+async fn held_turn(
+    core: &Entity<Core>,
+    id: DisplayId,
+    pid: i32,
+    cx: &mut AsyncApp,
+) -> Option<window_turn::Entry> {
+    let holders: Vec<DisplayId> = core.read_with(cx, |c, _| {
+        let probe = WindowTarget {
+            pid: 0,
+            window_id: 0,
+        };
+        c.displays
+            .list
+            .iter()
+            .filter(|d| d.is_live())
+            .filter(|d| c.displays.held_by(id, probe, Some(d.id)).is_some())
+            .map(|d| d.id)
+            .collect()
+    });
+    if holders.is_empty() {
+        return None;
+    }
+    let found = off(cx, move || {
+        holders
+            .into_iter()
+            .flat_map(|o| {
+                windows::on_display(o)
+                    .into_iter()
+                    .filter(|w| w.target.pid == pid && w.layer == 0)
+                    .map(move |w| (o, w))
+            })
+            .collect::<Vec<_>>()
+    })
+    .await;
+    core.read_with(cx, |c, _| {
+        let now_ms = c.elapsed_ms();
+        found.into_iter().find_map(|(on, w)| {
+            let held = c.displays.held_by_at(id, w.target, Some(on), now_ms)?;
+            c.displays.turn_entry(
+                &held,
+                w.target.window_id,
+                &w.app,
+                window_turn::St::Held,
+                now_ms,
+            )
+        })
+    })
+}
+
 /// What `launch_app` did.
 struct Launched {
     window: Option<windows::Window>,
@@ -6184,6 +6267,9 @@ struct Launched {
     /// The window opened in the user's own process of a browser that
     /// refuses the agents' instance (ADR 0022).
     shared: bool,
+    /// The running app's window another live Agent Session holds, when
+    /// the launch opened none for that reason.
+    turns: Option<window_turn::Entry>,
 }
 
 /// How long a cold start's windows count as the agent's, and the launch
@@ -7725,26 +7811,44 @@ async fn launch_now(
                         reason: Some("display_window"),
                         pid: None,
                         shared: false,
+                        turns: None,
                     });
                 }
                 drop(catch);
+                // Another session has the app's window: name it, so the
+                // agent asks for that window instead of the user to quit.
+                let turns = match stop {
+                    RunningWindowStop::Missing(
+                        "no_new_window" | "menus_unreadable" | "app_busy",
+                    ) => held_turn(core, id, pid, cx).await,
+                    _ => None,
+                };
                 return match stop {
                     RunningWindowStop::Failed(err) => Err(err),
                     RunningWindowStop::Missing(reason) if is_url => {
-                        let next = match reason {
-                            "just_started" | "still_starting" => {
+                        let next = match (reason, &turns) {
+                            ("just_started" | "still_starting", _) => {
                                 "Wait a few seconds and call launch_app again".to_string()
                             }
-                            "app_busy" => format!(
+                            (_, Some(turn)) => format!(
+                                "Another agent session has its window {}: call place_window with that window_id to ask for it, then call launch_app again with the same open to open the URL in that window. Don't ask the user to quit {name}",
+                                turn.w
+                            ),
+                            ("app_busy", None) => format!(
                                 "Ask the user to finish what {name} is showing, then call launch_app again"
                             ),
                             _ => format!(
                                 "Ask the user to hand its window over with place_window, then call launch_app again with the same open to open the URL in that window. Or ask the user to quit {name}, then call launch_app again"
                             ),
                         };
-                        Err(ControlError::failed(format!(
+                        let mut text = format!(
                             "{name} is running and can't open a new window now ({reason}), so the URL was not opened. {next}."
-                        )))
+                        );
+                        if let Some(turn) = turns {
+                            text.push('\n');
+                            text.push_str(&window_turn::line(&[turn]));
+                        }
+                        Err(ControlError::failed(text))
                     }
                     RunningWindowStop::Missing(reason) => Ok(Launched {
                         window: None,
@@ -7752,6 +7856,7 @@ async fn launch_now(
                         reason: Some(reason),
                         pid: None,
                         shared: false,
+                        turns,
                     }),
                 };
             }
@@ -8036,6 +8141,7 @@ async fn launch_now(
                 reason: None,
                 pid: (!was_running).then_some(pid),
                 shared: false,
+                turns: None,
             });
         }
     }
@@ -8094,18 +8200,37 @@ async fn launch_now(
             cx,
         );
     }
+    // Another session may have the app's window: name it, as the early
+    // stop does, instead of advising the user to quit the app.
+    let turns = if was_running {
+        held_turn(core, id, pid, cx).await
+    } else {
+        None
+    };
     // The URL waits for the new window, which never came: opening it now
     // would add a tab to whatever window the user has in front.
     if was_running && is_url {
-        return Err(ControlError::failed(format!(
-            "{name} opened no new window, so the URL was not opened. Ask the user to hand its window over with place_window, then call launch_app again with the same open. Or ask the user to quit {name}, then call launch_app again."
-        )));
+        let mut text = match &turns {
+            Some(turn) => format!(
+                "{name} opened no new window, so the URL was not opened. Another agent session has its window {}: call place_window with that window_id to ask for it, then call launch_app again with the same open. Don't ask the user to quit {name}.",
+                turn.w
+            ),
+            None => format!(
+                "{name} opened no new window, so the URL was not opened. Ask the user to hand its window over with place_window, then call launch_app again with the same open. Or ask the user to quit {name}, then call launch_app again."
+            ),
+        };
+        if let Some(turn) = turns {
+            text.push('\n');
+            text.push_str(&window_turn::line(&[turn]));
+        }
+        return Err(ControlError::failed(text));
     }
     Ok(Launched {
         window: None,
         was_running,
         pid: (!was_running).then_some(pid),
         shared: false,
+        turns,
         reason: Some(if !was_running {
             "still_starting"
         } else if asked_for_window {
@@ -8155,6 +8280,7 @@ async fn already_running(
             reason: Some("already_running"),
             pid: None,
             shared: false,
+            turns: None,
         }),
         None => Err(ControlError::failed(format!(
             "{name} is already running (pid {}) and allows only one instance: the new instance quit at once and passed its arguments to the running one, which has no window on this display. Ask the user to quit {name}, then call launch_app again; or call launch_app without arguments and environment to ask the running app for a new window",

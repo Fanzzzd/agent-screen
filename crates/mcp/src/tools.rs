@@ -2514,8 +2514,19 @@ fn end_output(list: &Object) -> Value {
 /// that refuses a separate instance for agents (ADR 0022).
 const SHARED_BROWSER: &str = "This window opened in the user's own browser process: Agent Screen runs a separate instance for agents only for browsers verified to work that way, such as Google Chrome. While the user works in another window of this browser, your clicks and keys here go through accessibility only, which most web pages ignore, so your work in this window may stop until the user switches to another app. For long unattended web work, launch Google Chrome.";
 
+/// What launch_app says when the running app's window is with another
+/// agent session, named in `turns`.
+const HELD_NOTE: &str = "The app was already running, couldn't open a new window, and its window is with another agent session, named in turns (peer has it; pst is what that session is doing); nothing was created or moved. Call place_window with that window_id to ask for it, or work without it. Don't ask the user to quit the app: that session is using it.";
+
 fn launch_output(reply: &Value) -> Value {
     let mut out = launch_reason(reply);
+    if let Some(turns) = reply
+        .get("turns")
+        .filter(|t| out["window"].is_null() && t.as_array().is_some_and(|a| !a.is_empty()))
+    {
+        out["turns"] = turns.clone();
+        out["note"] = json!(HELD_NOTE);
+    }
     if reply.get("shared") == Some(&Value::Bool(true)) {
         out["shared"] = json!(true);
         out["note"] = json!(match out.get("note").and_then(Value::as_str) {
@@ -3213,6 +3224,20 @@ mod tests {
                 assert!(note.contains("place_window"), "{reason}");
             }
         }
+        for reason in ["no_new_window", "app_busy", "menus_unreadable"] {
+            let turns = json!([{ "w": 5, "app": "Field", "st": "held", "peer": "Codex · Two screens", "pst": "use", "s": 3 }]);
+            let held =
+                launch_output(&json!({ "wasRunning": true, "reason": reason, "turns": turns }));
+            assert_eq!(held["turns"], turns, "{reason}");
+            assert_eq!(held["reason"], reason);
+            let note = held["note"].as_str().unwrap();
+            assert!(
+                note.contains("place_window") && note.contains("Don't ask the user to quit"),
+                "{note}"
+            );
+        }
+        let alone = launch_output(&json!({ "wasRunning": true, "reason": "no_new_window" }));
+        assert!(alone.get("turns").is_none());
         let shared = launch_output(&json!({
             "window": { "windowId": 9 }, "wasRunning": true, "shared": true,
         }));
