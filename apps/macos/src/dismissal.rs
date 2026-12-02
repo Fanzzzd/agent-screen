@@ -292,9 +292,11 @@ fn stage_home(
 }
 
 /// Where a window is now, for a Handover: its frame and AeroSpace
-/// workspace, and whether it is minimized. Blocking.
+/// workspace, and whether it is minimized. Without `frame`, the window
+/// list's, which keeps a minimized window's frame from before the Dock.
+/// Blocking.
 pub fn home_of(target: WindowTarget, frame: Option<Rect>) -> Option<Home> {
-    let frame = frame.or_else(|| windows::find(target.window_id).map(|w| w.bounds))?;
+    let frame = frame.or_else(|| windows::find_any(target.window_id).map(|w| w.bounds))?;
     let workspace =
         AeroSpace::current().and_then(|a| a.workspace_of(target.window_id).ok().flatten());
     let minimized = !cg::on_screen_ids().contains(&target.window_id)

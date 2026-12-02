@@ -1451,6 +1451,12 @@ impl Shell {
             self.streams.update(cx, |s, cx| s.drop_display(*id, cx));
             pointer::forget(*id);
         }
+        // The Give menu goes with its display, and when it ends.
+        if let Some(id) = self.picker_display(cx)
+            && (!ids.contains(&id) || self.ended.contains(&id))
+        {
+            self.close_picker(false, cx);
+        }
         if let Some(id) = self.viewer_display
             && !ids.contains(&id)
         {
@@ -2927,7 +2933,7 @@ impl Shell {
                     - 4.0,
             )
         });
-        self.pop_window_menu(id, WindowMenu::Give, at, cx);
+        self.pop_window_menu(id, WindowMenu::Give, at, None, cx);
     }
 
     /// A notification's click or action. Clicking only opens the display;
@@ -3768,6 +3774,10 @@ impl Shell {
         if let Some(old) = self.viewer_display
             && old != id
         {
+            // The Give menu was for the display the Viewer leaves.
+            if self.picker_display(cx).is_some_and(|d| d != id) {
+                self.close_picker(false, cx);
+            }
             self.streams
                 .update(cx, |s, cx| s.want(old, "viewer", 0, (0, 0), cx));
             if self.viewer_open {
@@ -4584,16 +4594,22 @@ impl Shell {
                     - 4.0,
             )
         });
-        self.pop_window_menu(id, which, at, cx);
+        // The click on the button made the Viewer key: whether it was
+        // before.
+        let viewer_key = button.and_then(|_| viewer_input::key_before_press());
+        self.pop_window_menu(id, which, at, viewer_key, cx);
     }
 
     /// Open a Give or Take Back menu for display `id` at `at`, in Cocoa
     /// screen points: under a button, or at the pointer without one.
+    /// `viewer_key`: whether the Viewer was key before the click that
+    /// opened it, when a click on the Viewer did.
     fn pop_window_menu(
         &mut self,
         id: DisplayId,
         which: WindowMenu,
         at: Option<(f64, f64)>,
+        viewer_key: Option<bool>,
         cx: &mut Context<Self>,
     ) {
         let core = self.core.read(cx);
@@ -4611,7 +4627,7 @@ impl Shell {
         let menu = native::Menu::new("");
         match which {
             WindowMenu::Give => {
-                return self.open_picker(id, (x, y), cx);
+                return self.open_picker(id, (x, y), viewer_key, cx);
             }
             WindowMenu::TakeBack => {
                 for window in windows::on_display(id) {
@@ -4636,7 +4652,15 @@ impl Shell {
     /// Open the Give menu for display `id`, its top-left corner at `at`
     /// in Cocoa screen points, with the keyboard: the windows on the
     /// user's screens at once, then the minimized ones once read.
-    fn open_picker(&mut self, id: DisplayId, at: (f64, f64), cx: &mut Context<Self>) {
+    /// `viewer_key`: whether the Viewer had the keyboard before the click
+    /// on it that opens the menu.
+    fn open_picker(
+        &mut self,
+        id: DisplayId,
+        at: (f64, f64),
+        viewer_key: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
         let Some((picker, window)) = self.picker.clone() else {
             return;
         };
@@ -4666,10 +4690,11 @@ impl Shell {
                 listing: agent_screen_model::give_list::Listing::Shown,
             })
             .collect();
-        self.picker_from_viewer = self
-            .viewer
-            .as_ref()
-            .is_some_and(|(_, viewer)| native::is_key(viewer));
+        self.picker_from_viewer = viewer_key.unwrap_or_else(|| {
+            self.viewer
+                .as_ref()
+                .is_some_and(|(_, viewer)| native::is_key(viewer))
+        });
         self.picker_at = Some(at);
         let height = picker
             .update(cx, |picker, window, cx| {
@@ -4679,7 +4704,7 @@ impl Shell {
             })
             .unwrap_or(120.0);
         viewer_input::set_menu_open(true);
-        native::set_frame(&window, picker_frame(at, height));
+        native::set_frame(&window, picker_frame(at, height, &self.user_screens()));
         native::order_front(&window);
         native::make_key(&window);
         cx.spawn(async move |this, cx| {
@@ -4727,12 +4752,19 @@ impl Shell {
         out
     }
 
+    /// The display the open Give menu is for.
+    fn picker_display(&self, cx: &App) -> Option<DisplayId> {
+        self.picker_at?;
+        let (picker, _) = self.picker.as_ref()?;
+        picker.read(cx).ok()?.display
+    }
+
     /// The Give menu's height changed: it grows down from where it hangs.
     pub fn fit_picker(&mut self, height: f32) {
         let (Some((_, window)), Some(at)) = (&self.picker, self.picker_at) else {
             return;
         };
-        native::set_frame_later(window, picker_frame(at, height));
+        native::set_frame_later(window, picker_frame(at, height, &self.user_screens()));
     }
 
     /// The Give menu closes. `keys_back`: on a pick or Escape, the Viewer
@@ -7832,13 +7864,27 @@ fn user_screens() -> Vec<Rect> {
 }
 
 /// The Give menu's frame, hanging from `at`, its top-left corner in Cocoa
-/// screen points.
-fn picker_frame(at: (f64, f64), height: f32) -> NSRect {
+/// screen points, moved into the visible part of the screen `at` is on,
+/// or the nearest of `screens` (frame, visible frame).
+fn picker_frame(at: (f64, f64), height: f32, screens: &[(NSRect, NSRect)]) -> NSRect {
     let height = f64::from(height);
-    NSRect::new(
+    let menu = NSRect::new(
         NSPoint::new(at.0, at.1 - height),
         NSSize::new(f64::from(window_picker::WIDTH), height),
-    )
+    );
+    let away = |r: NSRect| {
+        let dx = (r.origin.x - at.0)
+            .max(at.0 - (r.origin.x + r.size.width))
+            .max(0.0);
+        let dy = (r.origin.y - at.1)
+            .max(at.1 - (r.origin.y + r.size.height))
+            .max(0.0);
+        dx.hypot(dy)
+    };
+    screens
+        .iter()
+        .min_by(|a, b| away(a.0).total_cmp(&away(b.0)))
+        .map_or(menu, |&(_, visible)| keep_inside(menu, visible))
 }
 
 pub fn beep() {
@@ -7949,6 +7995,41 @@ mod tests {
         assert!(same(
             keep_inside(card, screen),
             rect(640.0, 375.0, 800.0, 500.0)
+        ));
+    }
+
+    #[test]
+    fn the_give_menu_stays_on_the_screen_it_opens_on() {
+        let left = (rect(0.0, 0.0, 1440.0, 900.0), rect(0.0, 0.0, 1440.0, 875.0));
+        let right = (
+            rect(1440.0, 0.0, 1920.0, 1080.0),
+            rect(1440.0, 0.0, 1920.0, 1055.0),
+        );
+        let screens = [left, right];
+        // Room below and to the right: it hangs from the point.
+        assert!(same(
+            picker_frame((100.0, 800.0), 300.0, &screens),
+            rect(100.0, 500.0, 380.0, 300.0)
+        ));
+        // Near the left screen's right edge: it moves left, not onto the
+        // other screen.
+        assert!(same(
+            picker_frame((1300.0, 800.0), 300.0, &screens),
+            rect(1060.0, 500.0, 380.0, 300.0)
+        ));
+        // Near the bottom: it moves up.
+        assert!(same(
+            picker_frame((3200.0, 200.0), 300.0, &screens),
+            rect(2980.0, 0.0, 380.0, 300.0)
+        ));
+        // A point just off every screen: the nearest one.
+        assert!(same(
+            picker_frame((-10.0, 800.0), 300.0, &screens),
+            rect(0.0, 500.0, 380.0, 300.0)
+        ));
+        assert!(same(
+            picker_frame((50.0, 800.0), 300.0, &[]),
+            rect(50.0, 500.0, 380.0, 300.0)
         ));
     }
 

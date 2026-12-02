@@ -121,9 +121,29 @@ pub fn step(
     }
 }
 
+/// Where the selection jumps with Command and an arrow key: the first row
+/// that can be picked, or with `last` the last one. None when none can.
+pub fn jump(last: bool, count: usize, pickable: impl Fn(usize) -> bool) -> Option<usize> {
+    if last {
+        (0..count).rev().find(|&i| pickable(i))
+    } else {
+        (0..count).find(|&i| pickable(i))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_arrows_jump_to_the_first_or_last_row_that_can_be_picked() {
+        let pickable = |i: usize| i != 0 && i != 4;
+        assert_eq!(jump(false, 5, pickable), Some(1));
+        assert_eq!(jump(true, 5, pickable), Some(3));
+        assert_eq!(jump(true, 5, |_| true), Some(4));
+        assert_eq!(jump(false, 5, |_| false), None);
+        assert_eq!(jump(true, 0, |_| true), None);
+    }
 
     fn ok() -> Result<(), Refusal> {
         Ok(())

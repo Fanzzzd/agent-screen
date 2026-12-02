@@ -230,13 +230,12 @@ impl WindowPicker {
             "up" => -1,
             _ => return,
         };
-        let step = if event.keystroke.modifiers.platform {
-            step * self.shown.len() as isize
+        let count = self.shown.len();
+        self.selected = if event.keystroke.modifiers.platform {
+            give_list::jump(step > 0, count, |s| self.pickable(s))
         } else {
-            step
+            give_list::step(self.selected, step, count, |s| self.pickable(s))
         };
-        self.selected =
-            give_list::step(self.selected, step, self.shown.len(), |s| self.pickable(s));
         if let Some(s) = self.selected {
             self.scroll.scroll_to_item(s);
         }
