@@ -120,7 +120,21 @@ pub async fn handle(
         let closed = CLOSED.with(|m| m.borrow_mut().remove(&id).unwrap_or_default());
         until_faded(&core, id, closed, cx).await;
         menu_still_open(id, method, cx).await?;
+        if matches!(method, "click" | "mouseDown") {
+            popup_still_open(&core, id, &p, cx).await?;
+        }
     }
+    // The pop-up that holds the session's grant open on this display, for
+    // this input to end (ADR 0028).
+    let held = shown.and_then(|id| {
+        core.read_with(cx, |c, _| {
+            c.input_queue
+                .queue
+                .popup_hold()
+                .filter(|hold| hold.owner.display == id)
+                .map(|hold| hold.request)
+        })
+    });
     // The menus open at the agent's last call, for this input.
     let seen = shown
         .map(|id| MENUS.with(|m| m.borrow().get(&id).cloned().unwrap_or_default()))
@@ -177,7 +191,32 @@ pub async fn handle(
         );
         let waited = !chooses || reply.is_err();
         let before = seen.clone();
-        let menus = off(cx, move || windows::menus_after_input(id, &before, waited)).await;
+        // A screenshot's pop-ups were read as it was taken: what it shows,
+        // not what is left once a grant has put the user's front app back
+        // (#348).
+        let shot = (method == "screenshot")
+            .then(|| SHOT.with(|s| s.borrow_mut().remove(&id)))
+            .flatten();
+        let menus = match shot {
+            Some(listed) => {
+                POPUPS.with(|m| {
+                    m.borrow_mut()
+                        .insert(id, agent_screen_model::open_menu::transients(&listed))
+                });
+                agent_screen_model::open_menu::open(&listed)
+            }
+            None => off(cx, move || windows::menus_after_input(id, &before, waited)).await,
+        };
+        // The agent's own input may have closed the pop-ups it saw, and a
+        // pointer move may not: a hover opens a submenu.
+        if reply.is_ok()
+            && !matches!(
+                method,
+                "screenshot" | "windowState" | "listWindows" | "move"
+            )
+        {
+            POPUPS.with(|m| m.borrow_mut().remove(&id));
+        }
         if method == "type"
             && agent_screen_model::open_menu::typed_into_menu(&seen, &menus)
             && let Ok(object) = &mut reply
@@ -193,6 +232,19 @@ pub async fn handle(
             CLOSED.with(|m| m.borrow_mut().insert(id, closed));
         }
         MENUS.with(|m| m.borrow_mut().insert(id, menus));
+    }
+    // The session's next input on the display has run: the grant its real
+    // click's pop-up held open ends, and the user's front app comes back.
+    if let Some(request) = held
+        && reply.is_ok()
+        && agent_screen_model::popup_hold::is_next_input(method)
+    {
+        core.update(cx, |c, cx| {
+            if c.input_queue.release_popup(request) {
+                log::info!("input queue: the next input ran; the pop-up's hold ends");
+                cx.notify();
+            }
+        });
     }
     if let Some((id, event)) = timeline
         && reply.is_ok()
@@ -215,7 +267,17 @@ thread_local! {
     /// which may still be fading out.
     static CLOSED: std::cell::RefCell<std::collections::HashMap<DisplayId, Vec<u32>>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+    /// The pop-ups an app drew itself that the agent's last screenshot of
+    /// each display showed, front to back (`open_menu::click_may_go`).
+    static POPUPS: std::cell::RefCell<std::collections::HashMap<DisplayId, Vec<Menu>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    /// The pop-ups on a display as its screenshot was taken, from the
+    /// screenshot's handler to `handle`.
+    static SHOT: std::cell::RefCell<std::collections::HashMap<DisplayId, Vec<Menu>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
 }
+
+use agent_screen_model::open_menu::Menu;
 
 /// Wait until no menu the agent's last input closed (`closed`) is still
 /// fading out on display `id`: a click in that time gets lost
@@ -275,7 +337,55 @@ async fn menu_still_open(
         _ => "click",
     };
     Err(ControlError::failed(format!(
-        "the menu open on display {id} closed before this {action}, with no choice made, so nothing was sent. macOS closes an app's open menu at the user's next click or key anywhere, on their own screen too. For a pop-up button or a web page's select, call act_on_element set_value with the item's exact full title: it chooses the item with the menu closed. Otherwise take a screenshot, open the menu again and choose its item in the next call, with act_on_element press on the item or a click on it"
+        "{} macOS closes an app's open menu at the user's next click or key anywhere, on their own screen too. For a pop-up button or a web page's select, call act_on_element set_value with the item's exact full title: it chooses the item with the menu closed. Otherwise take a screenshot, open the menu again and choose its item in the next call, with act_on_element press on the item or a click on it",
+        menu_closed(id, action)
+    )))
+}
+
+/// How every refusal of an input meant for a closed menu begins.
+fn menu_closed(id: DisplayId, action: &str) -> String {
+    format!(
+        "the menu open on display {id} closed before this {action}, with no choice made, so nothing was sent."
+    )
+}
+
+/// Refuse a click aimed at a pop-up its app drew itself, as a chat app's
+/// profile card or its "more" menu, that the agent's last screenshot
+/// showed and that has closed since: the click would land on the window
+/// under it (#348, `open_menu::click_may_go`). Such an app closes its
+/// pop-ups when it leaves the front, as when a grant the Autonomy Mode
+/// opened ends.
+async fn popup_still_open(
+    core: &Entity<Core>,
+    id: DisplayId,
+    p: &Params,
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
+    let shown = POPUPS.with(|m| m.borrow().get(&id).cloned().unwrap_or_default());
+    let (Some(x), Some(y)) = (Args(p).number("x"), Args(p).number("y")) else {
+        return Ok(());
+    };
+    if shown.is_empty() {
+        return Ok(());
+    }
+    // A point outside the screenshot is the click's own error.
+    let Ok(at) = global(core, id, x, y, cx) else {
+        return Ok(());
+    };
+    let listed = off(cx, move || windows::menus_on(id)).await;
+    if agent_screen_model::open_menu::click_may_go(&shown, at, &listed) {
+        return Ok(());
+    }
+    // Refused once: the same click again goes to what is there now.
+    POPUPS.with(|m| {
+        m.borrow_mut()
+            .insert(id, agent_screen_model::open_menu::transients(&listed))
+    });
+    Err(ControlError::failed(format!(
+        "{} It was a pop-up the app drew at ({}, {}), and the click would have landed on the window under it. Some apps show their pop-ups only while they are in front, and close them when the user's front app comes back. Take a screenshot and open the pop-up again, with real_input: true if a background click opens none: Agent Screen then keeps the app in front until your next action on this display. Choose in the pop-up in that next call",
+        menu_closed(id, "click"),
+        x as i64,
+        y as i64
     )))
 }
 
@@ -477,6 +587,7 @@ async fn handle_one(
             let mut result = json!({});
             if p.flag("news") {
                 add_strayed(&core, id, &mut result, cx);
+                add_popup_note(id, &mut result);
             }
             Ok(result)
         }
@@ -529,17 +640,21 @@ async fn handle_one(
                 }
                 None => pixels,
             };
-            let shot = cx
+            let (shot, listed) = cx
                 .background_executor()
                 .spawn(async move {
+                    // The pop-ups the picture shows, read as it is taken.
+                    let listed = windows::menus_on(id);
                     let shot = screenshot::display(id, pixels, format, region)?;
-                    Ok::<_, String>(encode_shot(shot))
+                    Ok::<_, String>((encode_shot(shot), listed))
                 })
                 .await
                 .map_err(ControlError::failed)?;
+            SHOT.with(|s| s.borrow_mut().insert(id, listed));
             let mut result = shot.into_json();
             result["scale"] = json!(scale);
             add_strayed(&core, id, &mut result, cx);
+            add_popup_note(id, &mut result);
             Ok(result)
         }
         "click" => {
@@ -1350,10 +1465,22 @@ async fn click_action(
     let forwarder = show_pointer(core, id, point, true, cx);
     // A queued element click checks the user's focus again as it goes out.
     let check_front = own.is_some();
+    // An app that shows its pop-ups only while in front closes the one
+    // this click opens at once: watch for it, so the reply can say so
+    // (ADR 0028).
+    if let Some((window, _)) = hit_window {
+        let before = off(cx, crate::mac::popups::before).await;
+        crate::mac::popups::watch(id, window.pid, before);
+    }
     let clicked = forwarder
         .click_in(point, button, count, modifiers, own, check_front)
         .await;
     let (hit, stopped) = (clicked.hit, clicked.stopped);
+    if hit.is_some() && !stopped && clicked.end() == ClickEnd::Sent {
+        crate::mac::popups::sent(id);
+    } else {
+        crate::mac::popups::forget(id);
+    }
     if !stopped {
         match clicked.end() {
             // The user went back to their window of the app as the click
@@ -3203,6 +3330,18 @@ fn undecided_strays(c: &mut Core, id: DisplayId) -> Vec<Value> {
 
 /// Name in a screenshot's result the windows an action may have opened that
 /// stayed on the user's screen.
+/// What the last background click on display `id` showed about its app's
+/// pop-ups, told once, with the reply that follows the click: a pop-up
+/// that opened and closed at once, or one the app put at the user's
+/// pointer (ADR 0028). Main thread.
+fn add_popup_note(id: DisplayId, result: &mut Value) {
+    let front = crate::mac::app::frontmost_pid();
+    if let Some(note) = crate::mac::popups::take_note(id, |pid| front == Some(pid)) {
+        log::info!("popups: display {id}: the reply says {note:?}");
+        result["popupNote"] = json!(note.text());
+    }
+}
+
 fn add_strayed(core: &Entity<Core>, id: DisplayId, result: &mut Value, cx: &mut AsyncApp) {
     let strayed = core.update(cx, |c, _| undecided_strays(c, id));
     if !strayed.is_empty() {
@@ -9188,7 +9327,7 @@ async fn queued_click(
     // The session is done with the user's pointer unless it has more
     // waiting: the approval ends and their pointer and app come back.
     let changed = r["failure"].as_str() == Some(real_click::CONTENT_CHANGED);
-    let (waited, refusals) = core.update(cx, |c, cx| {
+    let (waited, refusals, popup) = core.update(cx, |c, cx| {
         let asked = match c.input_queue.plan(request) {
             Some(crate::input_queue::Plan::Click(click)) => click.asked_ms,
             _ => c.input_queue.now(),
@@ -9197,19 +9336,59 @@ async fn queued_click(
         let refusals = c
             .input_queue
             .content_changed(&owner, changed.then_some(token.as_str()));
+        // Read before the request is forgotten.
+        let popup = c.input_queue.popup_of(request);
         c.input_queue.loan_done(&owner, request);
         cx.notify();
-        (waited, refusals)
+        (waited, refusals, popup)
     });
     if ran {
         show_pointer(core, id, at, true, cx);
-        return reply(json!({
+        let mut out = json!({
             "windowId": target.window_id,
             "route": "real_input",
             "requestId": request,
             "waitedSeconds": waited,
             "timing": r["timing"],
-        }));
+        });
+        // The pop-up the click opened, in screenshot pixels, and whether
+        // its app stays in front for the next action (ADR 0028).
+        if let Some((popup, held)) = popup {
+            let size = core
+                .read_with(cx, |c, _| c.displays.get(id).map(|d| (d.width, d.height)))
+                .unwrap_or(DEFAULT_SIZE);
+            let scale = shot_scale(size);
+            let area: Rect = cg::display_bounds(id);
+            let frame = [
+                ((popup.bounds.x - area.x) * scale).round() as i64,
+                ((popup.bounds.y - area.y) * scale).round() as i64,
+                (popup.bounds.width * scale).round() as i64,
+                (popup.bounds.height * scale).round() as i64,
+            ];
+            out["popup"] = json!({
+                "windowId": popup.window,
+                "frame": { "x": frame[0], "y": frame[1], "width": frame[2], "height": frame[3] },
+                "held": held,
+            });
+            let [x, y, w, h] = frame;
+            let named = format!(
+                "The click opened a pop-up: window {}, at ({x}, {y}), {w}×{h}.",
+                popup.window
+            );
+            out["note"] = json!(if held {
+                format!(
+                    "{named} Agent Screen keeps its app in front, with the user's front app waiting behind it, until your next input on this display has run, the pop-up closes, the user touches the mouse or keyboard, or {} s pass. Choose in the pop-up now, in your next call, with a normal click; use real_input again only for a click that opens a further pop-up.",
+                    agent_screen_model::popup_hold::POPUP_HOLD_CAP_MS / 1000
+                )
+            } else {
+                // A grant the user opened, or one their touch ended: the
+                // front app is back, which closes such a pop-up.
+                format!(
+                    "{named} The approval ended with the click and the user's front app came back, and an app that shows its pop-ups only while in front closes them then: check the screenshot before you click in it. Agent Screen keeps such a pop-up open for your next action only in the Auto and YOLO Autonomy Modes."
+                )
+            });
+        }
+        return reply(out);
     }
     if changed && refusals >= 2 {
         return Err(ControlError::failed(format!(

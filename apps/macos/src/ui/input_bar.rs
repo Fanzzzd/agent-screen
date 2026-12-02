@@ -120,12 +120,12 @@ impl Render for InputBar {
             let title = help_card::queue_title(&view);
             let (how, clock) = match view.phase {
                 _ if mode == Mode::Yolo => (Some(chord), None),
-                help_card::Phase::Waiting { idle } => (
+                help_card::Phase::Waiting { idle, limit, .. } => (
                     None,
                     Some(format!(
                         "{} / {}",
                         help_card::clock(idle),
-                        help_card::clock(agent_screen_model::input_queue::IDLE_MS / 1000)
+                        help_card::clock(limit)
                     )),
                 ),
                 _ => (Some(t("Move the mouse to stop", "动鼠标即可停止")), None),

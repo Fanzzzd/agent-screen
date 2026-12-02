@@ -302,18 +302,25 @@ pub fn on_screen_ids_where(keep: impl Fn(i32, i64, Rect) -> bool) -> Vec<u32> {
     out
 }
 
-/// Ids and alpha of on-screen windows of other processes that `keep`
-/// takes by layer and bounds, desktop elements left out.
-pub fn on_screen_alpha_where(keep: impl Fn(i64, Rect) -> bool) -> Vec<(u32, f64)> {
+/// On-screen windows of other processes, front to back, with their owner,
+/// level, alpha and bounds, desktop elements left out: what
+/// `agent_screen_model::open_menu` and `popup_hold` tell pop-ups from.
+pub fn on_screen_listed() -> Vec<agent_screen_model::open_menu::Listed> {
     let me = std::process::id() as i32;
     let mut out = Vec::new();
     list_raw(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         0,
-        |pid, window_id, layer, bounds, info| {
-            if pid != me && keep(layer, bounds) {
+        |pid, window, layer, bounds, info| {
+            if pid != me {
                 let alpha = unsafe { cf::float(info, cf::kCGWindowAlpha) }.unwrap_or(1.0);
-                out.push((window_id, alpha));
+                out.push(agent_screen_model::open_menu::Listed {
+                    window,
+                    pid,
+                    layer,
+                    alpha,
+                    bounds,
+                });
             }
         },
     );
