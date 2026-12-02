@@ -371,6 +371,20 @@ impl<H> Display<H> {
         self.takeover || self.requests.is_open(crate::request::Kind::Help)
     }
 
+    /// The user can click, scroll and type on the display's windows in the
+    /// Viewer. A live display's windows take the user's input, which takes
+    /// the display over from its agent (`begin_takeover`). A Review or
+    /// Disconnected display accepts no agent input, but its windows are
+    /// still the user's to use until they close it. Only the Dismissal
+    /// sheet over the picture stops the user's input, which the Viewer
+    /// decides.
+    pub fn user_operable(&self) -> bool {
+        match self.ended {
+            None => true,
+            Some(EndReason::Finished | EndReason::ClosedByUser | EndReason::Disconnected) => true,
+        }
+    }
+
     /// A live Agent Display: an Agent Session still uses it.
     pub fn is_live(&self) -> bool {
         self.owner.is_some() && !self.is_ended()
@@ -2712,6 +2726,36 @@ mod tests {
         d.add(9, "Agent Screen 2".into(), DEFAULT_SIZE, None, ());
         assert!(d.in_use_by(9, None));
         assert!(!d.in_use_by(9, Some("s")));
+    }
+
+    #[test]
+    fn the_user_operates_a_live_or_manual_display() {
+        let mut d = displays();
+        assert!(d.get(7).unwrap().user_operable());
+        d.add(9, "Agent Screen 2".into(), DEFAULT_SIZE, None, ());
+        assert!(d.get(9).unwrap().user_operable());
+    }
+
+    #[test]
+    fn the_user_keeps_using_the_windows_of_an_ended_display() {
+        for reason in [
+            EndReason::Finished,
+            EndReason::ClosedByUser,
+            EndReason::Disconnected,
+        ] {
+            let mut d = displays();
+            assert!(d.end(7, reason));
+            let display = d.get(7).unwrap();
+            assert!(
+                display.user_operable(),
+                "{reason:?}: the windows are the user's"
+            );
+            assert!(
+                d.begin_takeover(7).is_empty(),
+                "{reason:?}: no Takeover without a session"
+            );
+            assert!(!d.get(7).unwrap().takeover);
+        }
     }
 
     #[test]

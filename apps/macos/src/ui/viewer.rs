@@ -258,9 +258,12 @@ impl Render for Viewer {
             &self.shell,
         );
         // Keys typed on the display go to its input method, if the user
-        // has one, unless the sheet or a missing permission covers it.
-        let typing =
-            !display.is_ended() && self.sheet.is_none() && crate::mac::permissions::last().screen;
+        // has one, unless the sheet or a missing permission covers it. A
+        // Review or Disconnected display's windows still take the user's
+        // keys.
+        let typing = display.user_operable()
+            && self.sheet.is_none()
+            && crate::mac::permissions::last().screen;
         // A composition ends when the keys can't reach the image; the
         // Takeover's end drops it as it happens.
         if !typing && (self.marked.is_some() || viewer_input::marked().is_some()) {
