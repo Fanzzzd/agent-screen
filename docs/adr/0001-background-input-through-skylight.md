@@ -1,6 +1,6 @@
 # Input reaches agent windows through SkyLight, not the real cursor
 
-Amended by [ADR 0029](0029-the-users-pointer-goes-through-the-viewer.md): this rule binds Agent Sessions. The user's own input through the Viewer is native HID input on the Agent Display (Viewer Passthrough), and the Viewer no longer posts it.
+Amended by [ADR 0029](0029-the-users-pointer-goes-through-the-viewer.md): this rule binds Agent Sessions. The user's own input through the Viewer becomes native HID input on the Agent Display (Viewer Passthrough), and the Viewer stops posting it. Until ADR 0029's macOS side ships, the Viewer still posts it as below.
 
 Agent Sessions and the Viewer deliver clicks and keys to windows on an Agent Display by posting events straight to the owning process with SkyLight's private `SLEventPostToPid`, plus a focus-without-raise handshake (recipe from trycua/cua, MIT). The obvious alternative, warping the real cursor onto the virtual display and clicking there, is public API and works with every app, but it takes the mouse and keyboard away from the user, which is the problem Agent Screen exists to solve.
 

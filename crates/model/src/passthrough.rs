@@ -109,6 +109,8 @@ pub enum Refusal {
     KeyboardBorrow,
     ButtonHeld,
     ScreenLocked,
+    /// The picture or the display has no area, so no point maps.
+    EmptyGeometry,
 }
 
 /// Why Passthrough ends. Every reason takes the same exit path.
@@ -122,6 +124,9 @@ pub enum Leave {
     ViewerCollapsed,
     /// The Viewer switched to another display.
     ViewerSwitched,
+    /// The Takeover ended (ADR 0027): the display is live again, and the
+    /// user's pointer stays off a display an agent works on.
+    TakeoverEnded,
     InputGrant,
     KeyboardBorrow,
     ScreenLocked,
@@ -136,7 +141,8 @@ pub enum Effect {
     HideSystemCursor,
     /// The Takeover of a live display starts when a press or scroll enters.
     StartTakeover(DisplayId),
-    /// The location the tapped event carries on to the app.
+    /// The location the tapped motion event carries on: to the app on the
+    /// display, or, on the move that exits, to the user's screen.
     SetEventLocation(Point),
     /// Warp the hidden system cursor.
     WarpTo(Point),
@@ -145,21 +151,30 @@ pub enum Effect {
     /// The Viewer stops drawing its cursor.
     ClearDrawnCursor,
     /// Post the press or scroll that entered at this display point, at the
-    /// HID level as the user's own input. The Viewer swallowed the
-    /// original on the user's screen.
+    /// HID level as the user's own input. The event tap swallows the
+    /// original on the user's screen, so the input arrives once.
     Deliver(Input, Point),
     Reassociate,
     ShowSystemCursor,
 }
 
 /// Whether `p` is on the picture. Its edges count, so a drag clamped to
-/// them stays on.
+/// them stays on. A picture with no area has no point on it.
 pub fn on_picture(p: Point, picture: Rect) -> bool {
-    p.x >= picture.x && p.x <= picture.max_x() && p.y >= picture.y && p.y <= picture.max_y()
+    has_area(picture)
+        && p.x >= picture.x
+        && p.x <= picture.max_x()
+        && p.y >= picture.y
+        && p.y <= picture.max_y()
+}
+
+fn has_area(r: Rect) -> bool {
+    r.width > 0.0 && r.height > 0.0
 }
 
 /// The display point for `drawn`: the picture-to-display ratio on each
-/// axis, clamped `DISPLAY_INSET` inside the display.
+/// axis, clamped `DISPLAY_INSET` inside the display. Callers check
+/// `on_picture` first, so the picture has area.
 pub fn map(drawn: Point, g: &Geometry) -> Point {
     let rx = g.display.width / g.picture.width;
     let ry = g.display.height / g.picture.height;
@@ -168,12 +183,25 @@ pub fn map(drawn: Point, g: &Geometry) -> Point {
     clamp_into(Point::new(x, y), g.display, DISPLAY_INSET)
 }
 
-/// Where a leave puts the system cursor: `drawn`, clamped to the band
-/// `EXIT_OUTSET` around the picture. A forced end leaves `drawn` as it
-/// is; an exit lands on the edge it crossed, however far a fast move
-/// carried `drawn` past it.
+/// Where an exit puts the system cursor: on each axis `drawn` crossed,
+/// exactly `EXIT_OUTSET` outside the edge, however far or little a move
+/// carried it past; on an axis it did not cross, where it is. So the
+/// cursor lands at least `EXIT_OUTSET` off the picture. Forced ends don't
+/// use it: they leave `drawn` where it is.
 pub fn warp_back(drawn: Point, picture: Rect) -> Point {
-    clamp_into(drawn, picture, -EXIT_OUTSET)
+    let out = |v: f64, lo: f64, hi: f64| {
+        if v < lo {
+            lo - EXIT_OUTSET
+        } else if v > hi {
+            hi + EXIT_OUTSET
+        } else {
+            v
+        }
+    };
+    Point::new(
+        out(drawn.x, picture.x, picture.max_x()),
+        out(drawn.y, picture.y, picture.max_y()),
+    )
 }
 
 /// `p` clamped into `r` shrunk by `inset` on every side (grown, for a
@@ -218,14 +246,19 @@ impl State {
         if c.holder == Holder::Live {
             return Err(Refusal::LiveAwaitsInput);
         }
-        Ok(self.turn_on(pointer, g, c))
+        let at = map(pointer, g);
+        let mut effects = self.turn_on(pointer, c);
+        effects.push(Effect::SetEventLocation(at));
+        effects.push(Effect::WarpTo(at));
+        Ok(effects)
     }
 
     /// The user pressed or scrolled at `pointer` on the picture while
     /// Passthrough was off: on a live display, after hover refused. It
     /// enters, starts the Takeover of a live display, and delivers the
-    /// input at the display point. `c.button_held` is whether a button
-    /// was down before this press.
+    /// input at the display point. The tap swallows the original event,
+    /// so `Deliver` is its only copy and no event location is set.
+    /// `c.button_held` is whether a button was down before this press.
     pub fn input(
         &mut self,
         input: Input,
@@ -234,14 +267,19 @@ impl State {
         c: &Conditions,
     ) -> Result<Vec<Effect>, Refusal> {
         self.admit(pointer, g, c)?;
-        let mut effects = self.turn_on(pointer, g, c);
-        effects.push(Effect::Deliver(input, map(pointer, g)));
+        let at = map(pointer, g);
+        let mut effects = self.turn_on(pointer, c);
+        effects.push(Effect::WarpTo(at));
+        effects.push(Effect::Deliver(input, at));
         Ok(effects)
     }
 
     fn admit(&self, pointer: Point, g: &Geometry, c: &Conditions) -> Result<(), Refusal> {
         if self.is_on() {
             return Err(Refusal::AlreadyOn);
+        }
+        if !has_area(g.picture) || !has_area(g.display) {
+            return Err(Refusal::EmptyGeometry);
         }
         if !on_picture(pointer, g.picture) {
             return Err(Refusal::NotOnPicture);
@@ -264,24 +302,20 @@ impl State {
         Ok(())
     }
 
-    fn turn_on(&mut self, pointer: Point, g: &Geometry, c: &Conditions) -> Vec<Effect> {
+    /// The start both entries share. The caller adds the warp to the
+    /// display point: the system cursor hides before it warps away.
+    fn turn_on(&mut self, pointer: Point, c: &Conditions) -> Vec<Effect> {
         *self = State::On {
             display: c.display,
             drawn: pointer,
         };
         // The drawn cursor appears where the system cursor is before that
-        // hides, and the system cursor hides before it warps away.
-        let at = map(pointer, g);
+        // hides.
         let mut effects = vec![Effect::Disassociate];
         if c.holder == Holder::Live {
             effects.push(Effect::StartTakeover(c.display));
         }
-        effects.extend([
-            Effect::DrawCursor(pointer),
-            Effect::HideSystemCursor,
-            Effect::SetEventLocation(at),
-            Effect::WarpTo(at),
-        ]);
+        effects.extend([Effect::DrawCursor(pointer), Effect::HideSystemCursor]);
         effects
     }
 
@@ -302,7 +336,12 @@ impl State {
         if on_picture(next, g.picture) {
             follow(next, g).to_vec()
         } else {
-            self.end(Leave::Exited, g)
+            // The tapped move carries on to the user's screen where the
+            // cursor comes back, not to the display at a stale point.
+            let back = warp_back(next, g.picture);
+            let mut effects = vec![Effect::SetEventLocation(back)];
+            effects.extend(self.end(Leave::Exited, g));
+            effects
         }
     }
 
@@ -312,17 +351,23 @@ impl State {
         self.motion(Point::default(), false, g)
     }
 
-    /// The one exit path: an exit and every forced end. Off, it does
-    /// nothing.
-    pub fn end(&mut self, _why: Leave, g: &Geometry) -> Vec<Effect> {
+    /// The one exit path: an exit and every forced end. An exit lands just
+    /// outside the edge it crossed; a forced end warps to `drawn` as it
+    /// is, since the picture may have collapsed or moved under it. Off, it
+    /// does nothing.
+    pub fn end(&mut self, why: Leave, g: &Geometry) -> Vec<Effect> {
         let State::On { drawn, .. } = *self else {
             return Vec::new();
         };
         *self = State::Off;
+        let back = match why {
+            Leave::Exited => warp_back(drawn, g.picture),
+            _ => drawn,
+        };
         // The system cursor shows only once it is back, and the drawn one
         // goes only after it shows.
         vec![
-            Effect::WarpTo(warp_back(drawn, g.picture)),
+            Effect::WarpTo(back),
             Effect::Reassociate,
             Effect::ShowSystemCursor,
             Effect::ClearDrawnCursor,
@@ -511,7 +556,6 @@ mod tests {
                     Effect::StartTakeover(7),
                     Effect::DrawCursor(p),
                     Effect::HideSystemCursor,
-                    Effect::SetEventLocation(at),
                     Effect::WarpTo(at),
                     Effect::Deliver(input, at),
                 ],
@@ -525,6 +569,70 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn a_press_on_a_display_the_user_operates_starts_no_takeover() {
+        let g = geometry(0.5);
+        let p = Point::new(300.0, 400.0);
+        let at = map(p, &g);
+        for holder in [Holder::Manual, Holder::Review, Holder::Takeover] {
+            let mut s = State::Off;
+            assert_eq!(
+                s.input(Input::Press, p, &g, &ok(holder)).unwrap(),
+                vec![
+                    Effect::Disassociate,
+                    Effect::DrawCursor(p),
+                    Effect::HideSystemCursor,
+                    Effect::WarpTo(at),
+                    Effect::Deliver(Input::Press, at),
+                ],
+                "{holder:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_picture_or_display_refuses() {
+        let p = Point::new(100.0, 200.0);
+        let empty_picture = Geometry {
+            picture: Rect::new(100.0, 200.0, 0.0, 0.0),
+            display: DISPLAY,
+        };
+        let empty_display = Geometry {
+            picture: Rect::new(100.0, 200.0, 800.0, 500.0),
+            display: Rect::new(3000.0, 0.0, 0.0, 1000.0),
+        };
+        assert!(!on_picture(p, empty_picture.picture));
+        for g in [empty_picture, empty_display] {
+            let mut s = State::Off;
+            assert_eq!(
+                s.enter(p, &g, &ok(Holder::Takeover)),
+                Err(Refusal::EmptyGeometry)
+            );
+            assert_eq!(
+                s.input(Input::Press, p, &g, &ok(Holder::Live)),
+                Err(Refusal::EmptyGeometry)
+            );
+            assert_eq!(s, State::Off);
+        }
+    }
+
+    #[test]
+    fn a_picture_that_loses_its_area_ends_on_the_next_move() {
+        let g = geometry(0.5);
+        let p = Point::new(300.0, 400.0);
+        let mut s = on_at(p, &g);
+        let collapsed = Geometry {
+            picture: Rect::new(100.0, 200.0, 0.0, 0.0),
+            display: DISPLAY,
+        };
+        let effects = s.motion(Point::new(1.0, 0.0), false, &collapsed);
+        assert_eq!(s, State::Off);
+        assert!(effects.iter().all(|e| match e {
+            Effect::SetEventLocation(q) | Effect::WarpTo(q) => q.x.is_finite() && q.y.is_finite(),
+            _ => true,
+        }));
     }
 
     #[test]
@@ -589,17 +697,33 @@ mod tests {
         let mut s = on_at(Point::new(890.0, 400.0), &g);
         let effects = s.motion(Point::new(60.0, 5.0), false, &g);
         assert_eq!(s, State::Off);
-        assert_eq!(warp(&effects), Point::new(901.0, 405.0));
+        let back = Point::new(901.0, 405.0);
+        // The tapped move goes to the user's screen where the cursor lands.
+        assert_eq!(
+            effects,
+            vec![
+                Effect::SetEventLocation(back),
+                Effect::WarpTo(back),
+                Effect::Reassociate,
+                Effect::ShowSystemCursor,
+                Effect::ClearDrawnCursor,
+            ]
+        );
 
         let mut s = on_at(Point::new(105.0, 210.0), &g);
         let effects = s.motion(Point::new(-0.5, -40.0), false, &g);
         assert_eq!(warp(&effects), Point::new(104.5, 199.0));
 
-        // Just past the edge: no jump at all.
+        // Just past the edge: still a full point clear of it.
         let mut s = on_at(Point::new(899.0, 400.0), &g);
-        let effects = s.motion(Point::new(1.5, 0.0), false, &g);
-        assert_eq!(warp(&effects), Point::new(900.5, 400.0));
+        let effects = s.motion(Point::new(1.25, 0.0), false, &g);
+        assert_eq!(warp(&effects), Point::new(901.0, 400.0));
         assert!(!on_picture(warp(&effects), g.picture));
+
+        // Out past a corner: a point clear on both axes.
+        let mut s = on_at(Point::new(102.0, 202.0), &g);
+        let effects = s.motion(Point::new(-2.25, -30.0), false, &g);
+        assert_eq!(warp(&effects), Point::new(99.0, 199.0));
     }
 
     #[test]
@@ -626,6 +750,7 @@ mod tests {
             Leave::NotOperable,
             Leave::ViewerCollapsed,
             Leave::ViewerSwitched,
+            Leave::TakeoverEnded,
             Leave::InputGrant,
             Leave::KeyboardBorrow,
             Leave::ScreenLocked,
@@ -642,6 +767,28 @@ mod tests {
                 "{why:?}"
             );
             assert_eq!(s, State::Off);
+        }
+    }
+
+    #[test]
+    fn a_forced_end_warps_to_drawn_whatever_the_picture_became() {
+        let g = geometry(0.5);
+        let p = Point::new(321.5, 456.25);
+        let empty = Geometry {
+            picture: Rect::new(100.0, 200.0, 0.0, 0.0),
+            display: DISPLAY,
+        };
+        let moved = Geometry {
+            picture: Rect::new(1500.0, 900.0, 400.0, 250.0),
+            display: DISPLAY,
+        };
+        for (why, after) in [
+            (Leave::ViewerCollapsed, empty),
+            (Leave::ViewerSwitched, moved),
+            (Leave::TakeoverEnded, moved),
+        ] {
+            let mut s = on_at(p, &g);
+            assert_eq!(warp(&s.end(why, &after)), p, "{why:?}");
         }
     }
 
