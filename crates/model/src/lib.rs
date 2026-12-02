@@ -33,6 +33,7 @@ pub mod model;
 pub mod new_window;
 pub mod numbers;
 pub mod open_menu;
+pub mod passthrough;
 pub mod placement;
 pub mod popup_hold;
 pub mod presence;

@@ -29,8 +29,12 @@ The `AgentScreen mcp` process an agent's client starts for one Agent Session. It
 _Avoid_: MCP server (the tools, in the app), proxy, bridge
 
 **Viewer** (Viewer):
-The floating panel that shows one Agent Display live and lets the user operate it. Chinese copy keeps the English name.
+The floating panel that shows one Agent Display live and lets the user operate it through Viewer Passthrough. It draws the user's cursor over its picture; the picture itself never contains the cursor. Chinese copy keeps the English name.
 _Avoid_: control panel, popup, window
+
+**Viewer Passthrough** (直通):
+While the user's pointer is over the Viewer's picture of a display they may operate, the real pointer is on that Agent Display at the matching point, and the user's clicks, keys, scrolls and input method reach its apps as native input. The app they click becomes active, and system gestures act on the Agent Display meanwhile. It starts when the pointer moves onto the picture of a display the user already operates (made from Peek, a Review Display, or one in Takeover), with no button held, no Input Grant or Keyboard Borrow running and the screen unlocked. Over a live agent display hover changes nothing, and the user's pointer stays off it while the agent works; the user's first press or scroll in the picture starts the Takeover and Passthrough, and that press or scroll reaches the app. It ends when the pointer leaves the picture with no button held, or when the display ends, the Takeover ends, the Viewer collapses or switches display, an Input Grant or Keyboard Borrow starts or the screen locks. The pointer then comes back where the Viewer drew it, so it never jumps and moves at the user's speed at any picture size. It covers only the user's input; Agent Sessions still work in the background (ADR 0029).
+_Avoid_: forwarding, mirroring, remote control
 
 **Peek**:
 The strip of live thumbnails of every Agent Display that appears when the user hovers the menu bar icon, and stays up after a click on it. Displays in use come first, Review Displays after them.
@@ -41,7 +45,7 @@ A read-only local browser page (`http://127.0.0.1:<port>/d/<token>`) that shows 
 _Avoid_: remote desktop, screen share, web viewer
 
 **Takeover** (接手):
-A state of an Agent Display in which the user operates it and the owning Agent Session's input is refused. It begins with the user's first input in the Viewer, or Take Over (接手操作). It pauses any Window Authorization for that display. It ends when the user hands control back, through the interface or an explicit instruction in the conversation that the Agent Session relays, or when the Agent Session ends it itself after a Done Signal, having seen its step done (ADR 0027). Collapsing the Viewer or switching displays asks the user at once with a Control Request; it and waiting alone keep the Takeover. No Autonomy Mode ends, shortens or works around it.
+A state of an Agent Display in which the user operates it and the owning Agent Session's input is refused. It begins with the user's first press or scroll in the Viewer's picture of the display, never with hover, or with Take Over (接手操作). It pauses any Window Authorization for that display. It ends when the user hands control back, through the interface or an explicit instruction in the conversation that the Agent Session relays, or when the Agent Session ends it itself after a Done Signal, having seen its step done (ADR 0027). Collapsing the Viewer or switching displays asks the user at once with a Control Request; it and waiting alone keep the Takeover. No Autonomy Mode ends, shortens or works around it.
 _Avoid_: pause, lock, manual mode
 
 **Done Signal**:
