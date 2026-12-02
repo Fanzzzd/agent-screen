@@ -491,6 +491,13 @@ pub fn watch_app() -> Result<PathBuf> {
     swift_app("watch", "Watch")
 }
 
+/// tools/websession.swift as an app: a window whose left-half click, or
+/// WEB_SESSION_AUTO_MS after launch, starts an ASWebAuthenticationSession,
+/// for which macOS asks the user first (#356).
+pub fn web_session_app() -> Result<PathBuf> {
+    swift_app("websession", "WebSession")
+}
+
 /// tools/filedrag.swift as two apps, FileSource and FileDrop: a file icon
 /// that starts a system drag session, and a view that takes a dropped
 /// file. Separate bundle ids, so launch_app starts each in its own process.

@@ -1,31 +1,62 @@
-//! macOS's own prompts, such as a keychain password request or an Apple
-//! Account sign-in alert, belong to the user. macOS can put one on an Agent
-//! Display, where the user doesn't see it and an agent could answer it.
-//! `send_home` moves them to the user's main display.
+//! macOS's own prompts, such as a keychain password request, an Apple
+//! Account sign-in alert or an app's web sign-in consent, belong to the
+//! user. macOS can put one on an Agent Display, where the user doesn't see
+//! it, Viewer clicks may not reach it, and an agent could answer it, or on
+//! AeroSpace's closet, where no one sees it. `send_home` moves them to the
+//! user's main display; `prompt_at` finds one under an agent's click. The
+//! hosts are `agent_screen_model::alerts`.
 
 use super::cg;
 use crate::model::{DisplayId, Rect};
+use std::collections::BTreeSet;
 
-/// Move system alerts off `displays` to the middle of the main display.
-/// The ones moved, as "owner window" for the log. Blocking.
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// AeroSpace's closet displays online now.
+pub fn closets() -> Vec<DisplayId> {
+    cg::online()
+        .into_iter()
+        .filter(|&d| cg::is_closet(d))
+        .collect()
+}
+
+/// Whether a window of process `pid`, listed as `owner`, is a prompt.
+fn is_prompt(pid: i32, owner: &str) -> bool {
+    agent_screen_model::alerts::is_prompt(super::app::bundle_id(pid).as_deref(), owner)
+}
+
+/// Prompt windows moved off the closet already (`alerts::sends_home`).
+static FROM_CLOSET: std::sync::Mutex<BTreeSet<u32>> = std::sync::Mutex::new(BTreeSet::new());
+
+/// Move prompts off `displays` and AeroSpace's closet to the middle of the
+/// main display. The ones moved, as "owner window" for the log. Blocking.
 pub fn send_home(displays: &[DisplayId]) -> Vec<String> {
-    if displays.is_empty() {
+    let agents: Vec<Rect> = displays.iter().copied().map(cg::display_bounds).collect();
+    let closet: Vec<Rect> = closets().into_iter().map(cg::display_bounds).collect();
+    if agents.is_empty() && closet.is_empty() {
         return Vec::new();
     }
-    let areas: Vec<Rect> = displays.iter().map(|&id| cg::display_bounds(id)).collect();
     let home = cg::display_bounds(cg::main_display());
     let mut moved = Vec::new();
     for window in cg::on_screen_windows() {
-        if !agent_screen_model::alerts::is_system_alert(&window.owner_name) {
+        let mid = window.bounds.mid();
+        let on_closet = closet.iter().any(|a| a.contains(mid));
+        if !on_closet && !agents.iter().any(|a| a.contains(mid)) {
             continue;
         }
-        let (x, y) = window.bounds.mid();
-        if !areas.iter().any(|a| a.contains((x, y))) {
+        let id = window.target.window_id;
+        let before = on_closet && lock(&FROM_CLOSET).contains(&id);
+        if !agent_screen_model::alerts::sends_home(on_closet, before) {
+            continue;
+        }
+        if !is_prompt(window.target.pid, &window.owner_name) {
             continue;
         }
         let Some(element) = super::ax::window_element(window.target) else {
             log::warn!(
-                "{} window {} is on an agent display and accessibility can't reach it",
+                "{} window {} is on an agent display or the closet and accessibility can't reach it",
                 window.owner_name,
                 window.target.window_id
             );
@@ -37,8 +68,23 @@ pub fn send_home(displays: &[DisplayId]) -> Vec<String> {
             (mid_y - window.bounds.height / 2.0).max(home.y + 40.0),
         );
         if super::ax::set_position(&element, at.0, at.1) {
+            if on_closet {
+                lock(&FROM_CLOSET).insert(id);
+            }
             moved.push(format!("{} {}", window.owner_name, window.target.window_id));
         }
     }
     moved
+}
+
+/// The prompt that is the top window at global point `at`, as "owner
+/// window", if one is: a press there would answer it.
+pub fn prompt_at(at: (f64, f64)) -> Option<String> {
+    // Only the windows at the point are described, as on every click.
+    let top =
+        cg::on_screen_where(|_, layer, bounds| (0..1000).contains(&layer) && bounds.contains(at))
+            .into_iter()
+            .next()?;
+    is_prompt(top.target.pid, &top.owner_name)
+        .then(|| format!("{} {}", top.owner_name, top.target.window_id))
 }

@@ -311,6 +311,7 @@ AGENTSCREEN_INSTANCE=e2e cargo e2e launchagain    # launch_app with arguments on
 AGENTSCREEN_INSTANCE=e2e cargo e2e secondwindow   # an Electron app on the display that brings itself to the front to show a window, at launch and for a window.open: your front app is back within 300 ms; shows the sign first; needs target/e2e/Electron.app
 AGENTSCREEN_INSTANCE=e2e cargo e2e samebundle     # launch_app with arguments takes the instance it started, not a copy of the same Electron.app started from a shell meanwhile; needs target/e2e/Electron.app and a quit e2e app
 AGENTSCREEN_INSTANCE=e2e cargo e2e alerts      # a system alert put on an agent display moves to the main display: a UserNotificationCenter alert, then a stand-in for FollowUpUI's Apple Account sign-in alert; counts down on your screen first, where each shows for a moment
+AGENTSCREEN_INSTANCE=e2e cargo e2e promptshome # an app's web sign-in consent (ASWebAuthenticationSession) goes home from an agent display and AeroSpace's closet, the agent's click on it is refused, and Let the agent continue runs a key that waits on an app whose focus can't be read; real click on the Viewer, E2E_NO_POINTER=1 skips it (#356)
 AGENTSCREEN_INSTANCE=e2e cargo e2e coldflash   # Chrome started by launch_app RUNS times (20) on one display, each on a new throwaway profile: its first window never shows on your screen, which the run's screen watch checks at every frame (#123); 1 display
 
 # window-access: Window Requests, Handovers and Window Authorization

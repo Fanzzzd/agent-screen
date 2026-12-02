@@ -6,6 +6,7 @@
 //   probe unhide PID          unhide PID without activating it; "shown" once it isn't hidden
 //   probe displays            how many Agent Screen virtual displays are active
 //   probe bounds ID           display ID's global bounds in points
+//   probe closet              AeroSpace's closet display's global bounds, or nothing
 //   probe idle                seconds since the user last touched a key or the pointer
 //   probe locked              1 while the screen is locked, else 0
 //   probe pixel PNG X Y       the average color of a 5x5 square, "r g b" 0-255
@@ -96,6 +97,17 @@ case "bounds":
   // The global bounds of display ID, in points: x y width height.
   let b = CGDisplayBounds(CGDirectDisplayID(UInt32(args[2])!))
   print("\(b.origin.x) \(b.origin.y) \(b.size.width) \(b.size.height)")
+case "closet":
+  // AeroSpace's closet display (vendor 0x4145, model 1), in global points:
+  // x y width height, or nothing when it isn't online.
+  var ids = [CGDirectDisplayID](repeating: 0, count: 64)
+  var count: UInt32 = 0
+  CGGetOnlineDisplayList(64, &ids, &count)
+  for id in ids.prefix(Int(count)) where CGDisplayVendorNumber(id) == 0x4145 && CGDisplayModelNumber(id) == 1 {
+    let b = CGDisplayBounds(id)
+    print("\(b.origin.x) \(b.origin.y) \(b.size.width) \(b.size.height)")
+    break
+  }
 case "idle":
   // Seconds since the user last used the mouse, scroll or keys. Not any
   // event: a trackpad sends gesture events about once a second while a

@@ -345,6 +345,7 @@ pub const SCRIPTS: &[Script] = &[
     script("onboarding", &[Settings], Full, Hook, 0).hands_off().env(&[("E2E_NOW", "1")]),
     script("pointer", &[Viewer], Full, Hook, 2)
         .manual("it records the Agent Pointer to judge by eye and checks nothing"),
+    script("promptshome", &[Windows, InputQueue], Full, Agent, 1).hands_off(),
     script("realfront", &[InputQueue, AgentInput, Browser], Full, Real, 1).hands_off(),
     script("realclick", &[InputQueue, AgentInput], Core, Real, 1).hands_off(),
     script("realdrag", &[InputQueue], Full, Real, 1).hands_off(),

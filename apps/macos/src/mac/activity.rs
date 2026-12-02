@@ -397,7 +397,7 @@ fn window_under_pointer() -> Option<u32> {
 /// A macOS prompt is on screen.
 fn system_prompt() -> bool {
     super::cg::on_screen_windows().iter().any(|w| {
-        (0..1000).contains(&w.layer) && agent_screen_model::alerts::is_system_alert(&w.owner_name)
+        (0..1000).contains(&w.layer) && agent_screen_model::alerts::is_prompt_owner(&w.owner_name)
     })
 }
 

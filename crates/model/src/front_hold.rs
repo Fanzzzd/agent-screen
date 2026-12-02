@@ -209,6 +209,34 @@ pub fn next(
     }
 }
 
+/// Where the front goes once the hold is over, from the waiting app's
+/// focused window as the press finds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Back {
+    /// The user's window of the app: it gets the front back with that
+    /// window key, and the keys the user types meanwhile are held for it.
+    User(u32),
+    /// The app's focused window isn't the user's: accessibility didn't
+    /// name one, as while an app's web sign-in shows (#356), or it is the
+    /// agent's, on an Agent Display. The actions still run. Agent Screen
+    /// keeps the front, as after any click in its windows, since giving
+    /// it back would make the agent's window take the user's typing. Before
+    /// #356 the press did nothing then, and said nothing.
+    Stay,
+}
+
+/// `focused`: the app's focused window, if accessibility named it;
+/// `on_agent_display`: it is on an Agent Display. None when the hold
+/// doesn't start: a mode's hold with no window of the user's to give the
+/// front back to, as no press of the user's put Agent Screen in front.
+pub fn back(focused: Option<u32>, on_agent_display: bool, initiator: Initiator) -> Option<Back> {
+    match crate::shared_app::user_window_to_remember(focused, on_agent_display) {
+        Some(window) => Some(Back::User(window)),
+        None if initiator == Initiator::User => Some(Back::Stay),
+        None => None,
+    }
+}
+
 /// Whether the front goes back to the user's app when the hold ends: not
 /// when another app took it, which is where the user went. After a press
 /// it does, so the keys typed before it reach their window first.
@@ -234,6 +262,23 @@ mod tests {
 
     const OWN: i32 = 10;
     const DIA: i32 = 20;
+
+    #[test]
+    fn the_front_goes_back_only_to_a_window_of_the_users() {
+        let user = Initiator::User;
+        assert_eq!(back(Some(7), false, user), Some(Back::User(7)));
+        // The agent's window on its display, or none named: the press
+        // still runs the actions, and Agent Screen keeps the front (#356).
+        assert_eq!(back(Some(7), true, user), Some(Back::Stay));
+        assert_eq!(back(None, false, user), Some(Back::Stay));
+        // No one pressed: a mode's hold takes nothing it can't give back.
+        for mode in [Mode::Auto, Mode::Yolo] {
+            let by = Initiator::Mode(mode);
+            assert_eq!(back(Some(7), false, by), Some(Back::User(7)));
+            assert_eq!(back(Some(7), true, by), None);
+            assert_eq!(back(None, false, by), None);
+        }
+    }
 
     #[test]
     fn agent_screen_takes_the_front_only_from_the_app_an_action_waits_on() {

@@ -7,6 +7,9 @@
 //! user's window. Then the app gets the front back with that window key.
 //! The keys the user types meanwhile are held at the tap and go to their
 //! window after; a mouse press ends the hold, and the rest waits again.
+//! When the app's focused window isn't the user's, as while its web
+//! sign-in shows, the actions still run and Agent Screen keeps the front
+//! (`front_hold::Back::Stay`, #356).
 //! The Red Glow shows, Live, from before the front is taken until the hold
 //! is over; without it the hold doesn't start.
 //! The rules are in `agent_screen_model::front_hold`.
@@ -17,7 +20,7 @@ use crate::mac::key_hold;
 use crate::model::{DisplayId, WindowTarget};
 use agent_screen_model::autonomy::Mode;
 use agent_screen_model::front_hold::{
-    self, End, GIVE_BACK_MS, Initiator, Keys, Next, Phase, SETTLE_MS, Start,
+    self, Back, End, GIVE_BACK_MS, Initiator, Keys, Next, Phase, SETTLE_MS, Start,
 };
 use gpui::{App, AsyncApp, Entity};
 use std::time::{Duration, Instant};
@@ -78,29 +81,42 @@ pub async fn hold(
         log::info!("front hold: pid {app} isn't in front; its actions run by themselves");
         return None;
     }
-    // The user's window, to give the front back with: the app's focused
-    // window, unless it is the agent's.
-    let user = off(cx, move || {
+    // Where the front goes after: the app's focused window, unless it is
+    // the agent's or accessibility can't name it (`front_hold::back`).
+    let back = off(cx, move || {
         let focused = crate::mac::ax::focused_window_id(app);
         let agents = focused.is_some_and(crate::mac::input::on_agent_display);
-        agent_screen_model::shared_app::user_window_to_remember(focused, agents).map(|window_id| {
-            WindowTarget {
-                pid: app,
-                window_id,
-            }
-        })
+        front_hold::back(focused, agents, initiator)
     })
     .await;
-    // Without the user's keys held, they would go to Agent Screen's key
-    // window while it stands in front, which may be the Viewer, which
-    // sends keys to the agent's display: no hold then.
-    let Some(user) = user else {
+    let Some(back) = back else {
         log::info!("front hold: pid {app} has no window of the user's focused; nothing runs");
         return None;
     };
-    let Some(keys) = key_hold::start_with(user, Some(own)) else {
-        log::info!("front hold: another key hold goes on; nothing runs");
-        return None;
+    let user = match back {
+        Back::User(window_id) => Some(WindowTarget {
+            pid: app,
+            window_id,
+        }),
+        Back::Stay => {
+            log::info!(
+                "front hold: pid {app} has no window of the user's focused; the actions run and Agent Screen keeps the front"
+            );
+            None
+        }
+    };
+    // The user's keys typed meanwhile wait for their window. With none,
+    // they go to Agent Screen's window the user pressed in, as after any
+    // click there.
+    let keys = match user {
+        Some(user) => match key_hold::start_with(user, Some(own)) {
+            Some(keys) => Some(keys),
+            None => {
+                log::info!("front hold: another key hold goes on; nothing runs");
+                return None;
+            }
+        },
+        None => None,
     };
     if !core.update(cx, |c, _| c.input_queue.start_hold(display, app)) {
         drop(keys);
@@ -123,16 +139,19 @@ pub async fn hold(
         log::info!("front hold: Agent Screen asks for the front from pid {app}: {taken}");
     }
     let end = loop {
-        let input = match keys.status() {
-            key_hold::Status::Ended => Keys::Ended,
-            key_hold::Status::Holding {
+        let input = match keys.as_ref().map(|k| k.status()) {
+            None => Keys::Quiet,
+            Some(key_hold::Status::Ended) => Keys::Ended,
+            Some(key_hold::Status::Holding {
                 asked: Some(agent_screen_model::key_hold::End::Pressed),
                 ..
-            } => Keys::Pressed,
+            }) => Keys::Pressed,
             // Full: the user typed that much.
-            key_hold::Status::Holding { asked: Some(_), .. }
-            | key_hold::Status::Holding { typed: true, .. } => Keys::Typed,
-            key_hold::Status::Holding { .. } => Keys::Quiet,
+            Some(
+                key_hold::Status::Holding { asked: Some(_), .. }
+                | key_hold::Status::Holding { typed: true, .. },
+            ) => Keys::Typed,
+            Some(key_hold::Status::Holding { .. }) => Keys::Quiet,
         };
         let own_front = crate::mac::input::server_front() == own;
         // Not while the display is in a Takeover: they wait for its end.
@@ -175,19 +194,22 @@ pub async fn hold(
         cx.background_executor().timer(TICK).await;
     }
     let held_ms = started.elapsed().as_millis();
-    let back = if front_hold::gives_back(end) {
-        Some(off(cx, move || give_back(app, user)).await)
-    } else {
-        None
+    let given = match user {
+        Some(user) if front_hold::gives_back(end) => {
+            Some(off(cx, move || give_back(app, user)).await)
+        }
+        _ => None,
     };
     log::info!(
-        "front hold: {end:?} after {held_ms} ms; pid {app} back in front with the user's window key: {back:?}"
+        "front hold: {end:?} after {held_ms} ms; pid {app} back in front with the user's window key: {given:?}"
     );
     // The keys typed meanwhile go to the user's window now, and a press
     // after them.
-    let id = keys.detach();
-    if let Some(why) = front_hold::keys_end(end) {
-        std::thread::spawn(move || key_hold::finish(id, why));
+    if let Some(keys) = keys {
+        let id = keys.detach();
+        if let Some(why) = front_hold::keys_end(end) {
+            std::thread::spawn(move || key_hold::finish(id, why));
+        }
     }
     Some(end)
 }
