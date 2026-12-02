@@ -488,6 +488,7 @@ mod tests {
                 "launchhere",
                 "nativeclick",
                 "oneclick",
+                "reviewtyping",
                 "takeover",
                 "viewerdrag",
                 "viewerime",
@@ -603,6 +604,7 @@ mod tests {
             [
                 "ime",
                 "oneclick",
+                "reviewtyping",
                 "takeover",
                 "viewerime",
                 "viewerpopup",

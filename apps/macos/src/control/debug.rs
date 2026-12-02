@@ -64,7 +64,7 @@ pub(super) async fn handle(
             .await;
             Ok(json!({ "moved": moved }))
         }
-        "debugViewer" => debug_viewer(cx),
+        "debugViewer" => debug_viewer(core, cx),
         "debugStreams" => {
             // Each display's capture stream: running, showing another
             // screen, frames delivered, restarts.
@@ -396,9 +396,23 @@ pub(super) async fn handle(
     Some(result)
 }
 
-fn debug_viewer(cx: &mut AsyncApp) -> Result<Value, ControlError> {
+fn debug_viewer(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Value, ControlError> {
     let (frame, image, key) = crate::mac::viewer_input::debug_layout()
         .ok_or_else(|| ControlError::not_found("the Viewer shows no display"))?;
+    // The shown display: its id, whether the user is in control and
+    // whether it ended.
+    let shown = cx.update(|cx| {
+        crate::ui::shell::current()
+            .and_then(|shell| shell.upgrade())
+            .and_then(|shell| shell.read(cx).viewer_display())
+    });
+    let state = shown.and_then(|id| {
+        core.read_with(cx, |c, _| {
+            c.displays
+                .get(id)
+                .map(|d| (d.takeover, d.ended.map(|r| r.tag())))
+        })
+    });
     // Whether the shown display's stream showed another display.
     let misrouted = cx.update(|cx| {
         crate::ui::shell::current()
@@ -428,6 +442,9 @@ fn debug_viewer(cx: &mut AsyncApp) -> Result<Value, ControlError> {
     Ok(json!({
         "frame": frame,
         "image": image,
+        "display": shown,
+        "takeover": state.map(|(takeover, _)| takeover),
+        "ended": state.and_then(|(_, ended)| ended),
         // The header's Let the agent continue button, likewise, while a
         // waiting line shows.
         "letContinue": let_continue,

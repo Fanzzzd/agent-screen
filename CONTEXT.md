@@ -17,7 +17,7 @@ How the user tells Agent Displays apart: the client's name plus a task title the
 _Avoid_: display name, title
 
 **Review Display** (待查看显示器):
-An Agent Display whose Agent Session stopped using it, by `end_display` or after its disconnect grace expired, while windows remain on it. It accepts no agent input and waits for the user to decide where its windows go. It says nothing about whether the task succeeded.
+An Agent Display whose Agent Session stopped using it, by `end_display` or after its disconnect grace expired, while windows remain on it. It accepts no agent input and waits for the user to decide where its windows go. Until then the user can keep using its windows in the Viewer: their clicks and keys reach the windows, and no Takeover starts, as there is no Agent Session to refuse. It says nothing about whether the task succeeded.
 _Avoid_: Ended Display, finished display, orphaned display, dead display
 
 **Agent Session**:
