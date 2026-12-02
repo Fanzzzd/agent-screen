@@ -8,10 +8,11 @@
 //! ([`Held`]); Hand Over moves the window with [`Displays::transfer`]. A
 //! user's instruction relayed in the conversation moves it without the card
 //! only when it names the window or its app ([`names_window`]). A Window
-//! Authorization never does. The holder's display remembers what the user
-//! gave away ([`Given`]), so its session hears it on its next call.
+//! Authorization never does. A window another live session has moves by
+//! Window Turn instead, with no card (ADR 0030, `window_turn`); the card
+//! stays for a Review Display's window and a Protected App.
 
-use crate::model::{Display, DisplayId, Displays, Origin, Record, WindowId, WindowTarget};
+use crate::model::{Display, DisplayId, Displays, Origin, Record, WindowTarget};
 
 /// Who holds a window another session asks for, as the Window Request
 /// names it.
@@ -31,16 +32,6 @@ pub struct Held {
     pub status: Option<crate::session::HolderStatus>,
 }
 
-impl Held {
-    /// Display label formatted for agent error diagnostics (#189).
-    pub fn agent_label(&self) -> String {
-        match &self.status {
-            Some(status) => format!("{} [{}]", self.label, status.summary()),
-            None => self.label.clone(),
-        }
-    }
-}
-
 /// Where a held window is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
@@ -51,14 +42,6 @@ pub enum Place {
     /// On the user's screen, while the holder's display records it or
     /// started its app.
     UserScreen,
-}
-
-/// A window the user gave from this display to another Agent Session, by
-/// its app's name. `told`: the session using this display has heard it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Given {
-    pub app: String,
-    pub told: bool,
 }
 
 /// What `Displays::transfer` changed, for `undo_transfer` when the window
@@ -73,8 +56,8 @@ pub struct Transfer {
     pub record: Record,
     /// The records the holder's side had, by display.
     removed: Vec<(DisplayId, Record)>,
-    /// What each display marked as given away had before.
-    given_before: Vec<(DisplayId, Option<Given>)>,
+    /// Whether each display marked as given away had it so before.
+    given_before: Vec<(DisplayId, bool)>,
     /// `to`'s record of the window before, if it had one.
     before_to: Option<Record>,
     /// `to` had the window as one the user took back.
@@ -133,17 +116,11 @@ impl<H> Display<H> {
     /// record, or a window of an app it started that the user didn't make
     /// or take back, and that the user hasn't given to another session.
     pub(crate) fn holds(&self, target: WindowTarget) -> bool {
-        !self.given.contains_key(&target.window_id)
+        !self.given.contains(&target.window_id)
             && (self.records.contains_key(&target.window_id)
                 || (self.started.contains(&target.pid)
                     && !self.user_made.contains(&target.window_id)
                     && !self.returned.contains(&target.window_id)))
-    }
-
-    /// The window was given to another session: the app's name, for the
-    /// message its session reads when it names the window.
-    pub fn given_away(&self, window: WindowId) -> Option<&str> {
-        self.given.get(&window).map(|g| g.app.as_str())
     }
 }
 
@@ -247,7 +224,6 @@ impl<H> Displays<H> {
         from: DisplayId,
         to: DisplayId,
         target: WindowTarget,
-        app: &str,
     ) -> Result<Transfer, String> {
         let window = target.window_id;
         if from == to || self.same_session(from, to) {
@@ -311,23 +287,13 @@ impl<H> Displays<H> {
             })
             .map(|d| d.id)
             .collect();
-        for (id, told) in ids
-            .iter()
-            .map(|&id| (id, false))
-            .chain(quiet.into_iter().map(|id| (id, true)))
-        {
+        for id in ids.iter().copied().chain(quiet) {
             let Some(d) = self.get_mut(id) else { continue };
             if let Some(record) = d.records.remove(&window) {
                 removed.push((id, record));
             }
-            let before = d.given.insert(
-                window,
-                Given {
-                    app: app.to_string(),
-                    told,
-                },
-            );
-            given_before.push((id, before));
+            let fresh = d.given.insert(window);
+            given_before.push((id, !fresh));
         }
         let handover = removed
             .iter()
@@ -360,9 +326,9 @@ impl<H> Displays<H> {
             .collect();
         for id in mine {
             if let Some(d) = self.get_mut(id)
-                && let Some(before) = d.given.remove(&window)
+                && d.given.remove(&window)
             {
-                given_before.push((id, Some(before)));
+                given_before.push((id, true));
             }
         }
         let d = self.get_mut(to).expect("checked live");
@@ -432,10 +398,11 @@ impl<H> Displays<H> {
         }
         for (id, before) in transfer.given_before {
             if let Some(d) = self.get_mut(id) {
-                match before {
-                    Some(given) => d.given.insert(window, given),
-                    None => d.given.remove(&window),
-                };
+                if before {
+                    d.given.insert(window);
+                } else {
+                    d.given.remove(&window);
+                }
             }
         }
         for (id, record) in transfer.removed {
@@ -448,99 +415,35 @@ impl<H> Displays<H> {
         }
         self.publish_recorded_owners();
     }
-
-    /// The windows the user gave from display `id` to another session that
-    /// its session hasn't heard of yet, by window id and app. They count as
-    /// heard from now on.
-    pub fn given_news(&mut self, id: DisplayId) -> Vec<(WindowId, String)> {
-        let Some(d) = self.get_mut(id) else {
-            return Vec::new();
-        };
-        d.given
-            .iter_mut()
-            .filter(|(_, g)| !g.told)
-            .map(|(&window, g)| {
-                g.told = true;
-                (window, g.app.clone())
-            })
-            .collect()
-    }
-}
-
-/// What the holder's session reads when it names a window the user gave
-/// away.
-pub fn given_message(window: WindowId, app: &str) -> String {
-    format!(
-        "window {window} is no longer on this display: the user gave {app} to another agent session. Work without it, or call place_window for it, which asks the user"
-    )
-}
-
-/// The note on the holder's next list_windows, screenshot or window state.
-pub fn given_note(given: &[(WindowId, String)]) -> String {
-    given
-        .iter()
-        .map(|(window, app)| {
-            format!(
-                "The user gave {app} to another agent session: window {window} is no longer on this display."
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// What place_window says when the user keeps a window another session holds:
-/// who still has it (#189, ADR 0017).
+/// a Review Display's, or a Protected App's that a live session has
+/// (ADR 0017, ADR 0030).
 pub fn declined_message(app: &str, held: &Held) -> String {
-    let label = held.agent_label();
+    let label = &held.label;
     match held.place {
         Place::Review => format!(
             "the user kept the {app} window on {label}, a display waiting for their review; it stays there. Work without it, or ask the user"
         ),
-        Place::Display => format!(
-            "the user kept the {app} window with {label}, the agent session using it; it stays there. Work without it, or ask again later"
-        ),
-        Place::UserScreen => format!(
-            "the user kept the {app} window for {label}, the agent session that started it; it stays on their screen. Work without it, or ask again later"
+        Place::Display | Place::UserScreen => format!(
+            "the user kept the {app} window, a protected app, with {label}; it stays there. Work without it, or ask again later"
         ),
     }
 }
 
-/// What place_window says when a Window Request for a held window times out:
-/// names the holder so the agent can tell the user which session or Review
-/// Display holds the window (#189).
+/// What place_window says when a Window Request for a held window times out.
 pub fn timed_out_message(app: &str, seconds: f64, held: Option<&Held>) -> String {
-    match held {
-        Some(
-            h @ Held {
-                place: Place::Review,
-                ..
-            },
-        ) => format!(
-            "the user didn't answer your request for the {app} window on {} [waiting for their review] within {seconds:.0} s, so it's withdrawn. Ask again when they're around, or work without it",
-            h.agent_label()
-        ),
-        Some(
-            h @ Held {
-                place: Place::Display,
-                ..
-            },
-        ) => format!(
-            "the user didn't answer your request for the {app} window held by {} within {seconds:.0} s, so it's withdrawn. Ask again when they're around, or work without it",
-            h.agent_label()
-        ),
-        Some(
-            h @ Held {
-                place: Place::UserScreen,
-                ..
-            },
-        ) => format!(
-            "the user didn't answer your request for the {app} window started by {} within {seconds:.0} s, so it's withdrawn. Ask again when they're around, or work without it",
-            h.agent_label()
-        ),
-        None => format!(
-            "the user didn't answer your request for the {app} window within {seconds:.0} s, so it's withdrawn. Ask again when they're around, or work without it"
-        ),
-    }
+    let whose = match held {
+        Some(h) if h.place == Place::Review => {
+            format!(" on {} [waiting for their review]", h.label)
+        }
+        Some(h) => format!(", a protected app, held by {}", h.label),
+        None => String::new(),
+    };
+    format!(
+        "the user didn't answer your request for the {app} window{whose} within {seconds:.0} s, so it's withdrawn. Ask again when they're around, or work without it"
+    )
 }
 
 /// Where a requested window sits when the user answers Hand Over, resolved
@@ -605,8 +508,9 @@ pub fn foreign_top_window_message(
 mod tests {
     use super::*;
     use crate::access::{Authority, Refusal};
-    use crate::model::{EndReason, Home, Owner, Rect};
+    use crate::model::{EndReason, Home, Owner, Rect, WindowId};
     use crate::request::{Answer, Kind, NamedWindow, Resolution};
+    use crate::session::Liveness;
 
     fn owner(key: &str, client: &str, title: &str, connection: u64) -> Owner {
         Owner {
@@ -735,23 +639,16 @@ mod tests {
             rx.try_recv().unwrap(),
             Some(Resolution::HandedOver(named(1)))
         );
-        let moved = d.transfer(7, 8, wechat(1), "WeChat").unwrap();
+        let moved = d.transfer(7, 8, wechat(1)).unwrap();
         assert_eq!(moved.record.origin, Origin::Placed);
         assert_eq!(d.get(8).unwrap().records[&1].origin, Origin::Placed);
         let holder = d.get(7).unwrap();
         assert!(!holder.records.contains_key(&1));
-        assert_eq!(holder.given_away(1), Some("WeChat"));
+        assert!(holder.given.contains(&1));
         // The holder's app's window is no longer its own anywhere.
         assert!(!holder.is_stray(wechat(1), false));
         assert!(!d.owned_elsewhere(8, wechat(1)));
         assert_eq!(d.held_by(8, wechat(1), None), None);
-        // The holder hears it once on its next call; naming the window
-        // tells it every time.
-        assert_eq!(d.given_news(7), vec![(1, "WeChat".to_string())]);
-        assert!(d.given_news(7).is_empty());
-        assert!(
-            given_message(1, "WeChat").contains("the user gave WeChat to another agent session")
-        );
         // Asking for it back is the same request the other way.
         assert_eq!(d.held_by(7, wechat(1), Some(8)).map(|h| h.display), Some(8));
     }
@@ -788,7 +685,7 @@ mod tests {
             rx.try_recv().unwrap(),
             Some(Resolution::HandedOver(_))
         ));
-        assert!(d.transfer(7, 8, wechat(1), "WeChat").is_ok());
+        assert!(d.transfer(7, 8, wechat(1)).is_ok());
         assert!(d.get(7).unwrap().takeover, "the Takeover goes on");
     }
 
@@ -801,7 +698,7 @@ mod tests {
         d.end(7, EndReason::Finished);
         let held = d.held_by(8, wechat(1), Some(7)).unwrap();
         assert_eq!(held.place, Place::Review);
-        d.transfer(held.display, 8, wechat(1), "WeChat").unwrap();
+        d.transfer(held.display, 8, wechat(1)).unwrap();
         assert!(d.get(7).unwrap().records.is_empty());
         assert!(d.get(8).unwrap().records.contains_key(&1));
     }
@@ -867,7 +764,7 @@ mod tests {
             .hand_over(7, wechat(1), &Authority::User, Some(home()))
             .unwrap();
         assert!(d.commit_hand_over(7, &ticket, None));
-        let moved = d.transfer(7, 8, wechat(1), "WeChat").unwrap();
+        let moved = d.transfer(7, 8, wechat(1)).unwrap();
         assert_eq!(moved.record.origin, Origin::HandedOver);
         let record = &d.get(8).unwrap().records[&1];
         assert_eq!(record.home, Some(home()));
@@ -887,7 +784,7 @@ mod tests {
             .unwrap()
             .set_disposition(wechat(1), crate::model::Disposition::Keep);
         let before = d.get(7).unwrap().records[&1].clone();
-        let moved = d.transfer(7, 8, wechat(1), "WeChat").unwrap();
+        let moved = d.transfer(7, 8, wechat(1)).unwrap();
         d.undo_transfer(moved);
         assert_eq!(d.get(7).unwrap().records.get(&1), Some(&before));
         assert!(d.get(7).unwrap().given.is_empty());
@@ -901,7 +798,7 @@ mod tests {
             .unwrap()
             .claim(wechat(1), Origin::Launched, None);
         let before = d.get(7).unwrap().records[&1].clone();
-        let moved = d.transfer(7, 8, wechat(1), "WeChat").unwrap();
+        let moved = d.transfer(7, 8, wechat(1)).unwrap();
         // A regather on display 8 marks the window while the move runs.
         d.mark_left_on(8, 1, true);
         d.undo_transfer(moved);
@@ -932,13 +829,10 @@ mod tests {
             .unwrap()
             .claim(wechat(1), Origin::Launched, None);
         d.move_between(9, 7, wechat(1), true).unwrap();
-        d.transfer(7, 8, wechat(1), "WeChat").unwrap();
+        d.transfer(7, 8, wechat(1)).unwrap();
         let other = d.get(9).unwrap();
         assert!(!other.is_stray(wechat(1), false), "not 9's stray");
         assert!(!other.holds(wechat(1)));
-        // 7, which had it, tells its session; 9 doesn't tell it twice.
-        assert_eq!(d.given_news(7), vec![(1, "WeChat".to_string())]);
-        assert!(d.given_news(9).is_empty());
         assert!(!d.owned_elsewhere(8, wechat(1)));
         // Once the window reaches the user's screen, no holder is named.
         d.get_mut(8).unwrap().forget(1);
@@ -952,15 +846,13 @@ mod tests {
         d.get_mut(7)
             .unwrap()
             .claim(wechat(1), Origin::Launched, None);
-        d.transfer(7, 8, wechat(1), "WeChat").unwrap();
+        d.transfer(7, 8, wechat(1)).unwrap();
         // The holder ends display 7 with end_display: its apps go to 9.
         assert!(d.end(7, EndReason::Finished));
         let next = d.get(9).unwrap();
         assert!(next.started.contains(&30));
         assert!(!next.is_stray(wechat(1), false));
         assert!(!next.holds(wechat(1)));
-        // The news 7 hadn't told goes with it.
-        assert_eq!(d.given_news(9), vec![(1, "WeChat".to_string())]);
     }
 
     #[test]
@@ -991,7 +883,7 @@ mod tests {
         );
         // A display swept away since says so plainly.
         d.remove(7);
-        let gone = d.transfer(7, 8, wechat(2), "WeChat").unwrap_err();
+        let gone = d.transfer(7, 8, wechat(2)).unwrap_err();
         assert!(gone.contains("closed while the user decided"), "{gone}");
     }
 
@@ -1010,15 +902,15 @@ mod tests {
             .claim(wechat(1), Origin::Launched, None);
         let first = d.held_by(10, wechat(1), Some(7)).unwrap();
         assert_eq!(first.display, 7);
-        let moved = d.transfer(7, 8, wechat(1), "WeChat").unwrap();
+        let moved = d.transfer(7, 8, wechat(1)).unwrap();
         // While the window moves, a second move waits.
-        assert!(d.transfer(8, 10, wechat(1), "WeChat").is_err());
+        assert!(d.transfer(8, 10, wechat(1)).is_err());
         d.finish_transfer(&moved);
         // On answer, C's card looks again: Codex has it now, not task B.
         let now = d.held_by(10, wechat(1), Some(8)).unwrap();
         assert_eq!((now.display, now.label.as_str()), (8, "Codex · task A"));
         assert_ne!(now.display, first.display);
-        assert!(d.transfer(8, 10, wechat(1), "WeChat").is_ok());
+        assert!(d.transfer(8, 10, wechat(1)).is_ok());
     }
 
     #[test]
@@ -1042,10 +934,10 @@ mod tests {
         d.get_mut(7)
             .unwrap()
             .claim(wechat(1), Origin::Launched, None);
-        let away = d.transfer(7, 8, wechat(1), "WeChat").unwrap();
+        let away = d.transfer(7, 8, wechat(1)).unwrap();
         d.finish_transfer(&away);
-        assert!(d.get(9).unwrap().given.contains_key(&1));
-        let back = d.transfer(8, 7, wechat(1), "WeChat").unwrap();
+        assert!(d.get(9).unwrap().given.contains(&1));
+        let back = d.transfer(8, 7, wechat(1)).unwrap();
         d.finish_transfer(&back);
         assert!(d.get(7).unwrap().given.is_empty());
         assert!(d.get(9).unwrap().given.is_empty(), "the whole session");
@@ -1059,9 +951,9 @@ mod tests {
     #[test]
     fn transfer_refuses_the_sessions_own_display_and_an_ended_asker() {
         let mut d = two_sessions();
-        assert!(d.transfer(8, 8, wechat(1), "WeChat").is_err());
+        assert!(d.transfer(8, 8, wechat(1)).is_err());
         d.end(8, EndReason::Finished);
-        assert!(d.transfer(7, 8, wechat(1), "WeChat").is_err());
+        assert!(d.transfer(7, 8, wechat(1)).is_err());
     }
 
     #[test]
@@ -1107,22 +999,18 @@ mod tests {
         let idle_held = d
             .held_by_at(8, target, Some(7), 2_000 + 40 * 60_000)
             .unwrap();
-        let idle_msg = declined_message("WeChat", &idle_held);
-        assert!(
-            idle_msg.contains("Claude Code · task B [session holder, idle 40m, connection open]"),
-            "{idle_msg}"
+        assert_eq!(
+            idle_held.status.unwrap().liveness,
+            Liveness::Idle { idle_secs: 2_400 }
         );
 
         // 2. Hung / long-running call in flight: started 45s ago, connection open.
         let t_call = 2_500_000;
         d.sessions.note_call_start("holder", t_call);
         let hung_held = d.held_by_at(8, target, Some(7), t_call + 45_000).unwrap();
-        let hung_msg = timed_out_message("WeChat", 30.0, Some(&hung_held));
-        assert!(
-            hung_msg.contains(
-                "Claude Code · task B [session holder, call in flight 45s, connection open]"
-            ),
-            "{hung_msg}"
+        assert_eq!(
+            hung_held.status.unwrap().liveness,
+            Liveness::InFlight { busy_secs: 45 }
         );
 
         // 3. Disconnected session within grace period: reports closed connection,
@@ -1135,8 +1023,10 @@ mod tests {
         );
         let disc_held = d.held_by_at(8, target, Some(7), t_disc + 1_500).unwrap();
         assert_eq!(
-            disc_held.agent_label(),
-            "Claude Code · task B [session holder, disconnected 1s ago, connection closed]"
+            disc_held.status.unwrap().liveness,
+            Liveness::Disconnected {
+                disconnected_secs: 1
+            }
         );
 
         // Reconnecting within the grace period rebinds the display and keeps its Handover.
@@ -1147,8 +1037,8 @@ mod tests {
         );
         assert!(d.get(7).unwrap().is_live());
         assert_eq!(
-            d.holder_label_at(7, t_disc + 5_000).as_deref(),
-            Some("Claude Code · task B [session holder, idle 3s, connection open]")
+            d.holder_status_at(7, t_disc + 5_000).unwrap().liveness,
+            Liveness::Idle { idle_secs: 3 }
         );
 
         // Disconnecting again without reconnecting expires after grace and returns Handovers.
@@ -1200,9 +1090,10 @@ mod tests {
         assert!(effects2.is_empty());
         assert_eq!(rx2.try_recv().unwrap(), Some(Resolution::Claimed));
         let now_held = d.held_by_at(8, target, Some(7), 12_000).unwrap();
+        assert_eq!(now_held.label, "Claude Code · Draft reply");
         assert_eq!(
-            now_held.agent_label(),
-            "Claude Code · Draft reply [session s1, idle 10s, connection open]"
+            now_held.status.unwrap().liveness,
+            Liveness::Idle { idle_secs: 10 }
         );
     }
 
@@ -1345,7 +1236,7 @@ mod tests {
             decide_after_hand_over(now_for_b, Some(&held_for_b)),
             HandOverAction::Transfer(d.held_by_at(8, target, Some(7), 2_500).unwrap())
         );
-        assert!(d.transfer(7, 8, target, "WeChat").is_ok());
+        assert!(d.transfer(7, 8, target).is_ok());
 
         // User then clicks Give on `s3`'s card (which named `holder` on display 7).
         // `decide_after_hand_over` compares `now` (display 8, `asker`) against
@@ -1363,7 +1254,7 @@ mod tests {
         match decide_after_hand_over(now_for_c, Some(&held_for_c)) {
             HandOverAction::AskAgain(new_holder) => {
                 assert_eq!(new_holder.display, 8);
-                assert!(new_holder.agent_label().contains("session asker"));
+                assert_eq!(new_holder.status.unwrap().session_key, "asker");
             }
             other => panic!("expected AskAgain naming asker, got {other:?}"),
         }

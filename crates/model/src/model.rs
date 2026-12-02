@@ -323,9 +323,10 @@ pub struct Display<H> {
     given_back: BTreeMap<WindowId, u64>,
     give_back_serial: u64,
     pub(crate) handing_over: BTreeMap<WindowId, u64>,
-    /// Windows the user gave from this display to another Agent Session
-    /// (ADR 0017): no longer its own, and its session hears of them.
-    pub given: BTreeMap<WindowId, crate::held::Given>,
+    /// Windows that went from this display to another Agent Session
+    /// (ADR 0017, ADR 0030): no longer its own. Its session hears of them
+    /// in `turns`.
+    pub given: std::collections::BTreeSet<WindowId>,
     /// The platform display. Only held: dropping it removes the display.
     #[allow(dead_code)]
     pub handle: H,
@@ -504,7 +505,7 @@ impl<H> Display<H> {
             && !recorded_elsewhere
             && !self.returned.contains(&target.window_id)
             && !self.user_made.contains(&target.window_id)
-            && !self.given.contains_key(&target.window_id)
+            && !self.given.contains(&target.window_id)
     }
 
     /// A stray must also be outside every Agent Display. The platform
@@ -563,6 +564,9 @@ pub struct Displays<H> {
     /// Optional shared snapshot updated automatically whenever window records
     /// or display states change (L3).
     owners_sink: Option<std::sync::Arc<std::sync::RwLock<BTreeMap<WindowId, DisplayId>>>>,
+    /// Every window's Window Turn: its holder's state, the session it goes
+    /// back to and the sessions in line for it (ADR 0030).
+    pub turns: crate::window_turn::Turns,
 }
 
 impl<H> Default for Displays<H> {
@@ -572,6 +576,7 @@ impl<H> Default for Displays<H> {
             sessions: Sessions::default(),
             endings: Endings::new(),
             owners_sink: None,
+            turns: Default::default(),
         }
     }
 }
@@ -915,7 +920,7 @@ impl<H> Displays<H> {
             given_back: BTreeMap::new(),
             give_back_serial: 0,
             handing_over: BTreeMap::new(),
-            given: BTreeMap::new(),
+            given: Default::default(),
             handle,
         });
         self.publish_recorded_owners();
@@ -1028,7 +1033,7 @@ impl<H> Displays<H> {
         let active = |d: &Display<H>| {
             d.records.contains_key(&window)
                 && !d.returned.contains(&window)
-                && !d.given.contains_key(&window)
+                && !d.given.contains(&window)
         };
         self.list
             .iter()
@@ -1051,7 +1056,7 @@ impl<H> Displays<H> {
         let rest = self.list.iter().filter(|d| !d.is_live());
         for d in live.chain(rest) {
             for &w in d.records.keys() {
-                if !d.returned.contains(&w) && !d.given.contains_key(&w) {
+                if !d.returned.contains(&w) && !d.given.contains(&w) {
                     out.entry(w).or_insert(d.id);
                 }
             }
@@ -1150,18 +1155,15 @@ impl<H> Displays<H> {
         let returned = from.returned.clone();
         let user_made = from.user_made.clone();
         let released = from.released.clone();
-        // What the user gave away goes too, unheard news included, so the
-        // app's window stays out of the session's hands there (ADR 0017).
+        // What went to another session goes too, so the app's window stays
+        // out of the session's hands there (ADR 0017).
         let given = from.given.clone();
         if let Some(to) = self.get_mut(to) {
             to.started.extend(started);
             to.returned.extend(returned);
             to.user_made.extend(user_made);
             to.released.extend(released);
-            for (window, g) in given {
-                let mark = to.given.entry(window).or_insert_with(|| g.clone());
-                mark.told &= g.told;
-            }
+            to.given.extend(given);
         }
     }
 
@@ -1219,17 +1221,6 @@ impl<H> Displays<H> {
         Some(HolderStatus {
             session_key: owner.session_key.clone(),
             liveness,
-        })
-    }
-
-    /// Display label formatted for agent error messages: includes session key,
-    /// activity duration, and connection liveness for live Agent Displays (#189).
-    pub fn holder_label_at(&self, id: DisplayId, now_ms: u64) -> Option<String> {
-        let d = self.get(id)?;
-        let base = d.label();
-        Some(match self.holder_status_at(id, now_ms) {
-            Some(status) => format!("{base} [{}]", status.summary()),
-            None => base,
         })
     }
 

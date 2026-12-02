@@ -908,8 +908,8 @@ impl InputQueue {
         self.tick();
     }
 
-    /// The user gave `window` from `display` to another Agent Session
-    /// (ADR 0017): that display's requests aimed at it stop, a queued one
+    /// `window` went from `display` to another Agent Session, on the
+    /// user's word or by Window Turn (ADR 0017, ADR 0030): that display's requests aimed at it stop, a queued one
     /// at once and a running one once its loan lets go. Returns how many.
     pub fn window_given(&mut self, display: DisplayId, window: u32) -> usize {
         let aimed: Vec<(RequestId, Owner)> = self
@@ -924,10 +924,8 @@ impl InputQueue {
         let mut stopped = 0;
         for (id, owner) in aimed {
             if self.queue.withdraw(id, &owner, now) {
-                self.failures.insert(
-                    id,
-                    "the user gave this window to another agent session".into(),
-                );
+                self.failures
+                    .insert(id, "this window went to another agent session".into());
                 stopped += 1;
             }
         }

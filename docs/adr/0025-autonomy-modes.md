@@ -11,7 +11,7 @@ So the user sets one Autonomy Mode for the whole app. Ask is the behavior before
 Six crossings, in `agent_screen_model::autonomy::decide`:
 
 - A user window. Auto takes one the user has not clicked, typed into, scrolled or pointed at for 120 s and whose app plays no video and holds no call; for one In Use the Window Request waits as a line, with no card, and answers itself. YOLO takes any. Every take is a Handover and returns to the user.
-- A window another live session holds stays with ADR 0017 in every mode. The monitor watches the user, and nothing tells Agent Screen whether the holder is in the middle of a step; two sessions in YOLO would pull the window from each other without end. A Review Display's window is asked for in Auto, since not yet reviewed is not unused, and moves at once in YOLO.
+- A window another live session holds is not the mode's to move: it moves by Window Turn in every mode, on the holder's own calls and its `turn` ([ADR 0030](0030-sessions-take-turns-at-a-window.md)). The monitor watches the user, and only the holder's calls tell whether it is in the middle of a step. A Review Display's window is asked for in Auto, since not yet reviewed is not unused, and moves at once in YOLO.
 - A Kept Window, one the user took back or answered Keep for, and a window of a Protected App take the Ask path in every mode. Protected Apps are System Settings, Keychain Access, Passwords, password managers, the app each agent's client runs in, and what the user adds. The client's app is there because an agent that took its own client's window could press its own permission prompt.
 - The Input Queue. In Auto the mode opens the Input Grant, with no card, once the hands have been At Rest for 5 s: no input, no button held, no input-method composition, no secure input, the screen unlocked. The Red Glow shows 400 ms before the first event. A touch ends the grant; after one, the next needs 30 s of rest. In YOLO the grant opens at once. A grant a mode opened ends as soon as nothing waits or runs, except while it is held for a pop-up one of its real clicks opened ([ADR 0028](0028-a-popup-holds-the-grant.md)).
 - The front hold and Keyboard Borrow. In Auto, Agent Screen starts the front hold itself when the hands are At Rest, and a Keyboard Borrow waits up to 10 s for ADR 0008's 2 s of quiet. In YOLO both start at once.
@@ -42,7 +42,7 @@ Ask and Auto are stored. YOLO is kept in memory and ends when the Mac locks or s
 - YOLO stored across restarts. An update or a reinstall would bring the Mac back in YOLO with nobody having chosen it that day.
 - A longer or shorter rest. Under 5 s the pointer leaves during a pause to think; much longer and an agent's click waits on a user who is only reading.
 - Showing the Red Glow for as long as YOLO is on. The glow would stop meaning "now".
-- Letting Auto move a live holder's window after the holder has been quiet. An agent thinking between two steps is quiet too.
+- Letting Auto move a live holder's window after the holder has been quiet. An agent thinking between two steps is quiet too. ADR 0030 answers it with the holder's calls and a window that comes back.
 
 ## Consequences
 

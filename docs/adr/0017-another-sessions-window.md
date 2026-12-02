@@ -1,5 +1,7 @@
 # A window another session holds goes to a new session only on the user's word
 
+Amended, 2026-12-03, by [ADR 0030](0030-sessions-take-turns-at-a-window.md): a window a live session holds now moves by Window Turn, with no card, in every Autonomy Mode. This record still covers a Review Display's window, a Protected App's window and the user's words naming the app. The holder hears of a move in `turns`, not in `given`.
+
 `place_window` used to refuse a window on another Agent Session's display, saying other agent sessions held it. One session needed WeChat while another session's display had it. It could only message the other session and ask it to let go, and neither agent could tell whether the user wanted that. Moving the window without the user is ruled out: from the window alone, Agent Screen can't tell whether the holder is still working in it.
 
 So a request for such a window goes to the user. `place_window` for a window held by another session opens a Window Request, the same card and notification as for the user's own windows (ADR 0007). The card names the asking agent, the window and the holder: "Codex asks for WeChat. Claude Code · task B is using it." Hand Over moves the window to the asker's display as a Placement. Keep, labelled with the holder ("Keep with Claude Code"), leaves it where it is, and the asker's call fails with a reply naming the holder. The call waits up to 120 s by default, and a request nobody answers is withdrawn, as before.
@@ -18,4 +20,4 @@ A window the user handed over to the holder stays a Handover for the asker, with
 
 The same rule answers the reverse case. A holder that wants the window back calls `place_window` for it, which asks the user in the same way.
 
-No Autonomy Mode moves a window a live session holds. YOLO moves a Review Display's window without the card ([ADR 0025](0025-autonomy-modes.md)).
+Window Turn moves a window a live session holds, in every mode ([ADR 0030](0030-sessions-take-turns-at-a-window.md)). YOLO moves a Review Display's window without the card ([ADR 0025](0025-autonomy-modes.md)).

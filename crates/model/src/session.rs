@@ -37,38 +37,6 @@ pub struct HolderStatus {
     pub liveness: Liveness,
 }
 
-fn format_elapsed(secs: u64) -> String {
-    if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3600 {
-        format!("{}m", secs / 60)
-    } else {
-        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
-    }
-}
-
-impl HolderStatus {
-    pub fn summary(&self) -> String {
-        match &self.liveness {
-            Liveness::Idle { idle_secs } => format!(
-                "session {}, idle {}, connection open",
-                self.session_key,
-                format_elapsed(*idle_secs)
-            ),
-            Liveness::InFlight { busy_secs } => format!(
-                "session {}, call in flight {}, connection open",
-                self.session_key,
-                format_elapsed(*busy_secs)
-            ),
-            Liveness::Disconnected { disconnected_secs } => format!(
-                "session {}, disconnected {} ago, connection closed",
-                self.session_key,
-                format_elapsed(*disconnected_secs)
-            ),
-        }
-    }
-}
-
 #[derive(Debug, Default)]
 pub struct Session {
     /// Its live displays, oldest first.

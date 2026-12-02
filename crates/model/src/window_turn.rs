@@ -1,52 +1,649 @@
-//! The `turns` entry: which other Agent Session has a window the reader
-//! wants, and what that session is doing.
+//! Window Turn: Agent Sessions take turns at a window, with no card
+//! (ADR 0030).
 //!
-//! A reply about a window another live session holds carries one entry in
-//! a `turns` array, with fixed short keys, every value from the reader's
-//! side:
+//! The session that has a window says what it needs of it with `turn` on a
+//! call it makes anyway: [`Turn::Use`] (the default), [`Turn::Free`] (not
+//! using it now, others may take it between its steps; it comes back) or
+//! [`Turn::Done`] (finished with it). Its calls on the window count as use
+//! ([`Usage`]). [`avail`] turns the two into what a session that asks with
+//! place_window may do: wait ([`Avail::Busy`], [`Avail::User`]), take it
+//! for a visit that ends back with the holder ([`Avail::Visit`]), or take
+//! it for good ([`Avail::Keep`]). [`Displays::turn_next`] picks where the
+//! window goes next: to the first session waiting with a call in flight,
+//! back to the session it was taken from, or nowhere.
+//!
+//! A reply about a window another session wants, has, or just took or
+//! returned carries one entry in a `turns` array ([`Entry`]), fixed short
+//! keys, every value from the reader's side:
 //!
 //! - `w`: the window id; `app`: its app's name.
-//! - `st`: `held` when the reader has not asked for it (launch_app found
-//!   it), `wait` when the reader asked with place_window.
-//! - `peer`: the holder's Display Label, its task title cut at
-//!   [`TITLE_MAX`] characters.
-//! - `pst`: the holder's state. `use` while a call runs, within
-//!   [`IDLE_MS`] of its last call, and in its Disconnect Grace; `idle`
-//!   after that; `user` while the user has taken over its display.
-//! - `s`: seconds in that state, from the holder's session: how long its
-//!   call has run, how long since its last call, or how long since its
-//!   connection closed.
+//! - `st`: `use`, `free` or `done` on the reader's display, its state;
+//!   `away` (the reader's, with `peer` for a visit, coming back by itself);
+//!   `wait` (the reader asked, `peer` has it); `held` (`peer` has it, the
+//!   reader has not asked); `gone` (it left the reader for good).
+//! - `n`: sessions waiting for the reader's window, when above 0.
+//! - `peer`: a Display Label, its task title cut at [`TITLE_MAX`]
+//!   characters. For the reader's own window, the first waiter.
+//! - `pst`: the holder's state, with `wait` and `held`: `use`, `idle`,
+//!   `free`, `done`, `user` (the user took over its display).
+//! - `s`: seconds away, waited, or the first waiter has waited.
+//! - `from`: the session a window the reader took goes back to.
+//! - `ev`, `why`: once, on the session's first reply after a change.
 //!
-//! No entry when no other session is involved: the reader's own displays,
-//! a Review Display (its window is the user's to give, ADR 0017) and the
-//! user's windows. Object replies carry the array as a `turns` key; a
-//! reply made of text carries it as one `turns: [...]` line ([`line`]).
+//! No entry when no other session is involved. Object replies carry the
+//! array as a `turns` key; a reply made of text carries it as one
+//! `turns: [...]` line ([`line`]).
 
 use crate::held::{Held, Place};
-use crate::model::{Displays, WindowId};
+use crate::model::{DisplayId, Displays, Disposition, Record, WindowId};
 use crate::session::Liveness;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
-/// A holder with no call for this long is `idle`.
+/// A holder with no call on a window for this long has stopped using it.
 pub const IDLE_MS: u64 = 30_000;
+
+/// A waiter's place outlives its place_window call by this long; repeating
+/// the call keeps it.
+pub const PLACE_MS: u64 = 120_000;
 
 /// The most characters of a task title in `peer`.
 pub const TITLE_MAX: usize = 40;
 
+/// What the holder says it needs of a window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Turn {
+    /// Using it: wait. Takeable after [`IDLE_MS`] without a call.
+    #[default]
+    Use,
+    /// Not using it now: take it between the holder's input steps. It
+    /// comes back.
+    Free,
+    /// Finished with it: take it for good.
+    Done,
+}
+
+impl Turn {
+    pub fn parse(text: &str) -> Option<Turn> {
+        match text {
+            "use" => Some(Turn::Use),
+            "free" => Some(Turn::Free),
+            "done" => Some(Turn::Done),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Turn::Use => "use",
+            Turn::Free => "free",
+            Turn::Done => "done",
+        }
+    }
+}
+
+/// What a call does to a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Call {
+    /// Sends input: a click, keys, an element action.
+    Input,
+    /// Reads it: a screenshot, its element tree.
+    Read,
+    /// Waits for it to change (wait_for_change).
+    Wait,
+}
+
+/// The holder's calls on a window: in flight, and when they last ran.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub inputs: u32,
+    pub reads: u32,
+    pub waits: u32,
+    /// Since when a wait has run, while one does.
+    pub wait_since_ms: Option<u64>,
+    /// When the last input call ended.
+    pub last_input_ms: Option<u64>,
+    /// When a call on it last started or ended.
+    pub last_touch_ms: Option<u64>,
+}
+
+impl Usage {
+    pub fn start(&mut self, call: Call, now_ms: u64) {
+        match call {
+            Call::Input => self.inputs += 1,
+            Call::Read => self.reads += 1,
+            Call::Wait => {
+                self.waits += 1;
+                self.wait_since_ms.get_or_insert(now_ms);
+            }
+        }
+        self.last_touch_ms = Some(now_ms);
+    }
+
+    pub fn end(&mut self, call: Call, now_ms: u64) {
+        match call {
+            Call::Input => {
+                self.inputs = self.inputs.saturating_sub(1);
+                self.last_input_ms = Some(now_ms);
+            }
+            Call::Read => self.reads = self.reads.saturating_sub(1),
+            Call::Wait => {
+                self.waits = self.waits.saturating_sub(1);
+                if self.waits == 0 {
+                    self.wait_since_ms = None;
+                }
+            }
+        }
+        self.last_touch_ms = Some(now_ms);
+    }
+
+    /// Both together: a window's own calls and its display's.
+    pub fn merged(&self, other: &Usage) -> Usage {
+        let later = |a: Option<u64>, b: Option<u64>| a.max(b);
+        Usage {
+            inputs: self.inputs + other.inputs,
+            reads: self.reads + other.reads,
+            waits: self.waits + other.waits,
+            wait_since_ms: match (self.wait_since_ms, other.wait_since_ms) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+            last_input_ms: later(self.last_input_ms, other.last_input_ms),
+            last_touch_ms: later(self.last_touch_ms, other.last_touch_ms),
+        }
+    }
+}
+
+/// The holder's display, as far as a turn goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Holder {
+    /// The user took the display over.
+    pub takeover: bool,
+    /// Its connection closed moments ago: it may come back (Disconnect
+    /// Grace).
+    pub grace: bool,
+}
+
+/// What a session that asks for the window may do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Avail {
+    /// Wait: the holder is using it.
+    Busy,
+    /// Wait: the user took over the holder's display.
+    User,
+    /// Take it; it goes back to the holder after.
+    Visit,
+    /// Take it for good.
+    Keep,
+}
+
+/// Rules 2 to 6, 19: what the holder's turn and calls leave to a taker.
+/// `released`: a call carried `turn: "free"` after the last input.
+pub fn avail(
+    turn: Turn,
+    u: &Usage,
+    released: bool,
+    holder: Holder,
+    idle_ms: u64,
+    now_ms: u64,
+) -> Avail {
+    let within = |at: Option<u64>| at.is_some_and(|t| now_ms.saturating_sub(t) < idle_ms);
+    // No call that sends input is ever cut short, in any state.
+    if u.inputs > 0 || holder.grace {
+        return Avail::Busy;
+    }
+    if holder.takeover {
+        return Avail::User;
+    }
+    match turn {
+        Turn::Done => Avail::Keep,
+        Turn::Free => {
+            if within(u.last_input_ms) && !released {
+                Avail::Busy
+            } else {
+                Avail::Visit
+            }
+        }
+        Turn::Use => {
+            if u.reads > 0 || within(u.wait_since_ms) || within(u.last_touch_ms) {
+                Avail::Busy
+            } else {
+                Avail::Visit
+            }
+        }
+    }
+}
+
+/// The session a window goes back to after a visit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Away {
+    pub from: DisplayId,
+    pub since_ms: u64,
+    /// Its turn when taken: a watcher's `free` comes back with it.
+    pub turn: Turn,
+    /// Its record of the window when taken, which it gets back.
+    pub record: Option<Record>,
+}
+
+/// A session in line for a window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Waiter {
+    pub display: DisplayId,
+    pub since_ms: u64,
+    /// Its place_window call is running: only then does the window move to
+    /// it, so nothing arrives unasked.
+    pub in_flight: bool,
+    pub last_call_ms: u64,
+}
+
+/// One window that has a turn, a visit or a line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Slot {
+    /// The display that has it.
+    pub holder: DisplayId,
+    pub pid: i32,
+    pub app: String,
+    pub turn: Turn,
+    /// A call carried `turn: "free"` after the holder's last input.
+    pub released: bool,
+    pub away: Option<Away>,
+    pub waiters: Vec<Waiter>,
+    /// A move runs: one at a time per window.
+    pub moving: bool,
+}
+
+impl Slot {
+    fn new(holder: DisplayId, pid: i32, app: &str) -> Self {
+        Slot {
+            holder,
+            pid,
+            app: app.to_string(),
+            turn: Turn::Use,
+            released: false,
+            away: None,
+            waiters: Vec::new(),
+            moving: false,
+        }
+    }
+
+    fn is_plain(&self) -> bool {
+        self.turn == Turn::Use && self.away.is_none() && self.waiters.is_empty() && !self.moving
+    }
+}
+
+/// What just happened to a window, from the reader's side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ev {
+    /// It arrived.
+    Got,
+    /// It left for a visit.
+    Went,
+    /// It came back.
+    Back,
+    /// It left for good.
+    Left,
+}
+
+impl Ev {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Ev::Got => "got",
+            Ev::Went => "went",
+            Ev::Back => "back",
+            Ev::Left => "left",
+        }
+    }
+}
+
+/// Why it moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// Its holder made no call on it for [`IDLE_MS`].
+    Idle,
+    /// Its holder marked it free.
+    Free,
+    /// Its holder was done with it.
+    Done,
+    /// Its holder's display ended.
+    End,
+    /// The user's words named it.
+    User,
+}
+
+impl Why {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Why::Idle => "idle",
+            Why::Free => "free",
+            Why::Done => "done",
+            Why::End => "end",
+            Why::User => "user",
+        }
+    }
+
+    /// A visit: the window goes back after.
+    fn visits(self) -> bool {
+        matches!(self, Why::Idle | Why::Free)
+    }
+}
+
+/// A change a session hears once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Event {
+    pub to: DisplayId,
+    pub w: WindowId,
+    pub app: String,
+    pub ev: Ev,
+    pub why: Option<Why>,
+    pub peer: Option<String>,
+    pub s: Option<u64>,
+}
+
+/// Where a window goes next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    Stay,
+    /// To the first waiter with a call in flight.
+    To(DisplayId, Why),
+    /// Back to the session it was taken from.
+    Back(DisplayId, Why),
+}
+
+/// Every window's turn, visit and line, and what each session has yet to
+/// hear.
+#[derive(Clone, Debug, Default)]
+pub struct Turns {
+    /// [`IDLE_MS`] unless a test shortened it; 0 reads as [`IDLE_MS`].
+    pub idle_ms: u64,
+    slots: BTreeMap<WindowId, Slot>,
+    /// By display and window; window 0 for a display-wide call (rule 7).
+    usage: BTreeMap<(DisplayId, WindowId), Usage>,
+    events: Vec<Event>,
+}
+
+/// One saved turn: the holder, the window, its state and the session it
+/// goes back to, for the ledger.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Saved {
+    pub holder: DisplayId,
+    pub window: WindowId,
+    pub pid: i32,
+    pub turn: Turn,
+    pub from: Option<DisplayId>,
+}
+
+impl Turns {
+    pub fn idle(&self) -> u64 {
+        if self.idle_ms == 0 {
+            IDLE_MS
+        } else {
+            self.idle_ms
+        }
+    }
+
+    pub fn slot(&self, window: WindowId) -> Option<&Slot> {
+        self.slots.get(&window)
+    }
+
+    pub fn slots(&self) -> impl Iterator<Item = (&WindowId, &Slot)> {
+        self.slots.iter()
+    }
+
+    /// Any window away or with a session in line: something may move.
+    pub fn active(&self) -> bool {
+        self.slots
+            .values()
+            .any(|s| s.away.is_some() || s.waiters.iter().any(|w| w.in_flight))
+    }
+
+    /// A call starts on `window` of display `display`, or on all of its
+    /// windows. Input clears a released `free` and brings a `done` window
+    /// back to `use` (rule 5).
+    pub fn call_start(
+        &mut self,
+        display: DisplayId,
+        window: Option<WindowId>,
+        call: Call,
+        now_ms: u64,
+    ) {
+        self.usage
+            .entry((display, window.unwrap_or(0)))
+            .or_default()
+            .start(call, now_ms);
+        if call == Call::Input {
+            for (w, slot) in self.slots.iter_mut() {
+                if slot.holder == display && window.is_none_or(|x| x == *w) {
+                    slot.released = false;
+                    if slot.turn == Turn::Done {
+                        slot.turn = Turn::Use;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn call_end(
+        &mut self,
+        display: DisplayId,
+        window: Option<WindowId>,
+        call: Call,
+        now_ms: u64,
+    ) {
+        self.usage
+            .entry((display, window.unwrap_or(0)))
+            .or_default()
+            .end(call, now_ms);
+    }
+
+    /// A call named the window without reading or acting on it, as
+    /// place_window or launch_app: it counts as use (rule 1).
+    pub fn touch(&mut self, display: DisplayId, window: WindowId, now_ms: u64) {
+        self.usage
+            .entry((display, window))
+            .or_default()
+            .last_touch_ms = Some(now_ms);
+    }
+
+    /// The holder's calls on the window: its own and its display's.
+    pub fn usage_of(&self, holder: DisplayId, window: WindowId) -> Usage {
+        let own = self
+            .usage
+            .get(&(holder, window))
+            .cloned()
+            .unwrap_or_default();
+        match self.usage.get(&(holder, 0)) {
+            Some(all) => own.merged(all),
+            None => own,
+        }
+    }
+
+    /// Display `display` says `turn` for `window`, which it has. From a
+    /// session the window is away from, `done` gives up its return
+    /// (rule 12). False when the display has no say.
+    pub fn set_turn(
+        &mut self,
+        display: DisplayId,
+        window: WindowId,
+        pid: i32,
+        app: &str,
+        turn: Turn,
+    ) -> bool {
+        let slot = self
+            .slots
+            .entry(window)
+            .or_insert_with(|| Slot::new(display, pid, app));
+        if slot.app.is_empty() {
+            slot.app = app.to_string();
+        }
+        if slot.holder == display {
+            slot.turn = turn;
+            slot.released = turn == Turn::Free;
+            true
+        } else if slot.away.as_ref().is_some_and(|a| a.from == display) {
+            if turn == Turn::Done {
+                slot.away = None;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Display `waiter` asks for `window`, which `holder` has: a place in
+    /// line, first come first served, one per session (rule 8).
+    pub fn join(
+        &mut self,
+        window: WindowId,
+        holder: DisplayId,
+        pid: i32,
+        app: &str,
+        waiter: DisplayId,
+        now_ms: u64,
+    ) {
+        let slot = self
+            .slots
+            .entry(window)
+            .or_insert_with(|| Slot::new(holder, pid, app));
+        if !slot.moving {
+            slot.holder = holder;
+        }
+        if slot.app.is_empty() {
+            slot.app = app.to_string();
+        }
+        match slot.waiters.iter_mut().find(|w| w.display == waiter) {
+            Some(w) => {
+                w.in_flight = true;
+                w.last_call_ms = now_ms;
+            }
+            None => slot.waiters.push(Waiter {
+                display: waiter,
+                since_ms: now_ms,
+                in_flight: true,
+                last_call_ms: now_ms,
+            }),
+        }
+    }
+
+    /// The waiter's call returned: its place is kept for [`PLACE_MS`].
+    pub fn leave_call(&mut self, window: WindowId, waiter: DisplayId, now_ms: u64) {
+        if let Some(w) = self
+            .slots
+            .get_mut(&window)
+            .and_then(|s| s.waiters.iter_mut().find(|w| w.display == waiter))
+        {
+            w.in_flight = false;
+            w.last_call_ms = now_ms;
+        }
+    }
+
+    /// Places whose call ended more than [`PLACE_MS`] ago leave the line;
+    /// a slot with nothing left to say goes.
+    pub fn prune(&mut self, now_ms: u64) {
+        for slot in self.slots.values_mut() {
+            slot.waiters
+                .retain(|w| w.in_flight || now_ms.saturating_sub(w.last_call_ms) <= PLACE_MS);
+        }
+        let heard: Vec<WindowId> = self.events.iter().map(|e| e.w).collect();
+        self.slots
+            .retain(|w, slot| !slot.is_plain() || heard.contains(w));
+    }
+
+    /// A move of the window starts, or stopped without happening.
+    pub fn set_moving(&mut self, window: WindowId, moving: bool) {
+        if let Some(slot) = self.slots.get_mut(&window) {
+            slot.moving = moving;
+        }
+    }
+
+    /// Display `id` ended (rules 13, 19): it leaves every line, a window
+    /// away from it stays with its taker, and its calls count no more.
+    pub fn display_ended(&mut self, id: DisplayId) {
+        for slot in self.slots.values_mut() {
+            slot.waiters.retain(|w| w.display != id);
+            if slot.away.as_ref().is_some_and(|a| a.from == id) {
+                slot.away = None;
+            }
+        }
+        self.usage.retain(|(d, _), _| *d != id);
+        self.events.retain(|e| e.to != id);
+    }
+
+    /// The window is gone from Agent Screen's hands: closed, or taken back
+    /// by the user.
+    pub fn forget(&mut self, window: WindowId) {
+        self.slots.remove(&window);
+    }
+
+    /// The non-default turns and returns, for the ledger.
+    pub fn saved(&self) -> Vec<Saved> {
+        self.slots
+            .iter()
+            .filter(|(_, s)| s.turn != Turn::Use || s.away.is_some())
+            .map(|(&window, s)| Saved {
+                holder: s.holder,
+                window,
+                pid: s.pid,
+                turn: s.turn,
+                from: s.away.as_ref().map(|a| a.from),
+            })
+            .collect()
+    }
+
+    /// A saved turn back after a restart: `holder` has the window again,
+    /// and it goes back to `from` when that session is live.
+    pub fn restore(&mut self, saved: &Saved, app: &str, now_ms: u64) {
+        let slot = self
+            .slots
+            .entry(saved.window)
+            .or_insert_with(|| Slot::new(saved.holder, saved.pid, app));
+        slot.holder = saved.holder;
+        slot.turn = saved.turn;
+        slot.released = saved.turn == Turn::Free;
+        slot.away = saved.from.map(|from| Away {
+            from,
+            since_ms: now_ms,
+            turn: Turn::Use,
+            record: None,
+        });
+    }
+
+    fn tell(&mut self, event: Event) {
+        self.events
+            .retain(|e| !(e.to == event.to && e.w == event.w));
+        self.events.push(event);
+    }
+}
+
 /// How the reader stands to the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum St {
-    /// Another session has it; the reader has not asked for it.
-    Held,
-    /// The reader asked for it with place_window; another session has it.
+    Use,
+    Free,
+    Done,
+    Away,
     Wait,
+    Held,
+    Gone,
 }
 
 impl St {
     pub fn as_str(self) -> &'static str {
         match self {
-            St::Held => "held",
+            St::Use => "use",
+            St::Free => "free",
+            St::Done => "done",
+            St::Away => "away",
             St::Wait => "wait",
+            St::Held => "held",
+            St::Gone => "gone",
+        }
+    }
+
+    fn of(turn: Turn) -> St {
+        match turn {
+            Turn::Use => St::Use,
+            Turn::Free => St::Free,
+            Turn::Done => St::Done,
         }
     }
 }
@@ -56,6 +653,8 @@ impl St {
 pub enum Pst {
     Use,
     Idle,
+    Free,
+    Done,
     User,
 }
 
@@ -64,35 +663,89 @@ impl Pst {
         match self {
             Pst::Use => "use",
             Pst::Idle => "idle",
+            Pst::Free => "free",
+            Pst::Done => "done",
             Pst::User => "user",
         }
     }
 }
 
-/// One window another session has, as the reader sees it.
+/// One window, as the reader sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub w: WindowId,
     pub app: String,
     pub st: St,
-    pub peer: String,
-    pub pst: Pst,
-    pub s: u64,
+    pub n: usize,
+    pub peer: Option<String>,
+    pub pst: Option<Pst>,
+    pub s: Option<u64>,
+    pub from: Option<String>,
+    pub ev: Option<Ev>,
+    pub why: Option<Why>,
 }
 
 impl Entry {
+    fn bare(w: WindowId, app: &str, st: St) -> Self {
+        Entry {
+            w,
+            app: app.to_string(),
+            st,
+            n: 0,
+            peer: None,
+            pst: None,
+            s: None,
+            from: None,
+            ev: None,
+            why: None,
+        }
+    }
+
     /// The entry as compact JSON, keys in their fixed order.
     pub fn json(&self) -> String {
         let text = |s: &str| Value::String(s.to_string()).to_string();
-        format!(
-            r#"{{"w":{},"app":{},"st":"{}","peer":{},"pst":"{}","s":{}}}"#,
+        let mut out = format!(
+            r#"{{"w":{},"app":{},"st":"{}""#,
             self.w,
             text(&self.app),
-            self.st.as_str(),
-            text(&self.peer),
-            self.pst.as_str(),
-            self.s
-        )
+            self.st.as_str()
+        );
+        if self.n > 0 {
+            out.push_str(&format!(r#","n":{}"#, self.n));
+        }
+        if let Some(peer) = &self.peer {
+            out.push_str(&format!(r#","peer":{}"#, text(peer)));
+        }
+        if let Some(pst) = self.pst {
+            out.push_str(&format!(r#","pst":"{}""#, pst.as_str()));
+        }
+        if let Some(s) = self.s {
+            out.push_str(&format!(r#","s":{s}"#));
+        }
+        if let Some(from) = &self.from {
+            out.push_str(&format!(r#","from":{}"#, text(from)));
+        }
+        if let Some(ev) = self.ev {
+            out.push_str(&format!(r#","ev":"{}""#, ev.as_str()));
+        }
+        if let Some(why) = self.why {
+            out.push_str(&format!(r#","why":"{}""#, why.as_str()));
+        }
+        out.push('}');
+        out
+    }
+
+    /// The fixed note that goes with `ev`, if any.
+    pub fn note(&self) -> Option<String> {
+        match (self.ev?, &self.from) {
+            (Ev::Got, Some(from)) => Some(format!(
+                "It changed while away: look before you act. Pass turn: done when you finish; it goes back to {from}."
+            )),
+            (Ev::Got | Ev::Back, _) => {
+                Some("It changed while away: look before you act.".to_string())
+            }
+            _ => None,
+        }
     }
 }
 
@@ -111,6 +764,12 @@ fn array(entries: &[Entry]) -> String {
     format!("[{}]", items.join(","))
 }
 
+/// The notes of entries that carry `ev`, joined.
+pub fn notes(entries: &[Entry]) -> Option<String> {
+    let notes: Vec<String> = entries.iter().filter_map(Entry::note).collect();
+    (!notes.is_empty()).then(|| notes.join(" "))
+}
+
 /// A Display Label for `peer`: "Claude Code · Book flights", the title cut
 /// at [`TITLE_MAX`] characters.
 pub fn peer(client: &str, title: &str) -> String {
@@ -119,7 +778,8 @@ pub fn peer(client: &str, title: &str) -> String {
 }
 
 /// The holder's state and its seconds in it, from its session's liveness
-/// and whether the user has taken over its display.
+/// and whether the user has taken over its display: for a `held` entry,
+/// which launch_app gives before anyone asks.
 pub fn holder_state(liveness: &Liveness, takeover: bool) -> (Pst, u64) {
     let (busy, secs) = match *liveness {
         Liveness::InFlight { busy_secs } => (true, busy_secs),
@@ -138,16 +798,299 @@ pub fn holder_state(liveness: &Liveness, takeover: bool) -> (Pst, u64) {
 }
 
 impl<H> Displays<H> {
-    /// The `turns` entry for window `window` of `app` that `held` names, at
-    /// monotonic `now_ms`, read fresh from the holder's display. None when
-    /// no other live session holds it: a Review Display, or a holder that
-    /// has ended.
+    /// Display `id`'s label for `peer` and `from`.
+    fn peer_of(&self, id: DisplayId) -> Option<String> {
+        let d = self.get(id)?;
+        Some(match &d.owner {
+            Some(o) => peer(&o.client, &o.title),
+            None => d.label(),
+        })
+    }
+
+    /// The holder's display as a turn sees it.
+    pub fn turn_holder(&self, id: DisplayId) -> Holder {
+        let d = self.get(id);
+        Holder {
+            takeover: d.is_some_and(|d| d.takeover),
+            grace: d.is_some_and(|d| d.disconnected_at_ms.is_some()),
+        }
+    }
+
+    /// What a session asking for `window` may do now. None when it has no
+    /// turn or line.
+    pub fn turn_avail(&self, window: WindowId, now_ms: u64) -> Option<Avail> {
+        let slot = self.turns.slot(window)?;
+        Some(avail(
+            slot.turn,
+            &self.turns.usage_of(slot.holder, window),
+            slot.released,
+            self.turn_holder(slot.holder),
+            self.turns.idle(),
+            now_ms,
+        ))
+    }
+
+    /// Rules 10, 13, 14: where `window` goes next.
+    pub fn turn_next(&self, window: WindowId, now_ms: u64) -> Next {
+        let Some(slot) = self.turns.slot(window) else {
+            return Next::Stay;
+        };
+        if slot.moving {
+            return Next::Stay;
+        }
+        let live = |id: DisplayId| self.get(id).is_some_and(|d| d.is_live());
+        let first = slot
+            .waiters
+            .iter()
+            .find(|w| w.in_flight && w.display != slot.holder && live(w.display))
+            .map(|w| w.display);
+        let from = slot.away.as_ref().map(|a| a.from).filter(|&f| live(f));
+        if !live(slot.holder) {
+            // A window the holder keeps waits for the user's review; one
+            // it took on a visit goes on regardless.
+            let kept = self
+                .get(slot.holder)
+                .and_then(|d| d.records.get(&window))
+                .is_some_and(|r| r.disposition == Some(Disposition::Keep));
+            return match (first, from) {
+                (Some(to), _) if from.is_some() || !kept => Next::To(to, Why::End),
+                (_, Some(from)) => Next::Back(from, Why::End),
+                _ => Next::Stay,
+            };
+        }
+        let why = match self.turn_avail(window, now_ms) {
+            Some(Avail::Visit) if slot.turn == Turn::Free => Why::Free,
+            Some(Avail::Visit) => Why::Idle,
+            Some(Avail::Keep) => Why::Done,
+            _ => return Next::Stay,
+        };
+        match (first, from) {
+            (Some(to), _) => Next::To(to, why),
+            (None, Some(from)) => Next::Back(from, why),
+            (None, None) => Next::Stay,
+        }
+    }
+
+    /// Every window due to move, with the display that has it now.
+    pub fn turn_due(&self, now_ms: u64) -> Vec<(WindowId, DisplayId, Next)> {
+        self.turns
+            .slots()
+            .map(|(&w, s)| (w, s.holder, self.turn_next(w, now_ms)))
+            .filter(|(_, _, next)| *next != Next::Stay)
+            .collect()
+    }
+
+    /// The window moved to `to` (rules 1, 9, 10, 11, 17): `to` has it at
+    /// `use`, or at the turn it left with when it came back. A visit
+    /// records the session it goes back to, once; `record` is that
+    /// session's record of it before the move. Both sides hear it once.
+    pub fn turn_moved(
+        &mut self,
+        window: WindowId,
+        to: DisplayId,
+        why: Why,
+        record: Option<Record>,
+        now_ms: u64,
+    ) {
+        let to_peer = self.peer_of(to);
+        let Some(slot) = self.turns.slots.get(&window) else {
+            return;
+        };
+        let prev = slot.holder;
+        let prev_peer = self.peer_of(prev);
+        let prev_live = self.get(prev).is_some_and(|d| d.is_live());
+        let app = slot.app.clone();
+        let prev_turn = slot.turn;
+        let slot = self.turns.slots.get_mut(&window).expect("checked");
+        let back = slot.away.take_if(|a| a.from == to);
+        if why == Why::User {
+            slot.away = None;
+        } else if why.visits() && slot.away.is_none() && back.is_none() {
+            slot.away = Some(Away {
+                from: prev,
+                since_ms: now_ms,
+                turn: prev_turn,
+                record,
+            });
+        }
+        let went = slot.away.as_ref().is_some_and(|a| a.from == prev);
+        slot.holder = to;
+        slot.turn = back.as_ref().map_or(Turn::Use, |b| b.turn);
+        slot.released = slot.turn == Turn::Free;
+        slot.waiters.retain(|w| w.display != to);
+        slot.moving = false;
+        self.turns
+            .usage
+            .entry((to, window))
+            .or_default()
+            .last_touch_ms = Some(now_ms);
+        let to_event = match &back {
+            Some(b) => Event {
+                to,
+                w: window,
+                app: app.clone(),
+                ev: Ev::Back,
+                why: None,
+                peer: prev_peer,
+                s: Some(now_ms.saturating_sub(b.since_ms) / 1000),
+            },
+            None => Event {
+                to,
+                w: window,
+                app: app.clone(),
+                ev: Ev::Got,
+                why: Some(why),
+                peer: None,
+                s: None,
+            },
+        };
+        self.turns.tell(to_event);
+        if prev_live {
+            self.turns.tell(Event {
+                to: prev,
+                w: window,
+                app,
+                ev: if went { Ev::Went } else { Ev::Left },
+                why: Some(why),
+                peer: to_peer,
+                s: went.then_some(0),
+            });
+        }
+    }
+
+    /// The record display `from` had of the window before a visit, which
+    /// it gets back when the window returns.
+    pub fn turn_record(&self, window: WindowId) -> Option<Record> {
+        self.turns.slot(window)?.away.as_ref()?.record.clone()
+    }
+
+    /// The holder's state for a waiter.
+    fn turn_pst(&self, window: WindowId, slot: &Slot, now_ms: u64) -> Pst {
+        if self.turn_holder(slot.holder).takeover {
+            return Pst::User;
+        }
+        match slot.turn {
+            Turn::Done => Pst::Done,
+            Turn::Free => Pst::Free,
+            Turn::Use => match self.turn_avail(window, now_ms) {
+                Some(Avail::Visit) => Pst::Idle,
+                _ => Pst::Use,
+            },
+        }
+    }
+
+    /// The `turns` entries display `reader` reads now: every window whose
+    /// state involves it, or only `only`, and every change its session has
+    /// not heard yet, which counts as heard from now on.
+    pub fn turn_entries(
+        &mut self,
+        reader: DisplayId,
+        only: Option<WindowId>,
+        now_ms: u64,
+    ) -> Vec<Entry> {
+        let mine = |d: &Self, id: DisplayId| id == reader || d.same_session(id, reader);
+        let (heard, kept): (Vec<Event>, Vec<Event>) = std::mem::take(&mut self.turns.events)
+            .into_iter()
+            .partition(|e| mine(self, e.to));
+        self.turns.events = kept;
+        let secs = |since: u64| now_ms.saturating_sub(since) / 1000;
+        let mut entries: Vec<Entry> = Vec::new();
+        for (&w, slot) in self.turns.slots() {
+            let event = heard.iter().find(|e| e.w == w);
+            if only.is_some_and(|o| o != w) && event.is_none() {
+                continue;
+            }
+            let mut entry = if slot.holder == reader {
+                let others: Vec<&Waiter> = slot
+                    .waiters
+                    .iter()
+                    .filter(|x| x.display != reader)
+                    .collect();
+                let mut e = Entry::bare(w, &slot.app, St::of(slot.turn));
+                e.n = others.len();
+                if let Some(first) = others.first() {
+                    e.peer = self.peer_of(first.display);
+                    e.s = Some(secs(first.since_ms));
+                }
+                e.from = slot
+                    .away
+                    .as_ref()
+                    .filter(|a| a.from != reader)
+                    .and_then(|a| self.peer_of(a.from));
+                (e.n > 0 || e.from.is_some() || event.is_some()).then_some(e)
+            } else if let Some(away) = slot.away.as_ref().filter(|a| a.from == reader) {
+                let mut e = Entry::bare(w, &slot.app, St::Away);
+                e.peer = self.peer_of(slot.holder);
+                e.s = Some(secs(away.since_ms));
+                Some(e)
+            } else if let Some(waiter) = slot.waiters.iter().find(|x| x.display == reader) {
+                let mut e = Entry::bare(w, &slot.app, St::Wait);
+                e.peer = self.peer_of(slot.holder);
+                e.pst = Some(self.turn_pst(w, slot, now_ms));
+                e.s = Some(secs(waiter.since_ms));
+                Some(e)
+            } else {
+                None
+            };
+            if entry.is_none()
+                && let Some(event) = event
+            {
+                entry = Some(Entry::bare(
+                    w,
+                    &slot.app,
+                    match event.ev {
+                        Ev::Left => St::Gone,
+                        Ev::Went => St::Away,
+                        Ev::Got | Ev::Back => St::Use,
+                    },
+                ));
+            }
+            if let Some(mut e) = entry {
+                if let Some(event) = event {
+                    e.ev = Some(event.ev);
+                    e.why = event.why;
+                    if e.peer.is_none() {
+                        e.peer = event.peer.clone();
+                    }
+                    if e.s.is_none() {
+                        e.s = event.s;
+                    }
+                }
+                entries.push(e);
+            }
+        }
+        // A change to a window that has no slot left.
+        for event in &heard {
+            if entries.iter().any(|e| e.w == event.w) {
+                continue;
+            }
+            let mut e = Entry::bare(
+                event.w,
+                &event.app,
+                match event.ev {
+                    Ev::Left => St::Gone,
+                    Ev::Went => St::Away,
+                    Ev::Got | Ev::Back => St::Use,
+                },
+            );
+            e.peer = event.peer.clone();
+            e.s = event.s;
+            e.ev = Some(event.ev);
+            e.why = event.why;
+            entries.push(e);
+        }
+        entries
+    }
+
+    /// The `held` entry for window `window` of `app` that `held` names, at
+    /// monotonic `now_ms`, read fresh from the holder's display: what
+    /// launch_app says when the running app's window is with another live
+    /// session. None for a Review Display, or a holder that has ended.
     pub fn turn_entry(
         &self,
         held: &Held,
         window: WindowId,
         app: &str,
-        st: St,
         now_ms: u64,
     ) -> Option<Entry> {
         if held.place == Place::Review {
@@ -157,14 +1100,15 @@ impl<H> Displays<H> {
         let owner = d.owner.as_ref()?;
         let status = self.holder_status_at(d.id, now_ms)?;
         let (pst, s) = holder_state(&status.liveness, d.takeover);
-        Some(Entry {
-            w: window,
-            app: app.to_string(),
-            st,
-            peer: peer(&owner.client, &owner.title),
-            pst,
-            s,
-        })
+        let mut e = Entry::bare(window, app, St::Held);
+        e.peer = Some(peer(&owner.client, &owner.title));
+        e.pst = Some(match self.turns.slot(window).map(|s| s.turn) {
+            Some(Turn::Free) => Pst::Free,
+            Some(Turn::Done) => Pst::Done,
+            _ => pst,
+        });
+        e.s = Some(s);
+        Some(e)
     }
 }
 
@@ -172,6 +1116,8 @@ impl<H> Displays<H> {
 mod tests {
     use super::*;
     use crate::model::{EndReason, Origin, Owner, WindowTarget};
+
+    const IDLE: u64 = IDLE_MS;
 
     fn owner(key: &str, client: &str, title: &str, connection: u64) -> Owner {
         Owner {
@@ -183,8 +1129,8 @@ mod tests {
     }
 
     /// Display 7 is Claude Code's, "Watch WeCom", holding WeCom's window;
-    /// display 8 is Codex's, asking.
-    fn two_sessions() -> Displays<()> {
+    /// display 8 is Codex's, "Send report"; display 9 is Cursor's.
+    fn sessions() -> Displays<()> {
         let mut d = Displays::default();
         d.add(
             7,
@@ -200,6 +1146,13 @@ mod tests {
             Some(owner("asker", "Codex", "Send report", 2)),
             (),
         );
+        d.add(
+            9,
+            "d9".into(),
+            (800.0, 600.0),
+            Some(owner("third", "Cursor", "Third", 3)),
+            (),
+        );
         d.get_mut(7).unwrap().claim(wecom(), Origin::Launched, None);
         d
     }
@@ -211,69 +1164,528 @@ mod tests {
         }
     }
 
-    fn entry_at(d: &Displays<()>, st: St, now_ms: u64) -> Option<Entry> {
-        let held = d.held_by(8, wecom(), Some(7))?;
-        d.turn_entry(&held, 123, "WeCom", st, now_ms)
+    fn json(entries: &[Entry]) -> String {
+        format!(r#""turns":{}"#, array(entries))
     }
 
+    fn free() -> Usage {
+        Usage::default()
+    }
+
+    fn at(touch: u64) -> Usage {
+        Usage {
+            last_touch_ms: Some(touch),
+            ..Usage::default()
+        }
+    }
+
+    fn mv(d: &mut Displays<()>, to: DisplayId, why: Why, now: u64) {
+        d.turn_moved(123, to, why, None, now);
+    }
+
+    // Rule 1: one holder; a new holder starts at use, and arrival is use.
     #[test]
-    fn a_waiter_reads_the_holder_and_its_state_in_the_plans_bytes() {
-        let mut d = two_sessions();
-        d.sessions.note_call_start("holder", 1_000);
-        d.sessions.note_call_end("holder", 2_000);
-        let entry = entry_at(&d, St::Wait, 2_000 + 20_000).unwrap();
-        assert_eq!(
-            entry,
-            Entry {
-                w: 123,
-                app: "WeCom".into(),
-                st: St::Wait,
-                peer: "Claude Code · Watch WeCom".into(),
-                pst: Pst::Use,
-                s: 20,
+    fn rule_1_a_new_holder_starts_at_use_and_arrival_counts_as_use() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done);
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        mv(&mut d, 8, Why::Done, 1_000);
+        let slot = d.turns.slot(123).unwrap();
+        assert_eq!((slot.holder, slot.turn), (8, Turn::Use));
+        assert_eq!(d.turn_avail(123, 1_000 + IDLE - 1), Some(Avail::Busy));
+        assert_eq!(d.turn_avail(123, 1_000 + IDLE), Some(Avail::Visit));
+    }
+
+    // Rule 1: a call that names the window without reading or acting on
+    // it, as place_window or launch_app, counts as use.
+    #[test]
+    fn rule_1_a_call_that_names_the_window_counts_as_use() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Use);
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        assert_eq!(d.turn_avail(123, IDLE), Some(Avail::Visit));
+        d.turns.touch(7, 123, IDLE);
+        assert_eq!(d.turn_avail(123, 2 * IDLE - 1), Some(Avail::Busy));
+        assert_eq!(d.turn_avail(123, 2 * IDLE), Some(Avail::Visit));
+    }
+
+    // Rule 2: input in flight is Busy in every state.
+    #[test]
+    fn rule_2_input_in_flight_is_busy_in_every_state() {
+        let mut u = free();
+        u.start(Call::Input, 0);
+        for turn in [Turn::Use, Turn::Free, Turn::Done] {
+            for released in [false, true] {
+                assert_eq!(
+                    avail(turn, &u, released, Holder::default(), IDLE, 10 * IDLE),
+                    Avail::Busy,
+                    "{turn:?}"
+                );
             }
-        );
-        // The plan's waiter example, byte for byte, with `s` at 40 and the
-        // holder idle by then.
-        let idle = entry_at(&d, St::Wait, 2_000 + 40_000).unwrap();
-        let field = format!(r#""turns":{}"#, array(std::slice::from_ref(&idle)));
+        }
+    }
+
+    // Rule 3: use is Busy while a read runs, for the first 30 s of a wait
+    // and for 30 s after the last call; Visit after that.
+    #[test]
+    fn rule_3_use_waits_for_reads_the_first_30_s_of_a_wait_and_30_s_after_a_call() {
+        let h = Holder::default();
+        let mut reading = free();
+        reading.start(Call::Read, 0);
         assert_eq!(
-            field,
-            r#""turns":[{"w":123,"app":"WeCom","st":"wait","peer":"Claude Code · Watch WeCom","pst":"idle","s":40}]"#
+            avail(Turn::Use, &reading, false, h, IDLE, IDLE * 5),
+            Avail::Busy
         );
-        // The plan counts 100 bytes for this entry with `pst` "use".
-        assert_eq!(field.len(), 101);
+        let mut waiting = free();
+        waiting.start(Call::Wait, 0);
         assert_eq!(
-            line(&[idle]),
-            r#"turns: [{"w":123,"app":"WeCom","st":"wait","peer":"Claude Code · Watch WeCom","pst":"idle","s":40}]"#
+            avail(Turn::Use, &waiting, false, h, IDLE, IDLE - 1),
+            Avail::Busy
+        );
+        assert_eq!(
+            avail(Turn::Use, &waiting, false, h, IDLE, IDLE),
+            Avail::Visit
+        );
+        assert_eq!(
+            avail(Turn::Use, &at(100), false, h, IDLE, 100 + IDLE - 1),
+            Avail::Busy
+        );
+        assert_eq!(
+            avail(Turn::Use, &at(100), false, h, IDLE, 100 + IDLE),
+            Avail::Visit
+        );
+        assert_eq!(avail(Turn::Use, &free(), false, h, IDLE, 0), Avail::Visit);
+    }
+
+    // Rule 4: free is Busy only for 30 s after the last input, and not at
+    // all once free came after it; reads and waits never block.
+    #[test]
+    fn rule_4_free_waits_only_for_30_s_after_input_unless_released() {
+        let h = Holder::default();
+        let mut u = free();
+        u.start(Call::Input, 0);
+        u.end(Call::Input, 1_000);
+        u.start(Call::Read, 1_000);
+        u.start(Call::Wait, 1_000);
+        assert_eq!(avail(Turn::Free, &u, false, h, IDLE, 2_000), Avail::Busy);
+        assert_eq!(avail(Turn::Free, &u, true, h, IDLE, 2_000), Avail::Visit);
+        assert_eq!(
+            avail(Turn::Free, &u, false, h, IDLE, 1_000 + IDLE),
+            Avail::Visit
         );
     }
 
+    // Rule 5: done is Keep; input to a done window brings it back to use;
+    // free is sticky but input clears its release.
     #[test]
-    fn a_launch_reads_held_while_the_holders_call_runs() {
-        let mut d = two_sessions();
-        d.sessions.note_call_start("holder", 5_000);
-        let entry = entry_at(&d, St::Held, 5_000 + 45_000).unwrap();
-        assert_eq!((entry.st, entry.pst, entry.s), (St::Held, Pst::Use, 45));
-        let field = format!(r#""turns":{}"#, array(&[entry]));
+    fn rule_5_done_is_keep_input_reverts_done_and_free_stays_free() {
+        let h = Holder::default();
+        assert_eq!(avail(Turn::Done, &at(0), false, h, IDLE, 1), Avail::Keep);
+        let mut t = Turns::default();
+        t.set_turn(7, 123, 30, "WeCom", Turn::Done);
+        t.call_start(7, Some(123), Call::Input, 0);
+        assert_eq!(t.slot(123).unwrap().turn, Turn::Use);
+        t.set_turn(7, 123, 30, "WeCom", Turn::Free);
+        assert!(t.slot(123).unwrap().released);
+        t.call_start(7, None, Call::Input, 0);
+        let slot = t.slot(123).unwrap();
+        assert_eq!((slot.turn, slot.released), (Turn::Free, false));
+    }
+
+    // Rule 6: a Takeover of the holder's display reads User.
+    #[test]
+    fn rule_6_a_takeover_of_the_holder_reads_user() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done);
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        d.get_mut(7).unwrap().takeover = true;
+        assert_eq!(d.turn_avail(123, 0), Some(Avail::User));
+        assert_eq!(d.turn_next(123, 0), Next::Stay);
+        let e = d.turn_entries(8, Some(123), 0);
+        assert_eq!(e[0].pst, Some(Pst::User));
+    }
+
+    // Rule 7: a display-wide call counts for every window on it.
+    #[test]
+    fn rule_7_a_display_wide_call_counts_for_every_window() {
+        let mut t = Turns::default();
+        t.call_start(7, None, Call::Read, 0);
+        assert_eq!(t.usage_of(7, 123).reads, 1);
+        assert_eq!(t.usage_of(7, 456).reads, 1);
+        t.call_end(7, None, Call::Read, 5);
+        t.call_start(7, Some(123), Call::Input, 6);
+        assert_eq!(t.usage_of(7, 123).inputs, 1);
+        assert_eq!(t.usage_of(7, 456).inputs, 0);
+    }
+
+    // Rule 8: first come first served, one place per session; the window
+    // moves only to a waiter in flight; a place outlives its call 120 s.
+    #[test]
+    fn rule_8_first_come_one_place_in_flight_only_and_places_last_120_s() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done);
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        d.turns.join(123, 7, 30, "WeCom", 9, 10);
+        d.turns.join(123, 7, 30, "WeCom", 8, 20);
+        assert_eq!(d.turns.slot(123).unwrap().waiters.len(), 2);
+        assert_eq!(d.turn_next(123, 30), Next::To(8, Why::Done));
+        d.turns.leave_call(123, 8, 40);
+        assert_eq!(d.turn_next(123, 50), Next::To(9, Why::Done));
+        d.turns.leave_call(123, 9, 40);
+        assert_eq!(d.turn_next(123, 50), Next::Stay);
+        d.turns.prune(40 + PLACE_MS);
+        assert_eq!(d.turns.slot(123).unwrap().waiters.len(), 2);
+        d.turns.prune(41 + PLACE_MS);
+        assert!(d.turns.slot(123).unwrap().waiters.is_empty());
+    }
+
+    // Rule 9: a visit records the session it goes back to, once.
+    #[test]
+    fn rule_9_a_visit_records_one_from() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        assert_eq!(d.turn_next(123, 0), Next::To(8, Why::Free));
+        mv(&mut d, 8, Why::Free, 0);
+        d.turns.join(123, 8, 30, "WeCom", 9, IDLE);
+        assert_eq!(d.turn_next(123, IDLE), Next::To(9, Why::Idle));
+        mv(&mut d, 9, Why::Idle, IDLE);
+        assert_eq!(d.turns.slot(123).unwrap().away.as_ref().unwrap().from, 7);
+    }
+
+    // Rule 10: when the taker is done or idle the window goes to the first
+    // waiter in flight, else back to from, with no call from it.
+    #[test]
+    fn rule_10_after_the_taker_it_goes_to_a_waiter_else_back() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        mv(&mut d, 8, Why::Free, 0);
+        assert_eq!(d.turn_next(123, IDLE - 1), Next::Stay);
+        assert_eq!(d.turn_next(123, IDLE), Next::Back(7, Why::Idle));
+        d.turns.set_turn(8, 123, 30, "WeCom", Turn::Done);
+        assert_eq!(d.turn_next(123, 1), Next::Back(7, Why::Done));
+        d.turns.join(123, 8, 30, "WeCom", 9, 1);
+        assert_eq!(d.turn_next(123, 1), Next::To(9, Why::Done));
+    }
+
+    // Rule 11: from asking takes a normal place; arriving there is back.
+    #[test]
+    fn rule_11_from_asking_takes_a_place_and_gets_it_back() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        mv(&mut d, 8, Why::Free, 0);
+        d.turns.join(123, 8, 30, "WeCom", 9, 1);
+        d.turns.join(123, 8, 30, "WeCom", 7, 2);
+        d.turns.set_turn(8, 123, 30, "WeCom", Turn::Done);
+        assert_eq!(d.turn_next(123, 3), Next::To(9, Why::Done));
+        d.turns.leave_call(123, 9, 3);
+        assert_eq!(d.turn_next(123, 3), Next::To(7, Why::Done));
+        mv(&mut d, 7, Why::Done, 3);
+        let slot = d.turns.slot(123).unwrap();
         assert_eq!(
-            field,
+            (slot.holder, slot.turn, slot.away.is_none()),
+            (7, Turn::Free, true)
+        );
+    }
+
+    // Rule 12: done with nobody waiting and no from stays; from saying done
+    // while away clears from.
+    #[test]
+    fn rule_12_done_alone_stays_and_from_done_clears_from() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done);
+        assert_eq!(d.turn_next(123, 0), Next::Stay);
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        mv(&mut d, 8, Why::Free, 0);
+        assert!(d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done));
+        assert!(d.turns.slot(123).unwrap().away.is_none());
+        assert_eq!(d.turn_next(123, IDLE * 2), Next::Stay);
+    }
+
+    // Rule 13: from's display ends: from clears.
+    #[test]
+    fn rule_13_froms_display_ending_clears_from() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        mv(&mut d, 8, Why::Free, 0);
+        d.end(7, EndReason::Finished);
+        d.turns.display_ended(7);
+        assert!(d.turns.slot(123).unwrap().away.is_none());
+        assert_eq!(d.turn_next(123, IDLE * 2), Next::Stay);
+    }
+
+    // Rule 14: the holder's display ends with a waiter in flight: it goes to
+    // the waiter, unless its Disposition is keep.
+    #[test]
+    fn rule_14_the_holders_end_passes_it_to_a_waiter_unless_kept() {
+        let mut d = sessions();
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        d.end(7, EndReason::Finished);
+        assert_eq!(d.turn_next(123, 0), Next::To(8, Why::End));
+        d.get_mut(7)
+            .unwrap()
+            .records
+            .get_mut(&123)
+            .unwrap()
+            .disposition = Some(Disposition::Keep);
+        assert_eq!(d.turn_next(123, 0), Next::Stay);
+    }
+
+    // Rule 10 with an end: the taker's display ends, it goes back.
+    #[test]
+    fn rule_10_the_takers_end_sends_it_back() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        mv(&mut d, 8, Why::Free, 0);
+        d.end(8, EndReason::Finished);
+        d.turns.display_ended(8);
+        assert_eq!(d.turn_next(123, 1), Next::Back(7, Why::End));
+    }
+
+    // Rule 15: the moved record goes back to from as it was.
+    #[test]
+    fn rule_15_from_gets_its_record_back() {
+        let mut d = sessions();
+        let record = d.get(7).unwrap().records.get(&123).cloned();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        d.turn_moved(123, 8, Why::Free, record.clone(), 0);
+        assert_eq!(d.turn_record(123), record);
+        assert_eq!(record.unwrap().origin, Origin::Launched);
+    }
+
+    // Rule 17: the user's words move it with no from.
+    #[test]
+    fn rule_17_the_users_words_leave_no_from() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        mv(&mut d, 8, Why::Free, 0);
+        mv(&mut d, 9, Why::User, 1);
+        assert!(d.turns.slot(123).unwrap().away.is_none());
+    }
+
+    // Rule 18: arrival is use, so a pull back needs idle or a stated turn.
+    #[test]
+    fn rule_18_no_pulling_without_end() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done);
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        mv(&mut d, 8, Why::Done, 0);
+        d.turns.join(123, 8, 30, "WeCom", 7, 1);
+        assert_eq!(d.turn_next(123, 1), Next::Stay);
+    }
+
+    // Rule 19: a waiter whose session ends leaves every line; a holder in
+    // its Disconnect Grace is Busy.
+    #[test]
+    fn rule_19_an_ended_waiter_leaves_and_a_holder_in_grace_is_busy() {
+        let mut d = sessions();
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        d.turns.display_ended(8);
+        assert!(d.turns.slot(123).unwrap().waiters.is_empty());
+        let grace = Holder {
+            grace: true,
+            ..Holder::default()
+        };
+        assert_eq!(
+            avail(Turn::Done, &free(), false, grace, IDLE, 0),
+            Avail::Busy
+        );
+    }
+
+    // Rule 20: one move at a time per window.
+    #[test]
+    fn rule_20_one_move_at_a_time() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done);
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        d.turns.set_moving(123, true);
+        assert_eq!(d.turn_next(123, 0), Next::Stay);
+        d.turns.set_moving(123, false);
+        assert_eq!(d.turn_next(123, 0), Next::To(8, Why::Done));
+    }
+
+    #[test]
+    fn avail_over_every_turn_and_usage() {
+        let h = Holder::default();
+        let mut input = free();
+        input.start(Call::Input, 0);
+        let mut read = free();
+        read.start(Call::Read, 0);
+        let mut wait = free();
+        wait.start(Call::Wait, 0);
+        let mut typed = free();
+        typed.start(Call::Input, 0);
+        typed.end(Call::Input, 0);
+        let now = 1_000;
+        let table = [
+            // (usage, use, free, free released, done)
+            (
+                &free(),
+                Avail::Visit,
+                Avail::Visit,
+                Avail::Visit,
+                Avail::Keep,
+            ),
+            (&input, Avail::Busy, Avail::Busy, Avail::Busy, Avail::Busy),
+            (&read, Avail::Busy, Avail::Visit, Avail::Visit, Avail::Keep),
+            (&wait, Avail::Busy, Avail::Visit, Avail::Visit, Avail::Keep),
+            (&typed, Avail::Busy, Avail::Busy, Avail::Visit, Avail::Keep),
+        ];
+        for (u, use_, free_, released, done) in table {
+            assert_eq!(avail(Turn::Use, u, false, h, IDLE, now), use_, "{u:?}");
+            assert_eq!(avail(Turn::Free, u, false, h, IDLE, now), free_, "{u:?}");
+            assert_eq!(avail(Turn::Free, u, true, h, IDLE, now), released, "{u:?}");
+            assert_eq!(avail(Turn::Done, u, false, h, IDLE, now), done, "{u:?}");
+        }
+    }
+
+    /// The plan's eight examples, byte for byte.
+    #[test]
+    fn the_plans_examples_serialize_byte_for_byte() {
+        let mut d = sessions();
+        // Holder, someone waits.
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        d.turns.call_start(7, Some(123), Call::Read, 0);
+        assert_eq!(
+            json(&d.turn_entries(7, None, 40_000)),
+            r#""turns":[{"w":123,"app":"WeCom","st":"use","n":1,"peer":"Codex · Send report","s":40}]"#
+        );
+        // Waiter.
+        assert_eq!(
+            json(&d.turn_entries(8, None, 40_000)),
+            r#""turns":[{"w":123,"app":"WeCom","st":"wait","peer":"Claude Code · Watch WeCom","pst":"use","s":40}]"#
+        );
+        d.turns.call_end(7, Some(123), Call::Read, 40_000);
+        // Watcher marks it free; the window is taken.
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+        assert_eq!(d.turn_next(123, 40_000), Next::To(8, Why::Free));
+        mv(&mut d, 8, Why::Free, 40_000);
+        assert_eq!(
+            json(&d.turn_entries(7, None, 40_000)),
+            r#""turns":[{"w":123,"app":"WeCom","st":"away","peer":"Codex · Send report","s":0,"ev":"went","why":"free"}]"#
+        );
+        // Taker, arrived; then later replies.
+        assert_eq!(
+            json(&d.turn_entries(8, None, 40_000)),
+            r#""turns":[{"w":123,"app":"WeCom","st":"use","from":"Claude Code · Watch WeCom","ev":"got","why":"free"}]"#
+        );
+        assert_eq!(
+            json(&d.turn_entries(8, None, 41_000)),
+            r#""turns":[{"w":123,"app":"WeCom","st":"use","from":"Claude Code · Watch WeCom"}]"#
+        );
+        // Watcher, still away.
+        assert_eq!(
+            json(&d.turn_entries(7, None, 135_000)),
+            r#""turns":[{"w":123,"app":"WeCom","st":"away","peer":"Codex · Send report","s":95}]"#
+        );
+        // The taker goes idle: back.
+        assert_eq!(d.turn_next(123, 158_000), Next::Back(7, Why::Idle));
+        mv(&mut d, 7, Why::Idle, 158_000);
+        assert_eq!(
+            json(&d.turn_entries(7, None, 158_000)),
+            r#""turns":[{"w":123,"app":"WeCom","st":"free","peer":"Codex · Send report","s":118,"ev":"back"}]"#
+        );
+        assert_eq!(
+            json(&d.turn_entries(8, None, 158_000)),
+            r#""turns":[{"w":123,"app":"WeCom","st":"gone","peer":"Claude Code · Watch WeCom","ev":"left","why":"idle"}]"#
+        );
+        // Heard once: nothing more to either.
+        assert!(d.turn_entries(7, None, 159_000).is_empty());
+        assert!(d.turn_entries(8, None, 159_000).is_empty());
+    }
+
+    #[test]
+    fn notes_go_only_with_got_and_back() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        mv(&mut d, 8, Why::Free, 0);
+        let taker = d.turn_entries(8, None, 0);
+        assert_eq!(
+            notes(&taker).unwrap(),
+            "It changed while away: look before you act. Pass turn: done when you finish; it goes back to Claude Code · Watch WeCom."
+        );
+        assert_eq!(notes(&d.turn_entries(7, None, 0)), None);
+        assert_eq!(notes(&d.turn_entries(8, None, 1)), None);
+    }
+
+    #[test]
+    fn only_names_one_window_but_changes_ride_on_any_reply() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done);
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        assert!(d.turn_entries(7, Some(999), 0).is_empty());
+        assert_eq!(d.turn_entries(7, Some(123), 0).len(), 1);
+        mv(&mut d, 8, Why::Done, 0);
+        let e = d.turn_entries(7, Some(999), 0);
+        assert_eq!((e[0].st, e[0].ev), (St::Gone, Some(Ev::Left)));
+    }
+
+    #[test]
+    fn no_entry_for_a_window_nobody_else_wants() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+        assert!(d.turn_entries(7, None, 0).is_empty());
+        assert!(d.turn_entries(8, None, 0).is_empty());
+        d.turns.prune(0);
+        assert!(d.turns.slot(123).is_some(), "a free window keeps its turn");
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Use);
+        d.turns.prune(0);
+        assert!(d.turns.slot(123).is_none());
+    }
+
+    #[test]
+    fn saved_turns_come_back() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        mv(&mut d, 8, Why::Free, 0);
+        d.turns.set_turn(8, 456, 31, "Notes", Turn::Done);
+        let saved = d.turns.saved();
+        assert_eq!(
+            saved,
+            vec![
+                Saved {
+                    holder: 8,
+                    window: 123,
+                    pid: 30,
+                    turn: Turn::Use,
+                    from: Some(7)
+                },
+                Saved {
+                    holder: 8,
+                    window: 456,
+                    pid: 31,
+                    turn: Turn::Done,
+                    from: None
+                },
+            ]
+        );
+        let mut t = Turns::default();
+        t.restore(&saved[0], "WeCom", 5);
+        assert_eq!(t.slot(123).unwrap().away.as_ref().unwrap().from, 7);
+    }
+
+    #[test]
+    fn a_launch_reads_held_with_the_holders_state() {
+        let mut d = sessions();
+        d.sessions.note_call_start("holder", 5_000);
+        let held = d.held_by(8, wecom(), Some(7)).unwrap();
+        let entry = d.turn_entry(&held, 123, "WeCom", 50_000).unwrap();
+        assert_eq!(
+            json(&[entry]),
             r#""turns":[{"w":123,"app":"WeCom","st":"held","peer":"Claude Code · Watch WeCom","pst":"use","s":45}]"#
         );
-        assert!(field.len() <= 106, "{} bytes", field.len());
-    }
-
-    #[test]
-    fn a_takeover_reads_user_and_a_closed_connection_reads_use() {
-        let mut d = two_sessions();
-        d.sessions.note_call_start("holder", 0);
-        d.sessions.note_call_end("holder", 0);
-        d.get_mut(7).unwrap().takeover = true;
-        assert_eq!(entry_at(&d, St::Wait, 90_000).unwrap().pst, Pst::User);
-        d.get_mut(7).unwrap().takeover = false;
-        assert_eq!(d.connection_disconnected(1, 100_000), 1);
-        let entry = entry_at(&d, St::Wait, 101_000).unwrap();
-        assert_eq!((entry.pst, entry.s), (Pst::Use, 1));
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+        let entry = d.turn_entry(&held, 123, "WeCom", 50_000).unwrap();
+        assert_eq!(entry.pst, Some(Pst::Free));
     }
 
     #[test]
@@ -288,39 +1700,25 @@ mod tests {
     }
 
     #[test]
-    fn no_entry_when_no_other_session_is_involved() {
-        let mut d = two_sessions();
-        // The asker's own display holds nothing against it.
+    fn no_held_entry_for_a_review_display() {
+        let mut d = sessions();
         assert!(d.held_by(7, wecom(), Some(7)).is_none());
-        // A Review Display's window is the user's to give.
         d.end(7, EndReason::Finished);
         let held = d.held_by(8, wecom(), Some(7)).unwrap();
         assert_eq!(held.place, Place::Review);
-        assert_eq!(d.turn_entry(&held, 123, "WeCom", St::Wait, 0), None);
-    }
-
-    #[test]
-    fn a_holder_that_ended_since_the_ask_gives_no_entry() {
-        let mut d = two_sessions();
-        let held = d.held_by(8, wecom(), Some(7)).unwrap();
-        d.end(7, EndReason::Finished);
-        assert_eq!(d.turn_entry(&held, 123, "WeCom", St::Wait, 0), None);
+        assert_eq!(d.turn_entry(&held, 123, "WeCom", 0), None);
     }
 
     #[test]
     fn peer_cuts_the_title_at_forty_characters_and_escapes_text() {
         let long = "Compare the quarterly numbers across all regional offices";
-        let p = peer("Codex", long);
-        assert_eq!(p, "Codex · Compare the quarterly numbers across all");
+        assert_eq!(
+            peer("Codex", long),
+            "Codex · Compare the quarterly numbers across all"
+        );
         assert_eq!(peer("Codex", "Book flights  "), "Codex · Book flights");
-        let entry = Entry {
-            w: 1,
-            app: "Say \"hi\"".into(),
-            st: St::Held,
-            peer: peer("Codex", "任务"),
-            pst: Pst::Idle,
-            s: 0,
-        };
+        let mut entry = Entry::bare(1, "Say \"hi\"", St::Held);
+        entry.peer = Some(peer("Codex", "任务"));
         let parsed: Value = serde_json::from_str(&entry.json()).unwrap();
         assert_eq!(parsed["app"], "Say \"hi\"");
         assert_eq!(parsed["peer"], "Codex · 任务");

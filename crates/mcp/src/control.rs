@@ -125,6 +125,67 @@ tokio::task_local! {
     /// app names it, so one connection serves several sessions, as Codex
     /// runs them (ADR 0016).
     pub static SESSION_KEY: String;
+    /// The `turns` entries and notes the app's replies carried during the
+    /// running tool call, for its answer (ADR 0030).
+    pub static TURNS: std::cell::RefCell<Turns>;
+}
+
+/// The `turns` entries a tool call's replies carried, one per window, and
+/// their notes.
+#[derive(Default, Debug, Clone, PartialEq)]
+pub struct Turns {
+    pub entries: Vec<Value>,
+    pub notes: Vec<String>,
+}
+
+impl Turns {
+    /// Add a reply's entries: a later one for the same window replaces an
+    /// earlier one, keeping the earlier `ev` and `why`, which the app
+    /// sends once.
+    pub fn add(&mut self, entries: &[Value], note: Option<&str>) {
+        for entry in entries {
+            let w = entry.get("w");
+            match self.entries.iter_mut().find(|e| e.get("w") == w) {
+                Some(old) => {
+                    let mut new = entry.clone();
+                    if new.get("ev").is_none()
+                        && let (Some(ev), Value::Object(map)) = (old.get("ev").cloned(), &mut new)
+                    {
+                        map.insert("ev".into(), ev);
+                        if let Some(why) = old.get("why").cloned() {
+                            map.insert("why".into(), why);
+                        }
+                    }
+                    *old = new;
+                }
+                None => self.entries.push(entry.clone()),
+            }
+        }
+        if let Some(note) = note
+            && !self.notes.iter().any(|n| n == note)
+        {
+            self.notes.push(note.to_string());
+        }
+    }
+
+    /// Note a reply's `turns` and `turnsNote`, inside a tool call.
+    fn collect(reply: &Object) {
+        let Some(entries) = reply.get("turns").and_then(Value::as_array) else {
+            return;
+        };
+        let note = reply.get("turnsNote").and_then(Value::as_str);
+        let _ = TURNS.try_with(|t| t.borrow_mut().add(entries, note));
+    }
+
+    /// The `turns: [...]` line, with the notes after it.
+    pub fn line(&self) -> String {
+        let mut line = format!("turns: {}", Value::Array(self.entries.clone()));
+        for note in &self.notes {
+            line.push(' ');
+            line.push_str(note);
+        }
+        line
+    }
 }
 
 /// `params` with the running tool call's session key, unless it names one.
@@ -227,8 +288,13 @@ impl Control {
             connection.pending.lock().unwrap().remove(&id);
             return Err(closed(&error.to_string()));
         }
-        rx.await
-            .unwrap_or_else(|_| Err(closed("the connection dropped")))
+        let reply = rx
+            .await
+            .unwrap_or_else(|_| Err(closed("the connection dropped")));
+        if let Ok(object) = &reply {
+            Turns::collect(object);
+        }
+        reply
     }
 
     /// Tell the app something now if it is running, without starting it,

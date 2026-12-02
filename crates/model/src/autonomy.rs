@@ -261,8 +261,6 @@ pub fn protected(
 pub enum Crossing {
     /// One of the user's windows, for `place_window`.
     UserWindow,
-    /// A window another live Agent Session holds.
-    HeldWindow,
     /// A window waiting on a Review Display.
     ReviewWindow,
     /// The Input Queue: the user's real pointer and keyboard.
@@ -499,8 +497,6 @@ pub fn decide(mode: Mode, crossing: Crossing, subject: Subject, hands_now: &Hand
     }
     match (crossing, mode) {
         (_, Mode::Ask) => Decision::AskPath,
-        // Arbitration between two agents: no mode decides it.
-        (Crossing::HeldWindow, _) => Decision::AskPath,
         // Not yet reviewed is not unused.
         (Crossing::ReviewWindow, Mode::Auto) => Decision::AskPath,
         (Crossing::ReviewWindow, Mode::Yolo) => Decision::Go,
@@ -630,9 +626,8 @@ mod tests {
     }
     use crate::user_activity::{HOLD_GAP_MS, REST_MS, Sample, Tracker};
 
-    const ALL: [Crossing; 6] = [
+    const ALL: [Crossing; 5] = [
         Crossing::UserWindow,
-        Crossing::HeldWindow,
         Crossing::ReviewWindow,
         Crossing::RealInput,
         Crossing::FrontHold,
@@ -767,16 +762,6 @@ mod tests {
                     Decision::AskPath
                 );
             }
-        }
-    }
-
-    #[test]
-    fn no_mode_moves_a_live_holders_window() {
-        for mode in [Mode::Ask, Mode::Auto, Mode::Yolo] {
-            assert_eq!(
-                decide(mode, Crossing::HeldWindow, free(), &rested()),
-                Decision::AskPath
-            );
         }
     }
 
