@@ -2627,6 +2627,7 @@ async fn element_action(
     let scope = read_scope(p)?;
     let id = input_display(core, p, cx).await?;
     let window = window_on(id, p, cx).await?;
+    guard_prompt_window(id, window.target, cx).await?;
     // Validate the requested result root before any action occurs.
     read_root(core, id, window.target, scope.root, cx).await?;
     let index = p
@@ -5511,6 +5512,28 @@ async fn guard_prompt_point(
     };
     Err(ControlError::failed(format!(
         "a macOS prompt ({prompt}) is at that point. macOS's prompts belong to the user, so nothing was sent, and Agent Screen moved it to the user's screen. If your task needs it answered, call request_help and ask the user to answer it."
+    )))
+}
+
+/// An accessibility action on a macOS prompt is refused as a press on it
+/// is (#356): the prompt goes to the user's main display now.
+async fn guard_prompt_window(
+    id: DisplayId,
+    target: WindowTarget,
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
+    let Some(prompt) = off(cx, move || {
+        let prompt = crate::mac::alerts::prompt_window(target)?;
+        let moved = crate::mac::alerts::send_home(&[id]);
+        log::info!("refused an agent's action on the system prompt {prompt}; moved {moved:?}");
+        Some(prompt)
+    })
+    .await
+    else {
+        return Ok(());
+    };
+    Err(ControlError::failed(format!(
+        "that window is a macOS prompt ({prompt}). macOS's prompts belong to the user, so nothing was done, and Agent Screen moved it to the user's screen. If your task needs it answered, call request_help and ask the user to answer it."
     )))
 }
 

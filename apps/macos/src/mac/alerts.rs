@@ -77,6 +77,15 @@ pub fn send_home(displays: &[DisplayId]) -> Vec<String> {
     moved
 }
 
+/// Whether `target` is a macOS prompt's window, as "owner window".
+pub fn prompt_window(target: crate::model::WindowTarget) -> Option<String> {
+    let w = cg::on_screen_where(|pid, _, _| pid == target.pid)
+        .into_iter()
+        .find(|w| w.target.window_id == target.window_id)?;
+    is_prompt(w.target.pid, &w.owner_name)
+        .then(|| format!("{} {}", w.owner_name, w.target.window_id))
+}
+
 /// The prompt that is the top window at global point `at`, as "owner
 /// window", if one is: a press there would answer it.
 pub fn prompt_at(at: (f64, f64)) -> Option<String> {

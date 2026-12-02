@@ -45,14 +45,17 @@ pub const HOSTS: &[Host] = &[
     // An app's web sign-in, ASWebAuthenticationSession: AuthenticationServices
     // runs it, and SafariLaunchAgent takes it when the default browser
     // declines (#356).
-    prompt(None, "AuthenticationServicesAgent"),
+    prompt(
+        Some("com.apple.AuthenticationServicesCore.AuthenticationServicesAgent"),
+        "AuthenticationServicesAgent",
+    ),
     prompt(None, "SafariLaunchAgent"),
     // Sign in with Apple.
     prompt(
         Some("com.apple.AuthKitUI.AKAuthorizationRemoteViewService"),
         "AKAuthorizationRemoteViewService",
     ),
-    prompt(None, "akd"),
+    prompt(Some("com.apple.akd"), "akd"),
     // "… would like to control this computer using accessibility features".
     prompt(
         Some("com.apple.accessibility.universalAccessAuthWarn"),
@@ -91,9 +94,16 @@ pub const HOSTS: &[Host] = &[
 /// happens to match, or, with none, by its name. Finder, Keychain Access
 /// and Apple's other apps are ordinary apps an agent may use.
 pub fn host(bundle_id: Option<&str>, process: &str) -> Option<&'static Host> {
+    let by_name = || HOSTS.iter().find(|h| h.name == process);
     match bundle_id {
-        Some(id) => HOSTS.iter().find(|h| h.bundle_id == Some(id)),
-        None => HOSTS.iter().find(|h| h.name == process),
+        // A helper's bundle id differs between macOS versions, and some
+        // report none: an Apple process the list doesn't know by its id
+        // still counts by its name (#357 review).
+        Some(id) => HOSTS
+            .iter()
+            .find(|h| h.bundle_id == Some(id))
+            .or_else(|| id.starts_with("com.apple.").then(by_name).flatten()),
+        None => by_name(),
     }
 }
 
@@ -136,6 +146,24 @@ mod tests {
             assert_eq!(host(None, h.name), Some(h), "{}", h.name);
             assert_eq!(is_prompt_owner(h.name), h.prompts, "{}", h.name);
         }
+    }
+
+    /// #357 review: macOS 26 reports bundle ids for the web sign-in
+    /// helpers; one the list doesn't know still counts by its name, but
+    /// only for an Apple bundle.
+    #[test]
+    fn web_sign_in_helpers_count_whatever_bundle_id_macos_reports() {
+        assert!(is_prompt(
+            Some("com.apple.AuthenticationServicesCore.AuthenticationServicesAgent"),
+            "AuthenticationServicesAgent"
+        ));
+        assert!(is_prompt(Some("com.apple.akd"), "akd"));
+        assert!(is_prompt(
+            Some("com.apple.SafariLaunchAgent"),
+            "SafariLaunchAgent"
+        ));
+        assert!(is_prompt(None, "SafariLaunchAgent"));
+        assert!(!is_prompt(Some("com.example.agent"), "SafariLaunchAgent"));
     }
 
     #[test]
