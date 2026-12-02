@@ -18,8 +18,9 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Rect, check, field_app, hid, instance, json, kill_ours, on_screen, open_user_stage,
-    our_binary, out, run, sign_step, sleep_ms, start_test_app, stop_test_app, window_titled,
+    Control, Rect, check, field_app, hid, instance, json, kill_ours, locked, on_screen,
+    open_user_stage, our_binary, out, run, sign_step, skip, sleep_ms, start_test_app,
+    stop_test_app, window_titled,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -30,6 +31,11 @@ fn main() -> ExitCode {
     if instance().is_none() {
         eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
+    }
+    if locked() {
+        skip(
+            "the screen is locked, and this test clicks and types with the real pointer and keyboard",
+        );
     }
     run(|| {
         let field = field_app()?;
