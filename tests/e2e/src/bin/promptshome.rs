@@ -10,11 +10,13 @@
 //! - Agent Screen moves it back to the main display within 2 s.
 //! - Put on AeroSpace's closet, where a prompt once sat unseen for days,
 //!   it goes to the main display too. Skipped without AeroSpace.
-//! - With the consent still up, WebSession comes to the front, and
-//!   Accessibility can't name its focused window (`debugFocusUnknown`), as
-//!   while an app's sign-in sheet shows. The agent's key waits in the
-//!   Input Queue, and a real click on the Viewer's "Let the agent
-//!   continue" runs it. On v0.1.47 the press did nothing.
+//! - First, before the sign-in, the user brings WebSession to the front
+//!   (a key to it, `debugUserKey`: an app on an Agent Display that comes
+//!   forward by itself gets the front taken back), and Accessibility
+//!   can't name its focused window (`debugFocusUnknown`), as while an
+//!   app's sign-in sheet shows. The agent's key waits in the Input Queue,
+//!   and a real click on the Viewer's "Let the agent continue" runs it.
+//!   On v0.1.47 the press did nothing.
 //! - Put on the Agent Display again, the agent's click on its Continue is
 //!   refused and answers nothing: no Safari opens, and the consent stays
 //!   on the main display. On v0.1.47 the click answered it, and Safari
@@ -27,7 +29,7 @@
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e promptshome
 //!
 //! Makes 1 display. The consent and the Viewer show on your screen, and
-//! the last part clicks with your pointer; E2E_NO_POINTER=1 skips that
+//! the first part clicks with your pointer; E2E_NO_POINTER=1 skips that
 //! click.
 
 use std::io::{Read, Write};
@@ -381,7 +383,10 @@ fn let_continue(control: &Control, client: &McpClient, id: u64, window: u64) -> 
         json!({ "display_id": id, "action": "left_click", "coordinate": [800, 400] }),
     )?;
     let web = pid_of(&our_binary("WebSession").to_string_lossy()).context("WebSession's pid")?;
-    // As an app that brings itself forward for its sign-in.
+    // The user brings WebSession forward, as from the Dock or Spotlight.
+    // Without the user's press Agent Screen gives the front back to their
+    // app: one on an Agent Display may not take it by itself.
+    control.call("debugUserKey", json!({ "pid": web }))?;
     command("/bin/kill")
         .args(["-USR1", &web.to_string()])
         .status()?;
