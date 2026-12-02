@@ -846,14 +846,12 @@ fn window_belongs_on_display(
     .is_some_and(|(owner, _)| owner == display)
 }
 
-/// Pop-up menus on a display, open or fading out, at the pop-up menu
-/// level (kCGPopUpMenuWindowLevel), as a web page's select shows.
+/// Pop-ups on a display, open or fading out, front to back: menus at the
+/// pop-up menu level (kCGPopUpMenuWindowLevel), as a web page's select
+/// shows, and pop-ups an app draws itself, as a chat app's profile card
+/// (`agent_screen_model::open_menu::Menu::of`).
 pub fn menus_on(display: DisplayId) -> Vec<agent_screen_model::open_menu::Menu> {
-    let area = cg::display_bounds(display);
-    cg::on_screen_alpha_where(|layer, bounds| layer == 101 && bounds.intersects(&area))
-        .into_iter()
-        .map(|(window, alpha)| agent_screen_model::open_menu::Menu { window, alpha })
-        .collect()
+    agent_screen_model::open_menu::popups(&cg::on_screen_listed(), cg::display_bounds(display))
 }
 
 /// The open menus on `display` after an input, the menus the agent's next

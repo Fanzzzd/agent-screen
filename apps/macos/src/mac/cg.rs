@@ -302,18 +302,65 @@ pub fn on_screen_ids_where(keep: impl Fn(i32, i64, Rect) -> bool) -> Vec<u32> {
     out
 }
 
-/// Ids and alpha of on-screen windows of other processes that `keep`
-/// takes by layer and bounds, desktop elements left out.
-pub fn on_screen_alpha_where(keep: impl Fn(i64, Rect) -> bool) -> Vec<(u32, f64)> {
+/// On-screen windows of other processes, front to back, with their owner,
+/// level, alpha and bounds, desktop elements left out: what
+/// `agent_screen_model::open_menu` and `popup_hold` tell pop-ups from.
+pub fn on_screen_listed() -> Vec<agent_screen_model::open_menu::Listed> {
     let me = std::process::id() as i32;
     let mut out = Vec::new();
     list_raw(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         0,
-        |pid, window_id, layer, bounds, info| {
-            if pid != me && keep(layer, bounds) {
+        |pid, window, layer, bounds, info| {
+            if pid != me {
                 let alpha = unsafe { cf::float(info, cf::kCGWindowAlpha) }.unwrap_or(1.0);
-                out.push((window_id, alpha));
+                out.push(agent_screen_model::open_menu::Listed {
+                    window,
+                    pid,
+                    layer,
+                    alpha,
+                    bounds,
+                });
+            }
+        },
+    );
+    out
+}
+
+/// Ids of the windows `on_screen_listed` reads, front to back, and those of
+/// Agent Screen's own among them, without their descriptions: a fraction
+/// of its cost, for looking often (`popups`).
+pub fn on_screen_ids_ordered() -> Vec<u32> {
+    let options =
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let Some(list) = CGWindowListCreate(options, 0) else {
+        return Vec::new();
+    };
+    // The array holds the CGWindowIDs themselves, not CFNumbers.
+    let count = unsafe { cf::CFArrayGetCount(&list) };
+    (0..count)
+        .map(|i| unsafe { cf::CFArrayGetValueAtIndex(&list, i) } as usize as u32)
+        .collect()
+}
+
+/// Window `window` alone, as `on_screen_listed` reads one, on screen or
+/// not, Agent Screen's own included. None when WindowServer's lookup by
+/// id has no such window, as a closed one.
+pub fn listed(window: u32) -> Option<agent_screen_model::open_menu::Listed> {
+    let mut out = None;
+    list_raw(
+        CGWindowListOption::OptionIncludingWindow,
+        window,
+        |pid, id, layer, bounds, info| {
+            if id == window {
+                let alpha = unsafe { cf::float(info, cf::kCGWindowAlpha) }.unwrap_or(1.0);
+                out = Some(agent_screen_model::open_menu::Listed {
+                    window,
+                    pid,
+                    layer,
+                    alpha,
+                    bounds,
+                });
             }
         },
     );
@@ -323,12 +370,28 @@ pub fn on_screen_alpha_where(keep: impl Fn(i64, Rect) -> bool) -> Vec<(u32, f64)
 /// On-screen windows input can reach, front to back, without reading window
 /// titles. Filters by layer, alpha and owner before allocating anything.
 pub fn on_screen_hit_candidates(menu: i64, status: i64) -> Vec<(WindowTarget, i64, Rect)> {
+    on_screen_hit_listed(menu, status)
+        .into_iter()
+        .map(|w| {
+            let target = WindowTarget {
+                pid: w.pid,
+                window_id: w.window,
+            };
+            (target, w.layer, w.bounds)
+        })
+        .collect()
+}
+
+/// The same windows, the ones a press can reach, front to back, with their
+/// alpha: what a screenshot shows at a point, for
+/// `agent_screen_model::open_menu::aimed_popup`.
+pub fn on_screen_hit_listed(menu: i64, status: i64) -> Vec<agent_screen_model::open_menu::Listed> {
     let me = std::process::id() as i32;
     let mut out = Vec::new();
     list_raw(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         0,
-        |pid, window_id, layer, bounds, info| {
+        |pid, window, layer, bounds, info| {
             if pid == me || !(0..1000).contains(&layer) || layer == menu || layer == status {
                 return;
             }
@@ -340,7 +403,13 @@ pub fn on_screen_hit_candidates(menu: i64, status: i64) -> Vec<(WindowTarget, i6
             if owner == "Window Server" || owner == "Dock" {
                 return;
             }
-            out.push((WindowTarget { pid, window_id }, layer, bounds));
+            out.push(agent_screen_model::open_menu::Listed {
+                window,
+                pid,
+                layer,
+                alpha,
+                bounds,
+            });
         },
     );
     out

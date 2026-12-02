@@ -2187,36 +2187,110 @@ impl Shell {
         // In YOLO the mouse is detached from the cursor for the loan.
         let detach = self.core.read(cx).input_queue.queue.mode_grant()
             == Some(agent_screen_model::autonomy::Mode::Yolo);
+        // A real click may open a pop-up its app shows only while in
+        // front: the loan looks for it, and the grant is then held for the
+        // agent's next action (ADR 0028).
+        let clicks = match &plan {
+            crate::input_queue::Plan::Click(click) => Some(click.target.pid),
+            _ => None,
+        };
         cx.spawn(async move |this, cx| {
-            let outcome = cx
+            let (outcome, popup) = cx
                 .background_executor()
                 .spawn(async move {
                     if detach && !real_input::associate_mouse(false) {
                         log::warn!("autonomy: the mouse couldn't be detached for the loan");
                     }
+                    let before = clicks.map(|pid| (pid, crate::mac::popups::before()));
                     let outcome = crate::loan::execute(display, plan, &ok);
+                    let popup = before
+                        .filter(|_| matches!(outcome, Outcome::Done))
+                        .and_then(|(pid, before)| {
+                            crate::mac::popups::opened_by_click(display, pid, &before, &ok)
+                                .map(|popup| (pid, popup))
+                        });
                     if detach {
                         real_input::associate_mouse(true);
                     }
-                    outcome
+                    (outcome, popup)
                 })
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 shell.loan_running = false;
-                let failure = match outcome {
-                    Outcome::Done => None,
-                    Outcome::Refused(why) | Outcome::Stopped(why) => Some(why.to_string()),
+                // What the loan sent decides a pop-up hold it ran under
+                // (`Queue::finish`): refused, nothing was pressed.
+                let (failure, sent) = match outcome {
+                    Outcome::Done => (None, true),
+                    Outcome::Stopped(why) => (Some(why.to_string()), true),
+                    Outcome::Refused(why) => (Some(why.to_string()), false),
                 };
                 log::info!("input queue: request {id} ended: {outcome:?}");
-                shell.core.update(cx, |core, cx| {
+                let held = shell.core.update(cx, |core, cx| {
                     if real_input::touched() && core.input_queue.queue.grant().is_some() {
                         core.input_queue.revoke();
                     }
-                    core.input_queue.finish_loan(id, failure);
+                    let held = popup
+                        .filter(|(pid, popup)| core.input_queue.popup_opened(id, *pid, *popup));
+                    core.input_queue.finish_loan(id, failure, sent);
                     cx.notify();
+                    held
                 });
+                if let Some((pid, popup)) = held {
+                    log::info!(
+                        "input queue: request {id} opened pop-up {} of app {pid}; the grant is held for it",
+                        popup.window
+                    );
+                    shell.watch_popup_hold(id, popup.window, cx);
+                }
                 shell.drive_queue(cx);
             });
+        })
+        .detach();
+    }
+
+    /// While the pop-up of real click `request` holds the grant open, look
+    /// whether it is still on screen: once it closed, the hold ends and
+    /// the user's front app comes back (ADR 0028). Ends by itself when the
+    /// hold is over another way.
+    fn watch_popup_hold(&mut self, request: u64, window: u32, cx: &mut Context<Self>) {
+        let every = Duration::from_millis(agent_screen_model::popup_hold::HELD_LOOK_MS);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(every).await;
+                let held = this
+                    .update(cx, |shell, cx| {
+                        shell
+                            .core
+                            .read(cx)
+                            .input_queue
+                            .queue
+                            .popup_hold()
+                            .is_some_and(|hold| hold.request == request)
+                    })
+                    .unwrap_or(false);
+                if !held {
+                    return;
+                }
+                let open = cx
+                    .background_executor()
+                    .spawn(async move { crate::mac::popups::open(window) })
+                    .await;
+                if open {
+                    continue;
+                }
+                let _ = this.update(cx, |shell, cx| {
+                    let released = shell.core.update(cx, |core, cx| {
+                        let released = core.input_queue.release_popup(request);
+                        cx.notify();
+                        released
+                    });
+                    if released {
+                        log::info!("input queue: pop-up {window} closed; its hold ends");
+                        shell.drive_queue(cx);
+                    }
+                });
+                return;
+            }
         })
         .detach();
     }
@@ -2522,6 +2596,11 @@ impl Shell {
     ) {
         use crate::mac::{activity, armed_hold, real_input};
         let touched = real_input::touched();
+        // A pop-up the grant was held for, still open as the front app
+        // changes from its app to the user's and gone right after, teaches
+        // that its app shows pop-ups only in front, unless the session's
+        // own input may have closed it (`popup_hold::learned_from_hold`).
+        let popup = self.core.update(cx, |core, _| core.input_queue.take_held());
         // Kept even when nothing is put back: the held keys go out only to
         // the saved front (#342).
         let saved = self.real_saved.take();
@@ -2536,11 +2615,25 @@ impl Shell {
             cx.background_executor()
                 .spawn(async move {
                     use agent_screen_model::autonomy::GrantClose;
+                    // Read before anything is put back.
+                    let popup = popup.map(|held| {
+                        crate::mac::popups::Held::at_end(held.pid, held.window, held.acted)
+                    });
                     let confirmed = match (close, saved) {
                         (GrantClose::Restore, Some(saved)) => real_input::restore_by_mode(saved),
                         (GrantClose::Verify, Some(saved)) => real_input::still_front(saved),
                         _ => false,
                     };
+                    // Only a confirmed restore to a known app teaches: a
+                    // grant whose end only checked the front, or could not
+                    // put it back, closed no pop-up that way
+                    // (`popup_hold::learned_from_hold`).
+                    if let Some(popup) = popup {
+                        let restored_to = saved
+                            .filter(|_| close == GrantClose::Restore && confirmed)
+                            .and_then(|saved| saved.front);
+                        popup.learn_after(restored_to);
+                    }
                     if !confirmed && armed_hold::held() > 0 {
                         log::info!(
                             "autonomy: the saved front isn't in front; held keys are dropped"

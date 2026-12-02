@@ -5,6 +5,7 @@
 
 use crate::autonomy::Mode;
 use crate::model::DisplayId;
+use crate::popup_hold::{self, Held, Input};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub const IDLE_MS: u64 = 30_000;
@@ -152,8 +153,32 @@ pub struct Grant {
     /// app back. A grant that ends before any loan, as one the mode opened
     /// whose Red Glow didn't show, moved nothing (#342).
     pub loaned: bool,
+    /// A pop-up a real click opened keeps the grant open (ADR 0028).
+    pub popup: Option<PopupHold>,
     participants: BTreeSet<Owner>,
     done: BTreeSet<Owner>,
+}
+
+/// A grant held open for a pop-up one of its real clicks opened, so the
+/// agent's app stays in front until the agent has acted in the pop-up
+/// (`popup_hold`, ADR 0028).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PopupHold {
+    /// The click's request: tells this hold from the next one.
+    pub request: RequestId,
+    pub owner: Owner,
+    /// The pop-up's window.
+    pub window: u32,
+    /// The grant ends then at the latest.
+    pub until_ms: u64,
+    /// The holding session's next loan on that display, while it runs: the
+    /// hold stays through it, and what the loan did decides whether it
+    /// goes on (`Queue::finish`).
+    pub next: Option<RequestId>,
+    /// The hold is over while a loan still runs. The grant ends with that
+    /// loan, before any other starts: nothing of another session runs in
+    /// a grant that was held until the user's front app is back.
+    over: bool,
 }
 
 impl Grant {
@@ -548,6 +573,9 @@ impl Queue {
             self.approval += 1;
             if let Some(grant) = self.grant.as_mut() {
                 grant.opened = Opened::User;
+                // The user's grant stays for its idle time anyway, and
+                // runs everything it admits: nothing is held in it.
+                grant.popup = None;
                 grant
                     .participants
                     .extend(waiting.into_iter().map(|(_, o)| o));
@@ -584,6 +612,7 @@ impl Queue {
             opened: Opened::User,
             armed: false,
             loaned: false,
+            popup: None,
             participants,
             done: BTreeSet::new(),
         });
@@ -626,6 +655,7 @@ impl Queue {
             opened: Opened::Mode(mode),
             armed: true,
             loaned: false,
+            popup: None,
             participants,
             done: BTreeSet::new(),
         });
@@ -667,6 +697,12 @@ impl Queue {
         grant.done.remove(&r.owner);
         grant.idle_since_ms = None;
         grant.loaned = true;
+        // While a pop-up holds the grant, only its session's next loan on
+        // that display starts (`covered`): that is the next input. The
+        // hold stays through it, and what the loan did decides (`finish`).
+        if let Some(hold) = grant.popup.as_mut() {
+            hold.next = Some(id);
+        }
         self.active = Some(id);
         Some(id)
     }
@@ -772,8 +808,22 @@ impl Queue {
     }
 
     /// Called after the platform has released the operation's held inputs.
-    /// Stale completions cannot release another session's loan.
+    /// Stale completions cannot release another session's loan. For a loan
+    /// that sent something, whole or in part; `finish_unsent` for one that
+    /// was refused first.
     pub fn finish(&mut self, id: RequestId, now: u64) -> bool {
+        self.finish_as(id, Input::Sent, now)
+    }
+
+    /// As `finish`, for a loan that sent nothing: it was refused before
+    /// its first event, as a click whose target changed. Call `fail`
+    /// first, so the request reads stopped. A pop-up hold it ran under
+    /// goes on (`popup_hold::after_next_input`).
+    pub fn finish_unsent(&mut self, id: RequestId, now: u64) -> bool {
+        self.finish_as(id, Input::Nothing, now)
+    }
+
+    fn finish_as(&mut self, id: RequestId, input: Input, now: u64) -> bool {
         if self.active != Some(id) {
             return false;
         }
@@ -787,9 +837,100 @@ impl Queue {
         };
         r.times.ended = Some(now);
         self.active = None;
+        // The holding session's next loan is over, with no pop-up of its
+        // own to hold for (`hold_popup` would have begun a new hold): what
+        // it sent decides whether the hold goes on. Once over, the grant
+        // ends in `tick`, whatever waits.
+        if let Some(hold) = self.grant.as_mut().and_then(|g| g.popup.as_mut())
+            && hold.next == Some(id)
+        {
+            hold.next = None;
+            hold.over |= popup_hold::after_next_input(input) == Held::Ends;
+        }
         self.refresh_idle(now);
         self.tick(now);
         true
+    }
+
+    /// The running real click `id` opened pop-up `window`: the grant stays
+    /// open after the loan, until `until` at the latest, so the app stays
+    /// in front for the agent's next action (ADR 0028). Call it before
+    /// `finish`. False, and no hold, unless the mode opened the grant
+    /// (`popup_hold::after_click`) and the click is still running: one the
+    /// user stopped ends the grant. A click that ran under a hold, as its
+    /// session's next input, begins a new one with the pop-up it opened.
+    pub fn hold_popup(&mut self, id: RequestId, window: u32, until: u64) -> bool {
+        if self.active != Some(id) || self.mode_grant().is_none() {
+            return false;
+        }
+        let Some(r) = self
+            .requests
+            .get(&id)
+            .filter(|r| r.status == Status::Running)
+        else {
+            return false;
+        };
+        let owner = r.owner.clone();
+        if let Some(grant) = self.grant.as_mut() {
+            grant.popup = Some(PopupHold {
+                request: id,
+                owner,
+                window,
+                until_ms: until,
+                next: None,
+                over: false,
+            });
+        }
+        true
+    }
+
+    /// The pop-up that holds the grant open, if any. Not one whose hold is
+    /// over and only waits for its loan to end.
+    pub fn popup_hold(&self) -> Option<&PopupHold> {
+        self.held().filter(|hold| !hold.over)
+    }
+
+    /// The grant's hold as it is, one that is over included: until the
+    /// grant has ended, nothing of another session starts in it.
+    fn held(&self) -> Option<&PopupHold> {
+        self.grant.as_ref()?.popup.as_ref()
+    }
+
+    /// The hold that real click `request` began is over: the pop-up
+    /// closed, or the session is done. The grant ends with it, as it would
+    /// have after the click, and the user's front app comes back before
+    /// anything else runs: what other sessions have waiting gets a new
+    /// grant. While a loan still runs, the click itself or the session's
+    /// next, the grant ends with that loan, unless it opens a pop-up of
+    /// its own (`hold_popup`). False for another hold, as one the next
+    /// real click began in the meantime.
+    pub fn release_popup(&mut self, request: RequestId, now: u64) -> bool {
+        if self.popup_hold().map(|hold| hold.request) != Some(request) {
+            return false;
+        }
+        self.end_hold();
+        self.tick(now);
+        true
+    }
+
+    /// The holding session's next input on the held display, one that
+    /// took no loan, is over, and sent `input`: the hold that real click
+    /// `request` began ends or goes on by it
+    /// (`popup_hold::after_next_input`). Whether it ended.
+    pub fn next_input(&mut self, request: RequestId, input: Input, now: u64) -> bool {
+        match popup_hold::after_next_input(input) {
+            Held::Ends => self.release_popup(request, now),
+            Held::Stays => false,
+        }
+    }
+
+    /// The hold is over. The grant ends with it in the next `tick`, or
+    /// once the loan that still runs is over, and until then nothing new
+    /// starts in it (`covered`).
+    fn end_hold(&mut self) {
+        if let Some(hold) = self.grant.as_mut().and_then(|g| g.popup.as_mut()) {
+            hold.over = true;
+        }
     }
 
     /// Physical input revokes the whole grant but leaves the other requests
@@ -871,6 +1012,13 @@ impl Queue {
             if self.active().is_some_and(|r| r.owner.display == display) {
                 self.stop_active(Stop::Takeover);
             }
+            // The user has the display: nothing is held for the agent.
+            if self
+                .held()
+                .is_some_and(|hold| hold.owner.display == display)
+            {
+                self.end_hold();
+            }
         } else {
             // Resuming after the idle deadline doesn't revive the grant.
             self.tick(now);
@@ -901,15 +1049,29 @@ impl Queue {
     /// pending_end carries the restoration obligation even when another
     /// queue method called tick internally.
     pub fn tick(&mut self, now: u64) -> bool {
+        // A pop-up a real click opened holds the grant, its cap at most
+        // (ADR 0028). At the cap, and once the hold is over another way,
+        // the grant ends whatever waits, so the user's front app is back
+        // before anything else runs.
+        let capped = self.active.is_none()
+            && self
+                .held()
+                .is_some_and(|hold| hold.over || now >= hold.until_ms);
+        if capped {
+            self.end_grant(true);
+            return true;
+        }
         self.refresh_idle(now);
         let expired = self.grant.as_ref().is_some_and(|grant| {
-            grant.idle_since_ms.is_some_and(|idle| {
-                // A grant the mode opened has no idle grace: reopening
-                // costs the user nothing.
-                matches!(grant.opened, Opened::Mode(_))
-                    || now.saturating_sub(idle) >= IDLE_MS
-                    || grant.participants.is_subset(&grant.done)
-            })
+            // A loan's own `done` ends nothing while the grant is held.
+            grant.popup.is_none()
+                && grant.idle_since_ms.is_some_and(|idle| {
+                    // A grant the mode opened has no idle grace: reopening
+                    // costs the user nothing.
+                    matches!(grant.opened, Opened::Mode(_))
+                        || now.saturating_sub(idle) >= IDLE_MS
+                        || grant.participants.is_subset(&grant.done)
+                })
         });
         if expired {
             self.end_grant(true);
@@ -949,9 +1111,17 @@ impl Queue {
     }
 
     /// Runnable, and the open grant covers it: a grant the mode opened
-    /// never runs a request for a Protected App.
+    /// never runs a request for a Protected App, and one held for a pop-up
+    /// runs only what its session asks next on that display. Another
+    /// session's loan, or one on another display, would move the pointer
+    /// and bring another app forward, and close the pop-up: it waits for
+    /// the hold to end and the front to be put back (ADR 0028).
     fn covered(&self, r: &Request) -> bool {
-        self.runnable(r) && !(r.ask_only && self.mode_grant().is_some())
+        self.runnable(r)
+            && !(r.ask_only && self.mode_grant().is_some())
+            && self
+                .held()
+                .is_none_or(|hold| !hold.over && hold.owner == r.owner)
     }
 
     /// One more of the agent's calls waits for it.
@@ -1034,6 +1204,9 @@ impl Queue {
         if let Some(grant) = self.grant.as_mut() {
             grant.participants.retain(|owner| !matches(owner));
             grant.done.retain(|owner| !matches(owner));
+        }
+        if self.held().is_some_and(|hold| matches(&hold.owner)) {
+            self.end_hold();
         }
         self.tick(now);
     }
@@ -2354,5 +2527,456 @@ mod tests {
             .count();
         assert_eq!(held, MAX_SESSION_REQUESTS);
         assert!(q.requests().count() <= MAX_REQUESTS);
+    }
+
+    /// A grant the mode opened, with one real click of session a running.
+    fn clicking(mode: Mode) -> (Queue, RequestId) {
+        let mut q = queue();
+        let click = add(&mut q, "a", 1, "click", 0);
+        assert!(q.open_by_mode(mode, 0));
+        assert_eq!(q.start(0), Some(click));
+        (q, click)
+    }
+
+    #[test]
+    fn a_pop_up_holds_a_mode_opened_grant_after_its_click() {
+        let (mut q, click) = clicking(Mode::Auto);
+        assert!(q.hold_popup(click, 77, 20_100));
+        assert!(q.finish(click, 100));
+        // The click's own done, as every real click sends, ends nothing.
+        q.done(&owner("a", 1), 100);
+        assert!(q.grant().is_some());
+        assert_eq!(q.pending_end(), None);
+        let hold = q.popup_hold().unwrap();
+        assert_eq!((hold.request, hold.window), (click, 77));
+        assert_eq!(hold.owner, owner("a", 1));
+        // Ticks leave it, until the cap.
+        assert!(!q.tick(5_000));
+        assert!(!q.tick(20_099));
+        assert!(q.tick(20_100));
+        assert!(q.grant().is_none());
+        let end = q.pending_end().unwrap();
+        assert!(end.restore && end.armed);
+        assert_eq!(end.opened, Opened::Mode(Mode::Auto));
+    }
+
+    #[test]
+    fn without_a_pop_up_the_grant_ends_with_the_click_as_before() {
+        let (mut q, click) = clicking(Mode::Auto);
+        assert!(q.finish(click, 100));
+        assert!(q.grant().is_none());
+        assert!(q.pending_end().unwrap().restore);
+    }
+
+    #[test]
+    fn the_next_input_or_the_closed_pop_up_releases_the_hold() {
+        let (mut q, click) = clicking(Mode::Yolo);
+        assert!(q.hold_popup(click, 77, 20_100));
+        assert!(q.finish(click, 100));
+        // Another hold's release, as a stale one: nothing.
+        assert!(!q.release_popup(click + 1, 200));
+        assert!(q.grant().is_some());
+        assert!(q.release_popup(click, 300));
+        assert!(q.grant().is_none());
+        assert!(q.pending_end().unwrap().restore);
+        // Once released, a second release finds nothing.
+        assert!(!q.release_popup(click, 400));
+    }
+
+    #[test]
+    fn the_next_real_click_takes_the_hold_over() {
+        let (mut q, click) = clicking(Mode::Auto);
+        assert!(q.hold_popup(click, 77, 20_100));
+        assert!(q.finish(click, 100));
+        // The session's next real click runs in the same grant, with no
+        // new approval and no restore in between.
+        let more = add(&mut q, "a", 1, "click-more", 200);
+        assert_eq!(q.start(200), Some(more));
+        // The hold stays through it, until what it did is known.
+        let hold = q.popup_hold().unwrap();
+        assert_eq!((hold.request, hold.next), (click, Some(more)));
+        assert_eq!(q.pending_end(), None);
+        // The card closed as the click landed on its button: the hold is
+        // over, and the grant goes on only until the click is.
+        assert!(q.release_popup(click, 250));
+        assert_eq!(q.popup_hold(), None);
+        assert!(q.grant().is_some());
+        // It opened the menu: held again, from now.
+        assert!(q.hold_popup(more, 78, 20_300));
+        assert!(q.finish(more, 300));
+        assert!(q.grant().is_some());
+        let hold = q.popup_hold().unwrap();
+        assert_eq!((hold.request, hold.window, hold.next), (more, 78, None));
+        // The first click's release, arriving late, ends nothing.
+        assert!(!q.release_popup(click, 350));
+        assert!(q.popup_hold().is_some());
+        // It opened nothing: the grant ends with it.
+        let last = add(&mut q, "a", 1, "click-item", 400);
+        assert_eq!(q.start(400), Some(last));
+        assert!(q.finish(last, 500));
+        assert!(q.grant().is_none());
+        assert!(q.pending_end().unwrap().restore);
+    }
+
+    #[test]
+    fn the_users_touch_and_stop_end_a_held_grant() {
+        let (mut q, click) = clicking(Mode::Auto);
+        assert!(q.hold_popup(click, 77, 20_100));
+        assert!(q.finish(click, 100));
+        q.user_input();
+        assert!(q.grant().is_none());
+        // The mode's grant restores: the user never gave the front up.
+        assert!(q.pending_end().unwrap().restore);
+
+        let (mut q, click) = clicking(Mode::Yolo);
+        assert!(q.hold_popup(click, 77, 20_100));
+        assert!(q.finish(click, 100));
+        q.stop();
+        assert!(q.grant().is_none());
+        assert!(q.pending_end().unwrap().restore);
+    }
+
+    #[test]
+    fn only_a_running_click_in_a_mode_opened_grant_holds() {
+        // A grant the user opened stays for its idle time anyway.
+        let mut q = queue();
+        let click = add(&mut q, "a", 1, "click", 0);
+        assert!(q.allow(q.approval(), 0));
+        assert_eq!(q.start(0), Some(click));
+        assert!(!q.hold_popup(click, 77, 20_000));
+        assert_eq!(q.popup_hold(), None);
+
+        // Not the running request.
+        let (mut q, click) = clicking(Mode::Auto);
+        assert!(!q.hold_popup(click + 1, 77, 20_000));
+        // The user touched during the click: the grant is gone.
+        q.user_input();
+        assert!(!q.hold_popup(click, 77, 20_000));
+        assert!(q.finish(click, 100));
+        assert!(q.grant().is_none());
+
+        // After the loan is over it is too late.
+        let (mut q, click) = clicking(Mode::Auto);
+        assert!(q.finish(click, 100));
+        assert!(!q.hold_popup(click, 77, 20_000));
+    }
+
+    #[test]
+    fn a_takeover_a_closed_display_and_a_disconnect_end_the_hold() {
+        let held = || {
+            let (mut q, click) = clicking(Mode::Auto);
+            assert!(q.hold_popup(click, 77, 20_100));
+            assert!(q.finish(click, 100));
+            assert!(q.grant().is_some());
+            q
+        };
+        let mut q = held();
+        q.takeover(1, true, 200);
+        assert!(q.grant().is_none());
+        assert!(q.pending_end().unwrap().restore);
+        // Another display's Takeover leaves it.
+        let mut q = held();
+        q.takeover(2, true, 200);
+        assert!(q.popup_hold().is_some());
+
+        let mut q = held();
+        q.end_display(1, 200);
+        assert!(q.grant().is_none());
+        let mut q = held();
+        q.end_display(2, 200);
+        assert!(q.popup_hold().is_some());
+
+        let mut q = held();
+        q.disconnect(owner("a", 1).connection, 200);
+        assert!(q.grant().is_none());
+    }
+
+    /// A grant held for the pop-up session a's real click opened on
+    /// display 1, until 20_100.
+    fn held() -> (Queue, RequestId) {
+        let (mut q, click) = clicking(Mode::Auto);
+        assert!(q.hold_popup(click, 77, 20_100));
+        assert!(q.finish(click, 100));
+        q.done(&owner("a", 1), 100);
+        assert!(q.popup_hold().is_some());
+        (q, click)
+    }
+
+    #[test]
+    fn another_sessions_loan_waits_for_the_hold_to_end() {
+        let (mut q, click) = held();
+        let drag = add(&mut q, "b", 2, "drag", 200);
+        // Not in this grant: it would bring another app forward and close
+        // the pop-up.
+        assert!(!q.ready());
+        assert_eq!(q.start(200), None);
+        assert_eq!(q.popup_hold().map(|hold| hold.request), Some(click));
+        assert_eq!(q.request(drag).unwrap().status, Status::Queued);
+        // The next input ran: the grant ends and restores first.
+        assert!(q.release_popup(click, 300));
+        assert!(q.grant().is_none());
+        assert!(q.pending_end().unwrap().restore);
+        assert_eq!(q.start(300), None);
+        // Then the mode opens a new grant for what waited.
+        restored(&mut q);
+        assert!(q.open_by_mode(Mode::Auto, 400));
+        assert_eq!(q.start(400), Some(drag));
+    }
+
+    #[test]
+    fn the_same_sessions_other_display_waits_too() {
+        let (mut q, _) = held();
+        assert_eq!(
+            q.register("a".into(), owner("a", 4).connection, 4),
+            Some(owner("a", 4))
+        );
+        let other = add(&mut q, "a", 4, "click", 200);
+        assert_eq!(q.start(200), None);
+        assert!(q.popup_hold().is_some());
+        assert_eq!(q.request(other).unwrap().status, Status::Queued);
+    }
+
+    #[test]
+    fn the_hold_ends_at_its_cap_whatever_waits() {
+        let (mut q, _) = held();
+        let drag = add(&mut q, "b", 2, "drag", 200);
+        assert!(!q.tick(20_099));
+        assert!(q.grant().is_some());
+        // Work waits, so the grant is not idle: the cap ends it all the same.
+        assert!(q.tick(20_100));
+        assert!(q.grant().is_none());
+        assert!(q.pending_end().unwrap().restore);
+        assert_eq!(q.request(drag).unwrap().status, Status::Queued);
+        // Nothing starts before the front is back.
+        assert_eq!(q.start(20_100), None);
+        restored(&mut q);
+        assert!(q.open_by_mode(Mode::Auto, 20_200));
+        assert_eq!(q.start(20_200), Some(drag));
+    }
+
+    #[test]
+    fn a_start_at_the_cap_ends_the_grant_rather_than_running_another_loan() {
+        let (mut q, _) = held();
+        let drag = add(&mut q, "b", 2, "drag", 200);
+        // The first look after the cap is the one for the next loan.
+        assert_eq!(q.start(20_100), None);
+        assert!(q.grant().is_none());
+        assert!(q.pending_end().unwrap().restore);
+        assert_eq!(q.request(drag).unwrap().status, Status::Queued);
+    }
+
+    #[test]
+    fn the_holding_sessions_next_loan_runs_before_another_sessions() {
+        let (mut q, _) = held();
+        // Asked first, by another session.
+        let drag = add(&mut q, "b", 2, "drag", 200);
+        let more = add(&mut q, "a", 1, "click-more", 300);
+        assert!(q.ready());
+        assert_eq!(q.start(300), Some(more));
+        assert!(q.popup_hold().is_some());
+        // It ran and opened nothing: the hold is over, and the grant ends
+        // with it. The other session's loan never runs in this grant: the
+        // user's front app comes back first.
+        assert!(q.finish(more, 400));
+        assert_eq!(q.popup_hold(), None);
+        assert!(q.grant().is_none());
+        assert!(q.pending_end().unwrap().restore);
+        assert_eq!(q.start(400), None);
+        assert_eq!(q.request(drag).unwrap().status, Status::Queued);
+        restored(&mut q);
+        assert!(q.open_by_mode(Mode::Auto, 500));
+        assert_eq!(q.start(500), Some(drag));
+    }
+
+    #[test]
+    fn a_next_loan_that_sent_nothing_leaves_the_hold_on() {
+        let (mut q, click) = held();
+        let drag = add(&mut q, "b", 2, "drag", 200);
+        let more = add(&mut q, "a", 1, "click-more", 300);
+        assert_eq!(q.start(300), Some(more));
+        // Refused before its press, as when what is under the point
+        // changed: it chose nothing, and the pop-up is still open.
+        q.fail(more);
+        assert!(q.finish_unsent(more, 400));
+        assert_eq!(
+            q.request(more).unwrap().status,
+            Status::Stopped(Stop::Failed)
+        );
+        let hold = q.popup_hold().unwrap();
+        assert_eq!((hold.request, hold.window, hold.next), (click, 77, None));
+        assert!(q.grant().is_some());
+        assert_eq!(q.pending_end(), None);
+        // Still held: the other session's loan waits on.
+        assert_eq!(q.start(400), None);
+        assert_eq!(q.request(drag).unwrap().status, Status::Queued);
+        // The same click again, once its call has read the refusal, runs
+        // under the same hold, and ends it.
+        assert!(q.forget(more));
+        let again = add(&mut q, "a", 1, "click-more", 500);
+        assert_eq!(q.start(500), Some(again));
+        assert!(q.finish(again, 600));
+        assert!(q.grant().is_none());
+        assert!(q.pending_end().unwrap().restore);
+        assert_eq!(q.start(600), None);
+    }
+
+    #[test]
+    fn a_hold_left_on_by_an_unsent_loan_still_ends_at_its_cap_and_when_released() {
+        let unsent = || {
+            let (mut q, click) = held();
+            let drag = add(&mut q, "b", 2, "drag", 200);
+            let more = add(&mut q, "a", 1, "click-more", 300);
+            assert_eq!(q.start(300), Some(more));
+            q.fail(more);
+            assert!(q.finish_unsent(more, 400));
+            (q, click, drag)
+        };
+        let (mut q, _, drag) = unsent();
+        assert!(!q.tick(20_099));
+        assert!(q.tick(20_100));
+        assert!(q.pending_end().unwrap().restore);
+        assert_eq!(q.request(drag).unwrap().status, Status::Queued);
+        // The pop-up closed.
+        let (mut q, click, _) = unsent();
+        assert!(q.release_popup(click, 500));
+        assert!(q.grant().is_none());
+        assert!(q.pending_end().unwrap().restore);
+        // The user's touch.
+        let (mut q, _, _) = unsent();
+        q.user_input();
+        assert!(q.grant().is_none());
+        assert!(q.pending_end().unwrap().restore);
+    }
+
+    #[test]
+    fn a_hold_that_ends_while_a_loan_runs_ends_the_grant_before_another_sessions_loan() {
+        // Each time session b's drag waits, and must not run in this grant.
+        let after = |q: &mut Queue, drag: RequestId| {
+            assert!(q.grant().is_none());
+            assert!(q.pending_end().unwrap().restore);
+            assert_eq!(q.request(drag).unwrap().status, Status::Queued);
+            assert_eq!(q.start(1_000), None);
+        };
+        // The pop-up closed while the click that opened it still ran.
+        let (mut q, click) = clicking(Mode::Auto);
+        let drag = add(&mut q, "b", 2, "drag", 10);
+        assert!(q.hold_popup(click, 77, 20_100));
+        assert!(q.release_popup(click, 50));
+        assert!(q.grant().is_some());
+        assert!(!q.ready());
+        assert!(q.finish(click, 100));
+        after(&mut q, drag);
+
+        // The pop-up closed while the session's next loan ran, which
+        // opened none of its own.
+        let (mut q, click) = held();
+        let drag = add(&mut q, "b", 2, "drag", 200);
+        let more = add(&mut q, "a", 1, "click-more", 300);
+        assert_eq!(q.start(300), Some(more));
+        assert!(q.release_popup(click, 350));
+        // A second release finds no hold.
+        assert!(!q.release_popup(click, 360));
+        assert!(q.finish(more, 400));
+        after(&mut q, drag);
+
+        // The same, and the loan was refused: the hold was over already.
+        let (mut q, click) = held();
+        let drag = add(&mut q, "b", 2, "drag", 200);
+        let more = add(&mut q, "a", 1, "click-more", 300);
+        assert_eq!(q.start(300), Some(more));
+        assert!(q.release_popup(click, 350));
+        q.fail(more);
+        assert!(q.finish_unsent(more, 400));
+        after(&mut q, drag);
+
+        // A Takeover of the held display while its next loan runs.
+        let (mut q, _) = held();
+        let drag = add(&mut q, "b", 2, "drag", 200);
+        let more = add(&mut q, "a", 1, "click-more", 300);
+        assert_eq!(q.start(300), Some(more));
+        q.takeover(1, true, 350);
+        assert_eq!(q.popup_hold(), None);
+        assert!(q.grant().is_some());
+        // No new hold for a click the Takeover stopped.
+        assert!(!q.hold_popup(more, 78, 20_400));
+        assert!(q.finish(more, 400));
+        after(&mut q, drag);
+
+        // Its display ended while the click that opened the pop-up ran.
+        let (mut q, click) = clicking(Mode::Auto);
+        let drag = add(&mut q, "b", 2, "drag", 10);
+        assert!(q.hold_popup(click, 77, 20_100));
+        q.end_display(1, 50);
+        assert!(q.finish(click, 100));
+        after(&mut q, drag);
+    }
+
+    #[test]
+    fn an_input_that_took_no_loan_ends_the_hold_only_if_it_sent_something() {
+        let (mut q, click) = held();
+        let drag = add(&mut q, "b", 2, "drag", 200);
+        // Refused, as a click aimed at a pop-up that moved: the hold stays.
+        assert!(!q.next_input(click, Input::Nothing, 300));
+        assert_eq!(q.popup_hold().map(|hold| hold.request), Some(click));
+        assert_eq!(q.start(300), None);
+        // Another hold's input, as a stale one: nothing.
+        assert!(!q.next_input(click + 1, Input::Sent, 350));
+        assert!(q.popup_hold().is_some());
+        // It ran: the grant ends, and restores before the drag.
+        assert!(q.next_input(click, Input::Sent, 400));
+        assert!(q.grant().is_none());
+        assert!(q.pending_end().unwrap().restore);
+        assert_eq!(q.start(400), None);
+        assert_eq!(q.request(drag).unwrap().status, Status::Queued);
+    }
+
+    #[test]
+    fn a_hold_its_display_or_session_ends_takes_the_grant_with_it() {
+        // Another session waits each time: it gets a new grant, after the
+        // front is back.
+        let waiting = || {
+            let (mut q, _) = held();
+            let drag = add(&mut q, "b", 2, "drag", 200);
+            (q, drag)
+        };
+        let (mut q, drag) = waiting();
+        q.takeover(1, true, 300);
+        assert!(q.grant().is_none());
+        assert!(q.pending_end().unwrap().restore);
+        assert_eq!(q.start(300), None);
+        assert_eq!(q.request(drag).unwrap().status, Status::Queued);
+
+        let (mut q, _) = waiting();
+        q.end_display(1, 300);
+        assert!(q.grant().is_none());
+        assert!(q.pending_end().unwrap().restore);
+
+        let (mut q, _) = waiting();
+        q.disconnect(owner("a", 1).connection, 300);
+        assert!(q.grant().is_none());
+        assert!(q.pending_end().unwrap().restore);
+    }
+
+    #[test]
+    fn allow_makes_a_held_grant_the_users_and_ends_the_hold() {
+        let (mut q, click) = held();
+        let drag = add(&mut q, "b", 2, "drag", 200);
+        assert!(q.allow(q.approval(), 300));
+        assert_eq!(q.popup_hold(), None);
+        assert!(!q.release_popup(click, 350));
+        // The user's grant runs what it admits.
+        assert_eq!(q.start(400), Some(drag));
+    }
+
+    #[test]
+    fn a_release_while_the_click_still_runs_ends_the_grant_with_the_click() {
+        let (mut q, click) = clicking(Mode::Auto);
+        assert!(q.hold_popup(click, 77, 20_100));
+        assert!(q.release_popup(click, 50));
+        assert!(q.grant().is_some());
+        assert_eq!(q.pending_end(), None);
+        assert!(q.finish(click, 100));
+        assert!(q.grant().is_none());
+        assert!(q.pending_end().unwrap().restore);
     }
 }

@@ -50,7 +50,7 @@ pub fn front_for_press(windows: &[Window], at: (f64, f64)) -> Front {
 }
 
 /// The most of its own app's window under it a list covers.
-const LIST_SHARE: f64 = 0.6;
+pub const LIST_SHARE: f64 = 0.6;
 
 /// Minimum strip of an oversized window kept inside its display during a
 /// title-bar drag so its title bar stays reachable.

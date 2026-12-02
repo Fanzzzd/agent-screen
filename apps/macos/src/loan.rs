@@ -8,6 +8,7 @@ use crate::input_queue::{Click, Drag, MenuItem, Plan};
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{ax, cg, input, screenshot, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
+use agent_screen_model::open_menu::AIM_GONE;
 use agent_screen_model::{real_click, real_drag};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -41,6 +42,12 @@ pub fn execute(display: DisplayId, plan: Plan, ok: &AtomicBool) -> Outcome {
 }
 
 fn execute_click(display: DisplayId, area: Rect, click: Click, ok: &AtomicBool) -> Outcome {
+    // A click aimed at a pop-up goes only onto it: the pop-up may have
+    // closed while the request waited, and the window that hosts it is
+    // still there (#348).
+    if !input::aimed_press_reaches(click.aim, click.at) {
+        return Outcome::Refused(AIM_GONE);
+    }
     let Some(window) = windows::on_display(display)
         .into_iter()
         .find(|w| w.target == click.target)
@@ -121,6 +128,8 @@ fn execute_click(display: DisplayId, area: Rect, click: Click, ok: &AtomicBool) 
                     Some("the menu closed or moved")
                 } else if !input::real_click_still_under(at, click.target, menu_target) {
                     Some("the window was covered or left the screen")
+                } else if !input::aimed_press_reaches(click.aim, at) {
+                    Some(AIM_GONE)
                 } else {
                     None
                 }
@@ -146,6 +155,10 @@ fn execute_menu_item(display: DisplayId, area: Rect, item: MenuItem, ok: &Atomic
 }
 
 fn execute_drag(display: DisplayId, area: Rect, plan: Drag, ok: &AtomicBool) -> Outcome {
+    // As for a click: a drag aimed at a pop-up presses only that pop-up.
+    if !input::aimed_press_reaches(plan.aim, plan.from) {
+        return Outcome::Refused(AIM_GONE);
+    }
     // A drag may go from one window of its display to another (ADR 0013,
     // "Drags between windows").
     let on_display = windows::on_display(display);
@@ -199,7 +212,9 @@ fn execute_drag(display: DisplayId, area: Rect, plan: Drag, ok: &AtomicBool) -> 
             // frames and what lies under every point the check looks at.
             let scene = sight.look(plan.target, plan.drop, area);
             containment_ok(display, area, ok, || {
-                if scene.frame(plan.target.window_id) != Some(frame) {
+                if at == plan.from && !input::aimed_press_reaches(plan.aim, at) {
+                    Some(AIM_GONE)
+                } else if scene.frame(plan.target.window_id) != Some(frame) {
                     Some("the window geometry changed")
                 } else if scene.frame(plan.drop.window_id) != Some(drop_frame) {
                     Some("the drop window's geometry changed")

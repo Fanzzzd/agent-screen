@@ -267,6 +267,10 @@ pub fn definitions() -> Vec<Value> {
                 "A drag that needs the user's pointer, such as one between windows, returns input_pending: nothing was sent; see input_queue.",
                 "Click with the normal background route first. If the screenshot shows a click had no effect, retry the same left,",
                 "double or triple click with real_input true, which asks the user to allow their real pointer. Never on the first try.",
+                "Some apps show their own pop-ups, as a profile card or a more menu, only while in front: the text then says a pop-up",
+                "closed at once. Open it with real_input true. In Auto and YOLO its app then stays in front until your next input on",
+                "the display has run, 20 s at most: choose in the pop-up in your next call. A click aimed at a pop-up that closed",
+                "since your last screenshot is refused and sends nothing.",
             ],
             object(
                 json!({
@@ -2321,6 +2325,12 @@ async fn computer(a: &Args<'_>, control: &Control) -> Result<Vec<Value>, Control
     }
     header.push_str(&strayed_note(&shot));
     if let Some(note) = note.as_ref().and_then(Value::as_str) {
+        header.push(' ');
+        header.push_str(note);
+    }
+    // What the click showed about its app's pop-ups: one that closed at
+    // once because the app works in the background (ADR 0028).
+    if let Some(note) = shot.get("popupNote").and_then(Value::as_str) {
         header.push(' ');
         header.push_str(note);
     }

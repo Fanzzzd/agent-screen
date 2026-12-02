@@ -117,6 +117,19 @@ pub(super) async fn handle(
             });
             Ok(json!({ "ms": ms }))
         }
+        // Test hook: how long a click aimed at a pop-up waits on the input
+        // thread before its press, so a script can close the pop-up after
+        // the click's first look (#348); 0 restores none.
+        "debugPressDelay" => {
+            if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
+                return Some(Err(ControlError::invalid(
+                    "debugPressDelay requires the isolated e2e instance",
+                )));
+            }
+            let ms = p.int("ms").unwrap_or(0).clamp(0, 5000) as u64;
+            crate::mac::input::set_press_delay_for_tests(ms);
+            Ok(json!({ "ms": ms }))
+        }
         // Test hook: what the last hold of the user's keys during a launch
         // did (#110): how many events and key downs, how long, and why it
         // ended. Counts only, never which keys.
@@ -1080,6 +1093,7 @@ async fn debug_show(
                     from: at(from),
                     to: at(to),
                     flags: 0,
+                    aim: None,
                 })
             });
             let click = p.int("presses").map(|presses| {
@@ -1525,6 +1539,7 @@ fn preview_click(
         look: Vec::new(),
         element: None,
         asked_ms: now,
+        aim: None,
     }
 }
 

@@ -345,6 +345,7 @@ fn plan(x: f64) -> Plan {
         from: (x, 10.0),
         to: (x + 50.0, 10.0),
         flags: 0,
+        aim: None,
     })
 }
 
@@ -387,7 +388,7 @@ fn the_executor_runs_allowed_drags_in_order_and_reports_how_they_ended() {
     assert!(input.loan_ok.load(Ordering::Relaxed));
     assert!(input.start_loan().is_none(), "one loan at a time");
     assert_eq!(state(&input, &b, b_id), "running");
-    input.finish_loan(b_id, None);
+    input.finish_loan(b_id, None, true);
     assert_eq!(state(&input, &b, b_id), "completed");
     assert!(!input.loan_ok.load(Ordering::Relaxed));
     assert!(!input.awaits(b_id, false));
@@ -411,7 +412,7 @@ fn the_executor_runs_allowed_drags_in_order_and_reports_how_they_ended() {
         input.ending().is_none(),
         "cleanup waits for the executor to let go"
     );
-    input.finish_loan(c_id, None);
+    input.finish_loan(c_id, None, true);
     assert_eq!(state(&input, &b, c_id), "stopped");
     let end = input.ending().unwrap();
     assert!(
@@ -435,7 +436,7 @@ fn a_detached_drag_does_not_run_until_its_call_waits_again() {
     assert!(input.start_loan().is_none());
     input.attach(id);
     assert_eq!(input.start_loan().map(|l| l.0), Some(id));
-    input.finish_loan(id, Some("the window left the display".into()));
+    input.finish_loan(id, Some("the window left the display".into()), false);
     let s = input.status(&a, Some(id), false);
     assert_eq!(s["requests"][0]["state"], "stopped");
     assert_eq!(s["requests"][0]["stopReason"], "Failed");
@@ -462,7 +463,7 @@ fn a_takeover_or_an_ended_display_stops_the_running_loan() {
     input.start_loan().unwrap();
     input.takeover(1, true);
     assert!(!input.loan_ok.load(Ordering::Relaxed));
-    input.finish_loan(id, None);
+    input.finish_loan(id, None, true);
     assert_eq!(
         input.status(&a, Some(id), true)["requests"][0]["stopReason"],
         "Takeover"
@@ -478,7 +479,7 @@ fn a_takeover_or_an_ended_display_stops_the_running_loan() {
         input.queue.request(id).is_some(),
         "kept until the executor lets go"
     );
-    input.finish_loan(id, None);
+    input.finish_loan(id, None, true);
     assert!(
         input.queue.request(id).is_none(),
         "ended owners release their record after cleanup"
@@ -522,7 +523,7 @@ fn a_menu_item_loan_ends_its_grant_when_nothing_else_waits() {
     assert_eq!(input.plan(id), Some(&item));
     assert!(input.approve(input.queue.approval()));
     assert_eq!(input.start_loan(), Some((id, item.clone())));
-    input.finish_loan(id, None);
+    input.finish_loan(id, None, true);
     assert_eq!(state(&input, &a, id), "completed");
     input.loan_done(&a, id);
     assert!(
@@ -534,7 +535,7 @@ fn a_menu_item_loan_ends_its_grant_when_nothing_else_waits() {
         "the other session's drag still waits"
     );
     assert_eq!(input.start_loan().map(|l| l.0), Some(drag));
-    input.finish_loan(drag, None);
+    input.finish_loan(drag, None, true);
 
     // Alone, the menu loan ends the grant as soon as its call is done.
     let id = input
@@ -546,7 +547,7 @@ fn a_menu_item_loan_ends_its_grant_when_nothing_else_waits() {
         )
         .unwrap();
     assert_eq!(input.start_loan().map(|l| l.0), Some(id));
-    input.finish_loan(id, None);
+    input.finish_loan(id, None, true);
     input.done(&b);
     input.loan_done(&a, id);
     let end = input.ending().expect("the grant ends with nothing waiting");
@@ -585,6 +586,7 @@ fn a_click_loan_runs_only_when_allowed_and_ends_its_grant() {
         look: vec![0; 48],
         element: None,
         asked_ms: 0,
+        aim: None,
     });
     let token = || {
         real_click::operation(
@@ -618,7 +620,7 @@ fn a_click_loan_runs_only_when_allowed_and_ends_its_grant() {
     assert_eq!(input.start_loan(), None, "nothing runs before approval");
     assert!(input.approve(input.queue.approval()));
     assert_eq!(input.start_loan(), Some((id, click.clone())));
-    input.finish_loan(id, None);
+    input.finish_loan(id, None, true);
     assert_eq!(state(&input, &a, id), "completed");
     input.loan_done(&a, id);
     assert!(input.queue.request(id).is_none());
@@ -876,6 +878,6 @@ fn the_mode_hooks_keep_asks_decisions_and_a_mode_grant_restores() {
     );
     let (loan, _) = input.start_loan().expect("the drag runs");
     assert_eq!(loan, id);
-    input.finish_loan(id, None);
+    input.finish_loan(id, None, true);
     assert_eq!(input.ending().map(|end| end.restore), Some(true));
 }

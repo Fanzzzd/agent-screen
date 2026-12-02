@@ -95,7 +95,13 @@ pub async fn queue_if_blocked(
         _ => None,
     };
     let params = Value::Object(p.0.clone());
-    let operation = operation.unwrap_or_else(|| format!("{method} {params}"));
+    // By what the agent sent: the same call again is the same operation,
+    // whatever Agent Screen added to it.
+    let operation = operation.unwrap_or_else(|| {
+        let mut sent = p.0.clone();
+        sent.remove(super::agent::AIMED_POPUP);
+        format!("{method} {}", Value::Object(sent))
+    });
     let reason = format!(
         "{} in {app} once the user's window there no longer has focus",
         verb(method)

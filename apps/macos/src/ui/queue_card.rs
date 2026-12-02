@@ -231,17 +231,24 @@ impl HelpCard {
                     tf!("Step {step} of {n}", "第 {step} / {n} 步")
                 }),
             ),
-            Phase::Waiting { idle } => (
-                t(
-                    "Nothing running. Ends after 30 seconds idle.",
-                    "当前无操作，空闲 30 秒后自动结束。",
-                )
+            Phase::Waiting { idle, limit, popup } => (
+                if popup {
+                    t(
+                        "A pop-up is open for the agent's next step. Ends after 20 seconds.",
+                        "弹出窗口在等 agent 的下一步，20 秒后自动结束。",
+                    )
+                } else {
+                    t(
+                        "Nothing running. Ends after 30 seconds idle.",
+                        "当前无操作，空闲 30 秒后自动结束。",
+                    )
+                }
                 .to_string(),
                 Some(tf!(
                     "Idle {} / {}",
                     "空闲 {} / {}",
                     clock(idle),
-                    clock(IDLE_SECONDS)
+                    clock(limit)
                 )),
             ),
             Phase::Asking { .. } => unreachable!(),
@@ -446,8 +453,10 @@ pub enum Phase {
     Asking { can_approve: bool },
     /// A step runs, or is about to: the `step`th, from 1.
     Running { step: usize },
-    /// Granted with nothing to run, for `idle` seconds.
-    Waiting { idle: u64 },
+    /// Granted with nothing to run, for `idle` seconds, of the `limit`
+    /// after which it ends. `popup`: held for a pop-up a real click opened
+    /// (ADR 0028), which ends at its cap rather than the idle time.
+    Waiting { idle: u64, limit: u64, popup: bool },
 }
 
 /// What the queue's card and the Input Bar show.
@@ -610,8 +619,17 @@ pub fn queue_view(core: &Core, display: Option<DisplayId>) -> QueueView {
         let done = items.iter().filter(|i| i.step == Step::Done).count();
         Phase::Running { step: done + 1 }
     } else {
-        Phase::Waiting {
-            idle: input.idle_seconds().unwrap_or(0),
+        match input.popup_hold_seconds() {
+            Some(held) => Phase::Waiting {
+                idle: held,
+                limit: agent_screen_model::popup_hold::POPUP_HOLD_CAP_MS / 1000,
+                popup: true,
+            },
+            None => Phase::Waiting {
+                idle: input.idle_seconds().unwrap_or(0),
+                limit: IDLE_SECONDS,
+                popup: false,
+            },
         }
     };
     let (agent, agents) = match phase {

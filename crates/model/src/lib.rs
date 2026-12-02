@@ -33,6 +33,7 @@ pub mod new_window;
 pub mod numbers;
 pub mod open_menu;
 pub mod placement;
+pub mod popup_hold;
 pub mod presence;
 pub mod real_click;
 pub mod real_drag;

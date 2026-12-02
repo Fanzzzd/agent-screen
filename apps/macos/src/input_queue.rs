@@ -5,6 +5,7 @@
 use crate::model::{DisplayId, Displays, Owner as DisplayOwner, Rect, WindowTarget};
 use agent_screen_model::front_hold;
 use agent_screen_model::input_queue::{EnqueueError, GrantEnd, Owner, Queue, RequestId, Status};
+use agent_screen_model::popup_hold::{self, Transient};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -51,6 +52,12 @@ pub struct InputQueue {
     fronts: BTreeMap<RequestId, Front>,
     /// Why the executor could not carry a loan out.
     failures: BTreeMap<RequestId, String>,
+    /// The pop-up each real click opened, and whether it holds the grant
+    /// open (ADR 0028), for the click's reply.
+    opened: BTreeMap<RequestId, (Transient, bool)>,
+    /// The pop-up the open grant was last held for, until the grant's end
+    /// has read it (`take_held`).
+    held: Option<HeldPopup>,
     /// Per session's display, the last click refused because what was
     /// under its point changed, and how many times in a row.
     changed: BTreeMap<Owner, (String, u32)>,
@@ -145,6 +152,10 @@ pub struct Drag {
     pub to: (f64, f64),
     /// CGEventFlags bits.
     pub flags: u64,
+    /// The pop-up the agent's screenshot showed at `from`, when the drag
+    /// is aimed at one: the loan presses only while it is still there
+    /// (`open_menu::press_reaches`, #348).
+    pub aim: Option<u32>,
 }
 
 /// An item of an Electron app's menu bar, chosen with a real click on the
@@ -189,6 +200,10 @@ pub struct Click {
     pub element: Option<Box<agent_screen_model::real_click::Identity>>,
     /// When the agent first asked, by the queue's clock.
     pub asked_ms: u64,
+    /// The pop-up the agent's screenshot showed at `at`, when the click is
+    /// aimed at one: the loan presses only while it is still there
+    /// (`open_menu::press_reaches`, #348).
+    pub aim: Option<u32>,
 }
 
 impl Plan {
@@ -220,6 +235,20 @@ impl MenuItem {
     }
 }
 
+/// A pop-up a grant was held for (ADR 0028), for what the grant's end
+/// teaches about its app (`popup_hold::learned_from_hold`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldPopup {
+    /// The real click that opened it.
+    pub request: RequestId,
+    /// Its app.
+    pub pid: i32,
+    pub window: u32,
+    /// The session acted on the display since: that input may have closed
+    /// the pop-up, as a choice in a menu does.
+    pub acted: bool,
+}
+
 impl Default for InputQueue {
     fn default() -> Self {
         Self {
@@ -230,6 +259,8 @@ impl Default for InputQueue {
             plans: BTreeMap::new(),
             fronts: BTreeMap::new(),
             failures: BTreeMap::new(),
+            opened: BTreeMap::new(),
+            held: None,
             changed: BTreeMap::new(),
             loan_ok: Arc::default(),
             ran: Vec::new(),
@@ -688,6 +719,11 @@ impl InputQueue {
         }
         let now = self.now();
         let id = self.queue.start(now)?;
+        // In a held grant this is its session's next input, and may close
+        // the pop-up.
+        if let Some(held) = self.held.as_mut() {
+            held.acted = true;
+        }
         let plan = self.plans.get(&id).cloned();
         self.follow_grant();
         if let (Some(plan), Some(request)) = (&plan, self.queue.request(id)) {
@@ -696,21 +732,27 @@ impl InputQueue {
         if plan.is_none() {
             // Not reachable: a request without a plan is never attached.
             self.queue.fail(id);
-            self.queue.finish(id, now);
+            self.queue.finish_unsent(id, now);
         }
         self.tick();
         plan.map(|plan| (id, plan))
     }
 
     /// The executor let go of everything the loan held. `failure` says why
-    /// it could not carry the loan out, if it couldn't.
-    pub fn finish_loan(&mut self, id: RequestId, failure: Option<String>) {
+    /// it could not carry the loan out, if it couldn't, and `sent` whether
+    /// it sent anything: a loan refused before its press sent nothing, and
+    /// leaves a pop-up hold it ran under on (`Queue::finish_unsent`).
+    pub fn finish_loan(&mut self, id: RequestId, failure: Option<String>, sent: bool) {
         if let Some(why) = failure {
             self.queue.fail(id);
             self.failures.insert(id, why);
         }
         let now = self.now();
-        self.queue.finish(id, now);
+        if sent {
+            self.queue.finish(id, now);
+        } else {
+            self.queue.finish_unsent(id, now);
+        }
         if self
             .queue
             .request(id)
@@ -720,6 +762,78 @@ impl InputQueue {
             self.queue.forget(id);
         }
         self.tick();
+    }
+
+    /// The running real click `id` opened `popup` of app `pid`: in a grant
+    /// the Autonomy Mode opened, the grant is held open for it once the
+    /// loan is over (`popup_hold::after_click`, ADR 0028). Call it before
+    /// `finish_loan`. Whether the grant is held.
+    pub fn popup_opened(&mut self, id: RequestId, pid: i32, popup: Transient) -> bool {
+        let now = self.now();
+        let held = self
+            .queue
+            .grant()
+            .map(|grant| grant.opened)
+            .is_some_and(|by| match popup_hold::after_click(Some(&popup), by, now) {
+                popup_hold::After::Hold { until } => self.queue.hold_popup(id, popup.window, until),
+                popup_hold::After::Restore => false,
+            });
+        self.opened.insert(id, (popup, held));
+        if held {
+            self.held = Some(HeldPopup {
+                request: id,
+                pid,
+                window: popup.window,
+                acted: false,
+            });
+        }
+        held
+    }
+
+    /// The session sent an input to the display whose pop-up real click
+    /// `request` opened: from now on the pop-up may have closed by it.
+    pub fn popup_acted(&mut self, request: RequestId) {
+        if let Some(held) = self.held.as_mut().filter(|held| held.request == request) {
+            held.acted = true;
+        }
+    }
+
+    /// The pop-up the grant was held for, once: read as the grant ends,
+    /// before the user's front app is put back.
+    pub fn take_held(&mut self) -> Option<HeldPopup> {
+        self.held.take()
+    }
+
+    /// The pop-up real click `id` opened, and whether it held the grant.
+    pub fn popup_of(&self, id: RequestId) -> Option<(Transient, bool)> {
+        self.opened.get(&id).copied()
+    }
+
+    /// The hold real click `request` began is over: its pop-up closed
+    /// (`Queue::release_popup`). Whether it was still on.
+    pub fn release_popup(&mut self, request: RequestId) -> bool {
+        let now = self.now();
+        let released = self.queue.release_popup(request, now);
+        self.tick();
+        released
+    }
+
+    /// The session's next input on the display whose pop-up real click
+    /// `request` opened is over, one that took no loan, and sent
+    /// something or nothing (`sent`): the pop-up may have closed by it,
+    /// and the hold ends or goes on by what it sent
+    /// (`Queue::next_input`). Whether the hold ended.
+    pub fn next_input(&mut self, request: RequestId, sent: bool) -> bool {
+        self.popup_acted(request);
+        let input = if sent {
+            popup_hold::Input::Sent
+        } else {
+            popup_hold::Input::Nothing
+        };
+        let now = self.now();
+        let ended = self.queue.next_input(request, input, now);
+        self.tick();
+        ended
     }
 
     /// A grant that ended and waits for the executor's cleanup, once no
@@ -732,6 +846,8 @@ impl InputQueue {
 
     pub fn ended(&mut self, end: GrantEnd) {
         self.queue.acknowledge_end(end.id);
+        // The next grant starts with no pop-up of the last one's.
+        self.held = None;
         self.tick();
     }
 
@@ -777,6 +893,15 @@ impl InputQueue {
             .collect();
         for (id, request_owner) in pending {
             self.queue.withdraw(id, &request_owner, self.now());
+        }
+        // Done with a pop-up it held the front for, too.
+        if let Some(request) = self
+            .queue
+            .popup_hold()
+            .filter(|hold| hold.owner.same_session(owner))
+            .map(|hold| hold.request)
+        {
+            self.queue.release_popup(request, self.now());
         }
         self.queue.done(owner, self.now());
         self.forget_terminal(|request_owner| request_owner.same_session(owner));
@@ -872,6 +997,7 @@ impl InputQueue {
         });
         self.failures
             .retain(|id, _| requests.request(*id).is_some());
+        self.opened.retain(|id, _| requests.request(*id).is_some());
         self.changed
             .retain(|owner, _| requests.owner(owner.display) == Some(owner));
         self.walls.retain(|id, _| requests.request(*id).is_some());
@@ -1043,6 +1169,14 @@ impl InputQueue {
             .map(|idle| self.now().saturating_sub(idle) / 1000)
     }
 
+    /// How long the grant has been held for a pop-up a real click opened,
+    /// which ends it at `POPUP_HOLD_CAP_MS` (ADR 0028). None with no hold.
+    pub fn popup_hold_seconds(&self) -> Option<u64> {
+        let hold = self.queue.popup_hold()?;
+        let since = hold.until_ms.saturating_sub(popup_hold::POPUP_HOLD_CAP_MS);
+        Some(self.now().saturating_sub(since) / 1000)
+    }
+
     /// Only this owner's requests cross the agent protocol. Other agents'
     /// identities, reasons and operation tokens stay in the user's UI.
     pub fn status(&self, owner: &Owner, request_id: Option<RequestId>, paused: bool) -> Value {
@@ -1114,9 +1248,14 @@ impl InputQueue {
                 None => "user",
             }),
             "elapsedSeconds": self.elapsed_seconds(),
+            "popupHold": self.queue.popup_hold().map(|hold| json!({
+                "windowId": hold.window,
+                "displayId": hold.owner.display,
+                "secondsLeft": seconds(hold.until_ms.saturating_sub(self.now())),
+            })),
             "waiting": self.queue.waiting().count(),
             "requests": requests,
-            "note": "Only completed means the action ran: with the user's pointer, or for waiting_for_app through the background route once the user's window of that app no longer had focus. waiting_for_app waits for that, for up to 10 minutes from its ask, and keeps its result for wait. approved means allowed and waiting its turn; a request made with input_queue's request action is then answered: retry the drag or click with real_input while the approval lasts. elapsedSeconds at the top is how long the current approval has lasted, null with none; a request's elapsedSeconds runs from your ask to its end, or to now. timing gives when it was asked, allowed, started and ended, in milliseconds since 1970: approvalMs is the user's time, turnMs the wait for its turn, runMs the run with the user's pointer. In Auto or YOLO, waitingOn of a queued request says what keeps the mode from running it: userActive, composing, secureInput, systemPrompt or locked from the last look at the user's hands; observerUnavailable, armedHoldUnavailable or inputBusy while Agent Screen can't open a grant yet, and it looks again by itself; pending before the first look; detached when no call waits on it, so nothing runs it until you call input_queue wait or retry the same action.",
+            "note": "Only completed means the action ran: with the user's pointer, or for waiting_for_app through the background route once the user's window of that app no longer had focus. waiting_for_app waits for that, for up to 10 minutes from its ask, and keeps its result for wait. approved means allowed and waiting its turn; a request made with input_queue's request action is then answered: retry the drag or click with real_input while the approval lasts. elapsedSeconds at the top is how long the current approval has lasted, null with none; popupHold names the pop-up a real_input click opened while Agent Screen keeps its app in front for it, until the next input on that display, null with none; a request's elapsedSeconds runs from your ask to its end, or to now. timing gives when it was asked, allowed, started and ended, in milliseconds since 1970: approvalMs is the user's time, turnMs the wait for its turn, runMs the run with the user's pointer. In Auto or YOLO, waitingOn of a queued request says what keeps the mode from running it: userActive, composing, secureInput, systemPrompt or locked from the last look at the user's hands; observerUnavailable, armedHoldUnavailable or inputBusy while Agent Screen can't open a grant yet, and it looks again by itself; pending before the first look; detached when no call waits on it, so nothing runs it until you call input_queue wait or retry the same action.",
         })
     }
 }
@@ -1281,7 +1420,176 @@ mod tests {
             from: (x, 100.0),
             to: (x + 50.0, 200.0),
             flags: 0,
+            aim: None,
         })
+    }
+
+    /// A grant Auto opened, with one loan of display 1's session running.
+    fn loan_in_auto() -> (InputQueue, Owner, RequestId) {
+        let mut input = InputQueue::default();
+        input.register(1, &display_owner(1));
+        let owner = input.owner(1, 1).unwrap();
+        let click = input
+            .submit(owner.clone(), "a".into(), "Click".into(), Some(drag(10.0)))
+            .unwrap();
+        assert!(input.open_by_mode(agent_screen_model::autonomy::Mode::Auto));
+        assert_eq!(input.start_loan().map(|(id, _)| id), Some(click));
+        (input, owner, click)
+    }
+
+    const CARD: Transient = Transient {
+        window: 77,
+        bounds: Rect::new(300.0, 150.0, 240.0, 180.0),
+    };
+
+    #[test]
+    fn a_pop_up_a_real_click_opened_holds_the_modes_grant_past_the_clicks_reply() {
+        let (mut input, owner, click) = loan_in_auto();
+        assert!(input.popup_opened(click, 7, CARD));
+        input.finish_loan(click, None, true);
+        assert_eq!(input.popup_of(click), Some((CARD, true)));
+        // The click's call read its result and declared the session done:
+        // the grant stays, for the agent's next action in the pop-up.
+        input.loan_done(&owner, click);
+        assert!(input.queue.grant().is_some());
+        assert!(input.ending().is_none());
+        let status = input.status(&owner, None, false);
+        assert_eq!(status["popupHold"]["windowId"], 77);
+        assert_eq!(status["popupHold"]["displayId"], 1);
+        // The Input Bar counts the hold toward its cap, not the idle time.
+        assert_eq!(input.popup_hold_seconds(), Some(0));
+        // The next input ran, or the pop-up closed.
+        assert!(input.release_popup(click));
+        assert!(input.queue.grant().is_none());
+        assert!(input.ending().is_some_and(|end| end.restore));
+        assert!(input.status(&owner, None, false)["popupHold"].is_null());
+        assert_eq!(input.popup_hold_seconds(), None);
+    }
+
+    #[test]
+    fn input_queue_done_ends_the_hold() {
+        let (mut input, owner, click) = loan_in_auto();
+        assert!(input.popup_opened(click, 7, CARD));
+        input.finish_loan(click, None, true);
+        input.loan_done(&owner, click);
+        input.done(&owner);
+        assert!(input.queue.grant().is_none());
+        assert!(input.ending().is_some_and(|end| end.restore));
+    }
+
+    #[test]
+    fn a_pop_up_in_a_grant_the_user_opened_is_named_and_not_held() {
+        let mut input = InputQueue::default();
+        input.register(1, &display_owner(1));
+        let owner = input.owner(1, 1).unwrap();
+        let click = input
+            .submit(owner, "a".into(), "Click".into(), Some(drag(10.0)))
+            .unwrap();
+        assert!(input.approve(input.queue.approval()));
+        assert_eq!(input.start_loan().map(|(id, _)| id), Some(click));
+        assert!(!input.popup_opened(click, 7, CARD));
+        input.finish_loan(click, None, true);
+        assert_eq!(input.popup_of(click), Some((CARD, false)));
+        assert!(input.queue.popup_hold().is_none());
+        // Nothing held, nothing for the grant's end to learn from.
+        assert_eq!(input.take_held(), None);
+    }
+
+    #[test]
+    fn the_grants_end_reads_the_held_pop_up_and_whether_the_session_acted() {
+        // The cap, the user's touch or the closed pop-up ended the hold:
+        // the session sent nothing since.
+        let (mut input, owner, click) = loan_in_auto();
+        assert!(input.popup_opened(click, 7, CARD));
+        input.finish_loan(click, None, true);
+        input.loan_done(&owner, click);
+        assert!(input.release_popup(click));
+        let held = input.take_held().unwrap();
+        assert_eq!((held.pid, held.window, held.acted), (7, 77, false));
+        // Read once.
+        assert_eq!(input.take_held(), None);
+
+        // The session's next input ran: it may have closed the pop-up.
+        let (mut input, owner, click) = loan_in_auto();
+        assert!(input.popup_opened(click, 7, CARD));
+        input.finish_loan(click, None, true);
+        input.loan_done(&owner, click);
+        // Another hold's input marks nothing, and ends nothing.
+        assert!(!input.next_input(click + 1, true));
+        assert!(!input.held.unwrap().acted);
+        assert!(input.queue.popup_hold().is_some());
+        assert!(input.next_input(click, true));
+        assert!(input.queue.grant().is_none());
+        assert!(input.take_held().unwrap().acted);
+
+        // Its next real click, in the same grant, too.
+        let (mut input, owner, click) = loan_in_auto();
+        assert!(input.popup_opened(click, 7, CARD));
+        input.finish_loan(click, None, true);
+        let more = input
+            .submit(owner, "b".into(), "Click".into(), Some(drag(20.0)))
+            .unwrap();
+        assert_eq!(input.start_loan().map(|(id, _)| id), Some(more));
+        assert!(input.take_held().unwrap().acted);
+    }
+
+    #[test]
+    fn a_next_input_that_sent_nothing_leaves_the_hold_on() {
+        // A background click, refused before its press: the hold stays for
+        // the click the agent sends instead.
+        let (mut input, owner, click) = loan_in_auto();
+        assert!(input.popup_opened(click, 7, CARD));
+        input.finish_loan(click, None, true);
+        input.loan_done(&owner, click);
+        assert!(!input.next_input(click, false));
+        assert!(input.queue.grant().is_some());
+        assert_eq!(
+            input.status(&owner, None, false)["popupHold"]["windowId"],
+            77
+        );
+        // It may still have closed the pop-up: nothing is learned from it.
+        assert!(input.held.unwrap().acted);
+        assert!(input.next_input(click, true));
+        assert!(input.queue.grant().is_none());
+        assert!(input.ending().is_some_and(|end| end.restore));
+
+        // A real click, refused by the loan before its press, as when what
+        // is under the point changed: the same.
+        let (mut input, owner, click) = loan_in_auto();
+        assert!(input.popup_opened(click, 7, CARD));
+        input.finish_loan(click, None, true);
+        let more = input
+            .submit(owner.clone(), "b".into(), "Click".into(), Some(drag(20.0)))
+            .unwrap();
+        assert_eq!(input.start_loan().map(|(id, _)| id), Some(more));
+        input.finish_loan(more, Some("the content changed".into()), false);
+        input.loan_done(&owner, more);
+        assert!(input.queue.grant().is_some());
+        assert_eq!(
+            input.queue.popup_hold().map(|hold| hold.request),
+            Some(click)
+        );
+        assert!(input.ending().is_none());
+        // One that ran, and opened no pop-up of its own, ends the grant.
+        let again = input
+            .submit(owner, "c".into(), "Click".into(), Some(drag(30.0)))
+            .unwrap();
+        assert_eq!(input.start_loan().map(|(id, _)| id), Some(again));
+        input.finish_loan(again, None, true);
+        assert!(input.queue.grant().is_none());
+        assert!(input.ending().is_some_and(|end| end.restore));
+    }
+
+    #[test]
+    fn a_grants_end_forgets_the_pop_up_it_was_held_for() {
+        let (mut input, owner, click) = loan_in_auto();
+        assert!(input.popup_opened(click, 7, CARD));
+        input.finish_loan(click, None, true);
+        input.loan_done(&owner, click);
+        assert!(input.release_popup(click));
+        let end = input.ending().unwrap();
+        input.ended(end);
+        assert_eq!(input.take_held(), None);
     }
 
     #[test]
@@ -1325,7 +1633,7 @@ mod tests {
         assert!(input.ran().is_empty());
         assert!(input.approve(input.queue.approval()));
         assert_eq!(input.start_loan().map(|(id, _)| id), Some(a));
-        input.finish_loan(a, None);
+        input.finish_loan(a, None, true);
         // The agent read its result: the request goes, its step stays.
         input.loan_done(&first, a);
         assert!(input.queue.request(a).is_none());
@@ -1336,7 +1644,7 @@ mod tests {
             .map(|(id, d, p)| (*id, *d, p.clone()))
             .collect();
         assert_eq!(ran, vec![(a, 1, drag(10.0)), (b, 2, drag(20.0))]);
-        input.finish_loan(b, None);
+        input.finish_loan(b, None, true);
         input.revoke();
         assert!(input.queue.grant().is_none());
         assert!(input.ran().is_empty());
@@ -1358,7 +1666,7 @@ mod tests {
         assert!(asked["elapsedSeconds"].as_f64().is_some());
         assert!(input.approve(input.queue.approval()));
         assert_eq!(input.start_loan().map(|(id, _)| id), Some(id));
-        input.finish_loan(id, None);
+        input.finish_loan(id, None, true);
         let state = input.status(&owner, Some(id), false);
         let r = &state["requests"][0];
         assert_eq!(r["state"], "completed");

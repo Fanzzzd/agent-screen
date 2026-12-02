@@ -16,12 +16,106 @@
 //! still fading: AppKit has not ended the menu's session yet. So the
 //! agent's next click or key waits until a menu its last input closed
 //! is gone, 400 ms at most.
+//!
+//! Some apps draw their own pop-ups: a chat app's profile card and its
+//! "more" menu are borderless windows of the app at a document's level,
+//! not AppKit menus, and close when the app leaves the front (#348, ADR
+//! 0028). Such a pop-up is told by its shape, a window over a larger
+//! window of its own app. A click aimed at one that the agent's last
+//! screenshot showed, and that has closed since, is refused the same way.
+//! Only that click: a status bubble or a tooltip has the same shape and
+//! leaves by itself, and must not stop a key or a click elsewhere.
 
-/// A pop-up menu window on the display, as WindowServer lists it.
+use crate::model::Rect;
+use crate::viewer_press::LIST_SHARE;
+
+/// The level of a pop-up menu window (kCGPopUpMenuWindowLevel).
+pub const MENU_LAYER: i64 = 101;
+
+/// The levels of document windows, floating panels and modal panels: where
+/// an app puts a pop-up it draws itself. Above them are the menu bar, the
+/// Dock and tooltips.
+pub const PANEL_LAYERS: std::ops::RangeInclusive<i64> = 0..=8;
+
+/// A pop-up an app draws itself is at least this wide and tall, in points:
+/// smaller windows are badges and resize handles.
+pub const POPUP_MIN_SIDE: f64 = 40.0;
+
+/// An on-screen window, as WindowServer lists it, in global points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Listed {
+    pub window: u32,
+    pub pid: i32,
+    pub layer: i64,
+    pub alpha: f64,
+    pub bounds: Rect,
+}
+
+/// What makes a window a pop-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// At the pop-up menu level: an AppKit menu, a web page's select.
+    Menu,
+    /// Drawn by the app: a window over a larger window of its own app.
+    Transient,
+}
+
+/// A pop-up window on the display: a menu, or one the app draws itself.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Menu {
     pub window: u32,
     pub alpha: f64,
+    pub kind: Kind,
+    /// In global points.
+    pub bounds: Rect,
+}
+
+impl Menu {
+    /// `window` as a pop-up, given the windows behind it (`under`, front
+    /// to back), or None for any other window: one at the menu level, or
+    /// one that lies over a window of its own app and covers at most
+    /// `LIST_SHARE` of it, as a list does over the window it belongs to
+    /// (`viewer_press::front_for_press`). A second document window is
+    /// about the size of the first, and an invisible window is a panel the
+    /// app keeps around, ordered in with alpha 0.
+    pub fn of(window: &Listed, under: &[Listed]) -> Option<Menu> {
+        let area = |r: &Rect| r.width * r.height;
+        let kind = if window.layer == MENU_LAYER {
+            Kind::Menu
+        } else if PANEL_LAYERS.contains(&window.layer)
+            && window.alpha > 0.0
+            && window.bounds.width >= POPUP_MIN_SIDE
+            && window.bounds.height >= POPUP_MIN_SIDE
+            && under.iter().any(|u| {
+                u.pid == window.pid
+                    && PANEL_LAYERS.contains(&u.layer)
+                    && u.alpha > 0.0
+                    && u.bounds.intersects(&window.bounds)
+                    && area(&window.bounds) <= LIST_SHARE * area(&u.bounds)
+            })
+        {
+            Kind::Transient
+        } else {
+            return None;
+        };
+        Some(Menu {
+            window: window.window,
+            alpha: window.alpha,
+            kind,
+            bounds: window.bounds,
+        })
+    }
+}
+
+/// The pop-ups among the on-screen windows `listed`, front to back, that
+/// touch `display`.
+pub fn popups(listed: &[Listed], display: Rect) -> Vec<Menu> {
+    listed
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.bounds.intersects(&display))
+        .filter_map(|(i, w)| Menu::of(w, &listed[i + 1..]))
+        .collect()
 }
 
 /// How long, after an input, a menu that was open at the agent's last
@@ -42,11 +136,12 @@ pub fn is_open(menu: &Menu) -> bool {
     menu.alpha >= 0.99
 }
 
-/// The open menus among `listed`.
+/// The open menus among `listed`: those at the menu level. A pop-up an app
+/// drew itself is judged by `click_may_go` only.
 pub fn open(listed: &[Menu]) -> Vec<u32> {
     listed
         .iter()
-        .filter(|m| is_open(m))
+        .filter(|m| m.kind == Kind::Menu && is_open(m))
         .map(|m| m.window)
         .collect()
 }
@@ -77,7 +172,7 @@ pub fn closed_by(seen: &[u32], after: &[u32]) -> Vec<u32> {
 pub fn closing(closed: &[u32], listed: &[Menu]) -> bool {
     listed
         .iter()
-        .any(|m| closed.contains(&m.window) && !is_open(m))
+        .any(|m| m.kind == Kind::Menu && closed.contains(&m.window) && !is_open(m))
 }
 
 /// Whether the agent's input may go out: no menu was open at its last
@@ -86,6 +181,72 @@ pub fn closing(closed: &[u32], listed: &[Menu]) -> bool {
 pub fn input_may_go(seen: &[u32], listed: &[Menu]) -> bool {
     seen.is_empty() || open(listed).iter().any(|w| seen.contains(w))
 }
+
+/// The pop-up a click is aimed at: the window the agent's last screenshot
+/// showed at the click's point, when that is a pop-up its app drew itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Aim {
+    pub window: u32,
+    /// As the screenshot showed it.
+    pub alpha: f64,
+}
+
+/// The front-most visible window at `at` among `listed`, front to back, and
+/// the windows behind it.
+fn front_at(listed: &[Listed], at: (f64, f64)) -> Option<(&Listed, &[Listed])> {
+    let index = listed
+        .iter()
+        .position(|w| w.alpha > 0.0 && w.bounds.contains(at))?;
+    Some((&listed[index], &listed[index + 1..]))
+}
+
+/// What a click at `at`, global points, is aimed at, when that is a pop-up
+/// its app drew itself: the front-most visible window at the point in what
+/// the agent's last screenshot showed (`shown`, the windows a press can
+/// reach, front to back). None for any other window there, and for a
+/// pop-up behind one: a sheet or a document that covers a pop-up is what
+/// the agent saw and clicks, whatever becomes of the pop-up under it.
+pub fn aimed_popup(shown: &[Listed], at: (f64, f64)) -> Option<Aim> {
+    let (front, under) = front_at(shown, at)?;
+    let popup = Menu::of(front, under)?;
+    (popup.kind == Kind::Transient).then_some(Aim {
+        window: popup.window,
+        alpha: popup.alpha,
+    })
+}
+
+/// Whether a click at `at` still reaches the pop-up it is aimed at, in
+/// the windows a press can reach now (`now`, front to back): the front-most
+/// visible window at the point is that pop-up, no fainter than it was
+/// shown. Told by the window alone, not by its shape again: a pop-up whose
+/// larger window moved or shrank is still the pop-up. Otherwise it closed,
+/// moved off the point, as a panel the app reuses for the next card, is
+/// fading out, or another window covers it.
+pub fn aim_holds(aim: &Aim, at: (f64, f64), now: &[Listed]) -> bool {
+    front_at(now, at)
+        .is_some_and(|(front, _)| front.window == aim.window && front.alpha >= aim.alpha * 0.99)
+}
+
+/// Whether a click at `at`, global points, may go out: it is not aimed at a
+/// pop-up the agent's last screenshot showed (`aimed_popup`) that is no
+/// longer at the point (`aim_holds`), where it would land on the window
+/// under it.
+pub fn click_may_go(shown: &[Listed], at: (f64, f64), now: &[Listed]) -> bool {
+    aimed_popup(shown, at).is_none_or(|aim| aim_holds(&aim, at, now))
+}
+
+/// Whether a press aimed at pop-up `aim` may go out, as it is about to:
+/// the window it hits (`hit`, the window that takes the press and the
+/// app's window hosting it) is that pop-up. Checked after every wait
+/// before the press, so one that closed meanwhile gets nothing, and
+/// neither does the window under it.
+pub fn press_reaches(aim: u32, hit: Option<(u32, u32)>) -> bool {
+    hit.is_some_and(|(target, host)| target == aim || host == aim)
+}
+
+/// Why a loan with the user's pointer pressed nothing: its click or drag
+/// was aimed at a pop-up that is no longer at its point (`press_reaches`).
+pub const AIM_GONE: &str = "the pop-up it was aimed at is no longer at its point";
 
 /// Whether text the agent typed went to an open menu rather than a field:
 /// a menu was open before the keys and still is. Type-ahead in a menu
@@ -99,7 +260,233 @@ mod tests {
     use super::*;
 
     fn menu(window: u32, alpha: f64) -> Menu {
-        Menu { window, alpha }
+        Menu {
+            window,
+            alpha,
+            kind: Kind::Menu,
+            bounds: Rect::new(2900.0, 300.0, 200.0, 300.0),
+        }
+    }
+
+    const DISPLAY: Rect = Rect::new(2000.0, 0.0, 1280.0, 800.0);
+
+    fn window(window: u32, pid: i32, layer: i64, bounds: Rect) -> Listed {
+        Listed {
+            window,
+            pid,
+            layer,
+            alpha: 1.0,
+            bounds,
+        }
+    }
+
+    fn main() -> Listed {
+        window(1, 7, 0, Rect::new(2100.0, 100.0, 800.0, 600.0))
+    }
+
+    /// A chat app's profile card over its main window.
+    fn card(id: u32) -> Listed {
+        window(id, 7, 0, Rect::new(2300.0, 150.0, 240.0, 180.0))
+    }
+
+    #[test]
+    fn a_window_at_the_menu_level_is_a_menu() {
+        let select = window(3, 7, MENU_LAYER, Rect::new(2900.0, 300.0, 200.0, 300.0));
+        assert_eq!(Menu::of(&select, &[]).map(|m| m.kind), Some(Kind::Menu));
+        // A tooltip and the Dock are above the panels and no menu.
+        let tip = window(4, 7, 200, Rect::new(2300.0, 150.0, 120.0, 40.0));
+        assert_eq!(Menu::of(&tip, &[main()]), None);
+    }
+
+    #[test]
+    fn a_window_over_a_larger_window_of_its_app_is_a_pop_up() {
+        let got = Menu::of(&card(2), &[main()]).unwrap();
+        assert_eq!(got.kind, Kind::Transient);
+        assert_eq!(got.bounds, card(2).bounds);
+        // A floating panel too.
+        let floating = Listed {
+            layer: 3,
+            ..card(2)
+        };
+        assert_eq!(
+            Menu::of(&floating, &[main()]).map(|m| m.kind),
+            Some(Kind::Transient)
+        );
+    }
+
+    #[test]
+    fn other_windows_are_no_pop_up() {
+        // Nothing of its app under it.
+        assert_eq!(Menu::of(&card(2), &[]), None);
+        assert_eq!(Menu::of(&main(), &[]), None);
+        // Over another app's window.
+        let theirs = Listed { pid: 9, ..main() };
+        assert_eq!(Menu::of(&card(2), &[theirs]), None);
+        // Beside its app's window, not over it.
+        let beside = window(2, 7, 0, Rect::new(3000.0, 100.0, 240.0, 180.0));
+        assert_eq!(Menu::of(&beside, &[main()]), None);
+        // A second document window, about the size of the first.
+        let second = window(8, 7, 0, Rect::new(2150.0, 120.0, 780.0, 590.0));
+        assert_eq!(Menu::of(&second, &[main()]), None);
+        // A badge.
+        let badge = window(9, 7, 0, Rect::new(2300.0, 150.0, 24.0, 24.0));
+        assert_eq!(Menu::of(&badge, &[main()]), None);
+        // The window under it is in front of it in the list: a pop-up lies
+        // over its window.
+        assert_eq!(popups(&[main(), card(2)], DISPLAY), vec![]);
+    }
+
+    #[test]
+    fn pop_ups_are_listed_for_the_display_they_touch() {
+        let select = window(3, 7, MENU_LAYER, Rect::new(2900.0, 300.0, 200.0, 300.0));
+        let got = popups(&[select, card(2), main()], DISPLAY);
+        assert_eq!(
+            got.iter().map(|m| (m.window, m.kind)).collect::<Vec<_>>(),
+            vec![(3, Kind::Menu), (2, Kind::Transient)]
+        );
+        // On another display.
+        let away = Rect::new(0.0, 0.0, 1512.0, 982.0);
+        assert_eq!(popups(&[select, card(2), main()], away), vec![]);
+        // Ordered in but invisible, as a panel an app keeps around.
+        let clear = Listed {
+            alpha: 0.0,
+            ..card(2)
+        };
+        assert_eq!(popups(&[clear, main()], DISPLAY), vec![]);
+    }
+
+    #[test]
+    fn a_pop_up_the_app_drew_is_no_open_menu() {
+        // A key, or a click elsewhere, is not held up by one that left.
+        let listed = popups(&[card(2), main()], DISPLAY);
+        assert_eq!(open(&listed), Vec::<u32>::new());
+        assert_eq!(after_input(&[], &listed, false), Some(vec![]));
+        assert!(!closing(
+            &[2],
+            &[Menu {
+                alpha: 0.5,
+                ..listed[0]
+            }]
+        ));
+    }
+
+    #[test]
+    fn a_click_aimed_at_a_pop_up_that_closed_is_refused() {
+        let seen = [card(2), main()];
+        let inside = (2400.0, 200.0);
+        let beside = (2700.0, 500.0);
+        assert_eq!(
+            aimed_popup(&seen, inside),
+            Some(Aim {
+                window: 2,
+                alpha: 1.0
+            })
+        );
+        // Still open: the click goes out.
+        assert!(click_may_go(&seen, inside, &[card(2), main()]));
+        // Closed since the screenshot: the click would land on the window
+        // under it.
+        assert!(!click_may_go(&seen, inside, &[main()]));
+        // A click elsewhere in the window goes out either way.
+        assert_eq!(aimed_popup(&seen, beside), None);
+        assert!(click_may_go(&seen, beside, &[main()]));
+        // Nothing was shown.
+        assert!(click_may_go(&[], inside, &[]));
+    }
+
+    #[test]
+    fn a_pop_up_that_moved_or_fades_is_gone_for_the_click() {
+        let seen = [card(2), main()];
+        let inside = (2400.0, 200.0);
+        // The app reuses the panel for another card, elsewhere.
+        let moved = window(2, 7, 0, Rect::new(2600.0, 400.0, 240.0, 180.0));
+        assert!(!click_may_go(&seen, inside, &[moved, main()]));
+        // Fading out.
+        let fading = Listed {
+            alpha: 0.4,
+            ..card(2)
+        };
+        assert!(!click_may_go(&seen, inside, &[fading, main()]));
+        // Translucent by design, shown and still so.
+        let glass = Listed {
+            alpha: 0.9,
+            ..card(2)
+        };
+        assert!(click_may_go(&[glass, main()], inside, &[glass, main()]));
+    }
+
+    #[test]
+    fn the_front_most_pop_up_at_the_point_is_the_one_aimed_at() {
+        // A menu the card opened, over the card.
+        let more = window(5, 7, 0, Rect::new(2380.0, 180.0, 180.0, 90.0));
+        let seen = [more, card(2), main()];
+        let on_menu = (2400.0, 200.0);
+        assert_eq!(aimed_popup(&seen, on_menu).map(|a| a.window), Some(5));
+        // The menu closed and the card stayed: a click on an item would
+        // press the card.
+        assert!(!click_may_go(&seen, on_menu, &[card(2), main()]));
+        // A click on the card beside the menu goes out.
+        assert!(click_may_go(&seen, (2320.0, 300.0), &[card(2), main()]));
+    }
+
+    #[test]
+    fn a_window_over_the_pop_up_is_what_the_click_is_aimed_at() {
+        // A second document of the app covers the card in the screenshot:
+        // the agent saw the document there, not the card.
+        let document = window(8, 7, 0, Rect::new(2150.0, 120.0, 780.0, 590.0));
+        let seen = [document, card(2), main()];
+        let inside = (2400.0, 200.0);
+        assert_eq!(aimed_popup(&seen, inside), None);
+        // The hidden card closes: the click on the document still goes out.
+        assert!(click_may_go(&seen, inside, &[document, main()]));
+        // Another app's window over it, the same.
+        let theirs = window(9, 9, 0, Rect::new(2200.0, 100.0, 500.0, 400.0));
+        let seen = [theirs, card(2), main()];
+        assert_eq!(aimed_popup(&seen, inside), None);
+        assert!(click_may_go(&seen, inside, &[theirs, main()]));
+        // A window ordered in but invisible covers nothing.
+        let clear = Listed {
+            alpha: 0.0,
+            ..document
+        };
+        assert_eq!(
+            aimed_popup(&[clear, card(2), main()], inside).map(|a| a.window),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn a_pop_up_still_there_holds_whatever_its_larger_window_does() {
+        let seen = [card(2), main()];
+        let inside = (2400.0, 200.0);
+        // The app's main window moved away under the card, shrank, or went:
+        // the card is still what is at the point.
+        let moved = window(1, 7, 0, Rect::new(3000.0, 100.0, 800.0, 600.0));
+        assert!(click_may_go(&seen, inside, &[card(2), moved]));
+        let shrunk = window(1, 7, 0, Rect::new(2300.0, 150.0, 250.0, 190.0));
+        assert!(click_may_go(&seen, inside, &[card(2), shrunk]));
+        assert!(click_may_go(&seen, inside, &[card(2)]));
+    }
+
+    #[test]
+    fn a_window_that_came_over_the_pop_up_takes_the_click_from_it() {
+        let seen = [card(2), main()];
+        let inside = (2400.0, 200.0);
+        // A sheet opened over the card since the screenshot: the press
+        // would go to the sheet.
+        let sheet = window(6, 7, 0, Rect::new(2250.0, 120.0, 400.0, 300.0));
+        assert!(!click_may_go(&seen, inside, &[sheet, card(2), main()]));
+    }
+
+    #[test]
+    fn a_press_goes_out_only_onto_the_pop_up_it_is_aimed_at() {
+        // The pop-up takes the press itself.
+        assert!(press_reaches(2, Some((2, 2))));
+        // A view another process draws in it.
+        assert!(press_reaches(2, Some((30, 2))));
+        // It closed: the window under it is there, or nothing.
+        assert!(!press_reaches(2, Some((1, 1))));
+        assert!(!press_reaches(2, None));
     }
 
     #[test]
