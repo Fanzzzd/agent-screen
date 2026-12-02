@@ -1,0 +1,553 @@
+//! Viewer Passthrough (ADR 0029): while the user's pointer is over the
+//! Viewer's picture of a display they may operate, the real pointer is on
+//! that Agent Display at the matching point, and their input is native HID.
+//!
+//! One state holds it. `drawn`, the cursor the Viewer draws, is the only
+//! source of position: every display point is mapped from it, and every
+//! leave warps the system cursor back to it. Each step returns its effects
+//! as data, so the macOS side only interprets them.
+//!
+//! All points and rectangles are in global screen points with the origin
+//! at the top left of the main display and y growing down, the space of
+//! event locations and cursor warps. `picture` is where the Viewer shows
+//! the display on the user's screen; `display` is the Agent Display's
+//! bounds.
+
+use crate::model::{DisplayId, Rect};
+
+/// A point in global screen points.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Point {
+    pub const fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+}
+
+/// Where the picture sits on the user's screen and where the display it
+/// shows sits, read at the time of each step: the Viewer may move or
+/// resize while Passthrough is on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Geometry {
+    pub picture: Rect,
+    pub display: Rect,
+}
+
+/// How far inside the display's bounds a display point stays, so the
+/// pointer never lands on another display's edge.
+pub const DISPLAY_INSET: f64 = 1.0;
+
+/// How far outside the picture a leave puts the system cursor, so the
+/// next move doesn't enter again at once.
+pub const EXIT_OUTSET: f64 = 1.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum State {
+    Off,
+    On { display: DisplayId, drawn: Point },
+}
+
+/// The display under the picture, as far as Passthrough cares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holder {
+    /// An Agent Session uses it and the user has not taken it over.
+    /// Entering starts the Takeover.
+    Live,
+    /// The user has taken it over.
+    Takeover,
+    /// The user made it from Peek; no Agent Session has it.
+    Manual,
+    /// A Review Display.
+    Review,
+    /// The user may not operate it now: a sheet covers the picture, or
+    /// the display is ending.
+    Blocked,
+}
+
+impl Holder {
+    pub fn operable(self) -> bool {
+        !matches!(self, Holder::Blocked)
+    }
+}
+
+/// What the macOS side knows when the pointer moves onto the picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Conditions {
+    pub display: DisplayId,
+    pub holder: Holder,
+    pub input_grant: bool,
+    pub keyboard_borrow: bool,
+    pub button_held: bool,
+    pub screen_locked: bool,
+}
+
+/// Why the pointer stayed the user's on their own screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    AlreadyOn,
+    NotOnPicture,
+    NotOperable,
+    InputGrant,
+    KeyboardBorrow,
+    ButtonHeld,
+    ScreenLocked,
+}
+
+/// Why Passthrough ends. Every reason takes the same exit path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leave {
+    /// `drawn` left the picture with no button held.
+    Exited,
+    DisplayEnded,
+    /// The display under the picture became Blocked.
+    NotOperable,
+    ViewerCollapsed,
+    /// The Viewer switched to another display.
+    ViewerSwitched,
+    InputGrant,
+    KeyboardBorrow,
+    ScreenLocked,
+}
+
+/// One instruction for the macOS side, applied in the order given.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Effect {
+    /// `CGAssociateMouseAndMouseCursorPosition(false)`: HID motion moves
+    /// no cursor by itself; the event tap moves it.
+    Disassociate,
+    HideSystemCursor,
+    /// The Takeover of a live display starts on entering.
+    StartTakeover(DisplayId),
+    /// The location the tapped event carries on to the app.
+    SetEventLocation(Point),
+    /// Warp the hidden system cursor.
+    WarpTo(Point),
+    /// The Viewer draws the system cursor image at this point.
+    DrawCursor(Point),
+    /// The Viewer stops drawing its cursor.
+    ClearDrawnCursor,
+    Reassociate,
+    ShowSystemCursor,
+}
+
+/// Whether `p` is on the picture. Its edges count, so a drag clamped to
+/// them stays on.
+pub fn on_picture(p: Point, picture: Rect) -> bool {
+    p.x >= picture.x && p.x <= picture.max_x() && p.y >= picture.y && p.y <= picture.max_y()
+}
+
+/// The display point for `drawn`: the picture-to-display ratio on each
+/// axis, clamped `DISPLAY_INSET` inside the display.
+pub fn map(drawn: Point, g: &Geometry) -> Point {
+    let rx = g.display.width / g.picture.width;
+    let ry = g.display.height / g.picture.height;
+    let x = g.display.x + (drawn.x - g.picture.x) * rx;
+    let y = g.display.y + (drawn.y - g.picture.y) * ry;
+    clamp_into(Point::new(x, y), g.display, DISPLAY_INSET)
+}
+
+/// Where a leave puts the system cursor: `drawn`, clamped to the band
+/// `EXIT_OUTSET` around the picture. A forced end leaves `drawn` as it
+/// is; an exit lands on the edge it crossed, however far a fast move
+/// carried `drawn` past it.
+pub fn warp_back(drawn: Point, picture: Rect) -> Point {
+    clamp_into(drawn, picture, -EXIT_OUTSET)
+}
+
+/// `p` clamped into `r` shrunk by `inset` on every side (grown, for a
+/// negative inset). A side too short for the inset clamps to its middle.
+fn clamp_into(p: Point, r: Rect, inset: f64) -> Point {
+    let clamp = |v: f64, lo: f64, hi: f64| {
+        if hi < lo {
+            (lo + hi) / 2.0
+        } else {
+            v.clamp(lo, hi)
+        }
+    };
+    Point::new(
+        clamp(p.x, r.x + inset, r.max_x() - inset),
+        clamp(p.y, r.y + inset, r.max_y() - inset),
+    )
+}
+
+impl State {
+    pub fn is_on(&self) -> bool {
+        matches!(self, State::On { .. })
+    }
+
+    /// The display Passthrough is on, for the cursor guard to skip.
+    pub fn display(&self) -> Option<DisplayId> {
+        match self {
+            State::On { display, .. } => Some(*display),
+            State::Off => None,
+        }
+    }
+
+    /// The pointer at `pointer` moved onto the picture.
+    pub fn enter(
+        &mut self,
+        pointer: Point,
+        g: &Geometry,
+        c: &Conditions,
+    ) -> Result<Vec<Effect>, Refusal> {
+        if self.is_on() {
+            return Err(Refusal::AlreadyOn);
+        }
+        if !on_picture(pointer, g.picture) {
+            return Err(Refusal::NotOnPicture);
+        }
+        if !c.holder.operable() {
+            return Err(Refusal::NotOperable);
+        }
+        if c.input_grant {
+            return Err(Refusal::InputGrant);
+        }
+        if c.keyboard_borrow {
+            return Err(Refusal::KeyboardBorrow);
+        }
+        if c.button_held {
+            return Err(Refusal::ButtonHeld);
+        }
+        if c.screen_locked {
+            return Err(Refusal::ScreenLocked);
+        }
+        *self = State::On {
+            display: c.display,
+            drawn: pointer,
+        };
+        // The drawn cursor appears where the system cursor is before that
+        // hides, and the system cursor hides before it warps away.
+        let at = map(pointer, g);
+        let mut effects = vec![Effect::Disassociate];
+        if c.holder == Holder::Live {
+            effects.push(Effect::StartTakeover(c.display));
+        }
+        effects.extend([
+            Effect::DrawCursor(pointer),
+            Effect::HideSystemCursor,
+            Effect::SetEventLocation(at),
+            Effect::WarpTo(at),
+        ]);
+        Ok(effects)
+    }
+
+    /// A mouse event moved the pointer by `delta`, the event's own delta,
+    /// which already carries the user's speed and acceleration.
+    /// `button_held` is whether any button is down after the event. With
+    /// a button held `drawn` stays on the picture; without one, leaving
+    /// the picture ends Passthrough. Off, it does nothing.
+    pub fn motion(&mut self, delta: Point, button_held: bool, g: &Geometry) -> Vec<Effect> {
+        let State::On { drawn, .. } = self else {
+            return Vec::new();
+        };
+        let mut next = Point::new(drawn.x + delta.x, drawn.y + delta.y);
+        if button_held {
+            next = clamp_into(next, g.picture, 0.0);
+        }
+        *drawn = next;
+        if on_picture(next, g.picture) {
+            follow(next, g).to_vec()
+        } else {
+            self.end(Leave::Exited, g)
+        }
+    }
+
+    /// A button came up. A drag clamped to the picture's edge stays on
+    /// until the next move carries `drawn` off it.
+    pub fn release(&mut self, g: &Geometry) -> Vec<Effect> {
+        self.motion(Point::default(), false, g)
+    }
+
+    /// The one exit path: an exit and every forced end. Off, it does
+    /// nothing.
+    pub fn end(&mut self, _why: Leave, g: &Geometry) -> Vec<Effect> {
+        let State::On { drawn, .. } = *self else {
+            return Vec::new();
+        };
+        *self = State::Off;
+        // The system cursor shows only once it is back, and the drawn one
+        // goes only after it shows.
+        vec![
+            Effect::WarpTo(warp_back(drawn, g.picture)),
+            Effect::Reassociate,
+            Effect::ShowSystemCursor,
+            Effect::ClearDrawnCursor,
+        ]
+    }
+}
+
+fn follow(drawn: Point, g: &Geometry) -> [Effect; 3] {
+    let at = map(drawn, g);
+    [
+        Effect::SetEventLocation(at),
+        Effect::WarpTo(at),
+        Effect::DrawCursor(drawn),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DISPLAY: Rect = Rect::new(3000.0, 0.0, 1600.0, 1000.0);
+
+    /// The picture at `scale` of the display, at (100, 200) on the user's
+    /// screen.
+    fn geometry(scale: f64) -> Geometry {
+        Geometry {
+            picture: Rect::new(100.0, 200.0, 1600.0 * scale, 1000.0 * scale),
+            display: DISPLAY,
+        }
+    }
+
+    fn ok(holder: Holder) -> Conditions {
+        Conditions {
+            display: 7,
+            holder,
+            input_grant: false,
+            keyboard_borrow: false,
+            button_held: false,
+            screen_locked: false,
+        }
+    }
+
+    fn on_at(p: Point, g: &Geometry) -> State {
+        let mut s = State::Off;
+        s.enter(p, g, &ok(Holder::Takeover)).unwrap();
+        s
+    }
+
+    fn drawn(s: &State) -> Point {
+        match s {
+            State::On { drawn, .. } => *drawn,
+            State::Off => panic!("off"),
+        }
+    }
+
+    fn warp(effects: &[Effect]) -> Point {
+        effects
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Effect::WarpTo(p) => Some(*p),
+                _ => None,
+            })
+            .expect("a warp")
+    }
+
+    fn close(a: Point, b: Point) -> bool {
+        (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9
+    }
+
+    #[test]
+    fn drawn_is_the_only_source_of_position() {
+        let g = geometry(0.5);
+        let mut s = on_at(Point::new(300.0, 400.0), &g);
+        for d in [(3.0, -2.0), (-7.5, 4.25), (12.0, 0.0)] {
+            let effects = s.motion(Point::new(d.0, d.1), false, &g);
+            let at = map(drawn(&s), &g);
+            assert_eq!(
+                effects,
+                vec![
+                    Effect::SetEventLocation(at),
+                    Effect::WarpTo(at),
+                    Effect::DrawCursor(drawn(&s)),
+                ]
+            );
+        }
+        let last = drawn(&s);
+        assert_eq!(warp(&s.end(Leave::ScreenLocked, &g)), last);
+    }
+
+    #[test]
+    fn enters_only_when_every_condition_holds() {
+        let g = geometry(0.5);
+        let p = Point::new(300.0, 400.0);
+        let refused = |c: Conditions, at: Point| {
+            let mut s = State::Off;
+            let r = s.enter(at, &g, &c).unwrap_err();
+            assert_eq!(s, State::Off);
+            r
+        };
+        assert_eq!(
+            refused(ok(Holder::Live), Point::new(99.0, 400.0)),
+            Refusal::NotOnPicture
+        );
+        assert_eq!(refused(ok(Holder::Blocked), p), Refusal::NotOperable);
+        let with = |f: fn(&mut Conditions)| {
+            let mut c = ok(Holder::Live);
+            f(&mut c);
+            c
+        };
+        assert_eq!(
+            refused(with(|c| c.input_grant = true), p),
+            Refusal::InputGrant
+        );
+        assert_eq!(
+            refused(with(|c| c.keyboard_borrow = true), p),
+            Refusal::KeyboardBorrow
+        );
+        assert_eq!(
+            refused(with(|c| c.button_held = true), p),
+            Refusal::ButtonHeld
+        );
+        assert_eq!(
+            refused(with(|c| c.screen_locked = true), p),
+            Refusal::ScreenLocked
+        );
+        for holder in [
+            Holder::Live,
+            Holder::Takeover,
+            Holder::Manual,
+            Holder::Review,
+        ] {
+            let mut s = State::Off;
+            s.enter(p, &g, &ok(holder)).unwrap();
+            assert_eq!(
+                s,
+                State::On {
+                    display: 7,
+                    drawn: p
+                }
+            );
+            assert_eq!(s.enter(p, &g, &ok(holder)), Err(Refusal::AlreadyOn));
+        }
+    }
+
+    #[test]
+    fn entering_a_live_display_starts_the_takeover() {
+        let g = geometry(0.5);
+        let p = Point::new(300.0, 400.0);
+        let at = map(p, &g);
+        let mut s = State::Off;
+        assert_eq!(
+            s.enter(p, &g, &ok(Holder::Live)).unwrap(),
+            vec![
+                Effect::Disassociate,
+                Effect::StartTakeover(7),
+                Effect::DrawCursor(p),
+                Effect::HideSystemCursor,
+                Effect::SetEventLocation(at),
+                Effect::WarpTo(at),
+            ]
+        );
+        for holder in [Holder::Takeover, Holder::Manual, Holder::Review] {
+            let mut s = State::Off;
+            let effects = s.enter(p, &g, &ok(holder)).unwrap();
+            assert!(!effects.contains(&Effect::StartTakeover(7)), "{holder:?}");
+        }
+    }
+
+    #[test]
+    fn speed_is_the_same_at_every_picture_scale() {
+        for scale in [0.25, 0.5, 1.0] {
+            let g = geometry(scale);
+            let ratio = 1.0 / scale;
+            let start = Point::new(100.0 + 400.0 * scale, 200.0 + 300.0 * scale);
+            let mut s = on_at(start, &g);
+            let before = map(start, &g);
+            let delta = Point::new(9.0, -4.0);
+            s.motion(delta, false, &g);
+            let after = drawn(&s);
+            assert!(close(after, Point::new(start.x + 9.0, start.y - 4.0)));
+            let moved = map(after, &g);
+            assert!(close(
+                Point::new(moved.x - before.x, moved.y - before.y),
+                Point::new(delta.x * ratio, delta.y * ratio)
+            ));
+        }
+    }
+
+    #[test]
+    fn display_point_stays_one_point_inside_the_display() {
+        let g = geometry(0.5);
+        let p = &g.picture;
+        assert_eq!(map(Point::new(p.x, p.y), &g), Point::new(3001.0, 1.0));
+        assert_eq!(
+            map(Point::new(p.max_x(), p.max_y()), &g),
+            Point::new(4599.0, 999.0)
+        );
+        assert_eq!(
+            map(Point::new(p.x + 400.0, p.y + 250.0), &g),
+            Point::new(3800.0, 500.0)
+        );
+    }
+
+    #[test]
+    fn leaving_the_picture_warps_back_to_the_edge_it_crossed() {
+        let g = geometry(0.5);
+        // Picture is x 100..900, y 200..700.
+        let mut s = on_at(Point::new(890.0, 400.0), &g);
+        let effects = s.motion(Point::new(60.0, 5.0), false, &g);
+        assert_eq!(s, State::Off);
+        assert_eq!(warp(&effects), Point::new(901.0, 405.0));
+
+        let mut s = on_at(Point::new(105.0, 210.0), &g);
+        let effects = s.motion(Point::new(-0.5, -40.0), false, &g);
+        assert_eq!(warp(&effects), Point::new(104.5, 199.0));
+
+        // Just past the edge: no jump at all.
+        let mut s = on_at(Point::new(899.0, 400.0), &g);
+        let effects = s.motion(Point::new(1.5, 0.0), false, &g);
+        assert_eq!(warp(&effects), Point::new(900.5, 400.0));
+        assert!(!on_picture(warp(&effects), g.picture));
+    }
+
+    #[test]
+    fn a_held_button_keeps_the_pointer_on_the_picture_until_release() {
+        let g = geometry(0.5);
+        let mut s = on_at(Point::new(890.0, 400.0), &g);
+        let effects = s.motion(Point::new(60.0, 0.0), true, &g);
+        assert!(s.is_on());
+        assert_eq!(drawn(&s), Point::new(900.0, 400.0));
+        assert_eq!(warp(&effects), map(Point::new(900.0, 400.0), &g));
+        assert!(s.release(&g).iter().all(|e| *e != Effect::Reassociate));
+        assert!(s.is_on(), "release on the edge stays on");
+        let effects = s.motion(Point::new(3.0, 0.0), false, &g);
+        assert_eq!(s, State::Off);
+        assert_eq!(warp(&effects), Point::new(901.0, 400.0));
+    }
+
+    #[test]
+    fn every_forced_end_takes_the_one_exit_path() {
+        let g = geometry(0.5);
+        let p = Point::new(321.5, 456.25);
+        for why in [
+            Leave::DisplayEnded,
+            Leave::NotOperable,
+            Leave::ViewerCollapsed,
+            Leave::ViewerSwitched,
+            Leave::InputGrant,
+            Leave::KeyboardBorrow,
+            Leave::ScreenLocked,
+        ] {
+            let mut s = on_at(p, &g);
+            assert_eq!(
+                s.end(why, &g),
+                vec![
+                    Effect::WarpTo(p),
+                    Effect::Reassociate,
+                    Effect::ShowSystemCursor,
+                    Effect::ClearDrawnCursor,
+                ],
+                "{why:?}"
+            );
+            assert_eq!(s, State::Off);
+        }
+    }
+
+    #[test]
+    fn off_does_nothing() {
+        let g = geometry(0.5);
+        let mut s = State::Off;
+        assert!(s.motion(Point::new(5.0, 5.0), false, &g).is_empty());
+        assert!(s.release(&g).is_empty());
+        assert!(s.end(Leave::ScreenLocked, &g).is_empty());
+        assert_eq!(s.display(), None);
+        assert_eq!(on_at(Point::new(300.0, 400.0), &g).display(), Some(7));
+    }
+}
