@@ -1,6 +1,9 @@
 //! Viewer Passthrough (ADR 0029): while the user's pointer is over the
 //! Viewer's picture of a display they may operate, the real pointer is on
 //! that Agent Display at the matching point, and their input is native HID.
+//! A display the user already operates takes the pointer on hover; a live
+//! agent display takes it only at the user's first press or scroll, which
+//! starts the Takeover, so an agent at work never sees the user's pointer.
 //!
 //! One state holds it. `drawn`, the cursor the Viewer draws, is the only
 //! source of position: every display point is mapped from it, and every
@@ -55,7 +58,8 @@ pub enum State {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Holder {
     /// An Agent Session uses it and the user has not taken it over.
-    /// Entering starts the Takeover.
+    /// Hover leaves the pointer on the user's screen; the first press or
+    /// scroll enters and starts the Takeover.
     Live,
     /// The user has taken it over.
     Takeover,
@@ -85,12 +89,22 @@ pub struct Conditions {
     pub screen_locked: bool,
 }
 
+/// The user's input that enters a live display: a press or a scroll on
+/// its picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Input {
+    Press,
+    Scroll,
+}
+
 /// Why the pointer stayed the user's on their own screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     AlreadyOn,
     NotOnPicture,
     NotOperable,
+    /// Hover over a live agent display: only a press or a scroll enters.
+    LiveAwaitsInput,
     InputGrant,
     KeyboardBorrow,
     ButtonHeld,
@@ -120,7 +134,7 @@ pub enum Effect {
     /// no cursor by itself; the event tap moves it.
     Disassociate,
     HideSystemCursor,
-    /// The Takeover of a live display starts on entering.
+    /// The Takeover of a live display starts when a press or scroll enters.
     StartTakeover(DisplayId),
     /// The location the tapped event carries on to the app.
     SetEventLocation(Point),
@@ -130,6 +144,10 @@ pub enum Effect {
     DrawCursor(Point),
     /// The Viewer stops drawing its cursor.
     ClearDrawnCursor,
+    /// Post the press or scroll that entered at this display point, at the
+    /// HID level as the user's own input. The Viewer swallowed the
+    /// original on the user's screen.
+    Deliver(Input, Point),
     Reassociate,
     ShowSystemCursor,
 }
@@ -187,13 +205,41 @@ impl State {
         }
     }
 
-    /// The pointer at `pointer` moved onto the picture.
+    /// The pointer at `pointer` moved onto the picture. A live agent
+    /// display refuses: hover is not input, and the user's pointer stays
+    /// off a display an agent works on.
     pub fn enter(
         &mut self,
         pointer: Point,
         g: &Geometry,
         c: &Conditions,
     ) -> Result<Vec<Effect>, Refusal> {
+        self.admit(pointer, g, c)?;
+        if c.holder == Holder::Live {
+            return Err(Refusal::LiveAwaitsInput);
+        }
+        Ok(self.turn_on(pointer, g, c))
+    }
+
+    /// The user pressed or scrolled at `pointer` on the picture while
+    /// Passthrough was off: on a live display, after hover refused. It
+    /// enters, starts the Takeover of a live display, and delivers the
+    /// input at the display point. `c.button_held` is whether a button
+    /// was down before this press.
+    pub fn input(
+        &mut self,
+        input: Input,
+        pointer: Point,
+        g: &Geometry,
+        c: &Conditions,
+    ) -> Result<Vec<Effect>, Refusal> {
+        self.admit(pointer, g, c)?;
+        let mut effects = self.turn_on(pointer, g, c);
+        effects.push(Effect::Deliver(input, map(pointer, g)));
+        Ok(effects)
+    }
+
+    fn admit(&self, pointer: Point, g: &Geometry, c: &Conditions) -> Result<(), Refusal> {
         if self.is_on() {
             return Err(Refusal::AlreadyOn);
         }
@@ -215,6 +261,10 @@ impl State {
         if c.screen_locked {
             return Err(Refusal::ScreenLocked);
         }
+        Ok(())
+    }
+
+    fn turn_on(&mut self, pointer: Point, g: &Geometry, c: &Conditions) -> Vec<Effect> {
         *self = State::On {
             display: c.display,
             drawn: pointer,
@@ -232,7 +282,7 @@ impl State {
             Effect::SetEventLocation(at),
             Effect::WarpTo(at),
         ]);
-        Ok(effects)
+        effects
     }
 
     /// A mouse event moved the pointer by `delta`, the event's own delta,
@@ -399,12 +449,7 @@ mod tests {
             refused(with(|c| c.screen_locked = true), p),
             Refusal::ScreenLocked
         );
-        for holder in [
-            Holder::Live,
-            Holder::Takeover,
-            Holder::Manual,
-            Holder::Review,
-        ] {
+        for holder in [Holder::Takeover, Holder::Manual, Holder::Review] {
             let mut s = State::Off;
             s.enter(p, &g, &ok(holder)).unwrap();
             assert_eq!(
@@ -419,27 +464,87 @@ mod tests {
     }
 
     #[test]
-    fn entering_a_live_display_starts_the_takeover() {
+    fn hover_over_a_live_display_enters_nothing() {
+        let g = geometry(0.5);
+        let mut s = State::Off;
+        assert_eq!(
+            s.enter(Point::new(300.0, 400.0), &g, &ok(Holder::Live)),
+            Err(Refusal::LiveAwaitsInput)
+        );
+        assert_eq!(s, State::Off);
+        assert!(s.motion(Point::new(4.0, 4.0), false, &g).is_empty());
+    }
+
+    #[test]
+    fn hover_over_a_display_the_user_operates_enters() {
         let g = geometry(0.5);
         let p = Point::new(300.0, 400.0);
         let at = map(p, &g);
-        let mut s = State::Off;
-        assert_eq!(
-            s.enter(p, &g, &ok(Holder::Live)).unwrap(),
-            vec![
-                Effect::Disassociate,
-                Effect::StartTakeover(7),
-                Effect::DrawCursor(p),
-                Effect::HideSystemCursor,
-                Effect::SetEventLocation(at),
-                Effect::WarpTo(at),
-            ]
-        );
         for holder in [Holder::Takeover, Holder::Manual, Holder::Review] {
             let mut s = State::Off;
-            let effects = s.enter(p, &g, &ok(holder)).unwrap();
-            assert!(!effects.contains(&Effect::StartTakeover(7)), "{holder:?}");
+            assert_eq!(
+                s.enter(p, &g, &ok(holder)).unwrap(),
+                vec![
+                    Effect::Disassociate,
+                    Effect::DrawCursor(p),
+                    Effect::HideSystemCursor,
+                    Effect::SetEventLocation(at),
+                    Effect::WarpTo(at),
+                ],
+                "{holder:?}"
+            );
+            assert!(s.is_on(), "{holder:?}");
         }
+    }
+
+    #[test]
+    fn a_press_or_scroll_on_a_live_display_starts_the_takeover_and_arrives() {
+        let g = geometry(0.5);
+        let p = Point::new(300.0, 400.0);
+        let at = map(p, &g);
+        for input in [Input::Press, Input::Scroll] {
+            let mut s = State::Off;
+            assert_eq!(
+                s.input(input, p, &g, &ok(Holder::Live)).unwrap(),
+                vec![
+                    Effect::Disassociate,
+                    Effect::StartTakeover(7),
+                    Effect::DrawCursor(p),
+                    Effect::HideSystemCursor,
+                    Effect::SetEventLocation(at),
+                    Effect::WarpTo(at),
+                    Effect::Deliver(input, at),
+                ],
+                "{input:?}"
+            );
+            assert_eq!(
+                s,
+                State::On {
+                    display: 7,
+                    drawn: p
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_press_enters_only_when_every_condition_holds() {
+        let g = geometry(0.5);
+        let p = Point::new(300.0, 400.0);
+        let mut c = ok(Holder::Live);
+        c.input_grant = true;
+        let mut s = State::Off;
+        assert_eq!(s.input(Input::Press, p, &g, &c), Err(Refusal::InputGrant));
+        assert_eq!(
+            s.input(Input::Press, p, &g, &ok(Holder::Blocked)),
+            Err(Refusal::NotOperable)
+        );
+        assert_eq!(s, State::Off);
+        let mut s = on_at(p, &g);
+        assert_eq!(
+            s.input(Input::Press, p, &g, &ok(Holder::Takeover)),
+            Err(Refusal::AlreadyOn)
+        );
     }
 
     #[test]

@@ -8,6 +8,8 @@ The Viewer forwards the user's input to the target process as synthetic events, 
 
 While the user's pointer is over the Viewer's picture of a display they may operate, the real pointer is on that Agent Display at the matching point. The user's clicks, keys, scrolls, drags and input method are native HID input, as on any monitor. This is Viewer Passthrough.
 
+Passing over the picture of a live agent display does not start a Takeover, and the user's real pointer does not sit on a display while an agent works on it: its apps would see hover and real pointer state mid-task. On a display the user already operates (made from Peek, a Review Display, or one in Takeover), Passthrough starts on hover. On a live agent display the Viewer shows the picture until the user's first press or scroll in it; that input starts the Takeover, Passthrough starts at that point, and the press or scroll reaches the app natively at the matching point.
+
 Agents are unchanged. ADR 0001's rule binds Agent Sessions: their input reaches the target process in the background, and ADR 0013 and ADR 0025 stay their only exceptions. The user's own input through the Viewer is not agent input.
 
 The owner decided:
@@ -21,7 +23,7 @@ The owner decided:
 
 One state: `Off`, or `On` with the display and `drawn`, the cursor in user-screen points. `drawn` is the only source of position.
 
-- **Enter.** The pointer moves onto the picture; the display is operable (live, made by the user, taken over, or a Review Display, with no sheet over the picture); no Input Grant runs and no Keyboard Borrow; no button is held; the screen is unlocked. Agent Screen disassociates the system cursor from the mouse (`CGAssociateMouseAndMouseCursorPosition(false)`), draws its own cursor at the pointer, hides the system cursor and warps it to the display point. Entering a live agent display starts the Takeover, as a Viewer press did.
+- **Enter.** The pointer moves onto the picture of a display the user operates (made by the user, taken over, or a Review Display), or the user presses or scrolls on the picture of a live agent display; there is no sheet over the picture; no Input Grant runs and no Keyboard Borrow; no other button is held; the screen is unlocked. Agent Screen disassociates the system cursor from the mouse (`CGAssociateMouseAndMouseCursorPosition(false)`), draws its own cursor at the pointer, hides the system cursor and warps it to the display point. Entering a live agent display starts the Takeover, then posts the press or scroll, which the Viewer swallowed on the user's screen, at the display point at the HID level as the user's own input.
 - **Motion.** In the session tap Agent Screen already installs, each mouse event moves `drawn` by its delta, which carries the user's speed and acceleration. The event's location becomes the display point and the hidden cursor is warped there. The display point is `drawn` mapped by the picture-to-display ratio, clamped 1 pt inside the display.
 - **Leave.** `drawn` leaves the picture with no button held; a held button keeps it on the picture until release. Or a forced end: the display ends or becomes blocked, the Viewer collapses or switches display, an Input Grant or Keyboard Borrow starts, the screen locks. Every leave takes one path: warp the system cursor to `drawn`, clamped 1 pt outside the edge it crossed, reassociate, show it, then stop drawing. A forced end leaves `drawn` where it is. So the pointer is never lost.
 
@@ -30,7 +32,7 @@ The decisions return their effects as data, and the macOS side interprets them: 
 ## Consequences
 
 - Keys, the input method, scrolls, double-clicks and drags need no forwarding. ADR 0014's private presses, its press handshake and list hold, and ADR 0008's routing of the Viewer's keys through its input context go away with the code that does them (`mac/viewer_input.rs`), except the injection agents and debug methods call.
-- A Takeover of a live display now starts when the pointer enters its picture, not at the first press. Its end is unchanged (ADR 0027).
+- A Takeover of a live display still starts with the user's first press or scroll in its picture, never with hover. Its end is unchanged (ADR 0027).
 - The app the user clicks takes the front, which ADR 0001 rules out for agents. It is the user's own click, as on a monitor.
 - The Takeover watch reads idle from the user's own HID input while Passthrough is on, instead of from each forwarded event.
 - If the spike on the e2e instance fails its measures (cursor offset at enter and leave, latency of the drawn cursor, speed ratio at three scales, the exit point after a forced end, display edges with AeroSpace and Universal Control), the fallback is the release-pointer patch, and ADR 0014 stays.
