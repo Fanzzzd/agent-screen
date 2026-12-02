@@ -630,7 +630,11 @@ fn header(
             "icons/chevron-up.svg",
             t("Collapse to Menu Bar", "收起到菜单栏"),
             theme,
-            move |cx| tell(&close_shell, cx, |shell, cx| shell.close_viewer(cx)),
+            move |cx| {
+                tell(&close_shell, cx, |shell, cx| {
+                    shell.close_viewer(crate::ui::shell::By::User, cx)
+                })
+            },
         ))
 }
 

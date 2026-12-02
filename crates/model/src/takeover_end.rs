@@ -16,7 +16,9 @@
 //!
 //! Reopening the Viewer on the display, or any input on it, withdraws a
 //! signal and starts the quiet over; a new one may come later, with a new
-//! id. A wait hears a signal once, and only once the guard has passed.
+//! id. The user's Keep to a Control Request withdraws every signal, and
+//! none stands until they give the display input again. A wait hears a
+//! signal once, and only once the guard has passed.
 
 use crate::model::{DisplayId, Displays};
 use crate::request::Effect;
@@ -129,6 +131,9 @@ pub struct Watch {
     epoch: u64,
     /// The id a wait heard.
     heard: Option<u64>,
+    /// The user answered Keep to the agent's Control Request: no signal
+    /// stands until they give the display input again.
+    kept: bool,
 }
 
 impl Watch {
@@ -146,6 +151,18 @@ impl Watch {
         self.last_input = Some(self.last_input.map_or(at, |t| t.max(at)));
         self.quiet_since = Some(self.quiet_since.map_or(at, |t| t.max(at)));
         self.left = None;
+        self.kept = false;
+        self.epoch += 1;
+    }
+
+    /// The user answered Keep: they keep control on purpose. Every signal
+    /// issued so far is withdrawn, and none stands, the Viewer leaving
+    /// included, until they give the display input again and a fresh
+    /// collapse or quiet follows.
+    pub fn keep(&mut self) {
+        self.kept = true;
+        self.left = None;
+        self.quiet_since = None;
         self.epoch += 1;
     }
 
@@ -182,6 +199,9 @@ impl Watch {
 
     /// The signal that stands now, heard or not.
     pub fn current(&self, now: Instant) -> Option<Current> {
+        if self.kept {
+            return None;
+        }
         let signal = self.left.or_else(|| {
             self.quiet_since
                 .filter(|t| !self.held && now.saturating_duration_since(*t) >= IDLE_DONE)
@@ -599,6 +619,40 @@ mod tests {
         assert!(!d.get(7).unwrap().requests.is_open(Kind::Help));
         let woken = rx.try_recv().unwrap().unwrap();
         assert_eq!(woken.resolution, Resolution::TookOver);
+    }
+
+    #[test]
+    fn keep_withdraws_every_signal_until_fresh_input() {
+        use crate::request::{Answer, ControlAsk};
+        let t = Instant::now();
+        let mut d = displays();
+        d.begin_takeover(7);
+        d.note_takeover_input(7, t);
+        d.note_viewer_left(7, false);
+        let heard = d.take_done_signal(7, t + secs(6)).unwrap();
+        assert_eq!(d.request_control(7, "Done?".into()), ControlAsk::Asked);
+        d.answer(7, Kind::Control, None, Answer::Keep).unwrap();
+        assert!(d.get(7).unwrap().takeover);
+        let later = t + secs(60);
+        assert_eq!(d.done_signal(7, later), None, "Keep withdraws the signal");
+        assert_eq!(
+            d.agent_resume(7, heard.id, later),
+            Err(Refused::NoSignal),
+            "the heard signal can't end the Takeover after Keep"
+        );
+        // Neither the old quiet nor the Viewer leaving again issues one.
+        d.note_viewer_back(7, later);
+        d.note_viewer_left(7, false);
+        assert_eq!(d.done_signal(7, later + IDLE_DONE), None);
+        assert_eq!(d.take_done_signal(7, later + IDLE_DONE), None);
+        // Fresh input on the display, then quiet: a new signal, a new id.
+        let back = later + secs(1);
+        d.note_takeover_input(7, back);
+        assert_eq!(d.done_signal(7, back + secs(1)), None);
+        let fresh = d.done_signal(7, back + IDLE_DONE).unwrap();
+        assert_eq!(fresh.signal, Signal::Idle);
+        assert_ne!(fresh.id, heard.id);
+        assert!(d.agent_resume(7, fresh.id, back + IDLE_DONE).is_ok());
     }
 
     #[test]

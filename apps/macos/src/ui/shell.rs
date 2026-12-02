@@ -1413,8 +1413,8 @@ impl Shell {
             self.viewer_display = None;
             let next = peek::ordered(self.core.read(cx)).first().copied();
             match next {
-                Some(next) if self.viewer_open => self.open_viewer(next, cx),
-                _ => self.close_viewer(cx),
+                Some(next) if self.viewer_open => self.open_viewer(next, By::App, cx),
+                _ => self.close_viewer(By::App, cx),
             }
         }
         if newly_ended {
@@ -3024,7 +3024,7 @@ impl Shell {
     /// notification does.
     pub fn card_open(&mut self, id: DisplayId, cx: &mut Context<Self>) {
         self.hide_peek(cx);
-        self.open_viewer(id, cx);
+        self.open_viewer(id, By::User, cx);
     }
 
     /// Later: put this Help Request off. The orange icon and Peek still
@@ -3519,7 +3519,7 @@ impl Shell {
     pub fn select(&mut self, id: DisplayId, cx: &mut Context<Self>) {
         let from = self.tile_rect(id, cx);
         self.hide_peek(cx);
-        self.open_viewer_from(id, from, cx);
+        self.open_viewer_from(id, from, By::User, cx);
     }
 
     /// The thumbnail of a display in Peek, in Cocoa coordinates.
@@ -3651,7 +3651,7 @@ impl Shell {
                 // Peek stays up and grows a tile; the Viewer opens on the
                 // new display, or switches to it when already open.
                 shell.after(Duration::from_millis(500), cx, move |shell, cx| {
-                    shell.open_viewer(id, cx)
+                    shell.open_viewer(id, By::App, cx)
                 });
             });
         })
@@ -3689,16 +3689,19 @@ impl Shell {
 
     // MARK: Viewer
 
-    pub fn open_viewer(&mut self, id: DisplayId, cx: &mut Context<Self>) {
-        self.open_viewer_from(id, None, cx);
+    pub fn open_viewer(&mut self, id: DisplayId, by: By, cx: &mut Context<Self>) {
+        self.open_viewer_from(id, None, by, cx);
     }
 
     /// Open the Viewer on a display. It grows out of `from`, or out of the
-    /// menu bar icon.
+    /// menu bar icon. Only the user's switch away from a Takeover is a
+    /// Done Signal there; the Viewer coming back withdraws one, whoever
+    /// opens it, since the user may be watching again (ADR 0027).
     pub fn open_viewer_from(
         &mut self,
         id: DisplayId,
         from: Option<NSRect>,
+        by: By,
         cx: &mut Context<Self>,
     ) {
         let Some((viewer, window)) = self.viewer.clone() else {
@@ -3722,8 +3725,9 @@ impl Shell {
         {
             self.streams
                 .update(cx, |s, cx| s.want(old, "viewer", 0, (0, 0), cx));
-            // Switched away from a Takeover: the user may be done there.
-            if self.viewer_open {
+            // The user switched away from a Takeover: they may be done
+            // there.
+            if self.viewer_open && by == By::User {
                 self.core
                     .update(cx, |core, _| core.displays.note_viewer_left(old, true));
             }
@@ -3837,8 +3841,8 @@ impl Shell {
     }
 
     /// Collapse the Viewer. A Takeover stays: only 让 … 继续 hands the
-    /// display back.
-    pub fn close_viewer(&mut self, cx: &mut Context<Self>) {
+    /// display back. The user's collapse is a Done Signal there.
+    pub fn close_viewer(&mut self, by: By, cx: &mut Context<Self>) {
         let Some((viewer, window)) = self.viewer.clone() else {
             return;
         };
@@ -3858,7 +3862,9 @@ impl Shell {
         self.remember_resting(&window);
         self.viewer_open = false;
         // The user may be done with a Takeover there (ADR 0027).
-        if let Some(id) = self.viewer_display {
+        if by == By::User
+            && let Some(id) = self.viewer_display
+        {
             self.core
                 .update(cx, |core, _| core.displays.note_viewer_left(id, false));
         }
@@ -3947,7 +3953,7 @@ impl Shell {
     /// Open the display that asked for help, ready to operate.
     pub fn open_for_help(&mut self, id: DisplayId, cx: &mut Context<Self>) {
         self.hide_peek(cx);
-        self.open_viewer(id, cx);
+        self.open_viewer(id, By::User, cx);
         self.user_input(id, cx);
     }
 
@@ -4202,7 +4208,7 @@ impl Shell {
             // The Viewer's and Peek's Revoke, as a click presses it.
             "access-revoke" => self.revoke_access(id, cx),
             // The Viewer on a display, showing its Window Access line.
-            "access" => self.open_viewer(id, cx),
+            "access" => self.open_viewer(id, By::User, cx),
             "connect" => self.menu(MenuAction::ConnectAgents, cx),
             "wallpaper" => self.choose_wallpaper(cx),
             // The Bug Report Card with a report from no agent, and its
@@ -4252,7 +4258,7 @@ impl Shell {
             "menu" => self.status_menu(cx),
             "display-menu" => self.display_menu(id, None, cx),
             "hide" => self.hide_peek(cx),
-            "collapse" => self.close_viewer(cx),
+            "collapse" => self.close_viewer(By::User, cx),
             "create" => self.create_display(cx),
             // The paused state as a display landing on the user's screen
             // leaves it, in this instance only, with the menu that says so.
@@ -4285,12 +4291,12 @@ impl Shell {
                 let _ = viewer.update(cx, |viewer, _, cx| viewer.answer(id != 0, cx));
             }
             "focus" => self.take_keyboard(),
-            "viewer" => self.open_viewer(id, cx),
+            "viewer" => self.open_viewer(id, By::User, cx),
             // The input method's marked text over the display image, as
             // while the user composes; `debugViewerInput` mark and commit
             // drive the real input method calls.
             "marked" => {
-                self.open_viewer(id, cx);
+                self.open_viewer(id, By::User, cx);
                 if let Some((viewer, _)) = self.viewer.clone() {
                     let _ = viewer.update(cx, |viewer, _, cx| viewer.show_marked("nǐ hǎo", cx));
                 }
@@ -4770,7 +4776,7 @@ impl Shell {
                 .is_ok_and(|v| v.sheet.as_ref().is_some_and(|s| s.display == id))
         });
         if asking {
-            self.open_viewer(id, cx);
+            self.open_viewer(id, By::User, cx);
             self.take_keyboard();
             return;
         }
@@ -4790,7 +4796,7 @@ impl Shell {
             live: display.is_live(),
         };
         // The question appears on the Viewer; Peek stays up.
-        self.open_viewer(id, cx);
+        self.open_viewer(id, By::User, cx);
         let Some((viewer, window)) = self.viewer.clone() else {
             return;
         };
@@ -4854,7 +4860,7 @@ impl Shell {
             // those windows have closed. One left open without a sheet, as
             // after Cancel, stays on the display, which waits for review.
             if !asking.is_empty() {
-                let _ = this.update(cx, |shell, cx| shell.open_viewer(id, cx));
+                let _ = this.update(cx, |shell, cx| shell.open_viewer(id, By::App, cx));
                 let mut calm = 0;
                 loop {
                     cx.background_executor()
@@ -7552,6 +7558,16 @@ open -a AeroSpace";
         })
         .detach();
     }
+}
+
+/// Who moves the Viewer: the user, by a click or a debug script standing
+/// in for one, or the app on its own, as when a display ends or a window
+/// asks to save. Only the user's move away from a Takeover is a Done
+/// Signal (ADR 0027).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    User,
+    App,
 }
 
 #[derive(Debug, PartialEq)]

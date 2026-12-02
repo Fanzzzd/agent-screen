@@ -106,7 +106,7 @@ The Agent Session asking the user for one of their windows, by app or window. Th
 _Avoid_: window permission, borrow
 
 **Control Request**:
-During a Takeover, the Agent Session asking the user to hand its display back, with a reason. The user answers Let … Continue, which ends the Takeover, or Keep Control (保持接手), and the Takeover goes on. They can also explicitly hand control back in the conversation through the Agent Session. A request alone never ends the Takeover (ADR 0004).
+During a Takeover, the Agent Session asking the user to hand its display back, with a reason. The user answers Let … Continue, which ends the Takeover, or Keep Control (保持接手), and the Takeover goes on; Keep Control also withdraws any Done Signal until the user touches the display again (ADR 0027). They can also explicitly hand control back in the conversation through the Agent Session. A request alone never ends the Takeover (ADR 0004).
 _Avoid_: resume request, reclaim
 
 **Window Authorization** (窗口授权):

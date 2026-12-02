@@ -1425,10 +1425,17 @@ async fn handle_one(
             // with a Takeover (ADR 0027). One built earlier doesn't know
             // that answer, and hears only the hand-back.
             let signals = p.flag("doneSignals");
+            // The state as it stands, without waiting: the MCP server's
+            // last look once its agent's time is up.
+            let poll = p.flag("poll");
             let wait = core.update(cx, |c, _| c.displays.wait_for_control(id));
             let mut done = None;
             let woken = match wait {
                 Wait::Now(woken) => woken,
+                Wait::Later(_) if poll => {
+                    let open = core.read_with(cx, |c, _| c.displays.waiting_on(id));
+                    Woken::of(open, Resolution::TimedOut)
+                }
                 Wait::Later(rx) => {
                     let mut rx = rx.fuse();
                     let timer = FutureExt::fuse(

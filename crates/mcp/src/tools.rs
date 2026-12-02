@@ -1162,6 +1162,18 @@ async fn wait_for_control(
 ) -> Result<(Value, Option<Value>), ControlError> {
     let seconds = timeout.unwrap_or(100.0).clamp(1.0, 600.0);
     let deadline = std::time::Instant::now() + Duration::from_secs_f64(seconds);
+    wait_for_control_until(control, display, timeout, deadline).await
+}
+
+/// `wait_for_control` up to `deadline`. Signals withdrawn one after
+/// another never stretch the call past it: once it has passed, the
+/// state as it stands is read without waiting, and answered.
+async fn wait_for_control_until(
+    control: &Control,
+    display: i64,
+    timeout: Option<f64>,
+    deadline: std::time::Instant,
+) -> Result<(Value, Option<Value>), ControlError> {
     // The first wait takes the agent's timeout as given; one after a
     // withdrawn signal, what is left of it.
     let mut left = timeout;
@@ -1199,13 +1211,21 @@ async fn wait_for_control(
             return Ok((out, shot));
         }
         // Withdrawn while we looked: the next wait answers what happened,
-        // the display's end included.
-        left = Some(
-            deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .as_secs_f64()
-                .max(1.0),
-        );
+        // the display's end included, within what is left of the time.
+        let rest = deadline.saturating_duration_since(std::time::Instant::now());
+        if rest.is_zero() {
+            // Time is up: the hand-back, the display's end or the timeout,
+            // as it stands now. An app built before `poll` waits a second
+            // at most, and hears no signal.
+            let reply = control
+                .call(
+                    "waitForControl",
+                    json!({ "displayId": display, "timeoutSeconds": 1, "poll": true }),
+                )
+                .await?;
+            return Ok((describe_wait(&reply), None));
+        }
+        left = Some(rest.as_secs_f64());
     }
 }
 
@@ -3569,7 +3589,11 @@ mod tests {
                 let mut lines = BufReader::new(app_reads).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let request: Value = serde_json::from_str(&line).unwrap();
-                    let method = request["method"].as_str().unwrap().to_string();
+                    let mut method = request["method"].as_str().unwrap().to_string();
+                    // A look without a wait, scripted as `method(poll)`.
+                    if request["params"]["poll"] == true {
+                        method.push_str("(poll)");
+                    }
                     let next = {
                         let mut script = script.lock().unwrap();
                         match script.front() {
@@ -3661,6 +3685,38 @@ mod tests {
         assert_eq!(out["control"], "agent", "{out}");
         assert!(out.get("state").is_none());
         assert!(image.is_none());
+    }
+
+    /// GH#352 review round 2, 5: a signal withdrawn past the deadline
+    /// starts no new wait; the state as it stands is read without one.
+    #[tokio::test]
+    async fn a_signal_withdrawn_past_the_deadline_reads_the_state_once() {
+        let withdrawn = || Ok(json!({ "takeover": true, "signal": null, "signalId": null }));
+        let (control, called) = scripted(vec![
+            ("waitForControl", may_be_done(3)),
+            ("screenshot", shot()),
+            ("doneSignal", withdrawn()),
+            (
+                "waitForControl(poll)",
+                Ok(json!({ "resolution": "timedOut", "outcome": "timedOut" })),
+            ),
+        ]);
+        let deadline = std::time::Instant::now();
+        let (out, image) = wait_for_control_until(&control, 7, Some(20.0), deadline)
+            .await
+            .unwrap();
+        assert_eq!(out["control"], "user", "{out}");
+        assert!(out.get("state").is_none(), "{out}");
+        assert!(image.is_none());
+        assert_eq!(
+            *called.lock().unwrap(),
+            [
+                "waitForControl",
+                "screenshot",
+                "doneSignal",
+                "waitForControl(poll)"
+            ]
+        );
     }
 
     #[tokio::test]

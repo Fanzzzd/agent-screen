@@ -5,8 +5,9 @@
 //! and its signal_id then ends the Takeover and the Resumed card shows.
 //! With the user's input a second before, the resume is refused; with no
 //! signal, it asks the user instead; on a signal the user withdrew by
-//! reopening the Viewer, it is refused as stale. A held press is never
-//! idle. A request_help wait hears the idle signal, and a new Takeover
+//! reopening the Viewer, it is refused as stale. After the user's Keep
+//! to a Control Request, the signal the agent heard can't resume, and
+//! none stands until fresh input. A held press is never idle. A request_help wait hears the idle signal, and a new Takeover
 //! puts the card away. Captures the card under target/e2e. The
 //! card shows on the user's screen for a few seconds; no pointer or keys.
 //!
@@ -210,7 +211,50 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
         format!("{} then {}: {}", first, second, r.text()),
     );
 
-    // 6. A held press is never idle, however long.
+    // 6. The user answers Keep to a Control Request: the signal the agent
+    //    heard can't end the Takeover, and none stands until fresh input.
+    signal("input", 6000)?;
+    signal("viewerClosed", 0)?;
+    let r = client.call("wait_for_control", wait(5))?;
+    check(
+        "the wait hears the signal before Keep",
+        r.get("state") == "user_may_be_done",
+        r.text(),
+    );
+    let heard = r.get("signal_id").clone();
+    client.call(
+        "request_control",
+        json!({ "display_id": display_id, "reason": "Are you done signing in?", "timeout_seconds": 1 }),
+    )?;
+    control.call(
+        "debugShow",
+        json!({ "surface": "card-keep-control", "displayId": display_id }),
+    )?;
+    let r = resume(&heard)?;
+    check(
+        "after Keep, resume on the heard signal asks the user instead",
+        r.get("control") == "user" && r.get("resumed") == false && r.text().contains("no sign"),
+        r.text(),
+    );
+    client.call(
+        "request_control",
+        json!({ "display_id": display_id, "withdraw": true }),
+    )?;
+    let again = signal("viewerClosed", 0)?;
+    check(
+        "after Keep, the Viewer leaving is no signal before fresh input",
+        again["current"].is_null(),
+        again.to_string(),
+    );
+    signal("input", 6000)?;
+    let fresh = signal("viewerClosed", 0)?;
+    check(
+        "fresh input after Keep lets a new signal stand",
+        fresh["current"] == "viewerClosed" && fresh["signalId"] != heard,
+        fresh.to_string(),
+    );
+
+    // 7. A held press is never idle, however long.
     let held = signal("press", 30_000)?;
     check(
         "no Done Signal while a press is held",
@@ -225,7 +269,7 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
     );
     takeover(false)?;
 
-    // 7. request_help's wait hears the idle signal; a new Takeover puts
+    // 8. request_help's wait hears the idle signal; a new Takeover puts
     //    the card away.
     let waiting = client.begin(
         "request_help",
