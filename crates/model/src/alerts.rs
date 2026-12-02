@@ -91,7 +91,8 @@ pub const HOSTS: &[Host] = &[
 ];
 
 /// The host a process is: by its bundle id, which decides over a name that
-/// happens to match, or, with none, by its name. Finder, Keychain Access
+/// happens to match, or by its name when it has none or an Apple id the
+/// list doesn't know. Finder, Keychain Access
 /// and Apple's other apps are ordinary apps an agent may use.
 pub fn host(bundle_id: Option<&str>, process: &str) -> Option<&'static Host> {
     let by_name = || HOSTS.iter().find(|h| h.name == process);
