@@ -16,3 +16,4 @@ pub mod status;
 pub mod stream;
 pub mod theme;
 pub mod viewer;
+pub mod window_picker;

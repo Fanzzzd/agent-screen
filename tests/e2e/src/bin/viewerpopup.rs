@@ -16,7 +16,7 @@ use std::process::ExitCode;
 
 use agent_screen_tests::{
     Control, Rect, check, debug_pid, dropdown_app, hid, instance, json, kill_ours, let_continue,
-    on_screen, open_user_stage, our_binary, out, probe, run, sign_step, sleep_ms, start_test_app,
+    on_screen, open_user_stage, our_binary, out, run, sign_step, sleep_ms, start_test_app,
     stop_test_app, window_titled, windows_of,
 };
 use anyhow::{Context, Result};
@@ -167,11 +167,10 @@ fn test() -> Result<()> {
     // stage, which stands in for the user's screen, and the menu takes it:
     // it never reaches the display. The list is closed, so a press that
     // went through would pick row2 under it. The menu opens at the
-    // pointer unless told where; here the picture's lower left. AppKit
-    // runs the menu's loop meanwhile and the control socket answers only
-    // once it closes, so the menu is asked for from another thread.
+    // pointer unless told where; here the picture's lower left. The Give
+    // menu is a panel one level above AppKit's menus.
     let pid = debug_pid().context("the test app's pid")?;
-    let menu = || windows_of(pid).into_iter().find(|w| w.layer == 101);
+    let menu = || windows_of(pid).into_iter().find(|w| w.layer == 102);
     let rest = (image[0] + 40.0, image[1] + image[3] - 40.0);
     let asked = std::thread::spawn(move || -> Result<()> {
         Control::connect()?.call(
@@ -213,13 +212,12 @@ fn test() -> Result<()> {
         sleep_ms(100);
         left = menu();
     }
-    if let Some(m) = &left {
+    if left.is_some() {
         // Never leave a menu open on the screen.
-        let _ = probe(&[
-            "cancelmenu",
-            &(m.x + 10.0).to_string(),
-            &(m.y + 10.0).to_string(),
-        ]);
+        let _ = control.call(
+            "debugShow",
+            json!({ "surface": "give-close", "displayId": id }),
+        );
     }
     let _ = asked.join();
     sleep_ms(300);

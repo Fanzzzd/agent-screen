@@ -469,12 +469,19 @@ fn debug_viewer(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Value, Control
             f64::from(b.size.height),
         ]
     });
+    // The Give menu: its rows, which match the search, the selection.
+    let give_menu = cx.update(|cx| {
+        crate::ui::shell::current()
+            .and_then(|shell| shell.upgrade())
+            .map(|shell| shell.read(cx).picker_debug(cx))
+    });
     Ok(json!({
         "frame": frame,
         "image": image,
         "display": shown,
         "takeover": state.map(|(takeover, _)| takeover),
         "ended": state.and_then(|(_, ended)| ended),
+        "giveMenu": give_menu,
         // The header's Let the agent continue button, likewise, while a
         // waiting line shows.
         "letContinue": let_continue,

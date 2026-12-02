@@ -1927,6 +1927,20 @@ pub fn install_private_press() {
     }
 }
 
+/// Set while the Viewer's Give menu, a panel of its own, is open.
+static MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// The press that closed the Give menu is still down.
+    static MENU_PRESS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The Give menu opened or closed: presses on the picture close it
+/// meanwhile, and go nowhere.
+pub fn set_menu_open(open: bool) {
+    MENU_OPEN.store(open, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// A mouse event the private press took, for the main thread.
 #[derive(Clone, Copy)]
 struct Taken {
@@ -2141,6 +2155,22 @@ fn private_taken(taken: Taken) {
     let modal = objc2_app_kit::NSApplication::sharedApplication(mtm)
         .modalWindow()
         .is_some();
+    // A press on the picture while the Give menu is open closes the menu
+    // and reaches nothing, as AppKit's menus take the press that closes
+    // them.
+    // Its drags and release go nowhere too, though the menu has closed.
+    let down = private_kind(taken.cg_kind).is_some_and(|k| k.down);
+    if down && MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+        MENU_PRESS.set(true);
+        super::native::send(super::native::Native::PressOutsideMenu);
+        return;
+    }
+    if MENU_PRESS.get() {
+        if is_release(taken.kind) {
+            MENU_PRESS.set(false);
+        }
+        return;
+    }
     let Some((window, ns)) = (!modal).then(|| viewer_event(&taken)).flatten() else {
         if is_release(taken.kind) {
             drop_list_hold();

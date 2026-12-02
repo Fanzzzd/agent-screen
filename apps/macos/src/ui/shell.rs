@@ -13,6 +13,7 @@ use super::setup::{self, Setup};
 use super::spaces_card::{self, SpacesCard};
 use super::stream::Streams;
 use super::viewer::{self, Sheet, Viewer, WindowMenu};
+use super::window_picker::{self, WindowPicker};
 use crate::core::Core;
 use crate::dismissal::{self, Item};
 use crate::i18n::t;
@@ -293,6 +294,17 @@ pub struct Shell {
     peek: Option<(WindowHandle<Peek>, Retained<NSWindow>)>,
     viewer: Option<(WindowHandle<Viewer>, Retained<NSWindow>)>,
     card: Option<(WindowHandle<HelpCard>, Retained<NSWindow>)>,
+    /// The Give menu, a panel with a search field.
+    picker: Option<(WindowHandle<WindowPicker>, Retained<NSWindow>)>,
+    /// Where the open Give menu hangs from: its top-left corner, in Cocoa
+    /// screen points.
+    picker_at: Option<(f64, f64)>,
+    /// The Viewer had the keyboard when the Give menu opened: it gets it
+    /// back when the menu closes on a pick or Escape.
+    picker_from_viewer: bool,
+    /// When the Give menu last closed, and for which display: a click on
+    /// its button that closed it doesn't open it again.
+    picker_closed: Option<(DisplayId, Instant)>,
     /// The display the Help Card shows, whether for a Window or Control
     /// Request, which have no picture, and whether a Help Request's agent
     /// understands Continue, Reply and Give a Window: each sets its height.
@@ -731,6 +743,20 @@ fn open_panels(
     // Never takes the keyboard: its buttons leave the user's app in front.
     native::style_panel(&spaces_ns, native::LEVEL_POP_UP_MENU);
     native::set_keyable(&spaces_ns, false);
+    let picker = {
+        let weak = weak.clone();
+        cx.open_window(panel_options(), move |window, cx| {
+            cx.new(|cx| WindowPicker::new(weak, window, cx))
+        })?
+    };
+    let picker_ns = picker
+        .update(cx, |_, window, _| native::ns_window(window))?
+        .expect("Give menu window");
+    // Above the Help Card, whose Give a Window opens it too. Not at a
+    // menu's level: a press on the Viewer's picture meanwhile closes it
+    // (`viewer_input::set_menu_open`) rather than passing to AppKit.
+    native::style_panel(&picker_ns, native::LEVEL_POP_UP_MENU + 1);
+    native::set_keyable(&picker_ns, true);
     let bar = {
         let (weak, core) = (weak.clone(), core.clone());
         cx.open_window(panel_options(), move |window, cx| {
@@ -766,6 +792,7 @@ fn open_panels(
         shell.report_card = Some((report, report_ns));
         shell.spaces_card = Some((spaces, spaces_ns));
         shell.resumed_card = Some((resumed, resumed_ns));
+        shell.picker = Some((picker, picker_ns));
         shell.bar = Some((bar, bar_ns));
         shell.check_aerospace(cx);
         shell.check_spaces(cx);
@@ -1043,6 +1070,10 @@ impl Shell {
             notices: Notices::default(),
             resumed_card_shown: false,
             spaces_card: None,
+            picker: None,
+            picker_at: None,
+            picker_from_viewer: false,
+            picker_closed: None,
             spaces_card_shown: false,
             spaces_shared: false,
             spaces_wanted: false,
@@ -1199,6 +1230,12 @@ impl Shell {
             Native::UserClicked { x, y } => self.user_clicked((x, y), cx).detach(),
             Native::UpdateReady => self.watch_updates(cx),
             Native::MenuBarClick { display, x } => self.menu_bar(display, x, cx),
+            // A press in the Viewer: it takes the keyboard, as a click there
+            // does.
+            Native::PressOutsideMenu => {
+                self.picker_from_viewer = true;
+                self.close_picker(true, cx);
+            }
             Native::ScreensChanged => {
                 self.sync_glow(cx);
                 self.core.update(cx, |core, cx| {
@@ -3871,6 +3908,7 @@ impl Shell {
     /// Collapse the Viewer. A Takeover stays: only 让 … 继续 hands the
     /// display back. The user's collapse is a Done Signal there.
     pub fn close_viewer(&mut self, by: By, cx: &mut Context<Self>) {
+        self.close_picker(false, cx);
         let Some((viewer, window)) = self.viewer.clone() else {
             return;
         };
@@ -4011,6 +4049,19 @@ impl Shell {
                 _ => return Err(format!("unknown surface {surface}")),
             }
             return Ok(());
+        }
+        // The Give menu's search, typed as the user would.
+        if let Some(query) = surface.strip_prefix("give-search:") {
+            let (picker, _) = self.picker.clone().ok_or("no Give menu")?;
+            return picker
+                .update(cx, |picker, _, cx| {
+                    if picker.display.is_none() {
+                        return Err("the Give menu isn't open: debugShow give first".to_string());
+                    }
+                    picker.search(query, cx);
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?;
         }
         match surface {
             "pretend-screen-off" | "pretend-ax-off" | "pretend-clear" => {
@@ -4314,6 +4365,7 @@ impl Shell {
             }
             "primary" => self.primary(id, cx),
             "give" => self.window_menu(id, WindowMenu::Give, None, cx),
+            "give-close" => self.close_picker(true, cx),
             "take-back" => self.window_menu(id, WindowMenu::TakeBack, None, cx),
             "help" => self.open_for_help(id, cx),
             "answer" => {
@@ -4548,32 +4600,18 @@ impl Shell {
         if core.displays.get(id).is_none() {
             return;
         }
+        let debug_at = self
+            .debug_menu_at
+            .take()
+            .map(|(x, y)| (x, native::primary_height() - y));
+        let (x, y) = at.or(debug_at).unwrap_or_else(|| {
+            let (x, y) = native::mouse_location();
+            (x - 12.0, y - 14.0)
+        });
         let menu = native::Menu::new("");
         match which {
             WindowMenu::Give => {
-                let agent_screens: Vec<Rect> = core
-                    .displays
-                    .list
-                    .iter()
-                    .map(|d| cg::display_bounds(d.id))
-                    .collect();
-                for window in windows::all()
-                    .into_iter()
-                    .filter(|w| !agent_screens.iter().any(|s| s.intersects(&w.bounds)))
-                {
-                    let item = menu.action(
-                        &name(&window.app, &window.title),
-                        MenuAction::HandOver {
-                            display: id,
-                            pid: window.target.pid,
-                            window: window.target.window_id,
-                        },
-                    );
-                    native::set_app_icon(&item, window.target.pid);
-                }
-                if menu.is_empty() {
-                    menu.disabled(t("No Windows on Your Desktop", "你的桌面上没有窗口"));
-                }
+                return self.open_picker(id, (x, y), cx);
             }
             WindowMenu::TakeBack => {
                 for window in windows::on_display(id) {
@@ -4592,15 +4630,148 @@ impl Shell {
                 }
             }
         }
-        let debug_at = self
-            .debug_menu_at
-            .take()
-            .map(|(x, y)| (x, native::primary_height() - y));
-        let (x, y) = at.or(debug_at).unwrap_or_else(|| {
-            let (x, y) = native::mouse_location();
-            (x - 12.0, y - 14.0)
-        });
         menu.pop_up_at(x, y);
+    }
+
+    /// Open the Give menu for display `id`, its top-left corner at `at`
+    /// in Cocoa screen points, with the keyboard: the windows on the
+    /// user's screens at once, then the minimized ones once read.
+    fn open_picker(&mut self, id: DisplayId, at: (f64, f64), cx: &mut Context<Self>) {
+        let Some((picker, window)) = self.picker.clone() else {
+            return;
+        };
+        // The click on the Give button that closed it.
+        if self
+            .picker_closed
+            .take()
+            .is_some_and(|(d, when)| d == id && when.elapsed() < Duration::from_millis(400))
+        {
+            return;
+        }
+        let agent_screens: Vec<Rect> = self
+            .core
+            .read(cx)
+            .displays
+            .list
+            .iter()
+            .map(|d| cg::display_bounds(d.id))
+            .collect();
+        let shown: Vec<window_picker::Row> = windows::all()
+            .into_iter()
+            .filter(|w| !agent_screens.iter().any(|s| s.intersects(&w.bounds)))
+            .map(|w| window_picker::Row {
+                target: w.target,
+                app: w.app,
+                title: w.title,
+                listing: agent_screen_model::give_list::Listing::Shown,
+            })
+            .collect();
+        self.picker_from_viewer = self
+            .viewer
+            .as_ref()
+            .is_some_and(|(_, viewer)| native::is_key(viewer));
+        self.picker_at = Some(at);
+        let height = picker
+            .update(cx, |picker, window, cx| {
+                picker.open(id, shown, true, cx);
+                window.focus(&picker.field.read(cx).focus.clone(), cx);
+                picker.height()
+            })
+            .unwrap_or(120.0);
+        viewer_input::set_menu_open(true);
+        native::set_frame(&window, picker_frame(at, height));
+        native::order_front(&window);
+        native::make_key(&window);
+        cx.spawn(async move |this, cx| {
+            let rows = cx
+                .background_executor()
+                .spawn(async move {
+                    windows::give_list(&agent_screens)
+                        .into_iter()
+                        .map(|(w, listing)| window_picker::Row {
+                            target: w.target,
+                            app: w.app,
+                            title: w.title,
+                            listing,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if let Some((picker, _)) = &shell.picker {
+                    let _ = picker.update(cx, |picker, _, cx| {
+                        if picker.display == Some(id) {
+                            picker.set_rows(rows, cx);
+                        }
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// What the Give menu shows, and its frame in global top-left points,
+    /// for tests.
+    pub fn picker_debug(&self, cx: &App) -> serde_json::Value {
+        let Some((picker, window)) = &self.picker else {
+            return serde_json::Value::Null;
+        };
+        let mut out = picker
+            .read(cx)
+            .map(|p| p.debug())
+            .unwrap_or(serde_json::Value::Null);
+        let f = native::frame(window);
+        let top = native::primary_height() - (f.origin.y + f.size.height);
+        out["frame"] = serde_json::json!([f.origin.x, top, f.size.width, f.size.height]);
+        out["key"] = serde_json::json!(native::is_key(window));
+        out
+    }
+
+    /// The Give menu's height changed: it grows down from where it hangs.
+    pub fn fit_picker(&mut self, height: f32) {
+        let (Some((_, window)), Some(at)) = (&self.picker, self.picker_at) else {
+            return;
+        };
+        native::set_frame_later(window, picker_frame(at, height));
+    }
+
+    /// The Give menu closes. `keys_back`: on a pick or Escape, the Viewer
+    /// gets the keyboard back if it had it; else the user's app keeps it.
+    /// A click elsewhere already took it.
+    pub fn close_picker(&mut self, keys_back: bool, cx: &mut Context<Self>) {
+        let Some((picker, window)) = self.picker.clone() else {
+            return;
+        };
+        if self.picker_at.take().is_none() {
+            return;
+        }
+        viewer_input::set_menu_open(false);
+        let display = picker
+            .update(cx, |picker, _, cx| {
+                let display = picker.display;
+                picker.close_now(cx);
+                display
+            })
+            .ok()
+            .flatten();
+        // Only a click elsewhere, such as on its button, closes it
+        // without keys_back.
+        self.picker_closed = display
+            .filter(|_| !keys_back)
+            .map(|display| (display, Instant::now()));
+        if keys_back && self.picker_from_viewer {
+            native::order_out(&window);
+            self.take_keyboard();
+        } else {
+            native::hide_giving_back(&window);
+        }
+    }
+
+    /// A window picked in the Give menu goes over to display `id`, as a
+    /// Handover; a minimized one comes out of the Dock unseen.
+    pub fn pick_window(&mut self, id: DisplayId, target: WindowTarget, cx: &mut Context<Self>) {
+        self.close_picker(true, cx);
+        self.hand_over(target, None, id, true, cx);
     }
 
     /// A click on the Viewer's menu bar: open the menu under that title,
@@ -4739,20 +4910,6 @@ impl Shell {
                 }
             }
             MenuAction::DismissDisplay { display } => self.dismiss(display, cx),
-            MenuAction::HandOver {
-                display,
-                pid,
-                window,
-            } => self.hand_over(
-                WindowTarget {
-                    pid,
-                    window_id: window,
-                },
-                None,
-                display,
-                true,
-                cx,
-            ),
             MenuAction::TakeBack {
                 display,
                 pid,
@@ -6797,7 +6954,7 @@ impl Shell {
                 .background_executor()
                 .spawn(async move {
                     let named = gave.then(|| {
-                        let found = windows::find(target.window_id);
+                        let found = windows::find_any(target.window_id);
                         NamedWindow {
                             target,
                             app: found.as_ref().map(|w| w.app.clone()).unwrap_or_default(),
@@ -7674,7 +7831,17 @@ fn user_screens() -> Vec<Rect> {
         .collect()
 }
 
-fn beep() {
+/// The Give menu's frame, hanging from `at`, its top-left corner in Cocoa
+/// screen points.
+fn picker_frame(at: (f64, f64), height: f32) -> NSRect {
+    let height = f64::from(height);
+    NSRect::new(
+        NSPoint::new(at.0, at.1 - height),
+        NSSize::new(f64::from(window_picker::WIDTH), height),
+    )
+}
+
+pub fn beep() {
     objc2_app_kit::NSBeep();
 }
 

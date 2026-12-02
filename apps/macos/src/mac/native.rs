@@ -56,6 +56,9 @@ pub enum Native {
     },
     /// A menu item was chosen.
     Menu(MenuAction),
+    /// The user pressed on the Viewer's picture while the Give menu was
+    /// open: the menu closes and the press goes nowhere, as with a menu.
+    PressOutsideMenu,
     /// The user touched the mouse or keyboard during an Input Grant.
     UserTookInput,
     /// The Mac locked or slept, or the session was switched out: YOLO
@@ -150,11 +153,6 @@ pub enum MenuAction {
     },
     DismissDisplay {
         display: u32,
-    },
-    HandOver {
-        display: u32,
-        pid: i32,
-        window: u32,
     },
     TakeBack {
         display: u32,
@@ -748,6 +746,24 @@ pub fn set_app_icon(item: &NSMenuItem, pid: i32) {
     let icon: Retained<NSImage> = unsafe { msg_send![&icon, copy] };
     icon.setSize(NSSize::new(16.0, 16.0));
     item.setImage(Some(&icon));
+}
+
+/// The icon of the app `pid` as PNG bytes, about `points` square at 2x,
+/// for a GPUI image.
+pub fn app_icon_png(pid: i32, points: f64) -> Option<Vec<u8>> {
+    use objc2::AnyThread;
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
+    use objc2_foundation::NSDictionary;
+    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+    let icon = app.icon()?;
+    let side = points * 2.0;
+    let mut rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(side, side));
+    let image = unsafe { icon.CGImageForProposedRect_context_hints(&mut rect, None, None) }?;
+    let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &image);
+    let png = unsafe {
+        rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+    }?;
+    Some(png.to_vec())
 }
 
 // MARK: Mouse monitors
@@ -1655,6 +1671,16 @@ pub fn give_up_keys(window: &NSWindow) {
     window.orderOut(None);
     window.orderFrontRegardless();
     follow_pointer(NSEvent::mouseLocation());
+    later(|| GIVING_BACK.store(false, Ordering::Relaxed));
+}
+
+/// Take `window` off the screen without AppKit handing the keyboard to
+/// another Agent Screen window, such as the Viewer: the user's app keeps
+/// it.
+pub fn hide_giving_back(window: &NSWindow) {
+    use std::sync::atomic::Ordering;
+    GIVING_BACK.store(true, Ordering::Relaxed);
+    window.orderOut(None);
     later(|| GIVING_BACK.store(false, Ordering::Relaxed));
 }
 
