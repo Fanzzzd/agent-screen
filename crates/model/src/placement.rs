@@ -449,38 +449,8 @@ pub fn raise_step(
     }
 }
 
-/// The macOS processes that show dialogs on whichever screen they choose,
-/// an Agent Display included (#342): crash reports, permission and
-/// authorization prompts, file-opening warnings. Finder, Keychain Access
-/// and Apple's apps are ordinary apps an agent may use, and are not here.
-pub const DIALOG_HOSTS: &[&str] = &[
-    "com.apple.ProblemReporter",
-    "com.apple.DiagnosticsReporter",
-    "com.apple.UserNotificationCenter",
-    "com.apple.coreservices.uiagent",
-    "com.apple.SecurityAgent",
-    "com.apple.CoreLocationAgent",
-    "com.apple.IOUIAgent",
-    "com.apple.NetAuthAgent",
-    "com.apple.dock",
-];
-
-/// Process names of dialog hosts that may report no bundle id, as the
-/// issue's Problem Reporter showed as SpringBoard's.
-pub const DIALOG_HOST_NAMES: &[&str] = &["SpringBoard", "Problem Reporter", "SecurityAgent"];
-
-/// Whether a window on an Agent Display that no one placed there is a
-/// macOS system dialog, by its process's bundle id or, with none, its
-/// name. `list_windows` labels it so an agent doesn't click or place it
-/// for its task.
-pub fn system_dialog(bundle_id: Option<&str>, process: &str) -> bool {
-    match bundle_id {
-        Some(id) => DIALOG_HOSTS.contains(&id),
-        None => DIALOG_HOST_NAMES.contains(&process),
-    }
-}
-
-/// What `list_windows` says about such a window.
+/// What `list_windows` says about a window of macOS itself that no one
+/// placed on the display (`alerts::is_system_window`).
 pub fn system_window_note(window: u32, app: &str) -> String {
     format!(
         "Window {window} ({app}) is a macOS system window that opened on this display; it isn't part of your task. Don't click, close or place it. If it covers what you need, call request_help so the user can deal with it."
@@ -492,30 +462,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_macos_dialog_host_is_labelled_a_system_window() {
-        assert!(system_dialog(
-            Some("com.apple.ProblemReporter"),
-            "Problem Reporter"
-        ));
-        assert!(system_dialog(
-            Some("com.apple.UserNotificationCenter"),
-            "UserNotificationCenter"
-        ));
-        assert!(system_dialog(None, "SpringBoard"));
-        // Ordinary apps, under /System/Library or not.
-        assert!(!system_dialog(Some("com.apple.finder"), "Finder"));
-        assert!(!system_dialog(
-            Some("com.apple.keychainaccess"),
-            "Keychain Access"
-        ));
-        assert!(!system_dialog(Some("com.apple.calculator"), "Calculator"));
-        assert!(!system_dialog(Some("com.tencent.xinWeChat"), "WeChat"));
-        // A bundle id decides over a name that happens to match.
-        assert!(!system_dialog(
-            Some("com.example.springboard"),
-            "SpringBoard"
-        ));
-        assert!(!system_dialog(None, "Finder"));
+    fn the_system_window_note_names_the_window_and_request_help() {
         let note = system_window_note(5, "Problem Reporter");
         assert!(note.contains("request_help") && note.contains("Window 5"));
     }

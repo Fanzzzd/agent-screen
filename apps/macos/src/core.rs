@@ -1957,8 +1957,36 @@ pub fn watch_alerts(core: Entity<Core>, cx: &mut App) {
     })
     .detach();
     cx.spawn(async move |cx: &mut AsyncApp| {
+        let mut closet_due = Instant::now();
         loop {
             if core.read_with(cx, |c, _| c.virtual_ids().is_empty()) {
+                // AeroSpace's closet is online whenever AeroSpace runs, and
+                // a prompt macOS put there stays unseen (#356): it is
+                // looked at every few seconds, displays or not.
+                let closets = cx
+                    .background_executor()
+                    .spawn(async { crate::mac::alerts::closets() })
+                    .await;
+                if !closets.is_empty() {
+                    let wait = closet_due.saturating_duration_since(Instant::now());
+                    let timer = std::pin::pin!(cx.background_executor().timer(wait));
+                    match futures::future::select(rx.next(), timer).await {
+                        futures::future::Either::Left((None, _)) => break,
+                        // A change, maybe a display: look again.
+                        futures::future::Either::Left((Some(()), _)) => {
+                            while rx.try_recv().is_ok() {}
+                        }
+                        futures::future::Either::Right(_) => {
+                            closet_due = Instant::now() + CLOSET_LOOK;
+                            log_sent_home(
+                                cx.background_executor()
+                                    .spawn(async { crate::mac::alerts::send_home(&[]) })
+                                    .await,
+                            );
+                        }
+                    }
+                    continue;
+                }
                 // Sleep with zero timer wakeups until a display appears.
                 if rx.next().await.is_none() {
                     break;
@@ -1979,14 +2007,21 @@ pub fn watch_alerts(core: Entity<Core>, cx: &mut App) {
                     crate::mac::alerts::send_home(&ids)
                 })
                 .await;
-            for alert in moved {
-                log::info!(
-                    "moved the system alert {alert} from an agent display to the main display"
-                );
-            }
+            log_sent_home(moved);
         }
     })
     .detach();
+}
+
+/// How often the closet is looked at while no Agent Display is open.
+const CLOSET_LOOK: Duration = Duration::from_secs(5);
+
+fn log_sent_home(moved: Vec<String>) {
+    for alert in moved {
+        log::info!(
+            "moved the system prompt {alert} from an agent display or the closet to the main display"
+        );
+    }
 }
 
 /// Milliseconds on a clock that only goes forward, for retry waits.

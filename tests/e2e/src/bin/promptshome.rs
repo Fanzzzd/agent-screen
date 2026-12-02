@@ -1,0 +1,464 @@
+//! A macOS prompt is the user's, wherever macOS opens it, and a prompt
+//! doesn't keep the user from handing the display back (#356). WebSession,
+//! launched on the agent's display, signs in through
+//! ASWebAuthenticationSession, as the app in the issue did. macOS asks
+//! first: "“WebSession” Wants to Use “127.0.0.1” to Sign In". On macOS 26
+//! SafariLaunchAgent has UserNotificationCenter draw that consent, on the
+//! main display, and makes it the front app; the issue's opened on the
+//! Agent Display. The script puts it there, as macOS did:
+//!
+//! - Agent Screen moves it back to the main display within 2 s.
+//! - Put on AeroSpace's closet, where a prompt once sat unseen for days,
+//!   it goes to the main display too. Skipped without AeroSpace.
+//! - First, before the sign-in, the user brings WebSession to the front
+//!   (a key to it, `debugUserKey`: an app on an Agent Display that comes
+//!   forward by itself gets the front taken back), and Accessibility
+//!   can't name its focused window (`debugFocusUnknown`), as while an
+//!   app's sign-in sheet shows. The agent's key waits in the Input Queue,
+//!   and a real click on the Viewer's "Let the agent continue" runs it.
+//!   On v0.1.47 the press did nothing.
+//! - Put on the Agent Display again, the agent's click on its Continue is
+//!   refused and answers nothing: no Safari opens, and the consent stays
+//!   on the main display. On v0.1.47 the click answered it, and Safari
+//!   opened the sign-in.
+//!
+//! The consent is cancelled at the end. Safari opens only if the consent
+//! is answered, which is a failure; the script quits it then, and skips
+//! when Safari runs already, as it may be yours.
+//!
+//!     AGENTSCREEN_INSTANCE=e2e cargo e2e promptshome
+//!
+//! Makes 1 display. The consent and the Viewer show on your screen, and
+//! the first part clicks with your pointer; E2E_NO_POINTER=1 skips that
+//! click.
+
+use std::io::{Read, Write};
+use std::process::ExitCode;
+
+use agent_screen_tests::{
+    Control, McpClient, ToolResult, allow_on_your_screen, check, command, cut, env_is, hid,
+    instance, json, kill_ours, osa, our_binary, pid_of, probe, quit_app, run, running, skip,
+    sleep_ms, start_test_app, stop_test_app, wait_for_idle, web_session_app,
+};
+use anyhow::{Context, Result};
+use serde_json::Value;
+
+/// The consent's second line, as UserNotificationCenter shows it.
+const CONSENT: &str = "This allows the app and website to share information about you.";
+
+fn main() -> ExitCode {
+    if instance().is_none() {
+        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        return ExitCode::FAILURE;
+    }
+    if running("Safari") {
+        skip("Safari is running, and may be yours: the sign-in would open in it");
+    }
+    run(|| {
+        allow_on_your_screen(
+            "UserNotificationCenter",
+            u64::MAX,
+            "the consent shows there by design: Agent Screen sends macOS's prompts to your screen",
+        );
+        let app = web_session_app()?;
+        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+        kill_ours(our_binary("WebSession"));
+        let result = test(app.to_str().context("app path")?);
+        press_consent("Cancel");
+        kill_ours(our_binary("WebSession"));
+        if running("Safari") {
+            quit_app("Safari");
+        }
+        stop_test_app();
+        result
+    })
+}
+
+/// Press `button` on the consent through accessibility, as the user's
+/// click would.
+fn press_consent(button: &str) -> String {
+    osa(&format!(
+        r#"tell application "System Events" to tell process "UserNotificationCenter"
+repeat with w in every window
+ try
+  if (value of static texts of w) contains "{CONSENT}" then click button "{button}" of w
+ end try
+end repeat
+end tell"#
+    ))
+}
+
+/// A window as `probe windows` lists it.
+#[derive(Clone, Copy, Debug)]
+struct Frame {
+    id: u64,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+impl Frame {
+    fn mid(&self) -> (f64, f64) {
+        (self.x + self.width / 2.0, self.y + self.height / 2.0)
+    }
+
+    fn within(&self, area: &[f64]) -> bool {
+        let (x, y) = self.mid();
+        x >= area[0] && x < area[0] + area[2] && y >= area[1] && y < area[1] + area[3]
+    }
+}
+
+fn windows(pid: u32) -> Vec<Frame> {
+    probe(&["windows", &pid.to_string()])
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .map(|w| {
+            let n = |k: &str| w[k].as_f64().unwrap_or(0.0);
+            Frame {
+                id: w["id"].as_u64().unwrap_or(0),
+                x: n("x"),
+                y: n("y"),
+                width: n("width"),
+                height: n("height"),
+            }
+        })
+        .collect()
+}
+
+fn numbers(text: &str) -> Vec<f64> {
+    text.split_whitespace()
+        .filter_map(|v| v.parse().ok())
+        .collect()
+}
+
+/// A page that sends the browser on to the session's callback, as a sign-in
+/// does once the user is in.
+fn serve() -> Result<u16> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: agentscreen-e2e://done?code=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    Ok(port)
+}
+
+struct Run {
+    control: Control,
+    client: McpClient,
+    id: u64,
+    display: Vec<f64>,
+    main: Vec<f64>,
+    unc: u32,
+    consent: u64,
+}
+
+impl Run {
+    fn consent(&self) -> Option<Frame> {
+        windows(self.unc).into_iter().find(|w| w.id == self.consent)
+    }
+
+    /// Put the consent with its top-left at `(x, y)`, as macOS might.
+    fn put(&self, x: f64, y: f64) -> Result<bool> {
+        let moved = self.control.call(
+            "debugMoveWindow",
+            json!({ "pid": self.unc, "windowId": self.consent, "x": x, "y": y }),
+        )?;
+        Ok(moved["moved"] == true)
+    }
+
+    /// Whether the consent is on the main display within `ms`.
+    fn home_within(&self, ms: u64) -> Option<Frame> {
+        for _ in 0..ms / 100 {
+            sleep_ms(100);
+            if let Some(w) = self.consent().filter(|w| w.within(&self.main)) {
+                return Some(w);
+            }
+        }
+        None
+    }
+}
+
+fn test(app: &str) -> Result<()> {
+    let port = serve()?;
+    let control = Control::connect()?;
+    // The app closes a connection whose first line is late.
+    control.call("debugFrontWait", json!({ "ms": 0 }))?;
+    let client = McpClient::start(&[])?;
+    let made = client.call("create_display", json!({ "width": 1280, "height": 800 }))?;
+    let id = made.display_id().context("display id")?;
+    let display = numbers(&probe(&["bounds", &id.to_string()])?);
+    let main = numbers(&probe(&["main"])?);
+    let main = vec![0.0, 0.0, main[0], main[1]];
+    let launched = client.call(
+        "launch_app",
+        json!({ "display_id": id, "app": app, "environment": {
+            "WEB_SESSION_SECONDS": "600",
+            "WEB_SESSION_URL": format!("http://127.0.0.1:{port}/sign-in") } }),
+    )?;
+    let window = launched.window().context("WebSession's window")?;
+    let_continue(&control, &client, id, window.window_id)?;
+    // The agent starts the sign-in, as the agent in #356 did with Connect
+    // GitHub.
+    let before: Vec<u64> = pid_of("UserNotificationCenter")
+        .map(|p| windows(p).iter().map(|w| w.id).collect())
+        .unwrap_or_default();
+    client.call(
+        "computer",
+        json!({ "display_id": id, "action": "left_click", "coordinate": [480, 400] }),
+    )?;
+    // The consent: a new window of UserNotificationCenter's, once it has
+    // its size.
+    let mut found = None;
+    for _ in 0..50 {
+        sleep_ms(200);
+        let Some(unc) = pid_of("UserNotificationCenter") else {
+            continue;
+        };
+        found = windows(unc)
+            .into_iter()
+            .find(|w| !before.contains(&w.id) && w.width > 100.0)
+            .map(|w| (unc, w));
+        if found.is_some() {
+            break;
+        }
+    }
+    let Some((unc, consent)) = found else {
+        check(
+            "macOS asks for consent to the sign-in, in a UserNotificationCenter window",
+            false,
+            "no new UserNotificationCenter window in 10 s",
+        );
+        return Ok(());
+    };
+    sleep_ms(500);
+    let run = Run {
+        control,
+        client,
+        id,
+        display,
+        main,
+        unc,
+        consent: consent.id,
+    };
+    check(
+        "macOS asks for consent to the sign-in, in a UserNotificationCenter window",
+        run.consent().is_some(),
+        format!("{consent:?}"),
+    );
+    sent_home(&run)?;
+    closet(&run)?;
+    // Last: on v0.1.47 it answered the consent.
+    agent_click_refused(&run)?;
+    run.client
+        .call("end_display", json!({ "display_id": id }))?;
+    run.client.close();
+    Ok(())
+}
+
+/// On the Agent Display, the consent goes back to the main display.
+fn sent_home(run: &Run) -> Result<()> {
+    let put = run.put(run.display[0] + 400.0, run.display[1] + 200.0)?;
+    sleep_ms(100);
+    check(
+        "the test put the consent on the agent display",
+        put && run.consent().is_some_and(|w| w.within(&run.display)),
+        format!("{:?}", run.consent()),
+    );
+    let home = run.home_within(2000);
+    check(
+        "Agent Screen moved the consent to the main display within 2 s",
+        home.is_some(),
+        format!("{:?}", run.consent()),
+    );
+    Ok(())
+}
+
+/// The agent's click on the consent's Continue answers nothing. Three
+/// times, as the watcher may move the consent before a click resolves.
+fn agent_click_refused(run: &Run) -> Result<()> {
+    let (x, y) = (400.0, 200.0);
+    let mut refused = 0;
+    for _ in 0..3 {
+        run.put(run.display[0] + x, run.display[1] + y)?;
+        let Some(w) = run.consent() else {
+            break;
+        };
+        // Continue is the right-hand button along the bottom.
+        let at = [
+            (x + w.width * 0.73).round() as i64,
+            (y + w.height * 0.86).round() as i64,
+        ];
+        let clicked = run.client.call(
+            "computer",
+            json!({ "display_id": run.id, "action": "left_click", "coordinate": at }),
+        )?;
+        println!("     agent click at {at:?}: {}", cut(clicked.text(), 300));
+        if clicked.is_error && clicked.text().contains("macOS prompt") {
+            refused += 1;
+        }
+        sleep_ms(1500);
+        if running("Safari") || run.consent().is_none() {
+            break;
+        }
+    }
+    check(
+        "the agent's clicks on Continue answered nothing: Safari didn't open the sign-in",
+        !running("Safari") && run.consent().is_some(),
+        format!("Safari running: {}", running("Safari")),
+    );
+    check(
+        "a click that reached the consent was refused as the user's prompt",
+        refused > 0,
+        format!("{refused} of 3 refused"),
+    );
+    check(
+        "and the consent is on the main display",
+        run.consent().is_some_and(|w| w.within(&run.main)),
+        format!("{:?}", run.consent()),
+    );
+    Ok(())
+}
+
+/// On AeroSpace's closet, the consent goes to the main display too.
+fn closet(run: &Run) -> Result<()> {
+    let area = numbers(&probe(&["closet"]).unwrap_or_default());
+    if area.len() != 4 {
+        println!("     no AeroSpace closet online: skipped");
+        return Ok(());
+    }
+    let put = run.put(area[0] + 300.0, area[1] + 300.0)?;
+    sleep_ms(100);
+    check(
+        "the test put the consent on AeroSpace's closet",
+        put && run.consent().is_some_and(|w| w.within(&area)),
+        format!("{:?}", run.consent()),
+    );
+    check(
+        "Agent Screen moved it from the closet to the main display within 2 s",
+        run.home_within(2000).is_some(),
+        format!("{:?}", run.consent()),
+    );
+    Ok(())
+}
+
+fn request_number(reply: &ToolResult) -> Option<u64> {
+    if let Some(n) = reply.get("requestId").as_u64() {
+        return Some(n);
+    }
+    let text = reply.text();
+    let at = text.find("input request ")? + "input request ".len();
+    text[at..]
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn title(client: &McpClient, id: u64, window: u64) -> String {
+    client
+        .call("list_windows", json!({ "display_id": id }))
+        .ok()
+        .and_then(|l| l.windows())
+        .unwrap_or_default()
+        .into_iter()
+        .find(|w| w.window_id == window)
+        .map(|w| w.title)
+        .unwrap_or_default()
+}
+
+/// With WebSession in front and its focus unreadable, the agent's key
+/// waits, and "Let the agent continue" runs it.
+fn let_continue(control: &Control, client: &McpClient, id: u64, window: u64) -> Result<()> {
+    // The agent clicks its window's right half, so its keys go there.
+    client.call(
+        "computer",
+        json!({ "display_id": id, "action": "left_click", "coordinate": [800, 400] }),
+    )?;
+    let web = pid_of(&our_binary("WebSession").to_string_lossy()).context("WebSession's pid")?;
+    // The user brings WebSession forward, as from the Dock or Spotlight.
+    // Without the user's press Agent Screen gives the front back to their
+    // app: one on an Agent Display may not take it by itself.
+    control.call("debugUserKey", json!({ "pid": web }))?;
+    command("/bin/kill")
+        .args(["-USR1", &web.to_string()])
+        .status()?;
+    sleep_ms(800);
+    check(
+        "WebSession is in front",
+        probe(&["frontpid"]).is_ok_and(|p| p == web.to_string()),
+        format!("front: {:?}", probe(&["front"])),
+    );
+    control.call("debugFocusUnknown", json!({ "on": true }))?;
+    control.call("debugFrontWait", json!({ "ms": 1500 }))?;
+    let result = (|| -> Result<()> {
+        let pending = client.call(
+            "computer",
+            json!({ "display_id": id, "action": "key", "text": "a" }),
+        )?;
+        let n = request_number(&pending);
+        check(
+            "the agent's key waits in the Input Queue while WebSession is in front",
+            pending.text().contains("input_pending") && n.is_some(),
+            cut(pending.text(), 300),
+        );
+        let Some(n) = n else {
+            return Ok(());
+        };
+        control.call("debugShow", json!({ "surface": "viewer", "displayId": id }))?;
+        sleep_ms(1500);
+        let viewer = control.call("debugViewer", json!({}))?;
+        let rect = |v: &Value| -> Option<Vec<f64>> {
+            let r: Vec<f64> = (0..4).filter_map(|i| v[i].as_f64()).collect();
+            (r.len() == 4).then_some(r)
+        };
+        let (Some(frame), Some(button)) = (rect(&viewer["frame"]), rect(&viewer["letContinue"]))
+        else {
+            check(
+                "the Viewer shows Let the agent continue beside the waiting line",
+                false,
+                viewer.to_string(),
+            );
+            return Ok(());
+        };
+        let (x, y) = (
+            frame[0] + button[0] + button[2] / 2.0,
+            frame[1] + button[1] + button[3] / 2.0,
+        );
+        if env_is("E2E_NO_POINTER", "1") {
+            println!("     E2E_NO_POINTER=1: the click with your pointer is skipped");
+            return Ok(());
+        }
+        if !wait_for_idle() {
+            return Ok(());
+        }
+        println!("     actual HID click Let the agent continue at ({x}, {y})");
+        hid(&["click", &x.to_string(), &y.to_string()])?;
+        let waited = client.call(
+            "input_queue",
+            json!({ "display_id": id, "action": "wait", "request_id": n }),
+        )?;
+        check(
+            "the press runs the waiting key: input_queue says completed",
+            waited.text().contains("\"completed\""),
+            cut(waited.text(), 400),
+        );
+        let now = title(client, id, window);
+        check(
+            "and WebSession took it",
+            now.ends_with("keys=1"),
+            format!("title {now:?}"),
+        );
+        Ok(())
+    })();
+    let _ = control.call("debugFocusUnknown", json!({ "on": false }));
+    let _ = control.call("debugFrontWait", json!({ "ms": 0 }));
+    result
+}

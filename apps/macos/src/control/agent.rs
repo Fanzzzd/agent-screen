@@ -978,7 +978,7 @@ async fn handle_one(
                     .iter()
                     .filter(|w| !recorded_ids.contains(&w.target.window_id))
                     .filter(|w| {
-                        agent_screen_model::placement::system_dialog(
+                        agent_screen_model::alerts::is_system_window(
                             app::bundle_id(w.target.pid).as_deref(),
                             &w.app,
                         )
@@ -1626,6 +1626,7 @@ async fn click_action(
     // window-list pass. A window of the user's front app, beside the
     // window they work in: a posted click would make it key and take
     // their typing (#110).
+    guard_prompt_point(id, point, cx).await?;
     let checked = off(cx, move || crate::mac::input::click_check_at(id, point)).await;
     let hit_window = match checked {
         Err((target, owner_display)) => {
@@ -2626,6 +2627,7 @@ async fn element_action(
     let scope = read_scope(p)?;
     let id = input_display(core, p, cx).await?;
     let window = window_on(id, p, cx).await?;
+    guard_prompt_window(id, window.target, cx).await?;
     // Validate the requested result root before any action occurs.
     read_root(core, id, window.target, scope.root, cx).await?;
     let index = p
@@ -5481,12 +5483,58 @@ async fn guard_agent_point(
     at: (f64, f64),
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
+    guard_prompt_point(id, at, cx).await?;
     let Some((target, owner_display)) =
         off(cx, move || crate::mac::input::foreign_window_at(id, at)).await
     else {
         return Ok(());
     };
     Err(foreign_point_error(core, id, target, owner_display, cx))
+}
+
+/// A macOS prompt at `at` belongs to the user (#356): no press of the
+/// agent's goes to it, and it goes to the user's main display now rather
+/// than at the watcher's next look.
+async fn guard_prompt_point(
+    id: DisplayId,
+    at: (f64, f64),
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
+    let Some(prompt) = off(cx, move || {
+        let prompt = crate::mac::alerts::prompt_at(at)?;
+        let moved = crate::mac::alerts::send_home(&[id]);
+        log::info!("refused an agent's press on the system prompt {prompt}; moved {moved:?}");
+        Some(prompt)
+    })
+    .await
+    else {
+        return Ok(());
+    };
+    Err(ControlError::failed(format!(
+        "a macOS prompt ({prompt}) is at that point. macOS's prompts belong to the user, so nothing was sent, and Agent Screen moved it to the user's screen. If your task needs it answered, call request_help and ask the user to answer it."
+    )))
+}
+
+/// An accessibility action on a macOS prompt is refused as a press on it
+/// is (#356): the prompt goes to the user's main display now.
+async fn guard_prompt_window(
+    id: DisplayId,
+    target: WindowTarget,
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
+    let Some(prompt) = off(cx, move || {
+        let prompt = crate::mac::alerts::prompt_window(target)?;
+        let moved = crate::mac::alerts::send_home(&[id]);
+        log::info!("refused an agent's action on the system prompt {prompt}; moved {moved:?}");
+        Some(prompt)
+    })
+    .await
+    else {
+        return Ok(());
+    };
+    Err(ControlError::failed(format!(
+        "that window is a macOS prompt ({prompt}). macOS's prompts belong to the user, so nothing was done, and Agent Screen moved it to the user's screen. If your task needs it answered, call request_help and ask the user to answer it."
+    )))
 }
 
 fn foreign_point_error(
