@@ -65,6 +65,11 @@ impl ReplyField {
         cx.notify();
     }
 
+    /// Whether the input method is composing: it owns the keys meanwhile.
+    pub fn composing(&self) -> bool {
+        self.marked.is_some()
+    }
+
     fn previous(&self, offset: usize) -> usize {
         self.content[..offset]
             .char_indices()

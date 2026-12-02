@@ -227,6 +227,128 @@ pub fn should_watch_after_release(
     left_now || drag_moved || (release_at.0 - from.0).hypot(release_at.1 - from.1) >= 3.0
 }
 
+/// A mouse event's part in a press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Down,
+    Drag,
+    Up,
+}
+
+/// What the Viewer does with a mouse event while its Give menu is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuTake {
+    /// The event goes on as usual.
+    Pass,
+    /// A press on the picture: the menu closes and the press goes nowhere.
+    Close,
+    /// A drag or the release of the press that closed the menu: nowhere.
+    Swallow,
+}
+
+/// The Viewer's Give menu and the press that closes it. While the menu is
+/// open, a press on the picture closes it and reaches nothing, as AppKit's
+/// menus take the press that closes them; that press's drags and release
+/// go nowhere either. Only that one press: the menu counts as closed from
+/// that press on, before the app has closed it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MenuPress {
+    open: bool,
+    /// The press that closed the menu is still down.
+    held: bool,
+}
+
+impl MenuPress {
+    /// The menu opened or closed.
+    pub fn set_open(&mut self, open: bool) {
+        self.open = open;
+    }
+
+    /// What happens to one mouse event. `on_picture`: the press lands on
+    /// the Viewer's picture, asked only for a press while the menu is open.
+    pub fn take(&mut self, phase: Phase, on_picture: impl FnOnce() -> bool) -> MenuTake {
+        match phase {
+            Phase::Down => {
+                // A new press starts anew, though a release went missing.
+                self.held = false;
+                if self.open && on_picture() {
+                    self.open = false;
+                    self.held = true;
+                    return MenuTake::Close;
+                }
+                MenuTake::Pass
+            }
+            Phase::Drag if self.held => MenuTake::Swallow,
+            Phase::Up if self.held => {
+                self.held = false;
+                MenuTake::Swallow
+            }
+            Phase::Drag | Phase::Up => MenuTake::Pass,
+        }
+    }
+
+    /// The release of the press still down went missing.
+    pub fn lost_release(&mut self) {
+        self.held = false;
+    }
+}
+
+#[cfg(test)]
+mod menu_press_tests {
+    use super::*;
+
+    #[test]
+    fn a_press_on_the_picture_closes_the_menu_and_its_drags_and_release_go_nowhere() {
+        let mut menu = MenuPress::default();
+        menu.set_open(true);
+        assert_eq!(menu.take(Phase::Down, || true), MenuTake::Close);
+        assert_eq!(menu.take(Phase::Drag, || true), MenuTake::Swallow);
+        assert_eq!(menu.take(Phase::Up, || true), MenuTake::Swallow);
+    }
+
+    #[test]
+    fn only_the_one_press_that_closes_it() {
+        let mut menu = MenuPress::default();
+        menu.set_open(true);
+        assert_eq!(menu.take(Phase::Down, || true), MenuTake::Close);
+        // The app hasn't closed the menu yet: the next press reaches the
+        // display all the same.
+        assert_eq!(menu.take(Phase::Down, || true), MenuTake::Pass);
+        assert_eq!(menu.take(Phase::Drag, || true), MenuTake::Pass);
+        assert_eq!(menu.take(Phase::Up, || true), MenuTake::Pass);
+    }
+
+    #[test]
+    fn a_press_off_the_picture_or_with_the_menu_closed_passes() {
+        let mut menu = MenuPress::default();
+        assert_eq!(
+            menu.take(Phase::Down, || panic!("not asked while closed")),
+            MenuTake::Pass
+        );
+        menu.set_open(true);
+        assert_eq!(menu.take(Phase::Down, || false), MenuTake::Pass);
+        assert_eq!(menu.take(Phase::Up, || false), MenuTake::Pass);
+        // Still open for a press on the picture.
+        assert_eq!(menu.take(Phase::Down, || true), MenuTake::Close);
+    }
+
+    #[test]
+    fn a_lost_release_or_a_new_press_ends_the_swallowing() {
+        let mut menu = MenuPress::default();
+        menu.set_open(true);
+        menu.take(Phase::Down, || true);
+        menu.lost_release();
+        assert_eq!(menu.take(Phase::Drag, || true), MenuTake::Pass);
+
+        menu.set_open(true);
+        menu.take(Phase::Down, || true);
+        menu.set_open(false);
+        // Its release never came; the next press is the user's own.
+        assert_eq!(menu.take(Phase::Down, || true), MenuTake::Pass);
+        assert_eq!(menu.take(Phase::Up, || true), MenuTake::Pass);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

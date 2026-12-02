@@ -235,6 +235,63 @@ pub fn all() -> Vec<Window> {
     .collect()
 }
 
+/// The user's windows the Viewer's Give menu lists, in its order, with how
+/// each shows (`agent_screen_model::give_list`): those on screen outside
+/// `agent_screens`, front to back, then the document windows they
+/// minimized to the Dock. Blocking: a few Accessibility reads for each
+/// window off screen.
+pub fn give_list(agent_screens: &[Rect]) -> Vec<(Window, give_list::Listing)> {
+    let shown = all().into_iter().filter_map(|w| {
+        let on_agent_display = agent_screens.iter().any(|s| s.intersects(&w.bounds));
+        give_list::listing(
+            give_list::Whereabouts::OnScreen { on_agent_display },
+            || Ok(()),
+        )
+        .map(|listing| (w, listing))
+    });
+    let mut apps: HashMap<i32, Result<(), bring_out::Refusal>> = HashMap::new();
+    let away: Vec<(Window, give_list::Listing)> =
+        put_away(|w| w.layer == 0 && display_role(w).accepts_window_request())
+            .into_iter()
+            .filter_map(|(w, why)| {
+                let pid = w.target.pid;
+                give_list::listing(give_list::Whereabouts::Away(why), || {
+                    *apps.entry(pid).or_insert_with(|| {
+                        bring_out::may_bring_out(true, &app_state(w.target, None))
+                    })
+                })
+                .map(|listing| (w, listing))
+            })
+            .collect();
+    let rows: Vec<(Window, give_list::Listing)> = shown.chain(away).collect();
+    let keys: Vec<(give_list::Listing, u32)> =
+        rows.iter().map(|(w, l)| (*l, w.target.window_id)).collect();
+    let mut slots: Vec<Option<(Window, give_list::Listing)>> = rows.into_iter().map(Some).collect();
+    give_list::order(&keys)
+        .into_iter()
+        .filter_map(|i| slots[i].take())
+        .collect()
+}
+
+/// A window by id, on screen or not: its names for a window handed over
+/// from the Dock. Blocking.
+pub fn find_any(window_id: u32) -> Option<Window> {
+    find(window_id).or_else(|| {
+        cg::all_windows()
+            .into_iter()
+            .find(|w| w.target.window_id == window_id)
+            .map(|w| Window {
+                target: w.target,
+                app: w.owner_name,
+                title: w.title,
+                bounds: w.bounds,
+                layer: w.layer,
+                off_display: false,
+            })
+    })
+}
+
+use agent_screen_model::give_list;
 use agent_screen_model::placement::{RaiseStep, raise_step};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, RwLock};

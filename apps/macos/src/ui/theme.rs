@@ -120,6 +120,7 @@ impl AssetSource for Assets {
             "icons/tray.svg" => include_bytes!("../../assets/icons/tray.svg"),
             "icons/alert.svg" => include_bytes!("../../assets/icons/alert.svg"),
             "icons/give.svg" => include_bytes!("../../assets/icons/give.svg"),
+            "icons/search.svg" => include_bytes!("../../assets/icons/search.svg"),
             "icons/take-back.svg" => include_bytes!("../../assets/icons/take-back.svg"),
             "icons/display.svg" => include_bytes!("../../assets/icons/display.svg"),
             "icons/pointer.svg" => include_bytes!("../../assets/icons/pointer.svg"),

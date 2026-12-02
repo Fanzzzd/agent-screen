@@ -73,7 +73,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTextViewDelegate {
       options: [.userInitiated, .latencyCritical], reason: "moves its focus on time for tests")
     window = PinnedWindow(contentRect: NSRect(x: 200, y: 200, width: 600, height: 300),
                           styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-    window.title = "Field"
+    // FIELD_TITLE names the window, for a test that looks it up by title.
+    window.title = ProcessInfo.processInfo.environment["FIELD_TITLE"] ?? "Field"
     if ProcessInfo.processInfo.environment["FIELD_AWAY"] == "minimize" {
       window.styleMask.insert(.miniaturizable)
     }

@@ -1383,6 +1383,23 @@ fn normalized_point(
 
 /// Handle one event; false lets it go on to GPUI.
 fn handle(event: &NSEvent, mtm: MainThreadMarker) -> bool {
+    if !REPLAYING.with(Cell::get) {
+        // Before AppKit makes the Viewer key for this press.
+        if event.r#type() == NSEventType::LeftMouseDown
+            && let Some(window) = event.window(mtm)
+            && STATE.with(|s| {
+                s.try_borrow()
+                    .is_ok_and(|s| s.window == &*window as *const NSWindow as usize)
+            })
+        {
+            KEY_AT_PRESS.set(Some(window.isKeyWindow()));
+        }
+        // With the Give menu open, a press on the picture closes it and
+        // reaches nothing, through the private press or AppKit alike.
+        if menu_takes(event, mtm) {
+            return true;
+        }
+    }
     // Whether this press hits a list or panel on the display. Only key
     // events are replayed, so a replay never needs it.
     let mut list_press = false;
@@ -1927,6 +1944,56 @@ pub fn install_private_press() {
     }
 }
 
+thread_local! {
+    /// The Viewer's Give menu, a panel of its own, and the press on the
+    /// picture that closes it (`viewer_press::MenuPress`).
+    static MENU: Cell<agent_screen_model::viewer_press::MenuPress> =
+        Cell::new(Default::default());
+    /// Whether the Viewer was key right before the latest press on it,
+    /// which makes it key: until the Give menu reads it.
+    static KEY_AT_PRESS: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// The Give menu opened or closed: a press on the picture closes it
+/// meanwhile, and goes nowhere.
+pub fn set_menu_open(open: bool) {
+    MENU.with(|m| {
+        let mut menu = m.get();
+        menu.set_open(open);
+        m.set(menu);
+    });
+}
+
+/// Whether the Viewer was key right before the latest press on it, once.
+pub fn key_before_press() -> Option<bool> {
+    KEY_AT_PRESS.take()
+}
+
+/// Whether the Give menu takes this mouse event: a press on the picture
+/// while it is open, which closes it, and that press's drags and release.
+fn menu_takes(event: &NSEvent, mtm: MainThreadMarker) -> bool {
+    use agent_screen_model::viewer_press::{MenuTake, Phase};
+    let phase = match event.r#type() {
+        NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown => {
+            Phase::Down
+        }
+        NSEventType::LeftMouseDragged
+        | NSEventType::RightMouseDragged
+        | NSEventType::OtherMouseDragged => Phase::Drag,
+        NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp => {
+            Phase::Up
+        }
+        _ => return false,
+    };
+    let mut menu = MENU.with(Cell::get);
+    let take = menu.take(phase, || pressed_viewer(event, mtm).is_some());
+    MENU.with(|m| m.set(menu));
+    if take == MenuTake::Close {
+        native::send(native::Native::PressOutsideMenu);
+    }
+    take != MenuTake::Pass
+}
+
 /// A mouse event the private press took, for the main thread.
 #[derive(Clone, Copy)]
 struct Taken {
@@ -2045,6 +2112,11 @@ fn release_lost_press() {
         s.front_after_release.take()
     });
     drop(after);
+    MENU.with(|m| {
+        let mut menu = m.get();
+        menu.lost_release();
+        m.set(menu);
+    });
 }
 
 /// End a press on a list's key hold whose release went unhandled: until it

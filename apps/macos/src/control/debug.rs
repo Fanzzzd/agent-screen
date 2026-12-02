@@ -451,16 +451,20 @@ fn debug_viewer(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Value, Control
             .zip(crate::ui::stream::global())
             .is_some_and(|(id, streams)| streams.read(cx).misrouted(id))
     });
-    // The header's Take Back button, in points from the Viewer's
-    // top-left corner, as last painted.
-    let take_back = crate::ui::viewer::WindowMenu::TakeBack.button().map(|b| {
-        [
-            f64::from(b.origin.x),
-            f64::from(b.origin.y),
-            f64::from(b.size.width),
-            f64::from(b.size.height),
-        ]
-    });
+    // The header's Give and Take Back buttons, in points from the
+    // Viewer's top-left corner, as last painted.
+    let menu_button = |menu: crate::ui::viewer::WindowMenu| {
+        menu.button().map(|b| {
+            [
+                f64::from(b.origin.x),
+                f64::from(b.origin.y),
+                f64::from(b.size.width),
+                f64::from(b.size.height),
+            ]
+        })
+    };
+    let give = menu_button(crate::ui::viewer::WindowMenu::Give);
+    let take_back = menu_button(crate::ui::viewer::WindowMenu::TakeBack);
     let let_continue = crate::ui::viewer::let_continue_button().map(|b| {
         [
             f64::from(b.origin.x),
@@ -469,12 +473,19 @@ fn debug_viewer(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Value, Control
             f64::from(b.size.height),
         ]
     });
+    // The Give menu: its rows, which match the search, the selection.
+    let give_menu = cx.update(|cx| {
+        crate::ui::shell::current()
+            .and_then(|shell| shell.upgrade())
+            .map(|shell| shell.read(cx).picker_debug(cx))
+    });
     Ok(json!({
         "frame": frame,
         "image": image,
         "display": shown,
         "takeover": state.map(|(takeover, _)| takeover),
         "ended": state.and_then(|(_, ended)| ended),
+        "giveMenu": give_menu,
         // The header's Let the agent continue button, likewise, while a
         // waiting line shows.
         "letContinue": let_continue,
@@ -519,6 +530,7 @@ fn debug_viewer(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Value, Control
         "mainThreadLookups": crate::mac::ax::MAIN_THREAD_LOOKUPS
             .load(std::sync::atomic::Ordering::Relaxed),
         "misrouted": misrouted,
+        "give": give,
         "takeBack": take_back,
     }))
 }
