@@ -52,12 +52,13 @@ pub(super) async fn handle(
         }
         // Test hook: what the Takeover's watch hears (ADR 0027), as the
         // Viewer would tell it. `signal`: viewerClosed or viewerSwitched
-        // fire that Done Signal; idle notes input IDLE_DONE ago, which
+        // fire that Done Signal; viewerMoved is the app moving the Viewer
+        // off the display itself; idle notes input IDLE_DONE ago, which
         // fires the idle one; input notes the user's input `agoMs` ago;
         // press and release note a press going down or up `agoMs` ago;
         // viewerBack reopens the Viewer on the display.
         "debugDoneSignal" => {
-            use agent_screen_model::takeover_end::{IDLE_DONE, Signal};
+            use agent_screen_model::takeover_end::{Departure, IDLE_DONE, Signal};
             let id = match display(core, p, false, cx) {
                 Ok(id) => id,
                 Err(e) => return Some(Err(e)),
@@ -83,9 +84,14 @@ pub(super) async fn handle(
                         signal == "press",
                     ),
                     "viewerBack" => d.note_viewer_back(id, now),
+                    "viewerMoved" => d.note_viewer_left(id, now, Departure::ByApp),
                     other => match Signal::parse(other) {
-                        Some(Signal::ViewerClosed) => d.note_viewer_left(id, false),
-                        Some(Signal::ViewerSwitched) => d.note_viewer_left(id, true),
+                        Some(Signal::ViewerClosed) => {
+                            d.note_viewer_left(id, now, Departure::Collapsed)
+                        }
+                        Some(Signal::ViewerSwitched) => {
+                            d.note_viewer_left(id, now, Departure::Switched)
+                        }
                         _ => return false,
                     },
                 }
@@ -94,13 +100,19 @@ pub(super) async fn handle(
             });
             if !known {
                 return Some(Err(ControlError::invalid(
-                    "signal is viewerClosed, viewerSwitched, viewerBack, idle, input, press or release",
+                    "signal is viewerClosed, viewerSwitched, viewerMoved, viewerBack, idle, input, press or release",
                 )));
             }
-            let current = core.read_with(cx, |c, _| c.displays.done_signal(id, now));
+            let (current, held) = core.read_with(cx, |c, _| {
+                (
+                    c.displays.done_signal(id, now),
+                    c.displays.takeover_press_held(id),
+                )
+            });
             Ok(json!({
                 "current": current.map(|c| c.signal.tag()),
                 "signalId": current.map(|c| c.id),
+                "held": held,
             }))
         }
         // Move any window, by pid and id, to a global point: a test puts a

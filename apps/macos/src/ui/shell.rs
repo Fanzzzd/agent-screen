@@ -3725,11 +3725,8 @@ impl Shell {
         {
             self.streams
                 .update(cx, |s, cx| s.want(old, "viewer", 0, (0, 0), cx));
-            // The user switched away from a Takeover: they may be done
-            // there.
-            if self.viewer_open && by == By::User {
-                self.core
-                    .update(cx, |core, _| core.displays.note_viewer_left(old, true));
+            if self.viewer_open {
+                self.viewer_left(old, by, true, cx);
             }
         }
         self.core.update(cx, |core, _| {
@@ -3840,6 +3837,19 @@ impl Shell {
         }
     }
 
+    /// The open Viewer stops showing display `id`: collapsed, or
+    /// `switched` to another display. Every way it goes ends a press the
+    /// user held there, since no release reaches the display any more;
+    /// only the user's own collapse or switch tells a Takeover's watch
+    /// they may be done (ADR 0027).
+    fn viewer_left(&mut self, id: DisplayId, by: By, switched: bool, cx: &mut Context<Self>) {
+        let how = agent_screen_model::takeover_end::Departure::of(by == By::User, switched);
+        self.core.update(cx, |core, _| {
+            core.displays
+                .note_viewer_left(id, std::time::Instant::now(), how)
+        });
+    }
+
     /// Collapse the Viewer. A Takeover stays: only 让 … 继续 hands the
     /// display back. The user's collapse is a Done Signal there.
     pub fn close_viewer(&mut self, by: By, cx: &mut Context<Self>) {
@@ -3861,12 +3871,8 @@ impl Shell {
         }
         self.remember_resting(&window);
         self.viewer_open = false;
-        // The user may be done with a Takeover there (ADR 0027).
-        if by == By::User
-            && let Some(id) = self.viewer_display
-        {
-            self.core
-                .update(cx, |core, _| core.displays.note_viewer_left(id, false));
+        if let Some(id) = self.viewer_display {
+            self.viewer_left(id, by, false, cx);
         }
         self.sync_card(cx);
         viewer_input::show(None);

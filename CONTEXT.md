@@ -45,7 +45,7 @@ A state of an Agent Display in which the user operates it and the owning Agent S
 _Avoid_: pause, lock, manual mode
 
 **Done Signal**:
-During a Takeover, a sign that the user may be done: they collapsed the Viewer or switched it to another display, or they used the display and then left it alone for 20 s. Reopening the Viewer or any input withdraws it. It wakes the Agent Session's wait once, with a screenshot and its id, once 5 s have passed since the user's last input. It never ends the Takeover by itself: the session looks, and only when it sees its step done may it end the Takeover, on the signal it heard, never within 5 s of the user's last input on the display. The user then sees the Resumed card (已继续) with Take Over (ADR 0027).
+During a Takeover, a sign that the user may be done: they collapsed the Viewer or switched it to another display, or they used the display and then left it alone for 20 s. Reopening the Viewer or any input withdraws it. The app moving the Viewer itself is no Done Signal, though any way the Viewer leaves a display ends a press held there. It wakes the Agent Session's wait once, with a screenshot and its id, once 5 s have passed since the user's last input and only if it still stands after that screenshot. It never ends the Takeover by itself: the session looks, and only when it sees its step done may it end the Takeover, on the signal it heard, never within 5 s of the user's last input on the display. The user then sees the Resumed card (已继续) with Take Over (ADR 0027).
 _Avoid_: auto hand-back, timeout
 
 **Help Request** (求助):
@@ -106,7 +106,7 @@ The Agent Session asking the user for one of their windows, by app or window. Th
 _Avoid_: window permission, borrow
 
 **Control Request**:
-During a Takeover, the Agent Session asking the user to hand its display back, with a reason. The user answers Let … Continue, which ends the Takeover, or Keep Control (保持接手), and the Takeover goes on; Keep Control also withdraws any Done Signal until the user touches the display again (ADR 0027). They can also explicitly hand control back in the conversation through the Agent Session. A request alone never ends the Takeover (ADR 0004).
+During a Takeover, the Agent Session asking the user to hand its display back, with a reason. The user answers Let … Continue, which ends the Takeover, or Keep Control (保持接手), and the Takeover goes on; Keep Control also withdraws any Done Signal until the user touches the display again, and a resume on a signal from before it is refused without asking them again; a Keep Control no wait heard reaches the Agent Session with its next wait or request (ADR 0027). They can also explicitly hand control back in the conversation through the Agent Session. A request alone never ends the Takeover (ADR 0004).
 _Avoid_: resume request, reclaim
 
 **Window Authorization** (窗口授权):

@@ -30,6 +30,7 @@ use agent_screen_model::session::Orphans;
 use agent_screen_model::shared_app::{
     Center, ClickEnd, ElementPress, Front, bound_click_reaches, element_press,
 };
+use agent_screen_model::takeover_end::{Hearing, Step};
 use base64::Engine;
 use futures::FutureExt;
 use gpui::{App, AsyncApp, Entity, WeakEntity};
@@ -1379,9 +1380,13 @@ async fn handle_one(
                 }
                 asked
             });
+            // Kept: the user's Keep the agent hasn't heard answers this
+            // ask, through the wait that follows, and they aren't asked
+            // again (ADR 0027).
             Ok(json!({
-                "requested": asked != ControlAsk::NotNeeded,
+                "requested": matches!(asked, ControlAsk::Asked | ControlAsk::AlreadyAsked),
                 "alreadyAsked": asked == ControlAsk::AlreadyAsked,
+                "kept": asked == ControlAsk::Kept,
             }))
         }
         "windowAccess" => window_access(&core, &p, cx).await,
@@ -1396,83 +1401,83 @@ async fn handle_one(
             });
             Ok(json!({ "withdrawn": withdrawn }))
         }
-        // The Done Signal that stands on a display now, for the MCP server
-        // to check after its screenshot that the one its wait heard still
-        // does (ADR 0027).
-        "doneSignal" => {
-            let id = display(&core, &p, false, cx)?;
-            let (takeover, current) = core.read_with(cx, |c, _| {
-                (
-                    c.displays
-                        .get(id)
-                        .is_some_and(|d| d.takeover && d.is_live()),
-                    c.displays.done_signal(id, std::time::Instant::now()),
-                )
-            });
-            Ok(json!({
-                "takeover": takeover,
-                "signal": current.map(|c| c.signal.tag()),
-                "signalId": current.map(|c| c.id),
-            }))
-        }
         "waitForControl" => {
             let id = display(&core, &p, false, cx)?;
-            let seconds = p
-                .number("timeoutSeconds")
-                .unwrap_or(100.0)
-                .clamp(1.0, 600.0);
             // The MCP server tells the agent when the user may be done
             // with a Takeover (ADR 0027). One built earlier doesn't know
             // that answer, and hears only the hand-back.
-            let signals = p.flag("doneSignals");
-            // The state as it stands, without waiting: the MCP server's
-            // last look once its agent's time is up.
-            let poll = p.flag("poll");
+            let hearing = Hearing::new(
+                std::time::Instant::now(),
+                p.number("timeoutSeconds"),
+                p.flag("doneSignals"),
+            );
             let wait = core.update(cx, |c, _| c.displays.wait_for_control(id));
+            // What still waits for the user, when the wait ends unanswered.
+            let unanswered = |cx: &mut AsyncApp| {
+                let open = core.read_with(cx, |c, _| c.displays.waiting_on(id));
+                Woken::of(open, Resolution::TimedOut)
+            };
             let mut done = None;
             let woken = match wait {
                 Wait::Now(woken) => woken,
-                Wait::Later(_) if poll => {
-                    let open = core.read_with(cx, |c, _| c.displays.waiting_on(id));
-                    Woken::of(open, Resolution::TimedOut)
-                }
+                // The model says what the wait does next (`wait_step`):
+                // sleep, look at a Done Signal, or stop at its deadline.
+                // The waiter stays in place all along, so an answer given
+                // while it looks, a hand-back or a Keep, is the answer.
                 Wait::Later(rx) => {
                     let mut rx = rx.fuse();
-                    let timer = FutureExt::fuse(
-                        cx.background_executor()
-                            .timer(Duration::from_secs_f64(seconds)),
-                    );
-                    futures::pin_mut!(timer);
-                    // Without Done Signals, only the answer or the timeout.
-                    let every = if signals {
-                        DONE_SIGNAL_TICK
-                    } else {
-                        Duration::from_secs(3600)
+                    let answered = |woken: Result<Woken, _>| {
+                        woken.unwrap_or(Woken::of(None, Resolution::Ended))
                     };
                     loop {
-                        let tick = FutureExt::fuse(cx.background_executor().timer(every));
-                        futures::pin_mut!(tick);
-                        futures::select! {
-                            woken = rx => break woken.unwrap_or(Woken::of(None, Resolution::Ended)),
-                            _ = timer => {
-                                // What still waits for the user.
-                                let open = core.read_with(cx, |c, _| c.displays.waiting_on(id));
-                                break Woken::of(open, Resolution::TimedOut);
+                        let step = core.read_with(cx, |c, _| {
+                            c.displays
+                                .wait_step(id, &hearing, std::time::Instant::now())
+                        });
+                        match step {
+                            Step::TimedOut => break unanswered(cx),
+                            Step::Sleep(span) => {
+                                let sleep = FutureExt::fuse(cx.background_executor().timer(span));
+                                futures::pin_mut!(sleep);
+                                futures::select_biased! {
+                                    woken = rx => break answered(woken),
+                                    _ = sleep => {}
+                                }
                             }
-                            _ = tick => {
-                                let signal = core.update(cx, |c, _| {
-                                    c.displays.take_done_signal(id, std::time::Instant::now())
+                            Step::Look(found) => {
+                                let look = FutureExt::fuse(look_at(&core, id, cx));
+                                let limit =
+                                    FutureExt::fuse(cx.background_executor().timer(LOOK_LIMIT));
+                                futures::pin_mut!(look, limit);
+                                // A look that fails or takes too long
+                                // still leaves the news.
+                                let shot = futures::select_biased! {
+                                    woken = rx => break answered(woken),
+                                    shot = look => shot,
+                                    _ = limit => None,
+                                };
+                                // Told only if it still stands: the user
+                                // may have come back meanwhile.
+                                let heard = core.update(cx, |c, _| {
+                                    c.displays.hear_done_signal(
+                                        id,
+                                        found.id,
+                                        std::time::Instant::now(),
+                                    )
                                 });
-                                if let Some(signal) = signal {
+                                if let Some(signal) = heard {
                                     log::info!(
                                         "display {id}: a wait for control hears Done Signal {}: {}",
                                         signal.id,
                                         signal.signal.tag()
                                     );
-                                    done = Some(signal);
-                                    let open = core.read_with(cx, |c, _| c.displays.waiting_on(id));
-                                    break Woken::of(open, Resolution::TimedOut);
+                                    done = Some((signal, shot));
+                                    break unanswered(cx);
                                 }
+                                log::info!(
+                                    "display {id}: Done Signal {} was withdrawn while the wait looked",
+                                    found.id
+                                );
                             }
                         }
                     }
@@ -1507,11 +1512,16 @@ async fn handle_one(
             out["helpOpen"] = json!(help_open);
             out["controlAsked"] = json!(control_asked);
             out["userIdleSeconds"] = json!(idle);
-            if let Some(done) = done {
+            if let Some((done, shot)) = done {
                 out["resolution"] = json!("userMayBeDone");
                 out["signal"] = json!(done.signal.tag());
                 out["signalId"] = json!(done.id);
                 out["signalReason"] = json!(done.signal.reason());
+                // The display as the wait saw it, for the agent to check
+                // its step.
+                if let Some(shot) = shot {
+                    out["screenshot"] = shot;
+                }
             }
             Ok(out)
         }
@@ -4870,8 +4880,40 @@ async fn hand_over(
     ]))
 }
 
-/// How often a wait for control looks for a Done Signal (ADR 0027).
-const DONE_SIGNAL_TICK: Duration = Duration::from_millis(250);
+/// How long a wait for control's look at the display may take before it
+/// tells the agent without a screenshot (ADR 0027).
+const LOOK_LIMIT: Duration = Duration::from_secs(3);
+
+/// A wait for control's look at display `id` after a Done Signal: the
+/// whole display, as a screenshot call gives it. None when it can't be
+/// taken; the wait still tells the news.
+fn look_at(
+    core: &Entity<Core>,
+    id: DisplayId,
+    cx: &mut AsyncApp,
+) -> impl Future<Output = Option<Value>> + use<> {
+    let size = core
+        .read_with(cx, |c, _| c.displays.get(id).map(|d| (d.width, d.height)))
+        .unwrap_or(DEFAULT_SIZE);
+    let scale = shot_scale(size);
+    let pixels = ((size.0 * scale).round(), (size.1 * scale).round());
+    let shot = cx
+        .background_executor()
+        .spawn(async move { screenshot::display(id, pixels, Format::Jpeg, None).map(encode_shot) });
+    async move {
+        match shot.await {
+            Ok(shot) => {
+                let mut shot = shot.into_json();
+                shot["scale"] = json!(scale);
+                Some(shot)
+            }
+            Err(e) => {
+                log::info!("display {id}: no screenshot for the Done Signal: {e}");
+                None
+            }
+        }
+    }
+}
 
 /// requestControl with `resume`: the agent ends the Takeover itself after
 /// a Done Signal, having seen its step done (ADR 0027). The user sees the

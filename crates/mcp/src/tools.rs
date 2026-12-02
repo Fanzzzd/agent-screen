@@ -398,7 +398,7 @@ pub fn definitions() -> Vec<Value> {
                 "control: user. Use user_instruction only for an explicit instruction from the user, never on your own judgment.",
                 "After a wait returns state: user_may_be_done, and only once you see your step done on screen, pass resume",
                 "with what you saw and that reply's signal_id: the Takeover ends, and the user sees a notice with Take Over. It is refused while the",
-                "user is still touching the display; with no sign they are done, it asks them as reason would.",
+                "user is still touching the display, and after they chose Keep Control; with no sign they are done, it asks them as reason would.",
             ],
             object(
                 json!({
@@ -1119,6 +1119,8 @@ async fn request_control(a: &Args<'_>, control: &Control) -> Result<Output, Cont
                 .await?;
             match reply.get("resumed").and_then(Value::as_bool) {
                 Some(true) => return Ok(Output::Object(resumed_output(&reply))),
+                // Only the plain lack of a signal asks the user. Every
+                // other refusal, their Keep above all, asks them nothing.
                 Some(false) => match reply.get("refused").and_then(Value::as_str) {
                     Some("noSignal") => {
                         asked_instead = true;
@@ -1150,83 +1152,34 @@ async fn request_control(a: &Args<'_>, control: &Control) -> Result<Output, Cont
 }
 
 /// Wait for control, telling the app this server hears Done Signals
-/// (ADR 0027). When the user may be done, a screenshot of the display
-/// comes along, so the agent can check its step at once. The signal must
-/// still stand after the screenshot: if the user came back, handed the
-/// display back, or the display ended meanwhile, the wait goes on and
-/// answers that instead, within the same timeout.
+/// (ADR 0027). The app's wait is the whole of it: when the user may be
+/// done it looks at the display itself, with its waiter still in place,
+/// and answers `userMayBeDone` only if the signal still stands after the
+/// look, within the one timeout. So nothing the user does meanwhile, a
+/// hand-back, a Keep or coming back to the display, is lost between two
+/// calls. The screenshot comes along for the agent to check its step.
 async fn wait_for_control(
     control: &Control,
     display: i64,
     timeout: Option<f64>,
 ) -> Result<(Value, Option<Value>), ControlError> {
-    let seconds = timeout.unwrap_or(100.0).clamp(1.0, 600.0);
-    let deadline = std::time::Instant::now() + Duration::from_secs_f64(seconds);
-    wait_for_control_until(control, display, timeout, deadline).await
-}
-
-/// `wait_for_control` up to `deadline`. Signals withdrawn one after
-/// another never stretch the call past it: once it has passed, the
-/// state as it stands is read without waiting, and answered.
-async fn wait_for_control_until(
-    control: &Control,
-    display: i64,
-    timeout: Option<f64>,
-    deadline: std::time::Instant,
-) -> Result<(Value, Option<Value>), ControlError> {
-    // The first wait takes the agent's timeout as given; one after a
-    // withdrawn signal, what is left of it.
-    let mut left = timeout;
-    loop {
-        let reply = control
-            .call(
-                "waitForControl",
-                json!({ "displayId": display, "timeoutSeconds": left, "doneSignals": true }),
-            )
-            .await?;
-        let out = describe_wait(&reply);
-        if out.get("state").and_then(Value::as_str) != Some("user_may_be_done") {
-            return Ok((out, None));
-        }
-        // Looking is allowed during a Takeover; a failed look still leaves
-        // the news.
-        let shot = control
-            .call("screenshot", json!({ "displayId": display }))
-            .await
-            .ok()
-            .map(|shot| {
-                let get = |key: &str| shot.get(key).cloned().unwrap_or(Value::Null);
-                image(&get("data"), &get("mimeType"))
-            });
-        let heard = reply.get("signalId").and_then(Value::as_u64);
-        let stands = control
-            .call("doneSignal", json!({ "displayId": display }))
-            .await
-            .is_ok_and(|now| {
-                now.get("takeover") == Some(&Value::Bool(true))
-                    && heard.is_some()
-                    && now.get("signalId").and_then(Value::as_u64) == heard
-            });
-        if stands {
-            return Ok((out, shot));
-        }
-        // Withdrawn while we looked: the next wait answers what happened,
-        // the display's end included, within what is left of the time.
-        let rest = deadline.saturating_duration_since(std::time::Instant::now());
-        if rest.is_zero() {
-            // Time is up: the hand-back, the display's end or the timeout,
-            // as it stands now. An app built before `poll` waits a second
-            // at most, and hears no signal.
-            let reply = control
-                .call(
-                    "waitForControl",
-                    json!({ "displayId": display, "timeoutSeconds": 1, "poll": true }),
-                )
-                .await?;
-            return Ok((describe_wait(&reply), None));
-        }
-        left = Some(rest.as_secs_f64());
-    }
+    let reply = control
+        .call(
+            "waitForControl",
+            json!({ "displayId": display, "timeoutSeconds": timeout, "doneSignals": true }),
+        )
+        .await?;
+    let out = describe_wait(&reply);
+    // A look that failed still leaves the news.
+    let shot = (out.get("state").and_then(Value::as_str) == Some("user_may_be_done"))
+        .then(|| reply.get("screenshot"))
+        .flatten()
+        .filter(|shot| shot.get("data").is_some_and(Value::is_string))
+        .map(|shot| {
+            let get = |key: &str| shot.get(key).cloned().unwrap_or(Value::Null);
+            image(&get("data"), &get("mimeType"))
+        });
+    Ok((out, shot))
 }
 
 fn with_shot(out: Value, shot: Option<Value>) -> Output {
@@ -1254,6 +1207,13 @@ fn resumed_output(reply: &Object) -> Value {
             "refused": "stale",
             "note": "The user came back to the display after that signal, so the Takeover goes on. Call wait_for_control; it tells you when they may be done again, with a new signal_id."
         }),
+        (_, Some("kept")) => json!({
+            "control": "user",
+            "resumed": false,
+            "refused": "kept",
+            "kept": true,
+            "note": "The user chose to keep control of the display after that signal, so the Takeover goes on and they weren't asked again. Don't ask again right away; call wait_for_control to wait until they hand it back, or until it says they may be done again, with a new signal_id."
+        }),
         (_, Some("recentInput")) => {
             let ago = reply
                 .get("inputSecondsAgo")
@@ -1266,9 +1226,16 @@ fn resumed_output(reply: &Object) -> Value {
                 "note": format!("The user touched the display {ago:.0} s ago, so they may still be at it; the Takeover goes on. Call wait_for_control, and check again when it says they may be done.")
             })
         }
-        _ => {
+        (_, Some("notInTakeover")) | (_, None) => {
             json!({ "control": "agent", "resumed": false, "note": "You had control already; nothing changed." })
         }
+        // A refusal a newer app gives: the Takeover goes on.
+        (_, Some(other)) => json!({
+            "control": "user",
+            "resumed": false,
+            "refused": other,
+            "note": "Agent Screen refused to end the Takeover, so it goes on. Call wait_for_control."
+        }),
     }
 }
 
@@ -3589,11 +3556,7 @@ mod tests {
                 let mut lines = BufReader::new(app_reads).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let request: Value = serde_json::from_str(&line).unwrap();
-                    let mut method = request["method"].as_str().unwrap().to_string();
-                    // A look without a wait, scripted as `method(poll)`.
-                    if request["params"]["poll"] == true {
-                        method.push_str("(poll)");
-                    }
+                    let method = request["method"].as_str().unwrap().to_string();
                     let next = {
                         let mut script = script.lock().unwrap();
                         match script.front() {
@@ -3641,118 +3604,126 @@ mod tests {
         Ok(json!({ "data": "AAAA", "mimeType": "image/png" }))
     }
 
-    /// GH#352 review 5: the display ended while the screenshot was taken;
-    /// the wait keeps that outcome and never says the user can resume.
+    /// GH#352 reviews 1 and 3: the wait is one call. The app looks and
+    /// rechecks the signal inside its own wait, so the MCP server takes no
+    /// screenshot, rechecks nothing and waits no second time.
     #[tokio::test]
-    async fn a_display_that_ends_during_the_screenshot_is_not_user_may_be_done() {
+    async fn a_done_signal_comes_from_one_call_with_its_id_and_screenshot() {
+        let mut reply = may_be_done(3).unwrap();
+        reply["screenshot"] = shot().unwrap();
         let (control, called) = scripted(vec![
-            ("waitForControl", may_be_done(3)),
-            ("screenshot", Err("display 7 ended")),
-            ("doneSignal", Err("display 7 ended")),
-            ("waitForControl", Err("display 7 ended")),
-        ]);
-        let result = wait_for_control(&control, 7, Some(20.0)).await;
-        let error = result.expect_err("the display's end, not user_may_be_done");
-        assert!(error.to_string().contains("ended"), "{error}");
-        assert_eq!(
-            *called.lock().unwrap(),
-            [
-                "waitForControl",
-                "screenshot",
-                "doneSignal",
-                "waitForControl"
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_signal_withdrawn_during_the_screenshot_waits_again() {
-        // The user reopened the Viewer while the screenshot was taken,
-        // then handed the display back.
-        let (control, _) = scripted(vec![
-            ("waitForControl", may_be_done(3)),
+            ("waitForControl", Ok(reply)),
             ("screenshot", shot()),
-            (
-                "doneSignal",
-                Ok(json!({ "takeover": true, "signal": null, "signalId": null })),
-            ),
-            (
-                "waitForControl",
-                Ok(json!({ "resolution": "handedBack", "outcome": "handedBack" })),
-            ),
-        ]);
-        let (out, image) = wait_for_control(&control, 7, Some(20.0)).await.unwrap();
-        assert_eq!(out["control"], "agent", "{out}");
-        assert!(out.get("state").is_none());
-        assert!(image.is_none());
-    }
-
-    /// GH#352 review round 2, 5: a signal withdrawn past the deadline
-    /// starts no new wait; the state as it stands is read without one.
-    #[tokio::test]
-    async fn a_signal_withdrawn_past_the_deadline_reads_the_state_once() {
-        let withdrawn = || Ok(json!({ "takeover": true, "signal": null, "signalId": null }));
-        let (control, called) = scripted(vec![
-            ("waitForControl", may_be_done(3)),
-            ("screenshot", shot()),
-            ("doneSignal", withdrawn()),
-            (
-                "waitForControl(poll)",
-                Ok(json!({ "resolution": "timedOut", "outcome": "timedOut" })),
-            ),
-        ]);
-        let deadline = std::time::Instant::now();
-        let (out, image) = wait_for_control_until(&control, 7, Some(20.0), deadline)
-            .await
-            .unwrap();
-        assert_eq!(out["control"], "user", "{out}");
-        assert!(out.get("state").is_none(), "{out}");
-        assert!(image.is_none());
-        assert_eq!(
-            *called.lock().unwrap(),
-            [
-                "waitForControl",
-                "screenshot",
-                "doneSignal",
-                "waitForControl(poll)"
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_signal_that_still_stands_comes_with_its_id_and_screenshot() {
-        let (control, _) = scripted(vec![
-            ("waitForControl", may_be_done(3)),
-            ("screenshot", shot()),
-            (
-                "doneSignal",
-                Ok(json!({ "takeover": true, "signal": "viewerClosed", "signalId": 3 })),
-            ),
+            ("waitForControl", may_be_done(4)),
         ]);
         let (out, image) = wait_for_control(&control, 7, Some(20.0)).await.unwrap();
         assert_eq!(out["state"], "user_may_be_done");
         assert_eq!(out["signal_id"], 3);
-        assert!(image.is_some());
+        assert_eq!(image.unwrap()["type"], "image");
+        assert_eq!(*called.lock().unwrap(), ["waitForControl"]);
     }
 
     #[tokio::test]
-    async fn a_newer_signal_than_the_one_heard_waits_again() {
-        let (control, _) = scripted(vec![
-            ("waitForControl", may_be_done(3)),
-            ("screenshot", shot()),
+    async fn a_done_signal_without_a_screenshot_still_tells_the_news() {
+        let (control, called) = scripted(vec![("waitForControl", may_be_done(3))]);
+        let (out, image) = wait_for_control(&control, 7, Some(20.0)).await.unwrap();
+        assert_eq!(out["state"], "user_may_be_done");
+        assert!(image.is_none());
+        assert_eq!(*called.lock().unwrap(), ["waitForControl"]);
+    }
+
+    /// GH#352 review 5: the display ended while the app's wait looked;
+    /// the wait keeps that outcome and never says the user can resume.
+    #[tokio::test]
+    async fn a_display_that_ends_during_the_wait_is_not_user_may_be_done() {
+        let (control, _) = scripted(vec![("waitForControl", Err("display 7 ended"))]);
+        let error = wait_for_control(&control, 7, Some(20.0))
+            .await
+            .expect_err("the display's end, not user_may_be_done");
+        assert!(error.to_string().contains("ended"), "{error}");
+    }
+
+    /// GH#352 review 3, finding 3: the user's Keep during the look is the
+    /// wait's answer, and no screenshot of another answer rides along.
+    #[tokio::test]
+    async fn a_keep_is_the_waits_answer_and_carries_no_screenshot() {
+        let mut kept = json!({ "resolution": "kept", "request": "control", "outcome": "kept" });
+        kept["screenshot"] = shot().unwrap();
+        let (control, _) = scripted(vec![("waitForControl", Ok(kept))]);
+        let (out, image) = wait_for_control(&control, 7, Some(20.0)).await.unwrap();
+        assert_eq!(out["control"], "user");
+        assert_eq!(out["kept"], true);
+        assert!(image.is_none());
+    }
+
+    /// GH#352 review 3, finding 4: after the user's Keep, a resume asks
+    /// them nothing: no Control Request, no wait.
+    #[tokio::test]
+    async fn a_resume_refused_as_kept_opens_no_control_request() {
+        let (control, called) = scripted(vec![
             (
-                "doneSignal",
-                Ok(json!({ "takeover": true, "signal": "idle", "signalId": 5 })),
+                "requestControl",
+                Ok(json!({ "resumed": false, "refused": "kept" })),
             ),
-            ("waitForControl", may_be_done(5)),
-            ("screenshot", shot()),
+            ("requestControl", Ok(json!({ "requested": true }))),
+            ("waitForControl", may_be_done(9)),
+        ]);
+        let args = json!({ "display_id": 7, "resume": "The inbox shows.", "signal_id": 3 });
+        let Output::Object(out) = request_control(&Args(args.as_object().unwrap()), &control)
+            .await
+            .unwrap()
+        else {
+            panic!("an object");
+        };
+        assert_eq!(out["control"], "user", "{out}");
+        assert_eq!(out["resumed"], false);
+        assert_eq!(out["refused"], "kept");
+        assert_eq!(out["kept"], true);
+        let note = out["note"].as_str().unwrap();
+        assert!(note.contains("keep control") && note.contains("Don't ask again"));
+        assert_eq!(
+            *called.lock().unwrap(),
+            ["requestControl"],
+            "the user isn't asked, and nothing waits"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resume_with_no_signal_asks_the_user_instead() {
+        let (control, called) = scripted(vec![
             (
-                "doneSignal",
-                Ok(json!({ "takeover": true, "signal": "idle", "signalId": 5 })),
+                "requestControl",
+                Ok(json!({ "resumed": false, "refused": "noSignal" })),
+            ),
+            ("requestControl", Ok(json!({ "requested": true }))),
+            (
+                "waitForControl",
+                Ok(
+                    json!({ "resolution": "timedOut", "request": "control", "outcome": "timedOut" }),
+                ),
             ),
         ]);
-        let (out, _) = wait_for_control(&control, 7, Some(20.0)).await.unwrap();
-        assert_eq!(out["signal_id"], 5);
+        let args = json!({ "display_id": 7, "resume": "The inbox shows.", "signal_id": 3 });
+        let Output::Object(out) = request_control(&Args(args.as_object().unwrap()), &control)
+            .await
+            .unwrap()
+        else {
+            panic!("an object");
+        };
+        assert_eq!(out["resumed"], false);
+        assert!(out["note"].as_str().unwrap().contains("no sign"), "{out}");
+        assert_eq!(
+            *called.lock().unwrap(),
+            ["requestControl", "requestControl", "waitForControl"]
+        );
+    }
+
+    #[test]
+    fn a_refusal_this_server_doesnt_know_keeps_the_takeover() {
+        let reply = json!({ "resumed": false, "refused": "somethingNew" });
+        let out = resumed_output(reply.as_object().unwrap());
+        assert_eq!(out["control"], "user");
+        assert_eq!(out["resumed"], false);
     }
 
     #[test]
