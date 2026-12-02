@@ -189,6 +189,9 @@ pub fn map(drawn: Point, g: &Geometry) -> Point {
 /// cursor lands at least `EXIT_OUTSET` off the picture. Forced ends don't
 /// use it: they leave `drawn` where it is.
 pub fn warp_back(drawn: Point, picture: Rect) -> Point {
+    if !has_area(picture) {
+        return drawn;
+    }
     let out = |v: f64, lo: f64, hi: f64| {
         if v < lo {
             lo - EXIT_OUTSET
@@ -329,6 +332,19 @@ impl State {
             return Vec::new();
         };
         let mut next = Point::new(drawn.x + delta.x, drawn.y + delta.y);
+        // The picture or display lost its area under the pointer: a forced
+        // end where the cursor is, never a jump to an empty rect's corner.
+        if !has_area(g.picture) || !has_area(g.display) {
+            *drawn = next;
+            let why = if has_area(g.display) {
+                Leave::ViewerCollapsed
+            } else {
+                Leave::DisplayEnded
+            };
+            let mut effects = vec![Effect::SetEventLocation(next)];
+            effects.extend(self.end(why, g));
+            return effects;
+        }
         if button_held {
             next = clamp_into(next, g.picture, 0.0);
         }
@@ -346,7 +362,9 @@ impl State {
     }
 
     /// A button came up. A drag clamped to the picture's edge stays on
-    /// until the next move carries `drawn` off it.
+    /// until the next move carries `drawn` off it. The macOS side ends
+    /// Passthrough (a forced end) when the Viewer moves or shrinks during
+    /// a drag, before a release could land off the picture.
     pub fn release(&mut self, g: &Geometry) -> Vec<Effect> {
         self.motion(Point::default(), false, g)
     }
@@ -629,10 +647,21 @@ mod tests {
         };
         let effects = s.motion(Point::new(1.0, 0.0), false, &collapsed);
         assert_eq!(s, State::Off);
-        assert!(effects.iter().all(|e| match e {
-            Effect::SetEventLocation(q) | Effect::WarpTo(q) => q.x.is_finite() && q.y.is_finite(),
-            _ => true,
-        }));
+        assert_eq!(warp(&effects), Point::new(301.0, 400.0), "no jump");
+        // The same with a button held, and with the display gone.
+        let mut s = on_at(p, &g);
+        let effects = s.motion(Point::new(1.0, 0.0), true, &collapsed);
+        assert_eq!(s, State::Off);
+        assert_eq!(warp(&effects), Point::new(301.0, 400.0));
+        let gone = Geometry {
+            picture: g.picture,
+            display: Rect::new(0.0, 0.0, 0.0, 0.0),
+        };
+        let mut s = on_at(p, &g);
+        let effects = s.motion(Point::new(1.0, 0.0), false, &gone);
+        assert_eq!(s, State::Off);
+        assert_eq!(warp(&effects), Point::new(301.0, 400.0));
+        assert_eq!(warp_back(p, Rect::new(0.0, 0.0, 0.0, 0.0)), p);
     }
 
     #[test]
