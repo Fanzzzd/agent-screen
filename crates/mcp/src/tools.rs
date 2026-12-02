@@ -348,7 +348,8 @@ pub fn definitions() -> Vec<Value> {
             &[
                 "Block until the user stops operating your display (a Takeover) and hands it back, or until the timeout.",
                 "Call it after any tool fails with a takeover error. Returns at once if you already have control.",
-                "When the user collapses the Viewer or stops touching the display, it returns state: user_may_be_done",
+                "When the user collapses the Viewer, Agent Screen asks them at once whether you may continue; their answer",
+                "returns here. When they collapse it or stop touching the display, it also returns state: user_may_be_done",
                 "with a screenshot: check your step, then call request_control with resume if it is done, or wait again.",
             ],
             object(
@@ -398,7 +399,7 @@ pub fn definitions() -> Vec<Value> {
                 "control: user. Use user_instruction only for an explicit instruction from the user, never on your own judgment.",
                 "After a wait returns state: user_may_be_done, and only once you see your step done on screen, pass resume",
                 "with what you saw and that reply's signal_id: the Takeover ends, and the user sees a notice with Take Over. It is refused while the",
-                "user is still touching the display, and after they chose Keep Control; with no sign they are done, it asks them as reason would.",
+                "user is still touching the display, after they chose Keep Control, and with no sign they are done; a refusal asks them nothing.",
             ],
             object(
                 json!({
@@ -1084,69 +1085,32 @@ async fn request_control(a: &Args<'_>, control: &Control) -> Result<Output, Cont
         return Ok(Output::Object(json!({ "withdrawn": withdrawn })));
     }
     let resume = a.string("resume")?.filter(|r| !r.trim().is_empty());
-    // The signal the agent heard: one the user withdrew since can't end
-    // the Takeover.
-    let signal_id = match (&resume, a.int("signal_id")?) {
-        (Some(_), None) => {
-            return Err(ControlError::invalid(
-                "signal_id is required with resume: pass the signal_id from the user_may_be_done reply",
-            ));
-        }
-        (_, id) => id,
-    };
     let reason = match (&resume, a.string("reason")?) {
         (Some(why), _) => why.clone(),
         (None, Some(reason)) => reason,
         (None, None) => return Err(ControlError::invalid("reason is required")),
     };
-    let ask = || {
-        control.call(
-            "requestControl",
-            json!({ "displayId": display, "reason": reason }),
-        )
-    };
+    let mut call = json!({ "displayId": display, "reason": reason });
     // resume: the agent saw its step done after the user seemed done, and
-    // ends the Takeover itself (ADR 0027). Without a sign that they are
-    // done, the user is asked as before.
-    let mut asked_instead = false;
-    let asked = match &resume {
-        Some(why) => {
-            let reply = control
-                .call(
-                    "requestControl",
-                    json!({ "displayId": display, "resume": why, "signalId": signal_id, "reason": why }),
-                )
-                .await?;
-            match reply.get("resumed").and_then(Value::as_bool) {
-                Some(true) => return Ok(Output::Object(resumed_output(&reply))),
-                // Only the plain lack of a signal asks the user. Every
-                // other refusal, their Keep above all, asks them nothing.
-                Some(false) => match reply.get("refused").and_then(Value::as_str) {
-                    Some("noSignal") => {
-                        asked_instead = true;
-                        ask().await?
-                    }
-                    _ => return Ok(Output::Object(resumed_output(&reply))),
-                },
-                // An app built before ADR 0027 read it as a Control Request.
-                None => {
-                    asked_instead = true;
-                    reply
-                }
-            }
-        }
-        None => ask().await?,
-    };
+    // ends the Takeover itself, on the signal it heard (ADR 0027). Refused,
+    // it asks the user nothing.
+    if resume.is_some() {
+        let id = a.int("signal_id")?.ok_or_else(|| {
+            ControlError::invalid(
+                "signal_id is required with resume: pass the signal_id from the user_may_be_done reply",
+            )
+        })?;
+        call["resume"] = json!(reason);
+        call["signalId"] = json!(id);
+    }
+    let asked = control.call("requestControl", call).await?;
+    // An app built before ADR 0027 reads resume as a Control Request.
+    if asked.get("resumed").is_some() {
+        return Ok(Output::Object(resumed_output(&asked)));
+    }
     let (mut out, shot) = wait_for_control(control, display, a.number("timeout_seconds")?).await?;
     if asked.get("alreadyAsked") == Some(&Value::Bool(true)) {
         out["alreadyAsked"] = json!(true);
-    }
-    if asked_instead {
-        out["resumed"] = json!(false);
-        let note = out.get("note").and_then(Value::as_str).unwrap_or_default();
-        out["note"] = json!(format!(
-            "There was no sign the user is done (they haven't left the Viewer or gone quiet), so the Takeover went on and you asked them to hand the display back instead. {note}"
-        ));
     }
     Ok(with_shot(out, shot))
 }
@@ -1212,7 +1176,13 @@ fn resumed_output(reply: &Object) -> Value {
             "resumed": false,
             "refused": "kept",
             "kept": true,
-            "note": "The user chose to keep control of the display after that signal, so the Takeover goes on and they weren't asked again. Don't ask again right away; call wait_for_control to wait until they hand it back, or until it says they may be done again, with a new signal_id."
+            "note": "The user chose Keep Control, so the Takeover goes on. Don't ask again right away; call wait_for_control to wait until they hand it back, or until it says they may be done again, with a new signal_id."
+        }),
+        (_, Some("noSignal")) => json!({
+            "control": "user",
+            "resumed": false,
+            "refused": "no_signal",
+            "note": "There is no sign the user is done, so the Takeover goes on and nobody was asked. Call wait_for_control, or request_control with reason to ask them."
         }),
         (_, Some("recentInput")) => {
             let ago = reply
@@ -3656,52 +3626,45 @@ mod tests {
         assert!(image.is_none());
     }
 
-    /// GH#352 review 3, finding 4: after the user's Keep, a resume asks
-    /// them nothing: no Control Request, no wait.
+    /// GH#352 review 3, finding 4: a refused resume, whatever the reason,
+    /// asks the user nothing: no Control Request, no wait.
     #[tokio::test]
-    async fn a_resume_refused_as_kept_opens_no_control_request() {
-        let (control, called) = scripted(vec![
-            (
-                "requestControl",
-                Ok(json!({ "resumed": false, "refused": "kept" })),
-            ),
-            ("requestControl", Ok(json!({ "requested": true }))),
-            ("waitForControl", may_be_done(9)),
-        ]);
-        let args = json!({ "display_id": 7, "resume": "The inbox shows.", "signal_id": 3 });
-        let Output::Object(out) = request_control(&Args(args.as_object().unwrap()), &control)
-            .await
-            .unwrap()
-        else {
-            panic!("an object");
-        };
-        assert_eq!(out["control"], "user", "{out}");
-        assert_eq!(out["resumed"], false);
-        assert_eq!(out["refused"], "kept");
-        assert_eq!(out["kept"], true);
-        let note = out["note"].as_str().unwrap();
-        assert!(note.contains("keep control") && note.contains("Don't ask again"));
-        assert_eq!(
-            *called.lock().unwrap(),
-            ["requestControl"],
-            "the user isn't asked, and nothing waits"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_resume_with_no_signal_asks_the_user_instead() {
-        let (control, called) = scripted(vec![
-            (
-                "requestControl",
-                Ok(json!({ "resumed": false, "refused": "noSignal" })),
-            ),
-            ("requestControl", Ok(json!({ "requested": true }))),
-            (
-                "waitForControl",
-                Ok(
-                    json!({ "resolution": "timedOut", "request": "control", "outcome": "timedOut" }),
+    async fn a_refused_resume_asks_the_user_nothing() {
+        for (refused, said) in [
+            ("kept", "Don't ask again"),
+            ("noSignal", "nobody was asked"),
+            ("stale", "wait_for_control"),
+            ("somethingNew", "wait_for_control"),
+        ] {
+            let (control, called) = scripted(vec![
+                (
+                    "requestControl",
+                    Ok(json!({ "resumed": false, "refused": refused })),
                 ),
-            ),
+                ("requestControl", Ok(json!({ "requested": true }))),
+                ("waitForControl", may_be_done(9)),
+            ]);
+            let args = json!({ "display_id": 7, "resume": "The inbox shows.", "signal_id": 3 });
+            let Output::Object(out) = request_control(&Args(args.as_object().unwrap()), &control)
+                .await
+                .unwrap()
+            else {
+                panic!("an object");
+            };
+            assert_eq!(out["control"], "user", "{out}");
+            assert_eq!(out["resumed"], false);
+            assert!(out["note"].as_str().unwrap().contains(said), "{out}");
+            assert_eq!(*called.lock().unwrap(), ["requestControl"], "{refused}");
+        }
+    }
+
+    /// An app from before ADR 0027 reads resume as a Control Request: the
+    /// call waits for the answer as reason does.
+    #[tokio::test]
+    async fn a_resume_to_an_old_app_waits_as_a_request_does() {
+        let (control, called) = scripted(vec![
+            ("requestControl", Ok(json!({ "requested": true }))),
+            ("waitForControl", Ok(json!({ "resolution": "handedBack" }))),
         ]);
         let args = json!({ "display_id": 7, "resume": "The inbox shows.", "signal_id": 3 });
         let Output::Object(out) = request_control(&Args(args.as_object().unwrap()), &control)
@@ -3710,28 +3673,10 @@ mod tests {
         else {
             panic!("an object");
         };
-        assert_eq!(out["resumed"], false);
-        assert!(out["note"].as_str().unwrap().contains("no sign"), "{out}");
+        assert_eq!(out["control"], "agent", "{out}");
         assert_eq!(
             *called.lock().unwrap(),
-            ["requestControl", "requestControl", "waitForControl"]
+            ["requestControl", "waitForControl"]
         );
-    }
-
-    #[test]
-    fn a_refusal_this_server_doesnt_know_keeps_the_takeover() {
-        let reply = json!({ "resumed": false, "refused": "somethingNew" });
-        let out = resumed_output(reply.as_object().unwrap());
-        assert_eq!(out["control"], "user");
-        assert_eq!(out["resumed"], false);
-    }
-
-    #[test]
-    fn a_stale_resume_says_to_wait_again() {
-        let reply = json!({ "resumed": false, "refused": "stale" });
-        let out = resumed_output(reply.as_object().unwrap());
-        assert_eq!(out["control"], "user");
-        assert_eq!(out["refused"], "stale");
-        assert!(out["note"].as_str().unwrap().contains("wait_for_control"));
     }
 }

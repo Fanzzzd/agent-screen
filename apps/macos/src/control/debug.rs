@@ -50,70 +50,35 @@ pub(super) async fn handle(
             });
             Ok(json!({}))
         }
-        // Test hook: what the Takeover's watch hears (ADR 0027), as the
-        // Viewer would tell it. `signal`: viewerClosed or viewerSwitched
-        // fire that Done Signal; viewerMoved is the app moving the Viewer
-        // off the display itself; idle notes input IDLE_DONE ago, which
-        // fires the idle one; input notes the user's input `agoMs` ago;
-        // press and release note a press going down or up `agoMs` ago;
-        // viewerBack reopens the Viewer on the display.
+        // Test hook: the user's input on a display in a Takeover (ADR 0027),
+        // as the Viewer reports it: `signal` input notes it `agoMs` ago;
+        // press and release note a press going down or up then. The
+        // Viewer leaving or coming back goes through debugShow viewer and
+        // collapse, the real path.
         "debugDoneSignal" => {
-            use agent_screen_model::takeover_end::{Departure, IDLE_DONE, Signal};
             let id = match display(core, p, false, cx) {
                 Ok(id) => id,
                 Err(e) => return Some(Err(e)),
             };
             let signal = p.string("signal").unwrap_or_default();
             let now = std::time::Instant::now();
-            let ago = |d: Duration| now.checked_sub(d).unwrap_or(now);
-            let known = core.update(cx, |c, cx| {
+            let ago = Duration::from_millis(p.int("agoMs").unwrap_or(0).max(0) as u64);
+            let at = now.checked_sub(ago).unwrap_or(now);
+            core.update(cx, |c, cx| {
                 let d = &mut c.displays;
                 match signal.as_str() {
-                    "input" => d.note_takeover_input(
-                        id,
-                        ago(Duration::from_millis(
-                            p.int("agoMs").unwrap_or(0).max(0) as u64
-                        )),
-                    ),
-                    "idle" => d.note_takeover_input(id, ago(IDLE_DONE)),
-                    "press" | "release" => d.note_takeover_press(
-                        id,
-                        ago(Duration::from_millis(
-                            p.int("agoMs").unwrap_or(0).max(0) as u64
-                        )),
-                        signal == "press",
-                    ),
-                    "viewerBack" => d.note_viewer_back(id, now),
-                    "viewerMoved" => d.note_viewer_left(id, now, Departure::ByApp),
-                    other => match Signal::parse(other) {
-                        Some(Signal::ViewerClosed) => {
-                            d.note_viewer_left(id, now, Departure::Collapsed)
-                        }
-                        Some(Signal::ViewerSwitched) => {
-                            d.note_viewer_left(id, now, Departure::Switched)
-                        }
-                        _ => return false,
-                    },
+                    "input" => d.note_takeover_input(id, at),
+                    "press" | "release" => d.note_takeover_press(id, at, signal == "press"),
+                    _ => return Err(ControlError::invalid("signal is input, press or release")),
                 }
                 cx.notify();
-                true
-            });
-            if !known {
-                return Some(Err(ControlError::invalid(
-                    "signal is viewerClosed, viewerSwitched, viewerMoved, viewerBack, idle, input, press or release",
-                )));
-            }
-            let (current, held) = core.read_with(cx, |c, _| {
-                (
-                    c.displays.done_signal(id, now),
-                    c.displays.takeover_press_held(id),
-                )
-            });
-            Ok(json!({
-                "current": current.map(|c| c.signal.tag()),
-                "signalId": current.map(|c| c.id),
-                "held": held,
-            }))
+                let current = d.done_signal(id, now);
+                Ok(json!({
+                    "current": current.map(|c| c.signal.tag()),
+                    "signalId": current.map(|c| c.id),
+                    "held": d.takeover_press_held(id),
+                }))
+            })
         }
         // Move any window, by pid and id, to a global point: a test puts a
         // system alert on an agent display with it.

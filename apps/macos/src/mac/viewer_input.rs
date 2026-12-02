@@ -83,7 +83,8 @@ const REPORT_EVERY: Duration = Duration::from_millis(100);
 /// idle (ADR 0027). Every forwarded event, AppKit's or not, and every
 /// change of `pressed` while the Viewer shows the display comes through
 /// here. When the Viewer stops showing a display, the shell's
-/// `note_viewer_left` ends the hold there instead.
+/// `note_viewer_left` ends the hold there instead. The one input source
+/// for Done Signals: Viewer Passthrough swaps it for HID idle here.
 fn report_input(s: &mut State) {
     let Some(display) = s.display.as_ref().map(|(d, _)| *d) else {
         return;

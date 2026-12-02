@@ -1,12 +1,13 @@
 //! When a Takeover may be over without the user's hand-back (ADR 0027).
 //!
 //! The user often finishes the step an agent asked for, then collapses the
-//! Viewer or walks away without pressing Let … Continue. A Done Signal
-//! tells the agent's wait that the user may be done; it is never a
-//! hand-back by itself. The agent looks, and only when it sees its step
-//! done may it end the Takeover itself, on the signal it heard, and never
-//! while the user holds a press or touched the display in the last
-//! `RESUME_GUARD`.
+//! Viewer or walks away without pressing Let … Continue. When they collapse
+//! it or switch it away, Agent Screen asks them at once with a Control
+//! Request of its own. A Done Signal tells the agent's wait that the user
+//! may be done; it is never a hand-back by itself. The agent looks, and
+//! only when it sees its step done may it end the Takeover itself, on the
+//! signal it heard, and never while the user holds a press or touched the
+//! display in the last `RESUME_GUARD`.
 //!
 //! One [`Watch`] per Takeover owns the whole of it. The app and the MCP
 //! server report what happened and read what it decides:
@@ -14,10 +15,13 @@
 //! - Issue. The user collapsed the Viewer, or switched it to another
 //!   display, since their last input on this display; or they gave the
 //!   display input, then none for `IDLE_DONE`, with no press held.
+//! - Ask. The user's collapse or switch also opens a Control Request
+//!   (`Ask::Control { left: true }`), unless one is open or they kept
+//!   control. The Viewer showing the display again withdraws it.
 //! - Withdraw. Any input on the display, the Viewer showing it again, or
 //!   the user's Keep to a Control Request. Each gives the next signal a
-//!   new id. After Keep none stands until the user gives the display input
-//!   again.
+//!   new id. After Keep neither a signal nor that ask comes until the user
+//!   gives the display input again.
 //! - Hold. A press is never idle. The Viewer leaving the display ends a
 //!   press held there, whoever moved it, as the user's input at that
 //!   moment, and none can be held there until the Viewer is back; only
@@ -28,14 +32,11 @@
 //!   that comes during the look, a hand-back or a Keep, wins.
 //! - Deadline. A wait has one, set when it starts ([`Hearing`]). A signal
 //!   withdrawn during the look leaves what is left of it, however short.
-//! - Keep. A Keep no wait heard reaches the agent with its next wait, ask
-//!   or resume, once. A resume on a signal the Keep withdrew is refused as
-//!   kept, and asks the user nothing.
 //! - Resume. On the id the agent heard, past the guard, with no press
-//!   held.
+//!   held, and never after Keep without fresh input.
 
-use crate::model::{DisplayId, Displays};
-use crate::request::Effect;
+use crate::model::{Display, DisplayId, Displays};
+use crate::request::{Ask, Effect, Kind, Resolution};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -147,8 +148,8 @@ pub struct Current {
 pub enum Refused {
     /// No Takeover on a live display: the agent has control already.
     NotInTakeover,
-    /// The user answered Keep since that signal: they keep control on
-    /// purpose, and aren't asked again.
+    /// The user answered Keep and hasn't touched the display since: they
+    /// keep control on purpose.
     Kept,
     /// No current Done Signal: only the user can hand the display back.
     NoSignal,
@@ -195,14 +196,10 @@ pub struct Watch {
     epoch: u64,
     /// The id a wait told its agent.
     heard: Option<u64>,
-    /// The user answered Keep to the agent's Control Request: no signal
-    /// stands until they give the display input again.
+    /// The user answered Keep to a Control Request: no signal stands, and
+    /// leaving the Viewer asks nothing, until they give the display input
+    /// again.
     kept: bool,
-    /// The last id that Keep withdrew: a resume on it, or on one before
-    /// it, is refused as kept for the rest of the Takeover.
-    kept_through: Option<u64>,
-    /// That Keep hasn't reached the agent: no wait was there to hear it.
-    keep_unheard: bool,
 }
 
 impl Watch {
@@ -227,26 +224,12 @@ impl Watch {
     /// The user answered Keep: they keep control on purpose. Every signal
     /// issued so far is withdrawn, and none stands, the Viewer leaving
     /// included, until they give the display input again and a fresh
-    /// collapse or quiet follows. `heard`: a wait was there to tell the
-    /// agent; else the agent's next wait, ask or resume tells it.
-    pub fn keep(&mut self, heard: bool) {
+    /// collapse or quiet follows.
+    pub fn keep(&mut self) {
         self.kept = true;
-        self.kept_through = Some(self.epoch);
-        self.keep_unheard = !heard;
         self.left = None;
         self.quiet_since = None;
         self.epoch += 1;
-    }
-
-    /// Whether the user's Keep still waits to reach the agent.
-    pub fn keep_unheard(&self) -> bool {
-        self.keep_unheard
-    }
-
-    /// The agent hears the user's Keep now, if it hadn't. Whether it
-    /// hadn't.
-    pub fn tell_keep(&mut self) -> bool {
-        std::mem::take(&mut self.keep_unheard)
     }
 
     /// A press goes down (`held`) or comes up on the display: input, and
@@ -261,18 +244,21 @@ impl Watch {
     /// The Viewer stopped showing the display at `at`. No press reaches
     /// it any more, so one held ends here, whoever moved the Viewer, and
     /// counts as the user's input at that moment: they were at it. Only
-    /// the user's own collapse or switch is a signal.
-    pub fn viewer_left(&mut self, at: Instant, how: Departure) {
+    /// the user's own collapse or switch is a signal. Whether to ask the
+    /// user at once: theirs, and they haven't kept control.
+    pub fn viewer_left(&mut self, at: Instant, how: Departure) -> bool {
         if self.held {
             self.press(at, false);
         }
         self.away = true;
-        if let Some(signal) = how.signal()
-            && self.left.is_none()
-        {
+        let Some(signal) = how.signal() else {
+            return false;
+        };
+        if self.left.is_none() {
             self.left = Some(signal);
             self.epoch += 1;
         }
+        !self.kept
     }
 
     /// The Viewer shows the display again at `at`: the user is back to
@@ -334,7 +320,7 @@ impl Watch {
 
     /// Whether the agent may end the Takeover now on signal `id`.
     pub fn may_resume(&self, id: u64, now: Instant) -> Result<Signal, Refused> {
-        if self.kept || self.kept_through.is_some_and(|through| id <= through) {
+        if self.kept {
             return Err(Refused::Kept);
         }
         let current = self.current(now).ok_or(Refused::NoSignal)?;
@@ -387,10 +373,12 @@ pub enum Step {
 }
 
 impl<H> Displays<H> {
+    fn in_takeover(&mut self, id: DisplayId) -> Option<&mut Display<H>> {
+        self.get_mut(id).filter(|d| d.takeover && d.is_live())
+    }
+
     fn watched(&mut self, id: DisplayId) -> Option<&mut Watch> {
-        self.get_mut(id)
-            .filter(|d| d.takeover && d.is_live())
-            .map(|d| &mut d.takeover_watch)
+        self.in_takeover(id).map(|d| &mut d.takeover_watch)
     }
 
     fn watch(&self, id: DisplayId) -> Option<&Watch> {
@@ -414,18 +402,36 @@ impl<H> Displays<H> {
     }
 
     /// The Viewer stopped showing display `id`, the user's doing or the
-    /// app's.
-    pub fn note_viewer_left(&mut self, id: DisplayId, at: Instant, how: Departure) {
-        if let Some(w) = self.watched(id) {
-            w.viewer_left(at, how);
+    /// app's. The user's collapse or switch asks them at once whether the
+    /// agent may continue, with a Control Request of Agent Screen's own,
+    /// unless one is open or they kept control. Whether it asked.
+    pub fn note_viewer_left(&mut self, id: DisplayId, at: Instant, how: Departure) -> bool {
+        let Some(d) = self.in_takeover(id) else {
+            return false;
+        };
+        let ask = d.takeover_watch.viewer_left(at, how) && !d.requests.is_open(Kind::Control);
+        if ask {
+            let left = Ask::Control {
+                reason: String::new(),
+                left: true,
+            };
+            d.requests.open(left, None);
         }
+        ask
     }
 
-    /// The Viewer shows display `id` again.
-    pub fn note_viewer_back(&mut self, id: DisplayId, at: Instant) {
-        if let Some(w) = self.watched(id) {
-            w.viewer_back(at);
+    /// The Viewer shows display `id` again: the user is back, and the ask
+    /// their leaving opened goes. Whether it went.
+    pub fn note_viewer_back(&mut self, id: DisplayId, at: Instant) -> bool {
+        let Some(d) = self.in_takeover(id) else {
+            return false;
+        };
+        d.takeover_watch.viewer_back(at);
+        let left = d.requests.control().is_some_and(|(_, left)| left);
+        if left {
+            d.requests.resolve(Kind::Control, Resolution::Withdrawn);
         }
+        left
     }
 
     /// Whether the user holds a press on display `id` during its Takeover.
@@ -468,26 +474,21 @@ impl<H> Displays<H> {
 
     /// The agent saw its step done after hearing Done Signal `signal` and
     /// ends the Takeover itself, as the hand-back would: its requests and
-    /// waits hear the same. Refused without that signal current, after
-    /// the user's Keep, or while the user holds a press or touched the
-    /// display within `RESUME_GUARD`. A refusal for the Keep tells the
-    /// agent of it, so no wait says it again.
+    /// waits hear the same, and an open Control Request ends handed back.
+    /// Refused without that signal current, after the user's Keep, or
+    /// while the user holds a press or touched the display within
+    /// `RESUME_GUARD`.
     pub fn agent_resume(
         &mut self,
         id: DisplayId,
         signal: u64,
         now: Instant,
     ) -> Result<(Signal, Vec<Effect>), Refused> {
-        let w = self.watched(id).ok_or(Refused::NotInTakeover)?;
-        match w.may_resume(signal, now) {
-            Ok(signal) => Ok((signal, self.end_takeover(id))),
-            Err(refused) => {
-                if refused == Refused::Kept {
-                    w.tell_keep();
-                }
-                Err(refused)
-            }
-        }
+        let signal = self
+            .watch(id)
+            .ok_or(Refused::NotInTakeover)?
+            .may_resume(signal, now)?;
+        Ok((signal, self.end_takeover(id)))
     }
 }
 
@@ -586,7 +587,7 @@ impl Notices {
 mod tests {
     use super::*;
     use crate::model::Owner;
-    use crate::request::{Kind, Resolution, Wait};
+    use crate::request::{Answer, ControlAsk, Wait};
 
     fn displays() -> Displays<()> {
         let mut d = Displays::default();
@@ -597,6 +598,7 @@ mod tests {
             connection: 1,
         };
         d.add(7, "d7".into(), (800.0, 600.0), Some(owner), ());
+        d.add(8, "d8".into(), (800.0, 600.0), None, ());
         d
     }
 
@@ -623,95 +625,84 @@ mod tests {
         }
     }
 
+    /// Whether Agent Screen's own ask, from the user leaving the Viewer,
+    /// is open on display 7.
+    fn left_ask(d: &Displays<()>) -> bool {
+        d.get(7)
+            .unwrap()
+            .requests
+            .control()
+            .is_some_and(|(_, left)| left)
+    }
+
+    fn waiter(d: &mut Displays<()>) -> futures::channel::oneshot::Receiver<crate::request::Woken> {
+        let Wait::Later(rx) = d.wait_for_control(7) else {
+            panic!("a Takeover waits");
+        };
+        rx
+    }
+
     #[test]
     fn no_signal_until_the_viewer_leaves_or_the_user_goes_quiet() {
         let t = Instant::now();
         let mut w = Watch::default();
-        assert_eq!(w.current(t), None, "a Takeover alone is no signal");
+        assert_eq!(w.current(t + secs(600)), None, "never touched, never idle");
         w.input(t);
         assert_eq!(w.current(t + secs(19)), None);
         assert_eq!(signal(&w, t + IDLE_DONE), Some(Signal::Idle));
         w.input(t + secs(25));
         assert_eq!(w.current(t + secs(30)), None, "input withdraws it");
+        w.viewer_left(t + secs(30), Departure::Collapsed);
+        assert_eq!(signal(&w, t + secs(30)), Some(Signal::ViewerClosed));
     }
 
+    /// GH#352 review 1: reopening the Viewer withdraws the signal, and an
+    /// old input can't make an idle one the moment the user is back.
     #[test]
-    fn a_takeover_never_touched_is_not_idle() {
-        let t = Instant::now();
-        let w = Watch::default();
-        assert_eq!(w.current(t + secs(600)), None);
-    }
-
-    #[test]
-    fn the_viewer_leaving_signals_and_coming_back_withdraws() {
-        let t = Instant::now();
-        let mut w = Watch::default();
-        w.input(t);
-        w.viewer_left(t, Departure::Collapsed);
-        assert_eq!(signal(&w, t), Some(Signal::ViewerClosed));
-        w.viewer_back(t + secs(1));
-        assert_eq!(w.current(t + secs(1)), None);
-        w.viewer_left(t + secs(1), Departure::Switched);
-        assert_eq!(signal(&w, t + secs(1)), Some(Signal::ViewerSwitched));
-        // Input after the Viewer left: it came back and the user used it.
-        w.input(t + secs(2));
-        assert_eq!(w.current(t + secs(3)), None);
-    }
-
-    /// GH#352 review 1: an old input must not make an idle signal the
-    /// moment the user reopens the Viewer to watch.
-    #[test]
-    fn reopening_the_viewer_starts_the_quiet_over() {
+    fn coming_back_withdraws_the_signal_and_starts_the_quiet_over() {
         let t = Instant::now();
         let mut w = Watch::default();
         w.input(t);
         w.viewer_left(t, Departure::Collapsed);
         let heard = take(&mut w, t + secs(30)).unwrap();
-        assert_eq!(heard.signal, Signal::ViewerClosed);
         w.viewer_back(t + secs(40));
         assert_eq!(w.current(t + secs(40)), None, "no idle from the old input");
-        assert_eq!(take(&mut w, t + secs(40)), None);
-        assert_eq!(
-            w.may_resume(heard.id, t + secs(41)),
-            Err(Refused::NoSignal),
-            "the user is back: the heard signal can't end the Takeover"
-        );
+        assert_eq!(w.may_resume(heard.id, t + secs(41)), Err(Refused::NoSignal));
         let idle = w.current(t + secs(40) + IDLE_DONE).unwrap();
         assert_eq!(idle.signal, Signal::Idle, "a whole new quiet signals");
-        assert_ne!(idle.id, heard.id);
         assert_eq!(
             w.may_resume(heard.id, t + secs(40) + IDLE_DONE),
             Err(Refused::Stale),
             "only the signal the agent heard ends it"
         );
-        assert_eq!(
-            w.may_resume(idle.id, t + secs(40) + IDLE_DONE),
-            Ok(Signal::Idle)
-        );
     }
 
-    /// GH#352 review 2: no idle while the user holds a press, however long
-    /// the drag.
+    /// GH#352 review 2: no idle and no resume while the user holds a
+    /// press, however long the drag.
     #[test]
-    fn a_held_press_is_never_idle() {
+    fn a_held_press_is_never_idle_nor_resumed() {
         let t = Instant::now();
         let mut w = Watch::default();
         w.press(t, true);
         assert_eq!(w.current(t + secs(60)), None);
-        assert_eq!(take(&mut w, t + secs(60)), None);
+        w.left = Some(Signal::ViewerClosed);
+        let id = w.current(t + secs(60)).unwrap().id;
+        assert_eq!(
+            w.may_resume(id, t + secs(60)),
+            Err(Refused::RecentInput(Duration::ZERO))
+        );
         // The release starts the quiet.
+        let mut w = Watch::default();
+        w.press(t, true);
         w.press(t + secs(60), false);
         assert_eq!(w.current(t + secs(70)), None);
-        let idle = w.current(t + secs(60) + IDLE_DONE).unwrap();
-        assert_eq!(idle.signal, Signal::Idle);
-        // The Viewer collapsing mid-press ends the hold.
-        w.press(t + secs(90), true);
-        w.viewer_left(t + secs(95), Departure::Collapsed);
-        assert!(!w.held, "the Viewer gone, no press reaches it");
+        assert_eq!(signal(&w, t + secs(60) + IDLE_DONE), Some(Signal::Idle));
     }
 
-    /// GH#352 review 3, finding 2: the app moving the Viewer off a display
-    /// mid-drag ends the press there, and is no Done Signal.
+    /// GH#352 reviews 3 and 4: every way the Viewer leaves ends a press
+    /// held there, as the user's input that moment; only the user's own
+    /// collapse or switch signals; a press reported after it holds
+    /// nothing.
     #[test]
     fn every_departure_ends_a_held_press_and_only_the_users_signals() {
         let t = Instant::now();
@@ -722,335 +713,154 @@ mod tests {
         ] {
             let mut w = Watch::default();
             w.press(t, true);
-            // A long press without motion, then the Viewer goes.
             let gone = t + secs(60);
-            w.viewer_left(gone, how);
+            assert_eq!(w.viewer_left(gone, how), signal.is_some(), "{how:?}");
             assert!(!w.held, "{how:?}: the press ends with the Viewer");
             assert_eq!(self::signal(&w, gone), signal, "{how:?}");
-            // The user was at it that moment: neither idle nor a resume
-            // until the quiet and the guard pass from there.
             assert_eq!(take(&mut w, gone + secs(4)), None, "{how:?}: the guard");
-            if let Some(c) = w.current(gone) {
-                assert!(matches!(
-                    w.may_resume(c.id, gone + secs(4)),
-                    Err(Refused::RecentInput(_))
-                ));
-            }
-            if how == Departure::ByApp {
-                assert_eq!(w.current(gone + secs(19)), None, "no idle from the press");
-                assert_eq!(
-                    self::signal(&w, gone + IDLE_DONE),
-                    Some(Signal::Idle),
-                    "the watch isn't held forever: quiet from the departure signals"
-                );
-            }
+            w.press(gone, true);
+            assert!(!w.held, "{how:?}: a late report holds nothing");
+            w.viewer_back(gone + secs(30));
+            w.press(gone + secs(31), true);
+            assert!(w.held, "{how:?}: back on the display, a press holds");
         }
-        // With no press held, the app's move withdraws and makes nothing.
-        let mut w = Watch::default();
-        w.input(t);
-        w.viewer_left(t + secs(1), Departure::ByApp);
-        assert_eq!(w.current(t + secs(19)), None);
-        assert_eq!(signal(&w, t + IDLE_DONE), Some(Signal::Idle));
-    }
-
-    /// A press report still on its way when the Viewer left the display
-    /// must not hold its watch: the release could never come.
-    #[test]
-    fn a_press_reported_after_the_viewer_left_holds_nothing() {
-        let t = Instant::now();
-        for how in [Departure::ByApp, Departure::Collapsed, Departure::Switched] {
-            let mut w = Watch::default();
-            w.press(t, true);
-            w.viewer_left(t + secs(1), how);
-            w.press(t + secs(1), true);
-            assert!(!w.held, "{how:?}: the late report holds nothing");
-            assert_eq!(
-                signal(&w, t + secs(1) + IDLE_DONE),
-                Some(Signal::Idle),
-                "{how:?}: it is input, and quiet follows"
-            );
-            // Back on the display, a press holds again.
-            w.viewer_back(t + secs(30));
-            w.press(t + secs(31), true);
-            assert!(w.held);
-            assert_eq!(w.current(t + secs(120)), None);
-        }
-    }
-
-    #[test]
-    fn a_departure_is_the_users_only_when_they_made_it() {
         assert_eq!(Departure::of(true, false), Departure::Collapsed);
         assert_eq!(Departure::of(true, true), Departure::Switched);
-        assert_eq!(Departure::of(false, false), Departure::ByApp);
         assert_eq!(Departure::of(false, true), Departure::ByApp);
     }
 
+    /// The new design (2026-12-02): the user's collapse or switch asks
+    /// them at once, on a live display in a Takeover only; Let … Continue
+    /// hands back, and the waiting agent hears the hand-back.
     #[test]
-    fn a_resume_while_a_press_is_held_is_refused() {
+    fn the_users_leaving_asks_them_at_once() {
         let t = Instant::now();
-        // A signal stands with a press held: a resume on it waits for the
-        // release.
-        let w = Watch {
-            left: Some(Signal::ViewerClosed),
-            held: true,
-            ..Default::default()
-        };
-        let id = w.current(t).unwrap().id;
+        let mut d = displays();
+        assert!(
+            !d.note_viewer_left(7, t, Departure::Collapsed),
+            "no Takeover"
+        );
+        assert!(
+            d.begin_takeover(8).is_empty(),
+            "no Agent Session, no Takeover"
+        );
+        assert!(!d.note_viewer_left(8, t, Departure::Collapsed));
+        d.begin_takeover(7);
+        assert!(!d.note_viewer_left(7, t, Departure::ByApp));
+        assert!(!left_ask(&d), "the app's own move asks nothing");
+        d.note_viewer_back(7, t);
+        assert!(d.note_viewer_left(7, t, Departure::Switched));
+        assert!(left_ask(&d));
+        assert!(
+            d.get(7).unwrap().asking().is_some(),
+            "the card asks it, beside the Viewer too"
+        );
+        let mut rx = waiter(&mut d);
+        assert!(
+            !d.answer(7, Kind::Control, None, Answer::Continue)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!d.get(7).unwrap().takeover);
         assert_eq!(
-            w.may_resume(id, t + secs(30)),
-            Err(Refused::RecentInput(Duration::ZERO))
+            rx.try_recv().unwrap().map(|w| w.resolution),
+            Some(Resolution::HandedBack)
+        );
+    }
+
+    /// Reopening the Viewer withdraws Agent Screen's ask; the agent's own
+    /// ask takes its place and stays.
+    #[test]
+    fn coming_back_withdraws_the_ask_and_the_agents_own_stays() {
+        let t = Instant::now();
+        let mut d = displays();
+        d.begin_takeover(7);
+        let mut rx = waiter(&mut d);
+        d.note_viewer_left(7, t, Departure::Collapsed);
+        assert!(d.note_viewer_back(7, t + secs(1)));
+        assert!(!d.get(7).unwrap().requests.is_open(Kind::Control));
+        assert!(rx.try_recv().unwrap().is_none(), "the wait goes on");
+        d.note_viewer_left(7, t + secs(2), Departure::Collapsed);
+        assert_eq!(d.request_control(7, "Done?".into()), ControlAsk::Asked);
+        assert_eq!(d.get(7).unwrap().requests.control(), Some(("Done?", false)));
+        assert!(!d.note_viewer_back(7, t + secs(3)));
+        assert!(d.get(7).unwrap().requests.is_open(Kind::Control));
+        // With the agent's ask open, leaving opens no second one.
+        assert!(!d.note_viewer_left(7, t + secs(4), Departure::Collapsed));
+        assert_eq!(
+            d.request_control(7, "Done?".into()),
+            ControlAsk::AlreadyAsked
+        );
+    }
+
+    /// GH#352 reviews 2 and 3: Keep keeps the Takeover and withdraws every
+    /// signal; no signal, ask or resume comes until fresh input.
+    #[test]
+    fn keep_withdraws_every_signal_and_ask_until_fresh_input() {
+        let t = Instant::now();
+        let mut d = displays();
+        d.begin_takeover(7);
+        d.note_takeover_input(7, t);
+        d.note_viewer_left(7, t, Departure::Collapsed);
+        let heard = take_on(&mut d, t + secs(6)).unwrap();
+        let mut rx = waiter(&mut d);
+        d.answer(7, Kind::Control, None, Answer::Keep).unwrap();
+        assert!(d.get(7).unwrap().takeover);
+        assert_eq!(
+            rx.try_recv().unwrap().map(|w| w.resolution),
+            Some(Resolution::Kept),
+            "the waiting agent hears it"
+        );
+        let later = t + secs(60);
+        assert_eq!(d.done_signal(7, later), None);
+        assert_eq!(d.agent_resume(7, heard.id, later), Err(Refused::Kept));
+        d.note_viewer_back(7, later);
+        assert!(
+            !d.note_viewer_left(7, later, Departure::Collapsed),
+            "no repeat ask"
+        );
+        assert_eq!(take_on(&mut d, later + IDLE_DONE), None);
+        // Fresh input, then a collapse: a new ask and a new signal.
+        d.note_viewer_back(7, later);
+        d.note_takeover_input(7, later + secs(1));
+        assert!(d.note_viewer_left(7, later + secs(2), Departure::Collapsed));
+        let fresh = d.done_signal(7, later + secs(2)).unwrap();
+        assert_ne!(fresh.id, heard.id);
+        assert_eq!(
+            d.agent_resume(7, heard.id, later + secs(9)),
+            Err(Refused::Stale)
         );
     }
 
     /// GH#352 review 3: a signal inside the guard isn't marked heard; the
-    /// wait hears it once the guard passes.
+    /// wait hears it once the guard passes, once per signal.
     #[test]
-    fn a_signal_is_heard_only_past_the_guard() {
+    fn each_signal_wakes_one_wait_past_the_guard() {
         let t = Instant::now();
         let mut w = Watch::default();
         w.input(t);
         w.viewer_left(t, Departure::Collapsed);
-        assert_eq!(take(&mut w, t + secs(1)), None, "within the guard");
-        assert_eq!(take(&mut w, t + secs(4)), None);
+        assert_eq!(take(&mut w, t + secs(4)), None, "within the guard");
         let heard = take(&mut w, t + RESUME_GUARD).unwrap();
         assert_eq!(heard.signal, Signal::ViewerClosed);
-        assert_eq!(w.may_resume(heard.id, t + RESUME_GUARD), Ok(heard.signal));
-    }
-
-    #[test]
-    fn each_signal_wakes_one_wait() {
-        let t = Instant::now();
-        let mut w = Watch::default();
-        w.input(t);
+        assert_eq!(take(&mut w, t + secs(6)), None, "heard already");
         assert_eq!(
-            take(&mut w, t + IDLE_DONE).map(|c| c.signal),
-            Some(Signal::Idle)
+            signal(&w, t + secs(6)),
+            Some(Signal::ViewerClosed),
+            "it stands"
         );
-        assert_eq!(take(&mut w, t + secs(40)), None, "heard already");
-        assert_eq!(signal(&w, t + secs(40)), Some(Signal::Idle), "it stands");
-        // A new kind of news wakes again.
-        w.viewer_left(t + secs(40), Departure::Collapsed);
+        w.input(t + secs(10));
         assert_eq!(
-            take(&mut w, t + secs(41)).map(|c| c.signal),
-            Some(Signal::ViewerClosed)
+            take(&mut w, t + secs(10) + IDLE_DONE).map(|c| c.signal),
+            Some(Signal::Idle),
+            "new input, then quiet: new news"
         );
-        assert_eq!(take(&mut w, t + secs(42)), None);
-        // New input, then quiet again: a new signal.
-        w.input(t + secs(50));
-        assert_eq!(
-            take(&mut w, t + secs(50) + IDLE_DONE).map(|c| c.signal),
-            Some(Signal::Idle)
-        );
-    }
-
-    #[test]
-    fn resume_needs_the_heard_signal_and_no_recent_input() {
-        let t = Instant::now();
-        let mut w = Watch::default();
-        assert_eq!(w.may_resume(0, t), Err(Refused::NoSignal));
-        w.input(t);
-        assert_eq!(w.may_resume(0, t + secs(3)), Err(Refused::NoSignal));
-        // Collapsed a second after the last key: the guard holds.
-        w.viewer_left(t, Departure::Collapsed);
-        let id = w.current(t).unwrap().id;
-        assert_eq!(
-            w.may_resume(id, t + secs(1)),
-            Err(Refused::RecentInput(secs(1)))
-        );
-        assert_eq!(w.may_resume(id + 1, t + RESUME_GUARD), Err(Refused::Stale));
-        assert_eq!(w.may_resume(id, t + RESUME_GUARD), Ok(Signal::ViewerClosed));
-    }
-
-    #[test]
-    fn the_agents_resume_ends_the_takeover_as_the_hand_back_does() {
-        let t = Instant::now();
-        let mut d = displays();
-        assert_eq!(d.agent_resume(7, 0, t), Err(Refused::NotInTakeover));
-        d.request_help(7, "Sign in".into(), Vec::new(), true);
-        assert!(!d.begin_takeover(7).is_empty());
-        assert_eq!(d.agent_resume(7, 0, t), Err(Refused::NoSignal));
-        d.note_takeover_input(7, t);
-        d.note_viewer_left(7, t, Departure::Collapsed);
-        let current = d.done_signal(7, t).unwrap();
-        assert_eq!(current.signal, Signal::ViewerClosed);
-        assert_eq!(take_on(&mut d, t + secs(1)), None, "the guard");
-        assert!(matches!(
-            d.agent_resume(7, current.id, t + secs(1)),
-            Err(Refused::RecentInput(_))
-        ));
-        assert!(d.get(7).unwrap().takeover, "refused: the Takeover stays");
-        let Wait::Later(mut rx) = d.wait_for_control(7) else {
-            panic!("a Takeover waits");
-        };
-        assert_eq!(take_on(&mut d, t + secs(6)), Some(current));
-        let (signal, effects) = d.agent_resume(7, current.id, t + secs(6)).unwrap();
-        assert_eq!(signal, Signal::ViewerClosed);
-        assert!(!effects.is_empty());
-        assert!(!d.get(7).unwrap().takeover);
-        assert!(!d.get(7).unwrap().requests.is_open(Kind::Help));
-        let woken = rx.try_recv().unwrap().unwrap();
-        assert_eq!(woken.resolution, Resolution::TookOver);
-    }
-
-    #[test]
-    fn keep_withdraws_every_signal_until_fresh_input() {
-        use crate::request::{Answer, ControlAsk};
-        let t = Instant::now();
-        let mut d = displays();
-        d.begin_takeover(7);
-        d.note_takeover_input(7, t);
-        d.note_viewer_left(7, t, Departure::Collapsed);
-        let heard = take_on(&mut d, t + secs(6)).unwrap();
-        assert_eq!(d.request_control(7, "Done?".into()), ControlAsk::Asked);
-        d.answer(7, Kind::Control, None, Answer::Keep).unwrap();
-        assert!(d.get(7).unwrap().takeover);
-        let later = t + secs(60);
-        assert_eq!(d.done_signal(7, later), None, "Keep withdraws the signal");
-        assert_eq!(
-            d.agent_resume(7, heard.id, later),
-            Err(Refused::Kept),
-            "the heard signal can't end the Takeover after Keep"
-        );
-        // Neither the old quiet nor the Viewer leaving again issues one.
-        d.note_viewer_back(7, later);
-        d.note_viewer_left(7, later, Departure::Collapsed);
-        assert_eq!(d.done_signal(7, later + IDLE_DONE), None);
-        assert_eq!(take_on(&mut d, later + IDLE_DONE), None);
-        // Fresh input on the display, then quiet: a new signal, a new id.
-        let back = later + secs(1);
-        d.note_takeover_input(7, back);
-        assert_eq!(d.done_signal(7, back + secs(1)), None);
-        let fresh = d.done_signal(7, back + IDLE_DONE).unwrap();
-        assert_eq!(fresh.signal, Signal::Idle);
-        assert_ne!(fresh.id, heard.id);
-        assert_eq!(
-            d.agent_resume(7, heard.id, back + IDLE_DONE),
-            Err(Refused::Kept),
-            "the id Keep withdrew stays kept, whatever stands now"
-        );
-        assert!(d.agent_resume(7, fresh.id, back + IDLE_DONE).is_ok());
-    }
-
-    /// GH#352 review 3, finding 4: a resume on a signal the user's Keep
-    /// withdrew is refused as kept, and never as "no signal", which would
-    /// ask them again at once.
-    #[test]
-    fn a_resume_after_keep_is_refused_as_kept_and_asks_nothing() {
-        use crate::request::{Answer, ControlAsk};
-        let t = Instant::now();
-        let mut d = displays();
-        d.begin_takeover(7);
-        d.note_takeover_input(7, t);
-        d.note_viewer_left(7, t, Departure::Collapsed);
-        let heard = take_on(&mut d, t + secs(6)).unwrap();
-        assert_eq!(d.request_control(7, "Done?".into()), ControlAsk::Asked);
-        d.answer(7, Kind::Control, None, Answer::Keep).unwrap();
-        for id in [heard.id, heard.id + 1, heard.id + 9] {
-            assert_eq!(d.agent_resume(7, id, t + secs(30)), Err(Refused::Kept));
-        }
-        assert!(
-            !d.get(7).unwrap().requests.is_open(Kind::Control),
-            "the refusal opens no Control Request"
-        );
-        // The refusal told the agent of the Keep: no wait says it again,
-        // and its next ask is a new one.
-        assert!(matches!(d.wait_for_control(7), Wait::Later(_)));
-        assert_eq!(d.request_control(7, "Done now?".into()), ControlAsk::Asked);
-        // The next Takeover starts clean.
-        d.end_takeover(7);
-        d.begin_takeover(7);
-        assert_eq!(
-            d.agent_resume(7, heard.id, t + secs(90)),
-            Err(Refused::NoSignal)
-        );
-    }
-
-    /// GH#352 review 3, finding 3: a Keep with no wait in place is kept
-    /// for the agent's next wait, once, while the Takeover lasts, and the
-    /// user isn't asked again before the agent hears it.
-    #[test]
-    fn a_keep_no_wait_heard_reaches_the_next_wait_once() {
-        use crate::request::{Answer, ControlAsk, Woken};
-        let mut d = displays();
-        d.begin_takeover(7);
-        assert_eq!(d.request_control(7, "Done?".into()), ControlAsk::Asked);
-        // The wait had returned already: nobody hears the answer.
-        d.answer(7, Kind::Control, None, Answer::Keep).unwrap();
-        assert_eq!(
-            d.request_control(7, "Done?".into()),
-            ControlAsk::Kept,
-            "not asked again before the agent hears the Keep"
-        );
-        assert!(!d.get(7).unwrap().requests.is_open(Kind::Control));
-        let Wait::Now(woken) = d.wait_for_control(7) else {
-            panic!("the kept Keep answers at once");
-        };
-        assert_eq!(woken, Woken::of(Some(Kind::Control), Resolution::Kept));
-        assert!(
-            matches!(d.wait_for_control(7), Wait::Later(_)),
-            "once: the next wait waits for the hand-back"
-        );
-        assert_eq!(d.request_control(7, "Done?".into()), ControlAsk::Asked);
-
-        // A Keep a wait hears isn't said twice.
-        let Wait::Later(mut rx) = d.wait_for_control(7) else {
-            panic!("a Takeover waits");
-        };
-        d.answer(7, Kind::Control, None, Answer::Keep).unwrap();
-        assert_eq!(
-            rx.try_recv().unwrap().map(|w| w.resolution),
-            Some(Resolution::Kept)
-        );
-        assert!(matches!(d.wait_for_control(7), Wait::Later(_)));
-
-        // An unheard Keep ends with its Takeover: the hand-back is the news.
-        assert_eq!(d.request_control(7, "Done?".into()), ControlAsk::Asked);
-        d.answer(7, Kind::Control, None, Answer::Keep).unwrap();
-        d.end_takeover(7);
-        let Wait::Now(woken) = d.wait_for_control(7) else {
-            panic!("the agent has control");
-        };
-        assert_eq!(woken.resolution, Resolution::HandedBack);
-        d.begin_takeover(7);
-        assert!(matches!(d.wait_for_control(7), Wait::Later(_)));
     }
 
     /// GH#352 review 3, finding 3: the wait keeps its waiter while it
-    /// looks at the display, so a Keep or a hand-back given during the
-    /// look reaches it, and the withdrawn signal is never told.
-    #[test]
-    fn an_answer_during_the_look_reaches_the_wait_that_looks() {
-        use crate::request::{Answer, ControlAsk};
-        let t = Instant::now();
-        let mut d = displays();
-        d.begin_takeover(7);
-        assert_eq!(d.request_control(7, "Done?".into()), ControlAsk::Asked);
-        d.note_takeover_input(7, t);
-        d.note_viewer_left(7, t, Departure::Collapsed);
-        let Wait::Later(mut rx) = d.wait_for_control(7) else {
-            panic!("a Takeover waits");
-        };
-        let hearing = Hearing::new(t, Some(30.0), true);
-        let Step::Look(found) = d.wait_step(7, &hearing, t + secs(6)) else {
-            panic!("a signal to look at");
-        };
-        // The user answers Keep while the screenshot is taken.
-        d.answer(7, Kind::Control, None, Answer::Keep).unwrap();
-        assert_eq!(
-            rx.try_recv().unwrap().map(|w| w.resolution),
-            Some(Resolution::Kept),
-            "the waiter was in place"
-        );
-        assert_eq!(d.hear_done_signal(7, found.id, t + secs(7)), None);
-        assert!(
-            matches!(d.wait_for_control(7), Wait::Later(_)),
-            "heard: not said again"
-        );
-    }
-
-    /// The look marks nothing: a signal is heard only when the wait tells
-    /// its agent, so a look that was given up leaves it for the next wait,
-    /// and one withdrawn during the look is never told.
+    /// looks, so an answer given during the look is its answer; a signal
+    /// is heard only if it stands after the look, and a dropped look
+    /// leaves it for the next wait.
     #[test]
     fn a_signal_is_heard_only_when_it_stands_after_the_look() {
         let t = Instant::now();
@@ -1062,26 +872,72 @@ mod tests {
         let Step::Look(found) = d.wait_step(7, &hearing, t + secs(6)) else {
             panic!("a signal to look at");
         };
-        // The call was dropped during the look: the next wait finds it.
         assert_eq!(d.wait_step(7, &hearing, t + secs(7)), Step::Look(found));
-        // The user reopens the Viewer during this look.
         d.note_viewer_back(7, t + secs(8));
         assert_eq!(d.hear_done_signal(7, found.id, t + secs(8)), None);
         assert_eq!(
             d.wait_step(7, &hearing, t + secs(8)),
             Step::Sleep(HEAR_EVERY)
         );
-        // They collapse it again: a new signal, told after its look.
+        // Leaving again: a new signal; the user's Keep during its look
+        // reaches the waiter in place, and the signal is never told.
         d.note_viewer_left(7, t + secs(9), Departure::Collapsed);
         let Step::Look(again) = d.wait_step(7, &hearing, t + secs(9)) else {
             panic!("the new signal");
         };
         assert_ne!(again.id, found.id);
-        assert_eq!(d.hear_done_signal(7, again.id, t + secs(9)), Some(again));
+        let mut rx = waiter(&mut d);
+        d.answer(7, Kind::Control, None, Answer::Keep).unwrap();
         assert_eq!(
-            d.wait_step(7, &hearing, t + secs(10)),
-            Step::Sleep(HEAR_EVERY),
-            "told once"
+            rx.try_recv().unwrap().map(|w| w.resolution),
+            Some(Resolution::Kept)
+        );
+        assert_eq!(d.hear_done_signal(7, again.id, t + secs(10)), None);
+    }
+
+    #[test]
+    fn resume_needs_the_heard_signal_and_no_recent_input() {
+        let t = Instant::now();
+        let mut w = Watch::default();
+        assert_eq!(w.may_resume(0, t), Err(Refused::NoSignal));
+        w.input(t);
+        w.viewer_left(t, Departure::Collapsed);
+        let id = w.current(t).unwrap().id;
+        assert_eq!(
+            w.may_resume(id, t + secs(1)),
+            Err(Refused::RecentInput(secs(1)))
+        );
+        assert_eq!(w.may_resume(id + 1, t + RESUME_GUARD), Err(Refused::Stale));
+        assert_eq!(w.may_resume(id, t + RESUME_GUARD), Ok(Signal::ViewerClosed));
+    }
+
+    /// Rule 3 of the new design: while the ask is up, the agent may still
+    /// resume on the signal it heard; that ends the Takeover as the
+    /// hand-back does, and the ask with it. First of the two wins.
+    #[test]
+    fn the_agents_resume_ends_the_takeover_and_the_ask() {
+        let t = Instant::now();
+        let mut d = displays();
+        assert_eq!(d.agent_resume(7, 0, t), Err(Refused::NotInTakeover));
+        d.request_help(7, "Sign in".into(), Vec::new(), true);
+        d.begin_takeover(7);
+        d.note_takeover_input(7, t);
+        assert!(d.note_viewer_left(7, t, Departure::Collapsed));
+        let mut rx = waiter(&mut d);
+        let heard = take_on(&mut d, t + secs(6)).unwrap();
+        let (signal, effects) = d.agent_resume(7, heard.id, t + secs(6)).unwrap();
+        assert_eq!(signal, Signal::ViewerClosed);
+        assert!(!effects.is_empty());
+        let display = d.get(7).unwrap();
+        assert!(!display.takeover && display.asking().is_none());
+        assert_eq!(
+            rx.try_recv().unwrap().map(|w| w.resolution),
+            Some(Resolution::TookOver)
+        );
+        assert_eq!(
+            d.answer(7, Kind::Control, None, Answer::Continue),
+            Err(crate::request::Unanswered::NotOpen),
+            "the agent was first"
         );
     }
 
@@ -1099,51 +955,38 @@ mod tests {
         let Step::Look(found) = d.wait_step(7, &hearing, t + ms(9_700)) else {
             panic!("a signal to look at");
         };
-        // The user comes back while the wait looks, 100 ms before its end.
         d.note_viewer_back(7, t + ms(9_800));
         assert_eq!(d.hear_done_signal(7, found.id, t + ms(9_900)), None);
         assert_eq!(
             d.wait_step(7, &hearing, t + ms(9_900)),
-            Step::Sleep(ms(100)),
-            "what is left, not a 1 s floor"
+            Step::Sleep(ms(100))
         );
-        assert_eq!(d.wait_step(7, &hearing, t + secs(10)), Step::TimedOut);
-        // A look that ends past the deadline, its signal withdrawn: over.
         assert_eq!(d.wait_step(7, &hearing, t + ms(10_300)), Step::TimedOut);
     }
 
+    /// One deadline within the floor and ceiling; an MCP server from
+    /// before Done Signals sleeps to it and never looks.
     #[test]
-    fn a_wait_has_one_deadline_within_its_floor_and_ceiling() {
-        let t = Instant::now();
-        let d = displays();
-        let step = |asked, signals, after| d.wait_step(7, &Hearing::new(t, asked, signals), after);
-        // The floor is the agent's call, once: 1 s at least.
-        assert_eq!(step(Some(0.1), false, t), Step::Sleep(secs(1)));
-        assert_eq!(step(Some(0.1), false, t + secs(1)), Step::TimedOut);
-        assert_eq!(step(None, false, t), Step::Sleep(secs(100)));
-        assert_eq!(step(Some(9_000.0), false, t), Step::Sleep(secs(600)));
-        // An MCP server from before Done Signals sleeps to the deadline.
-        assert_eq!(step(Some(30.0), false, t + secs(10)), Step::Sleep(secs(20)));
-        // One that hears them looks every HEAR_EVERY, and to the deadline
-        // exactly when less is left.
-        assert_eq!(step(Some(30.0), true, t), Step::Sleep(HEAR_EVERY));
-        assert_eq!(
-            step(Some(30.0), true, t + Duration::from_millis(29_900)),
-            Step::Sleep(Duration::from_millis(100))
-        );
-    }
-
-    #[test]
-    fn a_wait_without_done_signals_never_looks() {
+    fn a_wait_has_one_deadline_and_old_servers_never_look() {
         let t = Instant::now();
         let mut d = displays();
+        let step = |d: &Displays<()>, asked, signals, after| {
+            d.wait_step(7, &Hearing::new(t, asked, signals), after)
+        };
+        assert_eq!(step(&d, Some(0.1), false, t), Step::Sleep(secs(1)));
+        assert_eq!(step(&d, Some(0.1), false, t + secs(1)), Step::TimedOut);
+        assert_eq!(step(&d, None, false, t), Step::Sleep(secs(100)));
+        assert_eq!(step(&d, Some(9_000.0), false, t), Step::Sleep(secs(600)));
+        assert_eq!(step(&d, Some(30.0), true, t), Step::Sleep(HEAR_EVERY));
         d.begin_takeover(7);
         d.note_takeover_input(7, t);
         d.note_viewer_left(7, t, Departure::Collapsed);
-        let old = Hearing::new(t, Some(60.0), false);
-        assert_eq!(d.wait_step(7, &old, t + secs(10)), Step::Sleep(secs(50)));
+        assert_eq!(
+            step(&d, Some(60.0), false, t + secs(10)),
+            Step::Sleep(secs(50))
+        );
         assert!(matches!(
-            d.wait_step(7, &Hearing::new(t, Some(60.0), true), t + secs(10)),
+            step(&d, Some(60.0), true, t + secs(10)),
             Step::Look(_)
         ));
     }
@@ -1152,29 +995,25 @@ mod tests {
     fn a_new_takeover_starts_a_new_watch_with_new_ids() {
         let t = Instant::now();
         let mut d = displays();
+        d.note_takeover_input(7, t);
+        d.note_takeover_press(7, t, true);
+        d.note_viewer_left(7, t, Departure::Collapsed);
         d.begin_takeover(7);
+        assert_eq!(
+            d.done_signal(7, t + secs(60)),
+            None,
+            "notes outside count for nothing"
+        );
         d.note_takeover_input(7, t);
         d.note_viewer_left(7, t, Departure::Collapsed);
         let old = d.done_signal(7, t).unwrap();
         d.end_takeover(7);
         d.begin_takeover(7);
-        assert_eq!(d.done_signal(7, t + secs(60)), None);
         assert_eq!(take_on(&mut d, t + secs(60)), None);
         d.note_takeover_input(7, t);
         d.note_viewer_left(7, t, Departure::Collapsed);
         let new = d.done_signal(7, t).unwrap();
         assert_ne!(new.id, old.id, "an id from an old Takeover never matches");
-    }
-
-    #[test]
-    fn notes_outside_a_takeover_change_nothing() {
-        let t = Instant::now();
-        let mut d = displays();
-        d.note_takeover_input(7, t);
-        d.note_takeover_press(7, t, true);
-        d.note_viewer_left(7, t, Departure::Collapsed);
-        d.begin_takeover(7);
-        assert_eq!(d.done_signal(7, t + secs(60)), None);
     }
 
     #[test]

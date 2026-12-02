@@ -1,6 +1,6 @@
 # A display ends in review, and control returns only when handed back
 
-Amended by ADR 0027: after a Done Signal, the agent may end a Takeover once it sees its step done.
+Amended by ADR 0027: leaving the Viewer during a Takeover asks the user at once, and after a Done Signal the agent may end a Takeover once it sees its step done.
 
 When an Agent Session stops using its display, by `end_display` or a closed connection, the display closes by itself if no window is on it, and otherwise becomes a Review Display that waits for the user. We do not keep every ended display: they piled up in Peek as dimmed "已结束" tiles that users did not understand. We do not close every ended display either: returning windows unasked would move them into the user's workspace mid-task, and the user may still want to look at the result. When the user closes a display the agent is still using, the display ends the same way, and the agent is told the user closed it: stop working on screen and ask before creating another. Without that, the agent read "ended" as a glitch and opened a new display at once. Neither reason is a claim that the task succeeded, because `end_display` and a dropped connection look the same here; the copy says the agent stopped, never that it finished.
 

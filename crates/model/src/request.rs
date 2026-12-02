@@ -58,8 +58,10 @@ pub enum Ask {
         steps: Vec<String>,
         answers: bool,
     },
-    /// During a Takeover, hand the display back.
-    Control { reason: String },
+    /// During a Takeover, hand the display back. `left`: Agent Screen
+    /// asks itself, as the user left the Viewer (ADR 0027), and the card
+    /// says so in their language; `reason` is then empty.
+    Control { reason: String, left: bool },
     /// One of the user's windows, one the agent didn't start (ADR 0007),
     /// or one another Agent Session holds, which `held` names (ADR 0017).
     Window {
@@ -284,9 +286,6 @@ pub enum ControlAsk {
     Asked,
     /// One was open already; it stands as it was.
     AlreadyAsked,
-    /// The user answered the last one with Keep and no wait heard it: they
-    /// aren't asked again, and the agent's wait hears the Keep (ADR 0027).
-    Kept,
     /// The agent has control, or the display isn't live.
     NotNeeded,
 }
@@ -355,9 +354,11 @@ impl Requests {
         )
     }
 
-    pub fn control_reason(&self) -> Option<&str> {
+    /// The open Control Request's reason, and whether Agent Screen asks
+    /// because the user left the Viewer.
+    pub fn control(&self) -> Option<(&str, bool)> {
         match &self.get(Kind::Control)?.ask {
-            Ask::Control { reason } => Some(reason),
+            Ask::Control { reason, left } => Some((reason, *left)),
             _ => None,
         }
     }
@@ -391,7 +392,11 @@ impl Requests {
     }
 
     /// Open a request, replacing one of its kind, which ends as Replaced.
-    fn open(&mut self, ask: Ask, answer: Option<oneshot::Sender<Resolution>>) -> RequestId {
+    pub(crate) fn open(
+        &mut self,
+        ask: Ask,
+        answer: Option<oneshot::Sender<Resolution>>,
+    ) -> RequestId {
         let kind = ask.kind();
         self.resolve(kind, Resolution::Replaced);
         self.last_id += 1;
@@ -418,8 +423,8 @@ impl Requests {
 
     /// Wake every wait for the user. A Help Request's answer that no wait
     /// hears is kept for the next one; one a wait hears makes an older
-    /// unheard answer past. Whether a wait heard.
-    fn wake(&mut self, woken: Woken) -> bool {
+    /// unheard answer past.
+    fn wake(&mut self, woken: Woken) {
         let mut heard = false;
         for waiter in self.waiters.drain(..) {
             heard |= waiter.send(woken.clone()).is_ok();
@@ -432,7 +437,6 @@ impl Requests {
         if answer {
             self.unheard = (!heard).then_some(woken);
         }
-        heard
     }
 
     /// Every request ends with the display, and every wait hears it.
@@ -576,20 +580,21 @@ impl<H> Displays<H> {
     /// During a Takeover, ask the user to hand the display back. One
     /// request per display: asking again while one is open changes
     /// nothing, so the user isn't notified twice, and the agent waits on.
-    /// Nor are they asked again right after a Keep the agent hasn't heard:
-    /// its wait hears that first.
+    /// The agent's ask takes the place of the one Agent Screen opened when
+    /// the user left the Viewer (ADR 0027).
     pub fn request_control(&mut self, id: DisplayId, reason: String) -> ControlAsk {
         match self.live_mut(id) {
-            Some(d) if d.takeover => {
-                if d.requests.is_open(Kind::Control) {
-                    ControlAsk::AlreadyAsked
-                } else if d.takeover_watch.keep_unheard() {
-                    ControlAsk::Kept
-                } else {
-                    d.requests.open(Ask::Control { reason }, None);
+            Some(d) if d.takeover => match d.requests.get(Kind::Control).map(|r| &r.ask) {
+                Some(Ask::Control { left: false, .. }) => ControlAsk::AlreadyAsked,
+                _ => {
+                    let ask = Ask::Control {
+                        reason,
+                        left: false,
+                    };
+                    d.requests.open(ask, None);
                     ControlAsk::Asked
                 }
-            }
+            },
             _ => ControlAsk::NotNeeded,
         }
     }
@@ -725,13 +730,12 @@ impl<H> Displays<H> {
             _ => return Err(Unanswered::Unfit),
         };
         d.requests.resolve(kind, resolution.clone());
-        let heard = d.requests.wake(Woken::of(Some(kind), resolution.clone()));
         // The user keeps control on purpose: no Done Signal issued before
-        // it can end the Takeover, and a Keep no wait heard reaches the
-        // agent with its next wait (ADR 0027).
+        // it can end the Takeover (ADR 0027).
         if resolution == Resolution::Kept {
-            d.takeover_watch.keep(heard);
+            d.takeover_watch.keep();
         }
+        d.requests.wake(Woken::of(Some(kind), resolution));
         Ok(Vec::new())
     }
 
@@ -773,9 +777,7 @@ impl<H> Displays<H> {
     /// answers its Help Request, keeps control after a Control Request, or
     /// the display ends. A Help Request's answer that came while nobody
     /// waited comes at once, unless the user is in control now: a Takeover
-    /// wins, and the hand-back brings it. A Keep that came while nobody
-    /// waited comes at once too, once, while that Takeover lasts. The
-    /// caller adds the timeout.
+    /// wins, and the hand-back brings it. The caller adds the timeout.
     pub fn wait_for_control(&mut self, id: DisplayId) -> Wait {
         let Some(d) = self.get_mut(id) else {
             return Wait::Now(Woken::of(None, Resolution::Ended));
@@ -787,9 +789,6 @@ impl<H> Displays<H> {
             && let Some(woken) = d.requests.unheard.take()
         {
             return Wait::Now(woken);
-        }
-        if d.takeover && d.takeover_watch.tell_keep() {
-            return Wait::Now(Woken::of(Some(Kind::Control), Resolution::Kept));
         }
         if !d.awaits_user() {
             return Wait::Now(Woken::of(None, Resolution::HandedBack));

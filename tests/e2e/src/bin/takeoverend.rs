@@ -1,20 +1,15 @@
-//! A Takeover the agent ends itself after a Done Signal (ADR 0027, #350).
-//! An agent waits during a Takeover; the user collapsing the Viewer
-//! (debugDoneSignal, no real Viewer) wakes the wait with
-//! user_may_be_done and a screenshot, once. request_control with resume
-//! and its signal_id then ends the Takeover and the Resumed card shows.
-//! With the user's input a second before, the resume is refused; with no
-//! signal, it asks the user instead; on a signal the user withdrew by
-//! reopening the Viewer, it is refused as stale. A signal withdrawn while
-//! a wait is on never stretches the wait past its timeout. After the
-//! user's Keep to a Control Request, a resume on the signal the agent
-//! heard is refused as kept and asks them nothing, no signal stands until
-//! fresh input, and a Keep no wait heard answers the agent's next ask
-//! without asking again. A held press is never idle, and the app moving
-//! the Viewer off the display ends the press without a signal. A
-//! request_help wait hears the idle signal, and a new Takeover puts the
-//! card away. Captures the card under target/e2e. The card shows on the
-//! user's screen for a few seconds; no pointer or keys.
+//! How a Takeover ends without the user's Let … Continue on the Viewer
+//! (ADR 0027, #350). Collapsing the Viewer during a Takeover shows the
+//! Control Request card at once: Let … Continue hands back and the
+//! waiting agent's wait returns; Keep Control keeps the Takeover, and
+//! another collapse asks nothing until fresh input; reopening the Viewer
+//! withdraws the card. While the card is up, the agent hears the collapse
+//! as a Done Signal and may resume on it: the card goes and the Resumed
+//! card shows. The idle path still wakes the agent (request_help) with
+//! user_may_be_done, and a resume while the user holds a press is refused. The
+//! Viewer and the cards show on the user's screen for a few seconds
+//! (debugShow viewer and collapse, the real path); no pointer or keys.
+//! Captures the cards under target/e2e.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e takeoverend
 
@@ -55,13 +50,19 @@ fn main() -> ExitCode {
 }
 
 fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Result<()> {
+    let show = |surface: &str| {
+        control.call(
+            "debugShow",
+            json!({ "surface": surface, "displayId": display_id }),
+        )
+    };
     let takeover = |active: bool| {
         control.call(
             "debugTakeover",
             json!({ "displayId": display_id, "active": active }),
         )
     };
-    let signal = |signal: &str, ago_ms: u64| -> Result<Value> {
+    let input = |signal: &str, ago_ms: u64| -> Result<Value> {
         control.call(
             "debugDoneSignal",
             json!({ "displayId": display_id, "signal": signal, "agoMs": ago_ms }),
@@ -69,20 +70,44 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
     };
     let resumed =
         || -> Result<Value> { Ok(control.call("debugCard", json!({}))?["resumed"].clone()) };
-    // The card: the app's 320-pt-wide window, if it is on screen.
+    // A card under the menu bar icon: the app's 320-pt-wide window. The
+    // Help Card when the Resumed card doesn't show.
     let card = || -> Option<Frame> {
         windows_of(pid)
             .into_iter()
             .find(|w| w.width == 320.0 && w.layer > 0)
     };
-    let wait_shown = |shown: bool| -> Result<Value> {
+    let until = |want: &dyn Fn() -> Result<bool>| -> Result<bool> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
-            let r = resumed()?;
-            if r["shown"] == shown || std::time::Instant::now() >= deadline {
-                return Ok(r);
+            if want()? {
+                return Ok(true);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
             }
             sleep_ms(50);
+        }
+    };
+    let control_card = |shown: bool| -> Result<bool> {
+        until(&|| {
+            let painted = control.call("debugCard", json!({}))?;
+            let asks = card().is_some()
+                && painted["resumed"]["shown"] != true
+                && painted["buttons"].get("control-continue").is_some();
+            Ok(asks == shown)
+        })
+    };
+    let resumed_card = |shown: bool| until(&|| Ok(resumed()?["shown"] == shown));
+    let snap = |name: &str| {
+        let lang = std::env::var("AGENTSCREEN_LANG").unwrap_or_else(|_| "system".into());
+        // The picture is for the eye; a capture this shell can't make
+        // fails no check.
+        if let Some(s) = card() {
+            match capture(&format!("{name}-{lang}"), [s.x, s.y, s.width, s.height]) {
+                Ok(file) => println!("     card: {}", file.display()),
+                Err(e) => println!("     card not captured: {e}"),
+            }
         }
     };
     let wait = |timeout: u64| json!({ "display_id": display_id, "timeout_seconds": timeout });
@@ -93,311 +118,151 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
         )
     };
 
-    // 1. The Viewer collapses during a Takeover: the wait hears it once.
+    // 1. Collapse shows the card at once; Let … Continue hands back, and
+    //    the agent's wait returns. Input just before keeps the Done Signal
+    //    inside its guard, so the card answers first.
+    show("viewer")?;
     takeover(true)?;
-    let quiet = signal("input", 6000)?;
-    check(
-        "input alone is no Done Signal",
-        quiet["current"].is_null(),
-        quiet.to_string(),
-    );
     let waiting = client.begin("wait_for_control", wait(20))?;
-    sleep_ms(600);
-    signal("viewerClosed", 0)?;
+    sleep_ms(500);
+    input("input", 0)?;
+    show("collapse")?;
+    check(
+        "collapsing the Viewer in a Takeover shows the Control Request card",
+        control_card(true)?,
+        "",
+    );
+    snap("takeoverend-ask");
+    show("card-continue")?;
+    let r = waiting.wait()?;
+    check(
+        "Let … Continue hands back; the agent's wait returns",
+        r.get("control") == "agent",
+        r.text(),
+    );
+    check("the card goes", control_card(false)?, "");
+
+    // 2. Reopening the Viewer withdraws the card. Keep Control keeps the
+    //    Takeover; another collapse asks nothing until fresh input.
+    show("viewer")?;
+    takeover(true)?;
+    input("input", 0)?;
+    show("collapse")?;
+    check("the card shows again", control_card(true)?, "");
+    show("viewer")?;
+    check(
+        "reopening the Viewer withdraws it",
+        control_card(false)?,
+        "",
+    );
+    show("collapse")?;
+    check("collapsing again asks again", control_card(true)?, "");
+    show("card-keep-control")?;
+    check("Keep Control puts the card away", control_card(false)?, "");
+    let r = client.call("wait_for_control", wait(1))?;
+    check(
+        "Keep Control keeps the Takeover",
+        r.get("control") == "user",
+        r.text(),
+    );
+    show("viewer")?;
+    show("collapse")?;
+    sleep_ms(700);
+    check(
+        "after Keep, a collapse without fresh input asks nothing",
+        control_card(false)?,
+        "",
+    );
+    show("viewer")?;
+    input("input", 0)?;
+    show("collapse")?;
+    check(
+        "fresh input, then a collapse, asks again",
+        control_card(true)?,
+        "",
+    );
+    show("viewer")?;
+
+    // 3. While the card is up, the agent hears the collapse and resumes on
+    //    it: the card goes and the Resumed card shows.
+    takeover(false)?;
+    takeover(true)?;
+    input("input", 6000)?;
+    let waiting = client.begin("wait_for_control", wait(20))?;
+    sleep_ms(500);
+    show("collapse")?;
     let r = waiting.wait()?;
     let image = r.content.iter().any(|c| c.kind == "image");
     check(
-        "the wait returns user_may_be_done with a screenshot",
+        "the agent hears the collapse with a screenshot",
         r.get("state") == "user_may_be_done"
-            && r.get("control") == "user"
             && r.get("signal") == "viewerClosed"
             && r.get("signal_id").is_u64()
             && image,
         r.text(),
     );
-    let heard = r.get("signal_id").clone();
-    let r = client.call("wait_for_control", wait(1))?;
-    check(
-        "the next wait doesn't hear the same signal again",
-        r.get("control") == "user" && r.get("state").is_null(),
-        r.text(),
-    );
-
-    // 2. The agent saw its step done: resume ends the Takeover.
-    let r = resume(&heard)?;
+    check("the card is up meanwhile", control_card(true)?, "");
+    let r = resume(r.get("signal_id"))?;
     check(
         "resume ends the Takeover",
         r.get("control") == "agent" && r.get("resumed") == true,
         r.text(),
     );
-    let r = client.call("wait_for_control", wait(1))?;
+    check("the card goes", control_card(false)?, "");
+    check("the Resumed card shows", resumed_card(true)?, "");
+    let shown = resumed()?;
     check(
-        "the agent has the display",
-        r.get("control") == "agent",
-        r.text(),
-    );
-    let shown = wait_shown(true)?;
-    check(
-        "the Resumed card shows with the agent's reason",
-        shown["shown"] == true
-            && shown["display"] == display_id
+        "it names the agent and its reason",
+        shown["display"] == display_id
             && shown["agent"] == "Codex"
             && shown["reason"]
                 .as_str()
                 .is_some_and(|r| r.contains("inbox")),
         shown.to_string(),
     );
-    if let Some(s) = card() {
-        let lang = std::env::var("AGENTSCREEN_LANG").unwrap_or_else(|_| "system".into());
-        // The picture is for the eye; a capture this shell can't make
-        // fails no check.
-        match capture(
-            &format!("takeoverend-{lang}"),
-            [s.x, s.y, s.width, s.height],
-        ) {
-            Ok(file) => println!("     card: {}", file.display()),
-            Err(e) => println!("     card not captured: {e}"),
-        }
-    }
-    control.call(
-        "debugShow",
-        json!({ "surface": "resumed-ok", "displayId": display_id }),
-    )?;
-    let gone = wait_shown(false)?;
-    check(
-        "OK puts the card away",
-        gone["shown"] == false,
-        gone.to_string(),
-    );
+    snap("takeoverend");
+    show("resumed-ok")?;
+    check("OK puts it away", resumed_card(false)?, "");
 
-    // 3. Input a second before the Viewer closed: no wait hears it yet,
-    //    and a resume on it is refused.
-    takeover(true)?;
-    signal("input", 0)?;
-    let closed = signal("viewerClosed", 0)?;
-    let r = resume(&closed["signalId"])?;
-    check(
-        "resume within seconds of the user's input is refused",
-        r.get("control") == "user"
-            && r.get("resumed") == false
-            && r.get("refused") == "recent_input",
-        r.text(),
-    );
-    let r = client.call("wait_for_control", wait(1))?;
-    check("the Takeover goes on", r.get("control") == "user", r.text());
-
-    // 4. Input after the signal withdraws it: resume asks the user instead.
-    signal("input", 6000)?;
-    let r = resume(&closed["signalId"])?;
-    check(
-        "with no signal, resume asks the user with a Control Request",
-        r.get("control") == "user" && r.get("resumed") == false && r.text().contains("no sign"),
-        r.text(),
-    );
-    client.call(
-        "request_control",
-        json!({ "display_id": display_id, "withdraw": true }),
-    )?;
-
-    // 5. The user reopened the Viewer after the signal the agent heard:
-    //    a later signal doesn't let the old one resume.
-    let first = signal("viewerClosed", 0)?;
-    let back = signal("viewerBack", 0)?;
-    check(
-        "reopening the Viewer withdraws the signal, idle included",
-        back["current"].is_null(),
-        back.to_string(),
-    );
-    let second = signal("viewerClosed", 0)?;
-    let r = resume(&first["signalId"])?;
-    check(
-        "resume on a signal the user withdrew is refused as stale",
-        r.get("control") == "user" && r.get("resumed") == false && r.get("refused") == "stale",
-        format!("{} then {}: {}", first, second, r.text()),
-    );
-
-    // 6. A signal withdrawn while a wait is on: the wait ends at its own
-    //    timeout, not a second later, whether or not it was looking.
-    signal("viewerBack", 0)?;
-    signal("input", 6000)?;
-    let started = std::time::Instant::now();
-    let waiting = client.begin("wait_for_control", wait(2))?;
-    sleep_ms(1500);
-    signal("viewerClosed", 0)?;
-    signal("viewerBack", 0)?;
-    let r = waiting.wait()?;
-    let took = started.elapsed();
-    check(
-        "a signal withdrawn near the deadline doesn't stretch the wait",
-        r.get("control") == "user"
-            && r.get("state").is_null()
-            && took < std::time::Duration::from_millis(2900),
-        format!("{took:?}: {}", r.text()),
-    );
-
-    // 7. The user answers Keep to a Control Request: a resume on the
-    //    signal the agent heard is refused as kept, and asks them nothing.
-    let control_open = || -> Result<bool> {
-        let r = client.call(
-            "request_control",
-            json!({ "display_id": display_id, "withdraw": true }),
-        )?;
-        Ok(r.get("withdrawn") == true)
-    };
-    let ask = |timeout: u64| {
-        client.call(
-            "request_control",
-            json!({ "display_id": display_id, "reason": "Are you done signing in?", "timeout_seconds": timeout }),
-        )
-    };
-    let keep = || {
-        control.call(
-            "debugShow",
-            json!({ "surface": "card-keep-control", "displayId": display_id }),
-        )
-    };
-    signal("viewerClosed", 0)?;
-    let r = client.call("wait_for_control", wait(5))?;
-    check(
-        "the wait hears the signal before Keep",
-        r.get("state") == "user_may_be_done",
-        r.text(),
-    );
-    let heard = r.get("signal_id").clone();
-    ask(1)?;
-    keep()?;
-    let r = resume(&heard)?;
-    check(
-        "after Keep, resume on the heard signal is refused as kept",
-        r.get("control") == "user"
-            && r.get("resumed") == false
-            && r.get("refused") == "kept"
-            && r.get("kept") == true
-            && !r.text().contains("no sign"),
-        r.text(),
-    );
-    check(
-        "the refused resume opened no Control Request",
-        !control_open()?,
-        "",
-    );
-    let again = signal("viewerClosed", 0)?;
-    check(
-        "after Keep, the Viewer leaving is no signal before fresh input",
-        again["current"].is_null(),
-        again.to_string(),
-    );
-    signal("viewerBack", 0)?;
-    signal("input", 6000)?;
-    let fresh = signal("viewerClosed", 0)?;
-    check(
-        "fresh input after Keep lets a new signal stand",
-        fresh["current"] == "viewerClosed" && fresh["signalId"] != heard,
-        fresh.to_string(),
-    );
-    let r = resume(&heard)?;
-    check(
-        "the signal Keep withdrew stays kept while a new one stands",
-        r.get("resumed") == false && r.get("refused") == "kept",
-        r.text(),
-    );
-
-    // 8. The user answers Keep with no wait in place, as while the agent
-    //    looks at a screenshot: its next ask hears the Keep at once, and
-    //    they aren't asked again.
-    let r = ask(5)?;
-    check(
-        "the ask's wait hears the new signal",
-        r.get("state") == "user_may_be_done",
-        r.text(),
-    );
-    keep()?;
-    let started = std::time::Instant::now();
-    let r = ask(5)?;
-    check(
-        "a Keep no wait heard answers the next ask at once",
-        r.get("control") == "user"
-            && r.get("kept") == true
-            && started.elapsed() < std::time::Duration::from_secs(2),
-        format!("{:?}: {}", started.elapsed(), r.text()),
-    );
-    check(
-        "the user wasn't asked again after their Keep",
-        !control_open()?,
-        "",
-    );
-    let r = client.call("wait_for_control", wait(1))?;
-    check(
-        "the Keep is said once; the Takeover goes on",
-        r.get("control") == "user" && r.get("kept").is_null(),
-        r.text(),
-    );
-
-    // 9. A held press is never idle, however long. The app moving the
-    //    Viewer off the display ends the press, with no Done Signal, and
-    //    a press report that arrives after it holds nothing.
-    signal("viewerBack", 0)?;
-    let held = signal("press", 30_000)?;
-    check(
-        "no Done Signal while a press is held",
-        held["current"].is_null() && held["held"] == true,
-        held.to_string(),
-    );
-    let moved = signal("viewerMoved", 0)?;
-    check(
-        "the app moving the Viewer away ends the press, and signals nothing",
-        moved["current"].is_null() && moved["held"] == false,
-        moved.to_string(),
-    );
-    let late = signal("press", 0)?;
-    check(
-        "a press reported after the Viewer left holds nothing",
-        late["held"] == false,
-        late.to_string(),
-    );
-    signal("viewerBack", 0)?;
-    signal("press", 30_000)?;
-    let released = signal("release", 0)?;
-    check(
-        "the release starts the quiet over",
-        released["current"].is_null() && released["held"] == false,
-        released.to_string(),
-    );
-    takeover(false)?;
-
-    // 10. request_help's wait hears the idle signal; a new Takeover puts
-    //     the card away.
+    // 4. The idle path: request_help's wait hears it, with no card; a
+    //    resume while the user holds a press is refused and asks nothing.
     let waiting = client.begin(
         "request_help",
         json!({ "display_id": display_id, "reason": "Sign in to your account.", "timeout_seconds": 20 }),
     )?;
     sleep_ms(600);
+    show("viewer")?;
     takeover(true)?;
-    signal("idle", 0)?;
+    input("input", 20_000)?;
     let r = waiting.wait()?;
     check(
         "request_help hears the idle signal",
         r.get("state") == "user_may_be_done" && r.get("signal") == "idle",
         r.text(),
     );
-    let r = resume(r.get("signal_id"))?;
+    check("idle shows no card", control_card(false)?, "");
+    let heard = r.get("signal_id").clone();
+    let held = input("press", 0)?;
+    let r = resume(&heard)?;
     check(
-        "resume after the idle signal ends the Takeover",
-        r.get("resumed") == true,
+        "a resume while the user holds a press is refused",
+        held["held"] == true && held["current"].is_null() && r.get("resumed") == false,
         r.text(),
     );
+    input("release", 30_000)?;
+    let r = client.call("wait_for_control", wait(1))?;
     check(
-        "the card shows again",
-        wait_shown(true)?["shown"] == true,
-        "",
+        "the release withdrew the signal; the Takeover goes on",
+        r.get("control") == "user" && r.get("state").is_null(),
+        r.text(),
     );
-    takeover(true)?;
-    let gone = wait_shown(false)?;
+    let r = resume(&heard)?;
     check(
-        "a new Takeover puts the card away",
-        gone["shown"] == false && gone["display"].is_null(),
-        gone.to_string(),
+        "a resume on the withdrawn signal is refused and asks nothing",
+        r.get("resumed") == false && control_card(false)?,
+        r.text(),
     );
     takeover(false)?;
+    show("collapse")?;
     Ok(())
 }

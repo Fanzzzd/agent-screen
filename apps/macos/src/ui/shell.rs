@@ -1338,7 +1338,15 @@ impl Shell {
                 _ => notify::withdraw_window(display.id),
             }
             match open(Kind::Control) {
-                Some((_, Ask::Control { reason })) => notify::update(
+                // The ask from the user leaving the Viewer is only the card:
+                // they were just there.
+                Some((
+                    _,
+                    Ask::Control {
+                        reason,
+                        left: false,
+                    },
+                )) => notify::update(
                     display.id,
                     display.agent_name(),
                     task,
@@ -3729,9 +3737,14 @@ impl Shell {
                 self.viewer_left(old, by, true, cx);
             }
         }
-        self.core.update(cx, |core, _| {
-            core.displays
+        self.core.update(cx, |core, cx| {
+            if core
+                .displays
                 .note_viewer_back(id, std::time::Instant::now())
+            {
+                log::info!("display {id}: the user is back; the Control Request goes");
+                cx.notify();
+            }
         });
         let forwarder = self.core.update(cx, |core, _| core.forwarder(id));
         self.viewer_display = Some(id);
@@ -3840,13 +3853,18 @@ impl Shell {
     /// The open Viewer stops showing display `id`: collapsed, or
     /// `switched` to another display. Every way it goes ends a press the
     /// user held there, since no release reaches the display any more;
-    /// only the user's own collapse or switch tells a Takeover's watch
-    /// they may be done (ADR 0027).
+    /// only the user's own collapse or switch is a Done Signal, and asks
+    /// them at once with the Control Request card (ADR 0027).
     fn viewer_left(&mut self, id: DisplayId, by: By, switched: bool, cx: &mut Context<Self>) {
         let how = agent_screen_model::takeover_end::Departure::of(by == By::User, switched);
-        self.core.update(cx, |core, _| {
-            core.displays
+        self.core.update(cx, |core, cx| {
+            if core
+                .displays
                 .note_viewer_left(id, std::time::Instant::now(), how)
+            {
+                log::info!("display {id}: the user left the Viewer in a Takeover; asking them");
+                cx.notify();
+            }
         });
     }
 
@@ -4265,6 +4283,14 @@ impl Shell {
             "display-menu" => self.display_menu(id, None, cx),
             "hide" => self.hide_peek(cx),
             "collapse" => self.close_viewer(By::User, cx),
+            // The Control Request card Agent Screen opens when the user
+            // leaves the Viewer during a Takeover (ADR 0027), the real way:
+            // open, touch, collapse.
+            "collapse-card" => {
+                self.open_viewer(id, By::User, cx);
+                self.core.update(cx, |core, cx| core.user_touched(id, cx));
+                self.close_viewer(By::User, cx);
+            }
             "create" => self.create_display(cx),
             // The paused state as a display landing on the user's screen
             // leaves it, in this instance only, with the menu that says so.

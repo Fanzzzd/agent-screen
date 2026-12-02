@@ -1360,8 +1360,8 @@ async fn handle_one(
             }
             let id = display(&core, &p, false, cx)?;
             // The agent saw its step done after a Done Signal and ends the
-            // Takeover itself (ADR 0027). Refused, it says why, and the
-            // MCP server asks the user instead when there is no signal.
+            // Takeover itself (ADR 0027). Refused, it says why and asks
+            // the user nothing.
             if let Some(why) = p.string("resume").filter(|r| !r.trim().is_empty()) {
                 let signal = p
                     .int("signalId")
@@ -1380,13 +1380,9 @@ async fn handle_one(
                 }
                 asked
             });
-            // Kept: the user's Keep the agent hasn't heard answers this
-            // ask, through the wait that follows, and they aren't asked
-            // again (ADR 0027).
             Ok(json!({
-                "requested": matches!(asked, ControlAsk::Asked | ControlAsk::AlreadyAsked),
+                "requested": asked != ControlAsk::NotNeeded,
                 "alreadyAsked": asked == ControlAsk::AlreadyAsked,
-                "kept": asked == ControlAsk::Kept,
             }))
         }
         "windowAccess" => window_access(&core, &p, cx).await,

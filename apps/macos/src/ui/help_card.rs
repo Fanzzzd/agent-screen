@@ -5,7 +5,8 @@
 //! Reply opens a one-line field in the card, the only time the card takes
 //! the keyboard; it gives the keyboard back whenever the field closes. For a Window Request it names the window the agent asks for,
 //! with Hand Over or Keep. For a Control Request, during a Takeover, it
-//! gives the agent's reason, with Let … Continue or Keep Control. For the
+//! gives the agent's reason, or, when the user left the Viewer, asks
+//! whether they are done (ADR 0027), with Let … Continue or Keep Control. For the
 //! Input Queue (ADR 0013) it asks to use the user's mouse, with the path
 //! of each waiting drag, or the point of each click, drawn on its
 //! display's picture and what approval covers, then shows the step that
@@ -418,59 +419,71 @@ impl Render for HelpCard {
                 )
                 .into_any_element();
         }
-        if let Some(reason) = display.requests.control_reason().map(String::from) {
+        if let Some((reason, left)) = display.requests.control() {
             let (give, keep) = (self.shell.clone(), self.shell.clone());
-            return card(
-                tf!("{agent} asks to continue", "{agent} 想继续操作"),
-                reason,
-                Badge::Waiting,
-                &theme,
-            )
-            .child(
-                div()
-                    .h(px(LABEL))
-                    .truncate()
-                    .text_size(px(11.))
-                    .text_color(theme.secondary)
-                    .child(display.label()),
-            )
-            .child(
-                div()
-                    .h(px(BUTTONS))
-                    .flex()
-                    .gap(px(8.))
-                    .child(
-                        // The title names the agent: a long name here pushed
-                        // Keep Control off the card.
-                        card_button(
-                            "control-continue",
-                            t("Let It Continue", "让它继续"),
-                            Tone::Orange,
-                            &theme,
-                        )
-                        .flex_1()
-                        .on_click(move |_, _, cx| {
-                            tell(&give, cx, move |shell, cx| {
-                                shell.answer_control(id, true, cx);
-                            })
-                        }),
+            // The user left the Viewer during a Takeover: Agent Screen
+            // asks itself whether they are done (ADR 0027).
+            let (title, reason) = if left {
+                (
+                    tf!("Let {agent} continue?", "让 {agent} 继续吗？"),
+                    t(
+                        "You left the Viewer. If your step is done, let it continue.",
+                        "你已离开 Viewer。如已完成，可让它继续。",
                     )
-                    .child(
-                        card_button(
-                            "control-keep",
-                            t("Keep Control", "保持接手"),
-                            Tone::Plain,
-                            &theme,
+                    .to_string(),
+                )
+            } else {
+                (
+                    tf!("{agent} asks to continue", "{agent} 想继续操作"),
+                    reason.to_string(),
+                )
+            };
+            return card(title, reason, Badge::Waiting, &theme)
+                .child(
+                    div()
+                        .h(px(LABEL))
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(theme.secondary)
+                        .child(display.label()),
+                )
+                .child(
+                    div()
+                        .h(px(BUTTONS))
+                        .flex()
+                        .gap(px(8.))
+                        .child(
+                            // The title names the agent: a long name here pushed
+                            // Keep Control off the card.
+                            card_button(
+                                "control-continue",
+                                t("Let It Continue", "让它继续"),
+                                Tone::Orange,
+                                &theme,
+                            )
+                            .flex_1()
+                            .on_click(move |_, _, cx| {
+                                tell(&give, cx, move |shell, cx| {
+                                    shell.answer_control(id, true, cx);
+                                })
+                            }),
                         )
-                        .px(px(16.))
-                        .on_click(move |_, _, cx| {
-                            tell(&keep, cx, move |shell, cx| {
-                                shell.answer_control(id, false, cx);
-                            })
-                        }),
-                    ),
-            )
-            .into_any_element();
+                        .child(
+                            card_button(
+                                "control-keep",
+                                t("Keep Control", "保持接手"),
+                                Tone::Plain,
+                                &theme,
+                            )
+                            .px(px(16.))
+                            .on_click(move |_, _, cx| {
+                                tell(&keep, cx, move |shell, cx| {
+                                    shell.answer_control(id, false, cx);
+                                })
+                            }),
+                        ),
+                )
+                .into_any_element();
         }
         let reason = display
             .requests
