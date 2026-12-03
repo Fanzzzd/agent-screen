@@ -937,30 +937,38 @@ pub const STAND_IN: u32 = 0;
 
 /// The screens as parking sees them while no user display is online at all:
 /// the lid closed with no external screen, where only AeroSpace's closet,
-/// which is no user display, may be left (#363). There is nothing to keep
-/// clear, but a display parked anywhere could land on the main display when
-/// it comes back. So a stand-in user display goes at 0,0, where macOS puts
-/// the main display, as large as every size in `sizes`: the last main
-/// display seen and the closet that takes its place meanwhile. Agent
-/// Displays park off it by the usual rules, and a spot safe beside it stays
-/// safe beside the main display once it returns, so nothing moves then.
+/// which is no user display, holds the main display's place (#363). There
+/// is nothing to keep clear, but a display parked anywhere could land on
+/// the main display when it comes back. So a stand-in user display takes
+/// the closet's bounds, at 0,0 where macOS put it in the main display's
+/// place. Only parking sees it (tuck, `parked_safely`, the old side,
+/// `connected`), never the landing check or the snapshot of the user's
+/// displays: there is no user display there to land on or put back.
+///
+/// The stand-in is the closet and no larger. WindowServer keeps a display
+/// only touching the displays online, so a spot beside a larger stand-in,
+/// past the closet's edge, would snap back and never verify. A user display
+/// larger than the closet that comes back later re-parks the displays by
+/// the usual rules.
 ///
 /// `screens` as they are while they hold a user display, while one is
 /// online but asleep (`users_online`, where no spot can be verified, #286),
-/// or with no size to stand in for.
-pub fn with_stand_in(screens: &[Screen], users_online: bool, sizes: &[(f64, f64)]) -> Vec<Screen> {
+/// or with no closet, or one with a zero or non-finite size. Without a
+/// closet macOS puts a sole virtual display at 0,0 as the main display:
+/// nothing parks off it, and creation fails as before.
+pub fn with_stand_in(screens: &[Screen], users_online: bool, closet: Option<Rect>) -> Vec<Screen> {
     let mut screens = screens.to_vec();
-    if users_online || sizes.is_empty() || screens.iter().any(|s| s.role == Role::User) {
+    let Some(rect) = closet.filter(|r| {
+        [r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite()) && r.width > 0. && r.height > 0.
+    }) else {
+        return screens;
+    };
+    if users_online || screens.iter().any(|s| s.role == Role::User) {
         return screens;
     }
-    let (width, height) = sizes
-        .iter()
-        .fold((0., 0.), |(w, h): (f64, f64), &(sw, sh)| {
-            (w.max(sw), h.max(sh))
-        });
     screens.push(Screen {
         id: STAND_IN,
-        rect: Rect::new(0., 0., width, height),
+        rect,
         role: Role::User,
     });
     screens
@@ -1122,10 +1130,12 @@ mod tests {
     fn applied(screens: &[Screen], side: Side) -> Vec<Screen> {
         with_origins(screens, &plan(screens, side))
     }
-    /// The built-in display's size on this Mac, and its closet's. With the
-    /// lid closed and no external screen (#363), parking sees neither the
-    /// closet, which `active_displays` leaves out, nor a user display.
+    /// The built-in display on this Mac, and the closet AeroSpace leaves in
+    /// its place at 0,0 with the lid closed. Parking sees neither the
+    /// closet, which `active_displays` leaves out, nor a user display
+    /// (#363).
     const MAIN: (f64, f64) = (1728., 1117.);
+    const CLOSET: Rect = Rect::new(0., 0., MAIN.0, MAIN.1);
 
     #[test]
     fn with_the_lid_closed_no_spot_verifies_without_a_stand_in() {
@@ -1134,7 +1144,7 @@ mod tests {
         // nothing changes.
         let closet = Screen {
             id: 1759,
-            rect: Rect::new(0., 0., 1728., 1117.),
+            rect: CLOSET,
             role: Role::Fixed,
         };
         for (x, y) in [(1728., -800.), (-1280., 0.)] {
@@ -1152,12 +1162,18 @@ mod tests {
     #[test]
     fn with_the_lid_closed_a_display_parks_off_where_the_main_display_returns() {
         for side in Side::ALL {
-            let s = with_stand_in(&[ours_at(19, 1, -1280., 0., 1280., 800.)], false, &[MAIN]);
+            let s = with_stand_in(
+                &[ours_at(19, 1, -1280., 0., 1280., 800.)],
+                false,
+                Some(CLOSET),
+            );
             let parked = applied(&s, side);
             assert!(parked_safely(19, &parked, side), "{side:?}");
             let rect = parked.iter().find(|d| d.id == 19).unwrap().rect;
             let expected_x = if side == R { 1728. } else { -1280. };
             assert_eq!((rect.x, rect.y), (expected_x, -800.), "{side:?}");
+            // Touching the closet, so WindowServer keeps it there.
+            assert!(touches(&rect, &CLOSET), "{side:?}");
             // The lid opens: the built-in display comes back at 0,0. The
             // display is still parked safely, so the plan leaves it where
             // it is and its windows stay with it.
@@ -1176,7 +1192,7 @@ mod tests {
                 ours_at(20, 2, -1280., 0., 1280., 800.),
             ],
             false,
-            &[MAIN],
+            Some(CLOSET),
         );
         let parked = applied(&s, R);
         assert_eq!(plan(&s, R)[0], (19, (1728., -800.)));
@@ -1185,27 +1201,79 @@ mod tests {
     }
 
     #[test]
-    fn the_stand_in_covers_the_last_main_display_and_the_closet() {
-        let s = with_stand_in(
-            &[ours(19, 1, 1280., 800.)],
-            false,
-            &[(1512., 982.), (1728., 1117.)],
-        );
+    fn the_stand_in_is_the_closet_and_no_larger() {
+        // A wider main display seen before the lid closed (an external one
+        // unplugged, a scaled mode) does not widen it: a spot past the
+        // closet's edge would snap back to touch it and never verify.
+        let s = with_stand_in(&[ours(19, 1, 1280., 800.)], false, Some(CLOSET));
         let stand_in = s.iter().find(|d| d.id == STAND_IN).unwrap();
         assert_eq!(stand_in.role, Role::User);
-        assert_eq!(stand_in.rect, Rect::new(0., 0., 1728., 1117.));
+        assert_eq!(stand_in.rect, CLOSET);
+        let parked = applied(&s, R);
+        let rect = parked.iter().find(|d| d.id == 19).unwrap().rect;
+        assert_eq!((rect.x, rect.y), (1728., -800.));
     }
 
     #[test]
-    fn no_stand_in_beside_a_user_display_asleep_or_without_a_size() {
+    fn a_smaller_built_in_display_coming_back_pulls_a_parked_display_in() {
+        // Parked off the closet; the built-in display returns at a smaller
+        // scaled size. On the right the display no longer touches it: the
+        // plan moves it to the new corner and it parks safely there. On the
+        // left the corner at 0,0 is unchanged and nothing moves.
+        let small = user(1, 0., 0., 1512., 982.);
+        let right = [small, ours_at(19, 1, 1728., -800., 1280., 800.)];
+        assert_eq!(plan(&right, R), vec![(19, (1512., -800.))]);
+        assert!(parked_safely(19, &applied(&right, R), R));
+        let left = [small, ours_at(19, 1, -1280., -800., 1280., 800.)];
+        assert!(parked_safely(19, &left, L));
+        assert_eq!(plan(&left, L), vec![(19, (-1280., -800.))]);
+    }
+
+    #[test]
+    fn an_external_screen_coming_back_over_the_parked_spot_moves_the_display() {
+        // Parked right of the closet; an external screen returns where the
+        // display sits, overlapping it, beside the built-in display.
+        let screens = [
+            user(1, 0., 0., MAIN.0, MAIN.1),
+            user(2, 1728., -1080., 1920., 1080.),
+            ours_at(19, 1, 1728., -800., 1280., 800.),
+        ];
+        assert!(!parked_safely(19, &screens, R));
+        let parked = applied(&screens, R);
+        assert!(parked_safely(19, &parked, R));
+        let rect = parked.iter().find(|d| d.id == 19).unwrap().rect;
+        assert!(screens[..2].iter().all(|u| !rect.intersects(&u.rect)));
+        // A main external screen larger than the closet, the lid still
+        // closed: the display leaves its spot for the new corner.
+        let big = [
+            user(3, 0., 0., 2560., 1440.),
+            ours_at(19, 1, 1728., -800., 1280., 800.),
+        ];
+        assert!(!parked_safely(19, &big, R));
+        assert_eq!(plan(&big, R), vec![(19, (2560., -800.))]);
+    }
+
+    #[test]
+    fn no_stand_in_beside_a_user_display_asleep_or_without_a_closet() {
         let mut desk = desk();
         desk.push(ours(19, 1, 1280., 800.));
-        assert_eq!(with_stand_in(&desk, false, &[MAIN]), desk);
+        assert_eq!(with_stand_in(&desk, false, Some(CLOSET)), desk);
         // The user's displays sleep: online, not active. No spot can be
         // verified out of their way (#286).
         let alone = [ours(19, 1, 1280., 800.)];
-        assert_eq!(with_stand_in(&alone, true, &[MAIN]), alone);
-        assert_eq!(with_stand_in(&alone, false, &[]), alone);
+        assert_eq!(with_stand_in(&alone, true, Some(CLOSET)), alone);
+        // No closet, or none read: macOS put the sole virtual display at
+        // 0,0, and creation fails closed as before.
+        assert_eq!(with_stand_in(&alone, false, None), alone);
+        for bad in [
+            Rect::new(0., 0., 0., 1117.),
+            Rect::new(0., 0., 1728., 0.),
+            Rect::new(0., 0., f64::NAN, 1117.),
+            Rect::new(0., 0., f64::INFINITY, 1117.),
+            Rect::new(f64::NAN, 0., 1728., 1117.),
+        ] {
+            assert_eq!(with_stand_in(&alone, false, Some(bad)), alone, "{bad:?}");
+        }
     }
 
     #[test]
