@@ -147,6 +147,20 @@ pub fn ended_message(id: DisplayId, kind: DisplayKind, reason: EndReason, own: b
                 "screen {id} has ended: the connection of the session that attached to it closed, and no call of that session came within the 2 s Disconnect Grace, so Agent Screen detached from the user's screen. No window was closed or moved. If your client restarted its MCP server (AgentScreen mcp), that was your own earlier session: a client that sends no session ID starts a new session with each server process. Call use_display to attach again"
             ),
         },
+        DisplayKind::Phone => match (reason, own) {
+            (EndReason::ClosedByUser, _) => format!(
+                "the user disconnected phone {id}, so stop working on the phone; ask the user before you call use_display with phone again"
+            ),
+            (EndReason::Finished, true) => format!(
+                "phone {id} has ended: this session detached it with end_display. Call use_display with phone to attach again"
+            ),
+            (EndReason::Finished, false) => format!(
+                "phone {id} has ended: the session that attached to it called end_display. Call use_display with phone to attach if you need it"
+            ),
+            (EndReason::Disconnected, _) => format!(
+                "phone {id} has ended: the session's connection to Agent Screen closed, or the phone was unplugged. Call use_display with phone to attach again"
+            ),
+        },
     }
 }
 
@@ -159,6 +173,9 @@ pub fn app_quit_message(id: i64, kind: DisplayKind) -> String {
         ),
         DisplayKind::User => format!(
             "screen {id} detached when the Agent Screen app quit; it has restarted. No window on the user's screen was closed or moved. Call use_display to attach again."
+        ),
+        DisplayKind::Phone => format!(
+            "phone {id} detached when the Agent Screen app quit; it has restarted. Call use_display with phone to attach again."
         ),
     }
 }

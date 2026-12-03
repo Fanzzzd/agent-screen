@@ -10,6 +10,18 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// Canonical identifier for a connected phone or mobile simulator.
 pub type PhoneId = String;
 
+/// First display handle a phone gets (ADR 0033). Agents address a phone
+/// by a `display_id` like any display; CoreGraphics display ids are small
+/// counters or vendor hashes, and a real display with the same id still
+/// wins at the control seam.
+pub const PHONE_HANDLE_BASE: u32 = 0x7E00_0000;
+const PHONE_HANDLE_SPAN: u32 = 0x0100_0000;
+
+/// Whether `handle` lies in the range phone handles are drawn from.
+pub fn is_phone_handle(handle: u32) -> bool {
+    (PHONE_HANDLE_BASE..PHONE_HANDLE_BASE + PHONE_HANDLE_SPAN).contains(&handle)
+}
+
 /// The four supported phone connection backends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PhonePlatform {
@@ -206,6 +218,70 @@ impl PhoneSession {
     }
 }
 
+/// Pick the phone `use_display` with `phone` names (ADR 0033): its
+/// phone id, a platform (`android`, `ios_usb`, `iphone_mirroring`,
+/// `ios_simulator`), part of its name, or `any`. Among several matches the
+/// caller's own phone wins, then the only available one. The error lists
+/// the phones to choose from.
+pub fn choose<'a>(
+    ordered: &[&'a PhoneSession],
+    selector: &str,
+    mine: impl Fn(&PhoneSession) -> bool,
+) -> Result<&'a PhoneSession, String> {
+    let wanted = selector.trim();
+    let lower = wanted.to_ascii_lowercase();
+    if ordered.is_empty() {
+        return Err("no phone is connected; plug in an Android or iOS device, open iPhone Mirroring, or boot an iOS Simulator".into());
+    }
+    if let Some(exact) = ordered.iter().find(|p| p.info.id == wanted) {
+        return Ok(exact);
+    }
+    let platform = PhonePlatform::parse(&lower);
+    let matches: Vec<&'a PhoneSession> = ordered
+        .iter()
+        .copied()
+        .filter(|p| match (lower.as_str(), platform) {
+            ("" | "any", _) => true,
+            (_, Some(platform)) => p.info.platform == platform,
+            _ => p.info.name.to_ascii_lowercase().contains(&lower),
+        })
+        .collect();
+    let list = |items: &[&PhoneSession]| {
+        items
+            .iter()
+            .map(|p| {
+                format!(
+                    "{} ({}, {})",
+                    p.info.id,
+                    p.info.name,
+                    p.info.platform.as_str()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if matches.is_empty() {
+        return Err(format!(
+            "no connected phone matches \"{wanted}\"; connected: {}",
+            list(ordered)
+        ));
+    }
+    if matches.len() == 1 {
+        return Ok(matches[0]);
+    }
+    if let Some(own) = matches.iter().find(|p| mine(p)) {
+        return Ok(own);
+    }
+    let available: Vec<_> = matches.iter().filter(|p| p.info.available).collect();
+    if available.len() == 1 {
+        return Ok(available[0]);
+    }
+    Err(format!(
+        "several phones match \"{wanted}\": {}; pass a phone id",
+        list(&matches)
+    ))
+}
+
 /// An unanswered request from an Agent Session to attach to a connected phone.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PhoneAccessRequest {
@@ -296,6 +372,9 @@ pub struct Phones {
     pub requests: VecDeque<PhoneAccessRequest>,
     next_request_id: u64,
     pointer_seq: u64,
+    /// Display handles by phone, stable for the app's run so a phone
+    /// unplugged and plugged back keeps its `display_id`.
+    handles: BTreeMap<PhoneId, u32>,
 }
 
 impl Phones {
@@ -337,6 +416,23 @@ impl Phones {
 
     pub fn get(&self, id: &str) -> Option<&PhoneSession> {
         self.devices.get(id)
+    }
+
+    /// The display handle of `phone_id`, assigned on first use.
+    pub fn handle(&mut self, phone_id: &str) -> u32 {
+        if let Some(handle) = self.handles.get(phone_id) {
+            return *handle;
+        }
+        let handle = PHONE_HANDLE_BASE + (self.handles.len() as u32 % PHONE_HANDLE_SPAN);
+        self.handles.insert(phone_id.to_string(), handle);
+        handle
+    }
+
+    /// The phone a display handle names, if it was ever assigned.
+    pub fn by_handle(&self, handle: u32) -> Option<&PhoneId> {
+        self.handles
+            .iter()
+            .find_map(|(id, h)| (*h == handle).then_some(id))
     }
 
     pub fn get_mut(&mut self, id: &str) -> Option<&mut PhoneSession> {
@@ -935,6 +1031,66 @@ pub fn adb_ascii_chunks(text: &str, max_chars: usize) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session(id: &str, name: &str, platform: PhonePlatform, available: bool) -> PhoneSession {
+        PhoneSession::new(PhoneInfo {
+            id: id.into(),
+            platform,
+            name: name.into(),
+            serial: id.into(),
+            os_version: None,
+            screen_size: (1080, 2400),
+            available,
+            status_note: None,
+            is_physical: true,
+        })
+    }
+
+    #[test]
+    fn choose_finds_a_phone_by_id_platform_name_or_any() {
+        let pixel = session("android:p", "Pixel 8", PhonePlatform::Android, true);
+        let sim = session("ios-sim:s", "iPhone 16", PhonePlatform::IosSimulator, true);
+        let off = session("android:o", "Old Galaxy", PhonePlatform::Android, false);
+        let all = [&pixel, &sim, &off];
+        let pick = |sel: &str| choose(&all, sel, |_| false).map(|p| p.info.id.clone());
+        assert_eq!(pick("ios-sim:s").unwrap(), "ios-sim:s");
+        assert_eq!(pick("ios_simulator").unwrap(), "ios-sim:s");
+        assert_eq!(pick("pixel").unwrap(), "android:p");
+        // Two Android phones, one available.
+        assert_eq!(pick("android").unwrap(), "android:p");
+        let err = pick("any").unwrap_err();
+        assert!(
+            err.contains("several phones") && err.contains("iPhone 16"),
+            "{err}"
+        );
+        let err = pick("nokia").unwrap_err();
+        assert!(err.contains("Pixel 8"), "{err}");
+        // The caller's own phone wins among several.
+        let own = choose(&all, "any", |p| p.info.id == "ios-sim:s").unwrap();
+        assert_eq!(own.info.id, "ios-sim:s");
+        assert!(
+            choose(&[], "any", |_| false)
+                .unwrap_err()
+                .contains("no phone")
+        );
+        assert_eq!(choose(&[&sim], "", |_| false).unwrap().info.id, "ios-sim:s");
+    }
+
+    #[test]
+    fn phone_handles_are_stable_and_apart_from_display_ids() {
+        let mut phones = Phones::default();
+        let a = phones.handle("android:one");
+        let b = phones.handle("ios-sim:two");
+        assert_ne!(a, b);
+        assert_eq!(phones.handle("android:one"), a);
+        assert!(is_phone_handle(a) && is_phone_handle(b));
+        assert!(!is_phone_handle(1) && !is_phone_handle(69_732_928));
+        assert_eq!(phones.by_handle(b).map(String::as_str), Some("ios-sim:two"));
+        assert_eq!(phones.by_handle(a + 7), None);
+        // A phone that went away and came back keeps its handle.
+        phones.sync(vec![]);
+        assert_eq!(phones.handle("ios-sim:two"), b);
+    }
 
     fn owner(session: &str, client: &str, conn: u64) -> Owner {
         Owner {

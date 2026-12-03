@@ -1,9 +1,10 @@
 //! Exhaustive display-kind capability and admission policy (ADR 0032).
 //!
-//! Virtual Agent Displays and physical User Displays share a single control
-//! socket and MCP tool surface. Concentrating their capability matrix here
-//! keeps `DisplayKind` from leaking into scattered `if is_user_display`
-//! branches across control handlers and UI views.
+//! Virtual Agent Displays, physical User Displays and connected Phone
+//! Screens (ADR 0033) share a single control socket and MCP tool surface.
+//! Concentrating their capability matrix here keeps `DisplayKind` from
+//! leaking into scattered `if is_user_display` branches across control
+//! handlers and UI views.
 
 use crate::model::DisplayKind;
 
@@ -44,6 +45,17 @@ impl DisplayKind {
                 participates_in_parking: false,
                 allows_takeover: false,
                 shows_in_peek: false,
+                help_card_takeover: false,
+                help_card_give_window: false,
+            },
+            // A phone has its own registry, tile and Viewer (ADR 0033):
+            // the user takes it over there, and nothing on it is a window.
+            DisplayKind::Phone => Capabilities {
+                tracks_windows: false,
+                enters_review: false,
+                participates_in_parking: false,
+                allows_takeover: true,
+                shows_in_peek: true,
                 help_card_takeover: false,
                 help_card_give_window: false,
             },
@@ -245,6 +257,47 @@ pub fn admit(kind: DisplayKind, op: ControlOp) -> Result<(), &'static str> {
                 Err("record_display is not supported on a User Display")
             }
         },
+        DisplayKind::Phone => match op {
+            ControlOp::EndDisplay
+            | ControlOp::Settle
+            | ControlOp::Screenshot
+            | ControlOp::Click
+            | ControlOp::Drag
+            | ControlOp::Scroll
+            | ControlOp::Type
+            | ControlOp::Key
+            | ControlOp::ListWindows
+            | ControlOp::WindowState
+            | ControlOp::ElementAction
+            | ControlOp::LaunchApp
+            | ControlOp::RequestHelp
+            | ControlOp::WithdrawHelp
+            | ControlOp::AnswerHelp
+            | ControlOp::RequestControl
+            | ControlOp::WaitForControl => Ok(()),
+            ControlOp::Move | ControlOp::CursorPosition => {
+                Err("a phone has no pointer; tap with left_click or swipe with left_click_drag")
+            }
+            ControlOp::MouseDown | ControlOp::MouseUp => Err(
+                "left_mouse_down and left_mouse_up are not supported on a phone; swipe with left_click_drag, long-press with right_click",
+            ),
+            ControlOp::HoldKey => Err("hold_key is not supported on a phone; use key"),
+            ControlOp::WaitForChange => {
+                Err("wait_for_change is not supported on a phone; take a screenshot with computer")
+            }
+            ControlOp::PlaceWindow | ControlOp::SetDisposition | ControlOp::WindowAccess => Err(
+                "a phone has no Mac windows; place_window, set_disposition and window_access apply to Agent Displays",
+            ),
+            ControlOp::WithdrawControlRequest => Err(
+                "a Control Request on a phone can't be withdrawn; wait_for_control waits for the hand-back",
+            ),
+            ControlOp::InputQueue => {
+                Err("a phone takes input directly, never through the Input Queue")
+            }
+            ControlOp::RecordStart | ControlOp::RecordStop => {
+                Err("record_display is not supported on a phone")
+            }
+        },
     }
 }
 
@@ -290,6 +343,43 @@ mod tests {
             let is_refused = refused.iter().any(|(r, _)| *r == op);
             assert_eq!(admit(DisplayKind::User, op).is_err(), is_refused, "{op:?}");
         }
+    }
+
+    #[test]
+    fn phone_admits_touch_keys_tree_apps_and_help_only() {
+        let admitted = [
+            ControlOp::EndDisplay,
+            ControlOp::Settle,
+            ControlOp::Screenshot,
+            ControlOp::Click,
+            ControlOp::Drag,
+            ControlOp::Scroll,
+            ControlOp::Type,
+            ControlOp::Key,
+            ControlOp::ListWindows,
+            ControlOp::WindowState,
+            ControlOp::ElementAction,
+            ControlOp::LaunchApp,
+            ControlOp::RequestHelp,
+            ControlOp::WithdrawHelp,
+            ControlOp::AnswerHelp,
+            ControlOp::RequestControl,
+            ControlOp::WaitForControl,
+        ];
+        for op in ControlOp::ALL {
+            let result = admit(DisplayKind::Phone, op);
+            assert_eq!(result.is_ok(), admitted.contains(&op), "{op:?}: {result:?}");
+        }
+        let refused = admit(DisplayKind::Phone, ControlOp::MouseDown).unwrap_err();
+        assert!(refused.contains("left_click_drag"), "{refused}");
+    }
+
+    #[test]
+    fn phone_capabilities_allow_takeover_but_track_no_windows() {
+        let p = DisplayKind::Phone.capabilities();
+        assert!(p.allows_takeover && p.shows_in_peek);
+        assert!(!p.tracks_windows && !p.enters_review && !p.participates_in_parking);
+        assert!(!p.help_card_takeover && !p.help_card_give_window);
     }
 
     #[test]

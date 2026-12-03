@@ -7,7 +7,7 @@ use std::collections::HashMap;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PhoneNode {
     /// Assigned 1-based handle for interactive/labeled elements, matching
-    /// `phone_act_on_element(element: N)`.
+    /// `act_on_element(element: N)` on a phone display.
     pub number: Option<usize>,
     /// Short readable role: `button`, `text_field`, `text`, `switch`, etc.
     pub role: String,
