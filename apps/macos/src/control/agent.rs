@@ -4411,10 +4411,18 @@ async fn where_now(
     target: WindowTarget,
     cx: &mut AsyncApp,
 ) -> Now {
+    // A window on the Transit Display is the user's, as one stuck on a
+    // spare is (ADR 0031), as `place_window_action` reads it.
     let (known, spares): (Vec<DisplayId>, Vec<DisplayId>) = core.read_with(cx, |c, _| {
+        let transit = c.displays.transit.display;
         (
-            c.displays.list.iter().map(|d| d.id).collect(),
-            c.spare_ids(),
+            c.displays
+                .list
+                .iter()
+                .map(|d| d.id)
+                .filter(|&d| Some(d) != transit)
+                .collect(),
+            c.spare_ids().into_iter().chain(transit).collect(),
         )
     });
     let window = target.window_id;
@@ -5006,9 +5014,7 @@ async fn hand_over(
                 .retain(|(d, k)| !(*d == id && k.pid() == target.pid));
             c.pending_returns.hand_over(id, target.pid);
             // Taken from the Transit Display: it closes once empty (ADR 0031).
-            if c.displays.transit.closes() {
-                c.sweep_ended(cx);
-            }
+            c.close_transit_if_empty(cx);
         }
         cx.notify();
         landed

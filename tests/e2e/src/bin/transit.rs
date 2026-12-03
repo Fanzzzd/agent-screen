@@ -10,12 +10,15 @@
 //! 3. `debugActivated` with `user: true`, as the user's Dock click: the
 //!    first is back at its old frame on the stage.
 //! 4. With `user: false`, as Agent Screen's own activation: the second
-//!    stays.
+//!    stays. Nor does the user's typing in the app (`debugUserKey`) bring
+//!    it home as the app activates itself (`observed: true`).
 //! 5. In Auto, session B's place_window takes the second from transit as a
 //!    user window, by the mode; with `window_access` `return` it goes to its
 //!    old frame on the stage, the one from before the first Handover.
 //! 6. The last window left: no Transit Display is left.
 //! 7. A window back in transit goes home when the setting goes off.
+//! 8. With the setting on again, a window in transit whose app quits
+//!    leaves an empty Transit Display, which closes.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e transit
 //!
@@ -290,6 +293,17 @@ fn test(tag: &str) -> Result<()> {
         format!("{sent} {:?}", frame(pid2, w2)),
     );
 
+    stage.call("debugUserKey", json!({ "pid": pid2 }))?;
+    let sent = stage.call("debugActivated", json!({ "pid": pid2, "observed": true }))?;
+    sleep_ms(800);
+    check(
+        "typing in the app as it activates itself leaves the second in transit",
+        sent["front"] == "Unknown"
+            && sent["transit"].as_array().is_some_and(Vec::is_empty)
+            && on(pid2, w2, t),
+        format!("{sent} {:?}", frame(pid2, w2)),
+    );
+
     sign_step("5: Auto takes it from transit / 自动模式从中转区取走");
     stage.call("debugActivity", json!({ "clear": true }))?;
     stage.call("debugActivity", json!({ "idleMs": 9000 }))?;
@@ -351,16 +365,43 @@ fn test(tag: &str) -> Result<()> {
         waits(&state, w1)
     });
     check("it waits in transit again", waiting, state.to_string());
-    let state = stage.call("debugTransit", json!({ "on": false }))?;
+    let off = stage.call("debugTransit", json!({ "on": false }))?;
     let home = within(6, || on(pid1, w1, stage_id));
     check(
         "turning the setting off sends it home",
-        state["on"] == false && home && same_frame(frame(pid1, w1), home1),
-        format!("{state} {:?}", frame(pid1, w1)),
+        off["on"] == false && home && same_frame(frame(pid1, w1), home1),
+        format!("{off} {:?}", frame(pid1, w1)),
     );
     let closed = within(6, || transit(&stage)["displayId"].is_null());
     check(
         "and the Transit Display closes",
+        closed,
+        transit(&stage).to_string(),
+    );
+
+    sign_step("8: its app quits in transit / 中转区里的 app 退出");
+    stage.call("debugTransit", json!({ "on": true }))?;
+    let b2 = display(&b, "Transit B again")?;
+    let took = take(&b, b2, w1)?;
+    sleep_ms(800);
+    check(
+        "B's next display takes the first Field",
+        took && on(pid1, w1, b2),
+        format!("{:?}", frame(pid1, w1)),
+    );
+    b.call("end_display", json!({ "display_id": b2 }))?;
+    let waiting = within(8, || {
+        state = transit(&stage);
+        waits(&state, w1)
+    });
+    check("it waits in transit", waiting, state.to_string());
+    sh_lenient(
+        "/usr/bin/pkill",
+        &["-TERM", "-f", "--", &format!("{tag}-one")],
+    );
+    let closed = within(10, || transit(&stage)["displayId"].is_null());
+    check(
+        "the app quits, and the empty Transit Display closes",
         closed,
         transit(&stage).to_string(),
     );

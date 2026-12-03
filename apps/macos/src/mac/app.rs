@@ -534,6 +534,7 @@ pub fn identify(app: &str) -> Option<agent_screen_model::access::AppId> {
 /// Bring an app to the front through NSRunningApplication; false when
 /// macOS refuses.
 pub fn activate(pid: i32) -> bool {
+    super::catch::note_ours(pid);
     NSRunningApplication::runningApplicationWithProcessIdentifier(pid).is_some_and(|app| {
         app.activateWithOptions(objc2_app_kit::NSApplicationActivationOptions::empty())
     })

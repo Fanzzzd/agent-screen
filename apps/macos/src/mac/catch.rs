@@ -151,6 +151,7 @@ fn drive(display: DisplayId, pid: Option<i32>, span: std::time::Duration) {
 /// Note a click or key press of the user's outside Agent Screen.
 pub fn user_acted(towards: Towards) {
     let now = std::time::Instant::now();
+    lock(&SWITCHER).0.pressed();
     let mut input = USER_INPUT.lock().unwrap_or_else(|e| e.into_inner());
     // Kept as long as the launch's watch may ask what came after a
     // window showed.
@@ -291,42 +292,97 @@ pub fn user_acted_recently(pid: i32) -> bool {
     user_acted_where(pid, |at| at.elapsed() < ACTION_WINDOW, true)
 }
 
-/// What brought `pid` to the front, as the Transit Display reads it
-/// (ADR 0031): the user's latest press within `transit::GESTURE_MS`, when it
-/// was a key, as the app switcher's or a launcher's, or a click in the
-/// Dock, Finder or a launcher. A click on one of `pid`'s own windows is no
-/// such gesture: the user asked for that window. Agent Screen's posted
-/// events never reach the monitors that note these.
+/// The apps Agent Screen brought forward itself, and when: a front hold's
+/// give-back, an Input Loan's or a Keyboard Borrow's front and its return,
+/// an activation fallback. macOS reports each activation later, so the
+/// Transit Display reads these for `transit::OURS_MS` (ADR 0031).
+static OURS: Mutex<Vec<(i32, std::time::Instant)>> = Mutex::new(Vec::new());
+
+/// Note that Agent Screen is bringing `pid` to the front.
+pub fn note_ours(pid: i32) {
+    let now = std::time::Instant::now();
+    let span = std::time::Duration::from_millis(agent_screen_model::transit::OURS_MS);
+    let mut ours = lock(&OURS);
+    ours.retain(|(p, at)| *p != pid && now.duration_since(*at) <= span);
+    ours.push((pid, now));
+}
+
+/// The app switcher as the global monitors see it (`transit::Switcher`),
+/// and when the user last used it.
+static SWITCHER: Mutex<(
+    agent_screen_model::transit::Switcher,
+    Option<std::time::Instant>,
+)> = Mutex::new((agent_screen_model::transit::Switcher::new(), None));
+
+/// The user's modifiers changed, Command down or not.
+pub fn user_modifiers(command: bool) {
+    let mut switcher = lock(&SWITCHER);
+    if switcher.0.modifiers(command) {
+        switcher.1 = Some(std::time::Instant::now());
+    }
+}
+
+/// What brought `pid` to the front, as the Transit Display reads it (rule
+/// 7 of ADR 0031): Agent Screen's own Input Loan, front hold, Keyboard
+/// Borrow, activation or launch of it, else the user's latest Dock click,
+/// app switch or launcher key. Typing in an app is no such gesture, nor a
+/// click on one of `pid`'s own windows: the user asked for that window.
+/// Agent Screen's posted events never reach the monitors that note these.
+/// Blocking.
 pub fn activation_front(pid: i32) -> agent_screen_model::transit::Front {
-    use agent_screen_model::transit::{Front, GESTURE_MS};
+    use agent_screen_model::transit::{GESTURE_MS, Press, front};
+    let ms = |at: std::time::Instant| at.elapsed().as_millis() as u64;
+    let holding =
+        super::ime::holding(pid) || super::armed_hold::holding() || super::real_input::holding(pid);
+    let now = std::time::Instant::now();
+    let ours = lock(&OURS)
+        .iter()
+        .filter(|(p, _)| *p == pid)
+        .map(|&(_, at)| ms(at))
+        .min()
+        .or_else(|| {
+            // An agent's launch_app of it.
+            lock(&LAUNCHES)
+                .marked(now)
+                .iter()
+                .any(|(_, p)| *p == pid)
+                .then_some(0)
+        });
     let span = std::time::Duration::from_millis(GESTURE_MS);
-    let latest = USER_INPUT
+    let recent: Vec<(std::time::Instant, Towards)> = USER_INPUT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .rev()
-        .find(|(at, _)| at.elapsed() <= span)
-        .copied();
-    let Some((at, towards)) = latest else {
-        return Front::Unknown;
-    };
-    let gesture = match towards {
-        Towards::App(_) => true,
-        Towards::Window(id, front) => super::cg::on_screen_windows()
-            .iter()
-            .find(|w| w.target.window_id == id)
-            .map(|w| w.target.pid)
-            .or(front)
-            .is_some_and(|p| p != pid && super::app::opens_things(p)),
-        Towards::Unknown => false,
-    };
-    if gesture {
-        Front::UserGesture {
-            ms_ago: at.elapsed().as_millis() as u64,
-        }
+        .filter(|(at, _)| at.elapsed() <= span)
+        .copied()
+        .collect();
+    let shown = if recent.iter().any(|(_, t)| matches!(t, Towards::Window(..))) {
+        super::cg::on_screen_windows()
     } else {
-        Front::Unknown
-    }
+        Vec::new()
+    };
+    let mut presses: Vec<(Press, u64)> = recent
+        .into_iter()
+        .map(|(at, towards)| {
+            let press = match towards {
+                Towards::App(p) => Press::Key {
+                    launcher: super::app::is_launcher(p),
+                },
+                Towards::Window(id, front) => Press::Click {
+                    opener: shown
+                        .iter()
+                        .find(|w| w.target.window_id == id)
+                        .map(|w| w.target.pid)
+                        .or(front)
+                        .is_some_and(|p| p != pid && super::app::opens_things(p)),
+                },
+                Towards::Unknown => Press::Unknown,
+            };
+            (press, ms(at))
+        })
+        .collect();
+    presses.extend(lock(&SWITCHER).1.map(|at| (Press::AppSwitch, ms(at))));
+    front(holding, ours, presses)
 }
 
 /// Whether the user pressed something in `pid` itself, a key to it or a

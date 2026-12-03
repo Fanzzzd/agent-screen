@@ -950,14 +950,11 @@ fn spawn_housekeeping_loop(counted: WeakEntity<Shell>, cx: &mut App) {
                         shell.icon.keep_place();
                     }
                     // A Review Display closes once its last window goes,
-                    // whenever that happens.
-                    if shell
-                        .core
-                        .read(cx)
-                        .displays
-                        .list
-                        .iter()
-                        .any(|d| d.is_ended())
+                    // whenever that happens, and so does the Transit
+                    // Display, whose windows' apps may quit or close them.
+                    let displays = &shell.core.read(cx).displays;
+                    if displays.transit.display.is_some()
+                        || displays.list.iter().any(|d| d.is_ended())
                     {
                         shell.core.update(cx, |core, cx| core.sweep_ended(cx));
                     }
@@ -5015,7 +5012,7 @@ impl Shell {
         }
         let sheet = Sheet {
             display: id,
-            label: display.label(),
+            label: peek::label(core, id),
             agent: display.agent_name().to_string(),
             items,
             live: display.is_live(),
@@ -6849,7 +6846,7 @@ impl Shell {
             cx.spawn(async move |this, cx| {
                 let front = cx
                     .background_executor()
-                    .spawn(async move { transit_front(pid) })
+                    .spawn(async move { crate::mac::catch::activation_front(pid) })
                     .await;
                 let _ = this.update(cx, |shell, cx| {
                     if shell.transit_activated(pid, front, cx).is_empty() {
@@ -7166,6 +7163,9 @@ impl Shell {
                         core.returning
                             .retain(|(d, k)| !(*d == id && k.pid() == target.pid));
                         core.pending_returns.hand_over(id, target.pid);
+                        // Taken from the Transit Display: it closes once
+                        // empty (ADR 0031).
+                        core.close_transit_if_empty(cx);
                     }
                     landed
                 });
@@ -8395,15 +8395,4 @@ pub struct AutonomyItems {
     pub modes: Vec<(agent_screen_model::autonomy::Mode, String, bool)>,
     /// Why YOLO last ended, while it is off.
     pub ended: Option<String>,
-}
-
-/// What brought `pid` to the front, for the Transit Display (ADR 0031):
-/// Agent Screen's own Input Loan or Keyboard Borrow, or else the user's
-/// press just before. Blocking.
-fn transit_front(pid: i32) -> agent_screen_model::transit::Front {
-    if crate::mac::ime::holding(pid) || crate::mac::armed_hold::holding() {
-        agent_screen_model::transit::Front::Ours
-    } else {
-        crate::mac::catch::activation_front(pid)
-    }
 }

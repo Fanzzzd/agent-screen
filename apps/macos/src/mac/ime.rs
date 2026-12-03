@@ -325,6 +325,7 @@ pub fn type_keys(
     // where it is.
     let application = ax::application(target.pid);
     HOLDING.store(target.pid, std::sync::atomic::Ordering::Relaxed);
+    super::catch::note_ours(target.pid);
     ax::set_attribute(&application, "AXFrontmost", CFBoolean::new(true));
     ax::make_main(target);
     // Keys go to whichever app has keyboard focus. Unless it is the agent's,
@@ -446,6 +447,7 @@ pub fn return_front(front: i32) {
 /// Dia, take AXFrontmost and stay behind; NSRunningApplication brings
 /// those.
 pub fn return_front_unless(front: i32, stop: impl Fn() -> bool) {
+    super::catch::note_ours(front);
     ax::set_attribute(&ax::application(front), "AXFrontmost", CFBoolean::new(true));
     let asked = Instant::now();
     let mut fallback = false;

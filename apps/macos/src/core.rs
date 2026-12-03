@@ -1308,8 +1308,7 @@ impl Core {
         if targets.is_empty() {
             return;
         }
-        let enabled = self.displays.transit.enabled;
-        let wants_transit = enabled
+        let wants_transit = self.displays.transit.enabled
             && targets.iter().any(|t| {
                 let home = self
                     .displays
@@ -1347,13 +1346,30 @@ impl Core {
                     continue;
                 };
                 let home = given.home();
+                // Read again for each window: the user may turn the setting
+                // off while an earlier one moves (rule 10).
+                let enabled = core.read_with(cx, |c, _| c.displays.transit.enabled);
                 if let Some(to) = transit
                     && dest(enabled, ReturnCause::SessionStopped, home.as_ref(), true)
                         == Dest::Transit
-                    && crate::transit::send(&core, to, target, home, &from_label, cx).await
                 {
-                    log::info!("display {id}: window {window} waits on the Transit Display as the display ended");
-                    continue;
+                    match crate::transit::send(&core, to, target, home, &from_label, cx).await {
+                        crate::transit::Sent::Waits => {
+                            log::info!("display {id}: window {window} waits on the Transit Display as the display ended");
+                            continue;
+                        }
+                        crate::transit::Sent::Home(back) => {
+                            let Ok(task) = shell
+                                .update(cx, |shell, cx| shell.send_home(target, to, Some(*back), cx))
+                            else {
+                                return;
+                            };
+                            let home = task.await;
+                            log::info!("display {id}: window {window} went home from the Transit Display as its setting went off: {home}");
+                            continue;
+                        }
+                        crate::transit::Sent::Failed => {}
+                    }
                 }
                 let Ok(task) = shell.update(cx, |shell, cx| {
                     shell.send_home_if_there(target, id, Some(given), cx)
@@ -1791,6 +1807,13 @@ impl Core {
         }
     }
 
+    /// The Transit Display closes once its last window left (ADR 0031).
+    pub fn close_transit_if_empty(&mut self, cx: &mut Context<Self>) {
+        if self.displays.transit.closes() {
+            self.sweep_ended(cx);
+        }
+    }
+
     /// Ended displays with no window left close by themselves, and so
     /// does the Transit Display once its last window has left (ADR 0031).
     /// Window and display probes run off the UI thread (L3).
@@ -1845,8 +1868,10 @@ impl Core {
                     return;
                 };
                 for w in closed {
+                    log::info!("transit: window {w} closed or its app quit");
                     core.displays.forget_on(t, w);
                     core.displays.transit.leave(w);
+                    cx.notify();
                 }
                 if core.displays.transit.closes() {
                     log::info!("transit: display {t} is empty and closes");

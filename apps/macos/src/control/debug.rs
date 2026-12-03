@@ -273,6 +273,8 @@ pub(super) async fn handle(
         // the displays the reminder of where its windows are named.
         // With `user`, the Transit Display's path instead (ADR 0031): true
         // as the user's Dock click, false as Agent Screen's own activation.
+        // With `observed`, that path as the presses noted just before read
+        // it, as `debugUserKey`'s typing.
         "debugActivated" => debug_activated(p, cx).await,
         // The e2e instance only: the Transit Display's setting, `on` to set
         // it as Settings' row does, and what waits there (ADR 0031).
@@ -832,17 +834,17 @@ async fn debug_user_window(
 async fn debug_activated(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, ControlError> {
     let pid = p.int("pid").unwrap_or(0) as i32;
     let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
-    if let Some(user) = p.bool("user") {
-        use agent_screen_model::transit::Front;
-        let front = if user {
-            Front::UserGesture { ms_ago: 0 }
-        } else {
-            Front::Ours
-        };
+    let front = match (p.bool("user"), p.bool("observed")) {
+        (_, Some(true)) => Some(off(cx, move || crate::mac::catch::activation_front(pid)).await),
+        (Some(true), _) => Some(agent_screen_model::transit::Front::UserGesture { ms_ago: 0 }),
+        (Some(false), _) => Some(agent_screen_model::transit::Front::Ours),
+        _ => None,
+    };
+    if let Some(front) = front {
         let sent = shell
             .update(cx, |shell, cx| shell.transit_activated(pid, front, cx))
             .map_err(|e| ControlError::failed(e.to_string()))?;
-        return Ok(json!({ "transit": sent }));
+        return Ok(json!({ "transit": sent, "front": format!("{front:?}") }));
     }
     let task = shell
         .update(cx, |shell, cx| shell.remind_where(pid, false, cx))

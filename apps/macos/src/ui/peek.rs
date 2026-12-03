@@ -260,7 +260,7 @@ impl Peek {
 }
 
 /// Displays in use first, then the ones waiting for review, then the
-/// Transit Display (ADR 0031).
+/// Transit Display while a window waits there (ADR 0031).
 pub fn ordered(core: &Core) -> Vec<DisplayId> {
     let transit = core.displays.transit.display;
     let live = core
@@ -275,7 +275,10 @@ pub fn ordered(core: &Core) -> Vec<DisplayId> {
         .filter(|d| d.is_ended() && Some(d.id) != transit);
     live.chain(ended)
         .map(|d| d.id)
-        .chain(transit.filter(|&t| core.displays.get(t).is_some()))
+        .chain(
+            transit
+                .filter(|&t| core.displays.get(t).is_some() && core.displays.transit.count() > 0),
+        )
         .collect()
 }
 

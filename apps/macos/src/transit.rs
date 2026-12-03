@@ -7,7 +7,7 @@
 //! `{"on": true}`, so the e2e instance never changes the developer's.
 
 use crate::core::Core;
-use crate::model::{DEFAULT_SIZE, DisplayId, Home, Origin, WindowTarget};
+use crate::model::{DEFAULT_SIZE, DisplayId, GivenBack, Home, Origin, WindowTarget};
 use agent_screen_model::transit::{InTransit, Source};
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
@@ -40,11 +40,15 @@ pub fn save(on: bool) {
 
 /// The Transit Display for a return (rule 8): the one there is, else a
 /// spare, else a new one the display budget allows. None sends the window
-/// home. Each Some keeps the display until `arrived`.
+/// home, as when the user turned the setting off meanwhile. Each Some
+/// keeps the display until `arrived`.
 pub async fn open(core: &Entity<Core>, cx: &mut AsyncApp) -> Option<DisplayId> {
     // One display: a return while another makes it waits for that one.
     loop {
         let (reuse, making) = core.update(cx, |c, _| {
+            if !c.displays.transit.enabled {
+                return (None, false);
+            }
             let reuse = match c.displays.transit.source(false, false) {
                 Some(Source::Reuse(id)) => {
                     c.displays.transit.begin_arrival();
@@ -58,6 +62,9 @@ pub async fn open(core: &Entity<Core>, cx: &mut AsyncApp) -> Option<DisplayId> {
             return reuse;
         }
         if !making {
+            if !core.read_with(cx, |c, _| c.displays.transit.enabled) {
+                return None;
+            }
             break;
         }
         cx.background_executor()
@@ -76,12 +83,29 @@ pub async fn open(core: &Entity<Core>, cx: &mut AsyncApp) -> Option<DisplayId> {
                 None
             }
         }?;
+        c.displays.transit.display = Some(id);
+        if !c.displays.transit.enabled {
+            // Turned off while macOS made it: nothing waits, and it closes.
+            log::info!("transit: the setting went off; display {id} closes");
+            c.close_transit_if_empty(cx);
+            return None;
+        }
         log::info!("transit: display {id} is the Transit Display");
         crate::lifecycle::note("transit", id, "");
-        c.displays.transit.display = Some(id);
         c.displays.transit.begin_arrival();
         Some(id)
     })
+}
+
+/// How a window `send` moved fared.
+pub enum Sent {
+    /// It waits on the Transit Display.
+    Waits,
+    /// It reached the display as the user turned the setting off: it goes
+    /// home from there, given back.
+    Home(Box<GivenBack>),
+    /// It didn't arrive: it goes home from where it was.
+    Failed,
 }
 
 /// The returns `open` let through have arrived or gone home.
@@ -93,8 +117,9 @@ pub fn arrived(core: &Entity<Core>, cx: &mut AsyncApp) {
 }
 
 /// Move `target`, a Handover its session just gave back, onto the Transit
-/// Display `to`, keeping `home`, where it returns later (rule 5). False when
-/// it didn't arrive: the caller sends it home instead.
+/// Display `to`, keeping `home`, where it returns later (rule 5). It counts
+/// as waiting there only once it arrived with the setting still on, so
+/// turning the setting off meanwhile never misses it (rule 10).
 pub async fn send(
     core: &Entity<Core>,
     to: DisplayId,
@@ -102,15 +127,39 @@ pub async fn send(
     home: Option<Home>,
     from_label: &str,
     cx: &mut AsyncApp,
-) -> bool {
+) -> Sent {
     let w = target.window_id;
+    // Claimed first: AeroSpace leaves a claimed window alone (ADR 0006).
     let ready = core.update(cx, |c, cx| {
-        if c.displays.transit.display != Some(to) {
-            return false;
+        let ready = c.displays.transit.enabled && c.displays.transit.display == Some(to);
+        if ready {
+            c.displays
+                .claim_on(to, target, Origin::HandedOver, home.clone());
+            cx.notify();
+        }
+        ready
+    });
+    if !ready {
+        return Sent::Failed;
+    }
+    if let Err(error) = crate::control::agent::place_and_hold(target, to, cx).await {
+        log::warn!("transit: window {w} didn't reach display {to}: {error}");
+        core.update(cx, |c, cx| {
+            c.displays.forget_on(to, w);
+            cx.notify();
+        });
+        return Sent::Failed;
+    }
+    core.update(cx, |c, cx| {
+        cx.notify();
+        if !c.displays.transit.enabled {
+            log::info!("transit: window {w} reached display {to} as the setting went off");
+            return c
+                .displays
+                .give_back(to, target)
+                .map_or(Sent::Failed, |back| Sent::Home(Box::new(back)));
         }
         let since_ms = c.elapsed_ms();
-        c.displays
-            .claim_on(to, target, Origin::HandedOver, home.clone());
         c.displays.transit.arrive(
             to,
             InTransit {
@@ -120,27 +169,9 @@ pub async fn send(
                 since_ms,
             },
         );
-        cx.notify();
-        true
-    });
-    if !ready {
-        return false;
-    }
-    match crate::control::agent::place_and_hold(target, to, cx).await {
-        Ok(()) => {
-            log::info!("transit: window {w} waits on display {to}");
-            true
-        }
-        Err(error) => {
-            log::warn!("transit: window {w} didn't reach display {to}: {error}");
-            core.update(cx, |c, cx| {
-                c.displays.forget_on(to, w);
-                c.displays.transit.leave(w);
-                cx.notify();
-            });
-            false
-        }
-    }
+        log::info!("transit: window {w} waits on display {to}");
+        Sent::Waits
+    })
 }
 
 /// The user's input on display `id` in the Viewer: a window on the Transit

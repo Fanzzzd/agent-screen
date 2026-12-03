@@ -814,6 +814,12 @@ pub fn watch_mouse() {
         }
         let kind = unsafe { event.as_ref() }.r#type();
         let mtm = MainThreadMarker::new().expect("monitors run on the main thread");
+        // Command alone, down and up, is the app switcher (ADR 0031).
+        if kind == NSEventType::FlagsChanged {
+            let flags = unsafe { event.as_ref() }.modifierFlags();
+            super::catch::user_modifiers(flags.contains(NSEventModifierFlags::Command));
+            return;
+        }
         // A scroll is use of the window under the pointer, for the
         // activity monitor only: it tells the catches nothing.
         if kind == NSEventType::ScrollWheel {
@@ -858,6 +864,7 @@ pub fn watch_mouse() {
     let presses = NSEventMask::LeftMouseDown
         | NSEventMask::RightMouseDown
         | NSEventMask::KeyDown
+        | NSEventMask::FlagsChanged
         | NSEventMask::ScrollWheel;
     if let Some(monitor) = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(presses, &user) {
         keep(monitor);

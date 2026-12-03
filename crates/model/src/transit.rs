@@ -79,11 +79,101 @@ pub enum Front {
     /// A click on one of the app's own windows is not one: the user asked
     /// for that window.
     UserGesture { ms_ago: u64 },
-    /// Agent Screen's own doing: an Input Loan, a front hold or a Keyboard
-    /// Borrow.
+    /// Agent Screen's own doing: an Input Loan, a front hold, a Keyboard
+    /// Borrow, or an app it just brought forward or launched.
     Ours,
     /// Nothing known, as an app that activates itself.
     Unknown,
+}
+
+/// How long an activation of an app Agent Screen just brought forward is
+/// still Agent Screen's own: macOS reports activations later (rule 7).
+pub const OURS_MS: u64 = 2_000;
+
+/// A press of the user's outside Agent Screen, as the global monitors saw
+/// it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Press {
+    /// A key, to the app with keyboard focus, `launcher` when that is a
+    /// launcher such as Spotlight.
+    Key {
+        launcher: bool,
+    },
+    /// Command pressed and released with no key or click seen between:
+    /// the app switcher, whose Tab never reaches the monitors.
+    AppSwitch,
+    /// A click on a window, `opener` when its app is another one that opens
+    /// apps: the Dock, Finder or a launcher.
+    Click {
+        opener: bool,
+    },
+    Unknown,
+}
+
+impl Press {
+    /// Rule 7: a click in the Dock, the app switcher, or a key in a
+    /// launcher. Typing in an app is none: an app that activates itself
+    /// while the user types keeps its windows in transit.
+    pub fn is_gesture(self) -> bool {
+        matches!(
+            self,
+            Press::Key { launcher: true } | Press::AppSwitch | Press::Click { opener: true }
+        )
+    }
+}
+
+/// What brought an app to the front (rule 7). Agent Screen's own doing
+/// wins: `holding`, an Input Loan, a front hold or a Keyboard Borrow on
+/// it, or `ours_ms_ago`, when Agent Screen last brought it forward or
+/// launched it. Else the user's latest gesture among `presses`, each with
+/// how long ago it was.
+pub fn front(
+    holding: bool,
+    ours_ms_ago: Option<u64>,
+    presses: impl IntoIterator<Item = (Press, u64)>,
+) -> Front {
+    if holding || ours_ms_ago.is_some_and(|ms| ms <= OURS_MS) {
+        return Front::Ours;
+    }
+    presses
+        .into_iter()
+        .filter(|&(press, ms_ago)| press.is_gesture() && ms_ago <= GESTURE_MS)
+        .map(|(_, ms_ago)| ms_ago)
+        .min()
+        .map_or(Front::Unknown, |ms_ago| Front::UserGesture { ms_ago })
+}
+
+/// Tells the app switcher from the global monitors' modifier changes:
+/// Command down, then up with no key or click the monitors saw between.
+/// Command-C shows its C; Command-Tab's Tab goes to the Dock unseen.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Switcher {
+    /// Command is down, and nothing was pressed since.
+    command: Option<bool>,
+}
+
+impl Switcher {
+    pub const fn new() -> Self {
+        Self { command: None }
+    }
+
+    /// The modifiers changed, Command down or not. True when Command just
+    /// came up after nothing else: the app switcher.
+    pub fn modifiers(&mut self, command: bool) -> bool {
+        if command {
+            self.command.get_or_insert(true);
+            false
+        } else {
+            self.command.take() == Some(true)
+        }
+    }
+
+    /// A key or click the monitors saw.
+    pub fn pressed(&mut self) {
+        if let Some(clean) = &mut self.command {
+            *clean = false;
+        }
+    }
 }
 
 /// Where the Transit Display comes from for a return (rule 8).
@@ -340,6 +430,59 @@ mod tests {
         assert!(transit.on_activated(40, Front::Ours).is_empty());
         assert!(transit.on_activated(40, Front::Unknown).is_empty());
         assert!(transit.on_activated(42, gesture(0)).is_empty());
+    }
+
+    #[test]
+    fn rule_7_typing_in_an_app_is_no_gesture() {
+        let typing = Press::Key { launcher: false };
+        assert_eq!(front(false, None, [(typing, 0)]), Front::Unknown);
+        let own_click = Press::Click { opener: false };
+        assert_eq!(front(false, None, [(own_click, 0)]), Front::Unknown);
+        for gesture in [
+            Press::Key { launcher: true },
+            Press::AppSwitch,
+            Press::Click { opener: true },
+        ] {
+            assert_eq!(
+                front(false, None, [(typing, 10), (gesture, 300)]),
+                Front::UserGesture { ms_ago: 300 }
+            );
+            assert_eq!(
+                front(false, None, [(gesture, GESTURE_MS + 1)]),
+                Front::Unknown
+            );
+        }
+        assert_eq!(front(false, None, []), Front::Unknown);
+    }
+
+    #[test]
+    fn rule_7_agent_screens_own_activation_wins() {
+        let dock = [(Press::Click { opener: true }, 0)];
+        assert_eq!(front(true, None, dock), Front::Ours);
+        assert_eq!(front(false, Some(OURS_MS), dock), Front::Ours);
+        assert_eq!(
+            front(false, Some(OURS_MS + 1), dock),
+            Front::UserGesture { ms_ago: 0 }
+        );
+    }
+
+    #[test]
+    fn rule_7_command_alone_is_the_app_switcher() {
+        let mut s = Switcher::default();
+        // Command-Tab: the Tab never reaches the monitors.
+        assert!(!s.modifiers(true));
+        assert!(s.modifiers(false));
+        // Command-Shift-Tab: Shift is a modifier too.
+        assert!(!s.modifiers(true));
+        assert!(!s.modifiers(true));
+        assert!(s.modifiers(false));
+        // Command-C.
+        assert!(!s.modifiers(true));
+        s.pressed();
+        assert!(!s.modifiers(false));
+        // Keys without Command, and a stray release.
+        s.pressed();
+        assert!(!s.modifiers(false));
     }
 
     #[test]
