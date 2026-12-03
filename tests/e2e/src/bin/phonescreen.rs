@@ -11,9 +11,13 @@
 //!   phone's element tree.
 //! - A Takeover refuses input until the user hands the phone back, and
 //!   `waitForControl` hears the hand-back.
+//! - A Help Request shows on the Help Card as a display's, without a
+//!   Takeover: Later puts it away, Continue answers `waitForControl`. A
+//!   Control Request during a Takeover shows Let It Continue and Keep
+//!   Control; Keep Control keeps the Takeover, Let It Continue hands back.
 //! - `endDisplay` detaches, and the handle then answers `ended`.
 //!
-//! The access card shows on your screen for a moment. No virtual display,
+//! The access, help and control cards show on your screen for a moment. No virtual display,
 //! nothing moves your pointer.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e phonescreen
@@ -268,6 +272,8 @@ fn test() -> Result<()> {
         format!("{:?}", r.error),
     );
 
+    help_and_control_cards(&control, d)?;
+
     // Detach.
     let ended = control.call("endDisplay", json!({ "displayId": d }))?;
     check(
@@ -280,6 +286,116 @@ fn test() -> Result<()> {
         "the handle answers ended afterwards",
         code(&r) == "ended",
         format!("{:?}", r.error),
+    );
+    Ok(())
+}
+
+/// The Help Card's painted buttons, as `debugCard` reports them.
+fn card_buttons(control: &Control) -> Result<Vec<String>> {
+    let card = control.call("debugCard", json!({}))?;
+    Ok(card["buttons"]
+        .as_object()
+        .map(|b| b.keys().cloned().collect())
+        .unwrap_or_default())
+}
+
+/// A phone's Help and Control Requests on the Help Card (ADR 0033).
+fn help_and_control_cards(control: &Control, d: u64) -> Result<()> {
+    let show =
+        |surface: &str| control.call("debugShow", json!({ "surface": surface, "phoneId": PHONE }));
+    control.call(
+        "requestHelp",
+        json!({ "displayId": d, "reason": "Sign in on the phone" }),
+    )?;
+    sleep_ms(600);
+    let buttons = card_buttons(control)?;
+    check(
+        "a phone's Help Request shows the Help Card",
+        [
+            "phone-help-take-over",
+            "phone-help-continue",
+            "phone-help-later",
+        ]
+        .iter()
+        .all(|b| buttons.iter().any(|x| x == b)),
+        format!("{buttons:?}"),
+    );
+    let icon = control.call("debugIcon", json!({}))?;
+    check(
+        "the menu bar icon counts it",
+        icon["askingCount"].as_u64().unwrap_or(0) >= 1,
+        icon.to_string(),
+    );
+    let r = control.send("click", json!({ "displayId": d, "x": 5, "y": 5 }))?;
+    check(
+        "a Help Request opens no Takeover",
+        r.error.is_none(),
+        format!("{:?}", r.error),
+    );
+    show("phone-help-later")?;
+    let buttons = card_buttons(control)?;
+    check(
+        "Later puts the card away",
+        !buttons.iter().any(|b| b.starts_with("phone-help")),
+        format!("{buttons:?}"),
+    );
+    control.call(
+        "requestHelp",
+        json!({ "displayId": d, "reason": "Sign in again" }),
+    )?;
+    let waiting = control.begin(
+        "waitForControl",
+        json!({ "displayId": d, "timeoutSeconds": 10 }),
+    )?;
+    sleep_ms(300);
+    show("phone-help-continue")?;
+    let back = waiting.wait()?;
+    check(
+        "Continue answers waitForControl",
+        back["resolution"] == "handedBack",
+        back.to_string(),
+    );
+
+    control.call(
+        "debugPhoneTakeover",
+        json!({ "phoneId": PHONE, "active": true }),
+    )?;
+    control.call(
+        "requestControl",
+        json!({ "displayId": d, "reason": "Ready when you are" }),
+    )?;
+    sleep_ms(600);
+    let buttons = card_buttons(control)?;
+    check(
+        "a phone's Control Request shows Let It Continue and Keep Control",
+        ["phone-control-continue", "phone-control-keep"]
+            .iter()
+            .all(|b| buttons.iter().any(|x| x == b)),
+        format!("{buttons:?}"),
+    );
+    show("phone-control-keep")?;
+    let r = control.send("click", json!({ "displayId": d, "x": 5, "y": 5 }))?;
+    let buttons = card_buttons(control)?;
+    check(
+        "Keep Control keeps the Takeover and puts the card away",
+        code(&r) == "takeover" && !buttons.iter().any(|b| b.starts_with("phone-control")),
+        format!("{:?} {buttons:?}", r.error),
+    );
+    control.call(
+        "requestControl",
+        json!({ "displayId": d, "reason": "Ready now" }),
+    )?;
+    let waiting = control.begin(
+        "waitForControl",
+        json!({ "displayId": d, "timeoutSeconds": 10 }),
+    )?;
+    sleep_ms(300);
+    show("phone-control-continue")?;
+    let back = waiting.wait()?;
+    check(
+        "Let It Continue hands the phone back",
+        back["resolution"] == "handedBack",
+        back.to_string(),
     );
     Ok(())
 }

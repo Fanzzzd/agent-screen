@@ -1251,48 +1251,65 @@ impl Viewer {
             PhonePlatform::IphoneMirroring | PhonePlatform::IosSimulator
         );
 
-        let (status_text, status_color, dot_color): (String, Hsla, Hsla) =
-            if let Some(reason) = &phone.help_reason {
-                (reason.clone(), theme.orange, theme.orange)
-            } else if in_takeover {
-                (
-                    t("You're in control", "你正在操控").to_string(),
-                    theme.accent,
-                    theme.accent,
-                )
-            } else if is_live && phone.user_instruction.is_some() {
-                (
-                    tf!(
-                        "{agent} is operating on your word",
-                        "{agent} 按你的指示操控中"
-                    ),
-                    theme.secondary,
-                    theme.accent,
-                )
-            } else if is_live {
-                (
-                    tf!("{agent} is operating", "{agent} 正在操控"),
-                    theme.secondary,
-                    theme.accent,
-                )
-            } else if phone.info.available {
-                (
-                    tf!("{platform_label} · Live", "{platform_label} · 已连接"),
-                    theme.secondary,
-                    rgb(0x30d158).into(),
-                )
-            } else {
-                (
-                    phone
-                        .info
-                        .status_note
-                        .clone()
-                        .unwrap_or_else(|| t("Setup needed", "需要配置").to_string()),
-                    theme.orange,
-                    theme.orange,
-                )
+        // As a display's Viewer says it (`status::Status::of`).
+        let (status_text, status_color, dot_color): (String, Hsla, Hsla) = if in_takeover {
+            let text = match &phone.help_reason {
+                Some(reason) => tf!(
+                    "You’re in control. {agent} asked: {reason}",
+                    "你在操作。{agent} 请你：{reason}"
+                ),
+                None => tf!(
+                    "You’re in control. {agent} is waiting to continue.",
+                    "你在操作，{agent} 在等你交还"
+                ),
             };
+            (text, theme.accent, theme.accent)
+        } else if let Some(reason) = phone.help_reason.as_ref().filter(|_| is_live) {
+            (
+                tf!("Needs your help: {reason}", "需要你帮助：{reason}"),
+                theme.orange,
+                theme.orange,
+            )
+        } else if is_live && phone.user_instruction.is_some() {
+            (
+                tf!(
+                    "{agent} is operating on your word",
+                    "{agent} 按你的指示操控中"
+                ),
+                theme.secondary,
+                theme.accent,
+            )
+        } else if is_live {
+            (
+                tf!("{agent} is operating", "{agent} 正在操控"),
+                theme.secondary,
+                theme.accent,
+            )
+        } else if phone.info.available {
+            (
+                tf!("{platform_label} · Live", "{platform_label} · 已连接"),
+                theme.secondary,
+                rgb(0x30d158).into(),
+            )
+        } else {
+            (
+                phone
+                    .info
+                    .status_note
+                    .clone()
+                    .unwrap_or_else(|| t("Setup needed", "需要配置").to_string()),
+                theme.orange,
+                theme.orange,
+            )
+        };
 
+        // A long reason doesn't fit one line: it shows in full on hover,
+        // as on a display's Viewer; otherwise the relayed words do.
+        let hover = if in_takeover || (is_live && phone.help_reason.is_some()) {
+            Some(status_text.clone())
+        } else {
+            instruction
+        };
         let pid_primary = phone.info.id.clone();
         let pid_disconnect = phone.info.id.clone();
         let shell_primary = self.shell.clone();
@@ -1345,7 +1362,7 @@ impl Viewer {
                             .text_size(px(11.))
                             .line_height(px(14.))
                             .text_color(status_color)
-                            .when_some(instruction, |d, words| {
+                            .when_some(hover, |d, words| {
                                 d.tooltip(move |_, cx| super::shell::hint(words.clone(), cx))
                                     .tooltip_show_delay(super::shell::HINT_DELAY)
                             })
@@ -1360,9 +1377,17 @@ impl Viewer {
                     Some("icons/play.svg"),
                     Some(theme.accent),
                 )
+            } else if phone.help_reason.is_some() {
+                // An open Help Request: Take Over stands out, as on a
+                // display's Viewer.
+                (
+                    t("Take Over", "接手操作").to_string(),
+                    Some("icons/hand.svg"),
+                    Some(theme.orange),
+                )
             } else {
                 (
-                    t("Take Over", "接手").to_string(),
+                    t("Take Over", "接手操作").to_string(),
                     Some("icons/hand.svg"),
                     None,
                 )

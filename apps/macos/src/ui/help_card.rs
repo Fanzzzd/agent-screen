@@ -25,7 +25,9 @@ use crate::core::Core;
 use crate::i18n::t;
 use crate::mac::native;
 use crate::model::DisplayId;
+use crate::phone::stream::{PhoneFrame, PhoneStreams};
 use agent_screen_model::held::Place;
+use agent_screen_model::phone::{PhoneCard, PhoneId};
 use agent_screen_model::request::{
     Answer, Kind as RequestKind, REPLY_CHARS, RequestId, Unanswered,
 };
@@ -74,8 +76,10 @@ pub struct HelpCard {
     pub(super) streams: Entity<Streams>,
     /// The display whose Help Request the card shows.
     pub display: Option<DisplayId>,
-    /// The pending connected-phone access request the card shows, if any.
-    pub phone_request: Option<u64>,
+    pub(super) phone_streams: Entity<PhoneStreams>,
+    /// What the card shows for a connected phone, if anything: its access
+    /// request, Control Request or Help Request (ADR 0033).
+    pub phone: Option<PhoneCard>,
     pub input_queue: bool,
     /// The reply field, while the user types an answer.
     reply: Option<Reply>,
@@ -94,6 +98,7 @@ impl HelpCard {
         shell: WeakEntity<Shell>,
         core: Entity<Core>,
         streams: Entity<Streams>,
+        phone_streams: Entity<PhoneStreams>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -106,12 +111,22 @@ impl HelpCard {
             }
         })
         .detach();
+        cx.subscribe(
+            &phone_streams,
+            |card: &mut HelpCard, _, frame: &PhoneFrame, cx| {
+                if matches!(&card.phone, Some(PhoneCard::Help(id)) if *id == frame.0) {
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         HelpCard {
             shell,
             core,
             streams,
+            phone_streams,
             display: None,
-            phone_request: None,
+            phone: None,
             input_queue: false,
             reply: None,
         }
@@ -244,10 +259,20 @@ impl HelpCard {
     /// Whether this card currently displays an unanswered user approval (#206).
     pub fn is_highlighted(&self, cx: &Context<Self>) -> bool {
         let core = self.core.read(cx);
-        if self.phone_request.is_some() {
-            return self
-                .phone_request
-                .is_some_and(|id| core.phones.requests.iter().any(|r| r.id == id));
+        match &self.phone {
+            Some(PhoneCard::Access(id)) => {
+                return core.phones.requests.iter().any(|r| r.id == *id);
+            }
+            Some(PhoneCard::Control(id)) => {
+                return core
+                    .phones
+                    .get(id)
+                    .is_some_and(|p| p.takeover && p.control_request.is_some());
+            }
+            Some(PhoneCard::Help(id)) => {
+                return core.phones.get(id).is_some_and(|p| p.help_reason.is_some());
+            }
+            None => {}
         }
         if self.input_queue {
             matches!(queue_view(core, self.display).phase, Phase::Asking { .. })
@@ -304,73 +329,8 @@ impl Render for HelpCard {
         if self.input_queue {
             return self.render_queue(&theme, cx);
         }
-        if let Some(req_id) = self.phone_request {
-            let core = self.core.read(cx);
-            let Some(req) = core.phones.requests.iter().find(|r| r.id == req_id) else {
-                return div().into_any_element();
-            };
-            let agent = super::shell::shown_client(&req.owner.client);
-            let phone_name = req.phone_name.clone();
-            let platform_label = t(
-                req.platform.display_name_en(),
-                req.platform.display_name_zh(),
-            );
-            let title = tf!(
-                "{agent} asks to control {phone_name}",
-                "{agent} 想要操控 {phone_name}"
-            );
-            let mut body = if let Some(holder) = &req.held_by {
-                tf!(
-                    "{holder} is currently using this phone. Allow hands control to {agent}.",
-                    "{holder} 正在使用这台手机。允许后会把控制权交给 {agent}。"
-                )
-            } else if let Some(reason) = &req.reason {
-                reason.clone()
-            } else {
-                t(
-                    "Allow lets it see and operate this phone screen. You can take over anytime in the Viewer.",
-                    "允许后它可查看并操控手机画面。随时可在 Viewer 中接手操作。",
-                )
-                .to_string()
-            };
-            if req.kept_note {
-                body = format!("{body} {}", t("You kept this phone.", "你保留了这台手机。"));
-            }
-            let (allow_shell, decline_shell) = (self.shell.clone(), self.shell.clone());
-            return card(title, body, Badge::Approval, &theme)
-                .child(
-                    div()
-                        .h(px(LABEL))
-                        .truncate()
-                        .text_size(px(11.))
-                        .text_color(theme.secondary)
-                        .child(format!("{platform_label} · {phone_name}")),
-                )
-                .child(
-                    div()
-                        .h(px(BUTTONS))
-                        .flex()
-                        .gap(px(8.))
-                        .child(
-                            card_button("phone-allow", t("Allow", "允许"), Tone::Orange, &theme)
-                                .flex_1()
-                                .on_click(move |_, _, cx| {
-                                    tell(&allow_shell, cx, move |shell, cx| {
-                                        shell.answer_phone_access(req_id, true, cx);
-                                    })
-                                }),
-                        )
-                        .child(
-                            card_button("phone-decline", t("Decline", "拒绝"), Tone::Plain, &theme)
-                                .px(px(16.))
-                                .on_click(move |_, _, cx| {
-                                    tell(&decline_shell, cx, move |shell, cx| {
-                                        shell.answer_phone_access(req_id, false, cx);
-                                    })
-                                }),
-                        ),
-                )
-                .into_any_element();
+        if let Some(phone) = self.phone.clone() {
+            return self.render_phone(phone, &theme, cx);
         }
         let reply = self
             .reply
@@ -721,6 +681,282 @@ impl Render for HelpCard {
                 ),
             })
         })
+        .into_any_element()
+    }
+}
+
+impl HelpCard {
+    /// The card for a connected phone: its Phone Access Request, its
+    /// Control Request during a Takeover, or its Help Request, each as a
+    /// display's (ADR 0033).
+    fn render_phone(
+        &mut self,
+        phone: PhoneCard,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let req_id = match phone {
+            PhoneCard::Access(id) => id,
+            PhoneCard::Control(id) => return self.render_phone_control(id, theme, cx),
+            PhoneCard::Help(id) => return self.render_phone_help(id, theme, cx),
+        };
+        let core = self.core.read(cx);
+        let Some(req) = core.phones.requests.iter().find(|r| r.id == req_id) else {
+            return div().into_any_element();
+        };
+        let agent = super::shell::shown_client(&req.owner.client);
+        let phone_name = req.phone_name.clone();
+        let platform_label = t(
+            req.platform.display_name_en(),
+            req.platform.display_name_zh(),
+        );
+        let title = tf!(
+            "{agent} asks to control {phone_name}",
+            "{agent} 想要操控 {phone_name}"
+        );
+        let mut body = if let Some(holder) = &req.held_by {
+            tf!(
+                "{holder} is currently using this phone. Allow hands control to {agent}.",
+                "{holder} 正在使用这台手机。允许后会把控制权交给 {agent}。"
+            )
+        } else if let Some(reason) = &req.reason {
+            reason.clone()
+        } else {
+            t(
+                "Allow lets it see and operate this phone screen. You can take over anytime in the Viewer.",
+                "允许后它可查看并操控手机画面。随时可在 Viewer 中接手操作。",
+            )
+            .to_string()
+        };
+        if req.kept_note {
+            body = format!("{body} {}", t("You kept this phone.", "你保留了这台手机。"));
+        }
+        let (allow_shell, decline_shell) = (self.shell.clone(), self.shell.clone());
+        card(title, body, Badge::Approval, theme)
+            .child(
+                div()
+                    .h(px(LABEL))
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(theme.secondary)
+                    .child(format!("{platform_label} · {phone_name}")),
+            )
+            .child(
+                div()
+                    .h(px(BUTTONS))
+                    .flex()
+                    .gap(px(8.))
+                    .child(
+                        card_button("phone-allow", t("Allow", "允许"), Tone::Orange, theme)
+                            .flex_1()
+                            .on_click(move |_, _, cx| {
+                                tell(&allow_shell, cx, move |shell, cx| {
+                                    shell.answer_phone_access(req_id, true, cx);
+                                })
+                            }),
+                    )
+                    .child(
+                        card_button("phone-decline", t("Decline", "拒绝"), Tone::Plain, theme)
+                            .px(px(16.))
+                            .on_click(move |_, _, cx| {
+                                tell(&decline_shell, cx, move |shell, cx| {
+                                    shell.answer_phone_access(req_id, false, cx);
+                                })
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// A phone's Control Request during a Takeover, as a display's: the
+    /// agent's reason, with Let It Continue or Keep Control.
+    fn render_phone_control(
+        &mut self,
+        id: PhoneId,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let core = self.core.read(cx);
+        let Some(phone) = core.phones.get(&id) else {
+            return div().into_any_element();
+        };
+        let Some(reason) = phone.control_request.clone() else {
+            return div().into_any_element();
+        };
+        let agent = super::shell::shown_client(phone.agent_name());
+        let label = phone.label();
+        let (give, keep) = (self.shell.clone(), self.shell.clone());
+        let (give_id, keep_id) = (id.clone(), id);
+        card(
+            tf!("{agent} asks to continue", "{agent} 想继续操作"),
+            reason,
+            Badge::Waiting,
+            theme,
+        )
+        .child(
+            div()
+                .h(px(LABEL))
+                .truncate()
+                .text_size(px(11.))
+                .text_color(theme.secondary)
+                .child(label),
+        )
+        .child(
+            div()
+                .h(px(BUTTONS))
+                .flex()
+                .gap(px(8.))
+                .child(
+                    card_button(
+                        "phone-control-continue",
+                        t("Let It Continue", "让它继续"),
+                        Tone::Orange,
+                        theme,
+                    )
+                    .flex_1()
+                    .on_click(move |_, _, cx| {
+                        let id = give_id.clone();
+                        tell(&give, cx, move |shell, cx| shell.phone_hand_back(id, cx))
+                    }),
+                )
+                .child(
+                    card_button(
+                        "phone-control-keep",
+                        t("Keep Control", "保持接手"),
+                        Tone::Plain,
+                        theme,
+                    )
+                    .px(px(16.))
+                    .on_click(move |_, _, cx| {
+                        let id = keep_id.clone();
+                        tell(&keep, cx, move |shell, cx| shell.phone_keep_control(id, cx))
+                    }),
+                ),
+        )
+        .into_any_element()
+    }
+
+    /// A phone's Help Request, as a display's: its picture, which opens
+    /// the Viewer, the reason, and Take Over, Continue or Later.
+    fn render_phone_help(
+        &mut self,
+        id: PhoneId,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let core = self.core.read(cx);
+        let Some(phone) = core.phones.get(&id) else {
+            return div().into_any_element();
+        };
+        let Some(reason) = phone.help_reason.clone() else {
+            return div().into_any_element();
+        };
+        let agent = super::shell::shown_client(phone.agent_name());
+        let label = phone.label();
+        let fit = picture(phone.info.logical_size());
+        let picture = match self.phone_streams.read(cx).frame(&id) {
+            Some(frame) => surface(frame)
+                .object_fit(ObjectFit::Contain)
+                .size_full()
+                .into_any_element(),
+            None => div().size_full().into_any_element(),
+        };
+        let (open, take_over, go_on, later) = (
+            self.shell.clone(),
+            self.shell.clone(),
+            self.shell.clone(),
+            self.shell.clone(),
+        );
+        let (open_id, take_id, go_id, later_id) = (id.clone(), id.clone(), id.clone(), id);
+        card(
+            tf!("{agent} needs your help", "{agent} 需要你的协助"),
+            reason,
+            Badge::Waiting,
+            theme,
+        )
+        .child(
+            div()
+                .id("phone-help-picture")
+                .flex()
+                .justify_center()
+                .role(Role::Button)
+                .aria_label(t("Open in Viewer", "在 Viewer 中打开"))
+                .tooltip(|_, cx| super::shell::hint(t("Open in Viewer", "在 Viewer 中打开"), cx))
+                .tooltip_show_delay(super::shell::HINT_DELAY)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    let id = open_id.clone();
+                    tell(&open, cx, move |shell, cx| shell.select_phone(id, cx))
+                })
+                .child(
+                    div()
+                        .relative()
+                        .w(px(fit.0))
+                        .h(px(fit.1))
+                        .rounded(px(9.))
+                        .overflow_hidden()
+                        .bg(theme.screen_empty)
+                        .child(picture)
+                        .child(theme::round_corners(9., theme.card))
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(px(9.))
+                                .hover(|s| s.border(px(2.)).border_color(theme.orange)),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .h(px(LABEL))
+                .truncate()
+                .text_size(px(11.))
+                .text_color(theme.secondary)
+                .child(label),
+        )
+        .child(
+            div()
+                .h(px(BUTTONS))
+                .flex()
+                .gap(px(8.))
+                .child(
+                    card_button(
+                        "phone-help-take-over",
+                        t("Take Over", "接手操作"),
+                        Tone::Orange,
+                        theme,
+                    )
+                    .flex_1()
+                    .on_click(move |_, _, cx| {
+                        let id = take_id.clone();
+                        tell(&take_over, cx, move |shell, cx| {
+                            shell.phone_open_for_help(id, cx)
+                        })
+                    }),
+                )
+                .child(
+                    card_button(
+                        "phone-help-continue",
+                        t("Continue", "继续"),
+                        Tone::Plain,
+                        theme,
+                    )
+                    .px(px(16.))
+                    .on_click(move |_, _, cx| {
+                        let id = go_id.clone();
+                        tell(&go_on, cx, move |shell, cx| shell.phone_continue(id, cx))
+                    }),
+                )
+                .child(
+                    card_button("phone-help-later", t("Later", "稍后"), Tone::Plain, theme)
+                        .px(px(16.))
+                        .on_click(move |_, _, cx| {
+                            let id = later_id.clone();
+                            tell(&later, cx, move |shell, cx| shell.phone_help_later(id, cx))
+                        }),
+                ),
+        )
         .into_any_element()
     }
 }

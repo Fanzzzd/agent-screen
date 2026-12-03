@@ -244,6 +244,19 @@ fn lookup_stream_window(info: &PhoneInfo) -> Option<(u32, (f64, f64, f64, f64))>
     }
 }
 
+/// Refit a live window capture to the phone window's current rect for the
+/// Viewer (60 FPS) or Peek (10 FPS). Blocking: off the main thread.
+fn reconfigure_for(info: &PhoneInfo, cap: &Mutex<WindowCapture>, is_viewer: bool) {
+    let Some((_, source_rect)) = lookup_stream_window(info) else {
+        return;
+    };
+    let target_px = target_window_pixels(source_rect, is_viewer);
+    let fps = if is_viewer { 60 } else { 10 };
+    if let Ok(mut guard) = cap.lock() {
+        let _ = guard.reconfigure(target_px, source_rect, fps);
+    }
+}
+
 thread_local! {
     static GLOBAL: RefCell<Option<WeakEntity<PhoneStreams>>> = const { RefCell::new(None) };
 }
@@ -324,6 +337,11 @@ impl PhoneStreams {
         })
         .detach();
         tx
+    }
+
+    /// Whether Peek, the Viewer or the Help Card shows phone `id`.
+    pub fn wanted(&self, id: &str) -> bool {
+        self.entries.get(id).is_some_and(|e| !e.wants.is_empty())
     }
 
     pub fn frame(&self, id: &str) -> Option<CVPixelBuffer> {
@@ -425,22 +443,18 @@ impl PhoneStreams {
         let is_viewer = entry.wants.contains_key("viewer");
         // If a window SCStream is already running and viewer state changed
         // (e.g. Peek 10fps <-> Viewer 60fps), reconfigure it live without flicker.
+        // The window lookup (CGWindowList) and the capture's lock both run
+        // off the main thread.
         if entry.running
             && was_viewer != is_viewer
             && let Some(cap) = entry
                 .transport
                 .as_ref()
                 .and_then(|t| t.window_capture.clone())
-            && let Some((_, source_rect)) = lookup_stream_window(&entry.info)
         {
-            let target_px = target_window_pixels(source_rect, is_viewer);
-            let target_fps = if is_viewer { 60 } else { 10 };
+            let info = entry.info.clone();
             cx.background_executor()
-                .spawn(async move {
-                    if let Ok(mut guard) = cap.lock() {
-                        let _ = guard.reconfigure(target_px, source_rect, target_fps);
-                    }
-                })
+                .spawn(async move { reconfigure_for(&info, &cap, is_viewer) })
                 .detach();
             return;
         }
@@ -469,14 +483,9 @@ impl PhoneStreams {
                     .transport
                     .as_ref()
                     .and_then(|t| t.window_capture.clone())
-                && let Some((_, source_rect)) = lookup_stream_window(&entry.info)
             {
-                let target_px = target_window_pixels(source_rect, false);
-                std::thread::spawn(move || {
-                    if let Ok(mut guard) = cap.lock() {
-                        let _ = guard.reconfigure(target_px, source_rect, 10);
-                    }
-                });
+                let info = entry.info.clone();
+                std::thread::spawn(move || reconfigure_for(&info, &cap, false));
             }
         }
     }
@@ -548,13 +557,23 @@ impl PhoneStreams {
                     info.platform,
                     PhonePlatform::IphoneMirroring | PhonePlatform::IosSimulator
                 ) {
-                    let needs_start = match &window_cap {
+                    // The capture's lock and the window lookup wait on
+                    // ScreenCaptureKit and WindowServer: never on the main
+                    // thread, where they stalled the UI every 800 ms.
+                    let needs_start = match window_cap {
                         None => true,
                         Some(cap) => {
-                            let broken = cap.lock().map(|c| c.is_broken()).unwrap_or(true);
-                            let current_wid = cap.lock().map(|c| c.window_id).unwrap_or(0);
-                            let live_wid = lookup_stream_window(&info).map(|(w, _)| w);
-                            broken || live_wid.is_some_and(|w| w != current_wid)
+                            let info_bg = info.clone();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let (broken, current_wid) = cap
+                                        .lock()
+                                        .map(|c| (c.is_broken(), c.window_id))
+                                        .unwrap_or((true, 0));
+                                    let live_wid = lookup_stream_window(&info_bg).map(|(w, _)| w);
+                                    broken || live_wid.is_some_and(|w| w != current_wid)
+                                })
+                                .await
                         }
                     };
 

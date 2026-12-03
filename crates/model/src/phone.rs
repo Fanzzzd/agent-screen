@@ -149,6 +149,9 @@ pub struct PhoneSession {
     /// Pending help request reason & optional steps.
     pub help_reason: Option<String>,
     pub help_steps: Vec<String>,
+    /// The user pressed Later on the Help Card: the card steps aside until
+    /// the agent asks again.
+    pub help_put_off: bool,
     /// Pending control request reason while in Takeover.
     pub control_request: Option<String>,
     pub pointer: Option<PhonePointer>,
@@ -163,10 +166,18 @@ impl PhoneSession {
             takeover: false,
             help_reason: None,
             help_steps: Vec::new(),
+            help_put_off: false,
             control_request: None,
             pointer: None,
             user_instruction: None,
         }
+    }
+
+    /// Whether this phone asks the user something: an open Help Request,
+    /// or a Control Request during a Takeover.
+    pub fn asking(&self) -> bool {
+        self.is_live()
+            && (self.help_reason.is_some() || (self.takeover && self.control_request.is_some()))
     }
 
     pub fn label(&self) -> String {
@@ -365,6 +376,17 @@ pub fn decide_access(
     }
 }
 
+/// What the Help Card shows for a phone (ADR 0033).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PhoneCard {
+    /// A Phone Access Request, by its id.
+    Access(u64),
+    /// A Control Request during a phone's Takeover.
+    Control(PhoneId),
+    /// A phone's open Help Request.
+    Help(PhoneId),
+}
+
 /// Pure state registry for discovered phones, claims, Takeover, Kept phones,
 /// and pending access requests.
 #[derive(Default, Debug)]
@@ -483,6 +505,7 @@ impl Phones {
             phone.takeover = false;
             phone.help_reason = None;
             phone.help_steps.clear();
+            phone.help_put_off = false;
             phone.control_request = None;
             phone.pointer = None;
             phone.user_instruction = None;
@@ -504,6 +527,7 @@ impl Phones {
         phone.takeover = false;
         phone.help_reason = None;
         phone.help_steps.clear();
+        phone.help_put_off = false;
         phone.control_request = None;
         phone.pointer = None;
         phone.user_instruction = None;
@@ -588,6 +612,7 @@ impl Phones {
         phone.control_request = None;
         phone.help_reason = None;
         phone.help_steps.clear();
+        phone.help_put_off = false;
         true
     }
 
@@ -600,7 +625,59 @@ impl Phones {
         }
         phone.help_reason = Some(reason);
         phone.help_steps = steps;
+        phone.help_put_off = false;
         true
+    }
+
+    /// Later on the Help Card: the card steps aside for this request; the
+    /// orange icon and Peek still show it.
+    pub fn put_off_help(&mut self, phone_id: &str) -> bool {
+        match self.devices.get_mut(phone_id) {
+            Some(phone) if phone.help_reason.is_some() => {
+                phone.help_put_off = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Keep Control on a phone's Control Request card: the Takeover stays
+    /// and the request goes.
+    pub fn keep_control(&mut self, phone_id: &str) -> bool {
+        self.devices
+            .get_mut(phone_id)
+            .is_some_and(|phone| phone.control_request.take().is_some())
+    }
+
+    /// What the Help Card shows for phones, if anything: the first Phone
+    /// Access Request, then a Control Request, then a Help Request the user
+    /// hasn't put off, whose phone the Viewer doesn't show and that no
+    /// Takeover answers yet, as for a display (ADR 0033).
+    pub fn card(&self, viewing: Option<&str>) -> Option<PhoneCard> {
+        if let Some(request) = self.requests.front() {
+            return Some(PhoneCard::Access(request.id));
+        }
+        let live = || self.devices.values().filter(|p| p.is_live());
+        live()
+            .find(|p| p.takeover && p.control_request.is_some())
+            .map(|p| PhoneCard::Control(p.info.id.clone()))
+            .or_else(|| {
+                live()
+                    .find(|p| {
+                        p.help_reason.is_some()
+                            && !p.takeover
+                            && !p.help_put_off
+                            && viewing != Some(p.info.id.as_str())
+                    })
+                    .map(|p| PhoneCard::Help(p.info.id.clone()))
+            })
+    }
+
+    /// How many phone requests wait on the user, for the menu bar icon's
+    /// count: access requests, open Help Requests, put off or not, and
+    /// Control Requests.
+    pub fn asking_count(&self) -> usize {
+        self.requests.len() + self.devices.values().filter(|p| p.asking()).count()
     }
 
     pub fn clear_help(&mut self, phone_id: &str) -> bool {
@@ -609,6 +686,7 @@ impl Phones {
         };
         let had = phone.help_reason.take().is_some();
         phone.help_steps.clear();
+        phone.help_put_off = false;
         had
     }
 
@@ -1325,6 +1403,60 @@ mod tests {
         reg.attach(&id, owner("s2", "Codex", 11), None).unwrap();
         assert!(reg.detach(&id, true));
         assert!(reg.kept.contains(&id));
+    }
+
+    #[test]
+    fn phone_help_and_control_requests_reach_the_card_like_a_displays() {
+        let mut reg = Phones::default();
+        let a = android_phone("a", true);
+        let b = android_phone("b", false);
+        let (ia, ib) = (a.id.clone(), b.id.clone());
+        reg.sync(vec![a, b]);
+        assert_eq!(reg.card(None), None);
+        // Help needs a live session.
+        assert!(!reg.request_help(&ia, "Sign in".into(), vec![]));
+        reg.attach(&ia, owner("s1", "Codex", 1), None).unwrap();
+        reg.attach(&ib, owner("s2", "Claude Code", 2), None)
+            .unwrap();
+        assert!(reg.request_help(&ia, "Sign in".into(), vec![]));
+        assert_eq!(reg.card(None), Some(PhoneCard::Help(ia.clone())));
+        assert_eq!(reg.asking_count(), 1);
+        // The Viewer showing that phone hides the card, as for a display.
+        assert_eq!(reg.card(Some(&ia)), None);
+        // Later puts it off; the count still holds it; a new ask brings it back.
+        assert!(reg.put_off_help(&ia));
+        assert_eq!(reg.card(None), None);
+        assert_eq!(reg.asking_count(), 1);
+        assert!(reg.request_help(&ia, "Sign in again".into(), vec![]));
+        assert_eq!(reg.card(None), Some(PhoneCard::Help(ia.clone())));
+        // A Takeover answers it on hand-back: the card steps aside.
+        assert!(reg.begin_takeover(&ia));
+        assert_eq!(reg.card(None), None);
+        // A Control Request comes first, beside the Viewer too.
+        assert!(reg.begin_takeover(&ib));
+        assert!(reg.request_control(&ib, "Done?".into()));
+        assert_eq!(reg.card(Some(&ib)), Some(PhoneCard::Control(ib.clone())));
+        assert_eq!(reg.asking_count(), 2);
+        // Keep Control drops the request and keeps the Takeover.
+        assert!(reg.keep_control(&ib));
+        assert!(reg.get(&ib).unwrap().takeover);
+        assert_eq!(reg.card(None), None);
+        // Hand-back clears the help it answered.
+        assert!(reg.end_takeover(&ia));
+        assert_eq!(reg.asking_count(), 0);
+        // An access request outranks them all.
+        reg.enqueue_request(
+            ia.clone(),
+            "Pixel 9".into(),
+            PhonePlatform::Android,
+            true,
+            owner("s3", "Gemini", 3),
+            None,
+            false,
+            None,
+        );
+        assert!(reg.request_help(&ib, "Look".into(), vec![]));
+        assert!(matches!(reg.card(None), Some(PhoneCard::Access(_))));
     }
 
     #[test]
