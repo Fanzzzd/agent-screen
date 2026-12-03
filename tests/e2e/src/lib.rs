@@ -942,6 +942,26 @@ pub fn running(name: &str) -> bool {
     !sh_lenient("/usr/bin/pgrep", &["-x", name]).is_empty()
 }
 
+/// Wait up to `ms` for no process named `name` to run; false when one
+/// still does.
+pub fn wait_gone(name: &str, ms: u64) -> bool {
+    for _ in 0..ms / 100 {
+        if !running(name) {
+            return true;
+        }
+        sleep_ms(100);
+    }
+    !running(name)
+}
+
+/// The front app is a system alert, a prompt UserNotificationCenter
+/// draws. macOS then gives an app that starts the front, so the app shows
+/// its first window on the main display for a moment however it was
+/// started (#358).
+pub fn system_alert_in_front() -> bool {
+    probe(&["front"]).is_ok_and(|name| name == "UserNotificationCenter")
+}
+
 /// `name` is running with windows: a headless browser that a script on this
 /// Mac drives is no one's to look at.
 pub fn running_headed(name: &str) -> bool {

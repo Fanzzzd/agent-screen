@@ -22,9 +22,13 @@
 //!   on the main display. On v0.1.47 the click answered it, and Safari
 //!   opened the sign-in.
 //!
-//! The consent is cancelled at the end. Safari opens only if the consent
-//! is answered, which is a failure; the script quits it then, and skips
-//! when Safari runs already, as it may be yours.
+//! The consent is cancelled at the end, and the script checks that none
+//! is left on your screen. Safari opens only if the consent is answered,
+//! which is a failure; the script quits it then, and skips when Safari
+//! runs already, as it may be yours. It skips too while a macOS prompt is
+//! the front app: the user's key then can't bring WebSession forward, and
+//! macOS may give WebSession the front as it starts, which shows its
+//! window on your screen (#358).
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e promptshome
 //!
@@ -38,7 +42,7 @@ use std::process::ExitCode;
 use agent_screen_tests::{
     Control, McpClient, ToolResult, allow_on_your_screen, check, command, cut, env_is, hid,
     instance, json, kill_ours, osa, our_binary, pid_of, probe, quit_app, run, running, skip,
-    sleep_ms, start_test_app, stop_test_app, wait_for_idle, web_session_app,
+    sleep_ms, start_test_app, stop_test_app, system_alert_in_front, wait_for_idle, web_session_app,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -54,6 +58,13 @@ fn main() -> ExitCode {
     if running("Safari") {
         skip("Safari is running, and may be yours: the sign-in would open in it");
     }
+    if system_alert_in_front() {
+        skip(
+            "a macOS prompt is the front app: the user's key can't bring WebSession \
+             forward past it, and macOS may show WebSession on your screen as it starts; \
+             answer the prompt first",
+        );
+    }
     run(|| {
         allow_on_your_screen(
             "UserNotificationCenter",
@@ -65,6 +76,19 @@ fn main() -> ExitCode {
         kill_ours(our_binary("WebSession"));
         let result = test(app.to_str().context("app path")?);
         press_consent("Cancel");
+        let mut left = consent_count();
+        for _ in 0..20 {
+            if left == 0 {
+                break;
+            }
+            sleep_ms(100);
+            left = consent_count();
+        }
+        check(
+            "the consent is cancelled at the end: no prompt of the test's is left on your screen",
+            left == 0,
+            format!("{left} left"),
+        );
         kill_ours(our_binary("WebSession"));
         if running("Safari") {
             quit_app("Safari");
@@ -86,6 +110,24 @@ repeat with w in every window
 end repeat
 end tell"#
     ))
+}
+
+/// How many consent windows UserNotificationCenter shows.
+fn consent_count() -> usize {
+    osa(&format!(
+        r#"set n to 0
+tell application "System Events" to tell process "UserNotificationCenter"
+repeat with w in every window
+ try
+  if (value of static texts of w) contains "{CONSENT}" then set n to n + 1
+ end try
+end repeat
+end tell
+n"#
+    ))
+    .trim()
+    .parse()
+    .unwrap_or(0)
 }
 
 /// A window as `probe windows` lists it.
