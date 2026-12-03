@@ -31,8 +31,12 @@ pub enum ScrollPhase {
     Ended = 4,
 }
 
-fn last_focus() -> &'static Mutex<Option<(i32, u32, Instant)>> {
-    static FOCUS: OnceLock<Mutex<Option<(i32, u32, Instant)>>> = OnceLock::new();
+/// The last window focused for phone input: pid, window id, when, and the
+/// activation count then.
+type LastFocus = Option<(i32, u32, Instant, u64)>;
+
+fn last_focus() -> &'static Mutex<LastFocus> {
+    static FOCUS: OnceLock<Mutex<LastFocus>> = OnceLock::new();
     FOCUS.get_or_init(|| Mutex::new(None))
 }
 
@@ -81,9 +85,13 @@ fn ensure_background(target: WindowTarget) -> Result<(), String> {
 fn focus_window(target: WindowTarget, keys: bool) -> Result<(), String> {
     let now = Instant::now();
     let mut last = last_focus().lock().unwrap_or_else(|e| e.into_inner());
-    let recent = last.is_some_and(|(p, w, at)| {
+    // An activation in between (the user switched apps or windows) voids
+    // the shortcut: the focus lookup runs again.
+    let activations = crate::mac::input::activations();
+    let recent = last.is_some_and(|(p, w, at, seen)| {
         p == target.pid
             && w == target.window_id
+            && seen == activations
             && now.duration_since(at) < Duration::from_millis(400)
     });
     if recent && !keys {
@@ -93,7 +101,7 @@ fn focus_window(target: WindowTarget, keys: bool) -> Result<(), String> {
     } else {
         ensure_background(target)?;
     }
-    *last = Some((target.pid, target.window_id, now));
+    *last = Some((target.pid, target.window_id, now, activations));
     drop(last);
     if !recent && unsafe { SSFocusWithoutRaise(target.pid, target.window_id) } {
         thread::sleep(Duration::from_millis(24));
@@ -425,6 +433,10 @@ pub fn type_text(target: WindowTarget, window_bounds: Rect, text: &str) -> Resul
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
     let center = window_bounds.mid();
     for ch in text.chars() {
+        // The user may bring the phone's app to the front mid-string.
+        if crate::mac::input::is_front(target.pid) {
+            return Err(FRONT_APP.into());
+        }
         if ch == '\n' {
             key_chord(target, window_bounds, 36, CGEventFlags::empty())?;
             continue;

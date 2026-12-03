@@ -485,6 +485,7 @@ impl Phones {
             phone.help_steps.clear();
             phone.control_request = None;
             phone.pointer = None;
+            phone.user_instruction = None;
         }
         if user_instruction.is_some() {
             phone.user_instruction = user_instruction;

@@ -3443,7 +3443,8 @@ pub fn front() -> Option<i32> {
     Some(FRONT.load(std::sync::atomic::Ordering::Relaxed)).filter(|&pid| pid != 0)
 }
 
-fn activations() -> u64 {
+/// How many app activations macOS has reported so far.
+pub fn activations() -> u64 {
     ACTIVATIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
