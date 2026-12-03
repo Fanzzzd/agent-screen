@@ -259,20 +259,19 @@ impl Peek {
     }
 }
 
-/// Displays in use first, then the ones waiting for review, then the
-/// Transit Display while a window waits there (ADR 0031).
+/// Virtual Agent Displays in use first, then the ones waiting for review,
+/// then the Transit Display while a window waits there (ADR 0031). Physical
+/// User Displays never appear in Peek, so Peek never captures itself.
 pub fn ordered(core: &Core) -> Vec<DisplayId> {
     let transit = core.displays.transit.display;
-    let live = core
-        .displays
-        .list
-        .iter()
-        .filter(|d| !d.is_ended() && Some(d.id) != transit);
-    let ended = core
-        .displays
-        .list
-        .iter()
-        .filter(|d| d.is_ended() && Some(d.id) != transit);
+    let live =
+        core.displays.list.iter().filter(|d| {
+            d.kind.capabilities().shows_in_peek && !d.is_ended() && Some(d.id) != transit
+        });
+    let ended =
+        core.displays.list.iter().filter(|d| {
+            d.kind.capabilities().shows_in_peek && d.is_ended() && Some(d.id) != transit
+        });
     live.chain(ended)
         .map(|d| d.id)
         .chain(

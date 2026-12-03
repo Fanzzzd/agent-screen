@@ -29,7 +29,7 @@ fn image(data: &Value, mime_type: &Value) -> Value {
 // MARK: Definitions
 
 fn display_id() -> Value {
-    json!({ "type": "integer", "description": "The display handle returned by create_display." })
+    json!({ "type": "integer", "description": "The display handle returned by create_display or use_display." })
 }
 
 fn coordinate() -> Value {
@@ -222,12 +222,36 @@ pub fn definitions() -> Vec<Value> {
             PLAIN,
         )),
         tool(
+            "use_display",
+            "Attach to a physical display of this Mac",
+            &[
+                "Attach to one of the user's physical displays (main or external) when a task must happen on their own screen,",
+                "such as clicking a macOS permission dialog, menu bar item, or window that cannot move.",
+                "Defaults to the main screen; pass screen (\"main\" or part of a screen's name) or screen_id to pick another.",
+                "Every successful reply includes screens (all active physical displays with screen_id, name, is_main, width, height, attached).",
+                "Requires the user to enable \"Allow agents on your screens\" in Agent Screen Settings or the menu bar.",
+                "width and height are in points; scale is screenshot pixels per point. Coordinates cover the full screen including the menu bar.",
+                "Pointer, keyboard, and mutating act_on_element actions use real input through the Input Queue under Autonomy Mode.",
+                "Prefer create_display for isolated background GUI work; call end_display to detach without closing or moving any window.",
+            ],
+            object(
+                json!({
+                    "screen": { "type": "string", "description": "\"main\" (default) or part of a physical display's name, such as \"Studio Display\" or \"Built-in\". Omit if passing screen_id." },
+                    "screen_id": { "type": "integer", "description": "Exact physical screen_id from a previous use_display reply's screens list. Omit if passing screen." },
+                    "title": { "type": "string", "description": "Short task title shown to the user while attached." }
+                }),
+                &[],
+            ),
+            PLAIN,
+        ),
+        tool(
             "end_display",
             "End Agent Display",
             &[
-                "Finish with the display. It accepts no more input and its display_id stops working. Windows the user",
-                "handed over go back to them now. If other windows remain, it waits for the user to review them; give",
-                "each a set_disposition first. An empty display closes. Your other displays, if any, go on.",
+                "Finish with the display. It accepts no more input and its display_id stops working.",
+                "On a virtual Agent Display, windows the user handed over go back to them, remaining windows wait for review (give each a set_disposition first), and an empty display closes.",
+                "On a physical User Display, it detaches without closing or moving any window.",
+                "Your other displays, if any, go on.",
             ],
             object(json!({ "display_id": display_id() }), &["display_id"]),
             Hints {
@@ -459,7 +483,7 @@ pub fn definitions() -> Vec<Value> {
                 "offScreen means the window is yours and open but shows nowhere: minimized, hidden (its app is hidden) or",
                 "otherSpace (on a macOS Space the display isn't showing); the note says what to do.",
                 "With strays: true it lists instead your apps' windows that opened off the display, and your windows that left it.",
-                "It never lists the user's windows; to ask for one, call place_window with the app's name.",
+                "On a virtual Agent Display it never lists the user's windows (call place_window to ask for one); on a User Display it lists the windows on that physical screen.",
             ],
             object(
                 json!({
@@ -794,8 +818,11 @@ fn needs_newer_app(new: bool, reply: &Object) -> Option<ControlError> {
 const RESTARTED: &str = "Agent Screen quit since your last call and restarted; your earlier display ended with it, and macOS moved its windows to the user's screen. Windows of apps you launched there are strays now: list_windows with strays: true, then place_window.";
 
 /// What a call naming a display that ended when the app quit gets back.
-pub fn ended_with_app(id: i64) -> ControlError {
-    ControlError::new("ended", agent_screen_model::ended::app_quit_message(id))
+pub fn ended_with_app(id: i64, kind: agent_screen_model::model::DisplayKind) -> ControlError {
+    ControlError::new(
+        "ended",
+        agent_screen_model::ended::app_quit_message(id, kind),
+    )
 }
 
 // MARK: Handlers
@@ -920,6 +947,7 @@ async fn run_tool(
             .to_json(),
         )),
         "create_display" => create_display(&a, session, control).await,
+        "use_display" => use_display(&a, session, control).await,
         "record_display" => {
             let action = a
                 .one_of("action", &["start", "stop"])?
@@ -936,19 +964,10 @@ async fn run_tool(
         }
         "end_display" => {
             let display = a.require_int("display_id")?;
-            // What is on the display as it ends: Handovers go back, the
-            // rest waits for the user's review.
-            let windows = control
-                .call("listWindows", json!({ "displayId": display }))
-                .await
-                .ok();
-            control
+            let reply = control
                 .call("endDisplay", json!({ "displayId": display }))
                 .await?;
-            Ok(Output::Object(match windows {
-                Some(list) => end_output(&list),
-                None => json!({ "ended": true }),
-            }))
+            Ok(Output::Object(end_reply_output(&reply)))
         }
         "wait_for_control" => {
             let (out, shot) = wait_for_control(
@@ -1102,7 +1121,12 @@ async fn create_display(
         if orphans.is_some() || turns.is_some() {
             control.ledger().adopted(&session.key);
         }
-        control.ledger().made_display(id, &session.key, reused);
+        control.ledger().made_display(
+            id,
+            agent_screen_model::model::DisplayKind::Virtual,
+            &session.key,
+            reused,
+        );
     }
     if let Some(error) = needs_newer_app(new, &reply) {
         return Err(error);
@@ -1136,6 +1160,79 @@ async fn create_display(
     // "Displays have separate Spaces" is off: what a desktop switch does.
     if let Some(spaces) = reply.get("spaces").filter(|v| v.is_string()) {
         out["spaces"] = spaces.clone();
+    }
+    Ok(Output::Object(out))
+}
+
+async fn use_display(
+    a: &Args<'_>,
+    session: &Session,
+    control: &Control,
+) -> Result<Output, ControlError> {
+    let screen = a.string("screen")?;
+    let screen_id = a.int("screen_id")?;
+    if screen.is_some() && screen_id.is_some() {
+        return Err(ControlError::invalid(
+            "pass either screen or screen_id, not both",
+        ));
+    }
+    let title = a.string("title")?.unwrap_or_else(|| session.folder.clone());
+    let reply = control
+        .call(
+            "useDisplay",
+            json!({
+                "sessionKey": session.key,
+                "client": session.client,
+                "title": title,
+                "screen": screen,
+                "screenId": screen_id,
+            }),
+        )
+        .await?;
+    let reused = reply.get("reused").and_then(Value::as_bool) == Some(true);
+    if let Some(id) = reply.get("displayId").and_then(Value::as_u64) {
+        control.ledger().made_display(
+            id,
+            agent_screen_model::model::DisplayKind::User,
+            &session.key,
+            reused,
+        );
+    }
+    let screens: Vec<Value> = reply
+        .get("screens")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|s| {
+                    json!({
+                        "screen_id": s.get("screenId"),
+                        "name": s.get("name"),
+                        "is_main": s.get("isMain"),
+                        "width": s.get("width"),
+                        "height": s.get("height"),
+                        "attached": s.get("attached"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut out = json!({
+        "display_id": reply.get("displayId"),
+        "display_kind": reply.get("displayKind").unwrap_or(&json!("user")),
+        "name": reply.get("name"),
+        "is_main": reply.get("isMain"),
+        "width": reply.get("width"),
+        "height": reply.get("height"),
+        "scale": reply.get("scale"),
+        "reused": reply.get("reused"),
+        "screens": screens,
+    });
+    if let Some(mode) = reply.get("autonomyMode") {
+        out["autonomyMode"] = mode.clone();
+    }
+    if let Some(note) = reply.get("note") {
+        out["note"] = note.clone();
     }
     Ok(Output::Object(out))
 }
@@ -2489,6 +2586,11 @@ async fn computer(a: &Args<'_>, control: &Control) -> Result<Vec<Value>, Control
                 .await?;
             return Ok(vec![text(match (at.get("x"), at.get("y")) {
                 (Some(x), Some(y)) => format!("The pointer is at ({x}, {y}) in screenshot pixels."),
+                _ if at.get("onDisplay") == Some(&Value::Bool(false)) => at
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .unwrap_or("The pointer is currently on another display.")
+                    .to_string(),
                 _ => "No pointer yet: nothing has clicked or moved on this display.".into(),
             })]);
         }
@@ -2592,6 +2694,27 @@ async fn computer(a: &Args<'_>, control: &Control) -> Result<Vec<Value>, Control
         return Ok(vec![text(header)]);
     }
     Ok(vec![text(header), image(&get("data"), &get("mimeType"))])
+}
+
+/// Format the `endDisplay` control reply for MCP callers, separating User
+/// Displays (detach only, no window list) from virtual Agent Displays.
+fn end_reply_output(reply: &Object) -> Value {
+    if reply.get("displayKind").and_then(Value::as_str) == Some("user") {
+        let note = reply
+            .get("note")
+            .and_then(Value::as_str)
+            .unwrap_or("Detached from the user's screen. No window was closed or moved.");
+        return json!({
+            "ended": true,
+            "display_kind": "user",
+            "note": note,
+        });
+    }
+    if reply.contains_key("windows") {
+        end_output(reply)
+    } else {
+        json!({ "ended": true })
+    }
 }
 
 /// What end_display tells the agent, from the display's windows as it
@@ -3412,9 +3535,9 @@ mod tests {
     }
 
     #[test]
-    fn eighteen_tools_with_object_schemas() {
+    fn nineteen_tools_with_object_schemas() {
         let tools = definitions();
-        assert_eq!(tools.len(), 18);
+        assert_eq!(tools.len(), 19);
         let diagnostics = tools
             .iter()
             .find(|t| t["name"] == "get_diagnostics")
@@ -3426,12 +3549,14 @@ mod tests {
             assert_eq!(tool["inputSchema"]["type"], "object", "{}", tool["name"]);
         }
         // Gemini's function-calling schema converter has refused anyOf.
-        let report = tools.iter().find(|t| t["name"] == "report_issue").unwrap();
-        let schema = report["inputSchema"].to_string();
-        assert!(
-            !schema.contains("anyOf") && !schema.contains("oneOf"),
-            "{schema}"
-        );
+        for name in ["report_issue", "use_display"] {
+            let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+            let schema = tool["inputSchema"].to_string();
+            assert!(
+                !schema.contains("anyOf") && !schema.contains("oneOf"),
+                "{name}: {schema}"
+            );
+        }
     }
 
     #[test]
@@ -3867,5 +3992,44 @@ mod tests {
             *called.lock().unwrap(),
             ["requestControl", "waitForControl"]
         );
+    }
+
+    #[test]
+    fn use_display_schema_exposes_screen_selection_without_always_load() {
+        let tools = definitions();
+        let use_disp = tools
+            .iter()
+            .find(|t| t["name"] == "use_display")
+            .expect("use_display tool");
+        assert!(use_disp.get("_meta").is_none());
+        let props = &use_disp["inputSchema"]["properties"];
+        assert!(props.get("action").is_none());
+        assert!(props.get("display_id").is_none());
+        assert_eq!(props["screen"]["type"], "string");
+        assert_eq!(props["screen_id"]["type"], "integer");
+        assert_eq!(props["title"]["type"], "string");
+    }
+
+    #[test]
+    fn end_reply_output_separates_user_display_from_virtual_review() {
+        let user = end_reply_output(&args(json!({
+            "ended": true,
+            "displayKind": "user",
+            "note": "Detached from the user's screen. No window was closed or moved.",
+            "windows": [{ "windowId": 99, "app": "1Password" }],
+        })));
+        assert_eq!(user["ended"], true);
+        assert_eq!(user["display_kind"], "user");
+        assert!(user.get("review").is_none());
+        assert!(user.get("returned").is_none());
+        assert!(user["note"].as_str().unwrap().contains("Detached"));
+
+        let virt = end_reply_output(&args(json!({
+            "ended": true,
+            "displayKind": "virtual",
+            "windows": [{ "windowId": 1, "app": "Safari", "origin": "launched", "disposition": "keep" }],
+        })));
+        assert_eq!(virt["ended"], true);
+        assert_eq!(virt["review"][0]["window_id"], 1);
     }
 }

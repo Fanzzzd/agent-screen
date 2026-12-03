@@ -190,7 +190,9 @@ pub fn hands() -> Hands {
             });
         }
     }
-    state().tracker.hands(now_ms())
+    let mut h = state().tracker.hands(now_ms());
+    h.unrestricted = crate::autonomy::unrestricted();
+    h
 }
 
 /// Whether `window` is In Use. Only the running monitor knows; without it
@@ -301,6 +303,7 @@ pub fn debug_json() -> Value {
             "busy": hands.at_rest().err().map(|b| format!("{b:?}")),
             "yoloMayStart": hands.yolo_may_start().is_ok(),
             "interrupted": hands.interrupted,
+            "unrestricted": hands.unrestricted,
         },
     })
 }
@@ -314,6 +317,21 @@ pub fn idle_ms_now() -> u64 {
         .and_then(|o| o.get("idleMs"))
         .and_then(Value::as_u64);
     over.unwrap_or_else(|| (super::ime::user_idle() * 1000.0) as u64)
+}
+
+/// Live `(locked, system_prompt, secure_input)` read directly from the OS,
+/// honoring any `debugActivity` override set in tests.
+pub fn live_guards() -> (bool, bool, bool) {
+    let over = state().over.clone();
+    let flag = |key: &str| {
+        over.as_ref()
+            .and_then(|o| o.get(key))
+            .and_then(Value::as_bool)
+    };
+    let locked = flag("locked").unwrap_or_else(super::cg::screen_locked);
+    let prompt = flag("systemPrompt").unwrap_or_else(system_prompt);
+    let secure = flag("secureInput").unwrap_or_else(super::ime::secure_input);
+    (locked, prompt, secure)
 }
 
 /// One look at the OS, with the override on top.

@@ -282,6 +282,46 @@ impl Queue {
         Some(owner)
     }
 
+    /// Rebind a live display's queue owner to `connection` when the same
+    /// `session` re-attaches from another connection (e.g. a second MCP
+    /// connection reusing the same User Display). Returns `None` if
+    /// `connection` is closed or another session owns `display`.
+    pub fn rebind_owner(
+        &mut self,
+        session: &str,
+        connection: u64,
+        display: DisplayId,
+        now: u64,
+    ) -> Option<Owner> {
+        if self.closed.contains(&connection) || self.next_owner == u64::MAX {
+            return None;
+        }
+        if let Some(existing) = self.owners.get(&display) {
+            if existing.session != session {
+                return None;
+            }
+            if existing.connection == connection {
+                return Some(existing.clone());
+            }
+            self.next_owner += 1;
+            let old_gen = existing.generation;
+            let owner = Owner {
+                session: session.to_string(),
+                connection,
+                display,
+                generation: self.next_owner,
+            };
+            self.owners.insert(display, owner.clone());
+            self.remove_owners(
+                |o| o.display == display && o.generation == old_gen,
+                Stop::Disconnected,
+                now,
+            );
+            return Some(owner);
+        }
+        self.register(session.to_string(), connection, display)
+    }
+
     pub fn pending_end(&self) -> Option<GrantEnd> {
         self.pending_end
     }
@@ -2978,5 +3018,30 @@ mod tests {
         assert!(q.finish(click, 100));
         assert!(q.grant().is_none());
         assert!(q.pending_end().unwrap().restore);
+    }
+
+    #[test]
+    fn rebind_owner_switches_connection_for_same_session_and_rejects_other_or_closed() {
+        let mut q = Queue::default();
+        let o1 = q.register("sess-a".into(), 10, 1).unwrap();
+        let req = q
+            .enqueue(o1.clone(), "direct-click".into(), "Click".into(), 100)
+            .unwrap();
+        // Another session cannot steal the display.
+        assert_eq!(q.rebind_owner("sess-b", 20, 1, 150), None);
+        // Same session rebinding to a new open connection succeeds and stops
+        // the previous connection's waiting request.
+        let o2 = q.rebind_owner("sess-a", 20, 1, 200).unwrap();
+        assert_eq!(o2.connection, 20);
+        assert_eq!(o2.session, "sess-a");
+        assert_ne!(o2.generation, o1.generation);
+        assert_eq!(q.owner(1), Some(&o2));
+        assert_eq!(
+            q.request(req).unwrap().status,
+            Status::Stopped(Stop::Disconnected)
+        );
+        // Closed connection is refused.
+        q.disconnect(30, 250);
+        assert_eq!(q.rebind_owner("sess-a", 30, 1, 260), None);
     }
 }

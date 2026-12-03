@@ -216,10 +216,11 @@ pub fn keep_ledger<H>(displays: &crate::model::Displays<H>) {
     // Window Turns, and the session each window goes back to (ADR 0030).
     let saved = displays.turn_saved();
     let live: Vec<agent_screen_mcp::ledger::Live> = displays
-        .live_apps()
+        .live_ledger_entries()
         .into_iter()
-        .map(|(id, session, apps)| agent_screen_mcp::ledger::Live {
+        .map(|(id, kind, session, apps)| agent_screen_mcp::ledger::Live {
             display: id as u64,
+            kind,
             session,
             apps: apps.into_iter().map(i64::from).collect(),
             turns: saved

@@ -8,6 +8,10 @@ Agent Screen gives each AI agent session its own virtual display on the user's M
 A virtual display owned by exactly one Agent Session. It is created the first time the session needs a screen; a session that needs another screen at once can ask for up to four (ADR 0016). When the session stops using it, it closes by itself if no window is left on it, and otherwise becomes a Review Display. The user can also create one from Peek; it then has no Agent Session.
 _Avoid_: Agent Screen (the app's name), virtual screen, screen, bay
 
+**User Display** (用户屏幕):
+An Agent Session's handle to one of the user's active physical screens (main or external), attached with `use_display` when "Allow agents on your screens" is enabled (ADR 0032). It does not create a virtual display, never moves or adopts windows, never shows in Peek or Review, and routes all input through the Input Queue under the active Autonomy Mode. Detaching it leaves the user's screen and windows untouched.
+_Avoid_: host screen, real monitor, primary display (external displays are User Displays too)
+
 **Spare**:
 An Agent Display that closed while empty and stays connected, out of sight, for a few minutes, so the next display of its size reuses it instead of adding one. It belongs to no Agent Session and shows nowhere in the UI.
 _Avoid_: pooled display, idle display
@@ -126,7 +130,7 @@ The user's explicit instruction allowing an Agent Session to take a user window 
 _Avoid_: full access, unattended mode, blanket permission
 
 **Autonomy Mode** (自主模式):
-The user's standing answer to how an Agent Session may take what they are using: a window, their pointer and keyboard, or the front of their app. One mode covers every Agent Session. Ask (询问) asks each time, as a Window Request or an Input Request. Auto (自动) takes a window that is not In Use and uses the pointer and keyboard while they are At Rest, and stops at the user's touch. YOLO (YOLO) takes them at once. Only the user changes it, in Settings or the menu bar. YOLO ends when the Mac locks or sleeps or Agent Screen restarts. No mode covers a Protected App, a Kept Window, a Takeover or a Help Request (ADR 0025). A window another live Agent Session holds moves by Window Turn in every mode (ADR 0030).
+The user's standing answer to how an Agent Session may take what they are using: a window, their pointer and keyboard, or the front of their app. One mode covers every Agent Session. Ask (询问) asks each time, as a Window Request or an Input Request. Auto (自动) takes a window that is not In Use and uses the pointer and keyboard while they are At Rest, and stops at the user's touch. YOLO (YOLO) takes them at once. Only the user changes it, in Settings or the menu bar. YOLO ends when the Mac locks or sleeps or Agent Screen restarts. No mode covers a Protected App, a Kept Window, a Takeover or a Help Request (ADR 0025), unless the user turns on **No restrictions** (不拦截任何弹窗与 app), which lifts Agent Screen's own blocks on Protected Apps, System Prompts, Secure Input and Kept Windows (ADR 0032). A window another live Agent Session holds moves by Window Turn in every mode (ADR 0030).
 _Avoid_: approval mode, permission mode, trust level, full access, unattended mode
 
 **In Use** (在用):

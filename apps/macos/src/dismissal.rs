@@ -8,7 +8,6 @@
 
 use crate::i18n::t;
 use crate::mac::aerospace::AeroSpace;
-use crate::mac::display::VirtualDisplay;
 use crate::mac::{ax, cg, claims, windows};
 use crate::model::{Display, Disposition, Fate, Home, Origin, Rect, WindowTarget, default_fate};
 use std::collections::HashSet;
@@ -37,7 +36,10 @@ impl Item {
     }
 }
 
-pub fn plan(display: &Display<VirtualDisplay>) -> Vec<Item> {
+pub fn plan<H>(display: &Display<H>) -> Vec<Item> {
+    if !display.is_virtual() {
+        return Vec::new();
+    }
     let launched: HashSet<i32> = display
         .records
         .values()
@@ -94,7 +96,7 @@ fn fate_reason(
 }
 
 /// Whether to ask before dismissing. An empty display nobody uses just goes.
-pub fn needs_confirmation(items: &[Item], display: &Display<VirtualDisplay>) -> bool {
+pub fn needs_confirmation<H>(items: &[Item], display: &Display<H>) -> bool {
     !items.is_empty() || display.is_live()
 }
 

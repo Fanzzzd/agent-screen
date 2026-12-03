@@ -70,6 +70,13 @@ pub struct InputQueue {
     ran: Vec<(RequestId, DisplayId, Plan)>,
     /// The grant `ran` belongs to.
     ran_grant: Option<u64>,
+    /// Whether the most recently ended grant ran only `Plan::Direct` loans
+    /// (User Display input, ADR 0032). Read once by `take_ended_only_direct`.
+    ended_only_direct: bool,
+    /// Stashed `DirectAction::Element` tokens whose plans were dropped
+    /// (deduplicated, withdrawn, declined, disconnected, or ended), drained
+    /// by the macOS shell/core to release their `AXUIElement` handles.
+    retired_element_tokens: Vec<u64>,
     /// How many displays' cards said a front request waits, when last
     /// asked (`waiting_changed`).
     waiting_shown: usize,
@@ -135,6 +142,61 @@ pub enum Plan {
     Drag(Drag),
     MenuItem(MenuItem),
     Click(Click),
+    Direct(Direct),
+}
+
+/// Direct input on a physical User Display (ADR 0032), run through the Input
+/// Queue under Autonomy Mode.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Direct {
+    pub area: Rect,
+    pub display_name: String,
+    pub target_pid: Option<i32>,
+    pub action: DirectAction,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DirectAction {
+    Click {
+        at: (f64, f64),
+        click: agent_screen_model::real_click::Click,
+        flags: u64,
+    },
+    Move {
+        at: (f64, f64),
+        flags: u64,
+    },
+    Drag {
+        from: (f64, f64),
+        to: (f64, f64),
+        button: agent_screen_model::real_click::Button,
+        flags: u64,
+    },
+    Scroll {
+        at: (f64, f64),
+        delta: (f64, f64),
+        flags: u64,
+    },
+    Type {
+        text: String,
+    },
+    Key {
+        chords: Vec<agent_screen_model::keychord::KeyChord>,
+        label: String,
+    },
+    HoldKey {
+        chord: agent_screen_model::keychord::KeyChord,
+        duration_ms: u64,
+        label: String,
+    },
+    Element {
+        /// Token referencing the stashed AX element in `loan.rs` (OS-free here).
+        token: u64,
+        window: WindowTarget,
+        element: u64,
+        action: String,
+        value: Option<String>,
+    },
 }
 
 /// One complete drag, in global points.
@@ -207,12 +269,13 @@ pub struct Click {
 }
 
 impl Plan {
-    /// The window the loan acts on first.
-    pub fn target(&self) -> WindowTarget {
+    /// The process the loan acts on first, if known.
+    pub fn target_pid(&self) -> Option<i32> {
         match self {
-            Plan::Drag(d) => d.target,
-            Plan::MenuItem(m) => m.target,
-            Plan::Click(c) => c.target,
+            Plan::Drag(d) => Some(d.target.pid),
+            Plan::MenuItem(m) => Some(m.target.pid),
+            Plan::Click(c) => Some(c.target.pid),
+            Plan::Direct(d) => d.target_pid,
         }
     }
 
@@ -225,6 +288,10 @@ impl Plan {
             Plan::Click(c) => {
                 c.target.window_id == window || c.menu.is_some_and(|(m, _)| m.window_id == window)
             }
+            Plan::Direct(d) => matches!(
+                &d.action,
+                DirectAction::Element { window: w, .. } if w.window_id == window
+            ),
         }
     }
 }
@@ -265,6 +332,8 @@ impl Default for InputQueue {
             loan_ok: Arc::default(),
             ran: Vec::new(),
             ran_grant: None,
+            ended_only_direct: false,
+            retired_element_tokens: Vec::new(),
             waiting_shown: 0,
             previews: BTreeSet::new(),
             driven: BTreeSet::new(),
@@ -288,6 +357,28 @@ impl InputQueue {
         let _ = self
             .queue
             .register(owner.session_key.clone(), owner.connection, display);
+    }
+
+    /// Rebind a live display's queue owner when the same session re-attaches
+    /// from another connection (e.g. a second MCP connection calling
+    /// `use_display` on its already-attached User Display).
+    pub fn rebind_owner(&mut self, display: DisplayId, owner: &DisplayOwner) -> bool {
+        let now = self.now();
+        let ok = self
+            .queue
+            .rebind_owner(&owner.session_key, owner.connection, display, now)
+            .is_some();
+        if ok {
+            self.forget_terminal(|o| o.display == display && o.connection != owner.connection);
+        }
+        self.tick();
+        ok
+    }
+
+    /// Drain `DirectAction::Element` stash tokens whose plans were retired
+    /// so the macOS loan module can drop their `AXUIElement` references.
+    pub fn drain_retired_element_tokens(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.retired_element_tokens)
     }
 
     /// The front request a retry of `operation` by `owner` joins
@@ -325,10 +416,11 @@ impl InputQueue {
         }
         let now = self.now();
         // Real input into a Protected App's window asks the user in every
-        // mode (ADR 0025).
+        // mode (ADR 0025), unless Unrestricted is on (ADR 0032).
         let ask_only = plan
             .as_ref()
-            .is_some_and(|p| crate::autonomy::protected_pid(p.target().pid));
+            .and_then(Plan::target_pid)
+            .is_some_and(crate::autonomy::protected_pid);
         let id = self.queue.enqueue_for(owner, operation, reason.into(), ask_only, now).map_err(|why| {
             match why {
                 EnqueueError::Full => "the input queue is full; use input_queue done when your session no longer needs its requests, or wait for other sessions to clear theirs",
@@ -340,9 +432,20 @@ impl InputQueue {
         // The caller waits for a request it can run. One without a plan
         // only asks, and must not hold a grant.
         match plan {
-            Some(plan) => {
-                self.plans.entry(id).or_insert(plan);
-            }
+            Some(plan) => match self.plans.entry(id) {
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert(plan);
+                }
+                std::collections::btree_map::Entry::Occupied(_) => {
+                    if let Plan::Direct(Direct {
+                        action: DirectAction::Element { token, .. },
+                        ..
+                    }) = plan
+                    {
+                        self.retired_element_tokens.push(token);
+                    }
+                }
+            },
             None if !self.plans.contains_key(&id) => self.queue.detach(id, now),
             None => {}
         }
@@ -983,7 +1086,23 @@ impl InputQueue {
                 .is_some_and(|r| r.status == Status::Queued)
         });
         let requests = &self.queue;
-        self.plans.retain(|id, _| requests.request(*id).is_some());
+        let retired = &mut self.retired_element_tokens;
+        self.plans.retain(|id, plan| {
+            let req = requests.request(*id);
+            let keep = req.is_some();
+            let terminal = req.is_none_or(|r| r.status.terminal());
+            if terminal
+                && let Plan::Direct(Direct {
+                    action: DirectAction::Element { token, .. },
+                    ..
+                }) = plan
+                && *token != 0
+            {
+                retired.push(*token);
+                *token = 0;
+            }
+            keep
+        });
         self.fronts.retain(|id, _| requests.request(*id).is_some());
         self.driven.retain(|id| requests.request(*id).is_some());
         self.outcomes
@@ -1027,9 +1146,25 @@ impl InputQueue {
     fn follow_grant(&mut self) {
         let grant = self.queue.grant().map(|grant| grant.id);
         if grant != self.ran_grant {
+            if self.ran_grant.is_some() && grant.is_none() {
+                self.ended_only_direct = !self.ran.is_empty()
+                    && self
+                        .ran
+                        .iter()
+                        .all(|(_, _, p)| matches!(p, Plan::Direct(_)));
+            } else if grant.is_some() {
+                self.ended_only_direct = false;
+            }
             self.ran.clear();
             self.ran_grant = grant;
         }
+    }
+
+    /// Whether the grant that just ended ran only direct User Display loans,
+    /// read once when ending a mode-opened grant so focus stays where the
+    /// agent clicked on the user's screen (ADR 0032).
+    pub fn take_ended_only_direct(&mut self) -> bool {
+        std::mem::take(&mut self.ended_only_direct)
     }
 
     /// The loans this grant started, oldest first: the last one may still

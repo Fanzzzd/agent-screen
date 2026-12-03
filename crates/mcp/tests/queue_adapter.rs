@@ -20,7 +20,9 @@ mod autonomy {
 #[path = "../../../apps/macos/src/input_queue.rs"]
 mod app_input_queue;
 
-use app_input_queue::{Click, Drag, Front, InputQueue, MenuItem, Plan, WAITING_LINE_MS};
+use app_input_queue::{
+    Click, Direct, DirectAction, Drag, Front, InputQueue, MenuItem, Plan, WAITING_LINE_MS,
+};
 use std::sync::atomic::Ordering;
 
 fn owner(connection: u64) -> model::Owner {
@@ -880,4 +882,180 @@ fn the_mode_hooks_keep_asks_decisions_and_a_mode_grant_restores() {
     assert_eq!(loan, id);
     input.finish_loan(id, None, true);
     assert_eq!(input.ending().map(|end| end.restore), Some(true));
+}
+
+#[test]
+fn direct_user_display_plan_tracks_ended_only_direct() {
+    use agent_screen_model::keychord::KeyChord;
+    use agent_screen_model::real_click::{Button, Click as RealClick};
+
+    let area = model::Rect::new(0.0, 0.0, 1440.0, 900.0);
+    let chord = KeyChord::parse("return").unwrap();
+    let actions = [
+        DirectAction::Click {
+            at: (100.0, 200.0),
+            click: RealClick::new(Button::Left, 1).unwrap(),
+            flags: 0,
+        },
+        DirectAction::Move {
+            at: (120.0, 220.0),
+            flags: 0,
+        },
+        DirectAction::Drag {
+            from: (10.0, 10.0),
+            to: (50.0, 50.0),
+            button: Button::Left,
+            flags: 0,
+        },
+        DirectAction::Scroll {
+            at: (100.0, 200.0),
+            delta: (0.0, -3.0),
+            flags: 0,
+        },
+        DirectAction::Type { text: "ok".into() },
+        DirectAction::Key {
+            chords: vec![chord],
+            label: "return".into(),
+        },
+        DirectAction::HoldKey {
+            chord,
+            duration_ms: 100,
+            label: "return".into(),
+        },
+        DirectAction::Element {
+            token: 1,
+            window: model::WindowTarget {
+                pid: 42,
+                window_id: 99,
+            },
+            element: 3,
+            action: "press".into(),
+            value: None,
+        },
+    ];
+
+    let mut input = InputQueue::default();
+    input.register(1, &owner(1));
+    let a = input.owner(1, 1).unwrap();
+    for (i, action) in actions.into_iter().enumerate() {
+        let direct = Plan::Direct(Direct {
+            area,
+            display_name: "Built-in Retina Display".into(),
+            target_pid: None,
+            action,
+        });
+        let id = input
+            .submit(
+                a.clone(),
+                format!("direct-{i}"),
+                "Direct".into(),
+                Some(direct),
+            )
+            .unwrap();
+        assert!(input.open_by_mode(agent_screen_model::autonomy::Mode::Auto));
+        let (loan, _) = input.start_loan().expect("direct loan starts");
+        assert_eq!(loan, id);
+        input.finish_loan(id, None, true);
+        assert!(
+            input.take_ended_only_direct(),
+            "direct-only grant records ended_only_direct"
+        );
+        assert!(
+            !input.take_ended_only_direct(),
+            "ended_only_direct is consumed once"
+        );
+        settle(&mut input);
+    }
+}
+
+#[test]
+fn rebind_owner_migrates_same_session_and_retires_element_tokens() {
+    let mut input = InputQueue::default();
+    let area = model::Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 1440.0,
+        height: 900.0,
+    };
+    let mut first = owner(1);
+    first.session_key = "shared-session".into();
+    let mut second = owner(2);
+    second.session_key = "shared-session".into();
+    let foreign = owner(3);
+
+    input.register(10, &first);
+    let a = input.owner(10, 1).unwrap();
+    let element_plan = |token| {
+        Plan::Direct(Direct {
+            area,
+            display_name: "Built-in Retina Display".into(),
+            target_pid: Some(42),
+            action: DirectAction::Element {
+                token,
+                window: model::WindowTarget {
+                    pid: 42,
+                    window_id: 99,
+                },
+                element: 3,
+                action: "press".into(),
+                value: None,
+            },
+        })
+    };
+
+    // First submit holds token 77; duplicate submit with the same operation
+    // keeps the original plan and immediately retires redundant token 88.
+    let id = input
+        .submit(
+            a.clone(),
+            "press:99:3".into(),
+            "Press button".into(),
+            Some(element_plan(77)),
+        )
+        .unwrap();
+    let dup = input
+        .submit(
+            a.clone(),
+            "press:99:3".into(),
+            "Press button".into(),
+            Some(element_plan(88)),
+        )
+        .unwrap();
+    assert_eq!(dup, id);
+    assert_eq!(input.drain_retired_element_tokens(), vec![88]);
+
+    // A foreign session cannot steal ownership via rebind.
+    assert!(!input.rebind_owner(10, &foreign));
+    assert!(input.owner(10, 1).is_ok());
+
+    // Rebinding to another connection of the same session succeeds, stops the
+    // previous connection's queued plan, and retires token 77.
+    assert!(input.rebind_owner(10, &second));
+    assert!(input.owner(10, 1).is_err());
+    let b = input.owner(10, 2).expect("new connection owns display");
+    assert_eq!(input.drain_retired_element_tokens(), vec![77]);
+
+    // The new connection can submit fresh element actions, and terminal
+    // states (decline or end_display) retire their tokens immediately.
+    input
+        .submit(
+            b.clone(),
+            "press:99:4".into(),
+            "Press next".into(),
+            Some(element_plan(99)),
+        )
+        .unwrap();
+    input.decline(input.queue.approval());
+    assert_eq!(input.drain_retired_element_tokens(), vec![99]);
+
+    input
+        .submit(
+            b,
+            "press:99:5".into(),
+            "Press last".into(),
+            Some(element_plan(101)),
+        )
+        .unwrap();
+    input.end_display(10);
+    assert_eq!(input.drain_retired_element_tokens(), vec![101]);
 }

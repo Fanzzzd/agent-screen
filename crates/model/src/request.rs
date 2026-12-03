@@ -620,7 +620,7 @@ impl<H> Displays<H> {
     /// Agent Session to refuse. Empty when nothing changed.
     pub fn begin_takeover(&mut self, id: DisplayId) -> Vec<Effect> {
         match self.live_mut(id) {
-            Some(d) if !d.takeover => {
+            Some(d) if !d.takeover && d.kind.capabilities().allows_takeover => {
                 d.takeover = true;
                 d.takeover_watch.reset();
                 vec![Effect::Takeover {
@@ -1386,5 +1386,19 @@ mod tests {
         );
         d.end_takeover(7);
         assert!(d.get(7).unwrap().requests.help().is_none());
+    }
+
+    #[test]
+    fn user_display_never_starts_takeover() {
+        let mut d = Displays::default();
+        let owner = Owner {
+            session_key: "s".into(),
+            client: "Codex".into(),
+            title: "Book a flight".into(),
+            connection: 1,
+        };
+        d.add_user(42, "Main Display".into(), (1440.0, 900.0), owner, ());
+        assert!(d.begin_takeover(42).is_empty());
+        assert!(!d.get(42).unwrap().takeover);
     }
 }

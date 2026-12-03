@@ -194,6 +194,32 @@ pub fn held() -> usize {
     }
 }
 
+/// Atomically disarm the tap if no user events have been held yet.
+/// Returns `true` when the tap is now idle with zero held events, or `false`
+/// when at least one user event is held (leaving the tap armed so later
+/// events queue behind it until `finish` replays them after focus is
+/// restored).
+pub fn disarm_if_empty() -> bool {
+    let mut s = state();
+    match &*s {
+        State::Idle => {
+            if let Some(tap) = TAP.get() {
+                CGEvent::tap_enable(&tap.0, false);
+            }
+            true
+        }
+        State::Armed { held, .. } if held.is_empty() => {
+            *s = State::Idle;
+            if let Some(tap) = TAP.get() {
+                CGEvent::tap_enable(&tap.0, false);
+            }
+            log::info!("armed hold: off, nothing held");
+            true
+        }
+        State::Armed { .. } | State::Draining { .. } => false,
+    }
+}
+
 /// The pointer, front app and focused window are back: send what the hold
 /// kept, in order, and let go. `pointer` is where a held press goes out;
 /// `confirmed`, whether the user's window is key again, without which the

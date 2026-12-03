@@ -35,7 +35,7 @@ impl HelpCard {
         let count = view.items.len();
         let shown = self.display.and_then(|id| core.displays.get(id));
         let label = shown.map(|d| d.label()).unwrap_or_default();
-        let picture = shown.map(|d| {
+        let picture = shown.filter(|d| d.is_virtual()).map(|d| {
             let size = (d.width, d.height);
             let frame = self.streams.read(cx).frame(d.id);
             queue_picture(d.id, size, frame, &view, theme)
@@ -392,6 +392,70 @@ fn plan_text(plan: &Plan) -> String {
             tf!("Drag from {from} to {to}", "从 {from} 拖到 {to}")
         }
         Plan::Click(click) => click_text(click),
+        Plan::Direct(direct) => direct_text(direct),
+    }
+}
+
+fn direct_text(direct: &crate::input_queue::Direct) -> String {
+    use crate::input_queue::DirectAction;
+    use agent_screen_model::real_click::{self, Verb};
+    let screen = &direct.display_name;
+    match &direct.action {
+        DirectAction::Click { at, click, .. } => {
+            let (x, y) = real_click::display_point(*at, direct.area);
+            let verb = match click.verb() {
+                Verb::Click => t("Click", "点击"),
+                Verb::DoubleClick => t("Double-click", "双击"),
+                Verb::TripleClick => t("Triple-click", "三击"),
+                Verb::RightClick => t("Right-click", "右键点击"),
+                Verb::MiddleClick => t("Middle-click", "中键点击"),
+            };
+            tf!(
+                "{verb} at ({x}, {y}) on {screen}",
+                "在 {screen} 上{verb} ({x}, {y})"
+            )
+        }
+        DirectAction::Move { at, .. } => {
+            let (x, y) = real_click::display_point(*at, direct.area);
+            tf!(
+                "Move pointer to ({x}, {y}) on {screen}",
+                "将鼠标移至 {screen} 的 ({x}, {y})"
+            )
+        }
+        DirectAction::Drag { from, to, .. } => {
+            let (fx, fy) = real_click::display_point(*from, direct.area);
+            let (tx, ty) = real_click::display_point(*to, direct.area);
+            tf!(
+                "Drag from ({fx}, {fy}) to ({tx}, {ty}) on {screen}",
+                "在 {screen} 上从 ({fx}, {fy}) 拖到 ({tx}, {ty})"
+            )
+        }
+        DirectAction::Scroll { at, .. } => {
+            let (x, y) = real_click::display_point(*at, direct.area);
+            tf!(
+                "Scroll at ({x}, {y}) on {screen}",
+                "在 {screen} 的 ({x}, {y}) 滚动"
+            )
+        }
+        DirectAction::Type { text } => {
+            let n = text.chars().count();
+            tf!(
+                "Type {n} characters on {screen}",
+                "在 {screen} 上输入 {n} 个字符"
+            )
+        }
+        DirectAction::Key { label, .. } => {
+            tf!("Press {label} on {screen}", "在 {screen} 上按 {label}")
+        }
+        DirectAction::HoldKey { label, .. } => {
+            tf!("Hold {label} on {screen}", "在 {screen} 上长按 {label}")
+        }
+        DirectAction::Element { action, .. } => {
+            tf!(
+                "Act on element ({action}) on {screen}",
+                "在 {screen} 上操作元素（{action}）"
+            )
+        }
     }
 }
 
@@ -484,6 +548,11 @@ fn kind(plan: Option<&Plan>) -> Kind {
     match plan {
         Some(Plan::Click(_)) => Kind::Clicks,
         Some(Plan::MenuItem(_)) => Kind::Menus,
+        Some(Plan::Direct(d)) => match d.action {
+            crate::input_queue::DirectAction::Click { .. } => Kind::Clicks,
+            crate::input_queue::DirectAction::Drag { .. } => Kind::Drags,
+            _ => Kind::Mixed,
+        },
         _ => Kind::Drags,
     }
 }
@@ -518,6 +587,10 @@ fn one_reason(item: &Item) -> String {
         Some(Plan::MenuItem(_)) => tf!(
             "{text}. Chosen in the background, it acts as a shortcut.",
             "{text}，在后台选择只会被当作快捷键。"
+        ),
+        Some(Plan::Direct(_)) => tf!(
+            "{text}. Acts directly on your screen.",
+            "{text}，将直接操作你的屏幕。"
         ),
         None => text.clone(),
     }

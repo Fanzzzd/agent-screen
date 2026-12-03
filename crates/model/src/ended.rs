@@ -15,16 +15,18 @@
 
 use std::collections::VecDeque;
 
-use crate::model::{DisplayId, EndReason};
+use crate::model::{DisplayId, DisplayKind, EndReason};
 
 /// How many ends [`Endings`] remembers. An agent names a display it lost
 /// within minutes; older ids read "does not exist".
 pub const KEEP: usize = 64;
 
-/// One display's end: why, and which Agent Session it belonged to.
+/// One display's end: why, what kind of display it was, and which Agent
+/// Session it belonged to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ending {
     pub id: DisplayId,
+    pub kind: DisplayKind,
     pub reason: EndReason,
     /// The owner's session key; `None` for a display the user made.
     pub session_key: Option<String>,
@@ -45,13 +47,20 @@ impl Endings {
 
     /// Display `id` ended. A later end of the same id replaces the earlier
     /// one; past [`KEEP`] the oldest goes.
-    pub fn record(&mut self, id: DisplayId, reason: EndReason, session_key: Option<String>) {
+    pub fn record(
+        &mut self,
+        id: DisplayId,
+        kind: DisplayKind,
+        reason: EndReason,
+        session_key: Option<String>,
+    ) {
         self.forget(id);
         if self.list.len() >= KEEP {
             self.list.pop_front();
         }
         self.list.push_back(Ending {
             id,
+            kind,
             reason,
             session_key,
         });
@@ -101,33 +110,57 @@ impl EndReason {
 /// What an agent is told when it names display `id`, which ended for
 /// `reason`. `own` is whether the asking session is the one the display
 /// belonged to; a session that can't say which it is gets `false`.
-pub fn ended_message(id: DisplayId, reason: EndReason, own: bool) -> String {
-    match (reason, own) {
-        // The user wants the agent to stop (ADR 0004), whoever asks.
-        (EndReason::ClosedByUser, _) => format!(
-            "the user closed display {id}, so stop working on screen; ask the user before you call create_display again"
-        ),
-        (EndReason::Finished, true) => format!(
-            "display {id} has ended: this session ended it with end_display. Call create_display for a new one"
-        ),
-        (EndReason::Finished, false) => format!(
-            "display {id} has ended: the session that made it ended it with end_display. Call create_display for a display of your own"
-        ),
-        (EndReason::Disconnected, true) => format!(
-            "display {id} has ended: this session's connection to Agent Screen closed, and no call of the session came within the 2 s Disconnect Grace, so Agent Screen counted the session as gone. Call create_display for a new one; windows left on the old display wait there for the user's review"
-        ),
-        (EndReason::Disconnected, false) => format!(
-            "display {id} has ended: the connection of the session that made it closed, and no call of that session came within the 2 s Disconnect Grace. If your client restarted its MCP server (AgentScreen mcp), that was your own earlier session: a client that sends no session ID starts a new session with each server process. Call create_display for a new display; windows left on the old one wait there for the user's review"
-        ),
+pub fn ended_message(id: DisplayId, kind: DisplayKind, reason: EndReason, own: bool) -> String {
+    match kind {
+        DisplayKind::Virtual => match (reason, own) {
+            // The user wants the agent to stop (ADR 0004), whoever asks.
+            (EndReason::ClosedByUser, _) => format!(
+                "the user closed display {id}, so stop working on screen; ask the user before you call create_display again"
+            ),
+            (EndReason::Finished, true) => format!(
+                "display {id} has ended: this session ended it with end_display. Call create_display for a new one"
+            ),
+            (EndReason::Finished, false) => format!(
+                "display {id} has ended: the session that made it ended it with end_display. Call create_display for a display of your own"
+            ),
+            (EndReason::Disconnected, true) => format!(
+                "display {id} has ended: this session's connection to Agent Screen closed, and no call of the session came within the 2 s Disconnect Grace, so Agent Screen counted the session as gone. Call create_display for a new one; windows left on the old display wait there for the user's review"
+            ),
+            (EndReason::Disconnected, false) => format!(
+                "display {id} has ended: the connection of the session that made it closed, and no call of that session came within the 2 s Disconnect Grace. If your client restarted its MCP server (AgentScreen mcp), that was your own earlier session: a client that sends no session ID starts a new session with each server process. Call create_display for a new display; windows left on the old one wait there for the user's review"
+            ),
+        },
+        DisplayKind::User => match (reason, own) {
+            (EndReason::ClosedByUser, _) => format!(
+                "the user detached screen {id}, so stop working on the user's screen; ask the user before you call use_display again"
+            ),
+            (EndReason::Finished, true) => format!(
+                "screen {id} has ended: this session detached it with end_display. No window was closed or moved. Call use_display to attach again"
+            ),
+            (EndReason::Finished, false) => format!(
+                "screen {id} has ended: the session that attached to it called end_display. Call use_display to attach if you need it"
+            ),
+            (EndReason::Disconnected, true) => format!(
+                "screen {id} has ended: this session's connection to Agent Screen closed, and no call of the session came within the 2 s Disconnect Grace, so Agent Screen detached from the user's screen. No window was closed or moved. Call use_display to attach again"
+            ),
+            (EndReason::Disconnected, false) => format!(
+                "screen {id} has ended: the connection of the session that attached to it closed, and no call of that session came within the 2 s Disconnect Grace, so Agent Screen detached from the user's screen. No window was closed or moved. If your client restarted its MCP server (AgentScreen mcp), that was your own earlier session: a client that sends no session ID starts a new session with each server process. Call use_display to attach again"
+            ),
+        },
     }
 }
 
 /// What a call naming display `id` gets when the display ended because the
 /// Agent Screen app quit, and has restarted since.
-pub fn app_quit_message(id: i64) -> String {
-    format!(
-        "display {id} ended when the Agent Screen app quit; it has restarted. macOS moved the display's windows to the user's screen. Call create_display, then list_windows with strays: true and place_window to bring back windows of apps you launched there."
-    )
+pub fn app_quit_message(id: i64, kind: DisplayKind) -> String {
+    match kind {
+        DisplayKind::Virtual => format!(
+            "display {id} ended when the Agent Screen app quit; it has restarted. macOS moved the display's windows to the user's screen. Call create_display, then list_windows with strays: true and place_window to bring back windows of apps you launched there."
+        ),
+        DisplayKind::User => format!(
+            "screen {id} detached when the Agent Screen app quit; it has restarted. No window on the user's screen was closed or moved. Call use_display to attach again."
+        ),
+    }
 }
 
 /// A session key as logs and diagnostics show it: its kind and a short
@@ -175,7 +208,12 @@ mod tests {
     fn every_reason_and_asker_gets_its_own_text() {
         let texts: Vec<String> = ALL
             .iter()
-            .flat_map(|&r| [ended_message(7, r, true), ended_message(7, r, false)])
+            .flat_map(|&r| {
+                [
+                    ended_message(7, DisplayKind::Virtual, r, true),
+                    ended_message(7, DisplayKind::Virtual, r, false),
+                ]
+            })
             .collect();
         // Closed by the user reads the same to anyone; the rest differ.
         let mut distinct = texts.clone();
@@ -191,23 +229,40 @@ mod tests {
     }
 
     #[test]
+    fn user_display_ended_messages_name_use_display_and_never_review() {
+        for &r in &ALL {
+            for own in [true, false] {
+                let text = ended_message(1, DisplayKind::User, r, own);
+                assert!(text.contains("screen 1"), "{text}");
+                assert!(text.contains("use_display"), "{text}");
+                assert!(!text.contains("create_display"), "{text}");
+                assert!(!text.contains("review"), "{text}");
+            }
+        }
+        let quit = app_quit_message(1, DisplayKind::User);
+        assert!(quit.contains("use_display"));
+        assert!(!quit.contains("strays"));
+        assert!(!quit.contains("create_display"));
+    }
+
+    #[test]
     fn end_display_names_who_ended_it() {
         assert_eq!(
-            ended_message(7, EndReason::Finished, true),
+            ended_message(7, DisplayKind::Virtual, EndReason::Finished, true),
             "display 7 has ended: this session ended it with end_display. Call create_display for a new one"
         );
-        let other = ended_message(7, EndReason::Finished, false);
+        let other = ended_message(7, DisplayKind::Virtual, EndReason::Finished, false);
         assert!(other.contains("the session that made it ended it with end_display"));
         assert!(other.contains("a display of your own"));
     }
 
     #[test]
     fn a_disconnect_names_the_grace_and_a_restarted_server() {
-        let own = ended_message(7, EndReason::Disconnected, true);
+        let own = ended_message(7, DisplayKind::Virtual, EndReason::Disconnected, true);
         assert!(own.starts_with("display 7 has ended: this session's connection"));
         assert!(own.contains("2 s Disconnect Grace"));
         assert!(own.contains("wait there for the user's review"));
-        let other = ended_message(7, EndReason::Disconnected, false);
+        let other = ended_message(7, DisplayKind::Virtual, EndReason::Disconnected, false);
         assert!(other.contains("If your client restarted its MCP server"));
         assert!(other.contains("sends no session ID"));
         assert!(other.contains("Call create_display for a new display"));
@@ -217,7 +272,7 @@ mod tests {
     fn closed_by_the_user_tells_any_asker_to_stop() {
         for own in [true, false] {
             assert_eq!(
-                ended_message(3, EndReason::ClosedByUser, own),
+                ended_message(3, DisplayKind::Virtual, EndReason::ClosedByUser, own),
                 "the user closed display 3, so stop working on screen; ask the user before you call create_display again"
             );
         }
@@ -225,7 +280,7 @@ mod tests {
 
     #[test]
     fn an_app_quit_says_it_restarted_and_how_to_get_windows_back() {
-        let text = app_quit_message(9);
+        let text = app_quit_message(9, DisplayKind::Virtual);
         assert!(text.starts_with("display 9 ended when the Agent Screen app quit"));
         assert!(text.contains("list_windows with strays: true"));
     }
@@ -278,13 +333,25 @@ mod tests {
     #[test]
     fn endings_keep_the_reason_and_key_one_per_id() {
         let mut e = Endings::new();
-        e.record(7, EndReason::Finished, Some("pipe:a".into()));
-        e.record(8, EndReason::Disconnected, None);
-        e.record(7, EndReason::ClosedByUser, Some("pipe:b".into()));
+        e.record(
+            7,
+            DisplayKind::Virtual,
+            EndReason::Finished,
+            Some("pipe:a".into()),
+        );
+        e.record(8, DisplayKind::User, EndReason::Disconnected, None);
+        e.record(
+            7,
+            DisplayKind::Virtual,
+            EndReason::ClosedByUser,
+            Some("pipe:b".into()),
+        );
         assert_eq!(e.len(), 2);
         let seven = e.get(7).unwrap();
+        assert_eq!(seven.kind, DisplayKind::Virtual);
         assert_eq!(seven.reason, EndReason::ClosedByUser);
         assert_eq!(seven.session_key.as_deref(), Some("pipe:b"));
+        assert_eq!(e.get(8).unwrap().kind, DisplayKind::User);
         let newest: Vec<_> = e.latest(5).map(|x| x.id).collect();
         assert_eq!(newest, [7, 8]);
         e.forget(7);
@@ -296,7 +363,7 @@ mod tests {
     fn endings_stay_bounded_and_drop_the_oldest() {
         let mut e = Endings::new();
         for id in 0..(KEEP as u32 + 10) {
-            e.record(id, EndReason::Finished, None);
+            e.record(id, DisplayKind::Virtual, EndReason::Finished, None);
         }
         assert_eq!(e.len(), KEEP);
         assert!(e.get(9).is_none());

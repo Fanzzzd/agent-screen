@@ -59,11 +59,13 @@ pub enum Action {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Note {
     /// The agent asks for help, with its reason. `answers`: its agent
-    /// understands Continue and Reply.
+    /// understands Continue and Reply. `takeover`: the display supports
+    /// Viewer Takeover (false for physical User Displays).
     Help {
         reason: String,
         request: u64,
         answers: bool,
+        takeover: bool,
     },
     /// An operation is waiting for approval in the shared input queue.
     Input(String),
@@ -215,6 +217,8 @@ const REPLY: &str = "reply";
 const HELP_CATEGORY: &str = "help";
 /// Take Over, Continue and Reply.
 const ANSWERS_CATEGORY: &str = "help-answers";
+/// Continue and Reply only, for physical User Displays (no Take Over).
+const USER_ANSWERS_CATEGORY: &str = "help-user-answers";
 /// The user info key of a Help Request notification's request id.
 const REQUEST_KEY: &str = "request";
 
@@ -239,6 +243,7 @@ pub fn install() {
         &NSString::from_str(t("Send", "发送")),
         &NSString::from_str(t("Tell the agent what to do", "告诉它怎么做")),
     );
+    let reply_action: Retained<UNNotificationAction> = Retained::into_super(reply);
     let help = UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
         &NSString::from_str(HELP_CATEGORY),
         &NSArray::from_retained_slice(std::slice::from_ref(&take_over)),
@@ -247,11 +252,18 @@ pub fn install() {
     );
     let answers = UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
         &NSString::from_str(ANSWERS_CATEGORY),
-        &NSArray::from_retained_slice(&[take_over, go_on, Retained::into_super(reply)]),
+        &NSArray::from_retained_slice(&[take_over, go_on.clone(), reply_action.clone()]),
         &NSArray::new(),
         UNNotificationCategoryOptions::empty(),
     );
-    center().setNotificationCategories(&NSSet::from_retained_slice(&[help, answers]));
+    let user_answers =
+        UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
+            &NSString::from_str(USER_ANSWERS_CATEGORY),
+            &NSArray::from_retained_slice(&[go_on, reply_action]),
+            &NSArray::new(),
+            UNNotificationCategoryOptions::empty(),
+        );
+    center().setNotificationCategories(&NSSet::from_retained_slice(&[help, answers, user_answers]));
     DELEGATE.with(|d| *d.borrow_mut() = Some(delegate));
 }
 
@@ -312,7 +324,18 @@ pub fn update(display: u32, agent: &str, task: &str, note: Option<Note>) {
     // answers the new request (`answering`).
     let same_actions = matches!(
         (&before, &note),
-        (Some(Note::Help { answers: old, .. }), Note::Help { answers, .. }) if old == answers
+        (
+            Some(Note::Help {
+                answers: old_a,
+                takeover: old_t,
+                ..
+            }),
+            Note::Help {
+                answers,
+                takeover,
+                ..
+            }
+        ) if old_a == answers && old_t == takeover
     );
     if same_words && same_actions {
         return;
@@ -433,17 +456,24 @@ pub fn update(display: u32, agent: &str, task: &str, note: Option<Note>) {
         content.setSound(Some(&UNNotificationSound::defaultSound()));
     }
     if let Note::Help {
-        request, answers, ..
+        request,
+        answers,
+        takeover,
+        ..
     } = &note
     {
         if !same_words {
             content.setSound(Some(&UNNotificationSound::defaultSound()));
         }
-        content.setCategoryIdentifier(&NSString::from_str(if *answers {
-            ANSWERS_CATEGORY
-        } else {
-            HELP_CATEGORY
-        }));
+        let category = match (*takeover, *answers) {
+            (true, true) => Some(ANSWERS_CATEGORY),
+            (true, false) => Some(HELP_CATEGORY),
+            (false, true) => Some(USER_ANSWERS_CATEGORY),
+            (false, false) => None,
+        };
+        if let Some(category) = category {
+            content.setCategoryIdentifier(&NSString::from_str(category));
+        }
         SHOWN.with(|s| s.borrow_mut().insert(id.clone(), *request));
         let key = NSString::from_str(REQUEST_KEY);
         let value = NSNumber::new_u64(*request);

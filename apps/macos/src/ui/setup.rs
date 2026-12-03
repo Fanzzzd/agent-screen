@@ -92,6 +92,10 @@ pub struct Setup {
     pub yolo_ended: Option<YoloEnd>,
     pub yolo_confirm: bool,
     pub glow_caption: bool,
+    /// Whether agents may attach to physical displays (ADR 0032).
+    pub user_displays: bool,
+    /// Whether Agent Screen skips its own app/prompt/secure-input blocks (ADR 0032).
+    pub unrestricted: bool,
     icon: Arc<gpui::Image>,
 }
 
@@ -262,6 +266,8 @@ impl Setup {
             yolo_ended: None,
             yolo_confirm: false,
             glow_caption: false,
+            user_displays: crate::autonomy::user_displays(),
+            unrestricted: crate::autonomy::unrestricted(),
             icon,
         }
     }
@@ -395,7 +401,11 @@ impl Render for Setup {
             ))
             .child(section(
                 t("Autonomy", "自主模式"),
-                vec![self.autonomy_row(&theme).into_any_element()],
+                vec![
+                    self.autonomy_row(&theme).into_any_element(),
+                    self.user_displays_row(&theme).into_any_element(),
+                    self.unrestricted_row(&theme).into_any_element(),
+                ],
                 &theme,
             ))
             .child(section(
@@ -1659,6 +1669,99 @@ impl Setup {
                 theme,
             )
             .into_any_element(),
+        )
+    }
+
+    /// Whether agents may view and operate the user's physical displays (ADR 0032).
+    fn user_displays_row(&self, theme: &Theme) -> impl IntoElement {
+        let on = self.user_displays;
+        let shell = self.shell.clone();
+        let detail = if on {
+            t(
+                "Agents can use your main and external displays via use_display under Autonomy Mode",
+                "Agent 可在自主模式约束下通过 use_display 使用你的主屏与副屏",
+            )
+        } else {
+            t(
+                "Off. Agents only operate on private virtual Agent Displays",
+                "已关闭。Agent 仅使用独立的虚拟 Agent 显示器",
+            )
+        };
+        let action = key_button(
+            "setup-user-displays",
+            if on {
+                t("Turn Off", "关闭")
+            } else {
+                t("Turn On", "开启")
+            }
+            .into(),
+            None,
+            theme,
+            move |cx| {
+                tell(&shell, cx, move |shell, cx| {
+                    shell.choose_user_displays(!on, crate::autonomy::Source::Settings, cx)
+                })
+            },
+        )
+        .into_any_element();
+        item(
+            badge(
+                "icons/display.svg",
+                if on { theme.accent } else { theme.secondary },
+                on,
+            ),
+            t("Allow agents on your screens", "允许 agent 使用你的屏幕").into(),
+            detail.into(),
+            None,
+            action,
+            theme,
+        )
+    }
+
+    /// Whether Agent Screen bypasses its own blocks on Protected Apps, system
+    /// prompts, secure input, and Kept Windows (ADR 0032).
+    fn unrestricted_row(&self, theme: &Theme) -> impl IntoElement {
+        let on = self.unrestricted;
+        let shell = self.shell.clone();
+        let detail = if on {
+            t(
+                "Agent Screen does not block protected apps, system prompts, secure input or kept windows. macOS itself may still block some privacy dialogs",
+                "Agent Screen 不拦截受保护 app、系统弹窗、安全输入与保留窗口；macOS 系统自身仍可能限制部分隐私权限弹窗",
+            )
+        } else {
+            t(
+                "Off. Protected apps, system prompts and secure input still pause or ask",
+                "已关闭。受保护 app、系统弹窗与安全输入仍会暂停或询问",
+            )
+        };
+        let action = key_button(
+            "setup-unrestricted",
+            if on {
+                t("Turn Off", "关闭")
+            } else {
+                t("Turn On", "开启")
+            }
+            .into(),
+            None,
+            theme,
+            move |cx| {
+                tell(&shell, cx, move |shell, cx| {
+                    shell.choose_unrestricted(!on, crate::autonomy::Source::Settings, cx)
+                })
+            },
+        )
+        .into_any_element();
+        item(
+            badge(
+                "icons/alert.svg",
+                if on { theme.orange } else { theme.secondary },
+                on,
+            ),
+            t("No restrictions", "不拦截任何弹窗与 app").into(),
+            detail.into(),
+            None,
+            action,
+            theme,
         )
     }
 

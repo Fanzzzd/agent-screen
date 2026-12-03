@@ -111,6 +111,11 @@ pub struct Setting {
     pub yolo_ended: Option<YoloEnd>,
     /// The bundle ids the user added to the Protected Apps.
     pub protected: BTreeSet<String>,
+    /// Whether agents may attach to the user's physical screens (`use_display`).
+    pub user_displays: bool,
+    /// Disable Agent Screen's blocks on Protected Apps, System Prompts,
+    /// Secure Input and Kept Windows.
+    pub unrestricted: bool,
 }
 
 impl Setting {
@@ -140,6 +145,14 @@ impl Setting {
                 self.yolo_ended = None;
             }
         }
+    }
+
+    pub fn set_user_displays(&mut self, on: bool) {
+        self.user_displays = on;
+    }
+
+    pub fn set_unrestricted(&mut self, on: bool) {
+        self.unrestricted = on;
     }
 
     /// Stop: the chord, the Input Bar's Stop or the menu's. Always Ask.
@@ -175,6 +188,8 @@ impl Setting {
             "mode": self.base.mode().as_str(),
             "protected": self.protected.iter().collect::<Vec<_>>(),
             "yoloEnded": ended.map(YoloEnd::as_str),
+            "allowUserDisplays": self.user_displays,
+            "unrestricted": self.unrestricted,
         })
     }
 
@@ -201,16 +216,44 @@ impl Setting {
         let Some(protected) = protected else {
             return Setting::default();
         };
+        let user_displays = match (value.get("allowUserDisplays"), value.get("userDisplays")) {
+            (Some(Value::Bool(v)), None | Some(Value::Bool(_))) => Some(*v),
+            (None, Some(Value::Bool(v))) => Some(*v),
+            (None, None) => Some(false),
+            _ => None,
+        };
+        let unrestricted = match value.get("unrestricted") {
+            None => Some(false),
+            Some(Value::Bool(v)) => Some(*v),
+            Some(_) => None,
+        };
+        let (Some(user_displays), Some(unrestricted)) = (user_displays, unrestricted) else {
+            return Setting::default();
+        };
+        let Some(mode_str) = value.get("mode").and_then(Value::as_str) else {
+            return Setting::default();
+        };
+        if !matches!(mode_str, "ask" | "auto" | "yolo") {
+            return Setting::default();
+        }
         let yolo_ended = match value.get("yoloEnded") {
             None => None,
             Some(Value::Null) => Some(None),
-            Some(Value::String(end)) => YoloEnd::parse(end).map(Some),
-            Some(_) => None,
+            Some(Value::String(end)) => match YoloEnd::parse(end) {
+                Some(parsed) => Some(Some(parsed)),
+                None => return Setting::default(),
+            },
+            Some(_) => return Setting::default(),
         };
         let whole = value.get("protected").is_some() && yolo_ended.is_some();
-        let base = match value.get("mode").and_then(Value::as_str) {
-            Some("auto") if whole => Base::Auto,
+        let base = match mode_str {
+            "auto" if whole => Base::Auto,
             _ => Base::Ask,
+        };
+        let (user_displays, unrestricted) = if matches!(mode_str, "ask" | "auto") && whole {
+            (user_displays, unrestricted)
+        } else {
+            (false, false)
         };
         let yolo_ended = yolo_ended.flatten();
         Setting {
@@ -218,6 +261,8 @@ impl Setting {
             yolo: false,
             yolo_ended,
             protected,
+            user_displays,
+            unrestricted,
         }
     }
 }
@@ -487,7 +532,7 @@ pub fn decide(mode: Mode, crossing: Crossing, subject: Subject, hands_now: &Hand
         in_use,
         pressed,
     } = subject;
-    if mode == Mode::Ask || protected || kept {
+    if mode == Mode::Ask || (!hands_now.unrestricted && (protected || kept)) {
         return Decision::AskPath;
     }
     // No mode moves a window while the screen is locked: In Use reads
@@ -554,6 +599,23 @@ pub fn grant_close(saved_front: Option<i32>, restore: bool) -> GrantClose {
         (Some(_), true) => GrantClose::Restore,
         (Some(_), false) => GrantClose::Verify,
     }
+}
+
+/// How an Input Grant closes when direct User Display loans may have run.
+/// When every loan in the grant was direct (`only_direct`), the user did not
+/// touch the screen to cancel (`!touched`), and the armed hold captured no
+/// user keystrokes (`!has_held_keys`), leave the pointer and front app where
+/// the direct action left them instead of yanking them back; when held keys
+/// exist, always restore the saved front so those keys are replayed safely.
+pub fn grant_close_for_grant(
+    saved_front: Option<i32>,
+    restore: bool,
+    only_direct: bool,
+    touched: bool,
+    has_held_keys: bool,
+) -> GrantClose {
+    let should_restore = restore && !(only_direct && !touched && !has_held_keys);
+    grant_close(saved_front, should_restore)
 }
 
 /// `kVK_ANSI_Period`.
@@ -1300,6 +1362,117 @@ mod tests {
         assert_eq!(
             Blocker::Observer.retry_ms(),
             crate::user_activity::WAITING_SAMPLE_MS
+        );
+    }
+
+    #[test]
+    fn user_displays_and_unrestricted_persist_and_fail_closed() {
+        let mut s = Setting::default();
+        s.choose(Mode::Auto);
+        s.set_user_displays(true);
+        s.set_unrestricted(true);
+        let json = s.to_json();
+        assert_eq!(json.get("allowUserDisplays"), Some(&json!(true)));
+        assert!(json.get("userDisplays").is_none());
+        let loaded = Setting::from_json(&json.to_string());
+        assert_eq!(loaded.mode(), Mode::Auto);
+        assert!(loaded.user_displays);
+        assert!(loaded.unrestricted);
+        // Legacy key `userDisplays` is still read.
+        let legacy_key = Setting::from_json(
+            r#"{"mode":"auto","protected":[],"yoloEnded":null,"userDisplays":true}"#,
+        );
+        assert!(legacy_key.user_displays);
+        // Legacy files without the new fields load with both false.
+        let legacy = Setting::from_json(r#"{"mode":"auto","protected":[],"yoloEnded":null}"#);
+        assert_eq!(legacy.mode(), Mode::Auto);
+        assert!(!legacy.user_displays);
+        assert!(!legacy.unrestricted);
+        // Malformed boolean, unknown mode, or malformed yoloEnded fails closed across all fields.
+        for bad in [
+            r#"{"mode":"auto","protected":[],"yoloEnded":null,"allowUserDisplays":"yes"}"#,
+            r#"{"mode":"auto","protected":[],"yoloEnded":null,"userDisplays":"yes"}"#,
+            r#"{"mode":"auto","protected":[],"yoloEnded":null,"unrestricted":1}"#,
+            r#"{"mode":"turbo","protected":[],"yoloEnded":null,"allowUserDisplays":true,"unrestricted":true}"#,
+            r#"{"mode":"auto","protected":[],"yoloEnded":"later","allowUserDisplays":true,"unrestricted":true}"#,
+            r#"{"mode":"auto","protected":[],"yoloEnded":123,"allowUserDisplays":true,"unrestricted":true}"#,
+        ] {
+            let loaded = Setting::from_json(bad);
+            assert_eq!(loaded, Setting::default(), "{bad}");
+        }
+        // Incomplete/yolo records also clear user_displays and unrestricted.
+        let yolo_file = Setting::from_json(
+            r#"{"mode":"yolo","protected":[],"yoloEnded":null,"allowUserDisplays":true,"unrestricted":true}"#,
+        );
+        assert_eq!(yolo_file.mode(), Mode::Ask);
+        assert!(!yolo_file.user_displays);
+        assert!(!yolo_file.unrestricted);
+    }
+
+    #[test]
+    fn grant_close_for_grant_skips_restore_when_only_direct_untouched_and_no_held_keys() {
+        assert_eq!(
+            grant_close_for_grant(Some(7), true, true, false, false),
+            GrantClose::Verify
+        );
+        assert_eq!(
+            grant_close_for_grant(Some(7), true, true, true, false),
+            GrantClose::Restore
+        );
+        // YOLO held keys must trigger Restore even if `touched` is false.
+        assert_eq!(
+            grant_close_for_grant(Some(7), true, true, false, true),
+            GrantClose::Restore
+        );
+        assert_eq!(
+            grant_close_for_grant(Some(7), true, false, false, false),
+            GrantClose::Restore
+        );
+        assert_eq!(
+            grant_close_for_grant(None, true, true, false, false),
+            GrantClose::Drop
+        );
+    }
+
+    #[test]
+    fn unrestricted_bypasses_protected_kept_secure_input_and_system_prompt_but_not_ask_or_lock() {
+        let mut h = hands_of(Sample {
+            secure_input: true,
+            system_prompt: true,
+            ..sample(60_000)
+        });
+        h.unrestricted = true;
+        let guarded = Subject {
+            protected: true,
+            kept: true,
+            ..Subject::default()
+        };
+        assert_eq!(
+            decide(Mode::Auto, Crossing::RealInput, guarded, &h),
+            Decision::Go
+        );
+        assert_eq!(
+            decide(Mode::Yolo, Crossing::RealInput, guarded, &h),
+            Decision::Go
+        );
+        assert_eq!(
+            decide(Mode::Auto, Crossing::UserWindow, guarded, &h),
+            Decision::Go
+        );
+        // Ask mode still asks.
+        assert_eq!(
+            decide(Mode::Ask, Crossing::RealInput, guarded, &h),
+            Decision::AskPath
+        );
+        // Locked screen still waits.
+        let mut locked = hands_of(Sample {
+            locked: true,
+            ..sample(60_000)
+        });
+        locked.unrestricted = true;
+        assert_eq!(
+            decide(Mode::Yolo, Crossing::RealInput, free(), &locked),
+            Decision::WaitHands(Busy::Locked)
         );
     }
 }

@@ -11,12 +11,17 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Instant;
 
 /// The mode now, for threads that can't read `Core`: the event taps, the
 /// monitor, diagnostics.
 static MODE: AtomicU8 = AtomicU8::new(0);
+/// Whether agents may attach to the user's physical screens (`use_display`).
+static USER_DISPLAYS: AtomicBool = AtomicBool::new(false);
+/// Whether Agent Screen's blocks on Protected Apps, System Prompts, Secure
+/// Input and Kept Windows are disabled.
+static UNRESTRICTED: AtomicBool = AtomicBool::new(false);
 
 /// What `get_diagnostics` reports, off the main thread.
 static SNAPSHOT: Mutex<Option<Snapshot>> = Mutex::new(None);
@@ -34,6 +39,8 @@ struct Snapshot {
     mode: Mode,
     stored: Mode,
     yolo_ended: Option<YoloEnd>,
+    user_displays: bool,
+    unrestricted: bool,
     since: Instant,
 }
 
@@ -75,6 +82,16 @@ pub fn mode() -> Mode {
     }
 }
 
+/// Whether agents may attach to the user's physical screens, from any thread.
+pub fn user_displays() -> bool {
+    USER_DISPLAYS.load(Ordering::Acquire)
+}
+
+/// Whether Agent Screen's safety blocks are disabled, from any thread.
+pub fn unrestricted() -> bool {
+    UNRESTRICTED.load(Ordering::Acquire)
+}
+
 /// `get_diagnostics`' `autonomy`: the mode, the stored one, why YOLO last
 /// ended, and how long since the last change.
 pub fn diagnostics() -> Value {
@@ -84,9 +101,18 @@ pub fn diagnostics() -> Value {
             "mode": s.mode.as_str(),
             "stored": s.stored.as_str(),
             "yoloEnded": s.yolo_ended.map(YoloEnd::as_str),
+            "allowUserDisplays": s.user_displays,
+            "unrestricted": s.unrestricted,
             "sinceS": s.since.elapsed().as_secs(),
         }),
-        None => json!({ "mode": "ask", "stored": "ask", "yoloEnded": null, "sinceS": null }),
+        None => json!({
+            "mode": "ask",
+            "stored": "ask",
+            "yoloEnded": null,
+            "allowUserDisplays": false,
+            "unrestricted": false,
+            "sinceS": null,
+        }),
     }
 }
 
@@ -143,11 +169,18 @@ pub fn clients() -> BTreeSet<String> {
         .collect()
 }
 
-/// Whether the app of process `pid` is a Protected App now. Any thread.
-pub fn protected_pid(pid: i32) -> bool {
+/// Whether the app of process `pid` is on the Protected Apps list, ignoring
+/// the `unrestricted` override. Any thread.
+pub fn is_protected_pid_raw(pid: i32) -> bool {
     let bundle = crate::mac::app::bundle_id(pid);
     let added = ADDED.lock().unwrap_or_else(|e| e.into_inner()).clone();
     autonomy::protected(bundle.as_deref(), &clients(), &added)
+}
+
+/// Whether the app of process `pid` is a Protected App now (false when
+/// `unrestricted` is enabled). Any thread.
+pub fn protected_pid(pid: i32) -> bool {
+    !unrestricted() && is_protected_pid_raw(pid)
 }
 
 /// The activity monitor runs while the mode is Auto, and only then.
@@ -254,6 +287,8 @@ impl Autonomy {
 
     fn publish(&self) {
         MODE.store(encode(self.mode()), Ordering::Release);
+        USER_DISPLAYS.store(self.setting.user_displays, Ordering::Release);
+        UNRESTRICTED.store(self.setting.unrestricted, Ordering::Release);
         ADDED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -262,6 +297,8 @@ impl Autonomy {
             mode: self.mode(),
             stored: self.setting.base.mode(),
             yolo_ended: self.setting.yolo_ended,
+            user_displays: self.setting.user_displays,
+            unrestricted: self.setting.unrestricted,
             since: self.since,
         });
     }
@@ -320,8 +357,50 @@ impl Autonomy {
         true
     }
 
+    /// The user toggled whether agents may attach to physical screens.
+    pub fn set_user_displays(&mut self, on: bool, source: Source) -> bool {
+        if self.setting.user_displays == on {
+            return false;
+        }
+        self.setting.set_user_displays(on);
+        self.since = Instant::now();
+        save(&self.setting);
+        self.publish();
+        let line = format!(
+            "autonomy: allowUserDisplays -> {} ({})",
+            if on { "on" } else { "off" },
+            source.as_str()
+        );
+        log::info!("{line}");
+        crate::lifecycle::line(&line);
+        true
+    }
+
+    /// The user toggled unrestricted mode (no blocks on Protected Apps,
+    /// System Prompts, Secure Input or Kept Windows).
+    pub fn set_unrestricted(&mut self, on: bool, source: Source) -> bool {
+        if self.setting.unrestricted == on {
+            return false;
+        }
+        self.setting.set_unrestricted(on);
+        self.since = Instant::now();
+        save(&self.setting);
+        self.publish();
+        let line = format!(
+            "autonomy: unrestricted -> {} ({})",
+            if on { "on" } else { "off" },
+            source.as_str()
+        );
+        log::info!("{line}");
+        crate::lifecycle::line(&line);
+        true
+    }
+
     /// Whether the app `bundle` is a Protected App now.
     pub fn protected(&self, bundle: Option<&str>) -> bool {
+        if self.setting.unrestricted {
+            return false;
+        }
         autonomy::protected(bundle, &clients(), &self.setting.protected)
     }
 
@@ -358,6 +437,8 @@ impl Autonomy {
             "mode": self.mode().as_str(),
             "stored": self.setting.base.mode().as_str(),
             "yoloEnded": self.setting.yolo_ended.map(YoloEnd::as_str),
+            "allowUserDisplays": self.setting.user_displays,
+            "unrestricted": self.setting.unrestricted,
             "sinceS": self.since.elapsed().as_secs(),
         })
     }

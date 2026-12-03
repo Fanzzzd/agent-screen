@@ -147,6 +147,24 @@ pub fn set_attribute(element: &AXUIElement, name: &str, value: &CFType) -> bool 
     set_attribute_answer(element, name, value) == AXError::Success
 }
 
+/// Acquire the process input gate, re-check `allowed`, and set the attribute
+/// only if `allowed` still returns `true`. Returns `None` when aborted by
+/// `allowed` without touching Accessibility.
+pub fn set_attribute_if(
+    element: &AXUIElement,
+    name: &str,
+    value: &CFType,
+    allowed: impl FnOnce() -> bool,
+) -> Option<bool> {
+    let gate = input_gate(element);
+    let _input = gate.read().unwrap_or_else(|e| e.into_inner());
+    if !allowed() {
+        return None;
+    }
+    let name = CFString::from_str(name);
+    Some(unsafe { element.set_attribute_value(&name, value) } == AXError::Success)
+}
+
 /// Set an attribute and return the app's answer.
 fn set_attribute_answer(element: &AXUIElement, name: &str, value: &CFType) -> AXError {
     let gate = input_gate(element);
@@ -162,12 +180,53 @@ pub fn perform(element: &AXUIElement, action: &str) -> bool {
     unsafe { element.perform_action(&action) == AXError::Success }
 }
 
+/// Acquire the process input gate, re-check `allowed`, and perform `action`
+/// only if `allowed` still returns `true`. Returns `None` when aborted.
+pub fn perform_if(
+    element: &AXUIElement,
+    action: &str,
+    allowed: impl FnOnce() -> bool,
+) -> Option<bool> {
+    let gate = input_gate(element);
+    let _input = gate.read().unwrap_or_else(|e| e.into_inner());
+    if !allowed() {
+        return None;
+    }
+    let action = CFString::from_str(action);
+    Some(unsafe { element.perform_action(&action) == AXError::Success })
+}
+
 /// Perform an action, and say whether the element took it. An action that
 /// opens a modal often outlasts the messaging timeout and reports
 /// CannotComplete although it ran, so only an unsupported action counts as
 /// not taken: a fallback click then cannot press twice.
 pub fn try_action(element: &AXUIElement, action: &str) -> bool {
     !matches!(action_result(element, action), Action::NotTaken)
+}
+
+/// Acquire the process input gate, re-check `allowed`, and try `action` only
+/// if `allowed` still returns `true`. Returns `None` when aborted.
+pub fn try_action_if(
+    element: &AXUIElement,
+    action: &str,
+    allowed: impl FnOnce() -> bool,
+) -> Option<bool> {
+    let gate = input_gate(element);
+    let _input = gate.read().unwrap_or_else(|e| e.into_inner());
+    if !allowed() {
+        return None;
+    }
+    let action = CFString::from_str(action);
+    let res = match unsafe { element.perform_action(&action) } {
+        AXError::Success => Action::Done,
+        AXError::ActionUnsupported
+        | AXError::AttributeUnsupported
+        | AXError::IllegalArgument
+        | AXError::InvalidUIElement
+        | AXError::NoValue => Action::NotTaken,
+        error => Action::Unsure(error),
+    };
+    Some(!matches!(res, Action::NotTaken))
 }
 
 /// What an app answered to an action.

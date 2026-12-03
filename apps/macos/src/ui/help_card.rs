@@ -504,6 +504,7 @@ impl Render for HelpCard {
         let (open, take_over, later) = (self.shell.clone(), self.shell.clone(), self.shell.clone());
         let (go_on, give) = (self.shell.clone(), self.shell.clone());
         let card_entity = cx.entity().downgrade();
+        let caps = display.kind.capabilities();
         let answers = display.requests.help_answers();
         let request = display.requests.get(RequestKind::Help).map(|r| r.id);
         let over = reply
@@ -519,14 +520,20 @@ impl Render for HelpCard {
         .child(
             div()
                 .id("help-picture")
-                .role(Role::Button)
-                .aria_label(t("Open in Viewer", "在 Viewer 中打开"))
-                .tooltip(|_, cx| super::shell::hint(t("Open in Viewer", "在 Viewer 中打开"), cx))
-                .tooltip_show_delay(super::shell::HINT_DELAY)
                 .flex()
                 .justify_center()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, _, cx| tell(&open, cx, move |shell, cx| shell.card_open(id, cx)))
+                .when(caps.help_card_takeover, |d| {
+                    d.role(Role::Button)
+                        .aria_label(t("Open in Viewer", "在 Viewer 中打开"))
+                        .tooltip(|_, cx| {
+                            super::shell::hint(t("Open in Viewer", "在 Viewer 中打开"), cx)
+                        })
+                        .tooltip_show_delay(super::shell::HINT_DELAY)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            tell(&open, cx, move |shell, cx| shell.card_open(id, cx))
+                        })
+                })
                 .child(
                     div()
                         .relative()
@@ -538,13 +545,15 @@ impl Render for HelpCard {
                         .child(picture)
                         .child(theme::round_corners(9., theme.card))
                         .child(pointer::layer(id, display.pointer, size, theme.accent))
-                        .child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .rounded(px(9.))
-                                .hover(|s| s.border(px(2.)).border_color(theme.orange)),
-                        ),
+                        .when(caps.help_card_takeover, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .rounded(px(9.))
+                                    .hover(|s| s.border(px(2.)).border_color(theme.orange)),
+                            )
+                        }),
                 ),
         )
         .child(
@@ -560,56 +569,94 @@ impl Render for HelpCard {
                 .h(px(BUTTONS))
                 .flex()
                 .gap(px(8.))
-                .child(
-                    card_button(
-                        "help-take-over",
-                        t("Take Over", "接手操作"),
-                        Tone::Orange,
-                        &theme,
-                    )
-                    .flex_1()
-                    .on_click(move |_, _, cx| {
-                        tell(&take_over, cx, move |shell, cx| shell.open_for_help(id, cx))
-                    }),
-                )
-                .when(answers, |row| {
+                .when(caps.help_card_takeover, |row| {
+                    let go_on = go_on.clone();
+                    let later = later.clone();
                     row.child(
-                        card_button("help-continue", t("Continue", "继续"), Tone::Plain, &theme)
+                        card_button(
+                            "help-take-over",
+                            t("Take Over", "接手操作"),
+                            Tone::Orange,
+                            &theme,
+                        )
+                        .flex_1()
+                        .on_click(move |_, _, cx| {
+                            tell(&take_over, cx, move |shell, cx| shell.open_for_help(id, cx))
+                        }),
+                    )
+                    .when(answers, |row| {
+                        row.child(
+                            card_button(
+                                "help-continue",
+                                t("Continue", "继续"),
+                                Tone::Plain,
+                                &theme,
+                            )
                             .px(px(16.))
                             .on_click(move |_, _, cx| {
                                 tell(&go_on, cx, move |shell, cx| {
                                     let _ = shell.answer_help(id, request, Answer::Continue, cx);
                                 })
                             }),
-                    )
+                        )
+                    })
+                    .when(!answers, |row| {
+                        row.child(
+                            card_button("help-later", t("Later", "稍后"), Tone::Plain, &theme)
+                                .px(px(16.))
+                                .on_click(move |_, _, cx| {
+                                    tell(&later, cx, move |shell, cx| shell.card_later(id, cx))
+                                }),
+                        )
+                    })
                 })
-                .when(!answers, |row| {
+                .when(!caps.help_card_takeover, |row| {
                     let later = later.clone();
                     row.child(
-                        card_button("help-later", t("Later", "稍后"), Tone::Plain, &theme)
-                            .px(px(16.))
+                        card_button("help-continue", t("Continue", "继续"), Tone::Orange, &theme)
+                            .flex_1()
                             .on_click(move |_, _, cx| {
-                                tell(&later, cx, move |shell, cx| shell.card_later(id, cx))
+                                tell(&go_on, cx, move |shell, cx| {
+                                    let _ = shell.answer_help(id, request, Answer::Continue, cx);
+                                })
                             }),
                     )
+                    .when(!answers, |row| {
+                        row.child(
+                            card_button("help-later", t("Later", "稍后"), Tone::Plain, &theme)
+                                .px(px(16.))
+                                .on_click(move |_, _, cx| {
+                                    tell(&later, cx, move |shell, cx| shell.card_later(id, cx))
+                                }),
+                        )
+                    })
                 }),
         )
         .when(answers, |c| {
             c.child(match reply {
                 Some(field) => reply_row(field, card_entity, over, &theme),
-                None => answer_row(card_entity, give, later, id, &theme),
+                None => answer_row(
+                    card_entity,
+                    give,
+                    later,
+                    id,
+                    caps.help_card_give_window,
+                    &theme,
+                ),
             })
         })
         .into_any_element()
     }
 }
 
-/// The second row of a Help Request's answers: Reply, Give a Window, Later.
+/// The second row of a Help Request's answers: Reply, optional Give a Window,
+/// Later.
 fn answer_row(
     card: WeakEntity<HelpCard>,
     give: WeakEntity<Shell>,
     later: WeakEntity<Shell>,
     id: DisplayId,
+    give_window: bool,
     theme: &Theme,
 ) -> gpui::AnyElement {
     div()
@@ -623,19 +670,21 @@ fn answer_row(
                     let _ = card.update(cx, |card, cx| card.open_reply(id, None, true, window, cx));
                 }),
         )
-        .child(
-            card_button(
-                "help-give",
-                t("Give a Window", "交给它一个窗口"),
-                Tone::Plain,
-                theme,
+        .when(give_window, |row| {
+            row.child(
+                card_button(
+                    "help-give",
+                    t("Give a Window", "交给它一个窗口"),
+                    Tone::Plain,
+                    theme,
+                )
+                .flex_1()
+                .on_click(move |_, _, cx| {
+                    let button = painted_button("help-give");
+                    tell(&give, cx, move |shell, cx| shell.card_give(id, button, cx))
+                }),
             )
-            .flex_1()
-            .on_click(move |_, _, cx| {
-                let button = painted_button("help-give");
-                tell(&give, cx, move |shell, cx| shell.card_give(id, button, cx))
-            }),
-        )
+        })
         .child(
             card_button("help-later", t("Later", "稍后"), Tone::Plain, theme)
                 .px(px(16.))

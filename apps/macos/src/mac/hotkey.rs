@@ -62,6 +62,7 @@ thread_local! {
 }
 
 static REGISTERED: AtomicBool = AtomicBool::new(false);
+static GRANT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Whether the chord is registered, for `debugAutonomy`.
 pub fn registered() -> bool {
@@ -74,12 +75,23 @@ unsafe extern "C" fn pressed(_next: *mut c_void, _event: *mut c_void, _user: *mu
     0
 }
 
-/// Register the chord in Auto and YOLO, unregister it in Ask.
+/// Register the chord while Auto/YOLO is active or while an Input Grant
+/// runs in Ask mode; unregister it once Ask is idle so other apps keep it.
 pub fn sync(mode: Mode) {
+    sync_want(mode.acts() || GRANT_ACTIVE.load(Ordering::Acquire));
+}
+
+/// Track whether an Input Grant is currently running so Ask-mode grants
+/// (including User Display direct input) also honor the Stop chord.
+pub fn set_grant_active(active: bool) {
+    GRANT_ACTIVE.store(active, Ordering::Release);
+    sync(crate::autonomy::mode());
+}
+
+fn sync_want(want: bool) {
     if objc2::MainThreadMarker::new().is_none() {
         return;
     }
-    let want = mode.acts();
     let current = HOTKEY.with(Cell::get);
     if want == !current.is_null() {
         return;

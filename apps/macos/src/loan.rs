@@ -4,14 +4,167 @@
 //! re-checking display bounds, window geometry, and containment before every
 //! real input event.
 
-use crate::input_queue::{Click, Drag, MenuItem, Plan};
+use crate::input_queue::{Click, Direct, DirectAction, Drag, MenuItem, Plan};
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{ax, cg, input, screenshot, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
+use agent_screen_model::direct_input::{LiveObservation, TargetExpectation, verify_execution};
 use agent_screen_model::open_menu::AIM_GONE;
 use agent_screen_model::{real_click, real_drag};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
+
+static DIRECT_ELEMENTS: Mutex<BTreeMap<u64, ax::Sendable>> = Mutex::new(BTreeMap::new());
+static NEXT_DIRECT_ELEMENT: AtomicU64 = AtomicU64::new(1);
+
+/// Stash an AX element so an OS-free `DirectAction::Element` plan can carry
+/// its numeric token through `InputQueue` without linking macOS AX types.
+pub fn stash_direct_element(element: ax::Element) -> u64 {
+    let token = NEXT_DIRECT_ELEMENT.fetch_add(1, Ordering::Relaxed);
+    let mut map = DIRECT_ELEMENTS.lock().unwrap_or_else(|e| e.into_inner());
+    map.insert(token, ax::Sendable(element));
+    token
+}
+
+/// Drop a stashed AX element when its queued request is retired or fails to
+/// enqueue.
+pub fn release_direct_element(token: u64) {
+    DIRECT_ELEMENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&token);
+}
+
+fn take_direct_element(token: u64) -> Option<ax::Sendable> {
+    DIRECT_ELEMENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&token)
+}
+
+fn observe_direct(
+    display: DisplayId,
+    area: Rect,
+    point: Option<(f64, f64)>,
+    to_point: Option<(f64, f64)>,
+    target_window: Option<WindowTarget>,
+    need_focus: bool,
+) -> LiveObservation {
+    let me = std::process::id() as i32;
+    let (screen_locked, system_prompt, secure_input) = crate::mac::activity::live_guards();
+    let front_pid = crate::mac::app::frontmost_pid();
+    let front_self_ui = front_pid == Some(me);
+    let front_protected = front_pid.is_some_and(crate::autonomy::is_protected_pid_raw);
+    let (hit_pid, hit_self_ui, hit_unverified) = if let Some(target) = target_window {
+        let on_screen = windows::on_user_display(display)
+            .iter()
+            .any(|w| w.target == target);
+        (on_screen.then_some(target.pid), target.pid == me, false)
+    } else if let Some(at) = point {
+        match cg::user_display_hit_at(at) {
+            Some(hit) if hit.owner_known => (Some(hit.target.pid), hit.is_self_ui, false),
+            Some(_) => (None, front_self_ui, true),
+            None => (None, false, true),
+        }
+    } else {
+        (None, false, false)
+    };
+    let hit_protected = hit_pid.is_some_and(crate::autonomy::is_protected_pid_raw);
+    let (to_hit_protected, to_hit_self_ui, to_hit_unverified) = match to_point {
+        Some(at) => match cg::user_display_hit_at(at) {
+            Some(hit) if hit.owner_known => (
+                crate::autonomy::is_protected_pid_raw(hit.target.pid),
+                hit.is_self_ui,
+                false,
+            ),
+            Some(_) => (front_protected, front_self_ui, true),
+            None => (false, false, true),
+        },
+        None => (false, false, false),
+    };
+    // Require a confirmed AX focused window ID whose geometry belongs to this
+    // User Display under the canonical arrangement rule (never guess from
+    // window stacking order or pass on a 1-pixel edge overlap). Only queried
+    // for keyboard input so pointer/element guards never block on foreground
+    // app AX IPC.
+    let focused_on_display = if need_focus {
+        front_pid
+            .and_then(ax::focused_window_id)
+            .and_then(cg::window_bounds)
+            .is_some_and(|bounds| {
+                let others: Vec<Rect> = cg::active_displays()
+                    .into_iter()
+                    .filter(|&d| d != display)
+                    .map(cg::display_bounds)
+                    .collect();
+                agent_screen_model::arrangement::window_belongs_to_area(&bounds, &area, &others)
+            })
+    } else {
+        false
+    };
+    LiveObservation {
+        area,
+        hit_pid,
+        hit_protected,
+        hit_self_ui,
+        hit_unverified,
+        to_hit_protected,
+        to_hit_self_ui,
+        to_hit_unverified,
+        front_pid,
+        front_protected,
+        front_self_ui,
+        focused_on_display,
+        screen_locked,
+        system_prompt,
+        secure_input,
+    }
+}
+
+fn direct_containment_ok(
+    display: DisplayId,
+    area: Rect,
+    ok: &AtomicBool,
+    check: impl FnOnce() -> Option<&'static str>,
+) -> bool {
+    let check_live = || {
+        if !ok.load(Ordering::SeqCst) {
+            return Some("the loan was cancelled");
+        }
+        if !crate::autonomy::user_displays() {
+            return Some("access to the user's screens was turned off");
+        }
+        if cg::display_bounds(display) != area {
+            return Some("the display geometry changed");
+        }
+        None
+    };
+    containment_ok(display, area, ok, || {
+        if let Some(why) = check_live() {
+            return Some(why);
+        }
+        let (locked, prompt, secure) = crate::mac::activity::live_guards();
+        if locked {
+            return Some("the Mac's screen is locked");
+        }
+        if !crate::autonomy::unrestricted() {
+            if prompt {
+                return Some("a macOS system prompt is on screen");
+            }
+            if secure {
+                return Some("Secure Input is active");
+            }
+        }
+        if let Some(why) = check() {
+            return Some(why);
+        }
+        // Re-verify cancellation, access toggle, and display geometry after
+        // `check()` (which may have performed blocking AX/CG queries).
+        check_live()
+    })
+}
 
 fn containment_ok(
     display: DisplayId,
@@ -38,6 +191,447 @@ pub fn execute(display: DisplayId, plan: Plan, ok: &AtomicBool) -> Outcome {
         Plan::Click(click) => execute_click(display, area, click, ok),
         Plan::MenuItem(item) => execute_menu_item(display, area, item, ok),
         Plan::Drag(drag) => execute_drag(display, area, drag, ok),
+        Plan::Direct(direct) => execute_direct(display, area, direct, ok),
+    }
+}
+
+fn pointer_step_ok(
+    display: DisplayId,
+    area: Rect,
+    expected_area: Rect,
+    point: (f64, f64),
+    expect_pid: Option<i32>,
+    expect_window: Option<u32>,
+    ok: &AtomicBool,
+) -> bool {
+    direct_containment_ok(display, area, ok, || {
+        let live = observe_direct(display, area, Some(point), None, None, false);
+        if let Err(why) = verify_execution(
+            expected_area,
+            TargetExpectation::Pointer { point, expect_pid },
+            &live,
+            crate::autonomy::unrestricted(),
+        ) {
+            return Some(why);
+        }
+        if let Some(wid) = expect_window {
+            let matches_window = cg::user_display_hit_at(point)
+                .is_some_and(|h| h.owner_known && !h.is_self_ui && h.target.window_id == wid);
+            if !matches_window {
+                return Some("another window now covers the element");
+            }
+        }
+        None
+    })
+}
+
+fn execute_direct(display: DisplayId, area: Rect, direct: Direct, ok: &AtomicBool) -> Outcome {
+    let unrestricted = crate::autonomy::unrestricted();
+    let check = |point: Option<(f64, f64)>| {
+        direct_containment_ok(display, area, ok, || {
+            point
+                .is_some_and(|p| !area.contains(p))
+                .then_some("the point is outside its authorized display")
+        })
+    };
+    let keyboard_step_ok = |expected_front: Option<i32>| {
+        direct_containment_ok(display, area, ok, || {
+            let live = observe_direct(display, area, None, None, None, true);
+            verify_execution(
+                direct.area,
+                TargetExpectation::Keyboard {
+                    expect_pid: expected_front,
+                },
+                &live,
+                crate::autonomy::unrestricted(),
+            )
+            .err()
+        }) && !real_input::touched()
+    };
+    match direct.action {
+        DirectAction::Click { at, click, flags } => {
+            let live = observe_direct(display, area, Some(at), None, None, false);
+            if let Err(why) = verify_execution(
+                direct.area,
+                TargetExpectation::Pointer {
+                    point: at,
+                    expect_pid: direct.target_pid,
+                },
+                &live,
+                unrestricted,
+            ) {
+                return Outcome::Refused(why);
+            }
+            real_input::direct_click(at, click, objc2_core_graphics::CGEventFlags(flags), || {
+                pointer_step_ok(display, area, direct.area, at, direct.target_pid, None, ok)
+            })
+        }
+        DirectAction::Move { at, flags } => {
+            let live = observe_direct(display, area, Some(at), None, None, false);
+            if let Err(why) = verify_execution(
+                direct.area,
+                TargetExpectation::Pointer {
+                    point: at,
+                    expect_pid: direct.target_pid,
+                },
+                &live,
+                unrestricted,
+            ) {
+                return Outcome::Refused(why);
+            }
+            real_input::direct_move(at, objc2_core_graphics::CGEventFlags(flags), || {
+                pointer_step_ok(display, area, direct.area, at, direct.target_pid, None, ok)
+            })
+        }
+        DirectAction::Drag {
+            from,
+            to,
+            button,
+            flags,
+        } => {
+            let live = observe_direct(display, area, Some(from), Some(to), None, false);
+            if let Err(why) = verify_execution(
+                direct.area,
+                TargetExpectation::Drag {
+                    from,
+                    to,
+                    expect_pid: direct.target_pid,
+                },
+                &live,
+                unrestricted,
+            ) {
+                return Outcome::Refused(why);
+            }
+            real_input::direct_drag(
+                from,
+                to,
+                button,
+                objc2_core_graphics::CGEventFlags(flags),
+                |pt, pressed| {
+                    if !pressed {
+                        direct_containment_ok(display, area, ok, || {
+                            let live =
+                                observe_direct(display, area, Some(from), Some(to), None, false);
+                            verify_execution(
+                                direct.area,
+                                TargetExpectation::Drag {
+                                    from,
+                                    to,
+                                    expect_pid: direct.target_pid,
+                                },
+                                &live,
+                                crate::autonomy::unrestricted(),
+                            )
+                            .err()
+                        })
+                    } else {
+                        pointer_step_ok(display, area, direct.area, pt, None, None, ok)
+                    }
+                },
+            )
+        }
+        DirectAction::Scroll { at, delta, flags } => {
+            let live = observe_direct(display, area, Some(at), None, None, false);
+            if let Err(why) = verify_execution(
+                direct.area,
+                TargetExpectation::Pointer {
+                    point: at,
+                    expect_pid: direct.target_pid,
+                },
+                &live,
+                unrestricted,
+            ) {
+                return Outcome::Refused(why);
+            }
+            real_input::direct_scroll(at, delta, objc2_core_graphics::CGEventFlags(flags), || {
+                pointer_step_ok(display, area, direct.area, at, direct.target_pid, None, ok)
+            })
+        }
+        DirectAction::Type { text } => {
+            let live = observe_direct(display, area, None, None, None, true);
+            if let Err(why) = verify_execution(
+                direct.area,
+                TargetExpectation::Keyboard {
+                    expect_pid: direct.target_pid,
+                },
+                &live,
+                unrestricted,
+            ) {
+                return Outcome::Refused(why);
+            }
+            let verified_front = direct.target_pid.or(live.front_pid);
+            real_input::direct_type(&text, || keyboard_step_ok(verified_front))
+        }
+        DirectAction::Key { chords, .. } => {
+            let live = observe_direct(display, area, None, None, None, true);
+            if let Err(why) = verify_execution(
+                direct.area,
+                TargetExpectation::Keyboard {
+                    expect_pid: direct.target_pid,
+                },
+                &live,
+                unrestricted,
+            ) {
+                return Outcome::Refused(why);
+            }
+            let verified_front = direct.target_pid.or(live.front_pid);
+            real_input::direct_key(&chords, || keyboard_step_ok(verified_front))
+        }
+        DirectAction::HoldKey {
+            chord, duration_ms, ..
+        } => {
+            let live = observe_direct(display, area, None, None, None, true);
+            if let Err(why) = verify_execution(
+                direct.area,
+                TargetExpectation::Keyboard {
+                    expect_pid: direct.target_pid,
+                },
+                &live,
+                unrestricted,
+            ) {
+                return Outcome::Refused(why);
+            }
+            let verified_front = direct.target_pid.or(live.front_pid);
+            real_input::direct_hold_key(chord, duration_ms, || keyboard_step_ok(verified_front))
+        }
+        DirectAction::Element {
+            token,
+            window,
+            action,
+            value,
+            ..
+        } => {
+            let Some(elem) = take_direct_element(token) else {
+                return Outcome::Refused(
+                    "the element reference expired while waiting; call get_window_state again",
+                );
+            };
+            let live = observe_direct(display, area, None, None, Some(window), false);
+            if let Err(why) = verify_execution(
+                direct.area,
+                TargetExpectation::Element {
+                    expect_pid: window.pid,
+                },
+                &live,
+                unrestricted,
+            ) {
+                return Outcome::Refused(why);
+            }
+            if !check(None) || real_input::touched() {
+                return Outcome::Stopped("the user took the mouse or keyboard back");
+            }
+            if ax::belongs(elem.get(), window, true) != Some(true) {
+                return Outcome::Refused(
+                    "the element is no longer in this window; call get_window_state again",
+                );
+            }
+            // Re-verify live guards and cancellation right after blocking AX
+            // verification and immediately before mutating UI state.
+            let unrestricted_now = crate::autonomy::unrestricted();
+            let live_now = observe_direct(display, area, None, None, Some(window), false);
+            if let Err(why) = verify_execution(
+                direct.area,
+                TargetExpectation::Element {
+                    expect_pid: window.pid,
+                },
+                &live_now,
+                unrestricted_now,
+            ) {
+                return Outcome::Refused(why);
+            }
+            if !check(None) || real_input::touched() {
+                return Outcome::Stopped("the user took the mouse or keyboard back");
+            }
+            execute_direct_element(
+                display,
+                area,
+                direct.area,
+                window,
+                elem.get(),
+                &action,
+                value.as_deref(),
+                unrestricted_now,
+                ok,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_direct_element(
+    display: DisplayId,
+    area: Rect,
+    expected_area: Rect,
+    window: WindowTarget,
+    element: &ax::Element,
+    action: &str,
+    value: Option<&str>,
+    _unrestricted: bool,
+    ok: &AtomicBool,
+) -> Outcome {
+    let reverify_ax = || {
+        !real_input::touched()
+            && direct_containment_ok(display, area, ok, || {
+                let live = observe_direct(display, area, None, None, Some(window), false);
+                verify_execution(
+                    expected_area,
+                    TargetExpectation::Element {
+                        expect_pid: window.pid,
+                    },
+                    &live,
+                    crate::autonomy::unrestricted(),
+                )
+                .err()
+            })
+            && !real_input::touched()
+            && ok.load(Ordering::SeqCst)
+            && crate::autonomy::user_displays()
+    };
+    let aborted = || {
+        if real_input::touched() {
+            Outcome::Stopped("the user took the mouse or keyboard back")
+        } else {
+            Outcome::Stopped("the approval ended or target changed before the element action")
+        }
+    };
+    match action {
+        "scroll_into_view" => match ax::try_action_if(element, "AXScrollToVisible", reverify_ax) {
+            None => aborted(),
+            Some(true) => Outcome::Done,
+            Some(false) => Outcome::Refused("the element cannot scroll into view"),
+        },
+        "focus" => match ax::set_attribute_if(
+            element,
+            "AXFocused",
+            objc2_core_foundation::CFBoolean::new(true),
+            reverify_ax,
+        ) {
+            None => aborted(),
+            Some(true) => Outcome::Done,
+            Some(false) => Outcome::Refused("the element cannot take focus"),
+        },
+        "increment" | "decrement" => {
+            let ax_name = if action == "increment" {
+                "AXIncrement"
+            } else {
+                "AXDecrement"
+            };
+            match ax::perform_if(element, ax_name, reverify_ax) {
+                None => aborted(),
+                Some(true) => Outcome::Done,
+                Some(false) => Outcome::Refused("Accessibility did not confirm the element action"),
+            }
+        }
+        "insert_text" => {
+            let Some(text) = value else {
+                return Outcome::Refused("value is required for insert_text");
+            };
+            if !ax::settable(element, "AXSelectedText") {
+                return Outcome::Refused(
+                    "the element takes no inserted text; click it and use computer type instead",
+                );
+            }
+            match ax::set_attribute_if(
+                element,
+                "AXSelectedText",
+                &objc2_core_foundation::CFString::from_str(text),
+                reverify_ax,
+            ) {
+                None => aborted(),
+                Some(true) => Outcome::Done,
+                Some(false) => Outcome::Refused(
+                    "the element takes no inserted text; click it and use computer type instead",
+                ),
+            }
+        }
+        "set_value" => {
+            let Some(text) = value else {
+                return Outcome::Refused("value is required for set_value");
+            };
+            if !ax::settable(element, "AXValue") {
+                return Outcome::Refused(
+                    "the element rejected set_value; click it and use computer type instead",
+                );
+            }
+            match ax::set_attribute_if(
+                element,
+                "AXValue",
+                &objc2_core_foundation::CFString::from_str(text),
+                reverify_ax,
+            ) {
+                None => aborted(),
+                Some(true) => Outcome::Done,
+                Some(false) => Outcome::Refused(
+                    "the element rejected set_value; click it and use computer type instead",
+                ),
+            }
+        }
+        "press" | "show_menu" => {
+            let ax_name = if action == "press" {
+                "AXPress"
+            } else {
+                "AXShowMenu"
+            };
+            match ax::try_action_if(element, ax_name, reverify_ax) {
+                None => return aborted(),
+                Some(true) => return Outcome::Done,
+                Some(false) => {}
+            }
+            // Recompute the element's live frame at execution time rather than
+            // clicking a stale enqueue-time coordinate, and verify the exact
+            // target window is topmost under the point both now and right
+            // before pressing.
+            let Some(at) = ax::frame(element)
+                .map(|f| f.mid())
+                .filter(|p| area.contains(*p))
+            else {
+                return Outcome::Refused(
+                    "Accessibility did not handle the action and the element has no clickable frame on this screen",
+                );
+            };
+            let Some(hit) = cg::user_display_hit_at(at) else {
+                return Outcome::Refused("the target window is no longer under the element");
+            };
+            if hit.is_self_ui {
+                return Outcome::Refused("cannot send direct input to Agent Screen's own window");
+            }
+            if !hit.owner_known
+                || hit.target.window_id != window.window_id
+                || hit.target.pid != window.pid
+            {
+                return Outcome::Refused("another window now covers the element");
+            }
+            let live = observe_direct(display, area, Some(at), None, None, false);
+            if let Err(why) = verify_execution(
+                expected_area,
+                TargetExpectation::Pointer {
+                    point: at,
+                    expect_pid: Some(window.pid),
+                },
+                &live,
+                crate::autonomy::unrestricted(),
+            ) {
+                return Outcome::Refused(why);
+            }
+            let button = if action == "show_menu" {
+                real_click::Button::Right
+            } else {
+                real_click::Button::Left
+            };
+            let click = real_click::Click::new(button, 1).expect("single click");
+            real_input::direct_click(at, click, objc2_core_graphics::CGEventFlags(0), || {
+                pointer_step_ok(
+                    display,
+                    area,
+                    expected_area,
+                    at,
+                    Some(window.pid),
+                    Some(window.window_id),
+                    ok,
+                )
+            })
+        }
+        _ => Outcome::Refused("unsupported element action"),
     }
 }
 
