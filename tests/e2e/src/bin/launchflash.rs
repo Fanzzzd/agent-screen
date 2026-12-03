@@ -14,6 +14,8 @@
 //! again although it started hidden. It shows its window in the same turn
 //! of its main thread that first answers Accessibility, so no move gets
 //! there first: on 2026-12-03 it showed in 6 of 10 starts, 78 to 132 ms.
+//! While a macOS prompt is the front app, the first two are skipped, since
+//! macOS may then give a start the front.
 //!
 //! Makes 1 display and takes about a minute and a half.
 
@@ -21,7 +23,8 @@ use std::process::ExitCode;
 
 use agent_screen_tests::{
     McpClient, allow_on_your_screen, check, env_count, field_app, instance, json, kill_ours,
-    now_ms, our_binary, pid_of, run, sleep_ms, start_test_app, stop_test_app, watch_flash,
+    now_ms, our_binary, pid_of, run, sleep_ms, start_test_app, stop_test_app,
+    system_alert_in_front, watch_flash,
 };
 use anyhow::{Context, Result};
 
@@ -53,9 +56,17 @@ fn test(app: &str) -> Result<()> {
         .context("display id")?;
     let launches = env_count("LAUNCHES", 10.0) as usize;
     let chosen = std::env::var("MODES").unwrap_or_default();
+    let alert = system_alert_in_front();
     let result = (|| -> Result<()> {
         for (mode, measured) in MODES {
             if !chosen.is_empty() && !chosen.split(',').any(|m| m == mode) {
+                continue;
+            }
+            if alert && !measured {
+                println!(
+                    "skip {mode}: a macOS prompt is the front app, and macOS may give a starting \
+                     app the front then, which shows its window whatever Agent Screen does"
+                );
                 continue;
             }
             if measured {

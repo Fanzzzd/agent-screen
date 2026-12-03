@@ -12,7 +12,7 @@ use std::process::{Command, ExitCode, Stdio};
 use agent_screen_tests::{
     Control, Rect, allow_on_your_screen, check, document_text, instance, json, open_stage, probe,
     quit_discarding, quoted, run, running, skip, sleep_ms, start_test_app, stop_test_app,
-    type_in_viewer, wait_for_unlocked,
+    type_in_viewer, wait_for_unlocked, wait_gone,
 };
 use anyhow::{Context, Result};
 
@@ -40,7 +40,11 @@ fn main() -> ExitCode {
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         let control = Control::connect()?;
         let result = test(&control);
-        quit_discarding("TextEdit");
+        // TextEdit must be gone before the app quits: one still quitting
+        // loses its display, and macOS shows its window on your screen.
+        if quit_discarding("TextEdit") && !wait_gone("TextEdit", 5000) {
+            println!("     TextEdit still runs 5 s after it was asked to quit");
+        }
         drop(control);
         stop_test_app();
         result
