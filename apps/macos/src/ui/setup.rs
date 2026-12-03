@@ -1451,16 +1451,12 @@ impl Setup {
     }
 
     /// One row per client: its state and the one thing to do about it.
-    /// More than five scroll inside the section.
+    /// The list grows with its rows; only the window scrolls.
     fn client_list(&self, theme: &Theme) -> Option<AnyElement> {
         let rows = self.agents.rows.as_ref().filter(|r| !r.is_empty())?;
         let list = div()
-            .id("setup-clients")
             .flex()
             .flex_col()
-            .when(rows.len() > 5, |d| {
-                d.max_h(px(5.5 * 41.)).overflow_y_scroll()
-            })
             .children(rows.iter().enumerate().map(|(i, row)| {
                 div()
                     .when(i > 0, |d| d.border_t_1().border_color(theme.card_border))
@@ -2015,7 +2011,7 @@ mod tests {
     }
 
     #[test]
-    fn the_mixed_preview_shows_every_state_and_scrolls() {
+    fn the_mixed_preview_shows_every_state() {
         let rows = preview_rows("setup-agents-mixed");
         for pill in [
             Pill::Live,
