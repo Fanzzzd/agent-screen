@@ -124,7 +124,7 @@ impl ControlOp {
 
     /// Map a control socket method name to its display-scoped [`ControlOp`].
     /// Returns `None` for non-display-scoped methods (`createDisplay`,
-    /// `useDisplay`, `listScreens`, `diagnostics`, `debug*`, etc.).
+    /// `useDisplay`, `diagnostics`, `debug*`, etc.).
     pub fn from_method(method: &str) -> Option<Self> {
         match method {
             "endDisplay" => Some(Self::EndDisplay),
@@ -259,7 +259,6 @@ mod tests {
         }
         assert_eq!(ControlOp::from_method("createDisplay"), None);
         assert_eq!(ControlOp::from_method("useDisplay"), None);
-        assert_eq!(ControlOp::from_method("listScreens"), None);
     }
 
     #[test]

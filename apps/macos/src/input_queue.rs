@@ -153,6 +153,10 @@ pub struct Direct {
     pub display_name: String,
     pub target_pid: Option<i32>,
     pub action: DirectAction,
+    /// Its target is a Protected App (for a drag, at either end) or a
+    /// macOS prompt is on screen: only the user's Allow on its card runs
+    /// it (`Queue::enqueue_each`, `direct_input::needs_user_allow`).
+    pub needs_allow: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -421,7 +425,17 @@ impl InputQueue {
             .as_ref()
             .and_then(Plan::target_pid)
             .is_some_and(crate::autonomy::protected_pid);
-        let id = self.queue.enqueue_for(owner, operation, reason.into(), ask_only, now).map_err(|why| {
+        // Direct input on a User Display aimed at a Protected App or a
+        // macOS prompt runs only on the user's own Allow for it (ADR 0032).
+        let each = matches!(&plan, Some(Plan::Direct(d)) if d.needs_allow);
+        let enqueued = if each {
+            self.queue
+                .enqueue_each(owner, operation, reason.into(), now)
+        } else {
+            self.queue
+                .enqueue_for(owner, operation, reason.into(), ask_only, now)
+        };
+        let id = enqueued.map_err(|why| {
             match why {
                 EnqueueError::Full => "the input queue is full; use input_queue done when your session no longer needs its requests, or wait for other sessions to clear theirs",
                 EnqueueError::SessionFull => "this connection holds 64 input requests across its displays, including finished ones it has not cleared; use input_queue done on each display once it has read their results, then request again",

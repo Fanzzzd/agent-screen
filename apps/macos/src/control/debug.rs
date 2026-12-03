@@ -1086,6 +1086,9 @@ fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncApp) -> Value
                     "mode": mode.as_str(), "title": title, "checked": checked,
                 })).collect::<Vec<_>>(),
                 "ended": items.ended,
+                "userDisplays": items.user_displays,
+                "unrestricted": items.unrestricted,
+                "unrestrictedEnded": items.unrestricted_ended,
             });
             (menu, shell.saved_front())
         });
@@ -1411,6 +1414,15 @@ async fn debug_show(
                     }
                     AutonomyChange::Confirm => shell.confirm_yolo(Source::Settings, cx),
                     AutonomyChange::Cancel => shell.cancel_yolo(cx),
+                    AutonomyChange::UnrestrictedConfirm if !shell.unrestricted_confirming() => {
+                        return Err(ControlError::invalid(
+                            "No restrictions' confirmation is not showing: debugShow autonomy-unrestricted-on first",
+                        ));
+                    }
+                    AutonomyChange::UnrestrictedConfirm => {
+                        shell.confirm_unrestricted(Source::Settings, cx)
+                    }
+                    AutonomyChange::UnrestrictedCancel => shell.cancel_unrestricted(cx),
                     AutonomyChange::Stop => shell.stop_autonomy(Source::Chord, cx),
                     AutonomyChange::Lock => shell.yolo_ends(YoloEnd::Locked, cx),
                     AutonomyChange::Sleep => shell.yolo_ends(YoloEnd::Slept, cx),
@@ -1419,9 +1431,11 @@ async fn debug_show(
             })
             .map_err(|e| ControlError::failed(e.to_string()))?;
         done?;
-        let confirming = shell
-            .update(cx, |shell, _| shell.yolo_confirming())
-            .unwrap_or(false);
+        let (confirming, unrestricted_confirming) = shell
+            .update(cx, |shell, _| {
+                (shell.yolo_confirming(), shell.unrestricted_confirming())
+            })
+            .unwrap_or((false, false));
         let mode = crate::autonomy::mode();
         let user_displays = crate::autonomy::user_displays();
         let unrestricted = crate::autonomy::unrestricted();
@@ -1431,6 +1445,7 @@ async fn debug_show(
             "allowUserDisplays": user_displays,
             "unrestricted": unrestricted,
             "confirming": confirming,
+            "unrestrictedConfirming": unrestricted_confirming,
         }));
     }
     // The display's waiting Window Request in Auto, and its buttons.
@@ -1581,6 +1596,8 @@ enum AutonomyChange {
     Unrestricted(bool),
     Confirm,
     Cancel,
+    UnrestrictedConfirm,
+    UnrestrictedCancel,
     Stop,
     Lock,
     Sleep,
@@ -1597,6 +1614,8 @@ fn autonomy_surface(surface: &str) -> Option<AutonomyChange> {
         "autonomy-user-displays-off" => AutonomyChange::UserDisplays(false),
         "autonomy-unrestricted-on" => AutonomyChange::Unrestricted(true),
         "autonomy-unrestricted-off" => AutonomyChange::Unrestricted(false),
+        "autonomy-unrestricted-confirm" => AutonomyChange::UnrestrictedConfirm,
+        "autonomy-unrestricted-cancel" => AutonomyChange::UnrestrictedCancel,
         "autonomy-yolo-confirm" => AutonomyChange::Confirm,
         "autonomy-yolo-cancel" => AutonomyChange::Cancel,
         "autonomy-stop" => AutonomyChange::Stop,

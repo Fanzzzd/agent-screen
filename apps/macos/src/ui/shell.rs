@@ -272,14 +272,11 @@ pub struct Shell {
     /// Settings shows YOLO's confirmation; the glow preview Settings asked
     /// for, with its caption; the icon's red as last drawn.
     yolo_confirm: bool,
+    /// Settings shows No restrictions' confirmation (ADR 0032).
+    unrestricted_confirm: bool,
     glow_caption: bool,
     icon_yolo: bool,
-    autonomy_seen: Option<(
-        agent_screen_model::autonomy::Mode,
-        Option<agent_screen_model::autonomy::YoloEnd>,
-        bool,
-        bool,
-    )>,
+    autonomy_seen: Option<AutonomySeen>,
     /// The Red Glow's state as last shown, and a preview `debugShow` asked
     /// for with its number, which its timer ends unless a newer one came.
     glow: Glow,
@@ -1049,6 +1046,7 @@ impl Shell {
             tick_driving: false,
             front_opening: false,
             yolo_confirm: false,
+            unrestricted_confirm: false,
             glow_caption: false,
             icon_yolo: false,
             autonomy_seen: None,
@@ -1326,6 +1324,7 @@ impl Shell {
             core.autonomy.setting.yolo_ended,
             core.autonomy.setting.user_displays,
             core.autonomy.setting.unrestricted,
+            core.autonomy.setting.unrestricted_ended,
         );
         let push_setup = self.setup.is_some() && self.autonomy_seen != Some(seen);
         self.autonomy_seen = Some(seen);
@@ -2019,17 +2018,50 @@ impl Shell {
         self.drive_queue(cx);
     }
 
-    /// Allow or disallow bypassing Agent Screen's app/prompt blocks (ADR 0032).
+    /// No restrictions (ADR 0032): off applies at once; on opens Settings
+    /// at the Autonomy section with its confirmation, the one place it is
+    /// turned on, as YOLO's.
     pub fn choose_unrestricted(
         &mut self,
         on: bool,
         source: crate::autonomy::Source,
         cx: &mut Context<Self>,
     ) {
+        if on && !crate::autonomy::unrestricted() {
+            self.unrestricted_confirm = true;
+            self.open_setup(cx);
+            self.push_setup(cx);
+            return;
+        }
+        self.unrestricted_confirm = false;
         self.core
             .update(cx, |core, cx| core.set_unrestricted(on, source, cx));
         self.push_setup(cx);
         self.drive_queue(cx);
+    }
+
+    /// Turn On, in No restrictions' confirmation.
+    pub fn confirm_unrestricted(
+        &mut self,
+        source: crate::autonomy::Source,
+        cx: &mut Context<Self>,
+    ) {
+        self.unrestricted_confirm = false;
+        self.core
+            .update(cx, |core, cx| core.set_unrestricted(true, source, cx));
+        self.push_setup(cx);
+        self.drive_queue(cx);
+    }
+
+    pub fn cancel_unrestricted(&mut self, cx: &mut Context<Self>) {
+        self.unrestricted_confirm = false;
+        self.push_setup(cx);
+    }
+
+    /// Whether Settings shows No restrictions' confirmation, for
+    /// `debugShow`.
+    pub fn unrestricted_confirming(&self) -> bool {
+        self.unrestricted_confirm
     }
 
     /// The side Agent Displays park on, as Settings' segment sets it.
@@ -2466,6 +2498,14 @@ impl Shell {
             crate::input_queue::Plan::Click(click) => Some(click.target.pid),
             _ => None,
         };
+        // The user allowed this very request on its card (ADR 0032).
+        let user_allowed = self
+            .core
+            .read(cx)
+            .input_queue
+            .queue
+            .request(id)
+            .is_some_and(|r| r.each && r.approved);
         cx.spawn(async move |this, cx| {
             let (outcome, popup) = cx
                 .background_executor()
@@ -2474,7 +2514,7 @@ impl Shell {
                         log::warn!("autonomy: the mouse couldn't be detached for the loan");
                     }
                     let before = clicks.map(|pid| (pid, crate::mac::popups::before()));
-                    let outcome = crate::loan::execute(display, plan, &ok);
+                    let outcome = crate::loan::execute(display, plan, &ok, user_allowed);
                     let popup = before
                         .filter(|_| matches!(outcome, Outcome::Done))
                         .and_then(|(pid, before)| {
@@ -2774,16 +2814,24 @@ impl Shell {
     /// the pointer and front come back, and the mode is Ask (ADR 0025).
     pub fn stop_autonomy(&mut self, source: crate::autonomy::Source, cx: &mut Context<Self>) {
         crate::mac::ime::stop_typing();
-        self.core.update(cx, |core, cx| {
+        let switched = self.core.update(cx, |core, cx| {
             if core.input_queue.hold().is_some() {
                 core.input_queue.end_hold();
             }
-            core.stop_autonomy(source, cx);
+            core.stop_autonomy(source, cx)
         });
         if self.core.read(cx).input_queue.queue.grant().is_some() {
             self.revoke_input(cx);
         }
-        // The Input Bar says "Switched to Ask" for 3 s.
+        // The Input Bar says "Switched to Ask" for 3 s, only when the mode
+        // changed: in Ask the chord only stops input on a User Display.
+        if !switched {
+            let granted = self.core.read(cx).input_queue.queue.grant().is_some();
+            self.sync_bar(granted, cx);
+            self.drive_queue(cx);
+            self.push_setup(cx);
+            return;
+        }
         input_bar::note_switched();
         self.sync_bar(true, cx);
         cx.spawn(async move |this, cx| {
@@ -5732,12 +5780,20 @@ impl Shell {
         if items.user_displays {
             native::set_checked(&screens);
         }
+        // Off, it opens Settings' confirmation, as YOLO… does.
         let free = sub.action(
-            t("No restrictions", "不拦截任何弹窗与 app"),
+            if items.unrestricted {
+                t("No restrictions", "不拦截任何弹窗与 app")
+            } else {
+                t("No restrictions…", "不拦截任何弹窗与 app…")
+            },
             MenuAction::ToggleUnrestricted,
         );
         if items.unrestricted {
             native::set_checked(&free);
+        }
+        if let Some(line) = &items.unrestricted_ended {
+            sub.disabled(line);
         }
         menu.submenu(&items.title, sub);
         menu.separator();
@@ -5777,6 +5833,13 @@ impl Shell {
                 .map(String::from),
             user_displays: autonomy.setting.user_displays,
             unrestricted: autonomy.setting.unrestricted,
+            unrestricted_ended: autonomy
+                .setting
+                .unrestricted_ended
+                .filter(|_| !autonomy.setting.unrestricted)
+                .map(super::setup::unrestricted_ended_line)
+                .filter(|line| !line.is_empty())
+                .map(String::from),
         }
     }
 
@@ -6658,9 +6721,11 @@ impl Shell {
                 a.setting.yolo_ended,
                 a.setting.user_displays,
                 a.setting.unrestricted,
+                a.setting.unrestricted_ended,
             )
         };
         let yolo_confirm = self.yolo_confirm;
+        let unrestricted_confirm = self.unrestricted_confirm;
         let glow_caption = self.glow_caption && self.glow_preview.is_some();
         if handle
             .update(cx, |setup, _, cx| {
@@ -6669,8 +6734,10 @@ impl Shell {
                     setup.yolo_ended,
                     setup.user_displays,
                     setup.unrestricted,
+                    setup.unrestricted_ended,
                 ) = autonomy;
                 setup.yolo_confirm = yolo_confirm;
+                setup.unrestricted_confirm = unrestricted_confirm;
                 setup.glow_caption = glow_caption;
                 setup.aerospace = aerospace;
                 setup.pinned = pinned;
@@ -8557,6 +8624,17 @@ mod onboarding_tests {
     }
 }
 
+/// What Settings shows of the Autonomy section, as last pushed: the mode,
+/// why YOLO ended, the two User Display switches, and why No restrictions
+/// ended.
+type AutonomySeen = (
+    agent_screen_model::autonomy::Mode,
+    Option<agent_screen_model::autonomy::YoloEnd>,
+    bool,
+    bool,
+    Option<agent_screen_model::autonomy::YoloEnd>,
+);
+
 /// The menu's Autonomy items (ADR 0025).
 pub struct AutonomyItems {
     /// Stop and Switch to Ask, while the mode is Auto or YOLO.
@@ -8571,4 +8649,6 @@ pub struct AutonomyItems {
     pub user_displays: bool,
     /// Whether Agent Screen's app/prompt blocks are off (ADR 0032).
     pub unrestricted: bool,
+    /// Why No restrictions last turned itself off, while it is off.
+    pub unrestricted_ended: Option<String>,
 }

@@ -1559,14 +1559,16 @@ impl Core {
     }
 
     /// The Mac locked or slept, or the session was switched out: YOLO
-    /// ends, and the stored mode applies.
+    /// ends, and the stored mode applies. No restrictions ends with it
+    /// (ADR 0032). True when YOLO was on.
     pub fn end_yolo(
         &mut self,
         why: agent_screen_model::autonomy::YoloEnd,
         cx: &mut Context<Self>,
     ) -> bool {
         let ended = self.autonomy.end_yolo(why);
-        if ended {
+        let freed = self.autonomy.end_unrestricted(why);
+        if ended || freed {
             self.autonomy_changed(cx);
         }
         ended

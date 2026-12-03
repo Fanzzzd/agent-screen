@@ -943,6 +943,7 @@ fn direct_user_display_plan_tracks_ended_only_direct() {
             display_name: "Built-in Retina Display".into(),
             target_pid: None,
             action,
+            needs_allow: false,
         });
         let id = input
             .submit(
@@ -966,6 +967,54 @@ fn direct_user_display_plan_tracks_ended_only_direct() {
         );
         settle(&mut input);
     }
+}
+
+#[test]
+fn a_direct_plan_that_needs_allow_runs_only_on_the_users_allow() {
+    let area = model::Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 1440.0,
+        height: 900.0,
+    };
+    let mut input = InputQueue::default();
+    input.register(1, &owner(1));
+    let a = input.owner(1, 1).unwrap();
+    let prompt = Plan::Direct(Direct {
+        area,
+        display_name: "Built-in Retina Display".into(),
+        target_pid: Some(77),
+        action: DirectAction::Click {
+            at: (700.0, 400.0),
+            click: agent_screen_model::real_click::Click::new(
+                agent_screen_model::real_click::Button::Left,
+                1,
+            )
+            .unwrap(),
+            flags: 0,
+        },
+        needs_allow: true,
+    });
+    let id = input
+        .submit(
+            a.clone(),
+            "direct-prompt".into(),
+            "Click".into(),
+            Some(prompt),
+        )
+        .unwrap();
+    let r = input.queue.request(id).unwrap();
+    assert!(r.each && r.ask_only && !r.approved);
+    // The mode opens no grant for it, and the card asks the user.
+    assert!(!input.open_by_mode(agent_screen_model::autonomy::Mode::Yolo));
+    assert!(input.start_loan().is_none());
+    assert!(input.asks(id));
+    // The user's Allow covers this very request.
+    assert!(input.queue.allow(input.queue.approval(), input.now()));
+    assert!(input.queue.request(id).unwrap().approved);
+    let (loan, _) = input.start_loan().expect("allowed direct loan starts");
+    assert_eq!(loan, id);
+    input.finish_loan(id, None, true);
 }
 
 #[test]
@@ -1000,6 +1049,7 @@ fn rebind_owner_migrates_same_session_and_retires_element_tokens() {
                 action: "press".into(),
                 value: None,
             },
+            needs_allow: false,
         })
     };
 

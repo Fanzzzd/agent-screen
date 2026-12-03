@@ -67,6 +67,63 @@ pub fn reject_ime_flags(
     }
 }
 
+/// Whether an Accessibility element is a password field: macOS gives
+/// native and web password fields the role or subrole `AXSecureTextField`.
+pub fn is_secure_field(role: Option<&str>, subrole: Option<&str>) -> bool {
+    role == Some("AXSecureTextField") || subrole == Some("AXSecureTextField")
+}
+
+/// Gate every `act_on_element` action on a User Display's password field:
+/// reading, focusing or filling one is refused while No restrictions is
+/// off. The user's Allow on a card does not lift this.
+pub fn authorize_element(secure_field: bool, unrestricted: bool) -> Result<(), &'static str> {
+    if secure_field && !unrestricted {
+        Err(
+            "the element is a password field; Agent Screen does not read or fill password fields on the user's screen while No restrictions is off",
+        )
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether direct input on a User Display needs the user's own Allow on a
+/// card, which a grant the Autonomy Mode opened never gives: its target is
+/// a Protected App (for a drag, at either end), or a macOS prompt is on
+/// screen. No restrictions lifts both.
+pub fn needs_user_allow(
+    target_protected: bool,
+    prompt_on_screen: bool,
+    unrestricted: bool,
+) -> bool {
+    !unrestricted && (target_protected || prompt_on_screen)
+}
+
+/// What lifts Agent Screen's own blocks for one direct action on a User
+/// Display (ADR 0032).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lift {
+    /// No restrictions is on: lifts Protected Apps, macOS prompts, Secure
+    /// Input, password fields and unverified targets.
+    pub unrestricted: bool,
+    /// The user allowed this very request on its card: lifts Protected
+    /// Apps and macOS prompts for it, and nothing else.
+    pub user_allowed: bool,
+}
+
+impl Lift {
+    /// Only the No restrictions setting, with no Allow of the user's.
+    pub const fn setting(unrestricted: bool) -> Lift {
+        Lift {
+            unrestricted,
+            user_allowed: false,
+        }
+    }
+
+    fn targets(self) -> bool {
+        self.unrestricted || self.user_allowed
+    }
+}
+
 /// Bounded, deterministic queue operation token for `type` on a User Display.
 /// Never embeds typed plaintext into queue metadata and never exceeds
 /// `OPERATION_CHARS` even for very long text.
@@ -129,6 +186,8 @@ pub enum TargetExpectation {
     },
     Element {
         expect_pid: i32,
+        /// The element is a password field (`is_secure_field`).
+        secure_field: bool,
     },
 }
 
@@ -165,27 +224,34 @@ pub struct LiveObservation {
     pub screen_locked: bool,
     /// Whether a macOS system alert or security prompt is on screen.
     pub system_prompt: bool,
-    /// Whether macOS Secure Event Input is active.
+    /// Whether macOS Secure Event Input is active, or, for a keyboard
+    /// step, the focused element is a password field.
     pub secure_input: bool,
 }
 
 /// Pure pre-fire verification for a direct User Display loan. Guards against
 /// lock state, Agent Screen self-UI interaction, geometry shifts, system
 /// prompts, Secure Input, post-wait window/app swaps, Protected App drift,
-/// and keyboard input landing on another screen.
+/// and keyboard input landing on another screen. The user's Allow on the
+/// request's card (`Lift::user_allowed`) lifts only the Protected App and
+/// macOS prompt blocks; No restrictions lifts those, Secure Input, password
+/// fields and unverified targets. Nothing lifts the lock, Agent Screen's
+/// own windows, or a changed target.
 pub fn verify_execution(
     expected_area: Rect,
     expect: TargetExpectation,
     live: &LiveObservation,
-    unrestricted: bool,
+    lift: Lift,
 ) -> Result<(), &'static str> {
+    let unrestricted = lift.unrestricted;
+    let targets = lift.targets();
     if live.screen_locked {
         return Err("the Mac's screen is locked");
     }
     if live.area != expected_area {
         return Err("the display geometry changed");
     }
-    if live.system_prompt && !unrestricted {
+    if live.system_prompt && !targets {
         return Err("a macOS system prompt is on screen");
     }
     if live.secure_input && !unrestricted {
@@ -199,7 +265,7 @@ pub fn verify_execution(
             if live.hit_self_ui {
                 return Err("cannot send direct input to Agent Screen's own window");
             }
-            if live.hit_protected && !unrestricted {
+            if live.hit_protected && !targets {
                 return Err("the window under the point belongs to a Protected App");
             }
             if live.hit_unverified && !unrestricted {
@@ -225,7 +291,7 @@ pub fn verify_execution(
             if live.hit_self_ui || live.to_hit_self_ui {
                 return Err("cannot send direct input to Agent Screen's own window");
             }
-            if (live.hit_protected || live.to_hit_protected) && !unrestricted {
+            if (live.hit_protected || live.to_hit_protected) && !targets {
                 return Err("the window under the drag belongs to a Protected App");
             }
             if (live.hit_unverified || live.to_hit_unverified) && !unrestricted {
@@ -244,7 +310,7 @@ pub fn verify_execution(
             if live.front_self_ui {
                 return Err("cannot send direct keyboard input to Agent Screen's own window");
             }
-            if live.front_protected && !unrestricted {
+            if live.front_protected && !targets {
                 return Err("the focused app is a Protected App");
             }
             if !live.focused_on_display {
@@ -257,11 +323,15 @@ pub fn verify_execution(
             }
             Ok(())
         }
-        TargetExpectation::Element { expect_pid } => {
+        TargetExpectation::Element {
+            expect_pid,
+            secure_field,
+        } => {
             if live.hit_self_ui {
                 return Err("cannot send direct input to Agent Screen's own window");
             }
-            if live.hit_protected && !unrestricted {
+            authorize_element(secure_field, unrestricted)?;
+            if live.hit_protected && !targets {
                 return Err("the target window belongs to a Protected App");
             }
             if live.hit_pid != Some(expect_pid) {
@@ -372,7 +442,7 @@ mod tests {
                     expect_pid: Some(42),
                 },
                 &base,
-                false,
+                Lift::setting(false),
             )
             .is_ok()
         );
@@ -388,7 +458,7 @@ mod tests {
                     expect_pid: Some(42),
                 },
                 &swapped,
-                false,
+                Lift::setting(false),
             )
             .is_err()
         );
@@ -406,7 +476,7 @@ mod tests {
                     expect_pid: Some(42),
                 },
                 &prot,
-                false,
+                Lift::setting(false),
             )
             .is_err()
         );
@@ -418,7 +488,7 @@ mod tests {
                     expect_pid: Some(42),
                 },
                 &prot,
-                true,
+                Lift::setting(true),
             )
             .is_ok()
         );
@@ -437,7 +507,7 @@ mod tests {
                         expect_pid: Some(42),
                     },
                     &self_hit,
-                    unrestricted,
+                    Lift::setting(unrestricted),
                 )
                 .is_err()
             );
@@ -454,7 +524,7 @@ mod tests {
                         expect_pid: Some(42),
                     },
                     &drag_to_self,
-                    unrestricted,
+                    Lift::setting(unrestricted),
                 )
                 .is_err()
             );
@@ -469,7 +539,7 @@ mod tests {
                         expect_pid: Some(42),
                     },
                     &front_self,
-                    unrestricted,
+                    Lift::setting(unrestricted),
                 )
                 .is_err()
             );
@@ -480,9 +550,12 @@ mod tests {
             assert!(
                 verify_execution(
                     area(),
-                    TargetExpectation::Element { expect_pid: 42 },
+                    TargetExpectation::Element {
+                        expect_pid: 42,
+                        secure_field: false,
+                    },
                     &locked,
-                    unrestricted,
+                    Lift::setting(unrestricted),
                 )
                 .is_err()
             );
@@ -502,7 +575,7 @@ mod tests {
                     expect_pid: Some(42),
                 },
                 &drag_to_prot,
-                false,
+                Lift::setting(false),
             )
             .is_err()
         );
@@ -515,7 +588,7 @@ mod tests {
                     expect_pid: Some(42),
                 },
                 &drag_to_prot,
-                true,
+                Lift::setting(true),
             )
             .is_ok()
         );
@@ -527,18 +600,24 @@ mod tests {
         assert!(
             verify_execution(
                 area(),
-                TargetExpectation::Element { expect_pid: 42 },
+                TargetExpectation::Element {
+                    expect_pid: 42,
+                    secure_field: false,
+                },
                 &prompt,
-                false,
+                Lift::setting(false),
             )
             .is_err()
         );
         assert!(
             verify_execution(
                 area(),
-                TargetExpectation::Element { expect_pid: 42 },
+                TargetExpectation::Element {
+                    expect_pid: 42,
+                    secure_field: false,
+                },
                 &prompt,
-                true,
+                Lift::setting(true),
             )
             .is_ok()
         );
@@ -550,18 +629,24 @@ mod tests {
         assert!(
             verify_execution(
                 area(),
-                TargetExpectation::Element { expect_pid: 42 },
+                TargetExpectation::Element {
+                    expect_pid: 42,
+                    secure_field: false,
+                },
                 &secure,
-                false,
+                Lift::setting(false),
             )
             .is_err()
         );
         assert!(
             verify_execution(
                 area(),
-                TargetExpectation::Element { expect_pid: 42 },
+                TargetExpectation::Element {
+                    expect_pid: 42,
+                    secure_field: false,
+                },
                 &secure,
-                true,
+                Lift::setting(true),
             )
             .is_ok()
         );
@@ -581,7 +666,7 @@ mod tests {
                     expect_pid: None,
                 },
                 &unverified,
-                false,
+                Lift::setting(false),
             )
             .is_err()
         );
@@ -593,7 +678,7 @@ mod tests {
                     expect_pid: None,
                 },
                 &unverified,
-                true,
+                Lift::setting(true),
             )
             .is_ok()
         );
@@ -610,7 +695,7 @@ mod tests {
                     expect_pid: Some(42),
                 },
                 &other_screen,
-                false,
+                Lift::setting(false),
             )
             .is_err()
         );
@@ -625,10 +710,127 @@ mod tests {
                     expect_pid: Some(42),
                 },
                 &other_app,
-                false,
+                Lift::setting(false),
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn the_users_allow_lifts_protected_apps_and_prompts_only() {
+        let base = LiveObservation {
+            area: area(),
+            hit_pid: Some(42),
+            hit_protected: false,
+            hit_self_ui: false,
+            hit_unverified: false,
+            to_hit_protected: false,
+            to_hit_self_ui: false,
+            to_hit_unverified: false,
+            front_pid: Some(42),
+            front_protected: false,
+            front_self_ui: false,
+            focused_on_display: true,
+            screen_locked: false,
+            system_prompt: false,
+            secure_input: false,
+        };
+        let allowed = Lift {
+            unrestricted: false,
+            user_allowed: true,
+        };
+        let click = TargetExpectation::Pointer {
+            point: (100.0, 200.0),
+            expect_pid: Some(42),
+        };
+        let keys = TargetExpectation::Keyboard {
+            expect_pid: Some(42),
+        };
+        // A prompt on screen, or a Protected App under the point: the
+        // mode alone refuses; the user's Allow and No restrictions run it.
+        for live in [
+            LiveObservation {
+                system_prompt: true,
+                ..base
+            },
+            LiveObservation {
+                hit_protected: true,
+                front_protected: true,
+                ..base
+            },
+        ] {
+            assert!(verify_execution(area(), click, &live, Lift::setting(false)).is_err());
+            assert!(verify_execution(area(), click, &live, allowed).is_ok());
+            assert!(verify_execution(area(), click, &live, Lift::setting(true)).is_ok());
+            assert!(verify_execution(area(), keys, &live, allowed).is_ok());
+        }
+        let drag = TargetExpectation::Drag {
+            from: (10.0, 10.0),
+            to: (200.0, 200.0),
+            expect_pid: Some(42),
+        };
+        let drag_to_protected = LiveObservation {
+            to_hit_protected: true,
+            ..base
+        };
+        assert!(verify_execution(area(), drag, &drag_to_protected, Lift::setting(false)).is_err());
+        assert!(verify_execution(area(), drag, &drag_to_protected, allowed).is_ok());
+        // The Allow still checks the target, and lifts neither the lock,
+        // Agent Screen's own windows, Secure Input, a password field nor
+        // an unverified target.
+        let swapped = LiveObservation {
+            system_prompt: true,
+            hit_pid: Some(7),
+            ..base
+        };
+        assert!(verify_execution(area(), click, &swapped, allowed).is_err());
+        for live in [
+            LiveObservation {
+                screen_locked: true,
+                ..base
+            },
+            LiveObservation {
+                hit_self_ui: true,
+                ..base
+            },
+            LiveObservation {
+                secure_input: true,
+                ..base
+            },
+            LiveObservation {
+                hit_unverified: true,
+                ..base
+            },
+        ] {
+            assert!(
+                verify_execution(area(), click, &live, allowed).is_err(),
+                "{live:?}"
+            );
+        }
+        let password = TargetExpectation::Element {
+            expect_pid: 42,
+            secure_field: true,
+        };
+        assert!(verify_execution(area(), password, &base, allowed).is_err());
+        assert!(verify_execution(area(), password, &base, Lift::setting(true)).is_ok());
+    }
+
+    #[test]
+    fn password_fields_and_allow_needs() {
+        assert!(is_secure_field(Some("AXSecureTextField"), None));
+        assert!(is_secure_field(
+            Some("AXTextField"),
+            Some("AXSecureTextField")
+        ));
+        assert!(!is_secure_field(Some("AXTextField"), None));
+        assert!(!is_secure_field(None, None));
+        assert!(authorize_element(true, false).is_err());
+        assert!(authorize_element(true, true).is_ok());
+        assert!(authorize_element(false, false).is_ok());
+        assert!(needs_user_allow(true, false, false));
+        assert!(needs_user_allow(false, true, false));
+        assert!(!needs_user_allow(false, false, false));
+        assert!(!needs_user_allow(true, true, true));
     }
 
     #[test]

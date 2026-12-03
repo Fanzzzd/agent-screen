@@ -8,7 +8,9 @@ use crate::input_queue::{Click, Direct, DirectAction, Drag, MenuItem, Plan};
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{ax, cg, input, screenshot, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
-use agent_screen_model::direct_input::{LiveObservation, TargetExpectation, verify_execution};
+use agent_screen_model::direct_input::{
+    Lift, LiveObservation, TargetExpectation, verify_execution,
+};
 use agent_screen_model::open_menu::AIM_GONE;
 use agent_screen_model::{real_click, real_drag};
 use std::collections::BTreeMap;
@@ -53,8 +55,13 @@ fn observe_direct(
     need_focus: bool,
 ) -> LiveObservation {
     let me = std::process::id() as i32;
-    let (screen_locked, system_prompt, secure_input) = crate::mac::activity::live_guards();
+    let (screen_locked, system_prompt, mut secure_input) = crate::mac::activity::live_guards();
     let front_pid = crate::mac::app::frontmost_pid();
+    // A focused password field counts as Secure Input for keyboard steps:
+    // web password fields don't always turn macOS Secure Input on.
+    if need_focus && !secure_input {
+        secure_input = front_pid.is_some_and(ax::focused_secure_field);
+    }
     let front_self_ui = front_pid == Some(me);
     let front_protected = front_pid.is_some_and(crate::autonomy::is_protected_pid_raw);
     let (hit_pid, hit_self_ui, hit_unverified) = if let Some(target) = target_window {
@@ -123,9 +130,19 @@ fn observe_direct(
     }
 }
 
+/// What lifts the blocks for this loan now: No restrictions is read live,
+/// so turning it off stops the next step.
+fn lift(user_allowed: bool) -> Lift {
+    Lift {
+        unrestricted: crate::autonomy::unrestricted(),
+        user_allowed,
+    }
+}
+
 fn direct_containment_ok(
     display: DisplayId,
     area: Rect,
+    user_allowed: bool,
     ok: &AtomicBool,
     check: impl FnOnce() -> Option<&'static str>,
 ) -> bool {
@@ -149,13 +166,12 @@ fn direct_containment_ok(
         if locked {
             return Some("the Mac's screen is locked");
         }
-        if !crate::autonomy::unrestricted() {
-            if prompt {
-                return Some("a macOS system prompt is on screen");
-            }
-            if secure {
-                return Some("Secure Input is active");
-            }
+        let lift = lift(user_allowed);
+        if prompt && !lift.unrestricted && !lift.user_allowed {
+            return Some("a macOS system prompt is on screen");
+        }
+        if secure && !lift.unrestricted {
+            return Some("Secure Input is active");
         }
         if let Some(why) = check() {
             return Some(why);
@@ -185,16 +201,21 @@ fn containment_ok(
     why.is_none()
 }
 
-pub fn execute(display: DisplayId, plan: Plan, ok: &AtomicBool) -> Outcome {
+/// Run an approved loan. `user_allowed`: the user allowed this very
+/// request on its card (`Request::approved` of an `each` request), which
+/// lifts the Protected App and macOS prompt blocks for a direct action on
+/// a User Display (ADR 0032).
+pub fn execute(display: DisplayId, plan: Plan, ok: &AtomicBool, user_allowed: bool) -> Outcome {
     let area = cg::display_bounds(display);
     match plan {
         Plan::Click(click) => execute_click(display, area, click, ok),
         Plan::MenuItem(item) => execute_menu_item(display, area, item, ok),
         Plan::Drag(drag) => execute_drag(display, area, drag, ok),
-        Plan::Direct(direct) => execute_direct(display, area, direct, ok),
+        Plan::Direct(direct) => execute_direct(display, area, direct, ok, user_allowed),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pointer_step_ok(
     display: DisplayId,
     area: Rect,
@@ -202,15 +223,16 @@ fn pointer_step_ok(
     point: (f64, f64),
     expect_pid: Option<i32>,
     expect_window: Option<u32>,
+    user_allowed: bool,
     ok: &AtomicBool,
 ) -> bool {
-    direct_containment_ok(display, area, ok, || {
+    direct_containment_ok(display, area, user_allowed, ok, || {
         let live = observe_direct(display, area, Some(point), None, None, false);
         if let Err(why) = verify_execution(
             expected_area,
             TargetExpectation::Pointer { point, expect_pid },
             &live,
-            crate::autonomy::unrestricted(),
+            lift(user_allowed),
         ) {
             return Some(why);
         }
@@ -225,17 +247,22 @@ fn pointer_step_ok(
     })
 }
 
-fn execute_direct(display: DisplayId, area: Rect, direct: Direct, ok: &AtomicBool) -> Outcome {
-    let unrestricted = crate::autonomy::unrestricted();
+fn execute_direct(
+    display: DisplayId,
+    area: Rect,
+    direct: Direct,
+    ok: &AtomicBool,
+    user_allowed: bool,
+) -> Outcome {
     let check = |point: Option<(f64, f64)>| {
-        direct_containment_ok(display, area, ok, || {
+        direct_containment_ok(display, area, user_allowed, ok, || {
             point
                 .is_some_and(|p| !area.contains(p))
                 .then_some("the point is outside its authorized display")
         })
     };
     let keyboard_step_ok = |expected_front: Option<i32>| {
-        direct_containment_ok(display, area, ok, || {
+        direct_containment_ok(display, area, user_allowed, ok, || {
             let live = observe_direct(display, area, None, None, None, true);
             verify_execution(
                 direct.area,
@@ -243,7 +270,7 @@ fn execute_direct(display: DisplayId, area: Rect, direct: Direct, ok: &AtomicBoo
                     expect_pid: expected_front,
                 },
                 &live,
-                crate::autonomy::unrestricted(),
+                lift(user_allowed),
             )
             .err()
         }) && !real_input::touched()
@@ -258,12 +285,21 @@ fn execute_direct(display: DisplayId, area: Rect, direct: Direct, ok: &AtomicBoo
                     expect_pid: direct.target_pid,
                 },
                 &live,
-                unrestricted,
+                lift(user_allowed),
             ) {
                 return Outcome::Refused(why);
             }
             real_input::direct_click(at, click, objc2_core_graphics::CGEventFlags(flags), || {
-                pointer_step_ok(display, area, direct.area, at, direct.target_pid, None, ok)
+                pointer_step_ok(
+                    display,
+                    area,
+                    direct.area,
+                    at,
+                    direct.target_pid,
+                    None,
+                    user_allowed,
+                    ok,
+                )
             })
         }
         DirectAction::Move { at, flags } => {
@@ -275,12 +311,21 @@ fn execute_direct(display: DisplayId, area: Rect, direct: Direct, ok: &AtomicBoo
                     expect_pid: direct.target_pid,
                 },
                 &live,
-                unrestricted,
+                lift(user_allowed),
             ) {
                 return Outcome::Refused(why);
             }
             real_input::direct_move(at, objc2_core_graphics::CGEventFlags(flags), || {
-                pointer_step_ok(display, area, direct.area, at, direct.target_pid, None, ok)
+                pointer_step_ok(
+                    display,
+                    area,
+                    direct.area,
+                    at,
+                    direct.target_pid,
+                    None,
+                    user_allowed,
+                    ok,
+                )
             })
         }
         DirectAction::Drag {
@@ -298,7 +343,7 @@ fn execute_direct(display: DisplayId, area: Rect, direct: Direct, ok: &AtomicBoo
                     expect_pid: direct.target_pid,
                 },
                 &live,
-                unrestricted,
+                lift(user_allowed),
             ) {
                 return Outcome::Refused(why);
             }
@@ -309,7 +354,7 @@ fn execute_direct(display: DisplayId, area: Rect, direct: Direct, ok: &AtomicBoo
                 objc2_core_graphics::CGEventFlags(flags),
                 |pt, pressed| {
                     if !pressed {
-                        direct_containment_ok(display, area, ok, || {
+                        direct_containment_ok(display, area, user_allowed, ok, || {
                             let live =
                                 observe_direct(display, area, Some(from), Some(to), None, false);
                             verify_execution(
@@ -320,12 +365,21 @@ fn execute_direct(display: DisplayId, area: Rect, direct: Direct, ok: &AtomicBoo
                                     expect_pid: direct.target_pid,
                                 },
                                 &live,
-                                crate::autonomy::unrestricted(),
+                                lift(user_allowed),
                             )
                             .err()
                         })
                     } else {
-                        pointer_step_ok(display, area, direct.area, pt, None, None, ok)
+                        pointer_step_ok(
+                            display,
+                            area,
+                            direct.area,
+                            pt,
+                            None,
+                            None,
+                            user_allowed,
+                            ok,
+                        )
                     }
                 },
             )
@@ -339,12 +393,21 @@ fn execute_direct(display: DisplayId, area: Rect, direct: Direct, ok: &AtomicBoo
                     expect_pid: direct.target_pid,
                 },
                 &live,
-                unrestricted,
+                lift(user_allowed),
             ) {
                 return Outcome::Refused(why);
             }
             real_input::direct_scroll(at, delta, objc2_core_graphics::CGEventFlags(flags), || {
-                pointer_step_ok(display, area, direct.area, at, direct.target_pid, None, ok)
+                pointer_step_ok(
+                    display,
+                    area,
+                    direct.area,
+                    at,
+                    direct.target_pid,
+                    None,
+                    user_allowed,
+                    ok,
+                )
             })
         }
         DirectAction::Type { text } => {
@@ -355,7 +418,7 @@ fn execute_direct(display: DisplayId, area: Rect, direct: Direct, ok: &AtomicBoo
                     expect_pid: direct.target_pid,
                 },
                 &live,
-                unrestricted,
+                lift(user_allowed),
             ) {
                 return Outcome::Refused(why);
             }
@@ -370,7 +433,7 @@ fn execute_direct(display: DisplayId, area: Rect, direct: Direct, ok: &AtomicBoo
                     expect_pid: direct.target_pid,
                 },
                 &live,
-                unrestricted,
+                lift(user_allowed),
             ) {
                 return Outcome::Refused(why);
             }
@@ -387,7 +450,7 @@ fn execute_direct(display: DisplayId, area: Rect, direct: Direct, ok: &AtomicBoo
                     expect_pid: direct.target_pid,
                 },
                 &live,
-                unrestricted,
+                lift(user_allowed),
             ) {
                 return Outcome::Refused(why);
             }
@@ -406,14 +469,16 @@ fn execute_direct(display: DisplayId, area: Rect, direct: Direct, ok: &AtomicBoo
                     "the element reference expired while waiting; call get_window_state again",
                 );
             };
+            let secure_field = ax::is_secure_field(elem.get());
             let live = observe_direct(display, area, None, None, Some(window), false);
             if let Err(why) = verify_execution(
                 direct.area,
                 TargetExpectation::Element {
                     expect_pid: window.pid,
+                    secure_field,
                 },
                 &live,
-                unrestricted,
+                lift(user_allowed),
             ) {
                 return Outcome::Refused(why);
             }
@@ -427,15 +492,15 @@ fn execute_direct(display: DisplayId, area: Rect, direct: Direct, ok: &AtomicBoo
             }
             // Re-verify live guards and cancellation right after blocking AX
             // verification and immediately before mutating UI state.
-            let unrestricted_now = crate::autonomy::unrestricted();
             let live_now = observe_direct(display, area, None, None, Some(window), false);
             if let Err(why) = verify_execution(
                 direct.area,
                 TargetExpectation::Element {
                     expect_pid: window.pid,
+                    secure_field,
                 },
                 &live_now,
-                unrestricted_now,
+                lift(user_allowed),
             ) {
                 return Outcome::Refused(why);
             }
@@ -450,7 +515,8 @@ fn execute_direct(display: DisplayId, area: Rect, direct: Direct, ok: &AtomicBoo
                 elem.get(),
                 &action,
                 value.as_deref(),
-                unrestricted_now,
+                secure_field,
+                user_allowed,
                 ok,
             )
         }
@@ -466,20 +532,22 @@ fn execute_direct_element(
     element: &ax::Element,
     action: &str,
     value: Option<&str>,
-    _unrestricted: bool,
+    secure_field: bool,
+    user_allowed: bool,
     ok: &AtomicBool,
 ) -> Outcome {
     let reverify_ax = || {
         !real_input::touched()
-            && direct_containment_ok(display, area, ok, || {
+            && direct_containment_ok(display, area, user_allowed, ok, || {
                 let live = observe_direct(display, area, None, None, Some(window), false);
                 verify_execution(
                     expected_area,
                     TargetExpectation::Element {
                         expect_pid: window.pid,
+                        secure_field,
                     },
                     &live,
-                    crate::autonomy::unrestricted(),
+                    lift(user_allowed),
                 )
                 .err()
             })
@@ -609,7 +677,7 @@ fn execute_direct_element(
                     expect_pid: Some(window.pid),
                 },
                 &live,
-                crate::autonomy::unrestricted(),
+                lift(user_allowed),
             ) {
                 return Outcome::Refused(why);
             }
@@ -627,6 +695,7 @@ fn execute_direct_element(
                     at,
                     Some(window.pid),
                     Some(window.window_id),
+                    user_allowed,
                     ok,
                 )
             })

@@ -383,6 +383,24 @@ pub fn focused_window_id(pid: i32) -> Option<u32> {
     window_id(&window)
 }
 
+/// Whether `element` is a password field, native or on a web page
+/// (`direct_input::is_secure_field`).
+pub fn is_secure_field(element: &AXUIElement) -> bool {
+    agent_screen_model::direct_input::is_secure_field(
+        string_attribute(element, "AXRole").as_deref(),
+        string_attribute(element, "AXSubrole").as_deref(),
+    )
+}
+
+/// Whether app `pid`'s focused element is a password field. Web password
+/// fields in Chromium, Electron and Safari don't always turn on Secure
+/// Input, so keyboard steps on a User Display read this too.
+pub fn focused_secure_field(pid: i32) -> bool {
+    let app = application(pid);
+    unsafe { app.set_messaging_timeout(0.1) };
+    element_attribute(&app, "AXFocusedUIElement").is_some_and(|el| is_secure_field(&el))
+}
+
 fn focused_window_or_sheet_id(pid: i32) -> Option<u32> {
     let app = application(pid);
     unsafe { app.set_messaging_timeout(0.1) };

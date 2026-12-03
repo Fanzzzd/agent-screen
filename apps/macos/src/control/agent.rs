@@ -640,10 +640,8 @@ async fn handle_one(
     cx: &mut AsyncApp,
 ) -> Reply {
     let p = Args(&p);
-    let scoped_display = (!matches!(
-        method,
-        "createDisplay" | "useDisplay" | "listScreens" | "listPhysicalDisplays"
-    ) && !method.starts_with("debug"))
+    let scoped_display = (!matches!(method, "createDisplay" | "useDisplay")
+        && !method.starts_with("debug"))
     .then(|| p.int("displayId"))
     .flatten()
     .map(|id| id as DisplayId);
@@ -663,6 +661,10 @@ async fn handle_one(
             }),
         )
     });
+    // A setting that is off answers before any permission prompt.
+    if method == "useDisplay" && !crate::autonomy::user_displays() {
+        return Err(user_displays_off());
+    }
     if needs_permissions(method) {
         permitted(cx).await?;
         if cx
@@ -714,10 +716,8 @@ async fn handle_one(
             }
         }
     }
-    if !matches!(
-        method,
-        "createDisplay" | "useDisplay" | "listScreens" | "listPhysicalDisplays"
-    ) && !method.starts_with("debug")
+    if !matches!(method, "createDisplay" | "useDisplay")
+        && !method.starts_with("debug")
         && let Some(id) = p.int("displayId")
     {
         let id = id as DisplayId;
@@ -787,7 +787,6 @@ async fn handle_one(
         }
     };
     let result: Result<Value, ControlError> = match method {
-        "listScreens" | "listPhysicalDisplays" => list_screens(&core, cx),
         "useDisplay" => use_display(&core, connection, &p, cx).await,
         "createDisplay" => {
             let mut reply = create_display(&core, connection, &p, cx).await?;
@@ -3209,6 +3208,10 @@ async fn element_action(
     // (ADR 0032); the prompt is already on the user's screen.
     if binding.kind != crate::model::DisplayKind::User {
         guard_prompt_window(id, window.target, cx).await?;
+    } else {
+        // Protected App policy first: nothing reads the window's tree
+        // before it allows that.
+        verify_user_display_window_read(core, &binding, window.target, cx).await?;
     }
     // Validate the requested result root before any action occurs.
     read_root(core, id, window.target, scope.root, cx).await?;
@@ -3592,8 +3595,6 @@ fn needs_permissions(method: &str) -> bool {
             | "setDisposition"
             | "windowAccess"
             | "listWindows"
-            | "listScreens"
-            | "listPhysicalDisplays"
             | "agentReady"
             | "reportContext"
             | "fileReport"
@@ -3979,13 +3980,13 @@ fn screens_json(screens: &[agent_screen_model::physical_display::PhysicalScreen]
         .collect()
 }
 
-fn list_screens(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Value, ControlError> {
-    let screens = collect_physical_screens(core, cx);
-    Ok(json!({
-        "enabled": crate::autonomy::user_displays(),
-        "autonomyMode": crate::autonomy::mode().as_str(),
-        "screens": screens_json(&screens),
-    }))
+/// `use_display` while "Allow agents on your screens" is off.
+fn user_displays_off() -> ControlError {
+    ControlError {
+        blocked: None,
+        code: "disabled",
+        message: "Access to the user's screens is off. Tell the user to enable \"Allow agents on your screens\" in Agent Screen Settings or under Autonomy in the menu bar icon, then call use_display again.".into(),
+    }
 }
 
 async fn use_display(
@@ -3995,11 +3996,7 @@ async fn use_display(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     if !crate::autonomy::user_displays() {
-        return Err(ControlError {
-            blocked: None,
-            code: "disabled",
-            message: "Access to the user's screens is off. Tell the user to enable \"Allow agents on your screens\" in Agent Screen Settings or under Autonomy in the menu bar icon, then call use_display again.".into(),
-        });
+        return Err(user_displays_off());
     }
     let session_key = p
         .string("sessionKey")
@@ -4057,7 +4054,7 @@ async fn use_display(
         "reused": reused,
         "autonomyMode": mode.as_str(),
         "screens": screens_json(&updated_screens),
-        "note": "Attached to the user's physical screen. Coordinates cover the full screen including the menu bar and system dialogs. All pointer, keyboard, and mutating act_on_element actions use real input through the Input Queue under Autonomy Mode (Ask prompts the user; Auto runs when hands are at rest; YOLO runs immediately; user movement, key press, or Control-Option-Command-Period stops input). Keyboard input goes to the focused window on this screen; clipboard shortcuts work normally. launch_app, place_window, set_disposition, window_access, request_control, record_display, and left_mouse_down/left_mouse_up are not supported here. Call end_display to detach without closing or moving any window.",
+        "note": "Attached to the user's physical screen. Coordinates cover the full screen including the menu bar and system dialogs. All pointer, keyboard, and mutating act_on_element actions use real input through the Input Queue under Autonomy Mode (Ask prompts the user; Auto runs when hands are at rest; YOLO runs immediately; user movement, key press, or Control-Option-Command-Period stops input). Keyboard input goes to the focused window on this screen; clipboard shortcuts work normally. Input on a macOS prompt or a Protected App waits for the user's Allow on its card in every mode, and that Allow covers that one action; password fields are refused. launch_app, place_window, set_disposition, window_access, request_control, record_display, and left_mouse_down/left_mouse_up are not supported here. Call end_display to detach without closing or moving any window.",
     }))
 }
 
@@ -4093,6 +4090,26 @@ async fn queued_direct_input(
             .map(|d| d.name.clone())
             .unwrap_or_else(|| format!("Display {id}"))
     });
+    // A Protected App target (a drag's destination included) or a macOS
+    // prompt on screen: only the user's Allow on the card runs it.
+    let drag_to = match &action {
+        crate::input_queue::DirectAction::Drag { to, .. } => Some(*to),
+        _ => None,
+    };
+    let needs_allow = off(cx, move || {
+        let protected = |pid: Option<i32>| pid.is_some_and(crate::autonomy::is_protected_pid_raw);
+        let to_pid = drag_to
+            .and_then(cg::user_display_hit_at)
+            .filter(|h| h.owner_known)
+            .map(|h| h.target.pid);
+        let (_, prompt, _) = crate::mac::activity::live_guards();
+        agent_screen_model::direct_input::needs_user_allow(
+            protected(target_pid) || protected(to_pid),
+            prompt,
+            crate::autonomy::unrestricted(),
+        )
+    })
+    .await;
     let owner = match core.read_with(cx, |c, _| c.input_queue.owner(id, connection)) {
         Ok(owner) => owner,
         Err(err) => {
@@ -4105,6 +4122,7 @@ async fn queued_direct_input(
         display_name,
         target_pid,
         action,
+        needs_allow,
     });
     let request = match core.update(cx, |c, cx| {
         let result = c
@@ -4190,6 +4208,20 @@ async fn user_element_action(
     let Some(kind) = classify_element_action(action) else {
         return Err(ControlError::invalid(format!("unknown action {action}")));
     };
+    // Password fields stay out while No restrictions is off, whatever the
+    // action: macOS Secure Input doesn't cover every web password field.
+    let e = ax::Sendable(element.clone());
+    let secure_field = off(cx, move || ax::is_secure_field(e.get())).await;
+    if let Err(why) = agent_screen_model::direct_input::authorize_element(
+        secure_field,
+        crate::autonomy::unrestricted(),
+    ) {
+        return Err(ControlError {
+            blocked: None,
+            code: "blocked",
+            message: why.into(),
+        });
+    }
     let e = ax::Sendable(element.clone());
     if kind == ElementOpKind::ReadOnly {
         verify_user_display_window_read(core, binding, window, cx).await?;

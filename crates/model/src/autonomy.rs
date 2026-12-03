@@ -113,9 +113,13 @@ pub struct Setting {
     pub protected: BTreeSet<String>,
     /// Whether agents may attach to the user's physical screens (`use_display`).
     pub user_displays: bool,
-    /// Disable Agent Screen's blocks on Protected Apps, System Prompts,
-    /// Secure Input and Kept Windows.
+    /// No restrictions: Agent Screen's blocks on Protected Apps, macOS
+    /// prompts, Secure Input and Kept Windows are lifted. Memory only, as
+    /// YOLO: it ends with a lock, sleep, a user switch or a restart.
     pub unrestricted: bool,
+    /// Why No restrictions last turned itself off, until it is turned on
+    /// again.
+    pub unrestricted_ended: Option<YoloEnd>,
 }
 
 impl Setting {
@@ -153,6 +157,18 @@ impl Setting {
 
     pub fn set_unrestricted(&mut self, on: bool) {
         self.unrestricted = on;
+        self.unrestricted_ended = None;
+    }
+
+    /// No restrictions ended by itself, for the same reasons YOLO does.
+    /// False when it was not on.
+    pub fn end_unrestricted(&mut self, why: YoloEnd) -> bool {
+        if !self.unrestricted {
+            return false;
+        }
+        self.unrestricted = false;
+        self.unrestricted_ended = Some(why);
+        true
     }
 
     /// Stop: the chord, the Input Bar's Stop or the menu's. Always Ask.
@@ -175,21 +191,26 @@ impl Setting {
         true
     }
 
-    /// What the file holds. `yolo` is never written: while it is on the
-    /// file says it ended on a restart, which a clean end overwrites, so
-    /// after a crash or an update that line is true.
+    /// What the file holds. `yolo` and `unrestricted` are never written:
+    /// while one is on the file says it ended on a restart, which a clean
+    /// end overwrites, so after a crash or an update that line is true.
     pub fn to_json(&self) -> Value {
         let ended = if self.yolo {
             Some(YoloEnd::Restarted)
         } else {
             self.yolo_ended
         };
+        let unrestricted_ended = if self.unrestricted {
+            Some(YoloEnd::Restarted)
+        } else {
+            self.unrestricted_ended
+        };
         json!({
             "mode": self.base.mode().as_str(),
             "protected": self.protected.iter().collect::<Vec<_>>(),
             "yoloEnded": ended.map(YoloEnd::as_str),
             "allowUserDisplays": self.user_displays,
-            "unrestricted": self.unrestricted,
+            "unrestrictedEnded": unrestricted_ended.map(YoloEnd::as_str),
         })
     }
 
@@ -222,12 +243,17 @@ impl Setting {
             (None, None) => Some(false),
             _ => None,
         };
-        let unrestricted = match value.get("unrestricted") {
-            None => Some(false),
-            Some(Value::Bool(v)) => Some(*v),
-            Some(_) => None,
+        // No restrictions is never loaded on. A file from a build that
+        // stored it on says it ended on a restart.
+        let unrestricted_ended = match value.get("unrestricted") {
+            None | Some(Value::Bool(false)) => value
+                .get("unrestrictedEnded")
+                .and_then(Value::as_str)
+                .and_then(YoloEnd::parse),
+            Some(Value::Bool(true)) => Some(YoloEnd::Restarted),
+            Some(_) => return Setting::default(),
         };
-        let (Some(user_displays), Some(unrestricted)) = (user_displays, unrestricted) else {
+        let Some(user_displays) = user_displays else {
             return Setting::default();
         };
         let Some(mode_str) = value.get("mode").and_then(Value::as_str) else {
@@ -250,11 +276,7 @@ impl Setting {
             "auto" if whole => Base::Auto,
             _ => Base::Ask,
         };
-        let (user_displays, unrestricted) = if matches!(mode_str, "ask" | "auto") && whole {
-            (user_displays, unrestricted)
-        } else {
-            (false, false)
-        };
+        let user_displays = matches!(mode_str, "ask" | "auto") && whole && user_displays;
         let yolo_ended = yolo_ended.flatten();
         Setting {
             base,
@@ -262,7 +284,8 @@ impl Setting {
             yolo_ended,
             protected,
             user_displays,
-            unrestricted,
+            unrestricted: false,
+            unrestricted_ended,
         }
     }
 }
@@ -1374,10 +1397,20 @@ mod tests {
         let json = s.to_json();
         assert_eq!(json.get("allowUserDisplays"), Some(&json!(true)));
         assert!(json.get("userDisplays").is_none());
+        assert!(json.get("unrestricted").is_none());
+        assert_eq!(json.get("unrestrictedEnded"), Some(&json!("restarted")));
         let loaded = Setting::from_json(&json.to_string());
         assert_eq!(loaded.mode(), Mode::Auto);
         assert!(loaded.user_displays);
-        assert!(loaded.unrestricted);
+        // No restrictions never survives a restart, and Settings says why.
+        assert!(!loaded.unrestricted);
+        assert_eq!(loaded.unrestricted_ended, Some(YoloEnd::Restarted));
+        // A file from a build that stored it on loads it off.
+        let stored_on = Setting::from_json(
+            r#"{"mode":"auto","protected":[],"yoloEnded":null,"unrestricted":true}"#,
+        );
+        assert!(!stored_on.unrestricted);
+        assert_eq!(stored_on.unrestricted_ended, Some(YoloEnd::Restarted));
         // Legacy key `userDisplays` is still read.
         let legacy_key = Setting::from_json(
             r#"{"mode":"auto","protected":[],"yoloEnded":null,"userDisplays":true}"#,
@@ -1407,6 +1440,26 @@ mod tests {
         assert_eq!(yolo_file.mode(), Mode::Ask);
         assert!(!yolo_file.user_displays);
         assert!(!yolo_file.unrestricted);
+    }
+
+    #[test]
+    fn unrestricted_ends_by_itself_like_yolo() {
+        let mut s = Setting::default();
+        assert!(!s.end_unrestricted(YoloEnd::Locked));
+        assert_eq!(s.unrestricted_ended, None);
+        s.set_unrestricted(true);
+        for why in [YoloEnd::Locked, YoloEnd::Slept, YoloEnd::SwitchedOut] {
+            s.set_unrestricted(true);
+            assert!(s.end_unrestricted(why));
+            assert!(!s.unrestricted);
+            assert_eq!(s.unrestricted_ended, Some(why));
+        }
+        // Turning it on again clears the line.
+        s.set_unrestricted(true);
+        assert_eq!(s.unrestricted_ended, None);
+        // Stop leaves it alone: Ask still stops input on its own.
+        s.stop();
+        assert!(s.unrestricted);
     }
 
     #[test]

@@ -94,8 +94,12 @@ pub struct Setup {
     pub glow_caption: bool,
     /// Whether agents may attach to physical displays (ADR 0032).
     pub user_displays: bool,
-    /// Whether Agent Screen skips its own app/prompt/secure-input blocks (ADR 0032).
+    /// Whether Agent Screen skips its own app/prompt/secure-input blocks,
+    /// why it last turned itself off, and whether its confirmation shows
+    /// (ADR 0032).
     pub unrestricted: bool,
+    pub unrestricted_ended: Option<YoloEnd>,
+    pub unrestricted_confirm: bool,
     icon: Arc<gpui::Image>,
 }
 
@@ -268,6 +272,8 @@ impl Setup {
             glow_caption: false,
             user_displays: crate::autonomy::user_displays(),
             unrestricted: crate::autonomy::unrestricted(),
+            unrestricted_ended: None,
+            unrestricted_confirm: false,
             icon,
         }
     }
@@ -791,6 +797,29 @@ pub fn yolo_ended_line(why: YoloEnd) -> &'static str {
             "Agent Screen 重启后 YOLO 已关闭",
         ),
         // Stop is the user's own act: no line.
+        YoloEnd::Stopped => "",
+    }
+}
+
+/// Why No restrictions turned itself off, until it is turned on again.
+pub fn unrestricted_ended_line(why: YoloEnd) -> &'static str {
+    match why {
+        YoloEnd::Locked => t(
+            "No restrictions turned off when your Mac locked.",
+            "Mac 锁定后已关闭「不拦截任何弹窗与 app」",
+        ),
+        YoloEnd::Slept => t(
+            "No restrictions turned off when your Mac slept.",
+            "Mac 睡眠后已关闭「不拦截任何弹窗与 app」",
+        ),
+        YoloEnd::SwitchedOut => t(
+            "No restrictions turned off when you switched users.",
+            "切换用户后已关闭「不拦截任何弹窗与 app」",
+        ),
+        YoloEnd::Restarted => t(
+            "No restrictions turned off when Agent Screen restarted.",
+            "Agent Screen 重启后已关闭「不拦截任何弹窗与 app」",
+        ),
         YoloEnd::Stopped => "",
     }
 }
@@ -1718,28 +1747,34 @@ impl Setup {
         )
     }
 
-    /// Whether Agent Screen bypasses its own blocks on Protected Apps, system
-    /// prompts, secure input, and Kept Windows (ADR 0032).
+    /// No restrictions (ADR 0032): what it lifts, why it last turned itself
+    /// off, and its confirmation in place, as YOLO's. Off applies at once.
     fn unrestricted_row(&self, theme: &Theme) -> impl IntoElement {
         let on = self.unrestricted;
         let shell = self.shell.clone();
         let detail = if on {
             t(
-                "Agent Screen does not block protected apps, system prompts, secure input or kept windows. macOS itself may still block some privacy dialogs",
-                "Agent Screen 不拦截受保护 app、系统弹窗、安全输入与保留窗口；macOS 系统自身仍可能限制部分隐私权限弹窗",
+                "On. Agent Screen doesn’t stop agents at protected apps, macOS prompts, password fields or kept windows. Turns off when your Mac locks or sleeps, you switch users or Agent Screen restarts",
+                "已开启。Agent Screen 不再拦截受保护的 app、系统弹窗、密码框和保留窗口。Mac 锁定或睡眠、切换用户或 Agent Screen 重启后自动关闭",
             )
         } else {
             t(
-                "Off. Protected apps, system prompts and secure input still pause or ask",
-                "已关闭。受保护 app、系统弹窗与安全输入仍会暂停或询问",
+                "Off. Protected apps, macOS prompts, password fields and kept windows stay with you",
+                "已关闭。受保护的 app、系统弹窗、密码框和保留窗口仍归你",
             )
         };
+        let ended = self
+            .unrestricted_ended
+            .filter(|_| !on)
+            .map(unrestricted_ended_line)
+            .filter(|line| !line.is_empty())
+            .map(|line| (line.to_string(), theme.secondary));
         let action = key_button(
             "setup-unrestricted",
             if on {
                 t("Turn Off", "关闭")
             } else {
-                t("Turn On", "开启")
+                t("Turn On…", "开启…")
             }
             .into(),
             None,
@@ -1751,18 +1786,71 @@ impl Setup {
             },
         )
         .into_any_element();
-        item(
-            badge(
-                "icons/alert.svg",
-                if on { theme.orange } else { theme.secondary },
-                on,
-            ),
-            t("No restrictions", "不拦截任何弹窗与 app").into(),
-            detail.into(),
-            None,
-            action,
-            theme,
-        )
+        let confirm = (self.unrestricted_confirm && !on).then(|| {
+            let (go, cancel) = (self.shell.clone(), self.shell.clone());
+            div()
+                .mx(px(14.))
+                .mb(px(12.))
+                .p(px(12.))
+                .rounded(px(10.))
+                .bg(theme.orange.opacity(0.08))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(t("Turn on No restrictions?", "开启「不拦截任何弹窗与 app」？")),
+                )
+                .child(
+                    div().text_size(px(11.5)).text_color(theme.secondary).child(t(
+                        "Agents may then use System Settings, password managers and other protected apps, click macOS prompts, type into password fields and Secure Input, and take kept windows. Ask mode and a locked screen still stop them. It turns off when your Mac locks or sleeps, you switch users or Agent Screen restarts.",
+                        "agent 将可以使用系统设置、密码管理器等受保护的 app，点击系统弹窗，在密码框和安全输入中输入，并取用保留窗口。询问模式和锁屏仍会拦住它们。Mac 锁定或睡眠、切换用户或 Agent Screen 重启后自动关闭",
+                    )),
+                )
+                .child(
+                    div()
+                        .mt(px(6.))
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(key_button(
+                            "setup-unrestricted-cancel",
+                            t("Cancel", "取消").into(),
+                            None,
+                            theme,
+                            move |cx| tell(&cancel, cx, |shell, cx| shell.cancel_unrestricted(cx)),
+                        ))
+                        .child(key_button(
+                            "setup-unrestricted-confirm",
+                            t("Turn On", "开启").into(),
+                            Some(theme.orange),
+                            theme,
+                            move |cx| {
+                                tell(&go, cx, |shell, cx| {
+                                    shell.confirm_unrestricted(crate::autonomy::Source::Settings, cx)
+                                })
+                            },
+                        )),
+                )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .child(item(
+                badge(
+                    "icons/alert.svg",
+                    if on { theme.orange } else { theme.secondary },
+                    on,
+                ),
+                t("No restrictions", "不拦截任何弹窗与 app").into(),
+                detail.into(),
+                ended,
+                action,
+                theme,
+            ))
+            .children(confirm)
     }
 
     /// Agents' bug reports: on, each waiting on the card for the user, or
