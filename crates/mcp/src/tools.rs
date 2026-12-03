@@ -223,7 +223,7 @@ pub fn definitions() -> Vec<Value> {
         )),
         tool(
             "use_display",
-            "Attach to a physical display of this Mac",
+            "Attach to the user's screen or a phone",
             &[
                 "Attach to one of the user's physical displays (main or external) when a task must happen on their own screen,",
                 "such as clicking a macOS permission dialog, menu bar item, or window that cannot move.",
@@ -233,11 +233,20 @@ pub fn definitions() -> Vec<Value> {
                 "width and height are in points; scale is screenshot pixels per point. Coordinates cover the full screen including the menu bar.",
                 "Pointer, keyboard, and mutating act_on_element actions use real input through the Input Queue under Autonomy Mode.",
                 "Prefer create_display for isolated background GUI work; call end_display to detach without closing or moving any window.",
+                "With phone, attach instead to a phone connected to this Mac: an Android device or emulator (ADB), an iPhone over USB",
+                "(WebDriverAgent), iPhone Mirroring or a booted iOS Simulator. The reply has display_kind phone, a screenshot, and phones,",
+                "every connected phone. computer, get_window_state, act_on_element, launch_app, request_help, request_control,",
+                "wait_for_control and end_display then take its display_id; input goes straight to the phone, never through the user's",
+                "pointer or keyboard, and needs no \"Allow agents on your screens\". The user may be asked on a card first.",
             ],
             object(
                 json!({
                     "screen": { "type": "string", "description": "\"main\" (default) or part of a physical display's name, such as \"Studio Display\" or \"Built-in\". Omit if passing screen_id." },
                     "screen_id": { "type": "integer", "description": "Exact physical screen_id from a previous use_display reply's screens list. Omit if passing screen." },
+                    "phone": { "type": "string", "description": "Attach to a connected phone: \"any\" when one is connected, its phone_id or part of its name from phones, or a platform (android, ios_usb, iphone_mirroring, ios_simulator). Not with screen or screen_id." },
+                    "user_instruction": user_instruction("operate this phone"),
+                    "reason": { "type": "string", "description": "With phone: a short reason the user sees if they are asked." },
+                    "timeout_seconds": { "type": "number", "minimum": 5, "maximum": 300, "description": "With phone: seconds to wait for the user's answer if they are asked. Default 60." },
                     "title": { "type": "string", "description": "Short task title shown to the user while attached." }
                 }),
                 &[],
@@ -250,7 +259,7 @@ pub fn definitions() -> Vec<Value> {
             &[
                 "Finish with the display. It accepts no more input and its display_id stops working.",
                 "On a virtual Agent Display, windows the user handed over go back to them, remaining windows wait for review (give each a set_disposition first), and an empty display closes.",
-                "On a physical User Display, it detaches without closing or moving any window.",
+                "On a physical User Display, it detaches without closing or moving any window. On a phone, it detaches and closes nothing.",
                 "Your other displays, if any, go on.",
             ],
             object(json!({ "display_id": display_id() }), &["display_id"]),
@@ -294,6 +303,8 @@ pub fn definitions() -> Vec<Value> {
                 "input_pending with a request_id: repeat the action or call input_queue wait. It still runs by itself once the",
                 "user leaves, or at once if they press Let the agent continue, unless another action of yours replaces it.",
                 "The text says how input went in.",
+                "On a phone: left_click taps, double_click double-taps, right_click long-presses, left_click_drag swipes, scroll",
+                "swipes the content, and key takes one phone key: home, back, recents, power, lock, volume_up, volume_down, mute, enter or backspace.",
                 "For a drag left_click_drag can't express, use left_mouse_down, mouse_move steps, then left_mouse_up;",
                 "without a coordinate they act at the pointer.",
                 "A drag that needs the user's pointer, such as one between windows, returns input_pending: nothing was sent; see input_queue.",
@@ -484,6 +495,7 @@ pub fn definitions() -> Vec<Value> {
                 "otherSpace (on a macOS Space the display isn't showing); the note says what to do.",
                 "With strays: true it lists instead your apps' windows that opened off the display, and your windows that left it.",
                 "On a virtual Agent Display it never lists the user's windows (call place_window to ask for one); on a User Display it lists the windows on that physical screen.",
+                "On a phone, its screen is window 1, and apps lists the package or bundle ids launch_app takes.",
             ],
             object(
                 json!({
@@ -543,6 +555,7 @@ pub fn definitions() -> Vec<Value> {
                 "opens in their own process, and the result says shared: true with a note. For a separate profile in a browser",
                 "the user doesn't run, pass arguments such as --user-data-dir=/tmp/profile. It does not reuse the user's existing login session:",
                 "ask the user before making one or signing in.",
+                "On a phone, app is a package or bundle id (list_windows lists them), and open opens a URL.",
             ],
             object(
                 json!({
@@ -592,6 +605,7 @@ pub fn definitions() -> Vec<Value> {
                 "brackets that act_on_element takes, and its center in screenshot pixels. A number stays with its element;",
                 "one whose element went away fails instead of hitting another. In a large window, read first with a small",
                 "max_depth (a branch with unread children is marked \"more inside\"), then read that branch with root.",
+                "On a phone, window 1 is its screen, and the tree comes from Android UI Automator or WebDriverAgent.",
             ],
             object(
                 json!({
@@ -623,6 +637,8 @@ pub fn definitions() -> Vec<Value> {
                 "result picks what comes back: state (default), the whole window state; changes, only the elements that",
                 "appeared (+), changed (~) or went away (-) since the last read with the same root and max_depth, with the",
                 "window image; none, only that it is done. root and max_depth scope the returned state, not the target.",
+                "On a phone: press, click and focus tap; double_click double-taps; right_click and show_menu long-press;",
+                "set_value and insert_text tap the element and type; read_text reads it.",
             ],
             object(
                 json!({
@@ -685,154 +701,6 @@ pub fn definitions() -> Vec<Value> {
                 &["display_id", "window_id"],
             ),
             READ_ONLY,
-        ),
-        always_load(tool(
-            "list_phones",
-            "List connected phone screens",
-            &[
-                "List phones and mobile simulators connected to this Mac: Android devices and emulators via ADB,",
-                "physical iPhones/iPads over USB via WebDriverAgent, macOS iPhone Mirroring, and booted Xcode iOS Simulators.",
-                "Works without create_display. Call this before connect_phone to see phone_id, platform, screen_size and availability.",
-            ],
-            object(json!({}), &[]),
-            READ_ONLY,
-        )),
-        always_load(tool(
-            "connect_phone",
-            "Attach to a connected phone screen",
-            &[
-                "Attach this session to a connected phone screen so you can inspect and operate it directly without stealing",
-                "the user's cursor or keyboard. Returns the phone's metadata and an initial screenshot.",
-                "In Ask mode (or for a physical phone in Auto while the user is active), Agent Screen shows an approval card",
-                "under the menu bar icon and waits for the user to Allow or Decline.",
-                "If the user explicitly told you to operate the phone in this chat, pass their words as user_instruction.",
-                "If only one available phone is connected, phone_id may be omitted.",
-            ],
-            object(
-                json!({
-                    "phone_id": { "type": "string", "description": "phoneId from list_phones. Omit if only one phone is connected." },
-                    "platform": { "type": "string", "enum": ["android", "ios_usb", "iphone_mirroring", "ios_simulator"], "description": "Optional platform filter when phone_id is omitted." },
-                    "title": { "type": "string", "description": "Short task title shown to the user in Peek and the Viewer." },
-                    "reason": { "type": "string", "description": "Short explanation shown on the approval card if the user is asked." },
-                    "user_instruction": user_instruction("operate this phone"),
-                    "timeout_seconds": { "type": "number", "minimum": 5, "maximum": 300, "description": "Seconds to wait for user approval if asked. Default 60." }
-                }),
-                &[],
-            ),
-            PLAIN,
-        )),
-        tool(
-            "disconnect_phone",
-            "Detach from a connected phone screen",
-            &["Release this session's control of a connected phone when finished."],
-            object(
-                json!({
-                    "phone_id": { "type": "string", "description": "phoneId returned by connect_phone." }
-                }),
-                &["phone_id"],
-            ),
-            PLAIN,
-        ),
-        tool(
-            "phone_action",
-            "Operate a connected phone screen",
-            &[
-                "See and operate an attached phone screen. Coordinates are screenshot pixels [x, y] from the top-left corner.",
-                "Each action returns a fresh screenshot unless screenshot is false (list_apps and wait return text only).",
-                "Supported actions: screenshot, tap, double_tap, long_press, swipe (from start_coordinate to coordinate),",
-                "scroll (scroll_direction up/down/left/right, scroll_amount), type (text), key (home, back, recents, lock,",
-                "unlock, power, volume_up, volume_down, enter, backspace, tab, escape, up, down, left, right),",
-                "launch_app (app package/bundle id), terminate_app, open_url (url), list_apps, wait (duration_ms).",
-                "Prefer phone_ui_tree + phone_act_on_element over guessing coordinates when inspecting structured screens.",
-            ],
-            object(
-                json!({
-                    "phone_id": { "type": "string", "description": "phoneId returned by connect_phone." },
-                    "action": {
-                        "type": "string",
-                        "enum": [
-                            "screenshot", "tap", "double_tap", "long_press", "swipe", "scroll",
-                            "type", "key", "launch_app", "terminate_app", "open_url", "list_apps", "wait"
-                        ]
-                    },
-                    "coordinate": coordinate(),
-                    "start_coordinate": coordinate(),
-                    "duration_ms": { "type": "integer", "minimum": 0, "maximum": 30000, "description": "Duration in milliseconds for long_press (default 800), swipe (default 300), or wait (default 1000)." },
-                    "scroll_direction": { "type": "string", "enum": ["up", "down", "left", "right"], "description": "Direction to reveal content for scroll. Default down." },
-                    "scroll_amount": { "type": "integer", "minimum": 1, "maximum": 20, "description": "Scroll distance multiplier (1-20). Default 3." },
-                    "text": { "type": "string", "description": "Text to type for action type." },
-                    "key": { "type": "string", "description": "Logical phone key for action key: home, back, recents, lock, unlock, power, volume_up, volume_down, enter, backspace, tab, escape, up, down, left, right." },
-                    "app": { "type": "string", "description": "App package name (Android) or bundle identifier (iOS) for launch_app / terminate_app." },
-                    "url": { "type": "string", "description": "URL or deep link to open for open_url." },
-                    "screenshot": { "type": "boolean", "description": "false skips the follow-up screenshot. Default true." }
-                }),
-                &["phone_id", "action"],
-            ),
-            PLAIN,
-        ),
-        tool(
-            "phone_ui_tree",
-            "Read a phone screen's UI accessibility tree",
-            &[
-                "Read the numbered UI accessibility tree of an attached Android (uiautomator) or iOS USB (WebDriverAgent) phone.",
-                "Use the returned [N] element numbers with phone_act_on_element. Pass image: true to include a screenshot.",
-            ],
-            object(
-                json!({
-                    "phone_id": { "type": "string", "description": "phoneId returned by connect_phone." },
-                    "root": tree_root(),
-                    "max_depth": max_depth(),
-                    "image": { "type": "boolean", "description": "Include a fresh screenshot alongside the tree. Default false." }
-                }),
-                &["phone_id"],
-            ),
-            READ_ONLY,
-        ),
-        tool(
-            "phone_act_on_element",
-            "Act on a numbered phone UI element",
-            &[
-                "Act on a [N] element from the most recent phone_ui_tree call on this phone.",
-                "Actions: tap (default), double_tap, long_press, set_text (taps the field and types text), or read_text.",
-            ],
-            object(
-                json!({
-                    "phone_id": { "type": "string", "description": "phoneId returned by connect_phone." },
-                    "element": { "type": "integer", "minimum": 1, "description": "Bracketed element number [N] from phone_ui_tree." },
-                    "action": { "type": "string", "enum": ["tap", "double_tap", "long_press", "set_text", "read_text"], "description": "Element action. Default tap." },
-                    "text": { "type": "string", "description": "Text to enter when action is set_text." },
-                    "duration_ms": { "type": "integer", "minimum": 200, "maximum": 10000, "description": "Hold duration in ms for long_press." },
-                    "screenshot": { "type": "boolean", "description": "false skips the follow-up screenshot. Default true." }
-                }),
-                &["phone_id", "element"],
-            ),
-            PLAIN,
-        ),
-        tool(
-            "phone_control",
-            "Coordinate Takeover and Help Requests on a phone",
-            &[
-                "Handle user Takeover or request human help on an attached phone.",
-                "wait_for_control waits until the user hands the phone back in the Viewer.",
-                "request_control asks the user to hand the phone back (or ends Takeover immediately if user_instruction relays their explicit chat command).",
-                "request_help pauses agent input and asks the user to complete a step on the phone (such as Face ID, biometric auth, login, or payment).",
-            ],
-            object(
-                json!({
-                    "phone_id": { "type": "string", "description": "phoneId returned by connect_phone." },
-                    "action": { "type": "string", "enum": ["wait_for_control", "request_control", "request_help"] },
-                    "reason": { "type": "string", "description": "Short reason shown to the user for request_help or request_control." },
-                    "steps": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional step-by-step instructions for request_help."
-                    },
-                    "user_instruction": user_instruction("resume operating this phone"),
-                    "timeout_seconds": timeout()
-                }),
-                &["phone_id", "action"],
-            ),
-            PLAIN,
         ),
     ]
 }
@@ -1213,259 +1081,8 @@ async fn run_tool(
         "wait_for_change" => wait_for_change(&a, control, cancelled).await,
         "act_on_element" => act_on_element(&a, control).await,
         "computer" => computer(&a, control).await.map(Output::Content),
-        "list_phones" => list_phones(control).await,
-        "connect_phone" => connect_phone(&a, session, control).await,
-        "disconnect_phone" => disconnect_phone(&a, session, control).await,
-        "phone_action" => phone_action(&a, session, control).await,
-        "phone_ui_tree" => phone_ui_tree(&a, session, control).await,
-        "phone_act_on_element" => phone_act_on_element(&a, session, control).await,
-        "phone_control" => phone_control(&a, session, control).await,
         other => Err(ControlError::invalid(format!("unknown tool {other}"))),
     }
-}
-
-async fn list_phones(control: &Control) -> Result<Output, ControlError> {
-    let reply = control.call("listPhones", json!({})).await?;
-    Ok(Output::Object(Value::Object(reply)))
-}
-
-async fn connect_phone(
-    a: &Args<'_>,
-    session: &Session,
-    control: &Control,
-) -> Result<Output, ControlError> {
-    let title = a.string("title")?.unwrap_or_else(|| session.folder.clone());
-    let reply = control
-        .call(
-            "connectPhone",
-            json!({
-                "sessionKey": session.key,
-                "client": session.client,
-                "title": title,
-                "phoneId": a.string("phone_id")?,
-                "platform": a.string("platform")?,
-                "reason": a.string("reason")?,
-                "userInstruction": a.user_instruction()?,
-                "timeoutSeconds": a.number("timeout_seconds")?,
-            }),
-        )
-        .await?;
-    let mut blocks = Vec::new();
-    let mut meta = serde_json::Map::new();
-    for (k, v) in &reply {
-        if k != "image" && k != "mimeType" {
-            meta.insert(k.clone(), v.clone());
-        }
-    }
-    blocks.push(text(
-        serde_json::to_string_pretty(&Value::Object(meta)).unwrap_or_default(),
-    ));
-    if let (Some(img), Some(mime)) = (reply.get("image"), reply.get("mimeType")) {
-        blocks.push(image(img, mime));
-    }
-    Ok(Output::Content(blocks))
-}
-
-async fn disconnect_phone(
-    a: &Args<'_>,
-    session: &Session,
-    control: &Control,
-) -> Result<Output, ControlError> {
-    let phone_id = a
-        .string("phone_id")?
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ControlError::invalid("phone_id is required"))?;
-    let reply = control
-        .call(
-            "disconnectPhone",
-            json!({ "phoneId": phone_id, "sessionKey": session.key }),
-        )
-        .await?;
-    Ok(Output::Object(Value::Object(reply)))
-}
-
-async fn phone_action(
-    a: &Args<'_>,
-    session: &Session,
-    control: &Control,
-) -> Result<Output, ControlError> {
-    let phone_id = a
-        .string("phone_id")?
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ControlError::invalid("phone_id is required"))?;
-    let action = a
-        .one_of(
-            "action",
-            &[
-                "screenshot",
-                "tap",
-                "double_tap",
-                "long_press",
-                "swipe",
-                "scroll",
-                "type",
-                "key",
-                "launch_app",
-                "terminate_app",
-                "open_url",
-                "list_apps",
-                "wait",
-            ],
-        )?
-        .ok_or_else(|| ControlError::invalid("action is required"))?;
-    let coord = a.coordinate("coordinate")?;
-    let start = a.coordinate("start_coordinate")?;
-    let reply = control
-        .call(
-            "phoneAction",
-            json!({
-                "phoneId": phone_id,
-                "sessionKey": session.key,
-                "action": action,
-                "coordinate": coord.map(|(x, y)| json!([x, y])),
-                "startCoordinate": start.map(|(x, y)| json!([x, y])),
-                "durationMs": a.int("duration_ms")?,
-                "scrollDirection": a.string("scroll_direction")?,
-                "scrollAmount": a.int("scroll_amount")?,
-                "text": a.string("text")?,
-                "key": a.string("key")?,
-                "app": a.string("app")?,
-                "url": a.string("url")?,
-                "screenshot": a.bool("screenshot")?.unwrap_or(true),
-            }),
-        )
-        .await?;
-    let mut blocks = Vec::new();
-    let mut meta = serde_json::Map::new();
-    for (k, v) in &reply {
-        if k != "image" && k != "mimeType" {
-            meta.insert(k.clone(), v.clone());
-        }
-    }
-    blocks.push(text(
-        serde_json::to_string_pretty(&Value::Object(meta)).unwrap_or_default(),
-    ));
-    if let (Some(img), Some(mime)) = (reply.get("image"), reply.get("mimeType")) {
-        blocks.push(image(img, mime));
-    }
-    Ok(Output::Content(blocks))
-}
-
-async fn phone_ui_tree(
-    a: &Args<'_>,
-    session: &Session,
-    control: &Control,
-) -> Result<Output, ControlError> {
-    let phone_id = a
-        .string("phone_id")?
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ControlError::invalid("phone_id is required"))?;
-    let reply = control
-        .call(
-            "phoneUiTree",
-            json!({
-                "phoneId": phone_id,
-                "sessionKey": session.key,
-                "root": a.int("root")?,
-                "maxDepth": a.int("max_depth")?,
-                "image": a.bool("image")?.unwrap_or(false),
-            }),
-        )
-        .await?;
-    let tree = reply
-        .get("tree")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let total = reply
-        .get("totalElements")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let mut blocks = vec![text(format!(
-        "Phone {phone_id} UI tree ({total} numbered elements):\n{tree}"
-    ))];
-    if let (Some(img), Some(mime)) = (reply.get("image"), reply.get("mimeType")) {
-        blocks.push(image(img, mime));
-    }
-    Ok(Output::Content(blocks))
-}
-
-async fn phone_act_on_element(
-    a: &Args<'_>,
-    session: &Session,
-    control: &Control,
-) -> Result<Output, ControlError> {
-    let phone_id = a
-        .string("phone_id")?
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ControlError::invalid("phone_id is required"))?;
-    let element = a.require_int("element")?;
-    let action = a
-        .one_of(
-            "action",
-            &["tap", "double_tap", "long_press", "set_text", "read_text"],
-        )?
-        .unwrap_or_else(|| "tap".to_string());
-    let reply = control
-        .call(
-            "phoneActOnElement",
-            json!({
-                "phoneId": phone_id,
-                "sessionKey": session.key,
-                "element": element,
-                "action": action,
-                "text": a.string("text")?,
-                "durationMs": a.int("duration_ms")?,
-                "screenshot": a.bool("screenshot")?.unwrap_or(true),
-            }),
-        )
-        .await?;
-    let mut blocks = Vec::new();
-    let mut meta = serde_json::Map::new();
-    for (k, v) in &reply {
-        if k != "image" && k != "mimeType" {
-            meta.insert(k.clone(), v.clone());
-        }
-    }
-    blocks.push(text(
-        serde_json::to_string_pretty(&Value::Object(meta)).unwrap_or_default(),
-    ));
-    if let (Some(img), Some(mime)) = (reply.get("image"), reply.get("mimeType")) {
-        blocks.push(image(img, mime));
-    }
-    Ok(Output::Content(blocks))
-}
-
-async fn phone_control(
-    a: &Args<'_>,
-    session: &Session,
-    control: &Control,
-) -> Result<Output, ControlError> {
-    let phone_id = a
-        .string("phone_id")?
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ControlError::invalid("phone_id is required"))?;
-    let action = a
-        .one_of(
-            "action",
-            &["wait_for_control", "request_control", "request_help"],
-        )?
-        .ok_or_else(|| ControlError::invalid("action is required"))?;
-    let reply = control
-        .call(
-            "phoneControl",
-            json!({
-                "phoneId": phone_id,
-                "sessionKey": session.key,
-                "action": action,
-                "reason": a.string("reason")?,
-                "steps": a.0.get("steps"),
-                "userInstruction": a.user_instruction()?,
-                "timeoutSeconds": a.number("timeout_seconds")?,
-            }),
-        )
-        .await?;
-    Ok(Output::Object(Value::Object(reply)))
 }
 
 async fn create_display(
@@ -1576,6 +1193,14 @@ async fn use_display(
         ));
     }
     let title = a.string("title")?.unwrap_or_else(|| session.folder.clone());
+    if let Some(phone) = a.string("phone")? {
+        if screen.is_some() || screen_id.is_some() {
+            return Err(ControlError::invalid(
+                "pass phone, or screen or screen_id, not both",
+            ));
+        }
+        return use_phone(a, session, control, phone, title).await;
+    }
     let reply = control
         .call(
             "useDisplay",
@@ -1634,6 +1259,81 @@ async fn use_display(
         out["note"] = note.clone();
     }
     Ok(Output::Object(out))
+}
+
+/// use_display with phone (ADR 0033): the phone's display handle, the
+/// connected phones and a first screenshot.
+async fn use_phone(
+    a: &Args<'_>,
+    session: &Session,
+    control: &Control,
+    phone: String,
+    title: String,
+) -> Result<Output, ControlError> {
+    let reply = control
+        .call(
+            "useDisplay",
+            json!({
+                "sessionKey": session.key,
+                "client": session.client,
+                "title": title,
+                "phone": phone,
+                "userInstruction": a.user_instruction()?,
+                "reason": a.string("reason")?,
+                "timeoutSeconds": a.number("timeout_seconds")?,
+            }),
+        )
+        .await?;
+    let reused = reply.get("reused").and_then(Value::as_bool) == Some(true);
+    if let Some(id) = reply.get("displayId").and_then(Value::as_u64) {
+        control.ledger().made_display(
+            id,
+            agent_screen_model::model::DisplayKind::Phone,
+            &session.key,
+            reused,
+        );
+    }
+    let phones: Vec<Value> = reply
+        .get("phones")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|p| {
+                    json!({
+                        "display_id": p.get("displayId"),
+                        "phone_id": p.get("phoneId"),
+                        "name": p.get("name"),
+                        "platform": p.get("platform"),
+                        "available": p.get("available"),
+                        "status": p.get("statusNote"),
+                        "attached": p.get("attached"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut out = json!({
+        "display_id": reply.get("displayId"),
+        "display_kind": reply.get("displayKind").unwrap_or(&json!("phone")),
+        "phone_id": reply.get("phoneId"),
+        "name": reply.get("name"),
+        "platform": reply.get("platform"),
+        "width": reply.get("width"),
+        "height": reply.get("height"),
+        "scale": reply.get("scale"),
+        "reused": reply.get("reused"),
+        "phones": phones,
+    });
+    for key in ["autonomyMode", "note", "screenshotError"] {
+        if let Some(value) = reply.get(key) {
+            out[key] = value.clone();
+        }
+    }
+    Ok(match (reply.get("data"), reply.get("mimeType")) {
+        (Some(data), Some(mime)) => Output::ObjectWithImage(out, image(data, mime)),
+        _ => Output::Object(out),
+    })
 }
 
 async fn request_help(a: &Args<'_>, control: &Control) -> Result<Output, ControlError> {
@@ -3098,14 +2798,19 @@ async fn computer(a: &Args<'_>, control: &Control) -> Result<Vec<Value>, Control
 /// Format the `endDisplay` control reply for MCP callers, separating User
 /// Displays (detach only, no window list) from virtual Agent Displays.
 fn end_reply_output(reply: &Object) -> Value {
-    if reply.get("displayKind").and_then(Value::as_str) == Some("user") {
+    if let Some(kind @ ("user" | "phone")) = reply.get("displayKind").and_then(Value::as_str) {
+        let fallback = if kind == "user" {
+            "Detached from the user's screen. No window was closed or moved."
+        } else {
+            "Detached from the phone. Nothing on it was closed."
+        };
         let note = reply
             .get("note")
             .and_then(Value::as_str)
-            .unwrap_or("Detached from the user's screen. No window was closed or moved.");
+            .unwrap_or(fallback);
         return json!({
             "ended": true,
-            "display_kind": "user",
+            "display_kind": kind,
             "note": note,
         });
     }
@@ -3934,9 +3639,9 @@ mod tests {
     }
 
     #[test]
-    fn twenty_six_tools_with_object_schemas() {
+    fn nineteen_tools_with_object_schemas() {
         let tools = definitions();
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 19);
         let diagnostics = tools
             .iter()
             .find(|t| t["name"] == "get_diagnostics")
@@ -3986,13 +3691,13 @@ mod tests {
     }
 
     #[test]
-    fn upfront_tools_load_display_and_phone_entry_points() {
+    fn only_create_display_loads_upfront() {
         let upfront: Vec<_> = definitions()
             .into_iter()
             .filter(|tool| tool["_meta"]["anthropic/alwaysLoad"] == true)
             .map(|tool| tool["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(upfront, ["create_display", "list_phones", "connect_phone"]);
+        assert_eq!(upfront, ["create_display"]);
     }
 
     #[test]

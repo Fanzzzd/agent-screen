@@ -1,6 +1,7 @@
-//! End-to-end MCP host tests for connected phone tools (`list_phones`,
-//! `connect_phone`, `disconnect_phone`, `phone_action`, `phone_ui_tree`,
-//! `phone_act_on_element`, `phone_control`) against an in-process fake app.
+//! MCP host tests for a connected phone through the one display API
+//! (ADR 0033): `use_display` with `phone` attaches, and `computer`,
+//! `get_window_state` and `end_display` take the phone's display_id,
+//! against an in-process fake app.
 #![cfg(unix)]
 
 use agent_screen_mcp::AppLink;
@@ -9,6 +10,8 @@ use agent_screen_mcp::host::{self, Client};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+const PHONE: u64 = 0x7E00_0000;
 
 fn fake_phone_app(requests: Arc<Mutex<Vec<Value>>>) -> AppLink {
     AppLink::InProcess(Arc::new(move || {
@@ -21,101 +24,50 @@ fn fake_phone_app(requests: Arc<Mutex<Vec<Value>>>) -> AppLink {
                 let request: Value = serde_json::from_str(&line).unwrap();
                 let method = request["method"].as_str().unwrap();
                 requests.lock().unwrap().push(request.clone());
-                let reply = match method {
-                    "listPhones" => json!({
-                        "id": request["id"],
-                        "result": {
-                            "phones": [{
-                                "phoneId": "android:emulator-5554",
-                                "name": "Pixel 8",
-                                "platform": "android",
-                                "available": true,
-                                "isPhysical": false,
-                                "width": 1080,
-                                "height": 2400,
-                                "scale": 2.625,
-                                "takeover": false
-                            }]
-                        }
-                    }),
-                    "connectPhone" => json!({
-                        "id": request["id"],
-                        "result": {
+                let result = match method {
+                    "useDisplay" => json!({
+                        "displayId": PHONE,
+                        "displayKind": "phone",
+                        "phoneId": "android:emulator-5554",
+                        "name": "Pixel 8",
+                        "platform": "android",
+                        "width": 1080,
+                        "height": 2400,
+                        "scale": 1.0,
+                        "reused": false,
+                        "phones": [{
+                            "displayId": PHONE,
                             "phoneId": "android:emulator-5554",
                             "name": "Pixel 8",
                             "platform": "android",
-                            "width": 1080,
-                            "height": 2400,
-                            "scale": 2.625,
-                            "image": "iVBORw0KGgo=",
-                            "mimeType": "image/png"
-                        }
+                            "available": true,
+                            "attached": true
+                        }],
+                        "data": "iVBORw0KGgo=",
+                        "mimeType": "image/png"
                     }),
-                    "phoneAction" => {
-                        if request["params"]["action"] == "tap"
-                            && request["params"]["coordinate"] == json!([10.0, 10.0])
-                        {
-                            json!({
-                                "id": request["id"],
-                                "error": {
-                                    "code": "TAKEOVER_ACTIVE",
-                                    "message": "The user took over Pixel 8. Call phone_control(action: 'wait_for_control') to wait for hand-back."
-                                }
-                            })
-                        } else {
-                            json!({
-                                "id": request["id"],
-                                "result": {
-                                    "phoneId": "android:emulator-5554",
-                                    "action": request["params"]["action"],
-                                    "image": "iVBORw0KGgo=",
-                                    "mimeType": "image/png",
-                                    "width": 1080,
-                                    "height": 2400
-                                }
-                            })
-                        }
-                    }
-                    "phoneUiTree" => json!({
-                        "id": request["id"],
-                        "result": {
-                            "phoneId": "android:emulator-5554",
-                            "width": 1080,
-                            "height": 2400,
-                            "totalElements": 1,
-                            "tree": "[1] button \"Continue\" (540, 1800) 400x120"
-                        }
+                    "screenshot" => json!({
+                        "data": "iVBORw0KGgo=",
+                        "mimeType": "image/png",
+                        "width": 1080,
+                        "height": 2400
                     }),
-                    "phoneActOnElement" => json!({
-                        "id": request["id"],
-                        "result": {
-                            "phoneId": "android:emulator-5554",
-                            "element": 1,
-                            "action": "tap",
-                            "center": [540.0, 1800.0],
-                            "image": "iVBORw0KGgo=",
-                            "mimeType": "image/png",
-                            "width": 1080,
-                            "height": 2400
-                        }
+                    "windowState" => json!({
+                        "window": "Android \"Pixel 8\"",
+                        "elements": 1,
+                        "tree": "[1] button \"Continue\" (540, 1800) 400x120",
+                        "depthLimited": false,
+                        "data": "iVBORw0KGgo=",
+                        "mimeType": "image/png"
                     }),
-                    "phoneControl" => json!({
-                        "id": request["id"],
-                        "result": {
-                            "phoneId": "android:emulator-5554",
-                            "state": "handed_back",
-                            "answer": "continue signing in"
-                        }
+                    "endDisplay" => json!({
+                        "ended": true,
+                        "displayKind": "phone",
+                        "note": "Detached from the phone. Nothing on it was closed."
                     }),
-                    "disconnectPhone" => json!({
-                        "id": request["id"],
-                        "result": {
-                            "phoneId": "android:emulator-5554",
-                            "disconnected": true
-                        }
-                    }),
-                    _ => json!({ "id": request["id"], "result": {} }),
+                    _ => json!({}),
                 };
+                let reply = json!({ "id": request["id"], "result": result });
                 app_writes
                     .write_all(format!("{reply}\n").as_bytes())
                     .await
@@ -143,12 +95,11 @@ async fn send(
 }
 
 #[tokio::test]
-async fn phone_tools_round_trip_through_mcp_host() {
+async fn a_phone_goes_through_use_display_and_the_display_tools() {
     let requests: Arc<Mutex<Vec<Value>>> = Arc::default();
     let (mut client_writes, host_reads) = tokio::io::duplex(1 << 16);
     let (host_writes, client_reads) = tokio::io::duplex(1 << 16);
     let app_link = fake_phone_app(requests.clone());
-
     let server = tokio::spawn(async move {
         host::serve(
             BufReader::new(host_reads),
@@ -160,7 +111,6 @@ async fn phone_tools_round_trip_through_mcp_host() {
         .await
         .unwrap();
     });
-
     let mut lines = BufReader::new(client_reads).lines();
     let init = send(
         &mut client_writes,
@@ -188,204 +138,79 @@ async fn phone_tools_round_trip_through_mcp_host() {
         )
         .await
         .unwrap();
+    let mut id = 1;
+    let mut call = async |name: &str, arguments: Value| {
+        id += 1;
+        send(
+            &mut client_writes,
+            &mut lines,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }),
+        )
+        .await
+    };
 
-    // 1. list_phones
-    let listed = send(
-        &mut client_writes,
-        &mut lines,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": { "name": "list_phones", "arguments": {} }
-        }),
+    // The listed tools have no phone-only entries.
+    let attached = call(
+        "use_display",
+        json!({ "phone": "pixel", "user_instruction": "test my app on the phone" }),
     )
     .await;
-    assert!(listed["result"]["isError"].is_null());
-    assert_eq!(
-        listed["result"]["structuredContent"]["phones"][0]["phoneId"],
-        "android:emulator-5554"
-    );
+    let content = attached["result"]["content"].as_array().unwrap();
+    assert!(attached["result"]["isError"].is_null(), "{attached}");
+    assert_eq!(content.last().unwrap()["type"], "image", "{attached}");
+    let reply: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(reply["display_kind"], "phone");
+    assert_eq!(reply["display_id"], PHONE);
+    assert_eq!(reply["phones"][0]["phone_id"], "android:emulator-5554");
 
-    // 2. connect_phone returns metadata text + screenshot image
-    let connected = send(
-        &mut client_writes,
-        &mut lines,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "connect_phone",
-                "arguments": {
-                    "phone_id": "android:emulator-5554",
-                    "user_instruction": "open settings"
-                }
-            }
-        }),
+    let refused = call("use_display", json!({ "phone": "any", "screen": "main" })).await;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+
+    let tapped = call(
+        "computer",
+        json!({ "display_id": PHONE, "action": "left_click", "coordinate": [540, 1800] }),
     )
     .await;
-    let blocks = connected["result"]["content"].as_array().unwrap();
-    assert_eq!(blocks.len(), 2);
-    assert_eq!(blocks[0]["type"], "text");
-    assert_eq!(blocks[1]["type"], "image");
-    assert_eq!(blocks[1]["mimeType"], "image/png");
+    assert!(tapped["result"]["isError"].is_null(), "{tapped}");
 
-    // 3. phone_action forwards params and returns metadata + image
-    let tapped = send(
-        &mut client_writes,
-        &mut lines,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "phone_action",
-                "arguments": {
-                    "phone_id": "android:emulator-5554",
-                    "action": "tap",
-                    "coordinate": [540, 1200]
-                }
-            }
-        }),
+    let state = call(
+        "get_window_state",
+        json!({ "display_id": PHONE, "window_id": 1 }),
     )
     .await;
-    assert!(tapped["result"]["isError"].is_null());
-    assert_eq!(tapped["result"]["content"][1]["type"], "image");
+    let text = state["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Continue"), "{state}");
 
-    // 4. Takeover error propagates cleanly as isError
-    let blocked = send(
-        &mut client_writes,
-        &mut lines,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 5,
-            "method": "tools/call",
-            "params": {
-                "name": "phone_action",
-                "arguments": {
-                    "phone_id": "android:emulator-5554",
-                    "action": "tap",
-                    "coordinate": [10, 10]
-                }
-            }
-        }),
-    )
-    .await;
-    assert_eq!(blocked["result"]["isError"], true);
-    assert!(
-        blocked["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("took over")
-    );
-
-    // 5. phone_ui_tree + phone_act_on_element
-    let tree = send(
-        &mut client_writes,
-        &mut lines,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 6,
-            "method": "tools/call",
-            "params": {
-                "name": "phone_ui_tree",
-                "arguments": { "phone_id": "android:emulator-5554" }
-            }
-        }),
-    )
-    .await;
-    assert!(
-        tree["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("[1] button")
-    );
-
-    let acted = send(
-        &mut client_writes,
-        &mut lines,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 7,
-            "method": "tools/call",
-            "params": {
-                "name": "phone_act_on_element",
-                "arguments": {
-                    "phone_id": "android:emulator-5554",
-                    "element": 1,
-                    "action": "tap"
-                }
-            }
-        }),
-    )
-    .await;
-    assert!(acted["result"]["isError"].is_null());
-    assert_eq!(acted["result"]["content"][1]["type"], "image");
-
-    // 6. phone_control & disconnect_phone
-    let waited = send(
-        &mut client_writes,
-        &mut lines,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 8,
-            "method": "tools/call",
-            "params": {
-                "name": "phone_control",
-                "arguments": {
-                    "phone_id": "android:emulator-5554",
-                    "action": "wait_for_control"
-                }
-            }
-        }),
-    )
-    .await;
-    assert_eq!(
-        waited["result"]["structuredContent"]["state"],
-        "handed_back"
-    );
-
-    let disconnected = send(
-        &mut client_writes,
-        &mut lines,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 9,
-            "method": "tools/call",
-            "params": {
-                "name": "disconnect_phone",
-                "arguments": { "phone_id": "android:emulator-5554" }
-            }
-        }),
-    )
-    .await;
-    assert_eq!(
-        disconnected["result"]["structuredContent"]["disconnected"],
-        true
-    );
+    let ended = call("end_display", json!({ "display_id": PHONE })).await;
+    let text = ended["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("\"phone\""), "{ended}");
 
     drop(client_writes);
     server.await.unwrap();
 
-    let methods: Vec<String> = requests
-        .lock()
-        .unwrap()
+    let requests = requests.lock().unwrap();
+    let used = requests
         .iter()
-        .map(|r| r["method"].as_str().unwrap().to_string())
-        .collect();
-    for expected in [
-        "listPhones",
-        "connectPhone",
-        "phoneAction",
-        "phoneUiTree",
-        "phoneActOnElement",
-        "phoneControl",
-        "disconnectPhone",
-    ] {
-        assert!(
-            methods.iter().any(|m| m == expected),
-            "missing control method {expected} in {methods:?}"
-        );
-    }
+        .find(|r| r["method"] == "useDisplay")
+        .unwrap();
+    assert_eq!(used["params"]["phone"], "pixel");
+    assert_eq!(
+        used["params"]["userInstruction"],
+        "test my app on the phone"
+    );
+    let click = requests.iter().find(|r| r["method"] == "click").unwrap();
+    assert_eq!(click["params"]["displayId"], PHONE);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r["method"] == "useDisplay")
+            .count(),
+        1,
+        "use_display with both phone and screen must not reach the app"
+    );
 }
