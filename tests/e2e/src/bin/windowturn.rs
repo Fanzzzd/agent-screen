@@ -11,6 +11,10 @@
 //! - B says `done`: it goes back to A by itself (`ev: "back"`);
 //! - idle: with the idle line at 2 s, B takes it again and makes no call;
 //!   it goes back to A, and B reads `why: "idle"`;
+//! - dismissal: B takes it again and the user closes B's display
+//!   (`debugShow dismiss-confirm`): it goes back to A, never to the user's
+//!   screen, and B's next display, which may reuse the id, inherits no
+//!   turn and pulls nothing back;
 //! - Take Back: B takes it once more and the user takes it back from B's
 //!   display (`debugTakeBack`): it is the user's, with no turn, and
 //!   nothing brings it back to A;
@@ -18,7 +22,7 @@
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e windowturn
 //!
-//! Makes exactly 2 displays. No real pointer or keyboard input. The Take
+//! Makes exactly 3 displays, one at a time. No real pointer or keyboard input. The Take
 //! Back puts Field's window on the user's main screen until Field quits;
 //! none of the user's windows moves.
 
@@ -334,6 +338,65 @@ fn test(tag: &str) -> Result<()> {
         told.text(),
     );
 
+    sign_step("dismissing B sends it back to A / 关闭 B 后窗口回到 A");
+    let placed = asker.tool(
+        "place_window",
+        json!({ "display_id": b, "window_id": window, "timeout_seconds": 10 }),
+    )?;
+    check(
+        "B takes it again, a visit that goes back to A",
+        !placed.is_error && within(5, || on(pid, window, b) && settled(window, b)),
+        placed.text(),
+    );
+    // The user closes B's display with the plan as it stands.
+    Control::connect()?.call(
+        "debugShow",
+        json!({ "surface": "dismiss-confirm", "displayId": b }),
+    )?;
+    let mut astray = 0;
+    let back = within(10, || {
+        let (on_a, on_b) = (on(pid, window, a), on(pid, window, b));
+        if !on_a && !on_b {
+            astray += 1;
+        }
+        on_a && settled(window, a)
+    });
+    check(
+        "the window goes back to A's display, never to the user's screen",
+        back && astray == 0,
+        format!("window {window}, {astray} look(s) off both displays"),
+    );
+    let told = holder.call("list_windows", json!({ "display_id": a }))?;
+    check(
+        "A's next reply says it is back",
+        entry(&told, window)["ev"] == "back",
+        told.text(),
+    );
+    // B goes on with a new display, which may reuse the dismissed one.
+    let b = asker
+        .call("create_display", json!({ "title": "Asker again" }))?
+        .display_id()
+        .context("B's new display")?;
+    let slots = || {
+        Control::connect()
+            .and_then(|c| c.call("debugTurn", json!({})))
+            .ok()
+            .and_then(|t| t["slots"].as_array().cloned())
+            .unwrap_or_default()
+    };
+    check(
+        "B's new display inherits no turn",
+        !slots().iter().any(|s| s["holder"] == b),
+        format!("display {b}: {}", Value::Array(slots())),
+    );
+    // Twice the idle line: nothing pulls it onto B's new display.
+    sleep_ms(4500);
+    check(
+        "the window stays on A's display",
+        on(pid, window, a),
+        format!("window {window}"),
+    );
+
     sign_step("Take Back ends the turn / 收回后不再轮用");
     let placed = asker.tool(
         "place_window",
@@ -356,13 +419,6 @@ fn test(tag: &str) -> Result<()> {
         took["left"] == json!(true) && !on(pid, window, b),
         took.to_string(),
     );
-    let slots = || {
-        Control::connect()
-            .and_then(|c| c.call("debugTurn", json!({})))
-            .ok()
-            .and_then(|t| t["slots"].as_array().cloned())
-            .unwrap_or_default()
-    };
     check(
         "it has no turn left",
         !slots().iter().any(|s| s["windowId"] == window),

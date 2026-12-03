@@ -1782,6 +1782,7 @@ impl Core {
                     // Still ended: the user may have taken it back meanwhile.
                     if snap.counts.get(&id).copied().unwrap_or(0) == 0
                         && core.displays.get(id).is_some_and(|d| d.is_ended())
+                        && !core.displays.turn_waits_on(id)
                     {
                         core.remove_with(id, &snap, cx);
                     }

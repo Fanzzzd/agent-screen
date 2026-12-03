@@ -238,9 +238,10 @@ impl<H> Displays<H> {
                     .into(),
             );
         };
-        // The user took it back from `from`, or it went to another session
-        // meanwhile: `from` has nothing to give.
-        if holder.returned.contains(&window) || holder.given.contains(&window) {
+        // The user took it back from `from`, it went to another session
+        // meanwhile, or `from` let it go or is a new display with a reused
+        // id: `from` has nothing to give.
+        if holder.returned.contains(&window) || !holder.holds(target) {
             return Err(format!(
                 "display {from} no longer has the window. Call place_window again"
             ));

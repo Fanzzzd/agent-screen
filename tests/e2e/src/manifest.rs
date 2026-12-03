@@ -407,7 +407,7 @@ pub const SCRIPTS: &[Script] = &[
     script("webdrag", &[Browser, AgentInput, InputQueue, Elements], Core, Hook, 1).hands_off(),
     script("webpreview", &[Viewer, Screenshots, Displays], Full, Agent, 1),
     script("windowaccess", &[WindowAccess], Core, Hook, 2),
-    script("windowturn", &[WindowAccess, Windows], Full, Hook, 2).hands_off(),
+    script("windowturn", &[WindowAccess, Windows], Full, Hook, 3).hands_off(),
     script("yoloinput", &[Autonomy, InputQueue], Full, Real, 1).hands_off().manual(HOLDS_KEYS),
 ];
 

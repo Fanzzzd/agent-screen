@@ -34,8 +34,8 @@
 //! array as a `turns` key; a reply made of text carries it as one
 //! `turns: [...]` line ([`line`]).
 
-use crate::held::{Held, Place};
-use crate::model::{DisplayId, Displays, Disposition, Record, WindowId};
+use crate::held::{Held, Place, Transfer};
+use crate::model::{DisplayId, Displays, Disposition, Record, WindowId, WindowTarget};
 use crate::session::Liveness;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -376,6 +376,8 @@ pub struct Saved {
     pub holder: DisplayId,
     pub window: WindowId,
     pub pid: i32,
+    /// The app's name, for the entries before the window is seen again.
+    pub app: String,
     pub turn: Turn,
     pub from: Option<String>,
 }
@@ -582,6 +584,30 @@ impl Turns {
         self.slots.remove(&window);
         // News of it no session read yet would tell of a turn that ended.
         self.events.retain(|e| e.w != window);
+    }
+
+    /// Display `holder` lets `window` go: its turn there goes with it. A
+    /// display the window is not with has no say.
+    pub fn forget_held(&mut self, holder: DisplayId, window: WindowId) {
+        if self.slot(window).is_some_and(|s| s.holder == holder) {
+            self.forget(window);
+        }
+    }
+
+    /// Display `id` is gone for good (rule 22): no slot outlives it. The
+    /// windows it held have no turn left, and the display-ended rule runs
+    /// for it, so a new display that reuses its id inherits nothing.
+    pub fn display_removed(&mut self, id: DisplayId) {
+        self.display_ended(id);
+        let held: Vec<WindowId> = self
+            .slots
+            .iter()
+            .filter(|(_, s)| s.holder == id)
+            .map(|(&w, _)| w)
+            .collect();
+        for w in held {
+            self.forget(w);
+        }
     }
 
     /// Display `from` moved the window to `to`, another of its session's
@@ -881,6 +907,34 @@ impl<H> Displays<H> {
             .collect()
     }
 
+    /// Rule 15: display `id` still has windows that go on by turn, or one
+    /// moving off it. It stays until they have gone, so none lands on the
+    /// user's screen as the display goes.
+    pub fn turn_waits_on(&self, id: DisplayId) -> bool {
+        self.turns
+            .slots()
+            .any(|(&w, s)| s.holder == id && (s.moving || self.turn_on_end(w, s) != Next::Stay))
+    }
+
+    /// The move of `target` from display `from` to `to` starts (rules 9,
+    /// 20, 22): [`Displays::transfer`] first, which refuses unless `from`
+    /// holds the window, then the move's turn, so a refused move leaves no
+    /// slot behind. Every move has a turn, so both sides hear it.
+    pub fn turn_transfer(
+        &mut self,
+        from: DisplayId,
+        to: DisplayId,
+        target: WindowTarget,
+        app: &str,
+        now_ms: u64,
+    ) -> Result<Transfer, String> {
+        let moved = self.transfer(from, to, target)?;
+        let w = target.window_id;
+        self.turn_join(w, from, target.pid, app, to, now_ms);
+        self.turns.set_moving(w, true);
+        Ok(moved)
+    }
+
     /// Rules 2, 20, checked in the same step as a move of `window` from
     /// `from`: no input call of its holder's runs, and the move the mover
     /// picked (`due`) is still what [`Displays::turn_next`] picks, with
@@ -960,6 +1014,7 @@ impl<H> Displays<H> {
                 holder: s.holder,
                 window,
                 pid: s.pid,
+                app: s.app.clone(),
                 turn: s.turn,
                 from: s
                     .away
@@ -991,9 +1046,12 @@ impl<H> Displays<H> {
                 .turns
                 .slots
                 .entry(s.window)
-                .or_insert_with(|| Slot::new(holder, s.pid, ""));
+                .or_insert_with(|| Slot::new(holder, s.pid, &s.app));
             slot.holder = holder;
             slot.pid = s.pid;
+            if slot.app.is_empty() {
+                slot.app = s.app.clone();
+            }
             slot.turn = s.turn;
             slot.released = false;
             slot.away = None;
@@ -1819,6 +1877,7 @@ mod tests {
                     holder: 8,
                     window: 123,
                     pid: 30,
+                    app: "WeCom".into(),
                     turn: Turn::Use,
                     from: Some("holder".into())
                 },
@@ -1826,6 +1885,7 @@ mod tests {
                     holder: 8,
                     window: 456,
                     pid: 31,
+                    app: "Notes".into(),
                     turn: Turn::Done,
                     from: None
                 },
@@ -1853,6 +1913,7 @@ mod tests {
             holder: 8,
             window,
             pid,
+            app: "WeCom".into(),
             turn,
             from: from.map(str::to_string),
         }
@@ -1970,6 +2031,67 @@ mod tests {
         d.forget_on(8, 123);
         assert!(d.turns.slot(123).is_some(), "only its holder's word counts");
         d.forget_on(7, 123);
+        assert!(d.turns.slot(123).is_none());
+    }
+
+    // Rule 22: a turn move only takes a window its `from` display holds,
+    // and a refused move leaves no slot behind.
+    #[test]
+    fn rule_22_a_move_only_takes_a_window_from_its_holder() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        assert_eq!(d.turn_next(123, IDLE), Next::To(8, Why::Free));
+        // Display 7 let the window go while a move waited.
+        d.forget_on(7, 123);
+        assert!(d.transfer(7, 8, wecom()).is_err());
+        assert!(d.turn_transfer(7, 8, wecom(), "WeCom", IDLE).is_err());
+        assert!(d.turns.slot(123).is_none(), "no slot recreated");
+        assert!(!d.get(8).unwrap().records.contains_key(&123));
+        // Display 9 never had it.
+        assert!(d.turn_transfer(9, 8, wecom(), "WeCom", IDLE).is_err());
+        assert!(d.turns.slot(123).is_none());
+        // One it holds moves, with its turn.
+        d.get_mut(7).unwrap().claim(wecom(), Origin::Launched, None);
+        let moved = d.turn_transfer(7, 8, wecom(), "WeCom", IDLE).unwrap();
+        assert!(d.turns.slot(123).is_some_and(|s| s.holder == 7 && s.moving));
+        d.finish_transfer(&moved);
+        assert!(d.get(8).unwrap().records.contains_key(&123));
+    }
+
+    // Rule 22: dismissing a taker's display keeps it while a visited
+    // window goes back; once removed, no slot of it is left, and a new
+    // display that reuses its id moves nothing and has nothing to give.
+    #[test]
+    fn rule_22_no_turn_outlives_its_display() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 0).unwrap();
+        d.finish_transfer(&moved);
+        mv(&mut d, 8, Why::Free, 0);
+        d.turns.set_turn(8, 456, 31, "Notes", Turn::Done);
+        d.end(8, EndReason::ClosedByUser);
+        d.turns.display_ended(8);
+        assert!(d.turn_waits_on(8), "the visit goes back first");
+        assert!(!d.turn_waits_on(7));
+        // Dismissal sends Notes home: its turn goes.
+        d.turns.forget_held(8, 456);
+        assert!(d.turns.slot(456).is_none());
+        d.remove(8);
+        assert!(d.turns.slot(123).is_none());
+        assert!(!d.turns.active());
+        d.add(
+            8,
+            "d8".into(),
+            (800.0, 600.0),
+            Some(owner("reuser", "Gemini CLI", "New", 4)),
+            (),
+        );
+        assert!(d.turn_due(IDLE * 3).is_empty(), "nothing moves");
+        assert!(d.turn_entries(8, None, IDLE).is_empty());
+        assert!(d.turn_entries(7, None, IDLE).is_empty());
+        assert!(d.turn_transfer(8, 7, wecom(), "WeCom", IDLE).is_err());
         assert!(d.turns.slot(123).is_none());
     }
 

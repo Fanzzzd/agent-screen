@@ -50,6 +50,9 @@ pub struct Live {
 pub struct SavedTurn {
     pub window: u32,
     pub pid: i64,
+    /// The app's name, for its entries until the window is seen again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub app: String,
     /// `use`, `free` or `done`.
     pub turn: String,
     /// The session key of the session it goes back to.
@@ -375,6 +378,7 @@ mod tests {
         let turn = SavedTurn {
             window: 123,
             pid: 100,
+            app: "WeCom".into(),
             turn: "free".into(),
             from: Some("watcher".into()),
         };
@@ -383,7 +387,9 @@ mod tests {
         first.sync(&[l]);
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(
-            text.contains(r#""turns":[{"window":123,"pid":100,"turn":"free","from":"watcher"}]"#),
+            text.contains(
+                r#""turns":[{"window":123,"pid":100,"app":"WeCom","turn":"free","from":"watcher"}]"#
+            ),
             "{text}"
         );
         let second = Ledger::persistent_with(file.clone(), identify, None);

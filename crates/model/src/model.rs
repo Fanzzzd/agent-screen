@@ -842,9 +842,7 @@ impl<H> Displays<H> {
     pub fn forget_on(&mut self, id: DisplayId, window: WindowId) {
         if let Some(d) = self.get_mut(id) {
             d.forget(window);
-            if self.turns.slot(window).is_some_and(|s| s.holder == id) {
-                self.turns.forget(window);
-            }
+            self.turns.forget_held(id, window);
             self.publish_recorded_owners();
         }
     }
@@ -939,6 +937,9 @@ impl<H> Displays<H> {
             self.sessions.leave(&owner.session_key, id);
         }
         display.requests.end();
+        // No Window Turn outlives its display: a new one with this id
+        // inherits nothing (ADR 0030).
+        self.turns.display_removed(id);
         self.publish_recorded_owners();
         Some(display)
     }

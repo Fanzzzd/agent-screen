@@ -22,6 +22,10 @@ use std::time::{Duration, Instant};
 /// How often the mover looks for a window due to move.
 const TICK: Duration = Duration::from_millis(250);
 
+/// A call dropped before [`CallTurn::end`]: its display, window, kind and
+/// when.
+type Dropped = (DisplayId, Option<u32>, Call, Instant);
+
 thread_local! {
     /// The mover runs.
     static MOVING: Cell<bool> = const { Cell::new(false) };
@@ -29,8 +33,8 @@ thread_local! {
     /// place_window call answers with it.
     static FAILED: RefCell<HashMap<(u32, DisplayId), String>> = RefCell::new(HashMap::new());
     /// Calls that ended without [`CallTurn::end`]: an early return or a
-    /// cancelled call. [`settle`] counts them as ended.
-    static ENDED: RefCell<Vec<(DisplayId, Option<u32>, Call)>> = const { RefCell::new(Vec::new()) };
+    /// cancelled call, with when. [`settle`] counts them as ended then.
+    static ENDED: RefCell<Vec<Dropped>> = const { RefCell::new(Vec::new()) };
 }
 
 /// What `method` does to the window or display it names.
@@ -161,7 +165,10 @@ impl Drop for CallTurn {
     fn drop(&mut self) {
         // No Core here: the next look at the turns ends it.
         if !self.ended {
-            ENDED.with(|e| e.borrow_mut().push((self.id, self.window, self.call)));
+            ENDED.with(|e| {
+                e.borrow_mut()
+                    .push((self.id, self.window, self.call, Instant::now()))
+            });
         }
     }
 }
@@ -174,8 +181,9 @@ pub(crate) fn settle(c: &mut Core) {
         return;
     }
     let now = c.elapsed_ms();
-    for (id, window, call) in ended {
-        c.displays.turns.call_end(id, window, call, now);
+    for (id, window, call, at) in ended {
+        let at = now.saturating_sub(at.elapsed().as_millis() as u64);
+        c.displays.turns.call_end(id, window, call, at);
     }
 }
 

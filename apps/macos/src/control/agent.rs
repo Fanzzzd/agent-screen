@@ -3518,6 +3518,7 @@ fn restore_turns(core: &Entity<Core>, id: DisplayId, p: &Args, cx: &mut AsyncApp
                     holder: id,
                     window: u32::try_from(t["window"].as_u64()?).ok()?,
                     pid: i32::try_from(t["pid"].as_i64()?).ok()?,
+                    app: t["app"].as_str().unwrap_or_default().to_string(),
                     turn: t["turn"].as_str().and_then(window_turn::Turn::parse)?,
                     from: t["from"].as_str().map(str::to_string),
                 })
@@ -4849,15 +4850,10 @@ pub(super) async fn transfer_window(
             .and_then(|s| s.away.as_ref())
             .filter(|a| a.from == to)
             .and_then(|a| a.record.clone());
-        // Every move has a turn, so both sides hear it.
-        c.displays.turn_join(w, from, target.pid, app, to, now);
-        c.displays.turns.set_moving(w, true);
-        let moved = c.displays.transfer(from, to, target);
-        if moved.is_err() {
-            c.displays.turns.set_moving(w, false);
-            c.displays.turns.leave_call(w, to, now);
-        }
-        moved
+        // Refused unless `from` holds the window; the turn starts only
+        // with the move.
+        c.displays
+            .turn_transfer(from, to, target, app, now)
             .map(|m| (m, record, back))
             .map_err(ControlError::failed)
     })?;

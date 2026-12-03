@@ -228,6 +228,7 @@ pub fn keep_ledger<H>(displays: &crate::model::Displays<H>) {
                 .map(|t| agent_screen_mcp::ledger::SavedTurn {
                     window: t.window,
                     pid: i64::from(t.pid),
+                    app: t.app.clone(),
                     turn: t.turn.as_str().into(),
                     from: t.from.clone(),
                 })
