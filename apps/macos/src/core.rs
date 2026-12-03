@@ -155,6 +155,9 @@ pub struct Core {
     /// When agents' displays were made new, within `MADE_WINDOW`.
     made: MadeLimit,
     reclaim: Reclaim,
+    /// The Transit Display is being made: a second return waits for it
+    /// (ADR 0031).
+    pub transit_making: bool,
 }
 
 /// Runs of the ColorSync helper (ADR 0009): one at a time, those asked for
@@ -178,6 +181,7 @@ impl Core {
         display::set_side(crate::park_side::load());
         let mut displays = Displays::default();
         displays.bind_recorded_owners(windows::recorded_owners_handle());
+        displays.transit = agent_screen_model::transit::Transit::new(crate::transit::load());
         Core {
             displays,
             input_queue: Default::default(),
@@ -211,6 +215,7 @@ impl Core {
             warming: false,
             made: MadeLimit::new(MADE, MADE_WINDOW),
             reclaim: Reclaim::default(),
+            transit_making: false,
         }
     }
 
@@ -1287,12 +1292,14 @@ impl Core {
 
     /// The user's windows go home as the agent stops using display `id`
     /// (#161), one at a time, as window_access return sends them, each
-    /// given back right before its move. Only a window still on the display
-    /// moves: one that already left, as one its app put back on the user's
-    /// screen, stays where the user has it. A window that can't leave stays
-    /// a Handover there, for the dismissal to return. The display closes
-    /// once none is left.
+    /// given back right before its move. With the Transit Display's setting
+    /// on, they wait there instead (ADR 0031). Only a window still on the
+    /// display moves: one that already left, as one its app put back on the
+    /// user's screen, stays where the user has it. A window that can't
+    /// leave stays a Handover there, for the dismissal to return. The
+    /// display closes once none is left.
     fn return_handovers(&mut self, id: DisplayId, moving: &[u32], cx: &mut Context<Self>) {
+        use agent_screen_model::transit::{Dest, ReturnCause, dest};
         let Some(shell) = crate::ui::shell::current() else {
             return;
         };
@@ -1301,8 +1308,27 @@ impl Core {
         if targets.is_empty() {
             return;
         }
+        let enabled = self.displays.transit.enabled;
+        let wants_transit = enabled
+            && targets.iter().any(|t| {
+                let home = self
+                    .displays
+                    .get(id)
+                    .and_then(|d| d.records.get(&t.window_id))
+                    .and_then(|r| r.home.as_ref());
+                dest(true, ReturnCause::SessionStopped, home, true) == Dest::Transit
+            });
+        let from_label = self.displays.get(id).map(|d| d.label()).unwrap_or_default();
         // After this update: sending a window home updates Core too.
         cx.spawn(async move |this, cx| {
+            let Some(core) = this.upgrade() else {
+                return;
+            };
+            let transit = if wants_transit {
+                crate::transit::open(&core, cx).await
+            } else {
+                None
+            };
             for target in targets {
                 let window = target.window_id;
                 // Only one still a Handover: the user may have taken it
@@ -1317,12 +1343,21 @@ impl Core {
                 }) else {
                     return;
                 };
-                if given.is_none() {
+                let Some(given) = given else {
+                    continue;
+                };
+                let home = given.home();
+                if let Some(to) = transit
+                    && dest(enabled, ReturnCause::SessionStopped, home.as_ref(), true)
+                        == Dest::Transit
+                    && crate::transit::send(&core, to, target, home, &from_label, cx).await
+                {
+                    log::info!("display {id}: window {window} waits on the Transit Display as the display ended");
                     continue;
                 }
-                let Ok(task) =
-                    shell.update(cx, |shell, cx| shell.send_home_if_there(target, id, given, cx))
-                else {
+                let Ok(task) = shell.update(cx, |shell, cx| {
+                    shell.send_home_if_there(target, id, Some(given), cx)
+                }) else {
                     return;
                 };
                 if task.await {
@@ -1330,6 +1365,9 @@ impl Core {
                 } else {
                     log::warn!("display {id}: window {window} didn't leave the ended display; it stays a Handover there");
                 }
+            }
+            if transit.is_some() {
+                crate::transit::arrived(&core, cx);
             }
             let _ = this.update(cx, |core, cx| core.sweep_ended(cx));
         })
@@ -1493,6 +1531,7 @@ impl Core {
     pub fn viewer_input(&mut self, id: DisplayId, held: bool) {
         self.displays
             .note_takeover_press(id, std::time::Instant::now(), held);
+        crate::transit::viewer_input(self, id);
     }
 
     /// The agent saw its step done after Done Signal `signal` and ends
@@ -1752,7 +1791,8 @@ impl Core {
         }
     }
 
-    /// Ended displays with no window left close by themselves.
+    /// Ended displays with no window left close by themselves, and so
+    /// does the Transit Display once its last window has left (ADR 0031).
     /// Window and display probes run off the UI thread (L3).
     pub fn sweep_ended(&mut self, cx: &mut Context<Self>) {
         let ended: Vec<DisplayId> = self
@@ -1762,20 +1802,34 @@ impl Core {
             .filter(|d| d.is_ended())
             .map(|d| d.id)
             .collect();
-        if ended.is_empty() {
+        let transit = self.displays.transit.display;
+        let waiting: Vec<WindowId> = self
+            .displays
+            .transit
+            .windows()
+            .map(|w| w.target.window_id)
+            .collect();
+        if ended.is_empty() && transit.is_none() {
             return;
         }
         let mut probe_ids = ended.clone();
-        for id in self.spare_ids() {
+        for id in self.spare_ids().into_iter().chain(transit) {
             if !probe_ids.contains(&id) {
                 probe_ids.push(id);
             }
         }
         let scope = self.park_scope();
         cx.spawn(async move |this, cx| {
-            let snap = cx
+            let (snap, closed) = cx
                 .background_executor()
-                .spawn(async move { Self::probe_spares(&probe_ids, &scope) })
+                .spawn(async move {
+                    // A window its app closed has left the Transit Display.
+                    let closed: Vec<WindowId> = waiting
+                        .into_iter()
+                        .filter(|&w| crate::mac::cg::window_bounds(w).is_none())
+                        .collect();
+                    (Self::probe_spares(&probe_ids, &scope), closed)
+                })
                 .await;
             let _ = this.update(cx, |core, cx| {
                 for id in ended {
@@ -1787,9 +1841,78 @@ impl Core {
                         core.remove_with(id, &snap, cx);
                     }
                 }
+                let Some(t) = transit.filter(|&t| core.displays.transit.display == Some(t)) else {
+                    return;
+                };
+                for w in closed {
+                    core.displays.forget_on(t, w);
+                    core.displays.transit.leave(w);
+                }
+                if core.displays.transit.closes() {
+                    log::info!("transit: display {t} is empty and closes");
+                    core.remove_with(t, &snap, cx);
+                }
             });
         })
         .detach();
+    }
+}
+
+/// A display of `size` for the caller to adopt: a spare first, which costs
+/// macOS nothing, else a new one, which every app on the Mac reconfigures
+/// for, so only within the display budget. Err with why when a new one is
+/// refused; Ok(None) when macOS couldn't make one.
+pub async fn make_display(
+    core: &Entity<Core>,
+    size: (f64, f64),
+    cx: &mut AsyncApp,
+) -> Result<Option<(VirtualDisplay, String)>, String> {
+    let (width, height) = (size.0 as u32, size.1 as u32);
+    let (spare_ids, scope) = core.read_with(cx, |c, _| (c.spare_ids(), c.park_scope()));
+    let snap = cx
+        .background_executor()
+        .spawn(async move { Core::probe_spares(&spare_ids, &scope) })
+        .await;
+    if let Some((handle, name, resize)) = core.update(cx, |c, _| c.take_spare_with(size, &snap)) {
+        let others = core.read_with(cx, |c, _| c.virtual_ids());
+        if let Some(handle) =
+            crate::mac::display::reuse_parked(handle, width, height, resize, others).await
+        {
+            return Ok(Some((handle, name)));
+        }
+    }
+    // A new display landed on the user's screen, or parking kept failing:
+    // another try would change the user's screen again.
+    if let Some(why) = crate::mac::display::creation_refusal() {
+        return Err(why);
+    }
+    core.update(cx, |c, _| c.budget_allows())?;
+    if let Err(wait) = core.update(cx, |c, _| c.may_make()) {
+        return Err(format!(
+            "Agent Screen made many displays in the last minutes, and each one makes every app on this Mac reconfigure its screens. Keep using the display you have, or call create_display again in {} s.",
+            wait.as_secs().max(1)
+        ));
+    }
+    core.update(cx, |c, _| c.count_made());
+    // macOS takes 300 to 500 ms to make the display: off the main thread,
+    // so Peek and the Viewer keep drawing meanwhile.
+    let (serial, name) = core.update(cx, |c, _| c.next_name((width, height)));
+    let others = core.read_with(cx, |c, _| c.virtual_ids());
+    let made = cx
+        .background_executor()
+        .spawn(crate::mac::display::create_parked(
+            name.clone(),
+            width,
+            height,
+            serial,
+            others,
+        ))
+        .await;
+    match made {
+        Ok(made) => Ok(Some((made, name))),
+        // A display landed on the user's screen, or would.
+        Err(Some(why)) => Err(why),
+        Err(None) => Ok(None),
     }
 }
 

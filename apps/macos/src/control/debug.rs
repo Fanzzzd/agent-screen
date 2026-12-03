@@ -271,7 +271,12 @@ pub(super) async fn handle(
         }
         // Test hook: the user brought `pid` to the front, as from the Dock:
         // the displays the reminder of where its windows are named.
+        // With `user`, the Transit Display's path instead (ADR 0031): true
+        // as the user's Dock click, false as Agent Screen's own activation.
         "debugActivated" => debug_activated(p, cx).await,
+        // The e2e instance only: the Transit Display's setting, `on` to set
+        // it as Settings' row does, and what waits there (ADR 0031).
+        "debugTransit" => debug_transit(core, p, cx).await,
         // Test hooks for updates: check the feed now without a window, and
         // what is waiting to be installed.
         "debugCheckForUpdates" => {
@@ -827,6 +832,18 @@ async fn debug_user_window(
 async fn debug_activated(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, ControlError> {
     let pid = p.int("pid").unwrap_or(0) as i32;
     let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
+    if let Some(user) = p.bool("user") {
+        use agent_screen_model::transit::Front;
+        let front = if user {
+            Front::UserGesture { ms_ago: 0 }
+        } else {
+            Front::Ours
+        };
+        let sent = shell
+            .update(cx, |shell, cx| shell.transit_activated(pid, front, cx))
+            .map_err(|e| ControlError::failed(e.to_string()))?;
+        return Ok(json!({ "transit": sent }));
+    }
     let task = shell
         .update(cx, |shell, cx| shell.remind_where(pid, false, cx))
         .map_err(|e| ControlError::failed(e.to_string()))?;
@@ -836,6 +853,53 @@ async fn debug_activated(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, Contr
         .ok()
         .flatten();
     Ok(json!({ "reminded": reminded, "peek": peek }))
+}
+
+async fn debug_transit(
+    core: &Entity<Core>,
+    p: &Args<'_>,
+    cx: &mut AsyncApp,
+) -> Result<Value, ControlError> {
+    if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
+        return Err(ControlError::invalid(
+            "the Transit Display's setting can be set only on the isolated e2e instance",
+        ));
+    }
+    if let Some(on) = p.bool("on") {
+        let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
+        shell
+            .update(cx, |shell, cx| shell.set_transit(on, cx))
+            .map_err(|e| ControlError::failed(e.to_string()))?;
+    }
+    Ok(core.read_with(cx, |c, _| transit_state(c)))
+}
+
+/// What waits on the Transit Display, for `debugTransit` and `debugShow`.
+fn transit_state(c: &Core) -> Value {
+    let transit = &c.displays.transit;
+    let windows: Vec<Value> = transit
+        .windows()
+        .map(|w| {
+            json!({
+                "windowId": w.target.window_id,
+                "pid": w.target.pid,
+                "from": w.from_label,
+                "home": w.home.as_ref().map(|h| json!({
+                    "x": h.frame.x,
+                    "y": h.frame.y,
+                    "width": h.frame.width,
+                    "height": h.frame.height,
+                    "minimized": h.minimized,
+                })),
+            })
+        })
+        .collect();
+    json!({
+        "on": transit.enabled,
+        "displayId": transit.display,
+        "label": transit.display.map(|t| crate::ui::peek::label(c, t)),
+        "windows": windows,
+    })
 }
 
 async fn debug_user_click(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, ControlError> {
@@ -1255,6 +1319,21 @@ async fn debug_show(
     // segment of Settings' row, without opening Settings; or Settings
     // opened at the row. The e2e instance only: a test never moves the
     // developer's displays.
+    // The Transit Display's tile in Peek, held open, or Settings at its
+    // row; both answer what waits there (ADR 0031).
+    if matches!(surface.as_str(), "transitTile" | "transitSetting") {
+        let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
+        let shown = if surface == "transitTile" {
+            "peek"
+        } else {
+            "settings"
+        };
+        shell
+            .update(cx, |shell, cx| shell.debug_show(shown, id, cx))
+            .map_err(|e| ControlError::failed(e.to_string()))?
+            .map_err(ControlError::failed)?;
+        return Ok(core.read_with(cx, |c, _| transit_state(c)));
+    }
     if let Some(side) = match surface.as_str() {
         "setup-displays" => Some(None),
         "displays-left" => Some(Some(agent_screen_model::arrangement::Side::Left)),

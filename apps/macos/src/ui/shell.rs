@@ -4412,8 +4412,8 @@ impl Shell {
     // MARK: Menus
 
     fn build_display_menu(core: &Core, id: DisplayId) -> Option<native::Menu> {
-        let display = core.displays.get(id)?;
-        let menu = native::Menu::new(&display.label());
+        core.displays.get(id)?;
+        let menu = native::Menu::new(&peek::label(core, id));
         menu.action(
             t("Open Viewer", "打开 Viewer"),
             MenuAction::OpenDisplay { display: id },
@@ -4517,10 +4517,10 @@ impl Shell {
         let ordered = peek::ordered(core);
         if !ordered.is_empty() {
             for id in ordered {
-                if let Some(display) = core.displays.get(id)
+                if core.displays.get(id).is_some()
                     && let Some(sub) = Self::build_display_menu(core, id)
                 {
-                    menu.submenu(&display.label(), sub);
+                    menu.submenu(&peek::label(core, id), sub);
                 }
             }
             menu.separator();
@@ -4892,6 +4892,10 @@ impl Shell {
             MenuAction::ToggleReports => {
                 let on = !self.reports.automatic;
                 self.set_reports_automatic(on, cx);
+            }
+            MenuAction::ToggleTransit => {
+                let on = !self.core.read(cx).displays.transit.enabled;
+                self.set_transit(on, cx);
             }
             MenuAction::StopAutonomy => self.stop_autonomy(crate::autonomy::Source::Menu, cx),
             MenuAction::ChooseAutonomy { mode } => {
@@ -5370,7 +5374,7 @@ impl Shell {
             // may be slow. A failed registration still completes its ticket.
             let catch = crate::mac::catch::Catch::returning(target.pid, id, screen).await;
             let _ = this.update(cx, |shell, cx| {
-                shell.core.update(cx, |core, _| {
+                shell.core.update(cx, |core, cx| {
                     // Still wanted: no Handover or later Take Back of the
                     // app, and the display still there. Otherwise the catch
                     // drops here, and a slow one can't stand in for the
@@ -5382,6 +5386,11 @@ impl Shell {
                         core.returning
                             .retain(|(d, k)| !(*d == id && k.pid() == target.pid));
                         core.returning.push((id, catch));
+                    }
+                    // The Transit Display closes once its last window left
+                    // (ADR 0031).
+                    if core.displays.transit.display == Some(id) {
+                        core.sweep_ended(cx);
                     }
                 });
                 shell.refresh_counts(cx)
@@ -6488,6 +6497,7 @@ impl Shell {
         let wallpaper = crate::mac::app::custom_wallpaper();
         let park_side = crate::mac::display::side();
         let reports_on = self.reports.automatic;
+        let transit_on = self.core.read(cx).displays.transit.enabled;
         let spaces_shared = self.spaces_shared || self.spaces_preview;
         let temporary = if self.location_preview {
             Some(agent_screen_model::location::Temporary::DiskImage)
@@ -6512,6 +6522,7 @@ impl Shell {
                 setup.wallpaper = wallpaper;
                 setup.park_side = park_side;
                 setup.reports_on = reports_on;
+                setup.transit_on = transit_on;
                 setup.spaces_shared = spaces_shared;
                 setup.temporary = temporary;
                 setup.moving = moving;
@@ -6825,7 +6836,31 @@ impl Shell {
         if crate::mac::real_input::holding(pid) {
             return;
         }
-        self.remind_where(pid, false, cx).detach();
+        let in_transit = self
+            .core
+            .read(cx)
+            .displays
+            .transit
+            .windows()
+            .any(|w| w.target.pid == pid);
+        if in_transit {
+            // On the user's gesture its windows on the Transit Display come
+            // home, and no reminder points at where they were (ADR 0031).
+            cx.spawn(async move |this, cx| {
+                let front = cx
+                    .background_executor()
+                    .spawn(async move { transit_front(pid) })
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.transit_activated(pid, front, cx).is_empty() {
+                        shell.remind_where(pid, false, cx).detach();
+                    }
+                });
+            })
+            .detach();
+        } else {
+            self.remind_where(pid, false, cx).detach();
+        }
         let own = std::process::id() as i32;
         let instance = crate::mac::devtools::is_agents(pid);
         // Over Agent Screen, as after a Viewer click (#41), only the agents'
@@ -6878,6 +6913,85 @@ impl Shell {
                 crate::mac::ime::return_front(previous);
             })
             .detach();
+    }
+
+    /// `pid` came to the front by `front` (rule 7 of ADR 0031): on the
+    /// user's gesture, its windows waiting on the Transit Display go home,
+    /// each with one Accessibility move, as Take Back sends it. Agent Screen
+    /// activates and raises nothing. Returns the windows sent.
+    pub fn transit_activated(
+        &mut self,
+        pid: i32,
+        front: agent_screen_model::transit::Front,
+        cx: &mut Context<Self>,
+    ) -> Vec<u32> {
+        let transit = &self.core.read(cx).displays.transit;
+        let Some(t) = transit.display else {
+            return Vec::new();
+        };
+        let windows = transit.on_activated(pid, front);
+        if !windows.is_empty() {
+            log::info!(
+                "transit: pid {pid} came to the front by {front:?}; windows {windows:?} go home"
+            );
+        }
+        for &window_id in &windows {
+            let target = WindowTarget { pid, window_id };
+            let given = self.core.update(cx, |core, cx| {
+                cx.notify();
+                core.displays.give_back(t, target)
+            });
+            let task = self.send_home(target, t, given, cx);
+            let core = self.core.clone();
+            cx.spawn(async move |_, cx| {
+                let home = task.await;
+                log::info!(
+                    "transit: window {window_id} went home on the user's activation: {home}"
+                );
+                core.update(cx, |core, cx| core.sweep_ended(cx));
+            })
+            .detach();
+        }
+        windows
+    }
+
+    /// The Transit Display's setting, as Settings' row turns it (ADR
+    /// 0031). Off sends every window waiting there home first.
+    pub fn set_transit(&mut self, on: bool, cx: &mut Context<Self>) {
+        crate::transit::save(on);
+        let t = self.core.read(cx).displays.transit.display;
+        let waiting: Vec<WindowTarget> = self
+            .core
+            .read(cx)
+            .displays
+            .transit
+            .windows()
+            .map(|w| w.target)
+            .collect();
+        log::info!("transit: setting {}", if on { "on" } else { "off" });
+        if let (false, Some(t)) = (on, t) {
+            for target in waiting {
+                let given = self
+                    .core
+                    .update(cx, |core, _| core.displays.give_back(t, target));
+                let task = self.send_home(target, t, given, cx);
+                let core = self.core.clone();
+                cx.spawn(async move |_, cx| {
+                    let home = task.await;
+                    log::info!(
+                        "transit: window {} went home as the setting went off: {home}",
+                        target.window_id
+                    );
+                    core.update(cx, |core, cx| core.sweep_ended(cx));
+                })
+                .detach();
+            }
+        }
+        self.core.update(cx, |core, cx| {
+            core.displays.transit.set_enabled(on);
+            cx.notify();
+        });
+        self.push_setup(cx);
     }
 
     fn launcher_typed(&mut self, cx: &mut Context<Self>) {
@@ -8281,4 +8395,15 @@ pub struct AutonomyItems {
     pub modes: Vec<(agent_screen_model::autonomy::Mode, String, bool)>,
     /// Why YOLO last ended, while it is off.
     pub ended: Option<String>,
+}
+
+/// What brought `pid` to the front, for the Transit Display (ADR 0031):
+/// Agent Screen's own Input Loan or Keyboard Borrow, or else the user's
+/// press just before. Blocking.
+fn transit_front(pid: i32) -> agent_screen_model::transit::Front {
+    if crate::mac::ime::holding(pid) || crate::mac::armed_hold::holding() {
+        agent_screen_model::transit::Front::Ours
+    } else {
+        crate::mac::catch::activation_front(pid)
+    }
 }

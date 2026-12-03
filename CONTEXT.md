@@ -12,6 +12,10 @@ _Avoid_: Agent Screen (the app's name), virtual screen, screen, bay
 An Agent Display that closed while empty and stays connected, out of sight, for a few minutes, so the next display of its size reuses it instead of adding one. It belongs to no Agent Session and shows nowhere in the UI.
 _Avoid_: pooled display, idle display
 
+**Transit Display** (中转区):
+The one hidden display where a Handover waits when it returns without the user asking for it, while that experimental setting is on (ADR 0031). It belongs to no Agent Session. A window on it is the user's own window, out of sight. It goes to its return location when the user activates its app or takes it back, and an Agent Session takes it as it takes any user window. The display is made when the first window needs it and ends when it is empty, as a Spare.
+_Avoid_: parking display (Agent Displays park on a side), closet (AeroSpace's), holding display, Review Display
+
 **Display Label**:
 How the user tells Agent Displays apart: the client's name plus a task title the agent gives when creating the display, or the project folder when it gives none.
 _Avoid_: display name, title
@@ -101,7 +105,7 @@ Moving an app window onto or off an Agent Display. Either the Agent Session or t
 _Avoid_: pull, move, send back
 
 **Handover** (交给):
-The user giving one of their own windows to an Agent Display so the Agent Session can work in it, through the interface or a conversation instruction, or the Autonomy Mode taking it. A Window Authorization can allow the Agent Session to do the Placement without asking again. A handed-over window keeps its return location and always returns to the user: when the Agent Session stops using its display, or when the display is dismissed. A Handover the user makes with Give, from the Viewer or the Help Card, to a display with an open Help Request answers it.
+The user giving one of their own windows to an Agent Display so the Agent Session can work in it, through the interface or a conversation instruction, or the Autonomy Mode taking it. A Window Authorization can allow the Agent Session to do the Placement without asking again. A handed-over window keeps its return location and always returns to the user: when the Agent Session stops using its display, or to the Transit Display then when that setting is on (ADR 0031), or when the display is dismissed. A Handover the user makes with Give, from the Viewer or the Help Card, to a display with an open Help Request answers it.
 The user gets a window back with Take Back (取回); no other action is called Take Back or 取回.
 _Avoid_: share, assign. Its buttons are Give (交给) in the Viewer, Give a Window (交给它一个窗口) on the Help Card and Hand Over (交给它) on a Window Request card; the concept is still Handover.
 
@@ -126,7 +130,7 @@ The user's standing answer to how an Agent Session may take what they are using:
 _Avoid_: approval mode, permission mode, trust level, full access, unattended mode
 
 **In Use** (在用):
-A user window the user clicked, typed into, scrolled or pointed at within the last 2 minutes, or whose app is playing video or holding a call. Auto leaves it with the user.
+A user window the user clicked, typed into, scrolled or pointed at within the last 2 minutes, or whose app is playing video or holding a call. Auto leaves it with the user. A window on the Transit Display is In Use only for 2 minutes after the user's input there in the Viewer.
 _Avoid_: active window, busy window, focused
 
 **At Rest** (空闲):

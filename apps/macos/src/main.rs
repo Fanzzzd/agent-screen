@@ -16,6 +16,7 @@ mod loan;
 mod mac;
 mod park_side;
 mod reports;
+mod transit;
 mod try_once;
 mod ui;
 mod web;

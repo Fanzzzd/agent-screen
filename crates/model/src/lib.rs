@@ -56,6 +56,7 @@ pub mod spares;
 pub mod substitute;
 pub mod takeover_end;
 pub mod tcc_reset;
+pub mod transit;
 pub mod tree;
 pub mod type_ahead;
 pub mod typing;

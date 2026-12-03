@@ -49,6 +49,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/mac/devtools.rs", &[Browser]),
     ("apps/macos/src/mac/display.rs", &[Displays]),
     ("apps/macos/src/park_side.rs", &[Displays, Settings]),
+    ("apps/macos/src/transit.rs", &[WindowAccess, Windows]),
     ("apps/macos/src/mac/hang.rs", &[Performance]),
     ("apps/macos/src/mac/hotkey.rs", &[Autonomy]),
     ("apps/macos/src/mac/ime.rs", &[InputMethod]),
@@ -155,6 +156,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ),
     ("crates/model/src/watch.rs", &[Elements]),
     ("crates/model/src/window_turn.rs", &[WindowAccess]),
+    ("crates/model/src/transit.rs", &[WindowAccess, Windows]),
     (
         "crates/model/src/web_preview.rs",
         &[Viewer, Screenshots, Displays],

@@ -291,6 +291,44 @@ pub fn user_acted_recently(pid: i32) -> bool {
     user_acted_where(pid, |at| at.elapsed() < ACTION_WINDOW, true)
 }
 
+/// What brought `pid` to the front, as the Transit Display reads it
+/// (ADR 0031): the user's latest press within `transit::GESTURE_MS`, when it
+/// was a key, as the app switcher's or a launcher's, or a click in the
+/// Dock, Finder or a launcher. A click on one of `pid`'s own windows is no
+/// such gesture: the user asked for that window. Agent Screen's posted
+/// events never reach the monitors that note these.
+pub fn activation_front(pid: i32) -> agent_screen_model::transit::Front {
+    use agent_screen_model::transit::{Front, GESTURE_MS};
+    let span = std::time::Duration::from_millis(GESTURE_MS);
+    let latest = USER_INPUT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .rev()
+        .find(|(at, _)| at.elapsed() <= span)
+        .copied();
+    let Some((at, towards)) = latest else {
+        return Front::Unknown;
+    };
+    let gesture = match towards {
+        Towards::App(_) => true,
+        Towards::Window(id, front) => super::cg::on_screen_windows()
+            .iter()
+            .find(|w| w.target.window_id == id)
+            .map(|w| w.target.pid)
+            .or(front)
+            .is_some_and(|p| p != pid && super::app::opens_things(p)),
+        Towards::Unknown => false,
+    };
+    if gesture {
+        Front::UserGesture {
+            ms_ago: at.elapsed().as_millis() as u64,
+        }
+    } else {
+        Front::Unknown
+    }
+}
+
 /// Whether the user pressed something in `pid` itself, a key to it or a
 /// click on one of its windows, at `since` or later, up to `RESOLVE_BY`
 /// ago. Finder, the Dock and launchers don't count here: they can make an

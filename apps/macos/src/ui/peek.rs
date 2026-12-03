@@ -259,11 +259,34 @@ impl Peek {
     }
 }
 
-/// Displays in use first, then the ones waiting for review.
+/// Displays in use first, then the ones waiting for review, then the
+/// Transit Display (ADR 0031).
 pub fn ordered(core: &Core) -> Vec<DisplayId> {
-    let live = core.displays.list.iter().filter(|d| !d.is_ended());
-    let ended = core.displays.list.iter().filter(|d| d.is_ended());
-    live.chain(ended).map(|d| d.id).collect()
+    let transit = core.displays.transit.display;
+    let live = core
+        .displays
+        .list
+        .iter()
+        .filter(|d| !d.is_ended() && Some(d.id) != transit);
+    let ended = core
+        .displays
+        .list
+        .iter()
+        .filter(|d| d.is_ended() && Some(d.id) != transit);
+    live.chain(ended)
+        .map(|d| d.id)
+        .chain(transit.filter(|&t| core.displays.get(t).is_some()))
+        .collect()
+}
+
+/// A display's name on its tile and in the menu bar: its Display Label, or
+/// for the Transit Display "Transit (n)" with its window count.
+pub fn label(core: &Core, id: DisplayId) -> String {
+    if core.displays.transit.display == Some(id) {
+        crate::transit::label(core.displays.transit.count())
+    } else {
+        core.displays.get(id).map(|d| d.label()).unwrap_or_default()
+    }
 }
 
 impl Render for Peek {
@@ -287,10 +310,11 @@ impl Render for Peek {
                 .then_some(display.pointer)
                 .flatten();
             let frame = streams.frame(*id);
+            let label = label(core, *id);
             self.looks.insert(
                 *id,
                 Look {
-                    label: display.label(),
+                    label: label.clone(),
                     status: status.clone(),
                     frame: frame.clone(),
                     size: (display.width, display.height),
@@ -298,7 +322,7 @@ impl Render for Peek {
             );
             let built = tile(
                 *id,
-                display.label(),
+                label,
                 crate::mac::recording::is_recording(*id),
                 AccessLine::of(display, core.displays.access(*id)),
                 status,

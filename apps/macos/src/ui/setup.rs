@@ -75,6 +75,8 @@ pub struct Setup {
     pub park_side: Side,
     /// Whether agents may report Agent Screen bugs (ADR 0024).
     pub reports_on: bool,
+    /// Returned windows wait on the Transit Display (ADR 0031).
+    pub transit_on: bool,
     /// Every display shares one macOS Space ("Displays have separate
     /// Spaces" off): a row says what that does and where to change it.
     pub spaces_shared: bool,
@@ -251,6 +253,7 @@ impl Setup {
             wallpaper: None,
             park_side: crate::mac::display::side(),
             reports_on: true,
+            transit_on: false,
             spaces_shared: false,
             temporary: None,
             moving: MoveStep::Idle,
@@ -361,6 +364,7 @@ impl Render for Setup {
             if self.spaces_shared {
                 displays.push(self.spaces_row(&theme).into_any_element());
             }
+            displays.push(self.transit_row(&theme).into_any_element());
         }
         let shell = self.shell.clone();
         let content = div()
@@ -1246,6 +1250,42 @@ impl Setup {
             .into(),
             None,
             control,
+            theme,
+        )
+    }
+
+    /// The Transit Display's experimental setting (ADR 0031): a Handover
+    /// whose agent stopped waits there, out of sight, until the user
+    /// clicks its app.
+    fn transit_row(&self, theme: &Theme) -> impl IntoElement {
+        let on = self.transit_on;
+        let action = key_button(
+            "setup-transit",
+            if on {
+                t("Turn Off", "关闭")
+            } else {
+                t("Turn On", "开启")
+            }
+            .into(),
+            None,
+            theme,
+            |_| native::send(Native::Menu(MenuAction::ToggleTransit)),
+        )
+        .into_any_element();
+        item(
+            badge(
+                "icons/display.svg",
+                if on { green() } else { theme.secondary },
+                on,
+            ),
+            t("Returned Windows Wait in Transit", "归还的窗口先放中转区").into(),
+            t(
+                "Click the app in the Dock to get its window.",
+                "点 Dock 里的 app 即可取回窗口。",
+            )
+            .into(),
+            Some((t("Experimental", "实验性").to_string(), theme.orange)),
+            action,
             theme,
         )
     }

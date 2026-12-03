@@ -391,6 +391,8 @@ pub const SCRIPTS: &[Script] = &[
     script("takeover", &[Takeover, ViewerInput], Core, Hook, 2).hands_off(),
     script("takeoverend", &[Takeover], Core, Hook, 1).hands_off(),
     script("timing", &[Performance, Displays], Full, Agent, 11).hands_off().manual(MEASURES),
+    script("transit", &[WindowAccess, Windows, Displays], Full, Hook, 3),
+    script("transitdock", &[WindowAccess, Windows, Displays], Full, Real, 3).hands_off(),
     script("typedrops", &[AgentInput, Browser], Full, Agent, 1),
     script("unmirror", &[Displays], Full, Agent, 4),
     script("updatewait", &[Displays], Full, Agent, 1),
