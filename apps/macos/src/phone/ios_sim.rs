@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const XCRUN: &str = "/usr/bin/xcrun";
 const DISCOVER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -83,25 +83,30 @@ pub fn discover() -> Vec<PhoneInfo> {
 }
 
 /// A booted simulator's screen size in pixels, measured from one screenshot
-/// and remembered, so discovery doesn't take a screenshot every tick.
+/// and remembered, so discovery doesn't take a screenshot every tick. A
+/// failed measurement waits [`SIZE_RETRY`] before the next screenshot.
 fn screen_size(udid: &str) -> (u32, u32) {
-    static SIZES: OnceLock<Mutex<HashMap<String, (u32, u32)>>> = OnceLock::new();
+    const FALLBACK: (u32, u32) = (1179, 2556);
+    type Sizes = HashMap<String, Result<(u32, u32), Instant>>;
+    static SIZES: OnceLock<Mutex<Sizes>> = OnceLock::new();
     let sizes = SIZES.get_or_init(Default::default);
-    if let Some(&size) = sizes.lock().unwrap_or_else(|e| e.into_inner()).get(udid) {
-        return size;
+    match sizes.lock().unwrap_or_else(|e| e.into_inner()).get(udid) {
+        Some(Ok(size)) => return *size,
+        Some(Err(at)) if at.elapsed() < SIZE_RETRY => return FALLBACK,
+        _ => {}
     }
-    match capture(udid) {
-        Ok(shot) => {
-            let size = (shot.width, shot.height);
-            sizes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(udid.to_string(), size);
-            size
-        }
-        Err(_) => (1179, 2556),
-    }
+    let measured = capture(udid).map(|shot| (shot.width, shot.height));
+    let entry = measured.as_ref().copied().map_err(|_| Instant::now());
+    sizes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(udid.to_string(), entry);
+    measured.unwrap_or(FALLBACK)
 }
+
+/// How long a failed screen-size measurement stands before discovery
+/// takes another screenshot.
+const SIZE_RETRY: Duration = Duration::from_secs(30);
 
 fn parse_runtime_version(runtime_id: &str) -> Option<String> {
     // e.g. "com.apple.CoreSimulator.SimRuntime.iOS-18-2" -> "iOS 18.2"

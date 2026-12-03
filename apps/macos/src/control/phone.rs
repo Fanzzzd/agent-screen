@@ -664,10 +664,10 @@ pub(super) async fn on_display(
         }
         ControlOp::RequestHelp => request_help(core, &info, p, cx),
         ControlOp::WithdrawHelp => {
+            // As for a display: the request goes, a Takeover stays.
             let withdrawn = core.update(cx, |c, cx| {
                 let had = c.phones.clear_help(&info.id);
                 if had {
-                    c.hand_back_phone(&info.id, cx);
                     cx.notify();
                 }
                 had
@@ -687,8 +687,7 @@ pub(super) async fn on_display(
                 );
             }
             core.update(cx, |c, cx| {
-                c.phones.clear_help(&info.id);
-                c.hand_back_phone(&info.id, cx);
+                c.continue_phone(&info.id, cx);
                 if let (Some(words), Some(phone)) = (words, c.phones.get_mut(&info.id)) {
                     phone.user_instruction = Some(words);
                 }
@@ -831,9 +830,11 @@ fn request_help(
                     .collect()
             })
             .unwrap_or_default();
+    // As on a display, the Help Request opens without a Takeover: the
+    // user takes over from the Help Card or the Viewer, or lets the agent
+    // continue (ADR 0033).
     core.update(cx, |c, cx| {
         c.phones.request_help(&info.id, reason, steps);
-        c.phones.begin_takeover(&info.id);
         cx.notify();
     });
     Ok(json!({}))

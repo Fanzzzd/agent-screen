@@ -29,7 +29,7 @@ use agent_screen_model::access::Authority;
 use agent_screen_model::card;
 use agent_screen_model::glow::{self, Glow};
 use agent_screen_model::peek as peek_intent;
-use agent_screen_model::phone::{PhoneId, PhoneKey, ScrollDirection, ViewerGesture};
+use agent_screen_model::phone::{PhoneCard, PhoneId, PhoneKey, ScrollDirection, ViewerGesture};
 use agent_screen_model::report::{Filed, Filing, Reports, Via};
 use agent_screen_model::request::{
     Answer, Ask, Kind, NamedWindow, REPLY_CHARS, RequestId, Unanswered,
@@ -316,7 +316,8 @@ pub struct Shell {
     /// understands Continue, Reply and Give a Window: each sets its height.
     card_shown: Option<(DisplayId, bool, bool)>,
     /// Pending connected-phone access request currently shown on the Help Card.
-    card_phone_request: Option<u64>,
+    /// What the Help Card shows for a phone, when it shows one.
+    card_phone: Option<PhoneCard>,
     /// A reply too long to send from a notification: the card opens its
     /// field with it once it shows that Help Request.
     reply_draft: Option<(DisplayId, RequestId, String)>,
@@ -647,6 +648,7 @@ pub fn start(core: Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<Shell>> 
     let streams = Streams::new(cx);
     let phone_streams = cx.new(|_| PhoneStreams::new());
     phone::stream::set_global(&phone_streams);
+    phone::reap_leftovers();
     let shell = cx.new(|cx| {
         cx.observe(&core, |shell: &mut Shell, _, cx| shell.sync(cx))
             .detach();
@@ -727,9 +729,14 @@ fn open_panels(
         })?
     };
     let card = {
-        let (weak, core, streams) = (weak.clone(), core.clone(), streams.clone());
+        let (weak, core, streams, phone_streams) = (
+            weak.clone(),
+            core.clone(),
+            streams.clone(),
+            phone_streams.clone(),
+        );
         cx.open_window(panel_options(), move |window, cx| {
-            cx.new(|cx| HelpCard::new(weak, core, streams, window, cx))
+            cx.new(|cx| HelpCard::new(weak, core, streams, phone_streams, window, cx))
         })?
     };
     let card_ns = card
@@ -1027,7 +1034,7 @@ impl Shell {
             viewer: None,
             card: None,
             card_shown: None,
-            card_phone_request: None,
+            card_phone: None,
             reply_draft: None,
             card_input: false,
             card_frame: None,
@@ -1344,7 +1351,7 @@ impl Shell {
         let asking_count = card::asking_count(
             &core.displays,
             core.input_queue.approval_count() + core.input_queue.waiting_count(),
-        ) + core.phones.requests.len();
+        ) + core.phones.asking_count();
         if asking_count != self.asking_count {
             self.asking_count = asking_count;
             self.icon.set_asking_count(asking_count);
@@ -1829,14 +1836,23 @@ impl Shell {
                 (id, request, answers, (d.width, d.height))
             })
         });
-        let want_phone_req = if want.is_none() && !self.peek_shown {
-            core.phones.front_request().map(|r| r.id)
+        // A phone's access, Control or Help Request, when no display asks.
+        let viewing_phone = self
+            .viewer_open
+            .then(|| self.viewer_phone.clone())
+            .flatten();
+        let want_phone = if want.is_none() && !self.peek_shown {
+            core.phones.card(viewing_phone.as_deref())
         } else {
             None
         };
+        let phone_help = match &want_phone {
+            Some(PhoneCard::Help(id)) => core.phones.get(id).map(|p| p.info.clone()),
+            _ => None,
+        };
         if want.map(|w| (w.0, w.1, w.2)) == self.card_shown
             && self.card_input == input
-            && want_phone_req == self.card_phone_request
+            && want_phone == self.card_phone
         {
             self.open_reply_draft(cx);
             return;
@@ -1845,15 +1861,18 @@ impl Shell {
             self.streams
                 .update(cx, |s, cx| s.want(old, "card", 0, (0, 0), cx));
         }
-        self.card_phone_request = None;
+        if matches!(self.card_phone, Some(PhoneCard::Help(_))) {
+            self.stop_phone_subscriber("card", cx);
+        }
+        self.card_phone = None;
         // The card hides or shows something else: a reply being typed goes,
         // and the keyboard goes back to the user's app, before the window
         // leaves the screen.
         let _ = card.update(cx, |card, window, cx| card.close_reply(window, cx));
         if want.is_none() {
-            let Some(req_id) = want_phone_req else {
+            let Some(phone) = want_phone else {
                 let _ = card.update(cx, |card, _, cx| {
-                    card.phone_request = None;
+                    card.phone = None;
                     cx.notify();
                 });
                 native::order_out(&window);
@@ -1862,16 +1881,24 @@ impl Shell {
             let Some((screen, _)) = self.host_screen() else {
                 return;
             };
+            let shown_phone = phone.clone();
             let _ = card.update(cx, |card, _, cx| {
                 card.display = None;
                 card.input_queue = false;
-                card.phone_request = Some(req_id);
+                card.phone = Some(shown_phone);
                 cx.notify();
             });
-            let (w, h) = (
-                f64::from(help_card::WIDTH),
-                f64::from(help_card::REQUEST_HEIGHT),
-            );
+            // A Help Request shows the phone's picture, as a display's.
+            let h = match phone_help {
+                Some(info) => {
+                    let size = info.logical_size();
+                    self.phone_streams
+                        .update(cx, |s, cx| s.want(info, "card", 250, cx));
+                    help_card::height(size, false)
+                }
+                None => help_card::REQUEST_HEIGHT,
+            };
+            let (w, h) = (f64::from(help_card::WIDTH), f64::from(h));
             let anchor = self.anchor();
             let (mid, top) = (
                 anchor.origin.x + anchor.size.width / 2.0,
@@ -1888,7 +1915,7 @@ impl Shell {
                 native::order_front(&shown);
                 native::animate(&shown, frame, 1.0, 0.24);
             });
-            self.card_phone_request = Some(req_id);
+            self.card_phone = Some(phone);
             self.card_input = false;
             self.card_frame = Some(frame);
             return;
@@ -1903,7 +1930,7 @@ impl Shell {
         let max_height = queue_max_height(visible);
         let _ = card.update(cx, |card, _, cx| {
             card.display = Some(id);
-            card.phone_request = None;
+            card.phone = None;
             card.input_queue = input;
             cx.notify();
         });
@@ -3832,9 +3859,7 @@ impl Shell {
                     .streams
                     .update(cx, |s, cx| s.want(id, "peek", 0, (0, 0), cx));
             }
-            shell
-                .phone_streams
-                .update(cx, |s, _| s.stop_subscriber("peek"));
+            shell.stop_phone_subscriber("peek", cx);
             if let Some((peek, _)) = &shell.peek {
                 let _ = peek.update(cx, |peek, _, _| peek.shown = false);
             }
@@ -4070,8 +4095,7 @@ impl Shell {
         });
         let forwarder = self.core.update(cx, |core, _| core.forwarder(id));
         if self.viewer_phone.take().is_some() {
-            self.phone_streams
-                .update(cx, |s, _| s.stop_subscriber("viewer"));
+            self.stop_phone_subscriber("viewer", cx);
         }
         self.viewer_display = Some(id);
         let count = self
@@ -4228,8 +4252,7 @@ impl Shell {
                 self.viewer_left(old_display, By::User, true, cx);
             }
         }
-        self.phone_streams
-            .update(cx, |s, _| s.stop_subscriber("viewer"));
+        self.stop_phone_subscriber("viewer", cx);
         viewer_input::show(None);
         self.viewer_phone = Some(id.clone());
 
@@ -4343,6 +4366,67 @@ impl Shell {
     pub fn phone_hand_back(&mut self, id: PhoneId, cx: &mut Context<Self>) {
         self.core
             .update(cx, |core, cx| core.hand_back_phone(&id, cx));
+    }
+
+    /// `who` (Peek, the Viewer or the Help Card) stops showing phones. A
+    /// USB iPhone nothing shows and no Agent Session uses lets its video
+    /// tunnel go a moment later; showing it again starts one.
+    fn stop_phone_subscriber(&mut self, who: &'static str, cx: &mut Context<Self>) {
+        self.phone_streams.update(cx, |s, _| s.stop_subscriber(who));
+        self.after(Duration::from_secs(2), cx, |shell, cx| {
+            let unused: Vec<PhoneId> = shell
+                .core
+                .read(cx)
+                .phones
+                .devices
+                .values()
+                .filter(|p| !p.is_live())
+                .map(|p| p.info.id.clone())
+                .filter(|id| !phone::shown(id, cx))
+                .collect();
+            for id in unused {
+                phone::released(&id);
+            }
+        });
+    }
+
+    /// Keep Control on a phone's Control Request card: the Takeover stays.
+    pub fn phone_keep_control(&mut self, id: PhoneId, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| {
+            if core.phones.keep_control(&id) {
+                cx.notify();
+            }
+        });
+        self.sync_card(cx);
+    }
+
+    /// Take Over on a phone's Help Card: the Viewer opens on the phone in
+    /// a Takeover, as for a display.
+    pub fn phone_open_for_help(&mut self, id: PhoneId, cx: &mut Context<Self>) {
+        self.hide_peek(cx);
+        self.open_phone_viewer(id.clone(), None, cx);
+        self.core
+            .update(cx, |core, cx| core.take_over_phone(&id, cx));
+        self.sync_card(cx);
+    }
+
+    /// Continue on a phone's Help Card: the agent goes on without a
+    /// Takeover.
+    pub fn phone_continue(&mut self, id: PhoneId, cx: &mut Context<Self>) {
+        self.core
+            .update(cx, |core, cx| core.continue_phone(&id, cx));
+        self.sync_card(cx);
+    }
+
+    /// Later on a phone's Help Card: the card steps aside until the agent
+    /// asks again; the orange icon and Peek still show it.
+    pub fn phone_help_later(&mut self, id: PhoneId, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| {
+            if core.phones.put_off_help(&id) {
+                cx.notify();
+            }
+        });
+        self.sync_card(cx);
     }
 
     pub fn phone_disconnect(&mut self, id: PhoneId, cx: &mut Context<Self>) {
@@ -4570,8 +4654,7 @@ impl Shell {
                 .update(cx, |s, cx| s.want(id, "viewer", 0, (0, 0), cx));
         }
         if self.viewer_phone.take().is_some() {
-            self.phone_streams
-                .update(cx, |s, _| s.stop_subscriber("viewer"));
+            self.stop_phone_subscriber("viewer", cx);
             let _ = viewer.update(cx, |viewer, _, cx| {
                 viewer.phone = None;
                 cx.notify();
@@ -5047,9 +5130,29 @@ impl Shell {
                 };
                 self.open_phone_viewer(phone_id, None, cx);
             }
-            "phone-request" => {
+            "phone-request" | "phone-card" => {
                 self.hide_peek(cx);
                 self.sync_card(cx);
+            }
+            // The buttons of a phone's Help and Control Request cards, for
+            // `phoneId`, as the user's click runs them.
+            "phone-help-take-over"
+            | "phone-help-continue"
+            | "phone-help-later"
+            | "phone-control-continue"
+            | "phone-control-keep" => {
+                let phone_id = self
+                    .debug_phone
+                    .take()
+                    .filter(|id| self.core.read(cx).phones.get(id).is_some())
+                    .ok_or("phoneId names no connected phone")?;
+                match surface {
+                    "phone-help-take-over" => self.phone_open_for_help(phone_id, cx),
+                    "phone-help-continue" => self.phone_continue(phone_id, cx),
+                    "phone-help-later" => self.phone_help_later(phone_id, cx),
+                    "phone-control-continue" => self.phone_hand_back(phone_id, cx),
+                    _ => self.phone_keep_control(phone_id, cx),
+                }
             }
             // The input method's marked text over the display image, as
             // while the user composes; `debugViewerInput` mark and commit

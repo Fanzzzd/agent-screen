@@ -6,7 +6,8 @@
 
 use super::{ActionKind, ActionOutput, ActionRequest, PhoneShot, frame};
 use agent_screen_model::phone::{
-    PhoneInfo, PhoneKey, PhonePlatform, ios_usb_id, scroll_to_swipe, wda_point_scale,
+    PhoneInfo, PhoneKey, PhonePlatform, TunnelRecord, ios_usb_id, is_leftover_tunnel,
+    parse_tunnel_ledger, scroll_to_swipe, wda_point_scale,
 };
 use agent_screen_model::phone_tree::{PhoneTree, parse_ios_xml};
 use base64::Engine;
@@ -48,14 +49,24 @@ struct WdaState {
     probes: HashMap<String, (Instant, Option<(u32, u32)>)>,
     next_port: u16,
     next_mjpeg_port: u16,
+    /// Tunnels an earlier run's ledger listed, read before this run can
+    /// start one, until [`reap_leftover_tunnels`] has checked them.
+    leftovers: Vec<TunnelRecord>,
 }
 
 fn state() -> &'static Mutex<WdaState> {
     static STATE: OnceLock<Mutex<WdaState>> = OnceLock::new();
     STATE.get_or_init(|| {
+        // Every tunnel starts under this lock, so the earlier run's ledger
+        // is read here, before the first save can overwrite it.
+        let leftovers = ledger_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|text| parse_tunnel_ledger(&text))
+            .unwrap_or_default();
         Mutex::new(WdaState {
             next_port: 8101,
             next_mjpeg_port: 9101,
+            leftovers,
             ..Default::default()
         })
     })
@@ -305,6 +316,7 @@ fn resolve_wda_port(udid: &str) -> Option<u16> {
     let tunnel = spawn_tunnel(&mut st, udid)?;
     let port = tunnel.port;
     st.tunnels.insert(udid.to_string(), tunnel);
+    save_ledger(&st);
     drop(st);
     // Give iproxy a brief moment to bind.
     std::thread::sleep(Duration::from_millis(80));
@@ -784,22 +796,29 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
     Ok(ActionOutput { note, apps, shot })
 }
 
-/// Stop the `iproxy` tunnels started for `udid`: its session ended
-/// (`end_display`, the user's Disconnect, the connection closing) or the
-/// phone went away.
+/// Stop the `iproxy` tunnels started for `udid`: nothing uses or shows
+/// the phone any more, or it went away. Called on the main thread: does
+/// nothing when no tunnel is up, and waits for the exits on a thread.
 pub fn stop_tunnels(udid: &str) {
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    if !st.tunnels.contains_key(udid) && !st.mjpeg_tunnels.contains_key(udid) {
+        return;
+    }
     let tunnels = [st.tunnels.remove(udid), st.mjpeg_tunnels.remove(udid)];
     st.probes.remove(udid);
+    save_ledger(&st);
     drop(st);
-    for mut tunnel in tunnels.into_iter().flatten() {
-        let _ = tunnel.child.kill();
-        let _ = tunnel.child.wait();
-        log::debug!(
-            "phone ios-usb:{udid}: stopped the iproxy tunnel on port {}",
-            tunnel.port
-        );
-    }
+    let udid = udid.to_string();
+    std::thread::spawn(move || {
+        for mut tunnel in tunnels.into_iter().flatten() {
+            let _ = tunnel.child.kill();
+            let _ = tunnel.child.wait();
+            log::debug!(
+                "phone ios-usb:{udid}: stopped the iproxy tunnel on port {}",
+                tunnel.port
+            );
+        }
+    });
 }
 
 /// Tear down any spawned `iproxy` tunnels when Agent Screen quits.
@@ -813,6 +832,92 @@ pub fn shutdown_tunnels() {
         let _ = tunnel.child.kill();
         let _ = tunnel.child.wait();
     }
+    save_ledger(&st);
+}
+
+/// Where this instance lists the `iproxy` tunnels it started, so the next
+/// launch can stop the ones a run left behind when it ended without its
+/// quit path (killed, crashed or replaced by an install).
+fn ledger_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let name = match agent_screen_mcp::endpoint::instance() {
+        Some(instance) => format!("iproxy-{instance}.pids"),
+        None => "iproxy.pids".to_string(),
+    };
+    Some(
+        PathBuf::from(home)
+            .join("Library/Application Support/Agent Screen")
+            .join(name),
+    )
+}
+
+fn save_ledger(st: &WdaState) {
+    let Some(path) = ledger_path() else {
+        return;
+    };
+    let record = |device_port: u16, (udid, t): (&String, &Tunnel)| TunnelRecord {
+        pid: t.child.id() as i32,
+        port: t.port,
+        device_port,
+        udid: udid.clone(),
+    };
+    // Leftovers not checked yet stay listed, should this run end first.
+    let lines: Vec<String> = st
+        .tunnels
+        .iter()
+        .map(|e| record(DEFAULT_WDA_PORT, e))
+        .chain(
+            st.mjpeg_tunnels
+                .iter()
+                .map(|e| record(DEFAULT_MJPEG_PORT, e)),
+        )
+        .chain(st.leftovers.iter().cloned())
+        .map(|r| r.line())
+        .collect();
+    let _ = if lines.is_empty() {
+        std::fs::remove_file(&path)
+    } else {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        std::fs::write(&path, lines.join("\n") + "\n")
+    };
+}
+
+/// Stop the `iproxy` tunnels an earlier run of this instance left behind:
+/// each ledger record whose pid is still an orphaned `iproxy` with the
+/// record's port and phone ([`is_leftover_tunnel`]). Any other process on
+/// that pid stays, and so does an `iproxy` this instance never listed.
+/// Blocking: call off the main thread.
+pub fn reap_leftover_tunnels() {
+    let leftovers = {
+        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut st.leftovers)
+    };
+    for record in &leftovers {
+        let Ok(out) = Command::new("/bin/ps")
+            .args(["-o", "ppid=,args=", "-p", &record.pid.to_string()])
+            .stderr(Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success()
+            || !is_leftover_tunnel(record, &String::from_utf8_lossy(&out.stdout))
+        {
+            continue;
+        }
+        // SAFETY: plain kill(2) on a pid > 1 just checked to be the
+        // orphaned iproxy this instance recorded.
+        unsafe { libc::kill(record.pid, libc::SIGTERM) };
+        log::info!(
+            "phone: stopped iproxy {} on port {}, left by an earlier run",
+            record.pid,
+            record.port
+        );
+    }
+    let st = state().lock().unwrap_or_else(|e| e.into_inner());
+    save_ledger(&st);
 }
 
 /// Resolve a localhost port reaching WDA's built-in MJPEG server (device port
@@ -850,6 +955,7 @@ pub fn resolve_mjpeg_port(udid: &str) -> Option<u16> {
         .ok()?;
     st.mjpeg_tunnels
         .insert(udid.to_string(), Tunnel { port, child });
+    save_ledger(&st);
     drop(st);
     std::thread::sleep(Duration::from_millis(80));
     Some(port)

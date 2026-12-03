@@ -434,8 +434,22 @@ pub fn shutdown() {
     ios_usb::shutdown_tunnels();
 }
 
+/// At launch, off the main thread: stop the tunnels an earlier run of this
+/// instance listed and left behind when it ended without [`shutdown`].
+pub fn reap_leftovers() {
+    std::thread::spawn(ios_usb::reap_leftover_tunnels);
+}
+
+/// Whether Peek, the Viewer or the Help Card shows phone `id`, which
+/// keeps its tunnels after its Agent Session ends. Main thread only.
+pub fn shown(id: &str, cx: &gpui::App) -> bool {
+    stream::global().is_some_and(|s| s.read(cx).wanted(id))
+}
+
 /// Stop what using phone `phone_id` started: a USB iPhone's `iproxy`
-/// tunnels. Called when its session ends or the phone goes away.
+/// tunnels. Called when the phone goes away, or when no Agent Session
+/// uses it and nothing shows it ([`shown`]); using or showing it again
+/// starts them on demand.
 pub fn released(phone_id: &str) {
     if let Some(udid) = phone_id.strip_prefix("ios-usb:") {
         ios_usb::stop_tunnels(udid);

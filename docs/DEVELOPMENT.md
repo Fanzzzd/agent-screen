@@ -748,6 +748,7 @@ The control socket accepts these methods in debug builds. `AGENTSCREEN_DEBUG=1` 
 | `stage` | Select the test display that stands in for the user's screen. `displayId` 0 clears the selection. |
 | `userStage` | Supply the selected stage's user-display role to window ownership rules. Only debug-assertion builds compile this surface. |
 | `phone-peek`, `phone-viewer`, `phone-request` | Open Peek with connected phones, open the phone Viewer for `phoneId`, or preview the Phone Access Request card on the Help Card. |
+| `phone-card`, `phone-help-take-over`, `phone-help-continue`, `phone-help-later`, `phone-control-continue`, `phone-control-keep` | Show the Help Card for phones as it stands (an access, Control or Help Request), or press a phone Help or Control Request card's button for `phoneId`. |
 
 `userStage` requires a selected, live stage owned by the same connection. Layout, capture and the independent sighting watcher keep the real hardware identity. Ending or releasing the stage, closing its connection, or changing the selected stage clears the role. Release builds contain no role override, even with `AGENTSCREEN_DEBUG=1`.
 

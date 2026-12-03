@@ -2132,6 +2132,19 @@ impl Core {
         }
     }
 
+    /// Continue on a phone's Help Card, or the agent relaying the user's
+    /// answer: the Help Request ends, and a Takeover with it, and the
+    /// agent's wait hears the hand-back.
+    pub fn continue_phone(&mut self, phone_id: &str, cx: &mut Context<Self>) -> bool {
+        let helped = self.phones.clear_help(phone_id);
+        let handed = self.phones.end_takeover(phone_id);
+        if helped || handed {
+            self.wake_phone_control(phone_id, serde_json::json!({ "event": "handedBack" }));
+            cx.notify();
+        }
+        helped || handed
+    }
+
     pub fn disconnect_phone(
         &mut self,
         phone_id: &str,
@@ -2140,7 +2153,11 @@ impl Core {
     ) -> bool {
         let had = self.phones.detach(phone_id, by_user);
         self.phone_trees.remove(phone_id);
-        crate::phone::released(phone_id);
+        // The user may still watch it in the Viewer or Peek: their
+        // tunnel stays until those close (`Shell::stop_phone_subscriber`).
+        if !crate::phone::shown(phone_id, cx) {
+            crate::phone::released(phone_id);
+        }
         if had {
             let event = if by_user {
                 "disconnectedByUser"
@@ -2188,7 +2205,9 @@ impl Core {
             }
         }
         for id in &released {
-            crate::phone::released(id);
+            if !crate::phone::shown(id, cx) {
+                crate::phone::released(id);
+            }
             self.phone_trees.remove(id);
             self.wake_phone_control(id, serde_json::json!({ "event": "disconnected" }));
         }

@@ -17,7 +17,7 @@ A phone is a display an agent attaches to, as a User Display is. `DisplayKind` g
 | `get_window_state` | Window 1's numbered element tree, normalized from Android UI Automator or WebDriverAgent XML |
 | `act_on_element` | `press`, `click`, `focus` tap; `double_click`; `right_click` and `show_menu` long-press; `set_value` and `insert_text` tap and type; `read_text` |
 | `launch_app` | `app` is a package or bundle id; `open` opens a URL |
-| `request_help`, `request_control`, `wait_for_control` | The phone's Help Request and Takeover |
+| `request_help`, `request_control`, `wait_for_control` | The phone's Help Request, Control Request and Takeover, on the Help Card and in the Viewer as for a display |
 | `end_display` | Detaches; nothing on the phone closes |
 
 `display_policy::admit(DisplayKind::Phone, op)` is the one table that says which control methods a phone takes; the rest (`mouse_move`, split presses, `hold_key`, `wait_for_change`, `place_window`, `set_disposition`, `window_access`, `record_display`, the Input Queue) are refused with the alternative to use. There are no phone-only tools. Remote screens later fit the same way: a kind, a row in the table, and `use_display`.
@@ -47,6 +47,12 @@ Attaching runs `phone::decide_access`:
 
 Clicking, dragging, scrolling, typing or pressing a key in the phone's Viewer, or Take Over there, starts a Takeover: agent input fails with a `takeover` error until the user presses Let … Continue or the agent relays their words through `request_control`. A phone's Takeover has no Done Signals (ADR 0027): `request_control` with `resume` is refused with `noSignal`.
 
+A phone's Help Request and Control Request reach the user as a display's do. `request_help` opens a Help Request without a Takeover. The Help Card shows it with the phone's picture, which opens the Viewer, and Take Over (the Viewer, in a Takeover), Continue (the agent goes on) or Later (the card steps aside until the agent asks again). The card steps aside while the Viewer shows that phone, whose Take Over then stands out, and during a Takeover, which answers the request when the user hands back. `request_control` during a Takeover shows the Control Request card, beside the Viewer too, with Let It Continue or Keep Control. Phone Access Requests come first, then Control, then Help, after any display's card. Phones carry no Reply or Give a Window answers.
+
+### Tunnels
+
+A USB iPhone's `iproxy` tunnels start on demand: when an agent uses the phone, or Peek, the Viewer or the Help Card shows it. They stop when the phone goes away, when Agent Screen quits, or when no Agent Session uses the phone and nothing shows it: an agent's session ending while the user watches the phone leaves the tunnel to the Viewer, and closing the Viewer stops it a moment later. Each instance lists the tunnels it started in `iproxy[-<instance>].pids` under its support folder, and a launch stops the listed ones a run left orphaned when it ended without quitting (killed, crashed or replaced by an install).
+
 ## Considered options
 
 - Seven phone tools (`list_phones`, `connect_phone`, `phone_action`, …). The first version shipped this way to the owner's own build. Rejected: agents had two vocabularies for the same acts, and each new kind of screen would add another set.
@@ -56,4 +62,4 @@ Clicking, dragging, scrolling, typing or pressing a key in the phone's Viewer, o
 
 - An agent that knows `computer` and `get_window_state` can operate a phone with no new tools; the `use_display` reply's note says what each action does there.
 - Pure rules (access, phone selection, handles, Viewer coordinate mapping, gesture classification, scroll-to-swipe, tree normalization, the admission table) live in `crates/model` and run without macOS.
-- Phone frames decode off the main thread into IOSurface-backed `CVPixelBuffer`s and reuse the Viewer's surface path, polling only while Peek or the Viewer shows the phone.
+- Phone frames decode off the main thread into IOSurface-backed `CVPixelBuffer`s and reuse the Viewer's surface path, polling only while Peek, the Viewer or the Help Card shows the phone. The window lookups and capture locks for iPhone Mirroring and Simulator windows run off the main thread too, and a simulator's screen size is measured once, not every discovery tick.
