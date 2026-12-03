@@ -237,9 +237,25 @@ pub fn readback(typed: &str, before: &str, now: &str, still: u32) -> Readback {
     }
 }
 
+/// The least time between this display's last key and the next type
+/// call's first key, in ms. A one-character call returns as soon as its
+/// key shows, so the next call's key could reach the page a few ms after
+/// the last one, and a page that drops keys coming that fast lost it
+/// (#369): in a test page that drops a key within 10 ms of the last,
+/// calls a character each came 8 to 17 ms apart.
+pub const KEY_SPACING_MS: u64 = 25;
+
+/// The wait before a type call's first key, `since` ms after the last
+/// one: up to `KEY_SPACING_MS`.
+pub fn first_key_wait(since: u64) -> u64 {
+    KEY_SPACING_MS.saturating_sub(since)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Readback, landed, landed_in, readback, typed_text};
+    use super::{
+        KEY_SPACING_MS, Readback, first_key_wait, landed, landed_in, readback, typed_text,
+    };
 
     #[test]
     fn a_windows_line_ending_is_one_return() {
@@ -683,5 +699,13 @@ mod tests {
             readback("z", "Avenue ", "Avenue ", 60),
             Readback::Unconfirmed
         );
+    }
+
+    #[test]
+    fn a_call_right_after_another_waits_for_its_first_key() {
+        assert_eq!(first_key_wait(0), KEY_SPACING_MS);
+        assert_eq!(first_key_wait(10), KEY_SPACING_MS - 10);
+        assert_eq!(first_key_wait(KEY_SPACING_MS), 0);
+        assert_eq!(first_key_wait(5000), 0);
     }
 }

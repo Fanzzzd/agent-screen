@@ -1086,6 +1086,16 @@ impl Forwarder {
             // focused window, maybe the user's: stop before the next key.
             let front_at_start = is_front(target.pid);
             let text = typed_text(&text);
+            // Right after another call, the first key waits, so a page
+            // that drops keys coming too fast gets it (#369). Before the
+            // field is read, so a cmd+a or Delete just sent has applied.
+            if let Some(at) = w.last_key {
+                let since = at.elapsed().as_millis() as u64;
+                let wait = agent_screen_model::typing::first_key_wait(since);
+                if wait > 0 {
+                    thread::sleep(Duration::from_millis(wait));
+                }
+            }
             // A field that says what it holds is read back after, unless
             // Return or Tab moves on from it.
             let field = (!text.contains(['\n', '\r', '\t']))
@@ -1124,7 +1134,13 @@ impl Forwarder {
                     let now = super::ax::string_attribute(&field, "AXValue").unwrap_or_default();
                     still = if now == shown { still + 1 } else { 0 };
                     shown = now;
-                    match readback(&text, &before, &shown, still) {
+                    let verdict = readback(&text, &before, &shown, still);
+                    // The page may take the key a while after it went out:
+                    // spacing counts from when the field showed it.
+                    if verdict == Readback::Landed {
+                        w.last_key = Some(Instant::now());
+                    }
+                    match verdict {
                         Readback::Landed | Readback::Unconfirmed => return Sent::All,
                         Readback::Dropped => return Sent::Dropped(shown),
                         Readback::Wait => thread::sleep(Duration::from_millis(READ_EVERY_MS)),
@@ -1777,6 +1793,10 @@ struct Worker {
     /// was no longer at the point.
     closed: bool,
     seed: u64,
+    /// When this display's last key went out, or a type call's readback
+    /// saw its text: the next type call's first key waits
+    /// `typing::KEY_SPACING_MS` after it.
+    last_key: Option<Instant>,
 }
 
 /// A press aimed at a pop-up found it gone: nothing was sent.
@@ -1847,6 +1867,7 @@ impl Worker {
             front_took: None,
             moved: false,
             seed: std::process::id() as u64 ^ 0x9e37_79b9_7f4a_7c15,
+            last_key: None,
         }
     }
 
@@ -2403,7 +2424,7 @@ impl Worker {
     /// One character to `target` as Unicode text, whatever the keyboard
     /// layout, with no modifiers. Newlines and tabs are the Return and Tab
     /// keys, so they submit and move between fields.
-    fn character(&self, target: WindowTarget, character: char) {
+    fn character(&mut self, target: WindowTarget, character: char) {
         let code = match character {
             '\n' | '\r' => Some(36),
             '\t' => Some(48),
@@ -2429,6 +2450,7 @@ impl Worker {
             }
             deliver(&event, target.pid, true);
         }
+        self.last_key = Some(Instant::now());
     }
 
     /// A key to the focused window, already picked and focused. `ansi` for
@@ -2461,6 +2483,7 @@ impl Worker {
             );
         }
         deliver(&event, target.pid, true);
+        self.last_key = Some(Instant::now());
     }
 
     fn flags_changed(&mut self, code: u16, flags: CGEventFlags) {
