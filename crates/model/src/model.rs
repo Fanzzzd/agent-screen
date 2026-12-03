@@ -281,8 +281,38 @@ pub struct Moved {
     before_to: Option<Record>,
 }
 
+/// Whether a display in `Displays` is a virtual Agent Display created by
+/// Agent Screen or a physical User Display attached through `use_display`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DisplayKind {
+    #[default]
+    Virtual,
+    User,
+}
+
+impl DisplayKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Virtual => "virtual",
+            Self::User => "user",
+        }
+    }
+
+    pub fn from_str_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "virtual" => Some(Self::Virtual),
+            "user" => Some(Self::User),
+            _ => None,
+        }
+    }
+}
+
 pub struct Display<H> {
     pub id: DisplayId,
+    /// Monotonic attachment/creation lifetime assigned by `Displays`.
+    /// Distinguishes a reused display id from a detached or ended instance.
+    pub lifetime: u64,
+    pub kind: DisplayKind,
     pub name: String,
     /// Logical size in points.
     pub width: f64,
@@ -335,6 +365,14 @@ pub struct Display<H> {
 }
 
 impl<H> Display<H> {
+    pub fn is_virtual(&self) -> bool {
+        self.kind == DisplayKind::Virtual
+    }
+
+    pub fn is_user_display(&self) -> bool {
+        self.kind == DisplayKind::User
+    }
+
     pub fn is_ended(&self) -> bool {
         self.ended.is_some()
     }
@@ -557,6 +595,7 @@ impl<H> Display<H> {
 
 pub struct Displays<H> {
     pub list: Vec<Display<H>>,
+    next_lifetime: u64,
     /// The Agent Sessions using these displays: each one's live displays
     /// and Window Access (ADR 0016).
     pub sessions: Sessions,
@@ -578,6 +617,7 @@ impl<H> Default for Displays<H> {
     fn default() -> Self {
         Self {
             list: Vec::new(),
+            next_lifetime: 0,
             sessions: Sessions::default(),
             endings: Endings::new(),
             owners_sink: None,
@@ -912,8 +952,11 @@ impl<H> Displays<H> {
             self.sessions
                 .note_connection(&owner.session_key, owner.connection);
         }
+        self.next_lifetime += 1;
         self.list.push(Display {
             id,
+            lifetime: self.next_lifetime,
+            kind: DisplayKind::Virtual,
             name,
             width: size.0,
             height: size.1,
@@ -940,11 +983,57 @@ impl<H> Displays<H> {
         self.publish_recorded_owners();
     }
 
+    /// Attach a physical User Display (`use_display`). User Displays do not
+    /// count toward `Sessions::MAX_LIVE`, are not reused by `create_display`,
+    /// and never become Review Displays when detached.
+    pub fn add_user(
+        &mut self,
+        id: DisplayId,
+        name: String,
+        size: (f64, f64),
+        owner: Owner,
+        handle: H,
+    ) {
+        self.endings.forget(id);
+        self.sessions
+            .note_connection(&owner.session_key, owner.connection);
+        self.next_lifetime += 1;
+        self.list.push(Display {
+            id,
+            lifetime: self.next_lifetime,
+            kind: DisplayKind::User,
+            name,
+            width: size.0,
+            height: size.1,
+            owner: Some(owner),
+            disconnected_at_ms: None,
+            ended: None,
+            records: BTreeMap::new(),
+            started: Default::default(),
+            returned: Default::default(),
+            user_made: Default::default(),
+            released: Default::default(),
+            takeover: false,
+            takeover_watch: Default::default(),
+            requests: Requests::default(),
+            keyboard_borrows: 0,
+            pointer: None,
+            handover_serial: 0,
+            given_back: BTreeMap::new(),
+            give_back_serial: 0,
+            handing_over: BTreeMap::new(),
+            given: Default::default(),
+            handle,
+        });
+    }
+
     /// Remove a display; returns it so the caller can drop its handle.
     pub fn remove(&mut self, id: DisplayId) -> Option<Display<H>> {
         let index = self.list.iter().position(|d| d.id == id)?;
         let mut display = self.list.remove(index);
-        if let Some(owner) = &display.owner {
+        if display.is_virtual()
+            && let Some(owner) = &display.owner
+        {
             self.sessions.leave(&owner.session_key, id);
         }
         display.requests.end();
@@ -1013,6 +1102,7 @@ impl<H> Displays<H> {
         let mut out: Vec<_> = self
             .list
             .iter()
+            .filter(|d| d.is_virtual())
             .filter_map(|d| {
                 let session = d.session()?;
                 Some((
@@ -1024,6 +1114,58 @@ impl<H> Displays<H> {
             .collect();
         out.sort_by_key(|(id, _, _)| *id);
         out
+    }
+
+    /// Each live display for the app's crash/restart ledger, including both
+    /// virtual Agent Displays (with their started app pids) and attached
+    /// physical User Displays (with no owned apps, so nothing is adopted on
+    /// restart).
+    pub fn live_ledger_entries(&self) -> Vec<(DisplayId, DisplayKind, String, Vec<i32>)> {
+        let mut out: Vec<_> = self
+            .list
+            .iter()
+            .filter_map(|d| {
+                let session = d.session()?;
+                let apps = if d.kind.capabilities().tracks_windows {
+                    d.started.iter().copied().collect()
+                } else {
+                    Vec::new()
+                };
+                Some((d.id, d.kind, session.to_string(), apps))
+            })
+            .collect();
+        out.sort_by_key(|(id, _, _, _)| *id);
+        out
+    }
+
+    /// Virtual Agent Displays (live, Review, or user-created from Peek).
+    pub fn virtual_displays(&self) -> impl Iterator<Item = &Display<H>> {
+        self.list.iter().filter(|d| d.is_virtual())
+    }
+
+    /// Ids of live virtual Agent Displays.
+    pub fn live_virtual_ids(&self) -> Vec<DisplayId> {
+        self.list
+            .iter()
+            .filter(|d| d.is_virtual() && d.is_live())
+            .map(|d| d.id)
+            .collect()
+    }
+
+    /// Ids of displays that participate in parking / arrangement.
+    pub fn parkable_ids(&self) -> Vec<DisplayId> {
+        self.list
+            .iter()
+            .filter(|d| d.kind.capabilities().participates_in_parking)
+            .map(|d| d.id)
+            .collect()
+    }
+
+    /// Attached physical User Displays, in attach order.
+    pub fn user_displays(&self) -> impl Iterator<Item = &Display<H>> {
+        self.list
+            .iter()
+            .filter(|d| d.is_user_display() && d.is_live())
     }
 
     /// An Agent Session's live displays, oldest first.
@@ -1138,13 +1280,15 @@ impl<H> Displays<H> {
         if display.is_ended() {
             return false;
         }
+        let kind = display.kind;
+        let tracks_windows = kind.capabilities().tracks_windows;
         let key = display.owner.as_ref().map(|o| o.session_key.clone());
         display.disconnected_at_ms = None;
         display.ended = Some(reason);
         display.takeover = false;
         display.pointer = None;
-        self.endings.record(id, reason, key.clone());
-        if let Some(key) = key {
+        self.endings.record(id, kind, reason, key.clone());
+        if tracks_windows && let Some(key) = key {
             self.sessions.leave(&key, id);
             // Only the agent's own end_display hands its apps on. A display
             // the user closed keeps them, as their word on that work.
@@ -3672,5 +3816,39 @@ mod tests {
             Some(Origin::Launched)
         );
         assert_eq!(d.recorded_display_of(42), None);
+    }
+
+    #[test]
+    fn user_displays_stay_out_of_virtual_cap_reuse_and_live_apps() {
+        let mut d: Displays<()> = Displays::default();
+        d.add_user(
+            1,
+            "Built-in Retina Display".into(),
+            (1512.0, 982.0),
+            session_owner("s", 1, "Main screen").unwrap(),
+            (),
+        );
+        assert!(d.get(1).unwrap().is_user_display());
+        assert!(!d.get(1).unwrap().is_virtual());
+        assert!(d.in_use_by(1, Some("s")));
+        assert!(d.for_session("s").is_none());
+        assert!(d.of_session("s").is_empty());
+        assert!(d.live_apps().is_empty());
+        assert_eq!(d.user_displays().count(), 1);
+        for id in 10..14 {
+            assert!(d.sessions.may_add("s").is_ok());
+            d.add(
+                id,
+                format!("Agent Screen {id}"),
+                DEFAULT_SIZE,
+                session_owner("s", 1, "Work"),
+                (),
+            );
+        }
+        assert!(d.sessions.may_add("s").is_err());
+        assert_eq!(d.for_session("s").map(|x| x.id), Some(13));
+        assert!(d.end(1, EndReason::Finished));
+        assert_eq!(d.user_displays().count(), 0);
+        assert_eq!(d.of_session("s").len(), 4);
     }
 }

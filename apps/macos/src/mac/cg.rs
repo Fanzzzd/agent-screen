@@ -210,6 +210,15 @@ pub fn active_displays() -> Vec<DisplayId> {
         .collect()
 }
 
+/// Active physical displays owned by the user (main and external screens,
+/// excluding virtual Agent Displays and AeroSpace's closet).
+pub fn physical_displays() -> Vec<DisplayId> {
+    active_displays()
+        .into_iter()
+        .filter(|&id| !is_agent_screen(id))
+        .collect()
+}
+
 /// Ids of every window, hidden, minimized and on other Spaces included,
 /// so one that only comes back into view isn't taken for new.
 pub fn all_ids() -> std::collections::HashSet<u32> {
@@ -413,6 +422,88 @@ pub fn on_screen_hit_listed(menu: i64, status: i64) -> Vec<agent_screen_model::o
         },
     );
     out
+}
+
+/// Result of hit-testing a point on a physical User Display, including
+/// Agent Screen's own interactive windows, menu bar status items (layer 25),
+/// Dock, and Window Server's menu bar strip so direct input can never click
+/// through protected items or Agent Screen's own authorization UI.
+#[derive(Clone, Copy, Debug)]
+pub struct UserDisplayHit {
+    pub target: WindowTarget,
+    pub is_self_ui: bool,
+    /// `false` when the topmost hit is system chrome (such as Window Server's
+    /// layer 24/25 menu bar strip) whose receiving app cannot be verified from
+    /// CGWindowList alone.
+    pub owner_known: bool,
+}
+
+/// Topmost on-screen interactive window at global point `at` on a physical
+/// User Display. Includes normal windows, popups, panels, Dock, and status
+/// items (`0..1000`) as well as Agent Screen's own interactive windows
+/// (excluding the click-through Red Glow at `BORDER_LEVEL` and the 1×1
+/// transparent anchor).
+pub fn user_display_hit_at(at: (f64, f64)) -> Option<UserDisplayHit> {
+    let me = std::process::id() as i32;
+    let border = super::native::BORDER_LEVEL as i64;
+    let mut hit = None;
+    list_raw(
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
+        0,
+        |pid, window, layer, bounds, info| {
+            if hit.is_some() || !bounds.contains(at) {
+                return;
+            }
+            let alpha = unsafe { cf::float(info, cf::kCGWindowAlpha) }.unwrap_or(1.0);
+            if alpha <= 0.0 {
+                return;
+            }
+            if pid == me {
+                if layer < 0 || layer == border || (bounds.width <= 1.0 && bounds.height <= 1.0) {
+                    return;
+                }
+                hit = Some(UserDisplayHit {
+                    target: WindowTarget {
+                        pid,
+                        window_id: window,
+                    },
+                    is_self_ui: true,
+                    owner_known: true,
+                });
+                return;
+            }
+            if !(0..1000).contains(&layer) {
+                return;
+            }
+            let owner = unsafe { cf::string(info, cf::kCGWindowOwnerName) };
+            if owner == "Window Server" {
+                // Window Server owns the interactive menu bar strip (layer 24+)
+                // whose actual receiving app cannot be inferred from the window
+                // list alone. Ignore lower compositing surfaces (< 24).
+                if layer < 24 {
+                    return;
+                }
+                hit = Some(UserDisplayHit {
+                    target: WindowTarget {
+                        pid,
+                        window_id: window,
+                    },
+                    is_self_ui: false,
+                    owner_known: false,
+                });
+                return;
+            }
+            hit = Some(UserDisplayHit {
+                target: WindowTarget {
+                    pid,
+                    window_id: window,
+                },
+                is_self_ui: false,
+                owner_known: true,
+            });
+        },
+    );
+    hit
 }
 
 /// Every normal window of other processes, hidden, minimized and on other

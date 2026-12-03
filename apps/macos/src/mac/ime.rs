@@ -246,7 +246,7 @@ pub fn may_borrow(count: usize, mode: agent_screen_model::autonomy::Mode) -> Res
         ));
     }
     // A password field has the keyboard, and keys would land in it.
-    if secure_input() {
+    if !crate::autonomy::unrestricted() && secure_input() {
         return Err(
             "a password field on the user's screen has the keyboard (secure input is on), so keys can't go through the input method now".into(),
         );
@@ -380,7 +380,7 @@ pub fn type_keys(
         if touched
             || started.elapsed() > LONGEST
             || ax::focused_app_pid() != Some(target.pid)
-            || secure_input()
+            || (!crate::autonomy::unrestricted() && secure_input())
         {
             stopped = true;
             break;

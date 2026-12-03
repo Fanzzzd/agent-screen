@@ -138,6 +138,14 @@ pub enum MenuAction {
     ChooseAutonomy {
         mode: agent_screen_model::autonomy::Mode,
     },
+    /// Allow or disallow agents using the user's physical displays (ADR 0032).
+    ToggleUserDisplays,
+    /// Allow or disallow bypassing Agent Screen's app/prompt blocks (ADR 0032).
+    ToggleUnrestricted,
+    /// Detach an active physical User Display from an agent session (ADR 0032).
+    DetachUserDisplay {
+        display: u32,
+    },
     CheckForUpdates,
     /// Install the downloaded update and restart.
     InstallUpdate,
@@ -863,12 +871,43 @@ pub fn watch_mouse() {
         keep(monitor);
     }
     let local = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
-        report_mouse(unsafe { event.as_ref() });
+        let ev = unsafe { event.as_ref() };
+        if super::real_input::is_ours(ev) {
+            return std::ptr::null_mut();
+        }
+        report_mouse(ev);
         event.as_ptr()
     });
     if let Some(monitor) =
         unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local) }
     {
+        keep(monitor);
+    }
+    // Defense in depth (ADR 0032): drop any synthetic HID event posted by
+    // Agent Screen itself before AppKit delivers it to Settings, Peek, cards,
+    // or menu bar controls.
+    let self_block_mask = NSEventMask::LeftMouseDown
+        | NSEventMask::LeftMouseUp
+        | NSEventMask::LeftMouseDragged
+        | NSEventMask::RightMouseDown
+        | NSEventMask::RightMouseUp
+        | NSEventMask::RightMouseDragged
+        | NSEventMask::OtherMouseDown
+        | NSEventMask::OtherMouseUp
+        | NSEventMask::OtherMouseDragged
+        | NSEventMask::ScrollWheel
+        | NSEventMask::KeyDown
+        | NSEventMask::KeyUp
+        | NSEventMask::FlagsChanged;
+    let self_guard = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+        if super::real_input::is_ours(unsafe { event.as_ref() }) {
+            return std::ptr::null_mut();
+        }
+        event.as_ptr()
+    });
+    if let Some(monitor) = unsafe {
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(self_block_mask, &self_guard)
+    } {
         keep(monitor);
     }
 }

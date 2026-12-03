@@ -173,21 +173,27 @@ fn filter_counting(
     let across = |f: crate::model::Rect| {
         f.x < area.max_x() && f.max_x() > area.x && f.y < area.max_y() && f.max_y() > area.y
     };
+    let is_agent = super::cg::is_agent_screen(id);
     // The bar is one Window Server window at level 24, the status items
     // level-25 windows and the recording indicator a dot far above, all
     // within the top 40 pt. Full-screen windows at those levels, such as
-    // the screenshot tool's, stay.
-    let in_bar: std::collections::HashSet<u32> = frames
-        .iter()
-        .filter(|&&(_, layer, f)| {
-            across(f)
-                && layer >= 24
-                && f.height <= 40.0
-                && f.y >= area.y - 1.0
-                && f.y < area.y + 40.0
-        })
-        .map(|&(window_id, _, _)| window_id)
-        .collect();
+    // the screenshot tool's, stay. Physical User Displays keep the menu bar
+    // and desktop so agents can see status items, dialogs and the Dock.
+    let in_bar: std::collections::HashSet<u32> = if is_agent {
+        frames
+            .iter()
+            .filter(|&&(_, layer, f)| {
+                across(f)
+                    && layer >= 24
+                    && f.height <= 40.0
+                    && f.y >= area.y - 1.0
+                    && f.y < area.y + 40.0
+            })
+            .map(|&(window_id, _, _)| window_id)
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
     let screen_ids: Option<std::collections::HashSet<u32>> =
         fresh.then(|| frames.iter().map(|&(window_id, _, _)| window_id).collect());
     let mut content = content_with_ids(screen_ids.clone())?;
@@ -215,36 +221,45 @@ fn filter_counting(
         .into_iter()
         .find(|d| d.display_id() == id)
         .ok_or("display is not capturable yet; retry in a moment")?;
-    let bar: Vec<SCWindow> = windows
-        .into_iter()
-        .filter(|w| {
-            // The wallpaper and desktop icons sit below every normal level,
-            // and stay where they are.
-            let f = w.frame();
-            let desktop = plain
-                && w.window_layer() < 0
-                && across(crate::model::Rect::new(
-                    f.origin.x,
-                    f.origin.y,
-                    f.size.width,
-                    f.size.height,
-                ));
-            in_bar.contains(&w.window_id()) || desktop
-        })
-        .collect();
+    let bar: Vec<SCWindow> = if is_agent {
+        windows
+            .into_iter()
+            .filter(|w| {
+                // The wallpaper and desktop icons sit below every normal level,
+                // and stay where they are.
+                let f = w.frame();
+                let desktop = plain
+                    && w.window_layer() < 0
+                    && across(crate::model::Rect::new(
+                        f.origin.x,
+                        f.origin.y,
+                        f.size.width,
+                        f.size.height,
+                    ));
+                in_bar.contains(&w.window_id()) || desktop
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     // What an agent could see: app windows, panels and menus. The cursor,
     // the recording indicator and other overlays from layer 1000 up, and
-    // 1-point status windows, don't make a picture.
-    let left = frames
-        .into_iter()
-        .filter(|&(window_id, layer, f)| {
-            (0..1000).contains(&layer)
-                && f.width > 1.0
-                && f.height > 1.0
-                && across(f)
-                && !in_bar.contains(&window_id)
-        })
-        .count();
+    // 1-point status windows, don't make a picture. A physical User Display
+    // always captures its live desktop, menu bar and Dock.
+    let left = if is_agent {
+        frames
+            .into_iter()
+            .filter(|&(window_id, layer, f)| {
+                (0..1000).contains(&layer)
+                    && f.width > 1.0
+                    && f.height > 1.0
+                    && across(f)
+                    && !in_bar.contains(&window_id)
+            })
+            .count()
+    } else {
+        1
+    };
     let refs: Vec<&SCWindow> = bar.iter().collect();
     let filter = SCContentFilter::create()
         .with_display(&display)

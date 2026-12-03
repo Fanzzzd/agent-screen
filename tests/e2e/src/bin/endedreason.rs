@@ -118,11 +118,11 @@ fn test() -> Result<()> {
         "displays.log has one line per end with its reason and session",
         ended.iter().any(|l| {
             l.contains(&format!(
-                "ended display={a} reason=end_display session=pipe:"
+                "ended display={a} kind=virtual reason=end_display session=pipe:"
             ))
         }) && ended.iter().any(|l| {
             l.contains(&format!(
-                "ended display={b} reason=disconnected session=pipe:"
+                "ended display={b} kind=virtual reason=disconnected session=pipe:"
             ))
         }) && ended.len() == 2,
         ended.join("\n"),

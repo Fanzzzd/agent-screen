@@ -997,6 +997,19 @@ fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncApp) -> Value
     if let Some(on) = p.bool("tickOff") {
         crate::ui::shell::DEBUG_TICK_OFF.store(on, std::sync::atomic::Ordering::Relaxed);
     }
+    if let Some(on) = p
+        .bool("allowUserDisplays")
+        .or_else(|| p.bool("userDisplays"))
+    {
+        core.update(cx, |c, cx| {
+            c.set_user_displays(on, crate::autonomy::Source::Settings, cx);
+        });
+    }
+    if let Some(on) = p.bool("unrestricted") {
+        core.update(cx, |c, cx| {
+            c.set_unrestricted(on, crate::autonomy::Source::Settings, cx);
+        });
+    }
     // A user key for the armed hold, posted nowhere: only while the hold
     // is armed for a grant the mode opened and the expected request runs
     // in it. All of that is read on the main thread, where a grant ends,
@@ -1073,6 +1086,8 @@ fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncApp) -> Value
                     "mode": mode.as_str(), "title": title, "checked": checked,
                 })).collect::<Vec<_>>(),
                 "ended": items.ended,
+                "userDisplays": items.user_displays,
+                "unrestricted": items.unrestricted,
             });
             (menu, shell.saved_front())
         });
@@ -1373,13 +1388,23 @@ async fn debug_show(
         use crate::autonomy::Source;
         use agent_screen_model::autonomy::YoloEnd;
         let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
-        let before = crate::autonomy::mode();
+        let before = (
+            crate::autonomy::mode(),
+            crate::autonomy::user_displays(),
+            crate::autonomy::unrestricted(),
+        );
         let done = shell
             .update(cx, |shell, cx| -> Result<(), ControlError> {
                 match change {
                     AutonomyChange::Setup => shell.open_setup(cx),
                     AutonomyChange::Choose(mode) => {
                         shell.choose_autonomy(mode, Source::Settings, cx)
+                    }
+                    AutonomyChange::UserDisplays(on) => {
+                        shell.choose_user_displays(on, Source::Settings, cx)
+                    }
+                    AutonomyChange::Unrestricted(on) => {
+                        shell.choose_unrestricted(on, Source::Settings, cx)
                     }
                     AutonomyChange::Confirm if !shell.yolo_confirming() => {
                         return Err(ControlError::invalid(
@@ -1388,6 +1413,15 @@ async fn debug_show(
                     }
                     AutonomyChange::Confirm => shell.confirm_yolo(Source::Settings, cx),
                     AutonomyChange::Cancel => shell.cancel_yolo(cx),
+                    AutonomyChange::UnrestrictedConfirm if !shell.unrestricted_confirming() => {
+                        return Err(ControlError::invalid(
+                            "No restrictions' confirmation is not showing: debugShow autonomy-unrestricted-on first",
+                        ));
+                    }
+                    AutonomyChange::UnrestrictedConfirm => {
+                        shell.confirm_unrestricted(Source::Settings, cx)
+                    }
+                    AutonomyChange::UnrestrictedCancel => shell.cancel_unrestricted(cx),
                     AutonomyChange::Stop => shell.stop_autonomy(Source::Chord, cx),
                     AutonomyChange::Lock => shell.yolo_ends(YoloEnd::Locked, cx),
                     AutonomyChange::Sleep => shell.yolo_ends(YoloEnd::Slept, cx),
@@ -1396,14 +1430,21 @@ async fn debug_show(
             })
             .map_err(|e| ControlError::failed(e.to_string()))?;
         done?;
-        let confirming = shell
-            .update(cx, |shell, _| shell.yolo_confirming())
-            .unwrap_or(false);
+        let (confirming, unrestricted_confirming) = shell
+            .update(cx, |shell, _| {
+                (shell.yolo_confirming(), shell.unrestricted_confirming())
+            })
+            .unwrap_or((false, false));
         let mode = crate::autonomy::mode();
+        let user_displays = crate::autonomy::user_displays();
+        let unrestricted = crate::autonomy::unrestricted();
         return Ok(json!({
-            "changed": mode != before,
+            "changed": (mode, user_displays, unrestricted) != before,
             "mode": mode.as_str(),
+            "allowUserDisplays": user_displays,
+            "unrestricted": unrestricted,
             "confirming": confirming,
+            "unrestrictedConfirming": unrestricted_confirming,
         }));
     }
     // The display's waiting Window Request in Auto, and its buttons.
@@ -1550,8 +1591,12 @@ async fn debug_show(
 enum AutonomyChange {
     Setup,
     Choose(agent_screen_model::autonomy::Mode),
+    UserDisplays(bool),
+    Unrestricted(bool),
     Confirm,
     Cancel,
+    UnrestrictedConfirm,
+    UnrestrictedCancel,
     Stop,
     Lock,
     Sleep,
@@ -1564,6 +1609,12 @@ fn autonomy_surface(surface: &str) -> Option<AutonomyChange> {
         "autonomy-ask" => AutonomyChange::Choose(Mode::Ask),
         "autonomy-auto" => AutonomyChange::Choose(Mode::Auto),
         "autonomy-yolo" => AutonomyChange::Choose(Mode::Yolo),
+        "autonomy-user-displays-on" => AutonomyChange::UserDisplays(true),
+        "autonomy-user-displays-off" => AutonomyChange::UserDisplays(false),
+        "autonomy-unrestricted-on" => AutonomyChange::Unrestricted(true),
+        "autonomy-unrestricted-off" => AutonomyChange::Unrestricted(false),
+        "autonomy-unrestricted-confirm" => AutonomyChange::UnrestrictedConfirm,
+        "autonomy-unrestricted-cancel" => AutonomyChange::UnrestrictedCancel,
         "autonomy-yolo-confirm" => AutonomyChange::Confirm,
         "autonomy-yolo-cancel" => AutonomyChange::Cancel,
         "autonomy-stop" => AutonomyChange::Stop,

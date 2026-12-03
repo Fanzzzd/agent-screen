@@ -96,6 +96,12 @@ pub struct Request {
     /// Its target belongs to a Protected App: only the user's Allow covers
     /// it, never a grant the Autonomy Mode opened (ADR 0025).
     pub ask_only: bool,
+    /// Only an Allow given while it waited covers it: not a grant the mode
+    /// opened, nor a grant of the user's it arrives in. Direct input on a
+    /// User Display aimed at a Protected App or a macOS prompt (ADR 0032).
+    pub each: bool,
+    /// The user's Allow covered it while it waited (`allow`).
+    pub approved: bool,
 }
 
 /// Milliseconds on the clock the queue is given as `now`.
@@ -282,6 +288,46 @@ impl Queue {
         Some(owner)
     }
 
+    /// Rebind a live display's queue owner to `connection` when the same
+    /// `session` re-attaches from another connection (e.g. a second MCP
+    /// connection reusing the same User Display). Returns `None` if
+    /// `connection` is closed or another session owns `display`.
+    pub fn rebind_owner(
+        &mut self,
+        session: &str,
+        connection: u64,
+        display: DisplayId,
+        now: u64,
+    ) -> Option<Owner> {
+        if self.closed.contains(&connection) || self.next_owner == u64::MAX {
+            return None;
+        }
+        if let Some(existing) = self.owners.get(&display) {
+            if existing.session != session {
+                return None;
+            }
+            if existing.connection == connection {
+                return Some(existing.clone());
+            }
+            self.next_owner += 1;
+            let old_gen = existing.generation;
+            let owner = Owner {
+                session: session.to_string(),
+                connection,
+                display,
+                generation: self.next_owner,
+            };
+            self.owners.insert(display, owner.clone());
+            self.remove_owners(
+                |o| o.display == display && o.generation == old_gen,
+                Stop::Disconnected,
+                now,
+            );
+            return Some(owner);
+        }
+        self.register(session.to_string(), connection, display)
+    }
+
     pub fn pending_end(&self) -> Option<GrantEnd> {
         self.pending_end
     }
@@ -386,7 +432,20 @@ impl Queue {
         reason: String,
         now: u64,
     ) -> Result<RequestId, EnqueueError> {
-        self.insert(owner, operation, reason, now, false, true, false)
+        self.insert(owner, operation, reason, now, false, true, false, false)
+    }
+
+    /// As `enqueue`, for a request only the user's own Allow on its card
+    /// may cover (`Request::each`): it never joins an open grant, and a
+    /// grant the mode opens never runs it.
+    pub fn enqueue_each(
+        &mut self,
+        owner: Owner,
+        operation: String,
+        reason: String,
+        now: u64,
+    ) -> Result<RequestId, EnqueueError> {
+        self.insert(owner, operation, reason, now, false, true, true, true)
     }
 
     /// As `enqueue`, for a target that belongs to a Protected App when
@@ -399,7 +458,7 @@ impl Queue {
         ask_only: bool,
         now: u64,
     ) -> Result<RequestId, EnqueueError> {
-        self.insert(owner, operation, reason, now, false, true, ask_only)
+        self.insert(owner, operation, reason, now, false, true, ask_only, false)
     }
 
     /// Queue an action that only the user's front app blocks: their window
@@ -414,7 +473,7 @@ impl Queue {
         reason: String,
         now: u64,
     ) -> Result<RequestId, EnqueueError> {
-        self.insert(owner, operation, reason, now, true, true, false)
+        self.insert(owner, operation, reason, now, true, true, false, false)
     }
 
     /// As `enqueue_front`, beside the owner's other requests rather than
@@ -427,7 +486,7 @@ impl Queue {
         reason: String,
         now: u64,
     ) -> Result<RequestId, EnqueueError> {
-        self.insert(owner, operation, reason, now, true, false, false)
+        self.insert(owner, operation, reason, now, true, false, false, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -440,6 +499,7 @@ impl Queue {
         front: bool,
         replaces: bool,
         ask_only: bool,
+        each: bool,
     ) -> Result<RequestId, EnqueueError> {
         if self.owners.get(&owner.display) != Some(&owner) {
             return Err(EnqueueError::Closed);
@@ -512,6 +572,8 @@ impl Queue {
                     },
                     front: true,
                     ask_only: false,
+                    each: false,
+                    approved: false,
                 },
             );
             return Ok(id);
@@ -520,6 +582,7 @@ impl Queue {
         if !self.takeovers.contains(&owner.display)
             && let Some(grant) = self.grant.as_mut()
             && (grant.opened == Opened::User || !ask_only)
+            && !each
         {
             grant.participants.insert(owner.clone());
             grant.done.remove(&owner);
@@ -541,6 +604,8 @@ impl Queue {
                 },
                 front: false,
                 ask_only,
+                each,
+                approved: false,
             },
         );
         self.waiting.push_back(id);
@@ -568,6 +633,7 @@ impl Queue {
             for (id, _) in &waiting {
                 if let Some(r) = self.requests.get_mut(id) {
                     r.times.allowed.get_or_insert(now);
+                    r.approved = true;
                 }
             }
             self.approval += 1;
@@ -602,6 +668,7 @@ impl Queue {
                 && !self.takeovers.contains(&r.owner.display)
             {
                 r.times.allowed = Some(now);
+                r.approved = true;
             }
         }
         self.approval += 1;
@@ -1118,10 +1185,22 @@ impl Queue {
     /// the hold to end and the front to be put back (ADR 0028).
     fn covered(&self, r: &Request) -> bool {
         self.runnable(r)
-            && !(r.ask_only && self.mode_grant().is_some())
+            && self.kind_covered(r)
             && self
                 .held()
                 .is_none_or(|hold| !hold.over && hold.owner == r.owner)
+    }
+
+    /// The open grant covers this request: its owner takes part in the
+    /// grant, an `each` request has the user's own Allow, and a grant the
+    /// mode opened never covers a Protected App's request. What the card,
+    /// the agent's state and the approved set all go by.
+    pub fn grant_covers(&self, r: &Request) -> bool {
+        self.grant.as_ref().is_some_and(|g| g.admits(&r.owner)) && self.kind_covered(r)
+    }
+
+    fn kind_covered(&self, r: &Request) -> bool {
+        (!r.each || r.approved) && !(r.ask_only && self.mode_grant().is_some())
     }
 
     /// One more of the agent's calls waits for it.
@@ -2358,10 +2437,59 @@ mod tests {
         assert!(q.open_by_mode(Mode::Yolo, 0));
         let bank = protected(&mut q, "b", 2, 1);
         assert_eq!(q.request(bank).unwrap().times.allowed, None);
+        assert!(!q.grant_covers(q.request(bank).unwrap()));
         assert_eq!(q.start(1), Some(drag));
         assert!(q.finish(drag, 2));
         assert_eq!(q.start(2), None);
         assert_eq!(q.request(bank).unwrap().status, Status::Queued);
+    }
+
+    fn prompt_click(q: &mut Queue, session: &str, display: DisplayId, now: u64) -> RequestId {
+        q.enqueue_each(
+            owner(session, display),
+            "click-prompt".into(),
+            "Click Allow in the macOS prompt".into(),
+            now,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn only_an_allow_given_while_it_waits_covers_an_each_request() {
+        // The mode never runs it.
+        let mut q = queue();
+        let drag = add(&mut q, "a", 1, "drag", 0);
+        let prompt = prompt_click(&mut q, "b", 2, 0);
+        assert!(q.open_by_mode(Mode::Yolo, 0));
+        assert_eq!(q.start(0), Some(drag));
+        assert!(q.finish(drag, 1));
+        assert_eq!(q.start(1), None);
+        assert!(!q.request(prompt).unwrap().approved);
+        restored(&mut q);
+        // The user's Allow on its card covers it, and says so.
+        let plain = add(&mut q, "a", 1, "drag2", 2);
+        assert!(q.allow(q.approval(), 2));
+        assert!(q.request(prompt).unwrap().approved);
+        assert_eq!(q.start(2), Some(prompt));
+        // A later one arriving in the user's open grant is not covered by
+        // it: it waits for its own Allow once that grant ends.
+        let again = prompt_click(&mut q, "c", 3, 3);
+        assert_eq!(q.request(again).unwrap().times.allowed, None);
+        assert!(!q.grant_covers(q.request(again).unwrap()));
+        assert!(q.grant_covers(q.request(plain).unwrap()));
+        assert!(q.finish(prompt, 4));
+        assert_eq!(q.start(4), Some(plain));
+        assert!(q.finish(plain, 5));
+        assert!(q.grant().is_none() || q.start(5).is_none());
+        assert!(!q.request(again).unwrap().approved);
+        q.tick(6 + IDLE_MS);
+        if q.pending_end().is_some() {
+            restored(&mut q);
+        }
+        assert!(q.grant().is_none());
+        assert!(q.allow(q.approval(), 7 + IDLE_MS));
+        assert!(q.request(again).unwrap().approved);
+        assert_eq!(q.start(7 + IDLE_MS), Some(again));
     }
 
     #[test]
@@ -2978,5 +3106,30 @@ mod tests {
         assert!(q.finish(click, 100));
         assert!(q.grant().is_none());
         assert!(q.pending_end().unwrap().restore);
+    }
+
+    #[test]
+    fn rebind_owner_switches_connection_for_same_session_and_rejects_other_or_closed() {
+        let mut q = Queue::default();
+        let o1 = q.register("sess-a".into(), 10, 1).unwrap();
+        let req = q
+            .enqueue(o1.clone(), "direct-click".into(), "Click".into(), 100)
+            .unwrap();
+        // Another session cannot steal the display.
+        assert_eq!(q.rebind_owner("sess-b", 20, 1, 150), None);
+        // Same session rebinding to a new open connection succeeds and stops
+        // the previous connection's waiting request.
+        let o2 = q.rebind_owner("sess-a", 20, 1, 200).unwrap();
+        assert_eq!(o2.connection, 20);
+        assert_eq!(o2.session, "sess-a");
+        assert_ne!(o2.generation, o1.generation);
+        assert_eq!(q.owner(1), Some(&o2));
+        assert_eq!(
+            q.request(req).unwrap().status,
+            Status::Stopped(Stop::Disconnected)
+        );
+        // Closed connection is refused.
+        q.disconnect(30, 250);
+        assert_eq!(q.rebind_owner("sess-a", 30, 1, 260), None);
     }
 }

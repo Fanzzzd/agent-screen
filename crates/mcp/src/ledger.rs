@@ -16,6 +16,7 @@
 //! apps, is never adopted.
 
 use crate::process::{self, Identity};
+use agent_screen_model::model::DisplayKind;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -36,6 +37,7 @@ pub struct Ledger {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Live {
     pub display: u64,
+    pub kind: DisplayKind,
     pub session: String,
     pub apps: Vec<i64>,
     /// The windows it has with a turn other than `use`, or that go back to
@@ -78,13 +80,26 @@ struct State {
     made: HashMap<(u64, u64), Made>,
 }
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 struct Made {
+    kind: DisplayKind,
     session: String,
     started: Vec<Started>,
     turns: Vec<SavedTurn>,
     /// Its apps were handed to a later display.
     adopted: bool,
+}
+
+impl Default for Made {
+    fn default() -> Self {
+        Self {
+            kind: DisplayKind::Virtual,
+            session: String::new(),
+            started: Vec::new(),
+            turns: Vec::new(),
+            adopted: false,
+        }
+    }
 }
 
 /// An app launch_app started, and its process when it started.
@@ -99,6 +114,8 @@ struct Started {
 #[derive(Serialize, Deserialize)]
 struct Saved {
     display: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
     session: String,
     apps: Vec<Started>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -130,9 +147,15 @@ impl Ledger {
         let made = saved
             .into_iter()
             .map(|s| {
+                let kind = s
+                    .kind
+                    .as_deref()
+                    .and_then(DisplayKind::from_str_tag)
+                    .unwrap_or(DisplayKind::Virtual);
                 (
                     (s.display, 0),
                     Made {
+                        kind,
                         session: s.session,
                         started: s.apps,
                         turns: s.turns,
@@ -163,15 +186,16 @@ impl Ledger {
     /// this run. A display made anew, or one the app handed to another
     /// session under an old id, starts with no apps: its old apps were
     /// another display's, maybe another session's (ADR 0016).
-    pub fn made_display(&self, id: u64, session: &str, reused: bool) {
+    pub fn made_display(&self, id: u64, kind: DisplayKind, session: &str, reused: bool) {
         if self.kept_by_app {
             return;
         }
         let mut state = self.state.lock().unwrap();
         let run = state.run;
         let entry = state.made.entry((id, run)).or_default();
-        if !reused || entry.session != session {
+        if !reused || entry.session != session || entry.kind != kind {
             *entry = Made {
+                kind,
                 session: session.into(),
                 ..Made::default()
             };
@@ -228,6 +252,7 @@ impl Ledger {
             state.made.insert(
                 (l.display, run),
                 Made {
+                    kind: l.kind,
                     session: l.session.clone(),
                     started,
                     turns: l.turns.clone(),
@@ -240,30 +265,43 @@ impl Ledger {
 
     /// Whether a display session `session` made ended when the app quit:
     /// made in an earlier run, and not made for it again under its id since.
-    pub fn ended_with_app(&self, id: u64, session: &str) -> bool {
+    /// Returns the display's kind so the error copy matches virtual vs user
+    /// displays.
+    pub fn ended_with_app(&self, id: u64, session: &str) -> Option<DisplayKind> {
         let state = self.state.lock().unwrap();
-        !state
+        if state
             .made
             .get(&(id, state.run))
             .is_some_and(|m| m.session == session)
-            && state
-                .made
-                .iter()
-                .any(|(&(d, r), m)| d == id && r < state.run && m.session == session)
+        {
+            return None;
+        }
+        state
+            .made
+            .iter()
+            .filter(|&(&(d, r), m)| d == id && r < state.run && m.session == session)
+            .max_by_key(|&(&(_, r), _)| r)
+            .map(|(_, m)| m.kind)
     }
 
-    /// The apps session `session` started on displays that ended when the
-    /// app quit, by the display they were on, for its next create_display
+    /// The apps session `session` started on virtual displays that ended when
+    /// the app quit, by the display they were on, for its next create_display
     /// to adopt. Never another session's: an app one agent launched once
     /// went onto another agent's display (ADR 0016). Never a pid another
-    /// process has now. They stay until `adopted`, so a create_display that
-    /// fails hands them to the next one.
+    /// process has now. Never a User Display: user screens have no agent-owned
+    /// launched apps to adopt. They stay until `adopted`, so a create_display
+    /// that fails hands them to the next one.
     pub fn orphans(&self, session: &str) -> Option<Vec<(u64, Vec<i64>)>> {
         let state = self.state.lock().unwrap();
         let mut keys: Vec<(u64, u64)> = state
             .made
             .iter()
-            .filter(|&(&(_, r), m)| r < state.run && m.session == session && !m.adopted)
+            .filter(|&(&(_, r), m)| {
+                r < state.run
+                    && m.session == session
+                    && !m.adopted
+                    && m.kind == DisplayKind::Virtual
+            })
             .map(|(&key, _)| key)
             .collect();
         keys.sort();
@@ -323,6 +361,7 @@ impl Ledger {
             .filter(|&(&(_, r), _)| r == state.run)
             .map(|(&(display, _), m)| Saved {
                 display,
+                kind: Some(m.kind.as_str().into()),
                 session: m.session.clone(),
                 apps: m.started.clone(),
                 turns: m.turns.clone(),
@@ -403,8 +442,19 @@ mod tests {
     fn live(display: u64, session: &str, apps: &[i64]) -> Live {
         Live {
             display,
+            kind: DisplayKind::Virtual,
             session: session.into(),
             apps: apps.to_vec(),
+            turns: Vec::new(),
+        }
+    }
+
+    fn live_user(display: u64, session: &str) -> Live {
+        Live {
+            display,
+            kind: DisplayKind::User,
+            session: session.into(),
+            apps: Vec::new(),
             turns: Vec::new(),
         }
     }
@@ -427,7 +477,7 @@ mod tests {
         drop(first);
 
         let second = Ledger::persistent_with(file, identify, None);
-        assert!(second.ended_with_app(7, "s"));
+        assert_eq!(second.ended_with_app(7, "s"), Some(DisplayKind::Virtual));
         assert_eq!(second.orphans("s"), Some(vec![(7, vec![101])]));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -442,8 +492,8 @@ mod tests {
         drop(first);
 
         let second = Ledger::persistent_with(file, identify, None);
-        assert!(second.ended_with_app(7, "s"));
-        assert!(!second.ended_with_app(8, "s"));
+        assert_eq!(second.ended_with_app(7, "s"), Some(DisplayKind::Virtual));
+        assert_eq!(second.ended_with_app(8, "s"), None);
         assert_eq!(second.orphans("s"), Some(vec![(7, vec![100])]));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -471,7 +521,7 @@ mod tests {
         let first = Ledger::persistent_with(file.clone(), identify, None);
         first.sync(&[live(7, "s", &[100])]);
         // The host's notes come after the model's and would undo them.
-        first.made_display(7, "s", false);
+        first.made_display(7, DisplayKind::Virtual, "s", false);
         first.started_app(9, 300);
         // An app keeps the process it was noted with.
         first.sync(&[live(7, "s", &[100, 666])]);
@@ -480,7 +530,7 @@ mod tests {
 
         let second = Ledger::persistent_with(file, identify, None);
         assert_eq!(second.orphans("s"), Some(vec![(7, vec![100])]));
-        assert!(!second.ended_with_app(9, "s"));
+        assert_eq!(second.ended_with_app(9, "s"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -488,16 +538,29 @@ mod tests {
     fn a_display_ends_with_the_connection_it_was_made_on() {
         let ledger = ledger();
         ledger.connected();
-        ledger.made_display(7, "a", false);
-        assert!(!ledger.ended_with_app(7, "a"));
+        ledger.made_display(7, DisplayKind::Virtual, "a", false);
+        assert_eq!(ledger.ended_with_app(7, "a"), None);
         ledger.connected();
-        assert!(ledger.ended_with_app(7, "a"));
+        assert_eq!(ledger.ended_with_app(7, "a"), Some(DisplayKind::Virtual));
         // Another session's, or none: the app's own answer stands.
-        assert!(!ledger.ended_with_app(7, "b"));
-        assert!(!ledger.ended_with_app(8, "a"));
+        assert_eq!(ledger.ended_with_app(7, "b"), None);
+        assert_eq!(ledger.ended_with_app(8, "a"), None);
         // The restarted app gave the id to a new display.
-        ledger.made_display(7, "a", false);
-        assert!(!ledger.ended_with_app(7, "a"));
+        ledger.made_display(7, DisplayKind::Virtual, "a", false);
+        assert_eq!(ledger.ended_with_app(7, "a"), None);
+    }
+
+    #[test]
+    fn a_user_display_ended_with_app_reports_user_kind_and_never_orphans() {
+        let (file, dir) = file("user-display");
+        let first = Ledger::persistent_with(file.clone(), identify, None);
+        first.sync(&[live_user(1, "s")]);
+        drop(first);
+
+        let second = Ledger::persistent_with(file, identify, None);
+        assert_eq!(second.ended_with_app(1, "s"), Some(DisplayKind::User));
+        assert_eq!(second.orphans("s"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -505,7 +568,7 @@ mod tests {
         let ledger = ledger();
         ledger.connected();
         assert_eq!(ledger.orphans("a"), None);
-        ledger.made_display(7, "a", false);
+        ledger.made_display(7, DisplayKind::Virtual, "a", false);
         ledger.started_app(7, 100);
         ledger.started_app(7, 101);
         // An app for a display this ledger doesn't know isn't kept.
@@ -516,7 +579,7 @@ mod tests {
         ledger.adopted("a");
         assert_eq!(ledger.orphans("a"), None);
         // A display with no apps still says the app quit.
-        ledger.made_display(8, "a", false);
+        ledger.made_display(8, DisplayKind::Virtual, "a", false);
         ledger.connected();
         assert_eq!(ledger.orphans("a"), Some(vec![(8, vec![])]));
     }
@@ -525,15 +588,15 @@ mod tests {
     fn a_session_adopts_only_its_own_apps_by_the_display_they_were_on() {
         let ledger = ledger();
         ledger.connected();
-        ledger.made_display(7, "a", false);
+        ledger.made_display(7, DisplayKind::Virtual, "a", false);
         ledger.started_app(7, 100);
-        ledger.made_display(8, "a", false);
+        ledger.made_display(8, DisplayKind::Virtual, "a", false);
         ledger.started_app(8, 101);
-        ledger.made_display(9, "b", false);
+        ledger.made_display(9, DisplayKind::Virtual, "b", false);
         ledger.started_app(9, 200);
         ledger.connected();
         // The app gave id 9 to session a's new display: b's apps stay b's.
-        ledger.made_display(9, "a", false);
+        ledger.made_display(9, DisplayKind::Virtual, "a", false);
         assert_eq!(
             ledger.orphans("a"),
             Some(vec![(7, vec![100]), (8, vec![101])])
@@ -546,13 +609,13 @@ mod tests {
     fn a_display_id_made_again_forgets_the_apps_of_the_display_before() {
         let ledger = ledger();
         ledger.connected();
-        ledger.made_display(7, "a", false);
+        ledger.made_display(7, DisplayKind::Virtual, "a", false);
         ledger.started_app(7, 100);
         // Reused by its own session: the apps stay.
-        ledger.made_display(7, "a", true);
+        ledger.made_display(7, DisplayKind::Virtual, "a", true);
         ledger.started_app(7, 101);
         // Session a ended it; the app handed the spare back to b as 7.
-        ledger.made_display(7, "b", false);
+        ledger.made_display(7, DisplayKind::Virtual, "b", false);
         ledger.started_app(7, 200);
         ledger.connected();
         assert_eq!(ledger.orphans("a"), None);
@@ -563,7 +626,7 @@ mod tests {
     fn a_pid_another_process_has_now_is_never_adopted() {
         let ledger = ledger();
         ledger.connected();
-        ledger.made_display(7, "a", false);
+        ledger.made_display(7, DisplayKind::Virtual, "a", false);
         ledger.started_app(7, 100);
         // macOS gave pid 666 to another process after launch_app.
         ledger.started_app(7, 666);
@@ -582,7 +645,7 @@ mod tests {
 
         let booted_after = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
         let after_boot = Ledger::persistent_with(file.clone(), identify, Some(booted_after));
-        assert!(!after_boot.ended_with_app(3, "s"));
+        assert_eq!(after_boot.ended_with_app(3, "s"), None);
         assert_eq!(after_boot.orphans("s"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -602,16 +665,22 @@ mod tests {
         let second = Ledger::persistent_with(file.clone(), identify, None);
         // A reconnecting pipe's connection is still this run.
         second.connected();
-        assert!(second.ended_with_app(3, "claude-code:s"));
-        assert!(!second.ended_with_app(3, "codex:t"));
+        assert_eq!(
+            second.ended_with_app(3, "claude-code:s"),
+            Some(DisplayKind::Virtual)
+        );
+        assert_eq!(second.ended_with_app(3, "codex:t"), None);
         assert_eq!(second.orphans("claude-code:s"), Some(vec![(3, vec![501])]));
         second.sync(&[live(4, "codex:t", &[])]);
         drop(second);
 
         // The run before last is gone; only the last run's displays stay.
         let third = Ledger::persistent_with(file.clone(), identify, None);
-        assert!(!third.ended_with_app(3, "claude-code:s"));
-        assert!(third.ended_with_app(4, "codex:t"));
+        assert_eq!(third.ended_with_app(3, "claude-code:s"), None);
+        assert_eq!(
+            third.ended_with_app(4, "codex:t"),
+            Some(DisplayKind::Virtual)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

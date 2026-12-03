@@ -77,8 +77,16 @@ pub struct Spare {
     since: Instant,
 }
 
+/// Backing handle for an entry in `Core::displays`: either a virtual
+/// display created by Agent Screen or a physical User Display attached
+/// through `use_display`.
+pub enum DisplayHandle {
+    Virtual(VirtualDisplay),
+    User,
+}
+
 pub struct Core {
-    pub displays: Displays<VirtualDisplay>,
+    pub displays: Displays<DisplayHandle>,
     pub input_queue: crate::input_queue::InputQueue,
     /// The user's Autonomy Mode and the Kept Windows (ADR 0025).
     pub autonomy: crate::autonomy::Autonomy,
@@ -359,25 +367,24 @@ impl Core {
     }
 
     /// Ids of every virtual display of this app, spares included: they
-    /// take room where displays park.
+    /// take room where displays park. Physical User Displays are excluded.
     pub fn virtual_ids(&self) -> Vec<DisplayId> {
         self.displays
-            .list
-            .iter()
-            .map(|d| d.id)
+            .parkable_ids()
+            .into_iter()
             .chain(self.spares.iter().map(|s| s.handle.id))
             .chain(self.retiring.iter().map(|d| d.id))
             .chain(display::filler_ids())
             .collect()
     }
 
-    /// The screens changed: give each display its desktop picture where it
+    /// The screens changed: give each virtual display its desktop picture where it
     /// has none yet. One that has it costs a look and is left alone.
     pub fn relabel(&self) {
         let Some(mtm) = objc2::MainThreadMarker::new() else {
             return;
         };
-        for display in &self.displays.list {
+        for display in self.displays.virtual_displays() {
             crate::mac::app::label_display(display.id, mtm);
         }
     }
@@ -431,10 +438,10 @@ impl Core {
         }
     }
 
-    /// Tell the parking state which displays have a session now. From the
+    /// Tell the parking state which virtual displays have a session now. From the
     /// UI thread only, where `displays` changes.
     fn note_in_use(&self) {
-        display::set_in_use(self.displays.list.iter().map(|d| d.id).collect());
+        display::set_in_use(self.displays.parkable_ids());
     }
 
     /// The old side as the displays stand now, which every release and
@@ -570,7 +577,7 @@ impl Core {
             return;
         }
         let spare_ids = self.spare_ids();
-        let live_ids: Vec<DisplayId> = self.displays.list.iter().map(|d| d.id).collect();
+        let live_ids = self.displays.parkable_ids();
         let scope = self.park_scope();
         cx.spawn(async move |this, cx| {
             let (online, counts, physical) = cx
@@ -646,7 +653,10 @@ impl Core {
                     }
                 }
                 core.spares = kept;
-                if !warm && core.displays.list.is_empty() && core.spares.is_empty() {
+                if !warm
+                    && core.displays.virtual_displays().next().is_none()
+                    && core.spares.is_empty()
+                {
                     released |= display::release_fillers(&old);
                 }
                 if released {
@@ -769,7 +779,8 @@ impl Core {
         if let Some(owner) = &owner {
             self.input_queue.register(id, owner);
         }
-        self.displays.add(id, name, size, owner, handle);
+        self.displays
+            .add(id, name, size, owner, DisplayHandle::Virtual(handle));
         if let Some(display) = self.displays.get(id) {
             let _ = crate::web::register_display(id, display.label(), size);
         }
@@ -782,6 +793,60 @@ impl Core {
             .note_adopted(id, crate::mac::cg::display_bounds(id));
         cx.notify();
         Some(id)
+    }
+
+    /// Attach a physical User Display (`use_display`) for `owner`. Returns
+    /// `Ok(true)` if the same session already holds it (reused), `Ok(false)`
+    /// if newly attached, or `Err` if another session holds it.
+    pub fn attach_user_display(
+        &mut self,
+        id: DisplayId,
+        name: String,
+        size: (f64, f64),
+        owner: Owner,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        if let Some(existing) = self.displays.get(id) {
+            if existing.is_user_display()
+                && existing.is_live()
+                && existing.session() == Some(owner.session_key.as_str())
+            {
+                let connection = owner.connection;
+                let session_key = owner.session_key.clone();
+                if !self.input_queue.rebind_owner(id, &owner) {
+                    return Err("the connection closed".into());
+                }
+                for token in self.input_queue.drain_retired_element_tokens() {
+                    crate::loan::release_direct_element(token);
+                }
+                if let Some(d) = self.displays.get_mut(id) {
+                    d.name = name;
+                    d.width = size.0;
+                    d.height = size.1;
+                    d.disconnected_at_ms = None;
+                    if let Some(o) = &mut d.owner {
+                        o.connection = connection;
+                        o.title = owner.title.clone();
+                        o.client = owner.client.clone();
+                    }
+                }
+                self.displays
+                    .sessions
+                    .note_connection(&session_key, connection);
+                cx.notify();
+                return Ok(true);
+            }
+            let holder = existing.label();
+            return Err(format!(
+                "screen \"{name}\" (screen_id={id}) is currently attached to {holder}; wait and retry, or work on your own virtual display from create_display"
+            ));
+        }
+        self.input_queue.register(id, &owner);
+        self.displays
+            .add_user(id, name.clone(), size, owner, DisplayHandle::User);
+        crate::lifecycle::note("attached", id, &format!("user display {name}"));
+        cx.notify();
+        Ok(false)
     }
 
     /// Rebind any disconnected displays of `key` to open `connection` and
@@ -904,9 +969,8 @@ impl Core {
         // last try failed waits its turn.
         let parked: Vec<DisplayId> = self
             .displays
-            .list
-            .iter()
-            .map(|d| d.id)
+            .parkable_ids()
+            .into_iter()
             .filter(|id| self.tucked.contains(id))
             .chain(self.spares.iter().map(|s| s.handle.id))
             .chain(self.retiring.iter().map(|d| d.id))
@@ -1014,7 +1078,7 @@ impl Core {
     /// skip after their first AX timeout, total write time per pass is capped,
     /// and failed moves retry on subsequent passes.
     fn run_repark_shifts(&mut self, cx: &mut Context<Self>) {
-        let adopted: Vec<DisplayId> = self.displays.list.iter().map(|d| d.id).collect();
+        let adopted = self.displays.parkable_ids();
         let has_retries = self.repark_state.has_pending_retries(&adopted);
         let Some((generation, recorded)) = self.repark_state.begin(&adopted) else {
             return;
@@ -1056,8 +1120,7 @@ impl Core {
                 })
                 .await;
             let Ok(shifts) = this.update(cx, |core, _| {
-                let live_adopted: Vec<DisplayId> =
-                    core.displays.list.iter().map(|d| d.id).collect();
+                let live_adopted = core.displays.parkable_ids();
                 let owners = core.displays.recorded_owners();
                 let annotated: Vec<_> = raw_windows
                     .iter()
@@ -1123,8 +1186,7 @@ impl Core {
                         target.pid
                     );
                 }
-                let live_adopted: Vec<DisplayId> =
-                    core.displays.list.iter().map(|d| d.id).collect();
+                let live_adopted = core.displays.parkable_ids();
                 if rerun {
                     core.run_repark_shifts(cx);
                 } else if core.repark_state.has_pending_retries(&live_adopted) {
@@ -1152,8 +1214,7 @@ impl Core {
     pub fn hold_modes(&mut self, cx: &mut Context<Self>) {
         let candidates: Vec<(DisplayId, u32, u32)> = self
             .displays
-            .list
-            .iter()
+            .virtual_displays()
             .map(|d| (d.id, d.width as u32, d.height as u32))
             .chain(
                 self.spares
@@ -1245,21 +1306,36 @@ impl Core {
             return;
         }
         for &id in ended {
+            let enters_review = self
+                .displays
+                .get(id)
+                .is_none_or(|d| d.kind.capabilities().enters_review);
             if let Some(d) = self.displays.get(id)
                 && let Some(reason) = d.ended
             {
                 let key = d.owner.as_ref().map(|o| o.session_key.as_str());
-                crate::lifecycle::ended(id, reason, key);
+                crate::lifecycle::ended(id, d.kind, reason, key);
             }
             #[cfg(debug_assertions)]
             crate::mac::cg::clear_user_stage(id);
             crate::web::expire_display(id);
             self.input_queue.end_display(id);
+            for token in self.input_queue.drain_retired_element_tokens() {
+                crate::loan::release_direct_element(token);
+            }
             if let Some(forwarder) = self.forwarders.get(&id) {
                 forwarder.stop_agent(true);
             }
             crate::control::agent::release_hold(id);
             crate::control::agent::forget_display(id);
+            stop_recording(id, cx);
+            if !enters_review {
+                // Physical User Displays detach cleanly without Review Display,
+                // window moves, spares, or ColorSync reclaim.
+                self.displays.remove(id);
+                self.elements.retain(|(display, _), _| *display != id);
+                continue;
+            }
             // An ended display takes no more windows, from catches either.
             // An app it handed to a live display of the session is caught
             // there instead.
@@ -1408,6 +1484,44 @@ impl Core {
         changed
     }
 
+    pub fn set_user_displays(
+        &mut self,
+        on: bool,
+        source: crate::autonomy::Source,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let changed = self.autonomy.set_user_displays(on, source);
+        if changed {
+            if !on {
+                let ids: Vec<DisplayId> = self
+                    .displays
+                    .list
+                    .iter()
+                    .filter(|d| d.is_user_display())
+                    .map(|d| d.id)
+                    .collect();
+                for id in ids {
+                    self.end(id, EndReason::ClosedByUser, cx);
+                }
+            }
+            cx.notify();
+        }
+        changed
+    }
+
+    pub fn set_unrestricted(
+        &mut self,
+        on: bool,
+        source: crate::autonomy::Source,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let changed = self.autonomy.set_unrestricted(on, source);
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
     /// The side of the user's screens Agent Displays park on, as the user
     /// picked it in Settings (ADR 0026). New displays go there at once,
     /// and the old side's displays too unless one of them has a session or
@@ -1445,7 +1559,8 @@ impl Core {
     }
 
     /// The Mac locked or slept, or the session was switched out: YOLO
-    /// ends, and the stored mode applies.
+    /// ends, and the stored mode applies. No restrictions stays on
+    /// (ADR 0032). True when YOLO was on.
     pub fn end_yolo(
         &mut self,
         why: agent_screen_model::autonomy::YoloEnd,
@@ -1728,6 +1843,14 @@ impl Core {
         // from before, and the user may have changed the side since.
         let old = self.old_side();
         if let Some(display) = self.displays.remove(id) {
+            let handle = match display.handle {
+                DisplayHandle::Virtual(handle) => handle,
+                DisplayHandle::User => {
+                    self.elements.retain(|(display, _), _| *display != id);
+                    cx.notify();
+                    return;
+                }
+            };
             let size = (display.width, display.height);
             let is_empty = snap.counts.get(&id).copied().unwrap_or(0) == 0;
             let empty_untwinned = is_empty && snap.untwinned.contains(&id);
@@ -1747,11 +1870,11 @@ impl Core {
                 // On the old side while a display there is still busy: it
                 // stays, windows and all, and goes with the rest (ADR 0026).
                 crate::lifecycle::note("kept", id, "retiring, old side frozen");
-                self.retiring.push(display.handle);
+                self.retiring.push(handle);
             } else if empty_untwinned && agent_screen_model::spares::pool(&infos) < SPARES {
                 crate::lifecycle::note("kept", id, "spare");
                 self.spares.push(Spare {
-                    handle: display.handle,
+                    handle,
                     name: display.name,
                     size,
                     since: Instant::now(),
@@ -1768,7 +1891,7 @@ impl Core {
                 self.retiring.push(higher.handle);
                 crate::lifecycle::note("kept", id, "spare");
                 self.spares.push(Spare {
-                    handle: display.handle,
+                    handle,
                     name: display.name,
                     size,
                     since: Instant::now(),
@@ -1777,7 +1900,7 @@ impl Core {
                 // Released once the user is idle, so the Mac doesn't stop
                 // drawing while they look.
                 crate::lifecycle::note("kept", id, "retiring");
-                self.retiring.push(display.handle);
+                self.retiring.push(handle);
             } else {
                 // Windows left on it go to the user's screen now.
                 crate::lifecycle::note("released", id, "");
@@ -1820,8 +1943,7 @@ impl Core {
     pub fn sweep_ended(&mut self, cx: &mut Context<Self>) {
         let ended: Vec<DisplayId> = self
             .displays
-            .list
-            .iter()
+            .virtual_displays()
             .filter(|d| d.is_ended())
             .map(|d| d.id)
             .collect();

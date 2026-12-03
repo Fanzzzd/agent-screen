@@ -91,6 +91,9 @@ pub struct Hands {
     pub interrupted: bool,
     /// Since the last hold ended; None when none has.
     pub since_hold_ms: Option<u64>,
+    /// The user turned off Agent Screen's blocks on Protected Apps, System
+    /// Prompts, Secure Input and Kept Windows.
+    pub unrestricted: bool,
 }
 
 impl Hands {
@@ -99,10 +102,10 @@ impl Hands {
         if self.locked {
             return Err(Busy::Locked);
         }
-        if self.secure_input {
+        if !self.unrestricted && self.secure_input {
             return Err(Busy::SecureInput);
         }
-        if self.system_prompt {
+        if !self.unrestricted && self.system_prompt {
             return Err(Busy::SystemPrompt);
         }
         if self.button_down || self.key_down {
@@ -265,6 +268,7 @@ impl Tracker {
             system_prompt: s.system_prompt,
             interrupted: self.interrupted,
             since_hold_ms: self.hold_ended.map(|at| now_ms.saturating_sub(at)),
+            unrestricted: false,
         }
     }
 
@@ -521,5 +525,22 @@ mod tests {
         t.forget_closed(&[2].into());
         assert_eq!(t.unused_ms(1, 20), None);
         assert_eq!(t.unused_ms(2, 20), Some(10));
+    }
+
+    #[test]
+    fn unrestricted_skips_secure_input_and_system_prompt_only() {
+        let mut t = Tracker::default();
+        t.observe(&Sample {
+            secure_input: true,
+            system_prompt: true,
+            ..at(100_000, 60_000)
+        });
+        let mut h = t.hands(100_000);
+        assert_eq!(h.at_rest(), Err(Busy::SecureInput));
+        h.unrestricted = true;
+        assert_eq!(h.at_rest(), Ok(()));
+        assert_eq!(h.yolo_may_start(), Ok(()));
+        h.locked = true;
+        assert_eq!(h.yolo_may_start(), Err(Busy::Locked));
     }
 }

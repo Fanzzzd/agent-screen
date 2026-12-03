@@ -92,6 +92,12 @@ pub struct Setup {
     pub yolo_ended: Option<YoloEnd>,
     pub yolo_confirm: bool,
     pub glow_caption: bool,
+    /// Whether agents may attach to physical displays (ADR 0032).
+    pub user_displays: bool,
+    /// Whether Agent Screen skips its own app/prompt/secure-input blocks,
+    /// and whether its confirmation shows (ADR 0032).
+    pub unrestricted: bool,
+    pub unrestricted_confirm: bool,
     icon: Arc<gpui::Image>,
 }
 
@@ -262,6 +268,9 @@ impl Setup {
             yolo_ended: None,
             yolo_confirm: false,
             glow_caption: false,
+            user_displays: crate::autonomy::user_displays(),
+            unrestricted: crate::autonomy::unrestricted(),
+            unrestricted_confirm: false,
             icon,
         }
     }
@@ -395,7 +404,11 @@ impl Render for Setup {
             ))
             .child(section(
                 t("Autonomy", "自主模式"),
-                vec![self.autonomy_row(&theme).into_any_element()],
+                vec![
+                    self.autonomy_row(&theme).into_any_element(),
+                    self.user_displays_row(&theme).into_any_element(),
+                    self.unrestricted_row(&theme).into_any_element(),
+                ],
                 &theme,
             ))
             .child(section(
@@ -1660,6 +1673,152 @@ impl Setup {
             )
             .into_any_element(),
         )
+    }
+
+    /// Whether agents may view and operate the user's physical displays (ADR 0032).
+    fn user_displays_row(&self, theme: &Theme) -> impl IntoElement {
+        let on = self.user_displays;
+        let shell = self.shell.clone();
+        let detail = if on {
+            t(
+                "Agents can use your main and external displays via use_display under Autonomy Mode",
+                "Agent 可在自主模式约束下通过 use_display 使用你的主屏与副屏",
+            )
+        } else {
+            t(
+                "Off. Agents only operate on private virtual Agent Displays",
+                "已关闭。Agent 仅使用独立的虚拟 Agent 显示器",
+            )
+        };
+        let action = key_button(
+            "setup-user-displays",
+            if on {
+                t("Turn Off", "关闭")
+            } else {
+                t("Turn On", "开启")
+            }
+            .into(),
+            None,
+            theme,
+            move |cx| {
+                tell(&shell, cx, move |shell, cx| {
+                    shell.choose_user_displays(!on, crate::autonomy::Source::Settings, cx)
+                })
+            },
+        )
+        .into_any_element();
+        item(
+            badge(
+                "icons/display.svg",
+                if on { theme.accent } else { theme.secondary },
+                on,
+            ),
+            t("Allow agents on your screens", "允许 agent 使用你的屏幕").into(),
+            detail.into(),
+            None,
+            action,
+            theme,
+        )
+    }
+
+    /// No restrictions (ADR 0032): what it lifts and its confirmation in
+    /// place, as YOLO's. Off applies at once.
+    fn unrestricted_row(&self, theme: &Theme) -> impl IntoElement {
+        let on = self.unrestricted;
+        let shell = self.shell.clone();
+        let detail = if on {
+            t(
+                "On. Agent Screen doesn’t stop agents at protected apps, macOS prompts, password fields or kept windows. Stays on until you turn it off",
+                "已开启。Agent Screen 不再拦截受保护的 app、系统弹窗、密码框和保留窗口。你关闭前一直开启",
+            )
+        } else {
+            t(
+                "Off. Protected apps, macOS prompts, password fields and kept windows stay with you",
+                "已关闭。受保护的 app、系统弹窗、密码框和保留窗口仍归你",
+            )
+        };
+        let action = key_button(
+            "setup-unrestricted",
+            if on {
+                t("Turn Off", "关闭")
+            } else {
+                t("Turn On…", "开启…")
+            }
+            .into(),
+            None,
+            theme,
+            move |cx| {
+                tell(&shell, cx, move |shell, cx| {
+                    shell.choose_unrestricted(!on, crate::autonomy::Source::Settings, cx)
+                })
+            },
+        )
+        .into_any_element();
+        let confirm = (self.unrestricted_confirm && !on).then(|| {
+            let (go, cancel) = (self.shell.clone(), self.shell.clone());
+            div()
+                .mx(px(14.))
+                .mb(px(12.))
+                .p(px(12.))
+                .rounded(px(10.))
+                .bg(theme.orange.opacity(0.08))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(t("Turn on No restrictions?", "开启「不拦截任何弹窗与 app」？")),
+                )
+                .child(
+                    div().text_size(px(11.5)).text_color(theme.secondary).child(t(
+                        "Agents may then use System Settings, password managers and other protected apps, click macOS prompts, type into password fields and Secure Input, and take kept windows. Ask mode and a locked screen still stop them. This is dangerous, and it stays on until you turn it off.",
+                        "agent 将可以使用系统设置、密码管理器等受保护的 app，点击系统弹窗，在密码框和安全输入中输入，并取用保留窗口。询问模式和锁屏仍会拦住它们。此项有风险，开启后一直有效，直到你关闭",
+                    )),
+                )
+                .child(
+                    div()
+                        .mt(px(6.))
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(key_button(
+                            "setup-unrestricted-cancel",
+                            t("Cancel", "取消").into(),
+                            None,
+                            theme,
+                            move |cx| tell(&cancel, cx, |shell, cx| shell.cancel_unrestricted(cx)),
+                        ))
+                        .child(key_button(
+                            "setup-unrestricted-confirm",
+                            t("Turn On", "开启").into(),
+                            Some(theme.orange),
+                            theme,
+                            move |cx| {
+                                tell(&go, cx, |shell, cx| {
+                                    shell.confirm_unrestricted(crate::autonomy::Source::Settings, cx)
+                                })
+                            },
+                        )),
+                )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .child(item(
+                badge(
+                    "icons/alert.svg",
+                    if on { theme.orange } else { theme.secondary },
+                    on,
+                ),
+                t("No restrictions", "不拦截任何弹窗与 app").into(),
+                detail.into(),
+                None,
+                action,
+                theme,
+            ))
+            .children(confirm)
     }
 
     /// Agents' bug reports: on, each waiting on the card for the user, or

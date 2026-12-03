@@ -715,6 +715,32 @@ pub fn on_display(display: DisplayId) -> Vec<Window> {
     on
 }
 
+/// Windows on a physical User Display, including system permission dialogs,
+/// alerts and modal panels above layer 8 (excluding the menu bar and status
+/// items at layers 24-25).
+pub fn on_user_display(display: DisplayId) -> Vec<Window> {
+    let windows: Vec<Window> = cg::on_screen_where(|_, layer, bounds| {
+        (0..1000).contains(&layer)
+            && layer != 24
+            && layer != 25
+            && bounds.width > 40.0
+            && bounds.height > 40.0
+    })
+    .into_iter()
+    .map(|w| Window {
+        target: w.target,
+        app: w.owner_name,
+        title: w.title,
+        bounds: w.bounds,
+        layer: w.layer,
+        off_display: false,
+    })
+    .collect();
+    let online = online_display_areas();
+    let owners = BTreeMap::new();
+    filter_on_display(display, &windows, &online, &owners)
+}
+
 /// The display each window was last listed on by `on_display`, and the
 /// window as listed, so a window that goes out of sight without closing is
 /// still that display's to describe (`held_off_screen`), whether or not a

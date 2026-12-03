@@ -69,14 +69,20 @@ pub fn note(event: &str, id: DisplayId, detail: &str) {
 
 /// Display `id` ended: one line, in this file and the app's log, with the
 /// reason and the owner's session tag (#326).
-pub fn ended(id: DisplayId, reason: EndReason, session_key: Option<&str>) {
-    log::info!(target: TARGET, "ended display={id} {}", ended::log_detail(reason, session_key));
+pub fn ended(
+    id: DisplayId,
+    kind: crate::model::DisplayKind,
+    reason: EndReason,
+    session_key: Option<&str>,
+) {
+    log::info!(target: TARGET, "ended display={id} kind={} {}", kind.as_str(), ended::log_detail(reason, session_key));
     let mut ends = ENDS.lock().unwrap_or_else(|e| e.into_inner());
     if ends.len() >= DIAGNOSED_ENDS {
         ends.pop_front();
     }
     ends.push_back(Ending {
         id,
+        kind,
         reason,
         session_key: Some(ended::session_tag(session_key)),
     });
@@ -90,6 +96,7 @@ pub fn recent_ends() -> serde_json::Value {
         .map(|e| {
             serde_json::json!({
                 "display": e.id,
+                "displayKind": e.kind.as_str(),
                 "reason": e.reason.tag(),
                 "session": e.session_key,
             })

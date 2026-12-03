@@ -95,6 +95,7 @@ pub async fn handle(
     .map(|id| id as DisplayId);
     let timeline = recorded(method, &p);
     let shown = Args(&p).int("displayId").map(|id| id as DisplayId);
+    let user_disp = shown.is_some_and(|id| is_user_display(&core, id, cx));
     let call_guard = (!method.starts_with("debug"))
         .then(|| {
             let named_key = Args(&p).string("sessionKey").filter(|s| !s.is_empty());
@@ -120,7 +121,7 @@ pub async fn handle(
     // and what it does to them.
     let turn = super::turn::turn_arg(&p)?;
     let turn_window = Args(&p).int("windowId").map(|w| w as u32);
-    let agent_call = !method.starts_with("debug");
+    let agent_call = !method.starts_with("debug") && !user_disp;
     let only_turn = method == "setDisposition" && !p.contains_key("disposition");
     // A call that names a window away on a visit fails at once.
     if agent_call
@@ -141,7 +142,8 @@ pub async fn handle(
     // included, so the window never stays busy.
     let call_turn =
         turn_call.map(|(id, call)| super::turn::CallTurn::start(&core, id, turn_window, call, cx));
-    if matches!(method, "click" | "mouseDown" | "key" | "type")
+    if !user_disp
+        && matches!(method, "click" | "mouseDown" | "key" | "type")
         && let Some(id) = shown
     {
         // A menu the last input closed, as Return choosing its item, may
@@ -154,7 +156,8 @@ pub async fn handle(
     // the call to whichever route takes it, and into the Input Queue with
     // one that waits there: each checks again, as it presses, that the
     // pop-up is what it hits (#348, `aimed_at`).
-    if matches!(method, "click" | "mouseDown" | "drag")
+    if !user_disp
+        && matches!(method, "click" | "mouseDown" | "drag")
         && let Some(id) = shown
         && let Some(aim) = popup_still_open(&core, id, method, &p, cx).await?
     {
@@ -237,7 +240,8 @@ pub async fn handle(
         );
     }
     // The menus the agent's next input may be meant for.
-    if let Some(id) = shown
+    if !user_disp
+        && let Some(id) = shown
         && matches!(
             method,
             "screenshot"
@@ -323,7 +327,8 @@ pub async fn handle(
     {
         crate::mac::recording::note(id, event);
     }
-    if let Some(id) = pointer
+    if !user_disp
+        && let Some(id) = pointer
         && let Some(forwarder) = core.read_with(cx, |c, _| c.existing_forwarder(id))
     {
         forwarder.keys_done().await;
@@ -635,6 +640,31 @@ async fn handle_one(
     cx: &mut AsyncApp,
 ) -> Reply {
     let p = Args(&p);
+    let scoped_display = (!matches!(method, "createDisplay" | "useDisplay")
+        && !method.starts_with("debug"))
+    .then(|| p.int("displayId"))
+    .flatten()
+    .map(|id| id as DisplayId);
+    // Capture the display's kind, lifetime, and session BEFORE any async wait
+    // (permissions or screen-lock check) so a detach + re-attach during that
+    // wait can never bind a stale request to a newer attachment lifetime.
+    let initial_binding = scoped_display.map(|id| {
+        (
+            id,
+            core.read_with(cx, |c, _| {
+                c.displays.get(id).map(|d| DisplayBinding {
+                    id,
+                    kind: d.kind,
+                    lifetime: d.lifetime,
+                    session: d.session().map(String::from),
+                })
+            }),
+        )
+    });
+    // A setting that is off answers before any permission prompt.
+    if method == "useDisplay" && !crate::autonomy::user_displays() {
+        return Err(user_displays_off());
+    }
     if needs_permissions(method) {
         permitted(cx).await?;
         if cx
@@ -651,12 +681,53 @@ async fn handle_one(
                     .into(),
             });
         }
+        if let Some((id, binding)) = &initial_binding {
+            match binding {
+                Some(binding) => {
+                    let unchanged = core.read_with(cx, |c, _| {
+                        c.displays.get(binding.id).is_some_and(|d| {
+                            d.kind == binding.kind
+                                && d.lifetime == binding.lifetime
+                                && binding
+                                    .session
+                                    .as_deref()
+                                    .is_none_or(|s| d.session() == Some(s))
+                        })
+                    });
+                    if !unchanged {
+                        let reason = core
+                            .read_with(cx, |c, _| c.displays.ended_reason(binding.id))
+                            .unwrap_or(EndReason::Finished);
+                        return Err(ended_error(binding.id, binding.kind, reason, true));
+                    }
+                    if binding.kind == crate::model::DisplayKind::User {
+                        live_user_display_guard(&core, binding, cx)?;
+                    }
+                }
+                None => {
+                    // The display was not attached/created when the request arrived.
+                    let exists_now = core.read_with(cx, |c, _| c.displays.get(*id).is_some());
+                    if exists_now {
+                        return Err(ControlError::not_found(format!(
+                            "display {id} was not active when this request arrived"
+                        )));
+                    }
+                }
+            }
+        }
     }
-    if method != "createDisplay"
+    if !matches!(method, "createDisplay" | "useDisplay")
         && !method.starts_with("debug")
         && let Some(id) = p.int("displayId")
     {
-        usable(&core, connection, &p, id as DisplayId, method, cx)?;
+        let id = id as DisplayId;
+        usable(&core, connection, &p, id, method, cx)?;
+        if let Some(op) = agent_screen_model::display_policy::ControlOp::from_method(method)
+            && let Some(kind) = core.read_with(cx, |c, _| c.displays.get(id).map(|d| d.kind))
+            && let Err(reason) = agent_screen_model::display_policy::admit(kind, op)
+        {
+            return Err(ControlError::invalid(reason));
+        }
     }
     // A window an app makes right after the agent drives the display is
     // the agent's; the kept catches go by this.
@@ -677,16 +748,18 @@ async fn handle_one(
     .then(|| p.int("displayId"))
     .flatten()
     .map(|id| id as DisplayId);
+    let acting_user = acting.is_some_and(|id| is_user_display(&core, id, cx));
     // The same element action again after input_pending: it waits on the
     // queued click, or reads what came of it, and never presses twice.
-    if method == "elementAction"
+    if !acting_user
+        && method == "elementAction"
         && let Some(id) = acting
         && let Some(reply) =
             super::front_queue::rejoin(&core, connection, id, &element_operation(&p), cx).await
     {
         return reply;
     }
-    if let Some(id) = acting {
+    if !acting_user && let Some(id) = acting {
         crate::mac::catch::agent_acted(id);
         if method != "launchApp" {
             watch_for_changes(&core, id, cx);
@@ -704,15 +777,17 @@ async fn handle_one(
     // since could take it, so these replace the queued request too.
     if matches!(method, "launchApp" | "placeWindow")
         && let Some(id) = p.int("displayId")
+        && !is_user_display(&core, id as DisplayId, cx)
     {
         super::front_queue::replaced_by(&core, connection, id as DisplayId, cx);
     }
     let refresh_acted = || {
-        if let Some(id) = acting {
+        if !acting_user && let Some(id) = acting {
             crate::mac::catch::agent_acted(id);
         }
     };
     let result: Result<Value, ControlError> = match method {
+        "useDisplay" => use_display(&core, connection, &p, cx).await,
         "createDisplay" => {
             let mut reply = create_display(&core, connection, &p, cx).await?;
             if let Some(id) = reply["displayId"].as_u64() {
@@ -773,8 +848,128 @@ async fn handle_one(
         "inputQueue" => input_queue_action(&core, connection, &p, cx).await,
         "endDisplay" => {
             let id = display(&core, &p, false, cx)?;
-            core.update(cx, |core, cx| core.end(id, EndReason::Finished, cx));
-            Ok(json!({}))
+            let binding = display_binding(&core, id, cx);
+            if binding.kind == crate::model::DisplayKind::User {
+                core.update(cx, |core, cx| {
+                    if core
+                        .displays
+                        .get(id)
+                        .is_some_and(|d| d.lifetime == binding.lifetime && d.is_user_display())
+                    {
+                        core.end(id, EndReason::Finished, cx);
+                    }
+                });
+                return reply(json!({
+                    "ended": true,
+                    "displayKind": "user",
+                    "note": "Detached from the user's screen. No window was closed or moved.",
+                }));
+            }
+            let pre = core.read_with(cx, |core, _| {
+                let d = core.displays.get(id)?;
+                if d.lifetime != binding.lifetime
+                    || !d.is_virtual()
+                    || d.is_ended()
+                    || binding
+                        .session
+                        .as_deref()
+                        .is_some_and(|s| d.session() != Some(s))
+                {
+                    return None;
+                }
+                let not_its: std::collections::HashSet<u32> =
+                    d.returned.iter().chain(d.given.iter()).copied().collect();
+                let recorded: Vec<_> = d.records.values().map(|r| r.target).collect();
+                Some((recorded, not_its))
+            });
+            let Some((recorded, pre_not_its)) = pre else {
+                let reason = core
+                    .read_with(cx, |c, _| c.displays.ended_reason(id))
+                    .unwrap_or(EndReason::Finished);
+                return Err(ended_error(
+                    id,
+                    crate::model::DisplayKind::Virtual,
+                    reason,
+                    true,
+                ));
+            };
+            let scale = display_scale(&core, id, cx);
+            let (shown, away) = off(cx, move || {
+                let shown = windows::on_display(id);
+                let ids = shown.iter().map(|w| w.target.window_id).collect();
+                let away = windows::held_off_screen(id, &recorded, &ids, &pre_not_its);
+                (shown, away)
+            })
+            .await;
+            let snapshot = core.update(cx, |core, cx| {
+                let d = core.displays.get(id)?;
+                if d.lifetime != binding.lifetime
+                    || !d.is_virtual()
+                    || d.is_ended()
+                    || binding
+                        .session
+                        .as_deref()
+                        .is_some_and(|s| d.session() != Some(s))
+                {
+                    return None;
+                }
+                let not_its: std::collections::HashSet<u32> =
+                    d.returned.iter().chain(d.given.iter()).copied().collect();
+                let records = d.records.clone();
+                let started = d.started.clone();
+                core.end(id, EndReason::Finished, cx);
+                Some((records, started, not_its))
+            });
+            let Some((records, started, not_its)) = snapshot else {
+                let reason = core
+                    .read_with(cx, |c, _| c.displays.ended_reason(id))
+                    .unwrap_or(EndReason::Finished);
+                return Err(ended_error(
+                    id,
+                    crate::model::DisplayKind::Virtual,
+                    reason,
+                    true,
+                ));
+            };
+            let away_json = away.iter().filter_map(|(w, p)| {
+                if not_its.contains(&w.target.window_id) {
+                    return None;
+                }
+                let mut json = w.off_screen_json(p.off_screen()?);
+                let record = records.get(&w.target.window_id);
+                let unrecorded = if started.contains(&w.target.pid) {
+                    "launched"
+                } else {
+                    "unknown"
+                };
+                json["origin"] = json!(record.map_or(unrecorded, |r| r.origin.as_str()));
+                json["disposition"] =
+                    json!(record.and_then(|r| r.disposition).map(Disposition::as_str));
+                Some(json)
+            });
+            let list: Vec<Value> = shown
+                .iter()
+                .filter(|w| !not_its.contains(&w.target.window_id))
+                .map(|w| {
+                    let mut json = w.display_json(scale);
+                    let record = records.get(&w.target.window_id);
+                    let unrecorded = if started.contains(&w.target.pid) {
+                        "launched"
+                    } else {
+                        "unknown"
+                    };
+                    json["origin"] = json!(record.map_or(unrecorded, |r| r.origin.as_str()));
+                    json["disposition"] =
+                        json!(record.and_then(|r| r.disposition).map(Disposition::as_str));
+                    json
+                })
+                .chain(away_json)
+                .collect();
+            Ok(json!({
+                "ended": true,
+                "displayKind": "virtual",
+                "windows": list,
+            }))
         }
         "settle" => {
             let id = display(&core, &p, false, cx)?;
@@ -794,9 +989,8 @@ async fn handle_one(
         }
         "screenshot" => {
             let id = display(&core, &p, false, cx)?;
-            let size = core
-                .read_with(cx, |c, _| c.displays.get(id).map(|d| (d.width, d.height)))
-                .unwrap_or(DEFAULT_SIZE);
+            let binding = display_binding(&core, id, cx);
+            let size = display_size(&core, id, cx);
             let format = if p.string("format").as_deref() == Some("png") {
                 Format::Png
             } else {
@@ -804,6 +998,9 @@ async fn handle_one(
             };
             if p.flag("settle") {
                 settle_display(&core, id, size, cx).await;
+            }
+            if binding.kind == crate::model::DisplayKind::User {
+                live_user_display_guard(&core, &binding, cx)?;
             }
             // Within the image budget the agent reads coordinates in, and
             // `global` maps them back with the same scale.
@@ -852,6 +1049,9 @@ async fn handle_one(
                 })
                 .await
                 .map_err(ControlError::failed)?;
+            if binding.kind == crate::model::DisplayKind::User {
+                live_user_display_guard(&core, &binding, cx)?;
+            }
             SHOT.with(|s| s.borrow_mut().insert(id, listed));
             let mut result = shot.into_json();
             result["scale"] = json!(scale);
@@ -868,6 +1068,28 @@ async fn handle_one(
         }
         "move" => {
             let (id, point) = target(&core, &p, cx).await?;
+            let binding = display_binding(&core, id, cx);
+            if binding.kind == crate::model::DisplayKind::User {
+                live_user_display_guard(&core, &binding, cx)?;
+                let modifiers = modifiers(&p)?;
+                let target_pid = hit_user_display_at(point, cx).await?;
+                let area = cg::display_bounds(id);
+                let (x, y) = real_click::display_point(point, area);
+                return queued_direct_input(
+                    &core,
+                    connection,
+                    &binding,
+                    format!("direct-move:{id}:{x}:{y}:{}", modifier_bits(modifiers)),
+                    format!("Move pointer to ({x}, {y}) on the user's screen"),
+                    target_pid,
+                    crate::input_queue::DirectAction::Move {
+                        at: point,
+                        flags: crate::mac::input::flags(modifiers).0,
+                    },
+                    cx,
+                )
+                .await;
+            }
             if let Some(grab) = GRAB.with(|g| g.borrow().get(&id).copied()) {
                 show_pointer(&core, id, point, false, cx);
                 drag_to(grab, point, cx).await;
@@ -916,6 +1138,29 @@ async fn handle_one(
         }
         "cursorPosition" => {
             let id = display(&core, &p, false, cx)?;
+            let binding = display_binding(&core, id, cx);
+            if binding.kind == crate::model::DisplayKind::User {
+                live_user_display_guard(&core, &binding, cx)?;
+                let bounds = cg::display_bounds(id);
+                let scale = shot_scale((bounds.width, bounds.height));
+                let pos = off(cx, crate::mac::real_input::cursor_location).await;
+                live_user_display_guard(&core, &binding, cx)?;
+                return reply(
+                    match pos.and_then(|pt| {
+                        agent_screen_model::direct_input::map_cursor_to_display(pt, bounds, scale)
+                    }) {
+                        Some((x, y)) => json!({
+                            "x": x.round(),
+                            "y": y.round(),
+                            "onDisplay": true,
+                        }),
+                        None => json!({
+                            "onDisplay": false,
+                            "note": "Cursor is currently on another screen.",
+                        }),
+                    },
+                );
+            }
             let (size, pointer) = core.read_with(cx, |c, _| {
                 let d = c.displays.get(id);
                 (
@@ -931,26 +1176,53 @@ async fn handle_one(
         }
         "scroll" => {
             let (id, point) = target(&core, &p, cx).await?;
-            guard_agent_point(&core, id, point, cx).await?;
             let delta = (
                 p.number("deltaX").unwrap_or(0.0),
                 p.number("deltaY").unwrap_or(0.0),
             );
             let modifiers = modifiers(&p)?;
+            let binding = display_binding(&core, id, cx);
+            if binding.kind == crate::model::DisplayKind::User {
+                live_user_display_guard(&core, &binding, cx)?;
+                let target_pid = hit_user_display_at(point, cx).await?;
+                let area = cg::display_bounds(id);
+                let (x, y) = real_click::display_point(point, area);
+                return queued_direct_input(
+                    &core,
+                    connection,
+                    &binding,
+                    format!(
+                        "direct-scroll:{id}:{x}:{y}:{}:{}:{}",
+                        delta.0.round() as i64,
+                        delta.1.round() as i64,
+                        modifier_bits(modifiers)
+                    ),
+                    format!("Scroll at ({x}, {y}) on the user's screen"),
+                    target_pid,
+                    crate::input_queue::DirectAction::Scroll {
+                        at: point,
+                        delta,
+                        flags: crate::mac::input::flags(modifiers).0,
+                    },
+                    cx,
+                )
+                .await;
+            }
+            guard_agent_point(&core, id, point, cx).await?;
             show_pointer(&core, id, point, false, cx)
                 .wheel(point, delta, modifiers)
                 .await;
             Ok(json!({}))
         }
         "type" => {
-            let first = finish_arm(type_action(&core, &p, cx).await, refresh_acted);
+            let first = finish_arm(type_action(&core, connection, &p, cx).await, refresh_acted);
             return super::front_queue::queue_if_blocked(
                 &core, connection, method, &p, first, None, cx,
             )
             .await;
         }
         "key" => {
-            let first = finish_arm(key_action(&core, &p, cx).await, refresh_acted);
+            let first = finish_arm(key_action(&core, connection, &p, cx).await, refresh_acted);
             return super::front_queue::queue_if_blocked(
                 &core, connection, method, &p, first, None, cx,
             )
@@ -962,6 +1234,36 @@ async fn handle_one(
                 .string("keys")
                 .ok_or_else(|| ControlError::invalid("keys is required"))?;
             let chord = KeyChord::parse(&keys).map_err(|e| ControlError::invalid(e.to_string()))?;
+            let binding = display_binding(&core, id, cx);
+            if binding.kind == crate::model::DisplayKind::User {
+                live_user_display_guard(&core, &binding, cx)?;
+                let seconds = p.number("seconds").unwrap_or(1.0);
+                if !seconds.is_finite() || seconds <= 0.0 {
+                    return Err(ControlError::invalid(
+                        "duration must be between 1 ms and 10000 ms",
+                    ));
+                }
+                let raw_ms = (seconds * 1000.0).round() as u64;
+                let duration_ms =
+                    agent_screen_model::direct_input::validate_hold_duration_ms(raw_ms)
+                        .map_err(ControlError::invalid)?;
+                let target_pid = direct_keyboard_target_pid(cx).await?;
+                return queued_direct_input(
+                    &core,
+                    connection,
+                    &binding,
+                    format!("direct-hold-key:{id}:{keys}:{duration_ms}"),
+                    format!("Hold {keys} for {duration_ms} ms on the user's screen"),
+                    target_pid,
+                    crate::input_queue::DirectAction::HoldKey {
+                        chord,
+                        duration_ms,
+                        label: keys,
+                    },
+                    cx,
+                )
+                .await;
+            }
             let held =
                 Duration::from_secs_f64(p.number("seconds").unwrap_or(1.0).clamp(0.05, 10.0));
             let forwarder = core.update(cx, |c, _| c.forwarder(id));
@@ -999,6 +1301,11 @@ async fn handle_one(
         }
         "listWindows" if p.flag("strays") => {
             let id = display(&core, &p, false, cx)?;
+            let binding = display_binding(&core, id, cx);
+            if binding.kind == crate::model::DisplayKind::User {
+                live_user_display_guard(&core, &binding, cx)?;
+                return reply(json!({ "windows": [] }));
+            }
             let list: Vec<Value> = strays(&core, id, cx)
                 .await
                 .iter()
@@ -1008,6 +1315,32 @@ async fn handle_one(
         }
         "listWindows" => {
             let id = display(&core, &p, false, cx)?;
+            let binding = display_binding(&core, id, cx);
+            if binding.kind == crate::model::DisplayKind::User {
+                live_user_display_guard(&core, &binding, cx)?;
+                let scale = display_scale(&core, id, cx);
+                let shown = off(cx, move || windows::on_user_display(id)).await;
+                live_user_display_guard(&core, &binding, cx)?;
+                let list: Vec<Value> = shown
+                    .iter()
+                    .map(|w| {
+                        let mut json = w.display_json(scale);
+                        if agent_screen_model::alerts::is_system_window(
+                            app::bundle_id(w.target.pid).as_deref(),
+                            &w.app,
+                        ) {
+                            json["systemDialog"] = json!(true);
+                        }
+                        json
+                    })
+                    .collect();
+                return reply(json!({
+                    "windows": list,
+                    "scale": scale,
+                    "displayKind": "user",
+                    "autonomyMode": crate::autonomy::mode().as_str(),
+                }));
+            }
             let (records, started, not_its) = core.read_with(cx, |c, _| {
                 c.displays
                     .get(id)
@@ -1577,9 +1910,17 @@ async fn handle_one(
                 .then(|| crate::mac::ime::user_idle().floor() as u64);
             let mut out = woken.to_json(closed);
             if let Some(reason) = ended {
+                let kind = core.read_with(cx, |c, _| {
+                    c.displays
+                        .get(id)
+                        .map(|d| d.kind)
+                        .or_else(|| c.displays.endings.get(id).map(|e| e.kind))
+                        .unwrap_or(crate::model::DisplayKind::Virtual)
+                });
                 out["endedReason"] = json!(reason.tag());
-                out["endedMessage"] =
-                    json!(agent_screen_model::ended::ended_message(id, reason, true));
+                out["endedMessage"] = json!(agent_screen_model::ended::ended_message(
+                    id, kind, reason, true
+                ));
             }
             out["helpOpen"] = json!(help_open);
             out["controlAsked"] = json!(control_asked);
@@ -1639,8 +1980,11 @@ pub(super) async fn replay(
             Box::pin(click_action(core, connection, p, cx)).await,
             refresh,
         ),
-        "type" => finish_arm(Box::pin(type_action(core, p, cx)).await, refresh),
-        "key" => finish_arm(Box::pin(key_action(core, p, cx)).await, refresh),
+        "type" => finish_arm(
+            Box::pin(type_action(core, connection, p, cx)).await,
+            refresh,
+        ),
+        "key" => finish_arm(Box::pin(key_action(core, connection, p, cx)).await, refresh),
         other => Err(ControlError::invalid(format!(
             "{other} can't wait in the queue"
         ))),
@@ -1664,7 +2008,6 @@ async fn click_action(
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
     let (id, point) = target(core, p, cx).await?;
-    outside_menu_bar(id, point)?;
     let button =
         Button::parse(p.string("button").as_deref().unwrap_or("left")).ok_or_else(|| {
             ControlError::invalid(format!(
@@ -1674,6 +2017,47 @@ async fn click_action(
         })?;
     let modifiers = modifiers(p)?;
     let count = p.int("count").unwrap_or(1);
+    let binding = display_binding(core, id, cx);
+    if binding.kind == crate::model::DisplayKind::User {
+        live_user_display_guard(core, &binding, cx)?;
+        let click = real_click::Click::new(real_click_button(button), count).ok_or_else(|| {
+            ControlError::invalid(
+                "a click on a physical display presses its button one to three times",
+            )
+        })?;
+        let target_pid = hit_user_display_at(point, cx).await?;
+        let area = cg::display_bounds(id);
+        let (x, y) = real_click::display_point(point, area);
+        let verb = match click.verb() {
+            real_click::Verb::Click => "Click",
+            real_click::Verb::DoubleClick => "Double-click",
+            real_click::Verb::TripleClick => "Triple-click",
+            real_click::Verb::RightClick => "Right-click",
+            real_click::Verb::MiddleClick => "Middle-click",
+        };
+        return Ok(Arm::Early(
+            queued_direct_input(
+                core,
+                connection,
+                &binding,
+                format!(
+                    "direct-click:{id}:{x}:{y}:{:?}:{count}:{}",
+                    click.button,
+                    modifier_bits(modifiers)
+                ),
+                format!("{verb} at ({x}, {y}) on the user's screen"),
+                target_pid,
+                crate::input_queue::DirectAction::Click {
+                    at: point,
+                    click,
+                    flags: crate::mac::input::flags(modifiers).0,
+                },
+                cx,
+            )
+            .await,
+        ));
+    }
+    outside_menu_bar(id, point)?;
     // The pop-up the agent's screenshot showed at the point, if the click
     // is aimed at one: no press goes anywhere else (#348).
     let aim = aimed_popup(p);
@@ -1864,10 +2248,48 @@ async fn drag_action(
     let id = input_display(core, p, cx).await?;
     let from = global(core, id, p.require("fromX")?, p.require("fromY")?, cx)?;
     let to = global(core, id, p.require("toX")?, p.require("toY")?, cx)?;
+    let modifiers = modifiers(p)?;
+    let binding = display_binding(core, id, cx);
+    if binding.kind == crate::model::DisplayKind::User {
+        live_user_display_guard(core, &binding, cx)?;
+        let button =
+            Button::parse(p.string("button").as_deref().unwrap_or("left")).unwrap_or(Button::Left);
+        let target_pid = hit_user_display_at(from, cx).await?;
+        // Also reject dragging onto Agent Screen's own UI at enqueue time.
+        let _ = hit_user_display_at(to, cx).await?;
+        let area = cg::display_bounds(id);
+        let (fx, fy) = real_click::display_point(from, area);
+        let (tx, ty) = real_click::display_point(to, area);
+        let button_tag = match button {
+            Button::Left => "left",
+            Button::Right => "right",
+            Button::Middle => "middle",
+        };
+        return Ok(Arm::Early(
+            queued_direct_input(
+                core,
+                connection,
+                &binding,
+                format!(
+                    "direct-drag:{id}:{fx}:{fy}:{tx}:{ty}:{button_tag}:{}",
+                    modifier_bits(modifiers)
+                ),
+                format!("Drag from ({fx}, {fy}) to ({tx}, {ty}) on the user's screen"),
+                target_pid,
+                crate::input_queue::DirectAction::Drag {
+                    from,
+                    to,
+                    button: real_click_button(button),
+                    flags: crate::mac::input::flags(modifiers).0,
+                },
+                cx,
+            )
+            .await,
+        ));
+    }
     outside_menu_bar(id, from)?;
     guard_agent_point(core, id, from, cx).await?;
     guard_agent_point(core, id, to, cx).await?;
-    let modifiers = modifiers(p)?;
     // The pop-up the agent's screenshot showed at the drag's start, if it
     // is aimed at one: no route presses anything else (#348).
     let aim = aimed_popup(p);
@@ -2140,6 +2562,7 @@ async fn mouse_button_action(
 
 async fn type_action(
     core: &Entity<Core>,
+    connection: u64,
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
@@ -2147,6 +2570,31 @@ async fn type_action(
     let text = p
         .string("text")
         .ok_or_else(|| ControlError::invalid("text is required"))?;
+    let binding = display_binding(core, id, cx);
+    if binding.kind == crate::model::DisplayKind::User {
+        live_user_display_guard(core, &binding, cx)?;
+        agent_screen_model::direct_input::reject_ime_flags(
+            p.flag("viaInputMethod"),
+            p.string("inputSource").as_deref(),
+        )
+        .map_err(ControlError::invalid)?;
+        let target_pid = direct_keyboard_target_pid(cx).await?;
+        let op = agent_screen_model::direct_input::type_operation_token(id, &text);
+        let reason = agent_screen_model::direct_input::type_reason(&text);
+        return Ok(Arm::Early(
+            queued_direct_input(
+                core,
+                connection,
+                &binding,
+                op,
+                reason,
+                target_pid,
+                crate::input_queue::DirectAction::Type { text },
+                cx,
+            )
+            .await,
+        ));
+    }
     if p.flag("viaInputMethod") {
         let keys = crate::keychord::keys_for_text(&text).map_err(|c| {
             ControlError::invalid(format!(
@@ -2215,6 +2663,7 @@ async fn type_action(
 
 async fn key_action(
     core: &Entity<Core>,
+    connection: u64,
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
@@ -2224,6 +2673,39 @@ async fn key_action(
         .ok_or_else(|| ControlError::invalid("keys is required"))?;
     let chords =
         KeyChord::parse_sequence(&keys).map_err(|e| ControlError::invalid(e.to_string()))?;
+    let binding = display_binding(core, id, cx);
+    if binding.kind == crate::model::DisplayKind::User {
+        live_user_display_guard(core, &binding, cx)?;
+        agent_screen_model::direct_input::reject_ime_flags(
+            p.flag("viaInputMethod"),
+            p.string("inputSource").as_deref(),
+        )
+        .map_err(ControlError::invalid)?;
+        let repeat = p.int("repeat").unwrap_or(1).clamp(1, 50) as usize;
+        let mut expanded = Vec::with_capacity(chords.len() * repeat);
+        for chord in &chords {
+            for _ in 0..repeat {
+                expanded.push(*chord);
+            }
+        }
+        let target_pid = direct_keyboard_target_pid(cx).await?;
+        return Ok(Arm::Early(
+            queued_direct_input(
+                core,
+                connection,
+                &binding,
+                format!("direct-key:{id}:{keys}:{repeat}"),
+                format!("Press {keys} on the user's screen"),
+                target_pid,
+                crate::input_queue::DirectAction::Key {
+                    chords: expanded,
+                    label: keys,
+                },
+                cx,
+            )
+            .await,
+        ));
+    }
     if p.flag("viaInputMethod") {
         return Ok(Arm::Early(
             through_input_method(core, id, chords, p.string("inputSource"), cx).await,
@@ -2634,9 +3116,16 @@ async fn window_state_action(
     let scope = read_scope(p)?;
     let want_image = p.0.get("image") != Some(&Value::Bool(false));
     let id = display(core, p, false, cx)?;
-    let window = window_on(id, p, cx).await?;
+    let binding = display_binding(core, id, cx);
+    let window = window_on(core, id, p, cx).await?;
     let target = window.target;
+    if binding.kind == crate::model::DisplayKind::User {
+        verify_user_display_window_read(core, &binding, target, cx).await?;
+    }
     let root = read_root(core, id, target, scope.root, cx).await?;
+    if binding.kind == crate::model::DisplayKind::User {
+        verify_user_display_window_read(core, &binding, target, cx).await?;
+    }
     let area = cg::display_bounds(id);
     let origin = (area.x, area.y);
     let scale = display_scale(core, id, cx);
@@ -2673,6 +3162,9 @@ async fn window_state_action(
     })?;
     let count = snapshot.elements.len();
     let complete = scope.root.is_none() && !snapshot.truncated && !snapshot.depth_limited;
+    if binding.kind == crate::model::DisplayKind::User {
+        verify_user_display_window_read(core, &binding, target, cx).await?;
+    }
     let tree = core.update(cx, |c, _| {
         let numbers = c.elements.entry((id, window.target.window_id)).or_default();
         numbers::relabel(
@@ -2708,8 +3200,19 @@ async fn element_action(
 ) -> Result<Arm, ControlError> {
     let scope = read_scope(p)?;
     let id = input_display(core, p, cx).await?;
-    let window = window_on(id, p, cx).await?;
-    guard_prompt_window(id, window.target, cx).await?;
+    // Bind display kind, lifetime, and session ownership BEFORE any await so
+    // detaching a User Display mid-call can never fall through to the virtual AX path.
+    let binding = display_binding(core, id, cx);
+    let window = window_on(core, id, p, cx).await?;
+    // A User Display checks macOS prompts before each action fires instead
+    // (ADR 0032); the prompt is already on the user's screen.
+    if binding.kind != crate::model::DisplayKind::User {
+        guard_prompt_window(id, window.target, cx).await?;
+    } else {
+        // Protected App policy first: nothing reads the window's tree
+        // before it allows that.
+        verify_user_display_window_read(core, &binding, window.target, cx).await?;
+    }
     // Validate the requested result root before any action occurs.
     read_root(core, id, window.target, scope.root, cx).await?;
     let index = p
@@ -2753,6 +3256,23 @@ async fn element_action(
         }
     }
     let action = p.string("action").unwrap_or_else(|| "press".into());
+    if binding.kind == crate::model::DisplayKind::User {
+        live_user_display_guard(core, &binding, cx)?;
+        return Ok(Arm::Early(
+            user_element_action(
+                core,
+                connection,
+                &binding,
+                window.target,
+                index as u64,
+                &action,
+                &element,
+                p.string("value"),
+                cx,
+            )
+            .await,
+        ));
+    }
     // A menu bar title lists its items rather than opening a menu
     // on the user's own menu bar.
     if matches!(action.as_str(), "press" | "click" | "show_menu") {
@@ -3172,12 +3692,16 @@ pub(super) fn usable(
         if let Some(reason) = d.ended
             && (!own || !matches!(method, "endDisplay" | "waitForControl"))
         {
-            return Err(ended_error(id, reason, own));
+            return Err(ended_error(id, d.kind, reason, own));
         }
         if !own {
-            return Err(ControlError::not_found(format!(
-                "display {id} belongs to another session; call create_display to get yours"
-            )));
+            return Err(ControlError::not_found(if d.is_user_display() {
+                format!(
+                    "screen {id} is attached to another session; call use_display once it is free"
+                )
+            } else {
+                format!("display {id} belongs to another session; call create_display to get yours")
+            }));
         }
         Ok(())
     })
@@ -3192,6 +3716,554 @@ fn reply(value: Value) -> Reply {
 }
 
 // MARK: Methods
+
+/// Whether `id` is an attached physical User Display (ADR 0032).
+fn is_user_display(core: &Entity<Core>, id: DisplayId, cx: &AsyncApp) -> bool {
+    core.read_with(cx, |c, _| {
+        c.displays.get(id).is_some_and(|d| d.is_user_display())
+    })
+}
+
+/// Logical point size of display `id`: live bounds for physical User Displays
+/// (which may change resolution/scaling), recorded size for virtual displays.
+fn display_size(core: &Entity<Core>, id: DisplayId, cx: &AsyncApp) -> (f64, f64) {
+    if is_user_display(core, id, cx) {
+        let bounds = cg::display_bounds(id);
+        if bounds.width > 0.0 && bounds.height > 0.0 {
+            return (bounds.width, bounds.height);
+        }
+    }
+    core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.width, d.height)))
+        .unwrap_or(DEFAULT_SIZE)
+}
+
+#[derive(Clone, Debug)]
+struct DisplayBinding {
+    id: DisplayId,
+    kind: crate::model::DisplayKind,
+    lifetime: u64,
+    session: Option<String>,
+}
+
+fn display_binding(core: &Entity<Core>, id: DisplayId, cx: &AsyncApp) -> DisplayBinding {
+    core.read_with(cx, |c, _| {
+        c.displays
+            .get(id)
+            .map(|d| DisplayBinding {
+                id,
+                kind: d.kind,
+                lifetime: d.lifetime,
+                session: d.session().map(String::from),
+            })
+            .unwrap_or(DisplayBinding {
+                id,
+                kind: crate::model::DisplayKind::Virtual,
+                lifetime: 0,
+                session: None,
+            })
+    })
+}
+
+fn live_user_display_guard(
+    core: &Entity<Core>,
+    binding: &DisplayBinding,
+    cx: &AsyncApp,
+) -> Result<(), ControlError> {
+    if !crate::autonomy::user_displays() {
+        return Err(ControlError {
+            blocked: None,
+            code: "disabled",
+            message: "Access to the user's screens was turned off. Tell the user to enable \"Allow agents on your screens\" in Agent Screen Settings, then call use_display again.".into(),
+        });
+    }
+    let still_live = core.read_with(cx, |c, _| {
+        c.displays.get(binding.id).is_some_and(|d| {
+            d.is_user_display()
+                && d.is_live()
+                && d.lifetime == binding.lifetime
+                && binding
+                    .session
+                    .as_deref()
+                    .is_none_or(|s| d.session() == Some(s))
+        })
+    });
+    if !still_live {
+        let reason = core
+            .read_with(cx, |c, _| c.displays.ended_reason(binding.id))
+            .unwrap_or(EndReason::Finished);
+        return Err(ended_error(
+            binding.id,
+            crate::model::DisplayKind::User,
+            reason,
+            true,
+        ));
+    }
+    Ok(())
+}
+
+/// Re-verify that a physical User Display attachment is still live and that
+/// Protected App policy permits reading `pid` (without requiring the window to
+/// remain on screen, so `wait_for_change` can still report `windowClosed` /
+/// `windowLeft`).
+async fn authorize_user_display_pid_read(
+    core: &Entity<Core>,
+    binding: &DisplayBinding,
+    pid: i32,
+    cx: &AsyncApp,
+) -> Result<(), ControlError> {
+    live_user_display_guard(core, binding, cx)?;
+    let protected = off(cx, move || crate::autonomy::is_protected_pid_raw(pid)).await;
+    live_user_display_guard(core, binding, cx)?;
+    if let Err(why) = agent_screen_model::direct_input::authorize_user_display_read(
+        protected,
+        crate::autonomy::unrestricted(),
+    ) {
+        return Err(ControlError {
+            blocked: None,
+            code: "blocked",
+            message: why.into(),
+        });
+    }
+    Ok(())
+}
+
+/// Re-verify that a physical User Display attachment is still live (same
+/// lifetime and owner), that `target` still sits on that display, and that
+/// Protected App policy permits reading it. Called before AND after blocking
+/// AX reads so revoked access never caches or returns freshly captured data.
+async fn verify_user_display_window_read(
+    core: &Entity<Core>,
+    binding: &DisplayBinding,
+    target: WindowTarget,
+    cx: &AsyncApp,
+) -> Result<(), ControlError> {
+    live_user_display_guard(core, binding, cx)?;
+    let id = binding.id;
+    let (on_screen, protected) = off(cx, move || {
+        let on_screen = windows::on_user_display(id)
+            .iter()
+            .any(|w| w.target == target);
+        let protected = crate::autonomy::is_protected_pid_raw(target.pid);
+        (on_screen, protected)
+    })
+    .await;
+    live_user_display_guard(core, binding, cx)?;
+    if !on_screen {
+        return Err(ControlError::not_found(
+            "the window is no longer on this User Display",
+        ));
+    }
+    if let Err(why) = agent_screen_model::direct_input::authorize_user_display_read(
+        protected,
+        crate::autonomy::unrestricted(),
+    ) {
+        return Err(ControlError {
+            blocked: None,
+            code: "blocked",
+            message: why.into(),
+        });
+    }
+    Ok(())
+}
+
+async fn hit_user_display_at(at: (f64, f64), cx: &AsyncApp) -> Result<Option<i32>, ControlError> {
+    let (hit, front_self) = off(cx, move || {
+        let me = std::process::id() as i32;
+        (
+            cg::user_display_hit_at(at),
+            app::frontmost_pid() == Some(me),
+        )
+    })
+    .await;
+    match hit {
+        Some(h) if h.is_self_ui => Err(ControlError {
+            blocked: None,
+            code: "blocked",
+            message: "cannot send direct input to Agent Screen's own window".into(),
+        }),
+        Some(h) if h.owner_known => Ok(Some(h.target.pid)),
+        Some(_) => {
+            if front_self {
+                return Err(ControlError {
+                    blocked: None,
+                    code: "blocked",
+                    message: "cannot send direct input to Agent Screen's own window".into(),
+                });
+            }
+            if !crate::autonomy::unrestricted() {
+                return Err(ControlError {
+                    blocked: None,
+                    code: "blocked",
+                    message: "cannot verify which app owns the menu bar or system area under the point while No restrictions is off".into(),
+                });
+            }
+            Ok(None)
+        }
+        None => {
+            if !crate::autonomy::unrestricted() {
+                return Err(ControlError {
+                    blocked: None,
+                    code: "blocked",
+                    message: "cannot verify which app owns the target under the point while No restrictions is off".into(),
+                });
+            }
+            Ok(None)
+        }
+    }
+}
+
+async fn direct_keyboard_target_pid(cx: &AsyncApp) -> Result<Option<i32>, ControlError> {
+    let pid = off(cx, app::frontmost_pid).await;
+    if pid == Some(std::process::id() as i32) {
+        return Err(ControlError {
+            blocked: None,
+            code: "blocked",
+            message: "cannot send direct keyboard input to Agent Screen's own window".into(),
+        });
+    }
+    Ok(pid)
+}
+
+fn physical_display_name(id: DisplayId, main_id: DisplayId) -> String {
+    MainThreadMarker::new()
+        .and_then(|mtm| app::screen_name(id, mtm))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| {
+            if id == main_id {
+                "Main Display".into()
+            } else {
+                format!("Display {id}")
+            }
+        })
+}
+
+fn collect_physical_screens(
+    core: &Entity<Core>,
+    cx: &AsyncApp,
+) -> Vec<agent_screen_model::physical_display::PhysicalScreen> {
+    let main_id = cg::main_display();
+    cg::physical_displays()
+        .into_iter()
+        .map(|id| {
+            let bounds = cg::display_bounds(id);
+            let name = physical_display_name(id, main_id);
+            let attached = core.read_with(cx, |c, _| {
+                c.displays
+                    .get(id)
+                    .is_some_and(|d| d.is_user_display() && !d.is_ended())
+            });
+            agent_screen_model::physical_display::PhysicalScreen {
+                id,
+                name,
+                is_main: id == main_id,
+                width: bounds.width,
+                height: bounds.height,
+                attached,
+            }
+        })
+        .collect()
+}
+
+fn screens_json(screens: &[agent_screen_model::physical_display::PhysicalScreen]) -> Vec<Value> {
+    screens
+        .iter()
+        .map(|s| {
+            json!({
+                "screenId": s.id,
+                "name": s.name,
+                "isMain": s.is_main,
+                "width": s.width.round() as i64,
+                "height": s.height.round() as i64,
+                "attached": s.attached,
+            })
+        })
+        .collect()
+}
+
+/// `use_display` while "Allow agents on your screens" is off.
+fn user_displays_off() -> ControlError {
+    ControlError {
+        blocked: None,
+        code: "disabled",
+        message: "Access to the user's screens is off. Tell the user to enable \"Allow agents on your screens\" in Agent Screen Settings or under Autonomy in the menu bar icon, then call use_display again.".into(),
+    }
+}
+
+async fn use_display(
+    core: &Entity<Core>,
+    connection: u64,
+    p: &Args<'_>,
+    cx: &mut AsyncApp,
+) -> Result<Value, ControlError> {
+    if !crate::autonomy::user_displays() {
+        return Err(user_displays_off());
+    }
+    let session_key = p
+        .string("sessionKey")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ControlError::invalid("sessionKey is required"))?;
+    if core.read_with(cx, |c, _| c.closed.contains(&connection)) {
+        return Err(ControlError::failed("the connection closed"));
+    }
+    core.update(cx, |c, _| {
+        c.sessions.insert(connection, session_key.clone());
+    });
+    let screens = collect_physical_screens(core, cx);
+    let selector = agent_screen_model::physical_display::Selector {
+        screen: p.string("screen"),
+        screen_id: p
+            .int("screenId")
+            .or_else(|| p.int("displayId"))
+            .map(|id| id as DisplayId),
+    };
+    let chosen = agent_screen_model::physical_display::select(&screens, &selector)
+        .map_err(|err| {
+            if err.is_invalid() {
+                ControlError::invalid(err.message())
+            } else {
+                ControlError::not_found(err.message())
+            }
+        })?
+        .clone();
+    let id = chosen.id;
+    let name = chosen.name.clone();
+    let size = (chosen.width, chosen.height);
+    let scale = shot_scale(size);
+    let title = p.string("title").unwrap_or_else(|| name.clone());
+    let owner = Owner {
+        session_key,
+        client: p.string("client").unwrap_or_else(|| "Agent".into()),
+        title,
+        connection,
+    };
+    let reused = core
+        .update(cx, |c, cx| {
+            c.attach_user_display(id, name.clone(), size, owner, cx)
+        })
+        .map_err(ControlError::failed)?;
+    let updated_screens = collect_physical_screens(core, cx);
+    let mode = crate::autonomy::mode();
+    Ok(json!({
+        "displayId": id,
+        "displayKind": "user",
+        "name": name,
+        "isMain": chosen.is_main,
+        "width": chosen.width.round() as i64,
+        "height": chosen.height.round() as i64,
+        "scale": scale,
+        "reused": reused,
+        "autonomyMode": mode.as_str(),
+        "screens": screens_json(&updated_screens),
+        "note": "Attached to the user's physical screen. Coordinates cover the full screen including the menu bar and system dialogs. All pointer, keyboard, and mutating act_on_element actions use real input through the Input Queue under Autonomy Mode (Ask prompts the user; Auto runs when hands are at rest; YOLO runs immediately; user movement, key press, or Control-Option-Command-Period stops input). Keyboard input goes to the focused window on this screen; clipboard shortcuts work normally. Input on a macOS prompt or a Protected App waits for the user's Allow on its card in every mode, and that Allow covers that one action; password fields are refused. While the user's No restrictions is on, none of these blocks apply. launch_app, place_window, set_disposition, window_access, request_control, record_display, and left_mouse_down/left_mouse_up are not supported here. Call end_display to detach without closing or moving any window.",
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn queued_direct_input(
+    core: &Entity<Core>,
+    connection: u64,
+    binding: &DisplayBinding,
+    operation: String,
+    reason: String,
+    target_pid: Option<i32>,
+    action: crate::input_queue::DirectAction,
+    cx: &mut AsyncApp,
+) -> Reply {
+    let id = binding.id;
+    let element_token = match &action {
+        crate::input_queue::DirectAction::Element { token, .. } => Some(*token),
+        _ => None,
+    };
+    let release_on_err = |token: Option<u64>| {
+        if let Some(token) = token {
+            crate::loan::release_direct_element(token);
+        }
+    };
+    if let Err(err) = live_user_display_guard(core, binding, cx) {
+        release_on_err(element_token);
+        return Err(err);
+    }
+    let area = cg::display_bounds(id);
+    let display_name = core.read_with(cx, |c, _| {
+        c.displays
+            .get(id)
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| format!("Display {id}"))
+    });
+    // A Protected App target (a drag's destination included) or a macOS
+    // prompt on screen: only the user's Allow on the card runs it.
+    let drag_to = match &action {
+        crate::input_queue::DirectAction::Drag { to, .. } => Some(*to),
+        _ => None,
+    };
+    let needs_allow = off(cx, move || {
+        let protected = |pid: Option<i32>| pid.is_some_and(crate::autonomy::is_protected_pid_raw);
+        let to_pid = drag_to
+            .and_then(cg::user_display_hit_at)
+            .filter(|h| h.owner_known)
+            .map(|h| h.target.pid);
+        let (_, prompt, _) = crate::mac::activity::live_guards();
+        agent_screen_model::direct_input::needs_user_allow(
+            protected(target_pid) || protected(to_pid),
+            prompt,
+            crate::autonomy::unrestricted(),
+        )
+    })
+    .await;
+    let owner = match core.read_with(cx, |c, _| c.input_queue.owner(id, connection)) {
+        Ok(owner) => owner,
+        Err(err) => {
+            release_on_err(element_token);
+            return Err(ControlError::invalid(err));
+        }
+    };
+    let plan = crate::input_queue::Plan::Direct(crate::input_queue::Direct {
+        area,
+        display_name,
+        target_pid,
+        action,
+        needs_allow,
+    });
+    let request = match core.update(cx, |c, cx| {
+        let result = c
+            .input_queue
+            .submit(owner.clone(), operation, reason, Some(plan));
+        for tok in c.input_queue.drain_retired_element_tokens() {
+            crate::loan::release_direct_element(tok);
+        }
+        cx.notify();
+        result
+    }) {
+        Ok(req) => req,
+        Err(err) => {
+            release_on_err(element_token);
+            return Err(ControlError::invalid(err));
+        }
+    };
+    let params = json!({ "displayId": id, "action": "wait", "requestId": request, "timeout": 60 });
+    let state = input_queue_action_as(
+        core,
+        connection,
+        &Args(params.as_object().expect("queue params")),
+        true,
+        cx,
+    )
+    .await?;
+    let r = &state["requests"][0];
+    let ran = match r["state"].as_str() {
+        Some("completed") => true,
+        Some("stopped") if r["stopReason"] != "Replaced" && r["stopReason"] != "Withdrawn" => false,
+        state_now => {
+            let next = if state_now == Some("declined") {
+                "The user declined this input on their screen. Ask the user or call request_help."
+            } else {
+                "Input on the user's physical display runs through the Input Queue once allowed (or in Auto when hands are at rest). Retry to wait again, or use input_queue to inspect or withdraw it."
+            };
+            return Err(ControlError {
+                blocked: None,
+                code: "input_pending",
+                message: format!(
+                    "Input on the user's screen waits in the Input Queue. Status: {state}. {}{next}",
+                    mode_note(&state),
+                ),
+            });
+        }
+    };
+    core.update(cx, |c, cx| {
+        c.input_queue.loan_done(&owner, request);
+        cx.notify();
+    });
+    if ran {
+        return reply(json!({
+            "route": "real_input",
+            "requestId": request,
+            "timing": r["timing"],
+        }));
+    }
+    let why = r["failure"]
+        .as_str()
+        .unwrap_or("the input stopped before finishing");
+    Err(ControlError::failed(format!(
+        "Input on the user's screen did not complete: {why}. Take a screenshot before retrying."
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn user_element_action(
+    core: &Entity<Core>,
+    connection: u64,
+    binding: &DisplayBinding,
+    window: WindowTarget,
+    element_num: u64,
+    action: &str,
+    element: &ax::Element,
+    value: Option<String>,
+    cx: &mut AsyncApp,
+) -> Reply {
+    use agent_screen_model::direct_input::{
+        ElementOpKind, classify_element_action, element_operation_token,
+    };
+
+    let id = binding.id;
+    let Some(kind) = classify_element_action(action) else {
+        return Err(ControlError::invalid(format!("unknown action {action}")));
+    };
+    // Password fields stay out while No restrictions is off, whatever the
+    // action: macOS Secure Input doesn't cover every web password field.
+    let e = ax::Sendable(element.clone());
+    let secure_field = off(cx, move || ax::is_secure_field(e.get())).await;
+    if let Err(why) = agent_screen_model::direct_input::authorize_element(
+        secure_field,
+        crate::autonomy::unrestricted(),
+    ) {
+        return Err(ControlError {
+            blocked: None,
+            code: "blocked",
+            message: why.into(),
+        });
+    }
+    let e = ax::Sendable(element.clone());
+    if kind == ElementOpKind::ReadOnly {
+        verify_user_display_window_read(core, binding, window, cx).await?;
+        let (val, sel) = off(cx, move || {
+            let e = e.get();
+            (
+                ax::string_attribute(e, "AXValue"),
+                ax::string_attribute(e, "AXSelectedText"),
+            )
+        })
+        .await;
+        verify_user_display_window_read(core, binding, window, cx).await?;
+        if val.is_none() && sel.is_none() {
+            return Err(ControlError::not_found("the element has no text to read"));
+        }
+        return reply(json!({ "text": val, "selected": sel.filter(|s| !s.is_empty()) }));
+    }
+    if matches!(action, "set_value" | "insert_text") && value.is_none() {
+        return Err(ControlError::invalid(format!(
+            "value is required for {action}"
+        )));
+    }
+    let token = crate::loan::stash_direct_element(element.clone());
+    let op = element_operation_token(id, window.window_id, action, element_num, value.as_deref());
+    queued_direct_input(
+        core,
+        connection,
+        binding,
+        op,
+        format!("Act on element ({action}) on the user's screen"),
+        Some(window.pid),
+        crate::input_queue::DirectAction::Element {
+            token,
+            window,
+            element: element_num,
+            action: action.to_string(),
+            value,
+        },
+        cx,
+    )
+    .await
+}
 
 async fn create_display(
     core: &Entity<Core>,
@@ -3668,8 +4740,7 @@ fn undecided_strays(c: &mut Core, id: DisplayId) -> Vec<Value> {
         }
         // Moved onto an Agent Display meanwhile, by a catch or a handover.
         if c.displays
-            .list
-            .iter()
+            .virtual_displays()
             .any(|a| cg::display_bounds(a.id).contains(w.bounds.mid()))
         {
             continue;
@@ -3771,7 +4842,10 @@ fn keep_catch(
 async fn strays(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) -> Vec<windows::Window> {
     let (displays, spares) = core.read_with(cx, |c, _| {
         (
-            c.displays.list.iter().map(|d| d.id).collect::<Vec<_>>(),
+            c.displays
+                .virtual_displays()
+                .map(|d| d.id)
+                .collect::<Vec<_>>(),
             c.spare_ids(),
         )
     });
@@ -4417,8 +5491,7 @@ async fn where_now(
         let transit = c.displays.transit.display;
         (
             c.displays
-                .list
-                .iter()
+                .virtual_displays()
                 .map(|d| d.id)
                 .filter(|&d| Some(d) != transit)
                 .collect(),
@@ -4636,8 +5709,7 @@ async fn held_window(
             window_id: 0,
         };
         c.displays
-            .list
-            .iter()
+            .virtual_displays()
             .filter(|d| c.displays.held_by(id, probe, Some(d.id)).is_some())
             .map(|d| d.id)
             .collect()
@@ -8727,6 +9799,13 @@ fn guard_placed(core: &Entity<Core>, target: WindowTarget, id: DisplayId, cx: &m
 /// Wait for the display to stop changing after an action, then bring back
 /// any window the action grew past the display's edges.
 async fn settle_display(core: &Entity<Core>, id: DisplayId, size: (f64, f64), cx: &mut AsyncApp) {
+    if is_user_display(core, id, cx) {
+        // Never adopt or move windows on the user's physical display.
+        cx.background_executor()
+            .timer(Duration::from_millis(120))
+            .await;
+        return;
+    }
     wait_until_still(id, size, cx).await;
     adopt_opened(core, id, cx).await;
     let moved = cx
@@ -9022,10 +10101,7 @@ static AGENT_COUNT_HOLDS: std::sync::LazyLock<
 /// Screenshot pixels per display point: below 1 on displays whose
 /// screenshot is scaled down.
 fn display_scale(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) -> f64 {
-    let size = core
-        .read_with(cx, |c, _| c.displays.get(id).map(|d| (d.width, d.height)))
-        .unwrap_or(DEFAULT_SIZE);
-    shot_scale(size)
+    shot_scale(display_size(core, id, cx))
 }
 
 /// A window's bounds, in display points, as screenshot pixels: the space
@@ -9364,8 +10440,7 @@ fn watch_cold_start(
             }
             let others: Vec<Rect> = core.read_with(cx, |c, _| {
                 c.displays
-                    .list
-                    .iter()
+                    .virtual_displays()
                     .filter(|d| d.id != id)
                     .map(|d| cg::display_bounds(d.id))
                     .collect()
@@ -10202,13 +11277,27 @@ pub(super) fn display(
     let own = |key: Option<&String>| named.is_some() && key == named.as_ref();
     core.read_with(cx, |c, _| match c.displays.get(id) {
         None => match c.displays.endings.get(id) {
-            Some(e) => Err(ended_error(id, e.reason, own(e.session_key.as_ref()))),
-            None => Err(ControlError::not_found(format!(
-                "display {id} does not exist; call create_display again"
-            ))),
+            Some(e) => Err(ended_error(
+                id,
+                e.kind,
+                e.reason,
+                own(e.session_key.as_ref()),
+            )),
+            None => {
+                if cg::physical_displays().contains(&id) {
+                    Err(ControlError::not_found(format!(
+                        "screen {id} is not attached; call use_display to attach to it"
+                    )))
+                } else {
+                    Err(ControlError::not_found(format!(
+                        "display {id} does not exist; call create_display again"
+                    )))
+                }
+            }
         },
         Some(d) if live && let Some(reason) = d.ended => Err(ended_error(
             id,
+            d.kind,
             reason,
             own(d.owner.as_ref().map(|o| &o.session_key)),
         )),
@@ -10238,6 +11327,9 @@ async fn input_display(
     cx: &mut AsyncApp,
 ) -> Result<DisplayId, ControlError> {
     let id = acting_display(core, p, cx)?;
+    if is_user_display(core, id, cx) {
+        return Ok(id);
+    }
     let session = core.read_with(cx, |c, _| {
         c.displays
             .get(id)
@@ -10559,8 +11651,7 @@ async fn adopt_opened(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) {
     }
     let agent_areas: Vec<Rect> = core.read_with(cx, |c, _| {
         c.displays
-            .list
-            .iter()
+            .virtual_displays()
             .filter(|d| !d.is_ended())
             .map(|d| cg::display_bounds(d.id))
             .collect()
@@ -10671,15 +11762,31 @@ async fn adopt_opened(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) {
 /// The error for a call on an ended display: why it ended and what to do
 /// (#326). One the user closed means they want the agent to stop. `own`:
 /// the asking session is the one the display belonged to.
-fn ended_error(id: DisplayId, reason: EndReason, own: bool) -> ControlError {
-    ControlError::ended(agent_screen_model::ended::ended_message(id, reason, own))
+fn ended_error(
+    id: DisplayId,
+    kind: crate::model::DisplayKind,
+    reason: EndReason,
+    own: bool,
+) -> ControlError {
+    ControlError::ended(agent_screen_model::ended::ended_message(
+        id, kind, reason, own,
+    ))
 }
 
 /// The error for the asking session's own display that ended during its
 /// call.
 fn ended_during(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) -> ControlError {
-    match core.read_with(cx, |c, _| c.displays.ended_reason(id)) {
-        Some(reason) => ended_error(id, reason, true),
+    let found = core.read_with(cx, |c, _| {
+        let kind = c
+            .displays
+            .get(id)
+            .map(|d| d.kind)
+            .or_else(|| c.displays.endings.get(id).map(|e| e.kind))
+            .unwrap_or(crate::model::DisplayKind::Virtual);
+        c.displays.ended_reason(id).map(|r| (kind, r))
+    });
+    match found {
+        Some((kind, reason)) => ended_error(id, kind, reason, true),
         None => ControlError::ended(format!(
             "display {id} has ended; call create_display for a new one"
         )),
@@ -10704,9 +11811,7 @@ fn global(
     y: f64,
     cx: &mut AsyncApp,
 ) -> Result<(f64, f64), ControlError> {
-    let size = core
-        .read_with(cx, |c, _| c.displays.get(id).map(|d| (d.width, d.height)))
-        .unwrap_or(DEFAULT_SIZE);
+    let size = display_size(core, id, cx);
     let scale = shot_scale(size);
     let (w, h) = ((size.0 * scale).round(), (size.1 * scale).round());
     // Half-open: x == w is the next display's first column.
@@ -10765,6 +11870,7 @@ fn show_pointer(
 }
 
 async fn window_on(
+    core: &Entity<Core>,
     id: DisplayId,
     p: &Args<'_>,
     cx: &AsyncApp,
@@ -10772,15 +11878,23 @@ async fn window_on(
     let window = p
         .int("windowId")
         .ok_or_else(|| ControlError::invalid("windowId is required"))?;
+    let user = is_user_display(core, id, cx);
     let (found, presence) = off(cx, move || {
-        let found = windows::on_display(id)
+        let list = if user {
+            windows::on_user_display(id)
+        } else {
+            windows::on_display(id)
+        };
+        let found = list
             .into_iter()
             .find(|w| w.target.window_id as i64 == window);
         // A window the display listed that shows nowhere now may still be
         // open: say why, and what to ask the user. Asked only when it isn't
         // on the display; any other window id stays a plain not_found.
         let presence = match (&found, u32::try_from(window)) {
-            (None, Ok(w)) => windows::seen_on(id, w).map(|seen| windows::presence(id, seen.target)),
+            (None, Ok(w)) if !user => {
+                windows::seen_on(id, w).map(|seen| windows::presence(id, seen.target))
+            }
             _ => None,
         };
         (found, presence)
@@ -10956,8 +12070,12 @@ async fn wait_for_change(
     {
         return wait_back(core, id, w, timeout, &mut cancel, cx).await;
     }
-    let window = window_on(id, p, cx).await?;
+    let binding = display_binding(core, id, cx);
+    let window = window_on(core, id, p, cx).await?;
     let target = window.target;
+    if binding.kind == crate::model::DisplayKind::User {
+        verify_user_display_window_read(core, &binding, target, cx).await?;
+    }
     let root = read_root(core, id, target, scope.root, cx).await?;
     let area = cg::display_bounds(id);
     let origin = (area.x, area.y);
@@ -10985,7 +12103,7 @@ async fn wait_for_change(
             let d = c.displays.get(id);
             (
                 c.closed.contains(&connection),
-                d.is_none_or(|d| d.is_ended()),
+                d.is_none_or(|d| d.is_ended() || d.lifetime != binding.lifetime),
                 c.displays.ended_reason(id),
             )
         });
@@ -10998,15 +12116,32 @@ async fn wait_for_change(
                 "closedByUser": reason == Some(EndReason::ClosedByUser),
                 "endedReason": reason.map(EndReason::tag),
                 "endedMessage": reason
-                    .map(|r| agent_screen_model::ended::ended_message(id, r, true)),
+                    .map(|r| agent_screen_model::ended::ended_message(id, binding.kind, r, true)),
                 "waitedSeconds": waited(started),
             }));
+        }
+        if binding.kind == crate::model::DisplayKind::User {
+            authorize_user_display_pid_read(core, &binding, target.pid, cx).await?;
         }
         let window_id = target.window_id;
         // Off the display and on screen elsewhere, it left. Off screen, it
         // closed, or it is still open: minimized, its app hidden, or on a
         // Space the display isn't showing. Why is asked only then.
-        let (here, elsewhere) = off(cx, move || windows::window_presence(id, window_id)).await;
+        let (here, elsewhere) = if binding.kind == crate::model::DisplayKind::User {
+            off(cx, move || {
+                let on_user = windows::on_user_display(id)
+                    .iter()
+                    .any(|w| w.target.window_id == window_id);
+                if on_user {
+                    (true, false)
+                } else {
+                    windows::window_presence(id, window_id)
+                }
+            })
+            .await
+        } else {
+            off(cx, move || windows::window_presence(id, window_id)).await
+        };
         // It went on a visit to another session: say so now; a wait on it
         // again waits until it is back.
         if !here && away_from(core, id, window_id, cx) {
@@ -11023,6 +12158,9 @@ async fn wait_for_change(
             };
             // Back on the display meanwhile: go on waiting.
             if let Some(outcome) = presence.outcome() {
+                if binding.kind == crate::model::DisplayKind::User {
+                    authorize_user_display_pid_read(core, &binding, target.pid, cx).await?;
+                }
                 return Ok(json!({
                     "outcome": outcome,
                     "waitedSeconds": waited(started),
@@ -11051,6 +12189,9 @@ async fn wait_for_change(
         let read_time = read_started.elapsed();
         match snapshot {
             Ok(snapshot) => {
+                if binding.kind == crate::model::DisplayKind::User {
+                    verify_user_display_window_read(core, &binding, target, cx).await?;
+                }
                 count = Some(snapshot.elements.len());
                 depth_limited |= snapshot.depth_limited;
                 let truncated = snapshot.truncated;
@@ -11083,6 +12224,9 @@ async fn wait_for_change(
                 }
             }
             Err(ax::SnapshotError::RootUnavailable) => {
+                if binding.kind == crate::model::DisplayKind::User {
+                    authorize_user_display_pid_read(core, &binding, target.pid, cx).await?;
+                }
                 return Ok(json!({ "outcome": "rootGone", "waitedSeconds": waited(started) }));
             }
             // Busy or not answering: try again at the next read.
@@ -11099,6 +12243,9 @@ async fn wait_for_change(
             _ = cancel => return Err(cancelled()),
         }
     };
+    if binding.kind == crate::model::DisplayKind::User {
+        authorize_user_display_pid_read(core, &binding, target.pid, cx).await?;
+    }
     Ok(json!({
         "outcome": outcome,
         "changes": watch.changes(),
