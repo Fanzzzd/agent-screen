@@ -1938,6 +1938,13 @@ async fn handle_one(
             }
             Ok(out)
         }
+        "listPhones" => super::phone::list_phones(&core, cx).await,
+        "connectPhone" => super::phone::connect_phone(&core, connection, &p, cx).await,
+        "disconnectPhone" => super::phone::disconnect_phone(&core, connection, &p, cx).await,
+        "phoneAction" => super::phone::phone_action(&core, connection, &p, cx).await,
+        "phoneUiTree" => super::phone::phone_ui_tree(&core, connection, &p, cx).await,
+        "phoneActOnElement" => super::phone::phone_act_on_element(&core, connection, &p, cx).await,
+        "phoneControl" => super::phone::phone_control(&core, connection, &p, cx).await,
         other => match super::debug::handle(&core, connection, other, &p, cx).await {
             Some(result) => result,
             None => Err(ControlError::invalid(format!("unknown method {other}"))),
@@ -3600,6 +3607,13 @@ fn needs_permissions(method: &str) -> bool {
             | "fileReport"
             | "inputQueue"
             | "cancelWaitForChange"
+            | "listPhones"
+            | "connectPhone"
+            | "disconnectPhone"
+            | "phoneAction"
+            | "phoneUiTree"
+            | "phoneActOnElement"
+            | "phoneControl"
             // The way out of a permission macOS won't turn on.
             | "resetPermissions"
     ) && !method.starts_with("debug")

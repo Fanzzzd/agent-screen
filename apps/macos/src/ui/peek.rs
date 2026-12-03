@@ -8,6 +8,8 @@ use super::theme::{self, Theme};
 use crate::core::Core;
 use crate::i18n::t;
 use crate::model::{DisplayId, Rect, WindowTarget};
+use crate::phone::stream::{PhoneFrame, PhoneStreams};
+use agent_screen_model::phone::{PhoneId, PhoneSession};
 use gpui::{
     AnimationExt, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ObjectFit, ParentElement, Render, Role, SharedString, StatefulInteractiveElement,
@@ -62,9 +64,12 @@ pub struct Peek {
     shell: WeakEntity<Shell>,
     core: Entity<Core>,
     streams: Entity<Streams>,
+    phone_streams: Entity<PhoneStreams>,
     pub shown: bool,
     /// The display open in the Viewer, ringed.
     pub active: Option<DisplayId>,
+    /// The connected phone open in the Viewer, ringed.
+    pub active_phone: Option<PhoneId>,
     /// Windows on each display, refreshed by the shell.
     pub counts: HashMap<DisplayId, usize>,
     /// Tile width: TILE_WIDTH unless that many tiles would not fit.
@@ -125,6 +130,7 @@ impl Peek {
         shell: WeakEntity<Shell>,
         core: Entity<Core>,
         streams: Entity<Streams>,
+        phone_streams: Entity<PhoneStreams>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -138,12 +144,20 @@ impl Peek {
             }
         })
         .detach();
+        cx.subscribe(&phone_streams, |peek: &mut Peek, _, _: &PhoneFrame, cx| {
+            if peek.shown {
+                cx.notify();
+            }
+        })
+        .detach();
         Peek {
             shell,
             core,
             streams,
+            phone_streams,
             shown: false,
             active: None,
+            active_phone: None,
             counts: HashMap::new(),
             tile: TILE_WIDTH,
             focus: cx.focus_handle(),
@@ -170,19 +184,41 @@ impl Peek {
             return;
         }
         let ids = ordered(self.core.read(cx));
-        let count = ids.len() + 1;
+        let phone_ids: Vec<PhoneId> = self
+            .core
+            .read(cx)
+            .phones
+            .ordered()
+            .into_iter()
+            .map(|p| p.info.id.clone())
+            .collect();
+        let displays_and_phones = ids.len() + phone_ids.len();
+        let count = displays_and_phones + 1;
         // A display may have gone since the arrows moved.
         let current = self
             .focused
             .filter(|&i| i < count)
-            .or_else(|| self.active.and_then(|a| ids.iter().position(|&id| id == a)));
+            .or_else(|| self.active.and_then(|a| ids.iter().position(|&id| id == a)))
+            .or_else(|| {
+                self.active_phone.as_ref().and_then(|ap| {
+                    phone_ids
+                        .iter()
+                        .position(|id| id == ap)
+                        .map(|i| ids.len() + i)
+                })
+            });
         let keys = &event.keystroke;
         let shell = self.shell.clone();
-        let open = move |index: usize, cx: &mut Context<Self>| match ids.get(index) {
-            Some(&id) => tell(&shell, cx, move |shell, cx| shell.select(id, cx)),
-            None => tell(&shell, cx, |shell, cx| shell.create_display(cx)),
+        let open = move |index: usize, cx: &mut Context<Self>| {
+            if let Some(&id) = ids.get(index) {
+                tell(&shell, cx, move |shell, cx| shell.select(id, cx));
+            } else if let Some(pid) = phone_ids.get(index.saturating_sub(ids.len())).cloned() {
+                tell(&shell, cx, move |shell, cx| shell.select_phone(pid, cx));
+            } else {
+                tell(&shell, cx, |shell, cx| shell.create_display(cx));
+            }
         };
-        let displays = count - 1;
+        let displays = displays_and_phones;
         match keys.key.as_str() {
             "left" => self.focused = Some(current.map_or(0, |i| (i + count - 1) % count)),
             "right" => self.focused = Some(current.map_or(0, |i| (i + 1) % count)),
@@ -404,9 +440,27 @@ impl Render for Peek {
             tiles
                 .push(grow(("pending", index as u32), self.tile, true, waiting).into_any_element());
         }
-        let narrow = !ids.is_empty() || self.pending > 0;
+        let phones = core.phones.ordered();
+        let phone_streams = self.phone_streams.read(cx);
+        for (pidx, phone) in phones.iter().enumerate() {
+            let focus_index = ids.len() + pidx;
+            let frame = phone_streams.frame(&phone.info.id);
+            tiles.push(
+                phone_tile(
+                    phone,
+                    frame,
+                    self.active_phone.as_deref() == Some(phone.info.id.as_str()),
+                    self.focused == Some(focus_index),
+                    self.tile,
+                    &theme,
+                    &self.shell,
+                )
+                .into_any_element(),
+            );
+        }
+        let narrow = !ids.is_empty() || !phones.is_empty() || self.pending > 0;
         let shell = self.shell.clone();
-        let add_focused = self.focused == Some(ids.len());
+        let add_focused = self.focused == Some(ids.len() + phones.len());
         let [top, left, bottom, right] = MARGIN.map(|m| m as f32);
         let card = div()
             .id("card")
@@ -758,6 +812,187 @@ fn tile(
                         .flex()
                         .justify_center()
                         .child(status_line),
+                ),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn phone_tile(
+    phone: &PhoneSession,
+    frame: Option<core_video::pixel_buffer::CVPixelBuffer>,
+    active: bool,
+    focused: bool,
+    width: f32,
+    theme: &Theme,
+    shell: &WeakEntity<Shell>,
+) -> impl IntoElement {
+    let phone_id = phone.info.id.clone();
+    let group = format!("phone-tile-{phone_id}");
+    let label = phone.label();
+    let platform = t(
+        phone.info.platform.display_name_en(),
+        phone.info.platform.display_name_zh(),
+    );
+    let (status_text, status_color) = if phone.takeover {
+        (
+            t("You're in control", "你正在操作").to_string(),
+            theme.accent,
+        )
+    } else if phone.help_reason.is_some() {
+        (t("Needs help", "需要帮助").to_string(), theme.orange)
+    } else if phone.owner.is_some() {
+        (
+            tf!(
+                "{} active",
+                "{} 使用中",
+                super::shell::shown_client(phone.agent_name())
+            ),
+            theme.accent,
+        )
+    } else if phone.info.available {
+        (
+            tf!("{platform} · Ready", "{platform} · 已连接"),
+            theme.secondary,
+        )
+    } else {
+        (t("Setup needed", "需要配置").to_string(), theme.orange)
+    };
+    let tooltip_text = match &phone.info.status_note {
+        Some(note) if !phone.info.available => format!("{label}\n{platform}\n{note}"),
+        _ => format!("{label}\n{status_text}"),
+    };
+    // Like a portrait display's tile: the phone takes its own shape at the
+    // thumbnail's full height, centered, with the corners of its glass and
+    // a ring that follows them.
+    let size = phone.info.logical_size();
+    let thumb = thumb_height(width);
+    let fit = (width / size.0 as f32).min(thumb / size.1 as f32);
+    let fit = (size.0 as f32 * fit, size.1 as f32 * fit);
+    let ratio = theme::phone_screen_ratio(phone.info.platform);
+    let radius = theme::phone_screen_radius(
+        ratio,
+        gpui::Bounds::new(
+            gpui::point(px(0.), px(0.)),
+            gpui::size(px(fit.0), px(fit.1)),
+        ),
+    );
+    let picture = match frame {
+        Some(frame) => div()
+            .size_full()
+            .child(surface(frame).object_fit(ObjectFit::Contain).size_full())
+            .child(theme::round_corners(radius, theme.card))
+            .into_any_element(),
+        None => div()
+            .size_full()
+            .bg(theme.screen_empty)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                svg()
+                    .path("icons/phone.svg")
+                    .size(px(16.))
+                    .text_color(gpui::white().opacity(0.7)),
+            )
+            .into_any_element(),
+    };
+    let ring = if active {
+        theme.accent
+    } else if focused {
+        theme.accent.opacity(0.6)
+    } else {
+        gpui::transparent_black()
+    };
+    let ringed = active || focused;
+    let dot_color: gpui::Hsla = if phone.takeover || phone.owner.is_some() {
+        theme.accent
+    } else if phone.help_reason.is_some() || !phone.info.available {
+        theme.orange
+    } else {
+        gpui::rgb(0x30d158).into()
+    };
+    let select = shell.clone();
+    let select_id = phone_id.clone();
+    div()
+        .id(gpui::ElementId::Name(format!("phone-{phone_id}").into()))
+        .group(group.clone())
+        .role(Role::Button)
+        .aria_label(tf!("{label}, {status_text}", "{label}，{status_text}"))
+        .tooltip(move |_, cx| super::shell::hint(tooltip_text.clone(), cx))
+        .tooltip_show_delay(super::shell::TILE_HINT_DELAY)
+        .w(px(width))
+        .flex()
+        .flex_col()
+        .active(|s| s.opacity(0.7))
+        .on_click(move |_, _, cx| {
+            let pid = select_id.clone();
+            tell(&select, cx, move |shell, cx| shell.select_phone(pid, cx));
+        })
+        .child(
+            div()
+                .w_full()
+                .h(px(thumb))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .relative()
+                        .w(px(fit.0))
+                        .h(px(fit.1))
+                        .rounded(px(radius))
+                        .overflow_hidden()
+                        .child(picture)
+                        // Open in the Viewer, reached with the arrow keys, or
+                        // hovered: a ring, as on a display's tile.
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(px(radius))
+                                .border(px(if ringed { 2. } else { 0. }))
+                                .border_color(ring)
+                                .when(!ringed, |ring| {
+                                    ring.group_hover(group.clone(), |s| {
+                                        s.border(px(1.5)).border_color(theme.label.opacity(0.55))
+                                    })
+                                }),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .h(px(LABEL_HEIGHT))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .items_center()
+                .gap(px(1.))
+                .child(
+                    div()
+                        .max_w_full()
+                        .truncate()
+                        .text_size(px(11.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.secondary)
+                        .group_hover(group, |s| s.text_color(theme.label))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .max_w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(div().flex_none().size(px(5.5)).rounded_full().bg(dot_color))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(10.5))
+                                .text_color(status_color)
+                                .child(status_text),
+                        ),
                 ),
         )
 }

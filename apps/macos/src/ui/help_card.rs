@@ -74,6 +74,8 @@ pub struct HelpCard {
     pub(super) streams: Entity<Streams>,
     /// The display whose Help Request the card shows.
     pub display: Option<DisplayId>,
+    /// The pending connected-phone access request the card shows, if any.
+    pub phone_request: Option<u64>,
     pub input_queue: bool,
     /// The reply field, while the user types an answer.
     reply: Option<Reply>,
@@ -109,6 +111,7 @@ impl HelpCard {
             core,
             streams,
             display: None,
+            phone_request: None,
             input_queue: false,
             reply: None,
         }
@@ -241,6 +244,11 @@ impl HelpCard {
     /// Whether this card currently displays an unanswered user approval (#206).
     pub fn is_highlighted(&self, cx: &Context<Self>) -> bool {
         let core = self.core.read(cx);
+        if self.phone_request.is_some() {
+            return self
+                .phone_request
+                .is_some_and(|id| core.phones.requests.iter().any(|r| r.id == id));
+        }
         if self.input_queue {
             matches!(queue_view(core, self.display).phase, Phase::Asking { .. })
         } else {
@@ -295,6 +303,74 @@ impl Render for HelpCard {
         }
         if self.input_queue {
             return self.render_queue(&theme, cx);
+        }
+        if let Some(req_id) = self.phone_request {
+            let core = self.core.read(cx);
+            let Some(req) = core.phones.requests.iter().find(|r| r.id == req_id) else {
+                return div().into_any_element();
+            };
+            let agent = super::shell::shown_client(&req.owner.client);
+            let phone_name = req.phone_name.clone();
+            let platform_label = t(
+                req.platform.display_name_en(),
+                req.platform.display_name_zh(),
+            );
+            let title = tf!(
+                "{agent} asks to control {phone_name}",
+                "{agent} 想要操控 {phone_name}"
+            );
+            let mut body = if let Some(holder) = &req.held_by {
+                tf!(
+                    "{holder} is currently using this phone. Allow hands control to {agent}.",
+                    "{holder} 正在使用这台手机。允许后会把控制权交给 {agent}。"
+                )
+            } else if let Some(reason) = &req.reason {
+                reason.clone()
+            } else {
+                t(
+                    "Allow lets it see and operate this phone screen. You can take over anytime in the Viewer.",
+                    "允许后它可查看并操控手机画面。随时可在 Viewer 中接手操作。",
+                )
+                .to_string()
+            };
+            if req.kept_note {
+                body = format!("{body} {}", t("You kept this phone.", "你保留了这台手机。"));
+            }
+            let (allow_shell, decline_shell) = (self.shell.clone(), self.shell.clone());
+            return card(title, body, Badge::Approval, &theme)
+                .child(
+                    div()
+                        .h(px(LABEL))
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(theme.secondary)
+                        .child(format!("{platform_label} · {phone_name}")),
+                )
+                .child(
+                    div()
+                        .h(px(BUTTONS))
+                        .flex()
+                        .gap(px(8.))
+                        .child(
+                            card_button("phone-allow", t("Allow", "允许"), Tone::Orange, &theme)
+                                .flex_1()
+                                .on_click(move |_, _, cx| {
+                                    tell(&allow_shell, cx, move |shell, cx| {
+                                        shell.answer_phone_access(req_id, true, cx);
+                                    })
+                                }),
+                        )
+                        .child(
+                            card_button("phone-decline", t("Decline", "拒绝"), Tone::Plain, &theme)
+                                .px(px(16.))
+                                .on_click(move |_, _, cx| {
+                                    tell(&decline_shell, cx, move |shell, cx| {
+                                        shell.answer_phone_access(req_id, false, cx);
+                                    })
+                                }),
+                        ),
+                )
+                .into_any_element();
         }
         let reply = self
             .reply

@@ -11,24 +11,53 @@ use crate::dismissal::Item;
 use crate::i18n::t;
 use crate::mac::viewer_input;
 use crate::model::{DisplayId, Fate};
+use crate::phone::stream::{PhoneFrame, PhoneStreams};
+use crate::phone::{DirectInput, window_input::ScrollPhase};
+use agent_screen_model::phone::{
+    PhoneId, PhoneKey, PhonePlatform, ScrollDirection, classify_gesture, map_viewer_point,
+};
 use gpui::{
     Animation, AnimationExt, App, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler,
-    FocusHandle, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit,
-    ParentElement, Pixels, Render, Role, SharedString, StatefulInteractiveElement, Styled,
-    UTF16Selection, WeakEntity, Window, canvas, div, point, prelude::FluentBuilder, px, size,
-    surface, svg,
+    FocusHandle, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Render, Role, ScrollDelta,
+    ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, TouchPhase, UTF16Selection,
+    WeakEntity, Window, canvas, div, point, prelude::FluentBuilder, px, rgb, size, surface, svg,
 };
 use std::cell::Cell;
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::Instant;
 
 pub const HEADER: f32 = 52.;
+/// The phone card's geometry. One inset on every side of the screen and
+/// around the header's and dock's 28-pt controls, so each control that
+/// sits in a card corner is concentric with it: 14 + 10 = 24.
+const PHONE_RADIUS: f32 = 24.;
+const PHONE_INSET: f32 = 10.;
+const PHONE_CONTROL: f32 = 28.;
+const PHONE_HEADER: f32 = PHONE_CONTROL + PHONE_INSET * 2.;
+const PHONE_DOCK: f32 = PHONE_CONTROL + PHONE_INSET * 2.;
+/// The phone's side keys stand off the card's left and right edges into a
+/// clear gutter this wide, so the window is the card plus a gutter each side.
+const PHONE_KEY_GUTTER: f32 = 6.;
+/// How far a side key stands off the card at rest, hovered and pressed in.
+const PHONE_KEY_DEPTH: f32 = 3.;
+const PHONE_KEY_DEPTH_HOVER: f32 = 4.;
+const PHONE_KEY_DEPTH_PRESSED: f32 = 1.5;
+/// A side key takes clicks this far into the card too, short of the
+/// screen, which starts `PHONE_INSET` + 1 in.
+const PHONE_KEY_REACH: f32 = 4.;
+// A side key at its widest stays in the gutter, and its reach into the card
+// stops short of the screen.
+const _: () = assert!(PHONE_KEY_DEPTH_HOVER <= PHONE_KEY_GUTTER);
+const _: () = assert!(PHONE_KEY_REACH < PHONE_INSET + 1.);
 pub const INSET: f32 = 8.;
 pub const RADIUS: f32 = 22.;
 /// The header's buttons need this much at their longest: "Let {agent}
 /// Continue" at its 220-pt cap beside Give | Take Back and the two icons.
 /// A narrower display shows letterboxed in a Viewer this wide.
 const MIN_WIDTH: f64 = 640.;
+const PHONE_MIN_WIDTH: f64 = 310.;
 const SCREEN_RADIUS: f32 = 13.;
 /// The header fades in after the card lands.
 const HEADER_IN: std::time::Duration = std::time::Duration::from_millis(120);
@@ -72,6 +101,8 @@ pub fn title_at(x: f64) -> Option<(usize, [f64; 4])> {
     })
 }
 
+type PhoneRect = Rc<Cell<Option<(f32, f32, f32, f32)>>>;
+
 pub struct Viewer {
     /// The menu bar of the display's front app, drawn over the strip where
     /// macOS shows the user's own app.
@@ -79,7 +110,15 @@ pub struct Viewer {
     shell: WeakEntity<Shell>,
     core: Entity<Core>,
     streams: Entity<Streams>,
+    phone_streams: Entity<PhoneStreams>,
     pub display: Option<DisplayId>,
+    /// Connected phone open in the Viewer (mutually exclusive with `display`).
+    pub phone: Option<PhoneId>,
+    phone_focus: FocusHandle,
+    phone_press: Option<(Instant, (f32, f32))>,
+    phone_dragging: bool,
+    phone_last_scroll: Option<Instant>,
+    phone_rect: PhoneRect,
     /// Windows on the display, refreshed by the shell.
     pub count: usize,
     pub sheet: Option<Sheet>,
@@ -113,6 +152,7 @@ impl Viewer {
         shell: WeakEntity<Shell>,
         core: Entity<Core>,
         streams: Entity<Streams>,
+        phone_streams: Entity<PhoneStreams>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -140,11 +180,27 @@ impl Viewer {
             }
         })
         .detach();
+        cx.subscribe(
+            &phone_streams,
+            |viewer: &mut Viewer, _, frame: &PhoneFrame, cx| {
+                if viewer.phone.as_deref() == Some(frame.0.as_str()) {
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         Viewer {
             shell,
             core,
             streams,
+            phone_streams,
             display: None,
+            phone: None,
+            phone_focus: cx.focus_handle(),
+            phone_press: None,
+            phone_dragging: false,
+            phone_last_scroll: None,
+            phone_rect: Rc::new(Cell::new(None)),
             menu_bar: None,
             count: 0,
             sheet: None,
@@ -181,11 +237,39 @@ impl Viewer {
         }
         (width.max(MIN_WIDTH).round(), height.round())
     }
+
+    /// Card size for a connected phone: the screen, inset `PHONE_INSET` on
+    /// each side, keeps the phone's aspect ratio exactly, so the picture
+    /// fills its area with no letterboxing. The size is the window's: the
+    /// card plus the side keys' clear gutter on the left and right.
+    pub fn phone_card_size(phone: (f64, f64), visible: (f64, f64)) -> (f64, f64) {
+        // The card's 1-pt border on each side, then the header and dock.
+        let border = 2.0;
+        let gutter = PHONE_KEY_GUTTER as f64 * 2.0;
+        let chrome_h = (PHONE_HEADER + PHONE_DOCK) as f64 + border;
+        let chrome_w = PHONE_INSET as f64 * 2.0 + border + gutter;
+        let aspect = (phone.0 / phone.1.max(1.0)).clamp(0.38, 2.5);
+        let mut height = (visible.1 * 0.86).min(900.0);
+        let mut width = (height - chrome_h).max(200.0) * aspect + chrome_w;
+        let max_width = (visible.0 * 0.62).min(1100.0);
+        if width > max_width {
+            width = max_width;
+            height = (width - chrome_w) / aspect + chrome_h;
+        }
+        if width < PHONE_MIN_WIDTH + gutter {
+            // The header's buttons need the room; the screen letterboxes.
+            width = PHONE_MIN_WIDTH + gutter;
+        }
+        (width.round(), height.max(500.0).round())
+    }
 }
 
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::theme(window);
+        if let Some(phone_id) = self.phone.clone() {
+            return self.render_phone(&phone_id, &theme, window, cx);
+        }
         let Some(id) = self.display else {
             return div().size_full().into_any_element();
         };
@@ -414,6 +498,104 @@ fn access_view(
 /// The steps of the Help Request the user is answering, numbered, between
 /// the header and the display. Not over the display: clicks there are the
 /// user's input to it.
+/// One of a phone's side keys: a machined nub in the card's own fill and
+/// edge, standing `PHONE_KEY_DEPTH` off the card. It reaches out a point
+/// under the pointer and sinks in while pressed. A key the phone's
+/// connection can't press stays in place, quieter, and its tooltip says why.
+/// `span` is the key's top and length as fractions of the rail beside the
+/// screen.
+#[allow(clippy::too_many_arguments)]
+fn side_key(
+    key: PhoneKey,
+    (top, len): (f32, f32),
+    right: bool,
+    available: bool,
+    platform: PhonePlatform,
+    phone: PhoneId,
+    shell: WeakEntity<Shell>,
+    theme: &Theme,
+) -> impl IntoElement {
+    let (id, group, name) = match key {
+        PhoneKey::Mute => ("phone-key-mute", "phone-key-mute-g", t("Mute", "静音")),
+        PhoneKey::VolumeUp => (
+            "phone-key-volume-up",
+            "phone-key-volume-up-g",
+            t("Volume Up", "调高音量"),
+        ),
+        PhoneKey::VolumeDown => (
+            "phone-key-volume-down",
+            "phone-key-volume-down-g",
+            t("Volume Down", "调低音量"),
+        ),
+        _ => (
+            "phone-key-power",
+            "phone-key-power-g",
+            t("Power / Lock", "电源 / 锁屏"),
+        ),
+    };
+    let supported = key.supported_on(platform);
+    let tip: SharedString = if supported {
+        name.into()
+    } else {
+        let why = match platform {
+            PhonePlatform::IphoneMirroring => t("by iPhone Mirroring", "iPhone 镜像"),
+            PhonePlatform::IosUsb => t("over USB WDA", "USB WDA "),
+            PhonePlatform::IosSimulator => t("in Simulator", "模拟器"),
+            PhonePlatform::Android => t("on this phone", "此手机"),
+        };
+        tf!("{name} (not supported {why})", "{name}（{why}暂不支持）").into()
+    };
+    let live = available && supported;
+
+    let nub = div()
+        .id(id)
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .w(px(PHONE_KEY_DEPTH))
+        .bg(theme.card)
+        .border_color(theme.card_border)
+        .border_t_1()
+        .border_b_1()
+        .map(|d| {
+            // Flush with the card's outer edge, open toward it.
+            if right {
+                d.left(px(PHONE_KEY_REACH)).border_r_1().rounded_r(px(1.5))
+            } else {
+                d.right(px(PHONE_KEY_REACH)).border_l_1().rounded_l(px(1.5))
+            }
+        })
+        .when(!live, |d| d.opacity(0.5))
+        .when(live, |d| {
+            d.group_hover(group, |s| {
+                s.w(px(PHONE_KEY_DEPTH_HOVER))
+                    .border_color(theme.secondary.opacity(0.55))
+            })
+            .group_active(group, |s| s.w(px(PHONE_KEY_DEPTH_PRESSED)))
+        });
+
+    div()
+        .id(group)
+        .group(group)
+        .role(Role::Button)
+        .aria_label(name)
+        .tooltip(move |_, cx| super::shell::hint(tip.clone(), cx))
+        .tooltip_show_delay(super::shell::HINT_DELAY)
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(gpui::relative(top))
+        .h(gpui::relative(len))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .when(live, |d| {
+            d.on_click(move |_, _, cx| {
+                let phone = phone.clone();
+                tell(&shell, cx, move |shell, cx| shell.phone_key(phone, key, cx));
+            })
+        })
+        .child(nub)
+}
+
 fn steps_view(steps: &[String], theme: &Theme) -> gpui::Div {
     div()
         .flex_none()
@@ -1030,6 +1212,762 @@ impl Viewer {
             })
     }
 
+    fn render_phone(
+        &mut self,
+        phone_id: &str,
+        theme: &Theme,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let core = self.core.read(cx);
+        let Some(phone) = core.phones.get(phone_id).cloned() else {
+            return div().size_full().into_any_element();
+        };
+        let label = phone.label();
+        let agent = super::shell::shown_client(phone.agent_name());
+        let platform_label = t(
+            phone.info.platform.display_name_en(),
+            phone.info.platform.display_name_zh(),
+        );
+        let size = phone.info.logical_size();
+        let screen_size = phone.info.screen_size;
+        let frame = self.phone_streams.read(cx).frame(phone_id);
+        let steps = if phone.takeover {
+            phone.help_steps.clone()
+        } else {
+            Vec::new()
+        };
+        let is_live = phone.owner.is_some();
+        let in_takeover = phone.takeover;
+        let is_direct = matches!(
+            phone.info.platform,
+            PhonePlatform::IphoneMirroring | PhonePlatform::IosSimulator
+        );
+
+        let (status_text, status_color, dot_color): (String, Hsla, Hsla) =
+            if let Some(reason) = &phone.help_reason {
+                (reason.clone(), theme.orange, theme.orange)
+            } else if in_takeover {
+                (
+                    t("You're in control", "你正在操控").to_string(),
+                    theme.accent,
+                    theme.accent,
+                )
+            } else if is_live {
+                (
+                    tf!("{agent} is operating", "{agent} 正在操控"),
+                    theme.secondary,
+                    theme.accent,
+                )
+            } else if phone.info.available {
+                (
+                    tf!("{platform_label} · Live", "{platform_label} · 已连接"),
+                    theme.secondary,
+                    rgb(0x30d158).into(),
+                )
+            } else {
+                (
+                    phone
+                        .info
+                        .status_note
+                        .clone()
+                        .unwrap_or_else(|| t("Setup needed", "需要配置").to_string()),
+                    theme.orange,
+                    theme.orange,
+                )
+            };
+
+        let pid_primary = phone.info.id.clone();
+        let pid_disconnect = phone.info.id.clone();
+        let shell_primary = self.shell.clone();
+        let shell_disconnect = self.shell.clone();
+        let shell_close = self.shell.clone();
+
+        // A compact title bar: the name and status on the left, controls on
+        // the right, the last one concentric with the card's top corner.
+        let mut header_row = div()
+            .id("phone-header")
+            .flex_none()
+            .h(px(PHONE_HEADER))
+            .pl(px(16.))
+            .pr(px(PHONE_INSET))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            // Dragging the header moves the panel, as on a display's Viewer.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .mr(px(4.))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().flex_none().size(px(6.)).rounded_full().bg(dot_color))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(13.))
+                                    .line_height(px(16.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.label)
+                                    .truncate()
+                                    .child(label.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .pl(px(12.))
+                            .truncate()
+                            .text_size(px(11.))
+                            .line_height(px(14.))
+                            .text_color(status_color)
+                            .child(status_text),
+                    ),
+            );
+
+        if is_live {
+            let (title, icon, prominent) = if in_takeover {
+                (
+                    tf!("Continue {agent}", "交还 {agent}"),
+                    Some("icons/play.svg"),
+                    Some(theme.accent),
+                )
+            } else {
+                (
+                    t("Take Over", "接手").to_string(),
+                    Some("icons/hand.svg"),
+                    None,
+                )
+            };
+            header_row = header_row.child(button(
+                "phone-primary",
+                title,
+                icon,
+                prominent,
+                theme,
+                move |cx| {
+                    let pid = pid_primary.clone();
+                    tell(&shell_primary, cx, move |shell, cx| {
+                        if in_takeover {
+                            shell.phone_hand_back(pid, cx);
+                        } else {
+                            shell.phone_take_over(pid, cx);
+                        }
+                    });
+                },
+            ));
+            header_row = header_row.child(icon_button(
+                "phone-disconnect",
+                "icons/close.svg",
+                t("Disconnect Agent", "断开 agent 控制"),
+                theme,
+                move |cx| {
+                    let pid = pid_disconnect.clone();
+                    tell(&shell_disconnect, cx, move |shell, cx| {
+                        shell.phone_disconnect(pid, cx);
+                    });
+                },
+            ));
+        }
+        header_row = header_row.child(icon_button(
+            "phone-collapse",
+            "icons/chevron-up.svg",
+            t("Collapse to Menu Bar", "收起到菜单栏"),
+            theme,
+            move |cx| tell(&shell_close, cx, |shell, cx| shell.close_viewer(crate::ui::shell::By::User, cx)),
+        ));
+
+        let ratio = theme::phone_screen_ratio(phone.info.platform);
+        let has_frame = frame.is_some();
+        let picture =
+            match frame {
+                Some(frame) => surface(frame)
+                    .object_fit(ObjectFit::Contain)
+                    .size_full()
+                    .into_any_element(),
+                None => div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.))
+                    .px(px(24.))
+                    .child(
+                        svg()
+                            .path("icons/phone.svg")
+                            .size(px(26.))
+                            .text_color(theme.secondary),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme.secondary)
+                            .text_center()
+                            .child(if phone.info.available {
+                                t("Connecting to phone…", "正在连接手机画面…").to_string()
+                            } else {
+                                phone.info.status_note.clone().unwrap_or_else(|| {
+                                    t("Phone not ready", "手机未就绪").to_string()
+                                })
+                            }),
+                    )
+                    .into_any_element(),
+            };
+
+        // Before a frame arrives, a faint well in the phone's own shape
+        // holds the place of the picture.
+        let well_color = theme.control;
+        let well = canvas(
+            |_, _, _| {},
+            move |bounds, _, window: &mut Window, _| {
+                let c = content_rect(bounds, size);
+                let r = theme::phone_screen_radius(ratio, c);
+                window.paint_quad(gpui::fill(c, well_color).corner_radii(px(r)));
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        // Measures where the picture sits for input, rounds its corners in
+        // the card's color (a surface only clips to rectangles), and draws
+        // the agent's last touch. All on the fitted picture, not the box,
+        // so a window a point off the phone's aspect leaks no corner.
+        let pointer = (!in_takeover && is_live).then_some(phone.pointer).flatten();
+        let phone_rect_measure = self.phone_rect.clone();
+        let (card, accent) = (theme.card, theme.accent);
+        let overlay = canvas(
+            |_, _, _| {},
+            move |bounds, _, window: &mut Window, _| {
+                let c = content_rect(bounds, size);
+                phone_rect_measure.set(Some((
+                    f32::from(c.origin.x),
+                    f32::from(c.origin.y),
+                    f32::from(c.size.width),
+                    f32::from(c.size.height),
+                )));
+                if has_frame {
+                    theme::paint_corners(window, c, theme::phone_screen_radius(ratio, c), card);
+                }
+                if let Some(pt) = pointer {
+                    let x = f32::from(c.origin.x)
+                        + (pt.x as f32 / screen_size.0.max(1) as f32) * f32::from(c.size.width);
+                    let y = f32::from(c.origin.y)
+                        + (pt.y as f32 / screen_size.1.max(1) as f32) * f32::from(c.size.height);
+                    let dot = Bounds::new(
+                        point(px(x - 10.), px(y - 10.)),
+                        gpui::size(px(20.), px(20.)),
+                    );
+                    window.paint_quad(
+                        gpui::fill(dot, accent.opacity(0.32))
+                            .corner_radii(px(10.))
+                            .border_widths(px(2.))
+                            .border_color(accent),
+                    );
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        let pid_down = phone.info.id.clone();
+        let pid_move = phone.info.id.clone();
+        let pid_up = phone.info.id.clone();
+        let pid_scroll = phone.info.id.clone();
+        let pid_key = phone.info.id.clone();
+        let available = phone.info.available;
+
+        // The phone's screen sits straight on the card, inset on each side,
+        // with no well or border of its own: its rounded glass is the only
+        // edge between the picture and the card.
+        let screen = div()
+            .id("phone-screen")
+            .track_focus(&self.phone_focus)
+            .role(Role::Image)
+            .aria_label(t("Phone screen", "手机画面"))
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .when(!has_frame, |d| d.child(well))
+            .child(picture)
+            .child(overlay)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |viewer, ev: &MouseDownEvent, window, cx| {
+                    if !available {
+                        return;
+                    }
+                    window.focus(&viewer.phone_focus, cx);
+                    let pos = (f32::from(ev.position.x), f32::from(ev.position.y));
+                    if is_direct {
+                        if let Some((rx, ry, rw, rh)) = viewer.phone_rect.get()
+                            && let Some((px_x, px_y)) = map_viewer_point(
+                                (pos.0 as f64, pos.1 as f64),
+                                [rx as f64, ry as f64, rw as f64, rh as f64],
+                                screen_size,
+                            )
+                        {
+                            viewer.phone_dragging = true;
+                            let pid = pid_down.clone();
+                            let click_count = (ev.click_count as i64).max(1);
+                            tell(&viewer.shell, cx, move |shell, cx| {
+                                shell.phone_direct_input(
+                                    pid,
+                                    DirectInput::PointerDown {
+                                        x: px_x,
+                                        y: px_y,
+                                        click_count,
+                                    },
+                                    cx,
+                                );
+                            });
+                        }
+                    } else {
+                        viewer.phone_press = Some((Instant::now(), pos));
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(move |viewer, ev: &MouseMoveEvent, _, cx| {
+                if !available || !is_direct || !viewer.phone_dragging {
+                    return;
+                }
+                if !ev.dragging() {
+                    viewer.phone_dragging = false;
+                    return;
+                }
+                if let Some((rx, ry, rw, rh)) = viewer.phone_rect.get() {
+                    let pos = (
+                        f32::from(ev.position.x).clamp(rx, rx + rw),
+                        f32::from(ev.position.y).clamp(ry, ry + rh),
+                    );
+                    if let Some((px_x, px_y)) = map_viewer_point(
+                        (pos.0 as f64, pos.1 as f64),
+                        [rx as f64, ry as f64, rw as f64, rh as f64],
+                        screen_size,
+                    ) {
+                        let pid = pid_move.clone();
+                        tell(&viewer.shell, cx, move |shell, cx| {
+                            shell.phone_direct_input(
+                                pid,
+                                DirectInput::PointerDrag { x: px_x, y: px_y },
+                                cx,
+                            );
+                        });
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |viewer, ev: &MouseUpEvent, _, cx| {
+                    if !available {
+                        return;
+                    }
+                    if is_direct {
+                        if !viewer.phone_dragging {
+                            return;
+                        }
+                        viewer.phone_dragging = false;
+                        if let Some((rx, ry, rw, rh)) = viewer.phone_rect.get() {
+                            let pos = (
+                                f32::from(ev.position.x).clamp(rx, rx + rw),
+                                f32::from(ev.position.y).clamp(ry, ry + rh),
+                            );
+                            if let Some((px_x, px_y)) = map_viewer_point(
+                                (pos.0 as f64, pos.1 as f64),
+                                [rx as f64, ry as f64, rw as f64, rh as f64],
+                                screen_size,
+                            ) {
+                                let pid = pid_up.clone();
+                                let click_count = (ev.click_count as i64).max(1);
+                                tell(&viewer.shell, cx, move |shell, cx| {
+                                    shell.phone_direct_input(
+                                        pid,
+                                        DirectInput::PointerUp {
+                                            x: px_x,
+                                            y: px_y,
+                                            click_count,
+                                        },
+                                        cx,
+                                    );
+                                });
+                            }
+                        }
+                        return;
+                    }
+                    let Some((started, start_win)) = viewer.phone_press.take() else {
+                        return;
+                    };
+                    let Some((rx, ry, rw, rh)) = viewer.phone_rect.get() else {
+                        return;
+                    };
+                    let end_win = (f32::from(ev.position.x), f32::from(ev.position.y));
+                    let rect = [rx as f64, ry as f64, rw as f64, rh as f64];
+                    let Some(start_px) = map_viewer_point(
+                        (start_win.0 as f64, start_win.1 as f64),
+                        rect,
+                        screen_size,
+                    ) else {
+                        return;
+                    };
+                    let end_px = map_viewer_point(
+                        (
+                            (end_win.0).clamp(rx, rx + rw) as f64,
+                            (end_win.1).clamp(ry, ry + rh) as f64,
+                        ),
+                        rect,
+                        screen_size,
+                    )
+                    .unwrap_or(start_px);
+                    let held_ms = started.elapsed().as_millis() as u64;
+                    let gesture = classify_gesture(start_px, end_px, held_ms, screen_size);
+                    let pid = pid_up.clone();
+                    tell(&viewer.shell, cx, move |shell, cx| {
+                        shell.phone_gesture(pid, gesture, cx);
+                    });
+                }),
+            )
+            .on_scroll_wheel(cx.listener(move |viewer, ev: &ScrollWheelEvent, _, cx| {
+                if !available {
+                    return;
+                }
+                if is_direct {
+                    let (dx, dy) = match ev.delta {
+                        ScrollDelta::Lines(p) => (p.x as f64 * 28.0, p.y as f64 * 28.0),
+                        ScrollDelta::Pixels(p) => (f32::from(p.x) as f64, f32::from(p.y) as f64),
+                    };
+                    let phase = match ev.touch_phase {
+                        TouchPhase::Started => ScrollPhase::Began,
+                        TouchPhase::Moved => ScrollPhase::Changed,
+                        TouchPhase::Ended | TouchPhase::Cancelled => ScrollPhase::Ended,
+                    };
+                    if phase == ScrollPhase::Changed && dx.abs() < 0.25 && dy.abs() < 0.25 {
+                        return;
+                    }
+                    let (px_x, px_y) = viewer
+                        .phone_rect
+                        .get()
+                        .and_then(|(rx, ry, rw, rh)| {
+                            map_viewer_point(
+                                (
+                                    f32::from(ev.position.x).clamp(rx, rx + rw) as f64,
+                                    f32::from(ev.position.y).clamp(ry, ry + rh) as f64,
+                                ),
+                                [rx as f64, ry as f64, rw as f64, rh as f64],
+                                screen_size,
+                            )
+                        })
+                        .unwrap_or((screen_size.0 as f64 * 0.5, screen_size.1 as f64 * 0.5));
+                    let pid = pid_scroll.clone();
+                    tell(&viewer.shell, cx, move |shell, cx| {
+                        shell.phone_direct_input(
+                            pid,
+                            DirectInput::Scroll {
+                                x: px_x,
+                                y: px_y,
+                                dx,
+                                dy,
+                                phase,
+                            },
+                            cx,
+                        );
+                    });
+                    return;
+                }
+                // Non-direct backends (Android ADB / USB WDA): throttle wheel events
+                // so trackpad inertia fires clean discrete swipes instead of flooding.
+                let now = Instant::now();
+                if viewer
+                    .phone_last_scroll
+                    .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(220))
+                {
+                    return;
+                }
+                let (dx, dy) = match ev.delta {
+                    ScrollDelta::Lines(p) => (p.x, p.y),
+                    ScrollDelta::Pixels(p) => (f32::from(p.x) / 24.0, f32::from(p.y) / 24.0),
+                };
+                if dx.abs() < 0.35 && dy.abs() < 0.35 {
+                    return;
+                }
+                viewer.phone_last_scroll = Some(now);
+                let dir = if dy.abs() >= dx.abs() {
+                    if dy < 0.0 {
+                        ScrollDirection::Down
+                    } else {
+                        ScrollDirection::Up
+                    }
+                } else if dx < 0.0 {
+                    ScrollDirection::Right
+                } else {
+                    ScrollDirection::Left
+                };
+                let pid = pid_scroll.clone();
+                tell(&viewer.shell, cx, move |shell, cx| {
+                    shell.phone_scroll(pid, dir, cx);
+                });
+            }))
+            .on_key_down(cx.listener(move |viewer, ev: &KeyDownEvent, _, cx| {
+                if !available {
+                    return;
+                }
+                let ks = &ev.keystroke;
+                let pid = pid_key.clone();
+                if ks.modifiers.platform && !ks.modifiers.control {
+                    match ks.key.as_str() {
+                        "1" => {
+                            tell(&viewer.shell, cx, move |shell, cx| {
+                                shell.phone_key(pid, PhoneKey::Home, cx);
+                            });
+                        }
+                        "2" => {
+                            tell(&viewer.shell, cx, move |shell, cx| {
+                                shell.phone_key(pid, PhoneKey::Recents, cx);
+                            });
+                        }
+                        "3" => {
+                            tell(&viewer.shell, cx, move |shell, cx| {
+                                shell.phone_key(pid, PhoneKey::Menu, cx);
+                            });
+                        }
+                        "v" => {
+                            if let Some(text) = cx
+                                .read_from_clipboard()
+                                .and_then(|item| item.text())
+                                .filter(|s| !s.is_empty())
+                            {
+                                tell(&viewer.shell, cx, move |shell, cx| {
+                                    shell.phone_type(pid, text, cx);
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                if ks.modifiers.control {
+                    return;
+                }
+                let special = match ks.key.as_str() {
+                    "enter" => Some(PhoneKey::Enter),
+                    "backspace" => Some(PhoneKey::Backspace),
+                    "tab" => Some(PhoneKey::Tab),
+                    "escape" => Some(PhoneKey::Escape),
+                    "up" => Some(PhoneKey::Up),
+                    "down" => Some(PhoneKey::Down),
+                    "left" => Some(PhoneKey::Left),
+                    "right" => Some(PhoneKey::Right),
+                    _ => None,
+                };
+                if let Some(key) = special {
+                    tell(&viewer.shell, cx, move |shell, cx| {
+                        shell.phone_key(pid, key, cx);
+                    });
+                } else if let Some(text) = ks.key_char.clone().filter(|s| !s.is_empty()) {
+                    tell(&viewer.shell, cx, move |shell, cx| {
+                        shell.phone_type(pid, text, cx);
+                    });
+                }
+            }));
+
+        // The phone's hardware keys, per platform.
+        let dock_keys: Vec<(&'static str, &'static str, &'static str, PhoneKey)> =
+            match phone.info.platform {
+                PhonePlatform::IphoneMirroring => vec![
+                    (
+                        "phone-home",
+                        t("Home", "主屏"),
+                        t("Home Screen (⌘1)", "返回主屏幕 (⌘1)"),
+                        PhoneKey::Home,
+                    ),
+                    (
+                        "phone-recents",
+                        t("Switcher", "多任务"),
+                        t("App Switcher (⌘2)", "应用切换器 (⌘2)"),
+                        PhoneKey::Recents,
+                    ),
+                    (
+                        "phone-menu",
+                        t("Spotlight", "搜索"),
+                        t("Spotlight Search (⌘3)", "聚焦搜索 (⌘3)"),
+                        PhoneKey::Menu,
+                    ),
+                ],
+                PhonePlatform::Android => vec![
+                    (
+                        "phone-back",
+                        t("Back", "返回"),
+                        t("Android Back", "返回上一级"),
+                        PhoneKey::Back,
+                    ),
+                    (
+                        "phone-home",
+                        t("Home", "主屏"),
+                        t("Home Screen (⌘1)", "返回主屏幕 (⌘1)"),
+                        PhoneKey::Home,
+                    ),
+                    (
+                        "phone-recents",
+                        t("Recents", "多任务"),
+                        t("Recent Apps (⌘2)", "最近应用 (⌘2)"),
+                        PhoneKey::Recents,
+                    ),
+                ],
+                // Lock is the side key on the right, as on the phone.
+                PhonePlatform::IosUsb | PhonePlatform::IosSimulator => vec![(
+                    "phone-home",
+                    t("Home", "主屏"),
+                    t("Home Screen (⌘1)", "返回主屏幕 (⌘1)"),
+                    PhoneKey::Home,
+                )],
+            };
+
+        // One capsule, segmented, as wide as the screen above it and
+        // concentric with the card's bottom corners. On a landscape phone it
+        // stops growing and centers.
+        let count = dock_keys.len();
+        let mut dock_bar = div()
+            .flex_1()
+            .max_w(px(420.))
+            .h(px(PHONE_CONTROL))
+            .flex()
+            .items_center()
+            .rounded_full()
+            .bg(theme.control);
+        for (index, (elem_id, title, tip, key)) in dock_keys.into_iter().enumerate() {
+            let pid = phone.info.id.clone();
+            let shell = self.shell.clone();
+            if index > 0 {
+                dock_bar = dock_bar.child(
+                    div()
+                        .flex_none()
+                        .w(px(1.))
+                        .h(px(14.))
+                        .bg(theme.secondary.opacity(0.25)),
+                );
+            }
+            dock_bar = dock_bar.child(
+                div()
+                    .id(elem_id)
+                    .role(Role::Button)
+                    .aria_label(title)
+                    .tooltip(move |_, cx| super::shell::hint(tip, cx))
+                    .tooltip_show_delay(super::shell::HINT_DELAY)
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .px(px(8.))
+                    // GPUI clips to rectangles, so the end segments round
+                    // their outer side for the hover to match the capsule.
+                    .when(index == 0, |d| d.rounded_l_full())
+                    .when(index + 1 == count, |d| d.rounded_r_full())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.label)
+                    .hover(|s| s.bg(theme.control_hover))
+                    .active(|s| s.opacity(0.7))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        let pid = pid.clone();
+                        tell(&shell, cx, move |shell, cx| shell.phone_key(pid, key, cx));
+                    })
+                    .child(div().min_w_0().truncate().child(title)),
+            );
+        }
+
+        let dock = div()
+            .flex_none()
+            .h(px(PHONE_DOCK))
+            .px(px(PHONE_INSET))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(dock_bar);
+
+        let card = div()
+            .id("viewer-phone")
+            .role(Role::Group)
+            .aria_label(SharedString::from(label))
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme.card)
+            .border_1()
+            .border_color(theme.card_border)
+            .rounded(px(PHONE_RADIUS))
+            .overflow_hidden()
+            .child(header_row)
+            .when(!steps.is_empty(), |d| d.child(steps_view(&steps, theme)))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(PHONE_INSET))
+                    .child(screen),
+            )
+            .child(dock);
+
+        // The side keys, where a phone has them: on the left the mute switch
+        // and the two volume keys, on the right the power key, beside the
+        // screen's upper half. A phone on its side shows none.
+        let platform = phone.info.platform;
+        let portrait = screen_size.1 >= screen_size.0;
+        let power = if platform == PhonePlatform::Android {
+            PhoneKey::Power
+        } else {
+            PhoneKey::Lock
+        };
+        let rail = |right: bool| {
+            div()
+                .absolute()
+                .top(px(PHONE_HEADER + 1.))
+                .bottom(px(PHONE_DOCK + 1.))
+                .w(px(PHONE_KEY_GUTTER + PHONE_KEY_REACH))
+                .map(|d| if right { d.right_0() } else { d.left_0() })
+        };
+        let side_key = |key, top, len, right| {
+            side_key(
+                key,
+                (top, len),
+                right,
+                phone.info.available,
+                platform,
+                phone.info.id.clone(),
+                self.shell.clone(),
+                theme,
+            )
+        };
+
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .px(px(PHONE_KEY_GUTTER))
+            .child(card)
+            .when(portrait, |d| {
+                d.child(
+                    rail(false)
+                        .child(side_key(PhoneKey::Mute, 0.17, 0.045, false))
+                        .child(side_key(PhoneKey::VolumeUp, 0.255, 0.085, false))
+                        .child(side_key(PhoneKey::VolumeDown, 0.37, 0.085, false)),
+                )
+                .child(rail(true).child(side_key(power, 0.27, 0.13, true)))
+            })
+            .into_any_element()
+    }
+
     fn sheet_view(
         &self,
         sheet: &Sheet,
@@ -1531,6 +2469,36 @@ mod tests {
         // The narrowest display still leaves the header room for its buttons.
         let (w, _) = Viewer::card_size((640., 1600.), (1728., 1084.));
         assert_eq!(w, MIN_WIDTH);
+    }
+
+    #[test]
+    fn phone_card_hugs_portrait_aspect_without_letterboxing() {
+        // The screen area: inside the side keys' gutters, the 1-pt border,
+        // the side insets, the header and the dock.
+        let gutter = PHONE_KEY_GUTTER as f64 * 2.;
+        let screen = |(w, h): (f64, f64)| {
+            (
+                w - gutter - 2. - PHONE_INSET as f64 * 2.,
+                h - 2. - (PHONE_HEADER + PHONE_DOCK) as f64,
+            )
+        };
+        // iPhone Mirroring's cropped 428x930 frame on a 1728x1080 laptop screen.
+        let card = Viewer::phone_card_size((428., 930.), (1728., 1080.));
+        assert_eq!(card.1, 900.);
+        assert!(
+            (PHONE_MIN_WIDTH + gutter..=420.0 + gutter).contains(&card.0),
+            "{card:?}"
+        );
+        // The card itself, between the gutters, keeps the header's room.
+        assert!(card.0 - gutter >= PHONE_MIN_WIDTH);
+        // The screen keeps the phone's aspect within rounding: no letterbox.
+        let (sw, sh) = screen(card);
+        assert!((sw / sh - 428. / 930.).abs() < 0.002, "{sw}x{sh}");
+        // A landscape phone grows sideways, still without letterboxing.
+        let card = Viewer::phone_card_size((2556., 1179.), (1728., 1080.));
+        assert!(card.0 > card.1);
+        let (sw, sh) = screen(card);
+        assert!((sw / sh - 2556. / 1179.).abs() < 0.01, "{sw}x{sh}");
     }
 
     #[test]

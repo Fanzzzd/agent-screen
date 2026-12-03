@@ -23,10 +23,13 @@ use crate::mac::notify::Note;
 use crate::mac::permissions::{self, Permission};
 use crate::mac::{app, assist, ax, cg, menubar, notify, update, viewer_input, windows};
 use crate::model::{DEFAULT_SIZE, DisplayId, EndReason, GivenBack, Rect, WindowTarget};
+use crate::phone::stream::PhoneStreams;
+use crate::phone::{self, ActionKind, ActionRequest};
 use agent_screen_model::access::Authority;
 use agent_screen_model::card;
 use agent_screen_model::glow::{self, Glow};
 use agent_screen_model::peek as peek_intent;
+use agent_screen_model::phone::{PhoneId, PhoneKey, ScrollDirection, ViewerGesture};
 use agent_screen_model::report::{Filed, Filing, Reports, Via};
 use agent_screen_model::request::{
     Answer, Ask, Kind, NamedWindow, REPLY_CHARS, RequestId, Unanswered,
@@ -289,6 +292,7 @@ pub struct Shell {
     /// How long the last cleanup took to put the pointer and front back.
     glow_restore: Option<Duration>,
     streams: Entity<Streams>,
+    phone_streams: Entity<PhoneStreams>,
     icon: StatusIcon,
     peek: Option<(WindowHandle<Peek>, Retained<NSWindow>)>,
     viewer: Option<(WindowHandle<Viewer>, Retained<NSWindow>)>,
@@ -308,6 +312,8 @@ pub struct Shell {
     /// Request, which have no picture, and whether a Help Request's agent
     /// understands Continue, Reply and Give a Window: each sets its height.
     card_shown: Option<(DisplayId, bool, bool)>,
+    /// Pending connected-phone access request currently shown on the Help Card.
+    card_phone_request: Option<u64>,
     /// A reply too long to send from a notification: the card opens its
     /// field with it once it shows that Help Request.
     reply_draft: Option<(DisplayId, RequestId, String)>,
@@ -374,6 +380,9 @@ pub struct Shell {
     settle_until: Option<Instant>,
 
     viewer_display: Option<DisplayId>,
+    viewer_phone: Option<PhoneId>,
+    phone_discovering: bool,
+    phone_ticks: u64,
     /// The display new windows go to after the user typed in a launcher
     /// while working in the Viewer, and until when.
     launch_here: Option<(DisplayId, std::time::Instant)>,
@@ -633,10 +642,12 @@ pub fn start(core: Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<Shell>> 
     native::debug_appearance();
 
     let streams = Streams::new(cx);
+    let phone_streams = cx.new(|_| PhoneStreams::new());
+    phone::stream::set_global(&phone_streams);
     let shell = cx.new(|cx| {
         cx.observe(&core, |shell: &mut Shell, _, cx| shell.sync(cx))
             .detach();
-        Shell::new(core.clone(), streams.clone(), icon)
+        Shell::new(core.clone(), streams.clone(), phone_streams.clone(), icon)
     });
     // The Dock icon goes with the setup window.
     cx.on_window_closed({
@@ -649,7 +660,7 @@ pub fn start(core: Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<Shell>> 
     let weak = shell.downgrade();
     CURRENT.with(|c| *c.borrow_mut() = Some(shell.clone()));
 
-    open_panels(&shell, &weak, &core, &streams, cx)?;
+    open_panels(&shell, &weak, &core, &streams, &phone_streams, cx)?;
 
     cx.spawn(async move |cx: &mut AsyncApp| {
         while let Some(event) = native_events.next().await {
@@ -675,6 +686,7 @@ pub fn start(core: Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<Shell>> 
         if !status.complete() || reopened {
             shell.open_setup(cx);
         }
+        shell.refresh_phones(cx);
     });
     spawn_permission_watcher(shell.downgrade(), cx);
     spawn_housekeeping_loop(shell.downgrade(), cx);
@@ -686,18 +698,29 @@ fn open_panels(
     weak: &WeakEntity<Shell>,
     core: &Entity<Core>,
     streams: &Entity<Streams>,
+    phone_streams: &Entity<PhoneStreams>,
     cx: &mut App,
 ) -> anyhow::Result<()> {
     let peek = {
-        let (weak, core, streams) = (weak.clone(), core.clone(), streams.clone());
+        let (weak, core, streams, phone_streams) = (
+            weak.clone(),
+            core.clone(),
+            streams.clone(),
+            phone_streams.clone(),
+        );
         cx.open_window(panel_options(), move |window, cx| {
-            cx.new(|cx| Peek::new(weak, core, streams, window, cx))
+            cx.new(|cx| Peek::new(weak, core, streams, phone_streams, window, cx))
         })?
     };
     let viewer = {
-        let (weak, core, streams) = (weak.clone(), core.clone(), streams.clone());
+        let (weak, core, streams, phone_streams) = (
+            weak.clone(),
+            core.clone(),
+            streams.clone(),
+            phone_streams.clone(),
+        );
         cx.open_window(panel_options(), move |window, cx| {
-            cx.new(|cx| Viewer::new(weak, core, streams, window, cx))
+            cx.new(|cx| Viewer::new(weak, core, streams, phone_streams, window, cx))
         })?
     };
     let card = {
@@ -966,6 +989,10 @@ fn spawn_housekeeping_loop(counted: WeakEntity<Shell>, cx: &mut App) {
                     if shell.peek_shown || shell.viewer_open {
                         shell.streams.update(cx, |s, cx| s.refresh_filters(cx));
                     }
+                    shell.phone_ticks = shell.phone_ticks.wrapping_add(1);
+                    if shell.phone_ticks.is_multiple_of(5) {
+                        shell.refresh_phones(cx);
+                    }
                 })
                 .is_err()
             {
@@ -982,15 +1009,22 @@ pub static DEBUG_TICK_OFF: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 impl Shell {
-    fn new(core: Entity<Core>, streams: Entity<Streams>, icon: StatusIcon) -> Self {
+    fn new(
+        core: Entity<Core>,
+        streams: Entity<Streams>,
+        phone_streams: Entity<PhoneStreams>,
+        icon: StatusIcon,
+    ) -> Self {
         Self {
             core,
             streams,
+            phone_streams,
             icon,
             peek: None,
             viewer: None,
             card: None,
             card_shown: None,
+            card_phone_request: None,
             reply_draft: None,
             card_input: false,
             card_frame: None,
@@ -1014,6 +1048,9 @@ impl Shell {
             watch_generation: 0,
             settle_until: None,
             viewer_display: None,
+            viewer_phone: None,
+            phone_discovering: false,
+            phone_ticks: 0,
             launch_here: None,
             viewer_settled_at: Instant::now(),
             ended: HashSet::new(),
@@ -1303,16 +1340,22 @@ impl Shell {
         let asking_count = card::asking_count(
             &core.displays,
             core.input_queue.approval_count() + core.input_queue.waiting_count(),
-        );
+        ) + core.phones.requests.len();
         if asking_count != self.asking_count {
             self.asking_count = asking_count;
             self.icon.set_asking_count(asking_count);
         }
-        let working = core.displays.list.iter().any(|d| !d.is_ended());
+        let working = core.displays.list.iter().any(|d| !d.is_ended())
+            || core.phones.devices.values().any(|p| p.is_live());
         if working != self.working {
             self.working = working;
             self.icon.set_working(working);
         }
+        let viewer_phone_gone = self.viewer_open
+            && self
+                .viewer_phone
+                .as_ref()
+                .is_some_and(|pid| !core.phones.devices.contains_key(pid));
         // Red while YOLO is on (ADR 0025); Settings follows the mode.
         let yolo = core.autonomy.mode() == agent_screen_model::autonomy::Mode::Yolo;
         if yolo != self.icon_yolo {
@@ -1476,6 +1519,9 @@ impl Shell {
                 Some(next) if self.viewer_open => self.open_viewer(next, By::App, cx),
                 _ => self.close_viewer(By::App, cx),
             }
+        }
+        if viewer_phone_gone {
+            self.close_viewer(By::App, cx);
         }
         if newly_ended {
             self.schedule_guard(cx);
@@ -1779,7 +1825,15 @@ impl Shell {
                 (id, request, answers, (d.width, d.height))
             })
         });
-        if want.map(|w| (w.0, w.1, w.2)) == self.card_shown && self.card_input == input {
+        let want_phone_req = if want.is_none() && !self.peek_shown {
+            core.phones.front_request().map(|r| r.id)
+        } else {
+            None
+        };
+        if want.map(|w| (w.0, w.1, w.2)) == self.card_shown
+            && self.card_input == input
+            && want_phone_req == self.card_phone_request
+        {
             self.open_reply_draft(cx);
             return;
         }
@@ -1787,10 +1841,54 @@ impl Shell {
             self.streams
                 .update(cx, |s, cx| s.want(old, "card", 0, (0, 0), cx));
         }
+        self.card_phone_request = None;
         // The card hides or shows something else: a reply being typed goes,
         // and the keyboard goes back to the user's app, before the window
         // leaves the screen.
         let _ = card.update(cx, |card, window, cx| card.close_reply(window, cx));
+        if want.is_none() {
+            let Some(req_id) = want_phone_req else {
+                let _ = card.update(cx, |card, _, cx| {
+                    card.phone_request = None;
+                    cx.notify();
+                });
+                native::order_out(&window);
+                return;
+            };
+            let Some((screen, _)) = self.host_screen() else {
+                return;
+            };
+            let _ = card.update(cx, |card, _, cx| {
+                card.display = None;
+                card.input_queue = false;
+                card.phone_request = Some(req_id);
+                cx.notify();
+            });
+            let (w, h) = (
+                f64::from(help_card::WIDTH),
+                f64::from(help_card::REQUEST_HEIGHT),
+            );
+            let anchor = self.anchor();
+            let (mid, top) = (
+                anchor.origin.x + anchor.size.width / 2.0,
+                anchor.origin.y - 6.0,
+            );
+            let x = (mid - w / 2.0)
+                .min(screen.origin.x + screen.size.width - w - 8.0)
+                .max(screen.origin.x + 8.0);
+            let frame = rect(x.round(), (top - h).round(), w, h);
+            let shown = window.clone();
+            native::later(move || {
+                native::set_alpha(&shown, 0.0);
+                native::set_frame(&shown, offset(frame, 10.0));
+                native::order_front(&shown);
+                native::animate(&shown, frame, 1.0, 0.24);
+            });
+            self.card_phone_request = Some(req_id);
+            self.card_input = false;
+            self.card_frame = Some(frame);
+            return;
+        }
         let Some((id, request, answers, size)) = want else {
             native::order_out(&window);
             return;
@@ -1801,6 +1899,7 @@ impl Shell {
         let max_height = queue_max_height(visible);
         let _ = card.update(cx, |card, _, cx| {
             card.display = Some(id);
+            card.phone_request = None;
             card.input_queue = input;
             cx.notify();
         });
@@ -3538,12 +3637,24 @@ impl Shell {
             // Ended displays whose windows are all gone close before Peek
             // would show them.
             self.core.update(cx, |core, cx| core.sweep_ended(cx));
+            self.refresh_phones(cx);
         }
         let ids = peek::ordered(self.core.read(cx));
+        let phone_infos: Vec<agent_screen_model::phone::PhoneInfo> = self
+            .core
+            .read(cx)
+            .phones
+            .ordered()
+            .into_iter()
+            .map(|p| p.info.clone())
+            .collect();
         let Some((screen, _)) = self.host_screen() else {
             return false;
         };
-        let (w, h, tile) = Peek::size(ids.len() + self.creating, screen.size.width - 16.0);
+        let (w, h, tile) = Peek::size(
+            ids.len() + phone_infos.len() + self.creating,
+            screen.size.width - 16.0,
+        );
         let anchor = self.anchor();
         let (mid, top) = (
             anchor.origin.x + anchor.size.width / 2.0,
@@ -3557,10 +3668,15 @@ impl Shell {
         let frame = rect(x.round(), (top - h).round(), w, h);
 
         let active = self.viewer_open.then_some(self.viewer_display).flatten();
+        let active_phone = self
+            .viewer_open
+            .then(|| self.viewer_phone.clone())
+            .flatten();
         let creating = self.creating;
         let _ = peek.update(cx, |peek, _, cx| {
             peek.shown = true;
             peek.active = active;
+            peek.active_phone = active_phone;
             peek.tile = tile;
             peek.pending = creating;
             cx.notify();
@@ -3575,6 +3691,10 @@ impl Shell {
             self.streams.update(cx, |s, cx| {
                 s.want(*id, "peek", 12, thumbnail_pixels(size), cx)
             });
+        }
+        for info in phone_infos {
+            self.phone_streams
+                .update(cx, |s, cx| s.want(info, "peek", 1200, cx));
         }
         self.peek_generation += 1;
         if self.peek_shown {
@@ -3701,6 +3821,9 @@ impl Shell {
                     .streams
                     .update(cx, |s, cx| s.want(id, "peek", 0, (0, 0), cx));
             }
+            shell
+                .phone_streams
+                .update(cx, |s, _| s.stop_subscriber("peek"));
             if let Some((peek, _)) = &shell.peek {
                 let _ = peek.update(cx, |peek, _, _| peek.shown = false);
             }
@@ -3935,6 +4058,10 @@ impl Shell {
             }
         });
         let forwarder = self.core.update(cx, |core, _| core.forwarder(id));
+        if self.viewer_phone.take().is_some() {
+            self.phone_streams
+                .update(cx, |s, _| s.stop_subscriber("viewer"));
+        }
         self.viewer_display = Some(id);
         let count = self
             .peek
@@ -3950,6 +4077,7 @@ impl Shell {
                 viewer.switches += 1;
                 viewer.menu_bar = None;
             }
+            viewer.phone = None;
             viewer.display = Some(id);
             viewer.count = count;
             viewer.drop_target = false;
@@ -4033,6 +4161,7 @@ impl Shell {
         if let Some((peek, _)) = &self.peek {
             let _ = peek.update(cx, |peek, _, cx| {
                 peek.active = Some(id);
+                peek.active_phone = None;
                 cx.notify();
             });
         }
@@ -4056,6 +4185,337 @@ impl Shell {
         });
     }
 
+    /// Connected phone tile was clicked in Peek.
+    pub fn select_phone(&mut self, id: PhoneId, cx: &mut Context<Self>) {
+        self.hide_peek(cx);
+        self.open_phone_viewer(id, None, cx);
+    }
+
+    /// Open the Viewer on a connected phone screen.
+    pub fn open_phone_viewer(&mut self, id: PhoneId, from: Option<NSRect>, cx: &mut Context<Self>) {
+        let Some((viewer, window)) = self.viewer.clone() else {
+            return;
+        };
+        let Some(info) = self.core.read(cx).phones.get(&id).map(|p| p.info.clone()) else {
+            return;
+        };
+        if self.viewer_open && self.viewer_phone.as_deref() == Some(id.as_str()) {
+            native::order_front(&window);
+            return;
+        }
+        if let Some(old_display) = self.viewer_display.take() {
+            self.streams
+                .update(cx, |s, cx| s.want(old_display, "viewer", 0, (0, 0), cx));
+        }
+        self.phone_streams
+            .update(cx, |s, _| s.stop_subscriber("viewer"));
+        viewer_input::show(None);
+        self.viewer_phone = Some(id.clone());
+
+        let _ = viewer.update(cx, |viewer, _, cx| {
+            viewer.sheet = None;
+            viewer.display = None;
+            viewer.menu_bar = None;
+            viewer.phone = Some(id.clone());
+            viewer.switches += 1;
+            cx.notify();
+        });
+
+        let Some((_, visible)) = self.host_screen() else {
+            return;
+        };
+        let (w, h) = Viewer::phone_card_size(
+            info.logical_size(),
+            (visible.size.width, visible.size.height),
+        );
+        if self.viewer_open {
+            self.remember_resting(&window);
+        }
+        let frame = rect(
+            (visible.origin.x + (visible.size.width - w) / 2.0).round(),
+            (visible.origin.y + (visible.size.height - h) / 2.0).round(),
+            w,
+            h,
+        );
+        self.viewer_generation += 1;
+        if self.viewer_open {
+            native::set_frame_later(&window, frame);
+            self.set_morphing(false, cx);
+        } else {
+            let from = from.unwrap_or_else(|| self.anchor());
+            let shown = window.clone();
+            native::later(move || {
+                native::set_alpha(&shown, 0.0);
+                native::set_frame(&shown, fit_into(frame, from));
+                native::order_front(&shown);
+                native::animate_frame(&shown, frame, 0.45, native::Curve::Spring);
+                native::animate_alpha(&shown, 1.0, 0.16, native::Curve::Settle);
+            });
+            self.set_morphing(true, cx);
+            let generation = self.viewer_generation;
+            self.after(Duration::from_millis(450), cx, move |shell, cx| {
+                if shell.viewer_generation == generation {
+                    shell.set_morphing(false, cx);
+                }
+            });
+        }
+        self.viewer_open = true;
+        self.sync_card(cx);
+        self.resting = Some(frame);
+        self.viewer_settled_at = Instant::now() + Duration::from_millis(460);
+        self.phone_streams
+            .update(cx, |s, cx| s.want(info, "viewer", 90, cx));
+        if let Some((peek, _)) = &self.peek {
+            let _ = peek.update(cx, |peek, _, cx| {
+                peek.active = None;
+                peek.active_phone = Some(id);
+                cx.notify();
+            });
+        }
+    }
+
+    // MARK: Connected phones
+
+    pub fn refresh_phones(&mut self, cx: &mut Context<Self>) {
+        if self.phone_discovering {
+            return;
+        }
+        self.phone_discovering = true;
+        cx.spawn(async move |this, cx| {
+            let discovered = cx
+                .background_executor()
+                .spawn(async { phone::discover_all() })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.phone_discovering = false;
+                let prev_count = shell.core.read(cx).phones.devices.len();
+                let gone = shell
+                    .core
+                    .update(cx, |core, cx| core.sync_phones(discovered, cx));
+                if !gone.is_empty() {
+                    shell.phone_streams.update(cx, |s, _| {
+                        for id in &gone {
+                            s.drop_phone(id);
+                        }
+                    });
+                }
+                let next_count = shell.core.read(cx).phones.devices.len();
+                if shell.peek_shown && next_count != prev_count {
+                    shell.show_peek(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn answer_phone_access(&mut self, req_id: u64, allow: bool, cx: &mut Context<Self>) {
+        self.core
+            .update(cx, |core, cx| core.answer_phone_access(req_id, allow, cx));
+        self.sync_card(cx);
+    }
+
+    pub fn phone_take_over(&mut self, id: PhoneId, cx: &mut Context<Self>) {
+        self.core
+            .update(cx, |core, cx| core.take_over_phone(&id, cx));
+    }
+
+    pub fn phone_hand_back(&mut self, id: PhoneId, cx: &mut Context<Self>) {
+        self.core
+            .update(cx, |core, cx| core.hand_back_phone(&id, cx));
+    }
+
+    pub fn phone_disconnect(&mut self, id: PhoneId, cx: &mut Context<Self>) {
+        self.core
+            .update(cx, |core, cx| core.disconnect_phone(&id, true, cx));
+    }
+
+    pub fn phone_direct_input(
+        &mut self,
+        id: PhoneId,
+        input: phone::DirectInput,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(info) = self.core.update(cx, |core, cx| {
+            core.take_over_phone(&id, cx);
+            core.phones.get(&id).map(|p| p.info.clone())
+        }) else {
+            return;
+        };
+        if !info.available {
+            return;
+        }
+        phone::enqueue_viewer_job(&id, move || {
+            let _ = phone::dispatch_direct(&info, input);
+        });
+    }
+
+    pub fn phone_gesture(&mut self, id: PhoneId, gesture: ViewerGesture, cx: &mut Context<Self>) {
+        let req = match gesture {
+            ViewerGesture::Tap { x, y } => ActionRequest {
+                kind: ActionKind::Tap,
+                coordinate: Some((x, y)),
+                start_coordinate: None,
+                duration_ms: None,
+                scroll_direction: None,
+                scroll_amount: None,
+                text: None,
+                key: None,
+                app: None,
+                url: None,
+                screenshot: false,
+            },
+            ViewerGesture::LongPress { x, y, duration_ms } => ActionRequest {
+                kind: ActionKind::LongPress,
+                coordinate: Some((x, y)),
+                start_coordinate: None,
+                duration_ms: Some(duration_ms),
+                scroll_direction: None,
+                scroll_amount: None,
+                text: None,
+                key: None,
+                app: None,
+                url: None,
+                screenshot: false,
+            },
+            ViewerGesture::Swipe {
+                x1,
+                y1,
+                x2,
+                y2,
+                duration_ms,
+            } => ActionRequest {
+                kind: ActionKind::Swipe,
+                coordinate: Some((x2, y2)),
+                start_coordinate: Some((x1, y1)),
+                duration_ms: Some(duration_ms),
+                scroll_direction: None,
+                scroll_amount: None,
+                text: None,
+                key: None,
+                app: None,
+                url: None,
+                screenshot: false,
+            },
+        };
+        self.run_phone_viewer_action(id, req, cx);
+    }
+
+    pub fn phone_scroll(&mut self, id: PhoneId, dir: ScrollDirection, cx: &mut Context<Self>) {
+        self.run_phone_viewer_action(
+            id,
+            ActionRequest {
+                kind: ActionKind::Scroll,
+                coordinate: None,
+                start_coordinate: None,
+                duration_ms: None,
+                scroll_direction: Some(dir),
+                scroll_amount: Some(3),
+                text: None,
+                key: None,
+                app: None,
+                url: None,
+                screenshot: false,
+            },
+            cx,
+        );
+    }
+
+    pub fn phone_key(&mut self, id: PhoneId, key: PhoneKey, cx: &mut Context<Self>) {
+        self.run_phone_viewer_action(
+            id,
+            ActionRequest {
+                kind: ActionKind::Key,
+                coordinate: None,
+                start_coordinate: None,
+                duration_ms: None,
+                scroll_direction: None,
+                scroll_amount: None,
+                text: None,
+                key: Some(key.as_str().to_string()),
+                app: None,
+                url: None,
+                screenshot: false,
+            },
+            cx,
+        );
+    }
+
+    pub fn phone_type(&mut self, id: PhoneId, text: String, cx: &mut Context<Self>) {
+        self.run_phone_viewer_action(
+            id,
+            ActionRequest {
+                kind: ActionKind::Type,
+                coordinate: None,
+                start_coordinate: None,
+                duration_ms: None,
+                scroll_direction: None,
+                scroll_amount: None,
+                text: Some(text),
+                key: None,
+                app: None,
+                url: None,
+                screenshot: false,
+            },
+            cx,
+        );
+    }
+
+    fn run_phone_viewer_action(
+        &mut self,
+        id: PhoneId,
+        mut req: ActionRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(info) = self.core.update(cx, |core, cx| {
+            // Interacting with an agent-controlled phone in the Viewer starts Takeover.
+            core.take_over_phone(&id, cx);
+            core.phones.get(&id).map(|p| p.info.clone())
+        }) else {
+            return;
+        };
+        if !info.available {
+            return;
+        }
+        // Only capture an inline screenshot if no real-time push stream
+        // (`SCStream` / WDA MJPEG) is running AND the backend is non-Android
+        // (Android's fast raw framebuffer loop already refreshes continuously).
+        let has_live = self.phone_streams.read(cx).has_live_stream(&id);
+        let needs_shot = !has_live
+            && !matches!(
+                info.platform,
+                agent_screen_model::phone::PhonePlatform::IphoneMirroring
+                    | agent_screen_model::phone::PhonePlatform::IosSimulator
+                    | agent_screen_model::phone::PhonePlatform::Android
+            );
+        req.screenshot = needs_shot;
+        if !needs_shot {
+            phone::enqueue_viewer_job(&id, move || {
+                let _ = phone::perform(&info, &req);
+            });
+            return;
+        }
+        let (tx, rx) = futures::channel::oneshot::channel();
+        phone::enqueue_viewer_job(&id, move || {
+            let shot = phone::perform(&info, &req).ok().and_then(|out| out.shot);
+            let _ = tx.send(shot);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(shot)) = rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.core.update(cx, |core, cx| {
+                        core.phones
+                            .update_screen_size(&id, (shot.width, shot.height));
+                        cx.notify();
+                    });
+                    shell
+                        .phone_streams
+                        .update(cx, |s, cx| s.push_png(id, shot.png, cx));
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Collapse the Viewer. A Takeover stays: only 让 … 继续 hands the
     /// display back. The user's collapse is a Done Signal there.
     pub fn close_viewer(&mut self, by: By, cx: &mut Context<Self>) {
@@ -4070,6 +4530,7 @@ impl Shell {
         if let Some((peek, _)) = &self.peek {
             let _ = peek.update(cx, |peek, _, cx| {
                 peek.active = None;
+                peek.active_phone = None;
                 cx.notify();
             });
         }
@@ -4086,6 +4547,14 @@ impl Shell {
         if let Some(id) = self.viewer_display {
             self.streams
                 .update(cx, |s, cx| s.want(id, "viewer", 0, (0, 0), cx));
+        }
+        if self.viewer_phone.take().is_some() {
+            self.phone_streams
+                .update(cx, |s, _| s.stop_subscriber("viewer"));
+            let _ = viewer.update(cx, |viewer, _, cx| {
+                viewer.phone = None;
+                cx.notify();
+            });
         }
         self.viewer_generation += 1;
         let generation = self.viewer_generation;
@@ -4537,6 +5006,26 @@ impl Shell {
             }
             "focus" => self.take_keyboard(),
             "viewer" => self.open_viewer(id, By::User, cx),
+            "phone-peek" => {
+                let effect = self.peek_intent.pin();
+                self.apply_peek_effect(effect, cx);
+                self.refresh_phones(cx);
+            }
+            "phone-viewer" => {
+                let phone_id = self
+                    .core
+                    .read(cx)
+                    .phones
+                    .ordered()
+                    .first()
+                    .map(|p| p.info.id.clone())
+                    .ok_or("no connected phone")?;
+                self.open_phone_viewer(phone_id, None, cx);
+            }
+            "phone-request" => {
+                self.hide_peek(cx);
+                self.sync_card(cx);
+            }
             // The input method's marked text over the display image, as
             // while the user composes; `debugViewerInput` mark and commit
             // drive the real input method calls.

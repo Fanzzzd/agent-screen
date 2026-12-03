@@ -453,6 +453,24 @@ fn crop(
 
 /// One window without what lies above or below it. Blocking.
 pub fn window(target: WindowTarget, size: (f64, f64)) -> Result<Shot, String> {
+    window_impl(target, None, size)
+}
+
+/// A cropped region of one window (in window-local points) without what lies
+/// above or below it. Blocking.
+pub fn window_region(
+    target: WindowTarget,
+    source: crate::model::Rect,
+    size: (f64, f64),
+) -> Result<Shot, String> {
+    window_impl(target, Some(source), size)
+}
+
+fn window_impl(
+    target: WindowTarget,
+    source: Option<crate::model::Rect>,
+    size: (f64, f64),
+) -> Result<Shot, String> {
     let started = std::time::Instant::now();
     // The list shared with display screenshots: while displays record,
     // each listing waits seconds on ScreenCaptureKit.
@@ -477,6 +495,12 @@ pub fn window(target: WindowTarget, size: (f64, f64)) -> Result<Shot, String> {
         .with_height(size.1.max(1.0) as u32)
         .with_shows_cursor(false);
     let _ = config.set_ignores_shadows_single_window(true);
+    if let Some(r) = source {
+        config.set_background_color(0.0, 0.0, 0.0);
+        config.set_source_rect(screencapturekit::cg::CGRect::new(
+            r.x, r.y, r.width, r.height,
+        ));
+    }
     let image = SCScreenshotManager::capture_image(&filter, &config).map_err(|e| e.to_string())?;
     log::debug!(
         "window picture {}: listed in {} ms, captured by {} ms",
@@ -719,6 +743,16 @@ fn plain(size: (f64, f64), format: Format) -> Result<Shot, String> {
 /// JPEG at quality 0.8, or PNG, through ImageIO.
 pub fn encode(image: &CGImage, format: Format) -> Result<Shot, String> {
     encode_raw(image.as_ptr().cast(), image.width(), image.height(), format)
+}
+
+/// Encode a raw `CGImageRef` pointer to PNG or JPEG through ImageIO.
+pub fn encode_cg_image(
+    image: *const c_void,
+    width: usize,
+    height: usize,
+    format: Format,
+) -> Result<Shot, String> {
+    encode_raw(image, width, height, format)
 }
 
 fn encode_raw(
