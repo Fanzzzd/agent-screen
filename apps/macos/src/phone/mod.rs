@@ -1,0 +1,477 @@
+//! Connected phone control subsystem: discovers and drives Android (ADB),
+//! iPhone USB (WebDriverAgent), macOS iPhone Mirroring, and iOS Simulators.
+
+pub mod android;
+pub mod frame;
+pub mod ios_mirroring;
+pub mod ios_sim;
+pub mod ios_usb;
+pub mod stream;
+pub mod window_input;
+
+use agent_screen_model::phone::{PhoneId, PhoneInfo, PhonePlatform, ScrollDirection};
+use agent_screen_model::phone_tree::{PhoneNode, PhoneTree};
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Run an external CLI helper (`adb`, `xcrun`, `idevice_id`, …) with a hard
+/// wall-clock timeout and concurrent stdout/stderr draining so hung mobile
+/// daemons or large binary captures never deadlock Agent Screen
+/// (mobile-mcp #359, #450).
+pub fn run_cmd_with_timeout<S: AsRef<OsStr>>(
+    program: &Path,
+    args: &[S],
+    timeout: Duration,
+) -> Result<Output, String> {
+    let label = program
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("command");
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to start {label}: {e}"))?;
+
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = out_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = err_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_reader.join();
+                    let _ = err_reader.join();
+                    return Err(format!("{label} timed out after {}s", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_reader.join();
+                let _ = err_reader.join();
+                return Err(format!("{label} wait error: {e}"));
+            }
+        }
+    };
+
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct PhoneShot {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionKind {
+    Tap,
+    DoubleTap,
+    LongPress,
+    Swipe,
+    Scroll,
+    Type,
+    Key,
+    LaunchApp,
+    OpenUrl,
+    ListApps,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActionRequest {
+    pub kind: ActionKind,
+    pub coordinate: Option<(f64, f64)>,
+    pub start_coordinate: Option<(f64, f64)>,
+    pub duration_ms: Option<u64>,
+    pub scroll_direction: Option<ScrollDirection>,
+    pub scroll_amount: Option<u32>,
+    pub text: Option<String>,
+    pub key: Option<String>,
+    pub app: Option<String>,
+    pub url: Option<String>,
+    pub screenshot: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActionOutput {
+    pub note: Option<String>,
+    pub apps: Option<Vec<String>>,
+    pub shot: Option<PhoneShot>,
+}
+
+// MARK: Synthetic test phones (debug/e2e builds only)
+
+#[derive(Default)]
+struct TestPhones {
+    devices: HashMap<PhoneId, PhoneInfo>,
+    last_actions: HashMap<PhoneId, Vec<String>>,
+}
+
+fn test_phones() -> &'static Mutex<TestPhones> {
+    static TEST: OnceLock<Mutex<TestPhones>> = OnceLock::new();
+    TEST.get_or_init(|| Mutex::new(TestPhones::default()))
+}
+
+/// Register a synthetic connected phone for isolated debug/e2e testing.
+pub fn register_test_phone(info: PhoneInfo) {
+    let mut g = test_phones().lock().unwrap_or_else(|e| e.into_inner());
+    g.devices.insert(info.id.clone(), info);
+}
+
+pub fn remove_test_phone(id: &str) {
+    let mut g = test_phones().lock().unwrap_or_else(|e| e.into_inner());
+    g.devices.remove(id);
+    g.last_actions.remove(id);
+}
+
+pub fn test_phone_actions(id: &str) -> Vec<String> {
+    test_phones()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last_actions
+        .get(id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn is_test_phone(id: &str) -> bool {
+    test_phones()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .devices
+        .contains_key(id)
+}
+
+/// Discover all connected phones across all 4 backends concurrently.
+/// Blocking: call off the main thread.
+pub fn discover_all() -> Vec<PhoneInfo> {
+    let h_android = std::thread::spawn(android::discover);
+    let h_usb = std::thread::spawn(ios_usb::discover);
+    let h_mirror = std::thread::spawn(ios_mirroring::discover);
+    let h_sim = std::thread::spawn(ios_sim::discover);
+
+    let mut all = Vec::new();
+    if let Ok(list) = h_android.join() {
+        all.extend(list);
+    }
+    if let Ok(list) = h_usb.join() {
+        all.extend(list);
+    }
+    if let Ok(list) = h_mirror.join() {
+        all.extend(list);
+    }
+    if let Ok(list) = h_sim.join() {
+        all.extend(list);
+    }
+    let synthetic: Vec<PhoneInfo> = test_phones()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .devices
+        .values()
+        .cloned()
+        .collect();
+    all.extend(synthetic);
+    all
+}
+
+/// Capture a PNG screenshot from `info`. Blocking: call off the main thread.
+pub fn capture(info: &PhoneInfo) -> Result<PhoneShot, String> {
+    if is_test_phone(&info.id) {
+        let (w, h) = info.screen_size;
+        let png = frame::solid_test_png(w, h)?;
+        return Ok(PhoneShot {
+            png,
+            width: w,
+            height: h,
+        });
+    }
+    match info.platform {
+        PhonePlatform::Android => android::capture(&info.serial),
+        PhonePlatform::IosUsb => ios_usb::capture(&info.serial),
+        PhonePlatform::IphoneMirroring => ios_mirroring::capture(),
+        PhonePlatform::IosSimulator => ios_sim::capture(&info.serial),
+    }
+}
+
+/// Read the UI accessibility hierarchy of `info`. Blocking: call off the main thread.
+pub fn ui_tree(info: &PhoneInfo) -> Result<PhoneTree, String> {
+    if is_test_phone(&info.id) {
+        let (w, h) = (info.screen_size.0 as i32, info.screen_size.1 as i32);
+        return Ok(PhoneTree {
+            roots: vec![
+                PhoneNode {
+                    number: Some(1),
+                    role: "button".into(),
+                    label: Some("Continue".into()),
+                    value: None,
+                    resource_id: Some("btn_continue".into()),
+                    bounds: [w / 4, h / 2 - 40, (w * 3) / 4, h / 2 + 40],
+                    clickable: true,
+                    scrollable: false,
+                    editable: false,
+                    password: false,
+                    checked: None,
+                    focused: false,
+                    enabled: true,
+                    children: Vec::new(),
+                },
+                PhoneNode {
+                    number: Some(2),
+                    role: "text_field".into(),
+                    label: Some("Search".into()),
+                    value: None,
+                    resource_id: Some("search_input".into()),
+                    bounds: [40, 140, w - 40, 220],
+                    clickable: true,
+                    scrollable: false,
+                    editable: true,
+                    password: false,
+                    checked: None,
+                    focused: false,
+                    enabled: true,
+                    children: Vec::new(),
+                },
+            ],
+            total_numbered: 2,
+        });
+    }
+    match info.platform {
+        PhonePlatform::Android => android::ui_tree(&info.serial),
+        PhonePlatform::IosUsb => ios_usb::ui_tree(&info.serial),
+        PhonePlatform::IphoneMirroring => ios_mirroring::ui_tree(),
+        PhonePlatform::IosSimulator => ios_sim::ui_tree(&info.serial),
+    }
+}
+
+/// Perform an action on `info`. Blocking: call off the main thread.
+pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, String> {
+    if is_test_phone(&info.id) {
+        {
+            let mut g = test_phones().lock().unwrap_or_else(|e| e.into_inner());
+            g.last_actions
+                .entry(info.id.clone())
+                .or_default()
+                .push(format!("{:?}", req.kind));
+        }
+        let shot = if req.screenshot {
+            Some(capture(info)?)
+        } else {
+            None
+        };
+        return Ok(ActionOutput {
+            note: Some("executed on synthetic test phone".into()),
+            apps: (req.kind == ActionKind::ListApps).then(|| vec!["com.example.demo".into()]),
+            shot,
+        });
+    }
+    match info.platform {
+        PhonePlatform::Android => android::perform(info, req),
+        PhonePlatform::IosUsb => ios_usb::perform(info, req),
+        PhonePlatform::IphoneMirroring => ios_mirroring::perform(info, req),
+        PhonePlatform::IosSimulator => ios_sim::perform(info, req),
+    }
+}
+
+/// Real-time direct pointer/scroll event forwarded from the Phone Viewer to
+/// macOS window-backed phones (`iPhone Mirroring` and `iOS Simulator`).
+#[derive(Clone, Copy, Debug)]
+pub enum DirectInput {
+    PointerDown {
+        x: f64,
+        y: f64,
+        click_count: i64,
+    },
+    PointerDrag {
+        x: f64,
+        y: f64,
+    },
+    PointerUp {
+        x: f64,
+        y: f64,
+        click_count: i64,
+    },
+    Scroll {
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+        phase: window_input::ScrollPhase,
+    },
+}
+
+type CachedWindow = (
+    crate::model::WindowTarget,
+    crate::model::Rect,
+    crate::model::Rect,
+    Instant,
+);
+
+fn cached_window(
+    info: &PhoneInfo,
+) -> Option<(
+    crate::model::WindowTarget,
+    crate::model::Rect,
+    crate::model::Rect,
+)> {
+    static CACHE: OnceLock<Mutex<HashMap<PhoneId, CachedWindow>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    {
+        let g = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(target, bounds, content, at)) = g.get(&info.id)
+            && now.duration_since(at) < Duration::from_millis(300)
+        {
+            return Some((target, bounds, content));
+        }
+    }
+    let fresh = match info.platform {
+        PhonePlatform::IphoneMirroring => ios_mirroring::window_and_content(),
+        PhonePlatform::IosSimulator => ios_sim::window_and_content(&info.name),
+        _ => None,
+    }?;
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(info.id.clone(), (fresh.0, fresh.1, fresh.2, now));
+    Some(fresh)
+}
+
+/// Dispatch a real-time pointer/scroll event directly to a macOS-window-backed
+/// phone (`iPhone Mirroring` or `iOS Simulator`). Zero sleeps, zero screenshots.
+pub fn dispatch_direct(info: &PhoneInfo, input: DirectInput) -> Result<(), String> {
+    let Some((target, bounds, content)) = cached_window(info) else {
+        return Err("phone window not available for direct input".into());
+    };
+    let screen = info.screen_size;
+    match input {
+        DirectInput::PointerDown { x, y, click_count } => {
+            let pt = window_input::phone_to_window_point((x, y), screen, content);
+            window_input::pointer_down(target, bounds, pt, click_count)
+        }
+        DirectInput::PointerDrag { x, y } => {
+            let pt = window_input::phone_to_window_point((x, y), screen, content);
+            window_input::pointer_drag(target, bounds, pt)
+        }
+        DirectInput::PointerUp { x, y, click_count } => {
+            let pt = window_input::phone_to_window_point((x, y), screen, content);
+            window_input::pointer_up(target, bounds, pt, click_count)
+        }
+        DirectInput::Scroll {
+            x,
+            y,
+            dx,
+            dy,
+            phase,
+        } => {
+            let pt = window_input::phone_to_window_point((x, y), screen, content);
+            window_input::scroll_wheel(target, bounds, pt, dx, dy, phase)
+        }
+    }
+}
+
+/// Queue a Viewer input job onto a dedicated FIFO worker thread per phone so
+/// mouse down/drag/up, scroll events, and keystrokes always execute in strict
+/// order without spawning competing threads.
+pub fn enqueue_viewer_job(phone_id: &str, job: impl FnOnce() + Send + 'static) {
+    use std::sync::mpsc;
+    type QueueMap = HashMap<PhoneId, mpsc::Sender<Box<dyn FnOnce() + Send>>>;
+    static QUEUES: OnceLock<Mutex<QueueMap>> = OnceLock::new();
+    let queues = QUEUES.get_or_init(|| Mutex::new(HashMap::new()));
+    let tx = {
+        let mut map = queues.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(phone_id) {
+            existing.clone()
+        } else {
+            let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+            let name = format!("phone-input-{phone_id}");
+            let _ = std::thread::Builder::new().name(name).spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    task();
+                }
+            });
+            map.insert(phone_id.to_string(), tx.clone());
+            tx
+        }
+    };
+    let _ = tx.send(Box::new(job));
+}
+
+pub fn shutdown() {
+    ios_usb::shutdown_tunnels();
+}
+
+/// Stop what using phone `phone_id` started: a USB iPhone's `iproxy`
+/// tunnels. Called when its session ends or the phone goes away.
+pub fn released(phone_id: &str) {
+    if let Some(udid) = phone_id.strip_prefix("ios-usb:") {
+        ios_usb::stop_tunnels(udid);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_cmd_with_timeout_kills_hung_subprocess() {
+        // Regression (mobile-mcp #359, #450): hung CLI helpers must fail fast
+        // instead of wedging discovery or capture indefinitely.
+        let started = Instant::now();
+        let err = run_cmd_with_timeout(Path::new("/bin/sleep"), &["5"], Duration::from_millis(120))
+            .unwrap_err();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn run_cmd_with_timeout_drains_large_stdout_without_pipe_deadlock() {
+        // Output > 256 KB exceeds macOS default 64 KB pipe buffer and would
+        // deadlock if stdout were read only after wait().
+        let out = run_cmd_with_timeout(
+            Path::new("/bin/sh"),
+            &["-c", "dd if=/dev/zero bs=1024 count=256 2>/dev/null"],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 256 * 1024);
+    }
+}

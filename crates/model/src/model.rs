@@ -281,13 +281,17 @@ pub struct Moved {
     before_to: Option<Record>,
 }
 
-/// Whether a display in `Displays` is a virtual Agent Display created by
-/// Agent Screen or a physical User Display attached through `use_display`.
+/// What a display handle addresses: a virtual Agent Display created by
+/// Agent Screen, a physical User Display attached through `use_display`,
+/// or a connected Phone Screen attached through `use_display` with
+/// `phone` (ADR 0033). Phones live in their own registry
+/// (`phone::Phones`), never in `Displays`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DisplayKind {
     #[default]
     Virtual,
     User,
+    Phone,
 }
 
 impl DisplayKind {
@@ -295,6 +299,7 @@ impl DisplayKind {
         match self {
             Self::Virtual => "virtual",
             Self::User => "user",
+            Self::Phone => "phone",
         }
     }
 
@@ -302,6 +307,7 @@ impl DisplayKind {
         match tag {
             "virtual" => Some(Self::Virtual),
             "user" => Some(Self::User),
+            "phone" => Some(Self::Phone),
             _ => None,
         }
     }

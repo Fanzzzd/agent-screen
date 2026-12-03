@@ -157,6 +157,14 @@ _Avoid_: red edge, border, indicator, halo
 The Agent Session's standing verdict on one of its windows: keep it for the user to review, or close it. The agent can revise it at any time; the user has the final say when dismissing the display.
 _Avoid_: cleanup flag, keep/delete mark
 
+**Phone Screen** (手机屏幕):
+A phone connected to this Mac: an Android device or emulator over ADB (USB or wireless), an iPhone over USB through WebDriverAgent, an iPhone through macOS iPhone Mirroring, or a booted Xcode iOS Simulator (ADR 0033). An Agent Session attaches with `use_display` and `phone`, and gets a display handle of kind `phone` that `computer`, `get_window_state`, `act_on_element`, `launch_app` and the Takeover tools take; its screen is window 1. It shows as a live tile in Peek and opens in the Viewer, where the user's touch, scroll, keys and hardware buttons (Home and Back in the dock; mute, volume and power as side keys on the card's edge) start a Takeover. Input never moves the Mac's pointer or focus.
+_Avoid_: mobile display, mirrored window, device bay
+
+**Phone Access Request** (手机控制请求):
+An Agent Session asking on the Help Card to connect to a Phone Screen. The user answers Allow (允许) or Decline (拒绝). A phone the user declined or disconnected stays Kept until the user allows it or explicitly instructs the agent in chat.
+_Avoid_: device pairing, phone permission
+
 ## Copy conventions
 
 - One name per concept, in both languages, as the entries above give it.

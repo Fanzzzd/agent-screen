@@ -80,6 +80,77 @@ pub(super) async fn handle(
                 }))
             })
         }
+        // Test hook: register a synthetic connected phone for isolated tests.
+        "debugRegisterPhone" => {
+            let id = p
+                .string("phoneId")
+                .unwrap_or_else(|| "android:test-phone".into());
+            let platform = p
+                .string("platform")
+                .and_then(|s| agent_screen_model::phone::PhonePlatform::parse(&s))
+                .unwrap_or(agent_screen_model::phone::PhonePlatform::Android);
+            let name = p.string("name").unwrap_or_else(|| "Test Pixel".into());
+            let width = p.int("width").unwrap_or(1080).clamp(200, 4000) as u32;
+            let height = p.int("height").unwrap_or(2400).clamp(200, 4000) as u32;
+            let is_physical = p.bool("isPhysical").unwrap_or(true);
+            let info = agent_screen_model::phone::PhoneInfo {
+                id: id.clone(),
+                platform,
+                name,
+                serial: id.clone(),
+                os_version: p.string("osVersion").or_else(|| Some("Android 15".into())),
+                screen_size: (width, height),
+                available: p.bool("available").unwrap_or(true),
+                status_note: p.string("statusNote"),
+                is_physical,
+            };
+            crate::phone::register_test_phone(info);
+            let discovered = off(cx, crate::phone::discover_all).await;
+            let handle = core.update(cx, |c, cx| {
+                c.sync_phones(discovered, cx);
+                c.phones.handle(&id)
+            });
+            Ok(json!({ "phoneId": id, "displayId": handle }))
+        }
+        "debugRemovePhone" => {
+            let id = p
+                .string("phoneId")
+                .unwrap_or_else(|| "android:test-phone".into());
+            crate::phone::remove_test_phone(&id);
+            let discovered = off(cx, crate::phone::discover_all).await;
+            core.update(cx, |c, cx| {
+                c.sync_phones(discovered, cx);
+            });
+            Ok(json!({ "phoneId": id }))
+        }
+        "debugPhoneActions" => {
+            let id = p
+                .string("phoneId")
+                .unwrap_or_else(|| "android:test-phone".into());
+            Ok(json!({ "actions": crate::phone::test_phone_actions(&id) }))
+        }
+        "debugAnswerPhone" => {
+            let allow = p.bool("allow").unwrap_or(true);
+            let req_id = p
+                .int("requestId")
+                .map(|v| v as u64)
+                .or_else(|| core.read_with(cx, |c, _| c.phones.front_request().map(|r| r.id)));
+            let answered =
+                req_id.and_then(|id| core.update(cx, |c, cx| c.answer_phone_access(id, allow, cx)));
+            Ok(json!({ "answered": answered.is_some(), "phoneId": answered }))
+        }
+        "debugPhoneTakeover" => {
+            let id = p.string("phoneId").unwrap_or_default();
+            let active = p.flag("active");
+            let changed = core.update(cx, |c, cx| {
+                if active {
+                    c.take_over_phone(&id, cx)
+                } else {
+                    c.hand_back_phone(&id, cx)
+                }
+            });
+            Ok(json!({ "changed": changed }))
+        }
         // Move any window, by pid and id, to a global point: a test puts a
         // system alert on an agent display with it.
         "debugMoveWindow" => {
@@ -1572,10 +1643,12 @@ async fn debug_show(
     shell
         .update(cx, |shell, cx| {
             shell.debug_menu_at = menu_at;
+            shell.debug_phone = p.string("phoneId").filter(|s| !s.is_empty());
             let shown = shell.debug_show(&surface, id, cx);
             // A surface that opened no menu leaves no point for
             // the next real one.
             shell.debug_menu_at = None;
+            shell.debug_phone = None;
             shown
         })
         .map_err(|e| ControlError::failed(e.to_string()))?

@@ -21,6 +21,7 @@ pub enum Area {
     Elements,
     Browser,
     Screenshots,
+    Phones,
     Recording,
     Settings,
     Release,
@@ -43,6 +44,7 @@ impl Area {
         Area::Elements,
         Area::Browser,
         Area::Screenshots,
+        Area::Phones,
         Area::Recording,
         Area::Settings,
         Area::Release,
@@ -66,6 +68,7 @@ impl Area {
             Area::Elements => "elements",
             Area::Browser => "browser",
             Area::Screenshots => "screenshots",
+            Area::Phones => "phones",
             Area::Recording => "recording",
             Area::Settings => "settings",
             Area::Release => "release",
@@ -97,6 +100,9 @@ impl Area {
             Area::Elements => "get_window_state and act_on_element on menus, selects and controls",
             Area::Browser => "web pages in Chrome, Safari and Electron, and the DevTools pipe",
             Area::Screenshots => "the agent's screenshots",
+            Area::Phones => {
+                "connected Phone Screens through use_display, their tiles, Viewer and Takeover"
+            }
             Area::Recording => "a Recording's video, sound and timeline",
             Area::Settings => "the Settings window and permission setup",
             Area::Release => "self-update and the release bundle",
@@ -396,6 +402,7 @@ pub const SCRIPTS: &[Script] = &[
     script("typedrops", &[AgentInput, Browser], Full, Agent, 1),
     script("unmirror", &[Displays], Full, Agent, 4),
     script("updatewait", &[Displays], Full, Agent, 1),
+    script("phonescreen", &[Phones, Takeover], Core, Hook, 0).hands_off(),
     script("userscreens", &[Autonomy, Settings, Displays], Full, Hook, 0).hands_off(),
     script("viewerdrag", &[ViewerInput], Full, Hook, 2),
     script("viewerheader", &[Viewer, Takeover], Full, Hook, 1).hands_off(),

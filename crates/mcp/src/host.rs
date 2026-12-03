@@ -25,6 +25,7 @@ const INSTRUCTIONS: &[&str] = &[
     "Use launch_app where you would use open -a, and these tools where you would use AppleScript, System Events or screencapture, which act on the user's screen. Use open -a only to show the user something on their own screen when they ask for it.",
     "Call create_display only when a task needs a screen, then launch_app or place_window to put windows on it.",
     "Only when a task must happen on the user's own screen (such as a macOS permission dialog or a window that cannot move), call use_display to attach to a physical screen; it requires the user's opt-in and sends real input through the Input Queue.",
+    "For a phone connected to this Mac (Android, an iPhone over USB, iPhone Mirroring or an iOS Simulator), call use_display with phone; computer and the window tools then operate the phone, never the user's pointer or keyboard.",
     "Operate the whole display with computer, or one window at a time with get_window_state and act_on_element.",
     "To wait for a window to update after an action, call wait_for_change instead of sleeping and taking another screenshot.",
     "On a virtual display, mark each window with set_disposition so the user knows what to keep.",

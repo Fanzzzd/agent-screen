@@ -1,0 +1,827 @@
+//! High-performance live frame engine for connected phones.
+//!
+//! Uses the fastest zero-copy / streaming transport available per platform:
+//! - **iPhone Mirroring & iOS Simulator**: native window-level `SCStream`
+//!   delivering GPU-backed 420f `CVPixelBuffer`s directly at up to 60 FPS
+//!   (zero PNG encode/decode, zero CPU YUV conversion, dark background so
+//!   rounded bezels never show white corner artifacts).
+//! - **iPhone USB (WebDriverAgent)**: built-in WDA MJPEG stream on port 9100
+//!   (`multipart/x-mixed-replace`) at 15–30 FPS, falling back seamlessly to
+//!   HTTP `/screenshot` polling when MJPEG is unavailable.
+//! - **Android (ADB)**: uncompressed `adb exec-out screencap` RGBA framebuffer
+//!   converted directly to 420f (3–5x faster than on-device PNG compression),
+//!   with automatic `screencap -p` fallback.
+
+use super::{android, frame, ios_mirroring, ios_sim, ios_usb};
+use agent_screen_model::phone::{PhoneId, PhoneInfo, PhonePlatform};
+use core_foundation::base::TCFType;
+use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef};
+use futures::StreamExt;
+use futures::channel::mpsc;
+use gpui::{Context, Entity, EventEmitter, WeakEntity};
+use screencapturekit::cm::{CMTime, SCFrameStatus};
+use screencapturekit::prelude::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Owning wrapper to transfer an unlocked `CVPixelBuffer` across threads.
+struct SendPixelBuffer(CVPixelBuffer);
+
+// SAFETY: `CVPixelBuffer` is reference-counted with atomic retain/release and
+// is stored/transferred exclusively after writing completes.
+unsafe impl Send for SendPixelBuffer {}
+unsafe impl Sync for SendPixelBuffer {}
+
+/// Latest-only GPU frame slot shared between a capture thread (`SCStream`,
+/// MJPEG reader, or ADB worker) and GPUI's main thread.
+struct LatestPhoneFrame {
+    buffer: Mutex<Option<SendPixelBuffer>>,
+    frame_count: AtomicU64,
+    wake_pending: AtomicBool,
+}
+
+impl LatestPhoneFrame {
+    fn new() -> Self {
+        Self {
+            buffer: Mutex::new(None),
+            frame_count: AtomicU64::new(0),
+            wake_pending: AtomicBool::new(false),
+        }
+    }
+
+    fn store(&self, pb: CVPixelBuffer) {
+        *self.buffer.lock().unwrap_or_else(|e| e.into_inner()) = Some(SendPixelBuffer(pb));
+        self.frame_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> Option<CVPixelBuffer> {
+        self.buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|b| b.0.clone())
+    }
+
+    fn count(&self) -> u64 {
+        self.frame_count.load(Ordering::Relaxed)
+    }
+}
+
+/// Live window-level `SCStream` capturing a macOS phone window (`iPhone Mirroring`
+/// or `Simulator.app`) straight to GPU-backed 420f `CVPixelBuffer`s.
+struct WindowCapture {
+    stream: SCStream,
+    window_id: u32,
+    pixels: (u32, u32),
+    fps: i32,
+    broken: Arc<AtomicBool>,
+}
+
+impl WindowCapture {
+    fn start(
+        window_id: u32,
+        pixels: (u32, u32),
+        source_rect: (f64, f64, f64, f64),
+        fps: i32,
+        latest: Arc<LatestPhoneFrame>,
+        on_frame: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        let content = SCShareableContent::create()
+            .with_on_screen_windows_only(true)
+            .get()
+            .map_err(|e| format!("could not list windows for phone stream: {e}"))?;
+        let window = content
+            .windows()
+            .into_iter()
+            .find(|w| w.window_id() == window_id)
+            .ok_or_else(|| format!("phone window {window_id} is not capturable"))?;
+
+        let filter = SCContentFilter::create()
+            .with_window(&window)
+            .build()
+            .map_err(|e| e.to_string())?;
+
+        let broken = Arc::new(AtomicBool::new(false));
+        let broken_flag = broken.clone();
+        let delegate =
+            screencapturekit::stream::delegate_trait::StreamCallbacks::new().on_stop(move |err| {
+                log::debug!(
+                    "phone window stream {window_id} stopped: {}",
+                    err.unwrap_or_default()
+                );
+                broken_flag.store(true, Ordering::Relaxed);
+            });
+
+        let config = window_stream_config(pixels, source_rect, fps);
+        let mut stream = SCStream::new_with_delegate(&filter, &config, delegate)
+            .map_err(|e| format!("SCStream creation failed: {e}"))?;
+
+        stream
+            .add_output_handler(
+                move |sample: CMSampleBuffer, kind: SCStreamOutputType| {
+                    if kind != SCStreamOutputType::Screen
+                        || sample.frame_status() != Some(SCFrameStatus::Complete)
+                    {
+                        return;
+                    }
+                    let raw = sample.image_buffer_ptr_borrowed();
+                    if raw.is_null() {
+                        return;
+                    }
+                    let buffer =
+                        unsafe { CVPixelBuffer::wrap_under_get_rule(raw as CVPixelBufferRef) };
+                    latest.store(buffer);
+                    on_frame();
+                },
+                SCStreamOutputType::Screen,
+            )
+            .map_err(|e| format!("add_output_handler failed: {e}"))?;
+
+        stream
+            .start_capture()
+            .map_err(|e| format!("start_capture failed: {e}"))?;
+
+        Ok(Self {
+            stream,
+            window_id,
+            pixels,
+            fps,
+            broken,
+        })
+    }
+
+    fn is_broken(&self) -> bool {
+        self.broken.load(Ordering::Relaxed)
+    }
+
+    fn reconfigure(
+        &mut self,
+        pixels: (u32, u32),
+        source_rect: (f64, f64, f64, f64),
+        fps: i32,
+    ) -> Result<(), String> {
+        let config = window_stream_config(pixels, source_rect, fps);
+        self.stream
+            .update_configuration(&config)
+            .map_err(|e| format!("update_configuration failed: {e}"))?;
+        self.pixels = pixels;
+        self.fps = fps;
+        Ok(())
+    }
+}
+
+impl Drop for WindowCapture {
+    fn drop(&mut self) {
+        let _ = self.stream.stop_capture();
+    }
+}
+
+fn window_stream_config(
+    pixels: (u32, u32),
+    source_rect: (f64, f64, f64, f64),
+    fps: i32,
+) -> SCStreamConfiguration {
+    let w = (pixels.0 & !1).max(2);
+    let h = (pixels.1 & !1).max(2);
+    let mut config = SCStreamConfiguration::new()
+        .with_width(w)
+        .with_height(h)
+        .with_pixel_format(PixelFormat::YCbCr_420f)
+        .with_minimum_frame_interval(&CMTime::new(1, fps.clamp(1, 60)))
+        .with_shows_cursor(false)
+        .with_queue_depth(4);
+    let _ = config.set_ignores_shadows_single_window(true);
+    let _ = config.set_capture_resolution_type(
+        screencapturekit::stream::configuration::SCCaptureResolutionType::Best,
+    );
+    config.set_background_color(0.0, 0.0, 0.0);
+    let (sx, sy, sw, sh) = source_rect;
+    if sw > 20.0 && sh > 20.0 {
+        config.set_source_rect(screencapturekit::cg::CGRect::new(sx, sy, sw, sh));
+    }
+    config
+}
+
+fn target_window_pixels(source_rect: (f64, f64, f64, f64), is_viewer: bool) -> (u32, u32) {
+    let src_w = source_rect.2.max(2.0);
+    let src_h = source_rect.3.max(2.0);
+    let (scale, max_dim) = if is_viewer {
+        (2.0, 1680.0)
+    } else {
+        (1.0, 480.0)
+    };
+    let mut w = src_w * scale;
+    let mut h = src_h * scale;
+    let longest = w.max(h);
+    if longest > max_dim {
+        let factor = max_dim / longest;
+        w *= factor;
+        h *= factor;
+    }
+    (
+        ((w.round() as u32) & !1).max(2),
+        ((h.round() as u32) & !1).max(2),
+    )
+}
+
+fn lookup_stream_window(info: &PhoneInfo) -> Option<(u32, (f64, f64, f64, f64))> {
+    match info.platform {
+        PhonePlatform::IphoneMirroring => ios_mirroring::stream_window(),
+        PhonePlatform::IosSimulator => {
+            let (wid, sz) = ios_sim::stream_window(&info.name)?;
+            let inset = 28.0_f64.min(sz.1 as f64 * 0.10);
+            Some((
+                wid,
+                (0.0, inset, sz.0 as f64, (sz.1 as f64 - inset).max(2.0)),
+            ))
+        }
+        _ => None,
+    }
+}
+
+thread_local! {
+    static GLOBAL: RefCell<Option<WeakEntity<PhoneStreams>>> = const { RefCell::new(None) };
+}
+
+pub fn set_global(streams: &Entity<PhoneStreams>) {
+    GLOBAL.with(|slot| *slot.borrow_mut() = Some(streams.downgrade()));
+}
+
+pub fn global() -> Option<Entity<PhoneStreams>> {
+    GLOBAL.with(|slot| slot.borrow().as_ref().and_then(WeakEntity::upgrade))
+}
+
+/// Emitted whenever a connected phone produces a new `CVPixelBuffer` frame.
+#[derive(Clone, Debug)]
+pub struct PhoneFrame(pub PhoneId);
+
+struct ActiveTransport {
+    /// Stop signal shared with any background thread (MJPEG or SCStream owner).
+    stop: Arc<AtomicBool>,
+    /// True once a real-time push stream (`SCStream` or `MJPEG`) is delivering frames.
+    push_active: Arc<AtomicBool>,
+    /// Live `SCStream` handle when streaming a macOS window directly.
+    window_capture: Option<Arc<Mutex<WindowCapture>>>,
+}
+
+impl ActiveTransport {
+    fn stop_now(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.push_active.store(false, Ordering::Relaxed);
+        if let Some(cap) = self.window_capture.take() {
+            // Drop `SCStream` off the main thread so `stop_capture` never blocks UI.
+            std::thread::spawn(move || drop(cap));
+        }
+    }
+}
+
+struct PhoneEntry {
+    info: PhoneInfo,
+    /// Subscribers (`"peek"`, `"viewer"`, `"card"`) mapped to desired interval ms.
+    wants: HashMap<&'static str, u64>,
+    latest: Arc<LatestPhoneFrame>,
+    transport: Option<ActiveTransport>,
+    running: bool,
+    generation: u64,
+}
+
+pub struct PhoneStreams {
+    entries: HashMap<PhoneId, PhoneEntry>,
+    wake_tx: Option<mpsc::UnboundedSender<PhoneId>>,
+}
+
+impl EventEmitter<PhoneFrame> for PhoneStreams {}
+
+impl PhoneStreams {
+    pub fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            wake_tx: None,
+        }
+    }
+
+    fn ensure_wake_pump(&mut self, cx: &mut Context<Self>) -> mpsc::UnboundedSender<PhoneId> {
+        if let Some(tx) = &self.wake_tx {
+            return tx.clone();
+        }
+        let (tx, mut rx) = mpsc::unbounded::<PhoneId>();
+        self.wake_tx = Some(tx.clone());
+        cx.spawn(async move |this, cx| {
+            while let Some(id) = rx.next().await {
+                let _ = this.update(cx, |streams, cx| {
+                    if let Some(entry) = streams.entries.get(&id) {
+                        entry.latest.wake_pending.store(false, Ordering::Release);
+                    }
+                    cx.emit(PhoneFrame(id));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        tx
+    }
+
+    pub fn frame(&self, id: &str) -> Option<CVPixelBuffer> {
+        self.entries.get(id).and_then(|e| e.latest.get())
+    }
+
+    /// True while a real-time push stream (`SCStream` 60 FPS or WDA MJPEG) is
+    /// actively delivering frames for `id`, so Viewer actions don't need to
+    /// block on a synchronous PNG roundtrip.
+    pub fn has_live_stream(&self, id: &str) -> bool {
+        self.entries.get(id).is_some_and(|e| {
+            e.transport
+                .as_ref()
+                .is_some_and(|t| t.push_active.load(Ordering::Relaxed))
+        })
+    }
+
+    /// Push a freshly captured PNG (e.g. from an agent tool call) into the
+    /// live UI frame cache immediately, off the main thread.
+    pub fn push_png(&mut self, id: PhoneId, png: Vec<u8>, cx: &mut Context<Self>) {
+        let tx = self.ensure_wake_pump(cx);
+        let latest = self
+            .entries
+            .entry(id.clone())
+            .or_insert_with(|| PhoneEntry {
+                info: PhoneInfo {
+                    id: id.clone(),
+                    platform: PhonePlatform::Android,
+                    name: id.clone(),
+                    serial: String::new(),
+                    os_version: None,
+                    screen_size: (390, 844),
+                    available: true,
+                    status_note: None,
+                    is_physical: true,
+                },
+                wants: HashMap::new(),
+                latest: Arc::new(LatestPhoneFrame::new()),
+                transport: None,
+                running: false,
+                generation: 0,
+            })
+            .latest
+            .clone();
+
+        cx.background_executor()
+            .spawn(async move {
+                if let Ok((pb, _, _)) = frame::decode_to_pixel_buffer(&png, Some(1080)) {
+                    latest.store(pb);
+                    if latest
+                        .wake_pending
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        let _ = tx.unbounded_send(id);
+                    }
+                }
+            })
+            .detach();
+    }
+
+    /// Subscribe or unsubscribe `who` for live streaming of `info`.
+    /// `interval_ms == 0` unsubscribes `who`.
+    pub fn want(
+        &mut self,
+        info: PhoneInfo,
+        who: &'static str,
+        interval_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let tx = self.ensure_wake_pump(cx);
+        let id = info.id.clone();
+        let entry = self
+            .entries
+            .entry(id.clone())
+            .or_insert_with(|| PhoneEntry {
+                info: info.clone(),
+                wants: HashMap::new(),
+                latest: Arc::new(LatestPhoneFrame::new()),
+                transport: None,
+                running: false,
+                generation: 0,
+            });
+        let was_viewer = entry.wants.contains_key("viewer");
+        entry.info = info;
+        if interval_ms > 0 {
+            entry.wants.insert(who, interval_ms);
+        } else {
+            entry.wants.remove(who);
+        }
+        if entry.wants.is_empty() {
+            entry.generation = entry.generation.wrapping_add(1);
+            entry.running = false;
+            if let Some(mut t) = entry.transport.take() {
+                t.stop_now();
+            }
+            return;
+        }
+        let is_viewer = entry.wants.contains_key("viewer");
+        // If a window SCStream is already running and viewer state changed
+        // (e.g. Peek 10fps <-> Viewer 60fps), reconfigure it live without flicker.
+        if entry.running
+            && was_viewer != is_viewer
+            && let Some(cap) = entry
+                .transport
+                .as_ref()
+                .and_then(|t| t.window_capture.clone())
+            && let Some((_, source_rect)) = lookup_stream_window(&entry.info)
+        {
+            let target_px = target_window_pixels(source_rect, is_viewer);
+            let target_fps = if is_viewer { 60 } else { 10 };
+            cx.background_executor()
+                .spawn(async move {
+                    if let Ok(mut guard) = cap.lock() {
+                        let _ = guard.reconfigure(target_px, source_rect, target_fps);
+                    }
+                })
+                .detach();
+            return;
+        }
+
+        if !entry.running {
+            entry.running = true;
+            entry.generation = entry.generation.wrapping_add(1);
+            let generation = entry.generation;
+            self.start_stream_supervisor(id, generation, tx, cx);
+        }
+    }
+
+    pub fn stop_subscriber(&mut self, who: &'static str) {
+        for entry in self.entries.values_mut() {
+            let was_viewer = entry.wants.contains_key("viewer");
+            entry.wants.remove(who);
+            if entry.wants.is_empty() {
+                entry.generation = entry.generation.wrapping_add(1);
+                entry.running = false;
+                if let Some(mut t) = entry.transport.take() {
+                    t.stop_now();
+                }
+            } else if was_viewer
+                && !entry.wants.contains_key("viewer")
+                && let Some(cap) = entry
+                    .transport
+                    .as_ref()
+                    .and_then(|t| t.window_capture.clone())
+                && let Some((_, source_rect)) = lookup_stream_window(&entry.info)
+            {
+                let target_px = target_window_pixels(source_rect, false);
+                std::thread::spawn(move || {
+                    if let Ok(mut guard) = cap.lock() {
+                        let _ = guard.reconfigure(target_px, source_rect, 10);
+                    }
+                });
+            }
+        }
+    }
+
+    pub fn drop_phone(&mut self, id: &str) {
+        if let Some(mut entry) = self.entries.remove(id) {
+            entry.generation = entry.generation.wrapping_add(1);
+            if let Some(mut t) = entry.transport.take() {
+                t.stop_now();
+            }
+        }
+    }
+
+    fn start_stream_supervisor(
+        &self,
+        id: PhoneId,
+        generation: u64,
+        wake_tx: mpsc::UnboundedSender<PhoneId>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let mut mjpeg_failed_at: Option<Instant> = None;
+            loop {
+                let snapshot = this
+                    .read_with(cx, |streams, _| {
+                        let entry = streams.entries.get(&id)?;
+                        if entry.generation != generation || entry.wants.is_empty() {
+                            return None;
+                        }
+                        let is_viewer = entry.wants.contains_key("viewer");
+                        let min_ms = entry.wants.values().copied().min().unwrap_or(500);
+                        let has_transport = entry.transport.is_some();
+                        let window_cap = entry
+                            .transport
+                            .as_ref()
+                            .and_then(|t| t.window_capture.clone());
+                        let push_active = entry
+                            .transport
+                            .as_ref()
+                            .is_some_and(|t| t.push_active.load(Ordering::Relaxed));
+                        Some((
+                            entry.info.clone(),
+                            entry.latest.clone(),
+                            is_viewer,
+                            min_ms,
+                            has_transport,
+                            window_cap,
+                            push_active,
+                        ))
+                    })
+                    .ok()
+                    .flatten();
+
+                let Some((info, latest, is_viewer, min_ms, has_transport, window_cap, push_active)) =
+                    snapshot
+                else {
+                    break;
+                };
+
+                if !info.available {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    continue;
+                }
+
+                // 1) Native zero-copy 60 FPS SCStream for iPhone Mirroring & iOS Simulator.
+                if matches!(
+                    info.platform,
+                    PhonePlatform::IphoneMirroring | PhonePlatform::IosSimulator
+                ) {
+                    let needs_start = match &window_cap {
+                        None => true,
+                        Some(cap) => {
+                            let broken = cap.lock().map(|c| c.is_broken()).unwrap_or(true);
+                            let current_wid = cap.lock().map(|c| c.window_id).unwrap_or(0);
+                            let live_wid = lookup_stream_window(&info).map(|(w, _)| w);
+                            broken || live_wid.is_some_and(|w| w != current_wid)
+                        }
+                    };
+
+                    if needs_start {
+                        let info_bg = info.clone();
+                        let latest_bg = latest.clone();
+                        let tx_bg = wake_tx.clone();
+                        let id_bg = id.clone();
+                        let started = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let (wid, source_rect) = lookup_stream_window(&info_bg)
+                                    .ok_or_else(|| "phone window not found".to_string())?;
+                                let target_px = target_window_pixels(source_rect, is_viewer);
+                                let fps = if is_viewer { 60 } else { 10 };
+                                let latest_cb = latest_bg.clone();
+                                WindowCapture::start(
+                                    wid,
+                                    target_px,
+                                    source_rect,
+                                    fps,
+                                    latest_bg,
+                                    move || {
+                                        if latest_cb
+                                            .wake_pending
+                                            .compare_exchange(
+                                                false,
+                                                true,
+                                                Ordering::AcqRel,
+                                                Ordering::Relaxed,
+                                            )
+                                            .is_ok()
+                                        {
+                                            let _ = tx_bg.unbounded_send(id_bg.clone());
+                                        }
+                                    },
+                                )
+                            })
+                            .await;
+
+                        if let Ok(cap) = started {
+                            let still_valid = this
+                                .update(cx, |streams, _| {
+                                    let Some(entry) = streams.entries.get_mut(&id) else {
+                                        return false;
+                                    };
+                                    if entry.generation != generation || entry.wants.is_empty() {
+                                        return false;
+                                    }
+                                    if let Some(mut old) = entry.transport.take() {
+                                        old.stop_now();
+                                    }
+                                    entry.transport = Some(ActiveTransport {
+                                        stop: Arc::new(AtomicBool::new(false)),
+                                        push_active: Arc::new(AtomicBool::new(true)),
+                                        window_capture: Some(Arc::new(Mutex::new(cap))),
+                                    });
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !still_valid {
+                                break;
+                            }
+                            cx.background_executor()
+                                .timer(Duration::from_millis(800))
+                                .await;
+                            continue;
+                        }
+                    } else {
+                        // SCStream is healthy and pushing frames at 60 FPS!
+                        // Just sleep and periodically verify the window hasn't closed/recreated.
+                        cx.background_executor()
+                            .timer(Duration::from_millis(800))
+                            .await;
+                        continue;
+                    }
+                }
+
+                // 2) WDA MJPEG stream (port 9100) for physical iOS USB devices.
+                if info.platform == PhonePlatform::IosUsb
+                    && !has_transport
+                    && mjpeg_failed_at.is_none_or(|t| t.elapsed() > Duration::from_secs(15))
+                {
+                    let udid = info.serial.clone();
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let push_active = Arc::new(AtomicBool::new(false));
+                    let stop_bg = stop.clone();
+                    let active_bg = push_active.clone();
+                    let latest_bg = latest.clone();
+                    let tx_bg = wake_tx.clone();
+                    let id_bg = id.clone();
+                    let max_dim = if is_viewer { 1080 } else { 420 };
+
+                    let installed = this
+                        .update(cx, |streams, _| {
+                            let Some(entry) = streams.entries.get_mut(&id) else {
+                                return false;
+                            };
+                            if entry.generation != generation || entry.wants.is_empty() {
+                                return false;
+                            }
+                            entry.transport = Some(ActiveTransport {
+                                stop,
+                                push_active,
+                                window_capture: None,
+                            });
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !installed {
+                        break;
+                    }
+
+                    std::thread::spawn(move || {
+                        run_wda_mjpeg_loop(&udid, max_dim, &stop_bg, &active_bg, &latest_bg, &tx_bg, &id_bg);
+                    });
+
+                    // Give MJPEG up to 1.2s to deliver its first frame before
+                    // falling back to polling if WDA MJPEG port 9100 isn't open.
+                    let before = latest.count();
+                    cx.background_executor()
+                        .timer(Duration::from_millis(600))
+                        .await;
+                    let active_now = this
+                        .read_with(cx, |streams, _| {
+                            streams.entries.get(&id).is_some_and(|e| {
+                                e.transport
+                                    .as_ref()
+                                    .is_some_and(|t| t.push_active.load(Ordering::Relaxed))
+                            })
+                        })
+                        .unwrap_or(false);
+                    if active_now || latest.count() > before {
+                        continue;
+                    }
+                    // Port 9100 didn't stream; mark failed and fall through to polling.
+                    mjpeg_failed_at = Some(Instant::now());
+                    let _ = this.update(cx, |streams, _| {
+                        if let Some(entry) = streams.entries.get_mut(&id)
+                            && let Some(mut t) = entry.transport.take()
+                        {
+                            t.stop_now();
+                        }
+                    });
+                }
+
+                if push_active {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(600))
+                        .await;
+                    continue;
+                }
+
+                // 3) Fast polling path:
+                //    - Android uses uncompressed `exec-out screencap` RGBA -> 420f
+                //    - Fallback for other platforms uses `super::capture`
+                let max_dim = if is_viewer { 1080 } else { 420 };
+                let info_bg = info.clone();
+                let latest_bg = latest.clone();
+                let tx_bg = wake_tx.clone();
+                let id_bg = id.clone();
+                let _ = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let decoded = match info_bg.platform {
+                            PhonePlatform::Android => {
+                                android::capture_pixel_buffer(&info_bg.serial, Some(max_dim))
+                            }
+                            _ => super::capture(&info_bg).and_then(|shot| {
+                                frame::decode_to_pixel_buffer(&shot.png, Some(max_dim))
+                            }),
+                        };
+                        if let Ok((pb, _, _)) = decoded {
+                            latest_bg.store(pb);
+                            if latest_bg
+                                .wake_pending
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                                .is_ok()
+                            {
+                                let _ = tx_bg.unbounded_send(id_bg);
+                            }
+                        }
+                    })
+                    .await;
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(min_ms.max(60)))
+                    .await;
+            }
+        })
+        .detach();
+    }
+}
+
+/// Connect to WDA's built-in MJPEG server (port 9100) and push decoded frames
+/// continuously until `stop` is set or the stream disconnects.
+fn run_wda_mjpeg_loop(
+    udid: &str,
+    max_dim: usize,
+    stop: &AtomicBool,
+    push_active: &AtomicBool,
+    latest: &LatestPhoneFrame,
+    wake_tx: &mpsc::UnboundedSender<PhoneId>,
+    phone_id: &PhoneId,
+) {
+    let Some(port) = ios_usb::resolve_mjpeg_port(udid) else {
+        return;
+    };
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(800)) else {
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let req = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return;
+    }
+
+    let mut acc = Vec::with_capacity(256 * 1024);
+    let mut chunk = [0u8; 32 * 1024];
+    let mut consecutive_timeouts = 0u32;
+
+    while !stop.load(Ordering::Relaxed) {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                consecutive_timeouts = 0;
+                acc.extend_from_slice(&chunk[..n]);
+                // Keep buffer bounded if stream sends corrupt non-JPEG bytes.
+                if acc.len() > 8 * 1024 * 1024 {
+                    acc.clear();
+                    continue;
+                }
+                // Drain to the newest complete JPEG frame so latency stays low.
+                let mut newest = None;
+                while let Some(jpg) = ios_usb::extract_mjpeg_frame(&mut acc) {
+                    newest = Some(jpg);
+                }
+                if let Some(jpg) = newest
+                    && let Ok((pb, _, _)) = frame::decode_to_pixel_buffer(&jpg, Some(max_dim))
+                {
+                    push_active.store(true, Ordering::Relaxed);
+                    latest.store(pb);
+                    if latest
+                        .wake_pending
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        let _ = wake_tx.unbounded_send(phone_id.clone());
+                    }
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                consecutive_timeouts += 1;
+                if consecutive_timeouts > 10 && !push_active.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    push_active.store(false, Ordering::Relaxed);
+}

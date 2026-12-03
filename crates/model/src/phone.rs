@@ -1,0 +1,1526 @@
+//! Connected phone screens: discovery metadata, session ownership, access
+//! approval under Autonomy Mode, Takeover, coordinate mapping, and key/gesture
+//! rules. Nothing here touches the OS.
+
+use crate::autonomy::Mode;
+use crate::model::Owner;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Canonical identifier for a connected phone or mobile simulator.
+pub type PhoneId = String;
+
+/// First display handle a phone gets (ADR 0033). Agents address a phone
+/// by a `display_id` like any display; CoreGraphics display ids are small
+/// counters or vendor hashes, and a real display with the same id still
+/// wins at the control seam.
+pub const PHONE_HANDLE_BASE: u32 = 0x7E00_0000;
+const PHONE_HANDLE_SPAN: u32 = 0x0100_0000;
+
+/// Whether `handle` lies in the range phone handles are drawn from.
+pub fn is_phone_handle(handle: u32) -> bool {
+    (PHONE_HANDLE_BASE..PHONE_HANDLE_BASE + PHONE_HANDLE_SPAN).contains(&handle)
+}
+
+/// The four supported phone connection backends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PhonePlatform {
+    /// Android physical device (USB/wireless) or Android Emulator via ADB.
+    Android,
+    /// Physical iPhone/iPad connected over USB via WebDriverAgent / XCUITest.
+    IosUsb,
+    /// iPhone controlled through macOS iPhone Mirroring (`com.apple.ScreenContinuity`).
+    IphoneMirroring,
+    /// Xcode iOS Simulator via `xcrun simctl` + `Simulator.app`.
+    IosSimulator,
+}
+
+impl PhonePlatform {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Android => "android",
+            Self::IosUsb => "ios_usb",
+            Self::IphoneMirroring => "iphone_mirroring",
+            Self::IosSimulator => "ios_simulator",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "android" | "adb" => Some(Self::Android),
+            "ios_usb" | "ios-usb" | "wda" | "iphone_usb" | "iphone-usb" => Some(Self::IosUsb),
+            "iphone_mirroring" | "iphone-mirroring" | "mirroring" | "mirror" => {
+                Some(Self::IphoneMirroring)
+            }
+            "ios_simulator" | "ios-simulator" | "simulator" | "sim" | "simctl" => {
+                Some(Self::IosSimulator)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn display_name_en(self) -> &'static str {
+        match self {
+            Self::Android => "Android",
+            Self::IosUsb => "iPhone (USB)",
+            Self::IphoneMirroring => "iPhone Mirroring",
+            Self::IosSimulator => "iOS Simulator",
+        }
+    }
+
+    pub fn display_name_zh(self) -> &'static str {
+        match self {
+            Self::Android => "Android",
+            Self::IosUsb => "iPhone (USB)",
+            Self::IphoneMirroring => "iPhone 镜像",
+            Self::IosSimulator => "iOS 模拟器",
+        }
+    }
+
+    pub fn has_back_button(self) -> bool {
+        matches!(self, Self::Android)
+    }
+
+    pub fn is_ios(self) -> bool {
+        matches!(
+            self,
+            Self::IosUsb | Self::IphoneMirroring | Self::IosSimulator
+        )
+    }
+}
+
+pub fn android_id(serial: &str) -> PhoneId {
+    format!("android:{serial}")
+}
+
+pub fn ios_usb_id(udid: &str) -> PhoneId {
+    format!("ios-usb:{udid}")
+}
+
+pub fn iphone_mirroring_id(key: &str) -> PhoneId {
+    format!("ios-mirror:{key}")
+}
+
+pub fn ios_sim_id(udid: &str) -> PhoneId {
+    format!("ios-sim:{udid}")
+}
+
+/// Static + probed metadata of a discovered phone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhoneInfo {
+    pub id: PhoneId,
+    pub platform: PhonePlatform,
+    pub name: String,
+    pub serial: String,
+    pub os_version: Option<String>,
+    /// Screen dimensions in screenshot pixels `(width, height)`.
+    pub screen_size: (u32, u32),
+    /// Whether the phone is currently ready to accept screenshots and input.
+    pub available: bool,
+    /// Human/agent explanation when `available` is false or setup is needed.
+    pub status_note: Option<String>,
+    /// True for real physical devices; false for Android emulators / iOS simulators.
+    pub is_physical: bool,
+}
+
+impl PhoneInfo {
+    pub fn logical_size(&self) -> (f64, f64) {
+        let (w, h) = self.screen_size;
+        (w.max(1) as f64, h.max(1) as f64)
+    }
+}
+
+/// Where the Agent Session last tapped or dragged on a phone, in screenshot pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PhonePointer {
+    pub x: f64,
+    pub y: f64,
+    pub click: bool,
+    pub seq: u64,
+}
+
+/// A connected phone's live control state inside Agent Screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhoneSession {
+    pub info: PhoneInfo,
+    pub owner: Option<Owner>,
+    /// User took over control in the Viewer; agent input is refused until hand-back.
+    pub takeover: bool,
+    /// Pending help request reason & optional steps.
+    pub help_reason: Option<String>,
+    pub help_steps: Vec<String>,
+    /// Pending control request reason while in Takeover.
+    pub control_request: Option<String>,
+    pub pointer: Option<PhonePointer>,
+    pub user_instruction: Option<String>,
+}
+
+impl PhoneSession {
+    pub fn new(info: PhoneInfo) -> Self {
+        Self {
+            info,
+            owner: None,
+            takeover: false,
+            help_reason: None,
+            help_steps: Vec::new(),
+            control_request: None,
+            pointer: None,
+            user_instruction: None,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match &self.owner {
+            Some(owner) => format!("{} · {}", owner.client, self.info.name),
+            None => self.info.name.clone(),
+        }
+    }
+
+    pub fn agent_name(&self) -> &str {
+        self.owner
+            .as_ref()
+            .map(|o| o.client.as_str())
+            .unwrap_or("agent")
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.owner.is_some()
+    }
+
+    pub fn session_key(&self) -> Option<&str> {
+        self.owner.as_ref().map(|o| o.session_key.as_str())
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "phoneId": self.info.id,
+            "platform": self.info.platform.as_str(),
+            "name": self.info.name,
+            "serial": self.info.serial,
+            "osVersion": self.info.os_version,
+            "screenSize": {
+                "width": self.info.screen_size.0,
+                "height": self.info.screen_size.1,
+            },
+            "available": self.info.available,
+            "statusNote": self.info.status_note,
+            "isPhysical": self.info.is_physical,
+            "attached": self.owner.is_some(),
+            "attachedTo": self.owner.as_ref().map(|o| json!({
+                "client": o.client,
+                "title": o.title,
+            })),
+            "takeover": self.takeover,
+            "helpRequested": self.help_reason.is_some(),
+            "helpReason": self.help_reason,
+            "controlRequested": self.control_request.is_some(),
+        })
+    }
+}
+
+/// Pick the phone `use_display` with `phone` names (ADR 0033): its
+/// phone id, a platform (`android`, `ios_usb`, `iphone_mirroring`,
+/// `ios_simulator`), part of its name, or `any`. Among several matches the
+/// caller's own phone wins, then the only available one. The error lists
+/// the phones to choose from.
+pub fn choose<'a>(
+    ordered: &[&'a PhoneSession],
+    selector: &str,
+    mine: impl Fn(&PhoneSession) -> bool,
+) -> Result<&'a PhoneSession, String> {
+    let wanted = selector.trim();
+    let lower = wanted.to_ascii_lowercase();
+    if ordered.is_empty() {
+        return Err("no phone is connected; plug in an Android or iOS device, open iPhone Mirroring, or boot an iOS Simulator".into());
+    }
+    if let Some(exact) = ordered.iter().find(|p| p.info.id == wanted) {
+        return Ok(exact);
+    }
+    let platform = PhonePlatform::parse(&lower);
+    let matches: Vec<&'a PhoneSession> = ordered
+        .iter()
+        .copied()
+        .filter(|p| match (lower.as_str(), platform) {
+            ("" | "any", _) => true,
+            (_, Some(platform)) => p.info.platform == platform,
+            _ => p.info.name.to_ascii_lowercase().contains(&lower),
+        })
+        .collect();
+    let list = |items: &[&PhoneSession]| {
+        items
+            .iter()
+            .map(|p| {
+                format!(
+                    "{} ({}, {})",
+                    p.info.id,
+                    p.info.name,
+                    p.info.platform.as_str()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if matches.is_empty() {
+        return Err(format!(
+            "no connected phone matches \"{wanted}\"; connected: {}",
+            list(ordered)
+        ));
+    }
+    if matches.len() == 1 {
+        return Ok(matches[0]);
+    }
+    if let Some(own) = matches.iter().find(|p| mine(p)) {
+        return Ok(own);
+    }
+    let available: Vec<_> = matches.iter().filter(|p| p.info.available).collect();
+    if available.len() == 1 {
+        return Ok(available[0]);
+    }
+    Err(format!(
+        "several phones match \"{wanted}\": {}; pass a phone id",
+        list(&matches)
+    ))
+}
+
+/// An unanswered request from an Agent Session to attach to a connected phone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhoneAccessRequest {
+    pub id: u64,
+    pub phone_id: PhoneId,
+    pub phone_name: String,
+    pub platform: PhonePlatform,
+    pub is_physical: bool,
+    pub owner: Owner,
+    /// Set when another Agent Session already owns this phone.
+    pub held_by: Option<String>,
+    /// True when the user previously declined or revoked this phone.
+    pub kept_note: bool,
+    pub reason: Option<String>,
+}
+
+/// Decision made by the Autonomy Mode & ownership rules when an Agent Session
+/// asks to connect to a phone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccessDecision {
+    /// Proceed immediately without showing a confirmation card.
+    Allow,
+    /// Show the approval card and wait for the user's Allow / Decline answer.
+    AskUser {
+        kept_note: bool,
+        held_by: Option<String>,
+    },
+}
+
+/// Pure policy function for phone attachment under Autonomy Mode (ADR 0025 + ADR 0017).
+///
+/// - Another Agent Session's phone is never taken automatically in any mode.
+/// - The user's explicit instruction in chat, relayed by the agent as
+///   `user_instruction` (checked with `access::user_instruction`), replaces the
+///   confirmation click in every mode, as it does for windows and Takeovers:
+///   it allows an unclaimed phone, a Kept one too.
+/// - Without one, a Kept phone (one the user declined or took back) asks.
+/// - In Ask mode, without an instruction, the Phone Access Request card asks.
+/// - In Auto mode, simulators/emulators auto-allow; physical phones auto-allow only
+///   when the user's hands are At Rest.
+/// - In YOLO mode, unclaimed non-kept phones allow immediately.
+pub fn decide_access(
+    mode: Mode,
+    kept: bool,
+    held_by_other: Option<String>,
+    has_user_instruction: bool,
+    is_physical: bool,
+    hands_at_rest: bool,
+) -> AccessDecision {
+    if held_by_other.is_some() {
+        return AccessDecision::AskUser {
+            kept_note: false,
+            held_by: held_by_other,
+        };
+    }
+    if has_user_instruction {
+        return AccessDecision::Allow;
+    }
+    if kept {
+        return AccessDecision::AskUser {
+            kept_note: true,
+            held_by: None,
+        };
+    }
+    match mode {
+        Mode::Ask => AccessDecision::AskUser {
+            kept_note: false,
+            held_by: None,
+        },
+        Mode::Auto => {
+            if !is_physical || hands_at_rest {
+                AccessDecision::Allow
+            } else {
+                AccessDecision::AskUser {
+                    kept_note: false,
+                    held_by: None,
+                }
+            }
+        }
+        Mode::Yolo => AccessDecision::Allow,
+    }
+}
+
+/// Pure state registry for discovered phones, claims, Takeover, Kept phones,
+/// and pending access requests.
+#[derive(Default, Debug)]
+pub struct Phones {
+    pub devices: BTreeMap<PhoneId, PhoneSession>,
+    /// Phones the user declined or explicitly disconnected from an agent.
+    pub kept: BTreeSet<PhoneId>,
+    pub requests: VecDeque<PhoneAccessRequest>,
+    next_request_id: u64,
+    pointer_seq: u64,
+    /// Display handles by phone, stable for the app's run so a phone
+    /// unplugged and plugged back keeps its `display_id`.
+    handles: BTreeMap<PhoneId, u32>,
+}
+
+impl Phones {
+    /// Merge a fresh discovery snapshot into the registry without losing live
+    /// ownership, Takeover, or pointer state for phones that remain connected.
+    /// Phones that disappeared are removed (unless pinned for testing? No, callers
+    /// merge synthetic test phones into `discovered` before calling `sync`).
+    pub fn sync(&mut self, discovered: Vec<PhoneInfo>) -> Vec<PhoneId> {
+        let mut seen = BTreeSet::new();
+        for info in discovered {
+            seen.insert(info.id.clone());
+            if let Some(existing) = self.devices.get_mut(&info.id) {
+                let preserved_size = if info.screen_size.0 > 0 && info.screen_size.1 > 0 {
+                    info.screen_size
+                } else {
+                    existing.info.screen_size
+                };
+                existing.info = PhoneInfo {
+                    screen_size: preserved_size,
+                    ..info
+                };
+            } else {
+                self.devices
+                    .insert(info.id.clone(), PhoneSession::new(info));
+            }
+        }
+        let gone: Vec<PhoneId> = self
+            .devices
+            .keys()
+            .filter(|id| !seen.contains(*id))
+            .cloned()
+            .collect();
+        for id in &gone {
+            self.devices.remove(id);
+            self.requests.retain(|r| &r.phone_id != id);
+        }
+        gone
+    }
+
+    pub fn get(&self, id: &str) -> Option<&PhoneSession> {
+        self.devices.get(id)
+    }
+
+    /// The display handle of `phone_id`, assigned on first use.
+    pub fn handle(&mut self, phone_id: &str) -> u32 {
+        if let Some(handle) = self.handles.get(phone_id) {
+            return *handle;
+        }
+        let handle = PHONE_HANDLE_BASE + (self.handles.len() as u32 % PHONE_HANDLE_SPAN);
+        self.handles.insert(phone_id.to_string(), handle);
+        handle
+    }
+
+    /// The phone a display handle names, if it was ever assigned.
+    pub fn by_handle(&self, handle: u32) -> Option<&PhoneId> {
+        self.handles
+            .iter()
+            .find_map(|(id, h)| (*h == handle).then_some(id))
+    }
+
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut PhoneSession> {
+        self.devices.get_mut(id)
+    }
+
+    /// Ordered for Peek and listings: live agent-owned phones first, then
+    /// available idle phones, then unavailable ones, sorted by name/id.
+    pub fn ordered(&self) -> Vec<&PhoneSession> {
+        let mut list: Vec<&PhoneSession> = self.devices.values().collect();
+        list.sort_by(|a, b| {
+            let rank = |p: &PhoneSession| -> u8 {
+                if p.owner.is_some() {
+                    0
+                } else if p.info.available {
+                    1
+                } else {
+                    2
+                }
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| a.info.name.cmp(&b.info.name))
+                .then_with(|| a.info.id.cmp(&b.info.id))
+        });
+        list
+    }
+
+    /// Attach `owner` to `phone_id`, clearing any prior Kept mark.
+    pub fn attach(
+        &mut self,
+        phone_id: &str,
+        owner: Owner,
+        user_instruction: Option<String>,
+    ) -> Result<(), &'static str> {
+        let Some(phone) = self.devices.get_mut(phone_id) else {
+            return Err("phone not found");
+        };
+        let same_session = phone
+            .owner
+            .as_ref()
+            .is_some_and(|o| o.session_key == owner.session_key);
+        phone.owner = Some(owner);
+        if !same_session {
+            phone.takeover = false;
+            phone.help_reason = None;
+            phone.help_steps.clear();
+            phone.control_request = None;
+            phone.pointer = None;
+            phone.user_instruction = None;
+        }
+        if user_instruction.is_some() {
+            phone.user_instruction = user_instruction;
+        }
+        self.kept.remove(phone_id);
+        Ok(())
+    }
+
+    /// Detach `phone_id`. When `by_user` is true, marks the phone as Kept so
+    /// Auto/YOLO will not immediately re-claim it.
+    pub fn detach(&mut self, phone_id: &str, by_user: bool) -> bool {
+        let Some(phone) = self.devices.get_mut(phone_id) else {
+            return false;
+        };
+        let had = phone.owner.take().is_some();
+        phone.takeover = false;
+        phone.help_reason = None;
+        phone.help_steps.clear();
+        phone.control_request = None;
+        phone.pointer = None;
+        phone.user_instruction = None;
+        if by_user {
+            self.kept.insert(phone_id.to_string());
+        }
+        had
+    }
+
+    /// Release all phones owned by a closed control connection.
+    pub fn release_connection(&mut self, connection: u64) -> Vec<PhoneId> {
+        let ids: Vec<PhoneId> = self
+            .devices
+            .iter()
+            .filter(|(_, p)| p.owner.as_ref().is_some_and(|o| o.connection == connection))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &ids {
+            self.detach(id, false);
+        }
+        self.requests.retain(|r| r.owner.connection != connection);
+        ids
+    }
+
+    /// Enqueue a pending user approval card for `phone_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_request(
+        &mut self,
+        phone_id: PhoneId,
+        phone_name: String,
+        platform: PhonePlatform,
+        is_physical: bool,
+        owner: Owner,
+        held_by: Option<String>,
+        kept_note: bool,
+        reason: Option<String>,
+    ) -> u64 {
+        self.next_request_id += 1;
+        let id = self.next_request_id;
+        self.requests.push_back(PhoneAccessRequest {
+            id,
+            phone_id,
+            phone_name,
+            platform,
+            is_physical,
+            owner,
+            held_by,
+            kept_note,
+            reason,
+        });
+        id
+    }
+
+    pub fn front_request(&self) -> Option<&PhoneAccessRequest> {
+        self.requests.front()
+    }
+
+    pub fn take_request(&mut self, request_id: u64) -> Option<PhoneAccessRequest> {
+        let idx = self.requests.iter().position(|r| r.id == request_id)?;
+        self.requests.remove(idx)
+    }
+
+    pub fn begin_takeover(&mut self, phone_id: &str) -> bool {
+        let Some(phone) = self.devices.get_mut(phone_id) else {
+            return false;
+        };
+        if phone.owner.is_none() || phone.takeover {
+            return false;
+        }
+        phone.takeover = true;
+        true
+    }
+
+    pub fn end_takeover(&mut self, phone_id: &str) -> bool {
+        let Some(phone) = self.devices.get_mut(phone_id) else {
+            return false;
+        };
+        if !phone.takeover {
+            return false;
+        }
+        phone.takeover = false;
+        phone.control_request = None;
+        phone.help_reason = None;
+        phone.help_steps.clear();
+        true
+    }
+
+    pub fn request_help(&mut self, phone_id: &str, reason: String, steps: Vec<String>) -> bool {
+        let Some(phone) = self.devices.get_mut(phone_id) else {
+            return false;
+        };
+        if phone.owner.is_none() {
+            return false;
+        }
+        phone.help_reason = Some(reason);
+        phone.help_steps = steps;
+        true
+    }
+
+    pub fn clear_help(&mut self, phone_id: &str) -> bool {
+        let Some(phone) = self.devices.get_mut(phone_id) else {
+            return false;
+        };
+        let had = phone.help_reason.take().is_some();
+        phone.help_steps.clear();
+        had
+    }
+
+    pub fn request_control(&mut self, phone_id: &str, reason: String) -> bool {
+        let Some(phone) = self.devices.get_mut(phone_id) else {
+            return false;
+        };
+        if !phone.takeover {
+            return false;
+        }
+        phone.control_request = Some(reason);
+        true
+    }
+
+    pub fn note_pointer(&mut self, phone_id: &str, x: f64, y: f64, click: bool) {
+        let Some(phone) = self.devices.get_mut(phone_id) else {
+            return;
+        };
+        self.pointer_seq += 1;
+        phone.pointer = Some(PhonePointer {
+            x,
+            y,
+            click,
+            seq: self.pointer_seq,
+        });
+    }
+
+    pub fn update_screen_size(&mut self, phone_id: &str, size: (u32, u32)) {
+        if size.0 == 0 || size.1 == 0 {
+            return;
+        }
+        if let Some(phone) = self.devices.get_mut(phone_id) {
+            phone.info.screen_size = size;
+        }
+    }
+}
+
+/// Unified logical hardware/navigation keys across Android and iOS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PhoneKey {
+    Home,
+    Back,
+    Recents,
+    Power,
+    Lock,
+    Unlock,
+    Mute,
+    VolumeUp,
+    VolumeDown,
+    Enter,
+    Backspace,
+    Tab,
+    Escape,
+    Up,
+    Down,
+    Left,
+    Right,
+    Menu,
+    Wake,
+    Sleep,
+}
+
+impl PhoneKey {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "home" => Some(Self::Home),
+            "back" => Some(Self::Back),
+            "recents" | "app_switcher" | "appswitcher" | "overview" => Some(Self::Recents),
+            "power" => Some(Self::Power),
+            "lock" => Some(Self::Lock),
+            "unlock" => Some(Self::Unlock),
+            "mute" | "silent" | "ringer" | "action" => Some(Self::Mute),
+            "volume_up" | "volumeup" | "vol_up" => Some(Self::VolumeUp),
+            "volume_down" | "volumedown" | "vol_down" => Some(Self::VolumeDown),
+            "enter" | "return" => Some(Self::Enter),
+            "backspace" | "delete" => Some(Self::Backspace),
+            "tab" => Some(Self::Tab),
+            "escape" | "esc" => Some(Self::Escape),
+            "up" | "arrow_up" => Some(Self::Up),
+            "down" | "arrow_down" => Some(Self::Down),
+            "left" | "arrow_left" => Some(Self::Left),
+            "right" | "arrow_right" => Some(Self::Right),
+            "menu" => Some(Self::Menu),
+            "wake" | "wakeup" => Some(Self::Wake),
+            "sleep" => Some(Self::Sleep),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Back => "back",
+            Self::Recents => "recents",
+            Self::Power => "power",
+            Self::Lock => "lock",
+            Self::Unlock => "unlock",
+            Self::Mute => "mute",
+            Self::VolumeUp => "volume_up",
+            Self::VolumeDown => "volume_down",
+            Self::Enter => "enter",
+            Self::Backspace => "backspace",
+            Self::Tab => "tab",
+            Self::Escape => "escape",
+            Self::Up => "up",
+            Self::Down => "down",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Menu => "menu",
+            Self::Wake => "wake",
+            Self::Sleep => "sleep",
+        }
+    }
+
+    /// Standard Android `KeyEvent` integer keycode.
+    pub fn android_keycode(self) -> Option<u32> {
+        Some(match self {
+            Self::Home => 3,
+            Self::Back => 4,
+            Self::Up => 19,
+            Self::Down => 20,
+            Self::Left => 21,
+            Self::Right => 22,
+            Self::VolumeUp => 24,
+            Self::VolumeDown => 25,
+            Self::Power | Self::Lock => 26,
+            Self::Tab => 61,
+            Self::Enter => 66,
+            Self::Backspace => 67,
+            Self::Menu => 82,
+            Self::Escape => 111,
+            Self::Mute => 164,
+            Self::Recents => 187,
+            Self::Sleep => 223,
+            Self::Wake | Self::Unlock => 224,
+        })
+    }
+
+    /// WebDriverAgent `/wda/pressButton` hardware button name, if applicable.
+    pub fn wda_button(self) -> Option<&'static str> {
+        match self {
+            Self::Home => Some("home"),
+            Self::VolumeUp => Some("volumeUp"),
+            Self::VolumeDown => Some("volumeDown"),
+            _ => None,
+        }
+    }
+
+    /// Whether `platform`'s backend can trigger this hardware/navigation key.
+    pub fn supported_on(self, platform: PhonePlatform) -> bool {
+        match platform {
+            PhonePlatform::Android => self.android_keycode().is_some(),
+            PhonePlatform::IosUsb => matches!(
+                self,
+                Self::Home
+                    | Self::Lock
+                    | Self::Power
+                    | Self::Sleep
+                    | Self::Unlock
+                    | Self::Wake
+                    | Self::VolumeUp
+                    | Self::VolumeDown
+                    | Self::Enter
+                    | Self::Backspace
+                    | Self::Back
+            ),
+            PhonePlatform::IosSimulator => matches!(
+                self,
+                Self::Home
+                    | Self::Lock
+                    | Self::Power
+                    | Self::Enter
+                    | Self::Backspace
+                    | Self::Escape
+                    | Self::Back
+            ),
+            PhonePlatform::IphoneMirroring => matches!(
+                self,
+                Self::Home
+                    | Self::Recents
+                    | Self::Menu
+                    | Self::Enter
+                    | Self::Backspace
+                    | Self::Tab
+                    | Self::Escape
+                    | Self::Up
+                    | Self::Down
+                    | Self::Left
+                    | Self::Right
+                    | Self::Back
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl ScrollDirection {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "up" => Some(Self::Up),
+            "down" => Some(Self::Down),
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
+}
+
+/// Map a window-local point `(x, y)` inside `content_rect` (`[x, y, w, h]`) to
+/// phone screenshot pixels `(px, py)`. Returns `None` if outside the phone image.
+pub fn map_viewer_point(
+    point: (f64, f64),
+    content_rect: [f64; 4],
+    screen_size: (u32, u32),
+) -> Option<(f64, f64)> {
+    let [rx, ry, rw, rh] = content_rect;
+    if rw <= 0.0 || rh <= 0.0 || screen_size.0 == 0 || screen_size.1 == 0 {
+        return None;
+    }
+    let (px, py) = point;
+    if px < rx || px > rx + rw || py < ry || py > ry + rh {
+        return None;
+    }
+    let u = ((px - rx) / rw).clamp(0.0, 1.0);
+    let v = ((py - ry) / rh).clamp(0.0, 1.0);
+    Some((
+        (u * (screen_size.0.saturating_sub(1) as f64)).round(),
+        (v * (screen_size.1.saturating_sub(1) as f64)).round(),
+    ))
+}
+
+/// Touch gesture synthesized from a user mouse press + drag + release in the Viewer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ViewerGesture {
+    Tap {
+        x: f64,
+        y: f64,
+    },
+    LongPress {
+        x: f64,
+        y: f64,
+        duration_ms: u64,
+    },
+    Swipe {
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        duration_ms: u64,
+    },
+}
+
+/// Classify a Viewer pointer press..release in phone screenshot pixels.
+pub fn classify_gesture(
+    start: (f64, f64),
+    end: (f64, f64),
+    elapsed_ms: u64,
+    screen_size: (u32, u32),
+) -> ViewerGesture {
+    let dx = end.0 - start.0;
+    let dy = end.1 - start.1;
+    let dist = (dx * dx + dy * dy).sqrt();
+    let min_dim = screen_size.0.min(screen_size.1).max(320) as f64;
+    let threshold = (min_dim * 0.025).clamp(12.0, 36.0);
+    if dist < threshold {
+        if elapsed_ms >= 450 {
+            ViewerGesture::LongPress {
+                x: start.0,
+                y: start.1,
+                duration_ms: elapsed_ms.clamp(450, 3000),
+            }
+        } else {
+            ViewerGesture::Tap {
+                x: start.0,
+                y: start.1,
+            }
+        }
+    } else {
+        ViewerGesture::Swipe {
+            x1: start.0,
+            y1: start.1,
+            x2: end.0,
+            y2: end.1,
+            duration_ms: elapsed_ms.clamp(80, 2000),
+        }
+    }
+}
+
+/// Translate a high-level scroll intent (`direction`, `amount` 1..10) into a
+/// touch swipe `((x1, y1), (x2, y2), duration_ms)` in screenshot pixels.
+///
+/// Scrolling *down* reveals lower content, so the finger moves *up* (`y2 < y1`).
+pub fn scroll_to_swipe(
+    origin: Option<(f64, f64)>,
+    direction: ScrollDirection,
+    amount: u32,
+    screen_size: (u32, u32),
+) -> ((f64, f64), (f64, f64), u64) {
+    let w = screen_size.0.max(1) as f64;
+    let h = screen_size.1.max(1) as f64;
+    let (cx, cy) = origin.unwrap_or((w * 0.5, h * 0.5));
+    let factor = (amount.clamp(1, 10) as f64) / 5.0; // 0.2 .. 2.0
+    let span_y = (h * 0.25 * factor).clamp(h * 0.10, h * 0.72);
+    let span_x = (w * 0.28 * factor).clamp(w * 0.12, w * 0.76);
+    let mx = (w * 0.05).max(8.0);
+    let my = (h * 0.08).max(16.0);
+    let clamp_x = |x: f64| x.clamp(mx, (w - mx).max(mx));
+    let clamp_y = |y: f64| y.clamp(my, (h - my).max(my));
+
+    let ((x1, y1), (x2, y2)) = match direction {
+        ScrollDirection::Down => (
+            (clamp_x(cx), clamp_y(cy + span_y * 0.5)),
+            (clamp_x(cx), clamp_y(cy - span_y * 0.5)),
+        ),
+        ScrollDirection::Up => (
+            (clamp_x(cx), clamp_y(cy - span_y * 0.5)),
+            (clamp_x(cx), clamp_y(cy + span_y * 0.5)),
+        ),
+        ScrollDirection::Right => (
+            (clamp_x(cx + span_x * 0.5), clamp_y(cy)),
+            (clamp_x(cx - span_x * 0.5), clamp_y(cy)),
+        ),
+        ScrollDirection::Left => (
+            (clamp_x(cx - span_x * 0.5), clamp_y(cy)),
+            (clamp_x(cx + span_x * 0.5), clamp_y(cy)),
+        ),
+    };
+    let duration = (220 + (amount.clamp(1, 10) as u64) * 25).clamp(220, 500);
+    ((x1.round(), y1.round()), (x2.round(), y2.round()), duration)
+}
+
+/// Compute the WebDriverAgent pixel-to-point scale factor (`px / pt`).
+///
+/// Prefers WDA's explicit `/wda/screen` `scale` when valid (`1.0..=4.0`).
+/// Otherwise derives an orientation-invariant ratio from the long edges of the
+/// screenshot and `/window/size` so landscape screenshots paired with portrait
+/// `/window/size` reports (mobile-mcp #554) or Dynamic Island height deltas
+/// (midscene #2683) do not corrupt touch coordinates.
+pub fn wda_point_scale(
+    pixel_size: (u32, u32),
+    logical_size: Option<(f64, f64)>,
+    reported_scale: Option<f64>,
+) -> f64 {
+    if let Some(scale) = reported_scale
+        && scale.is_finite()
+        && (1.0..=4.0).contains(&scale)
+    {
+        return scale;
+    }
+    if let Some((lw, lh)) = logical_size
+        && lw.is_finite()
+        && lh.is_finite()
+        && lw > 0.0
+        && lh > 0.0
+        && pixel_size.0 > 0
+        && pixel_size.1 > 0
+    {
+        let long_px = pixel_size.0.max(pixel_size.1) as f64;
+        let long_pt = lw.max(lh);
+        let raw = (long_px / long_pt).clamp(1.0, 4.0);
+        let rounded = raw.round();
+        if (raw - rounded).abs() <= 0.05 && (1.0..=4.0).contains(&rounded) {
+            return rounded;
+        }
+        return raw;
+    }
+    3.0
+}
+
+/// Escape ASCII text for `adb shell input text`.
+///
+/// Returns `None` for non-ASCII text, control/newline characters, or strings
+/// containing `%` (Android's `input text` expands `%s` after shell unescaping,
+/// mangling literal `%` characters; callers fall back to IME/clipboard paste).
+pub fn adb_escape_ascii(text: &str) -> Option<String> {
+    if !text.is_ascii() {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for ch in text.chars() {
+        match ch {
+            ' ' => out.push_str("%s"),
+            '%' => return None,
+            '\\' | '"' | '\'' | '$' | '`' | '&' | ';' | '(' | ')' | '<' | '>' | '|' | '*' | '?'
+            | '~' | '#' | '{' | '}' | '[' | ']' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' | '\r' | '\t' => return None,
+            c if c.is_ascii_control() => return None,
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+/// Split ASCII text into bounded escaped bursts for `adb shell input text` so
+/// long strings do not drop characters in Android's input queue (midscene #2056).
+pub fn adb_ascii_chunks(text: &str, max_chars: usize) -> Option<Vec<String>> {
+    if text.is_empty() {
+        return Some(Vec::new());
+    }
+    if !text.is_ascii() {
+        return None;
+    }
+    let step = max_chars.max(1);
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let end = (start + step).min(text.len());
+        chunks.push(adb_escape_ascii(&text[start..end])?);
+        start = end;
+    }
+    Some(chunks)
+}
+
+/// Whether a `Simulator.app` window titled `title` shows the simulator named
+/// `device_name` (as `simctl` names it, with or without " (Simulator)").
+///
+/// Recent Xcode titles the window with the device name alone ("iPhone 16");
+/// older releases append the OS ("iPhone 16 – iOS 18.2"). A longer name that
+/// merely starts with it ("iPhone 16 Pro") is another device.
+pub fn simulator_title_matches(title: &str, device_name: &str) -> bool {
+    let name = device_name
+        .strip_suffix(" (Simulator)")
+        .unwrap_or(device_name)
+        .trim();
+    if name.is_empty() {
+        return false;
+    }
+    let title = title.trim();
+    match title.strip_prefix(name) {
+        Some("") => true,
+        Some(rest) => {
+            let rest = rest.trim_start();
+            rest.starts_with('–') || rest.starts_with('—') || rest.starts_with('-')
+        }
+        None => false,
+    }
+}
+
+/// Quote one argument for the POSIX `sh` that `adb shell` runs on the phone.
+///
+/// `adb shell` joins its arguments with spaces and hands the line to `sh`, so
+/// every agent-supplied argument must be single-quoted. Returns `None` for NUL
+/// or other control characters, which have no business in a package name or
+/// URL and could end the command early.
+pub fn sh_single_quote(arg: &str) -> Option<String> {
+    if arg.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(format!("'{}'", arg.replace('\'', "'\\''")))
+}
+
+/// What `launch_app` starts on an Android phone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AndroidLaunch {
+    /// `package/activity`, started with `am start -n`.
+    Component(String),
+    /// A package name, started through its launcher intent with `monkey -p`.
+    Package(String),
+}
+
+fn is_android_package(s: &str) -> bool {
+    !s.is_empty()
+        && s.split('.').all(|part| {
+            part.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+fn is_android_class(s: &str) -> bool {
+    let s = s.strip_prefix('.').unwrap_or(s);
+    !s.is_empty()
+        && s.split('.').all(|part| {
+            part.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        })
+}
+
+/// Validate an Android `launch_app` target: a package name (`com.example.app`)
+/// or a component (`com.example.app/.MainActivity`). Anything else is refused
+/// before it reaches the phone's shell.
+pub fn android_launch_target(app: &str) -> Result<AndroidLaunch, String> {
+    let app = app.trim();
+    match app.split_once('/') {
+        Some((pkg, class)) if is_android_package(pkg) && is_android_class(class) => {
+            Ok(AndroidLaunch::Component(app.to_string()))
+        }
+        None if is_android_package(app) => Ok(AndroidLaunch::Package(app.to_string())),
+        _ => Err(format!(
+            "invalid Android app {app:?}: use a package name (com.example.app) or a component (com.example.app/.MainActivity)"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str, name: &str, platform: PhonePlatform, available: bool) -> PhoneSession {
+        PhoneSession::new(PhoneInfo {
+            id: id.into(),
+            platform,
+            name: name.into(),
+            serial: id.into(),
+            os_version: None,
+            screen_size: (1080, 2400),
+            available,
+            status_note: None,
+            is_physical: true,
+        })
+    }
+
+    #[test]
+    fn choose_finds_a_phone_by_id_platform_name_or_any() {
+        let pixel = session("android:p", "Pixel 8", PhonePlatform::Android, true);
+        let sim = session("ios-sim:s", "iPhone 16", PhonePlatform::IosSimulator, true);
+        let off = session("android:o", "Old Galaxy", PhonePlatform::Android, false);
+        let all = [&pixel, &sim, &off];
+        let pick = |sel: &str| choose(&all, sel, |_| false).map(|p| p.info.id.clone());
+        assert_eq!(pick("ios-sim:s").unwrap(), "ios-sim:s");
+        assert_eq!(pick("ios_simulator").unwrap(), "ios-sim:s");
+        assert_eq!(pick("pixel").unwrap(), "android:p");
+        // Two Android phones, one available.
+        assert_eq!(pick("android").unwrap(), "android:p");
+        let err = pick("any").unwrap_err();
+        assert!(
+            err.contains("several phones") && err.contains("iPhone 16"),
+            "{err}"
+        );
+        let err = pick("nokia").unwrap_err();
+        assert!(err.contains("Pixel 8"), "{err}");
+        // The caller's own phone wins among several.
+        let own = choose(&all, "any", |p| p.info.id == "ios-sim:s").unwrap();
+        assert_eq!(own.info.id, "ios-sim:s");
+        assert!(
+            choose(&[], "any", |_| false)
+                .unwrap_err()
+                .contains("no phone")
+        );
+        assert_eq!(choose(&[&sim], "", |_| false).unwrap().info.id, "ios-sim:s");
+    }
+
+    #[test]
+    fn phone_handles_are_stable_and_apart_from_display_ids() {
+        let mut phones = Phones::default();
+        let a = phones.handle("android:one");
+        let b = phones.handle("ios-sim:two");
+        assert_ne!(a, b);
+        assert_eq!(phones.handle("android:one"), a);
+        assert!(is_phone_handle(a) && is_phone_handle(b));
+        assert!(!is_phone_handle(1) && !is_phone_handle(69_732_928));
+        assert_eq!(phones.by_handle(b).map(String::as_str), Some("ios-sim:two"));
+        assert_eq!(phones.by_handle(a + 7), None);
+        // A phone that went away and came back keeps its handle.
+        phones.sync(vec![]);
+        assert_eq!(phones.handle("ios-sim:two"), b);
+    }
+
+    fn owner(session: &str, client: &str, conn: u64) -> Owner {
+        Owner {
+            session_key: session.into(),
+            client: client.into(),
+            title: "Mobile test".into(),
+            connection: conn,
+        }
+    }
+
+    fn android_phone(serial: &str, physical: bool) -> PhoneInfo {
+        PhoneInfo {
+            id: android_id(serial),
+            platform: PhonePlatform::Android,
+            name: if physical {
+                "Pixel 9"
+            } else {
+                "Android Emulator"
+            }
+            .into(),
+            serial: serial.into(),
+            os_version: Some("15".into()),
+            screen_size: (1080, 2400),
+            available: true,
+            status_note: None,
+            is_physical: physical,
+        }
+    }
+
+    #[test]
+    fn access_policy_respects_autonomy_kept_and_other_sessions() {
+        // Ask mode always asks without explicit user instruction.
+        assert_eq!(
+            decide_access(Mode::Ask, false, None, false, true, true),
+            AccessDecision::AskUser {
+                kept_note: false,
+                held_by: None
+            }
+        );
+        // Explicit user instruction allows unclaimed phone even in Ask mode.
+        assert_eq!(
+            decide_access(Mode::Ask, false, None, true, true, false),
+            AccessDecision::Allow
+        );
+        // Another session's phone ALWAYS asks, even in YOLO with user_instruction.
+        assert_eq!(
+            decide_access(Mode::Yolo, false, Some("Codex".into()), true, false, true),
+            AccessDecision::AskUser {
+                kept_note: false,
+                held_by: Some("Codex".into())
+            }
+        );
+        // Kept phone is never auto-claimed in Auto or YOLO without explicit instruction.
+        assert_eq!(
+            decide_access(Mode::Yolo, true, None, false, false, true),
+            AccessDecision::AskUser {
+                kept_note: true,
+                held_by: None
+            }
+        );
+        // Auto mode allows emulators immediately, physical phones only at rest.
+        assert_eq!(
+            decide_access(Mode::Auto, false, None, false, false, false),
+            AccessDecision::Allow
+        );
+        assert_eq!(
+            decide_access(Mode::Auto, false, None, false, true, false),
+            AccessDecision::AskUser {
+                kept_note: false,
+                held_by: None
+            }
+        );
+        assert_eq!(
+            decide_access(Mode::Auto, false, None, false, true, true),
+            AccessDecision::Allow
+        );
+        // YOLO allows physical phones immediately when unclaimed & not kept.
+        assert_eq!(
+            decide_access(Mode::Yolo, false, None, false, true, false),
+            AccessDecision::Allow
+        );
+    }
+
+    #[test]
+    fn user_instruction_replaces_the_click_but_not_another_sessions_phone() {
+        for mode in [Mode::Ask, Mode::Auto, Mode::Yolo] {
+            // A Kept phone, a physical phone while the user's hands are busy.
+            assert_eq!(
+                decide_access(mode, true, None, true, true, false),
+                AccessDecision::Allow,
+                "{mode:?}"
+            );
+            assert_eq!(
+                decide_access(mode, false, Some("Codex".into()), true, true, true),
+                AccessDecision::AskUser {
+                    kept_note: false,
+                    held_by: Some("Codex".into())
+                },
+                "{mode:?}"
+            );
+        }
+        // Ask without words always shows the card, kept or not.
+        assert_eq!(
+            decide_access(Mode::Ask, true, None, false, false, true),
+            AccessDecision::AskUser {
+                kept_note: true,
+                held_by: None
+            }
+        );
+    }
+
+    #[test]
+    fn phones_registry_preserves_state_across_sync_and_handles_takeover() {
+        let mut reg = Phones::default();
+        let emu = android_phone("emulator-5640", false);
+        let id = emu.id.clone();
+        reg.sync(vec![emu.clone()]);
+        assert_eq!(reg.ordered().len(), 1);
+
+        reg.attach(&id, owner("s1", "Claude Code", 10), None)
+            .unwrap();
+        assert!(reg.begin_takeover(&id));
+        assert!(reg.get(&id).unwrap().takeover);
+        assert!(reg.request_control(&id, "ready to continue".into()));
+
+        // Re-syncing keeps ownership & takeover intact.
+        reg.sync(vec![emu]);
+        let p = reg.get(&id).unwrap();
+        assert!(p.takeover);
+        assert_eq!(p.session_key(), Some("s1"));
+        assert_eq!(p.control_request.as_deref(), Some("ready to continue"));
+
+        // Hand back clears takeover and control request.
+        assert!(reg.end_takeover(&id));
+        assert!(!reg.get(&id).unwrap().takeover);
+        assert!(reg.get(&id).unwrap().control_request.is_none());
+
+        // Disconnecting the connection releases ownership.
+        let released = reg.release_connection(10);
+        assert_eq!(released, vec![id.clone()]);
+        assert!(reg.get(&id).unwrap().owner.is_none());
+
+        // User detach marks kept.
+        reg.attach(&id, owner("s2", "Codex", 11), None).unwrap();
+        assert!(reg.detach(&id, true));
+        assert!(reg.kept.contains(&id));
+    }
+
+    #[test]
+    fn coordinate_mapping_and_gestures_work_for_portrait_phones() {
+        // Content rect inside Viewer: x=100, y=50, w=300, h=600
+        let rect = [100.0, 50.0, 300.0, 600.0];
+        let size = (1080, 2160);
+        assert_eq!(map_viewer_point((50.0, 100.0), rect, size), None);
+        let mid = map_viewer_point((250.0, 350.0), rect, size).unwrap();
+        assert!((mid.0 - 540.0).abs() <= 1.0);
+        assert!((mid.1 - 1080.0).abs() <= 1.0);
+
+        assert_eq!(
+            classify_gesture((500.0, 500.0), (504.0, 503.0), 120, size),
+            ViewerGesture::Tap { x: 500.0, y: 500.0 }
+        );
+        assert_eq!(
+            classify_gesture((500.0, 500.0), (502.0, 501.0), 700, size),
+            ViewerGesture::LongPress {
+                x: 500.0,
+                y: 500.0,
+                duration_ms: 700
+            }
+        );
+        assert_eq!(
+            classify_gesture((500.0, 1500.0), (500.0, 400.0), 260, size),
+            ViewerGesture::Swipe {
+                x1: 500.0,
+                y1: 1500.0,
+                x2: 500.0,
+                y2: 400.0,
+                duration_ms: 260
+            }
+        );
+    }
+
+    #[test]
+    fn scroll_direction_maps_to_natural_finger_swipe() {
+        let ((x1, y1), (x2, y2), _) = scroll_to_swipe(None, ScrollDirection::Down, 5, (1080, 2400));
+        assert_eq!(x1, x2);
+        assert!(y2 < y1, "scroll down moves finger up");
+
+        let ((x1, y1), (x2, y2), _) = scroll_to_swipe(None, ScrollDirection::Up, 5, (1080, 2400));
+        assert_eq!(x1, x2);
+        assert!(y2 > y1, "scroll up moves finger down");
+    }
+
+    #[test]
+    fn adb_ascii_escaping_handles_spaces_rejects_percent_and_chunks_long_text() {
+        assert_eq!(
+            adb_escape_ascii("hello world!").as_deref(),
+            Some("hello%sworld!")
+        );
+        assert_eq!(adb_escape_ascii("a&b$c").as_deref(), Some("a\\&b\\$c"));
+        assert_eq!(adb_escape_ascii("100%sure"), None);
+        assert_eq!(adb_escape_ascii("line1\nline2"), None);
+        assert_eq!(adb_escape_ascii("你好"), None);
+
+        // Regression (midscene #2056): long ASCII strings chunk cleanly.
+        let long = "a".repeat(110);
+        let chunks = adb_ascii_chunks(&long, 48).unwrap();
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].len(), 48);
+        assert_eq!(chunks[1].len(), 48);
+        assert_eq!(chunks[2].len(), 14);
+        assert_eq!(adb_ascii_chunks("discount 50% off", 48), None);
+    }
+
+    #[test]
+    fn simulator_title_matches_only_the_named_device() {
+        assert!(simulator_title_matches(
+            "iPhone 16",
+            "iPhone 16 (Simulator)"
+        ));
+        assert!(simulator_title_matches("iPhone 16 – iOS 18.2", "iPhone 16"));
+        assert!(simulator_title_matches("iPhone 16 - iOS 18.2", "iPhone 16"));
+        assert!(!simulator_title_matches(
+            "iPhone 16 Pro",
+            "iPhone 16 (Simulator)"
+        ));
+        assert!(!simulator_title_matches(
+            "iPhone 16 Pro – iOS 18.2",
+            "iPhone 16"
+        ));
+        assert!(!simulator_title_matches("Simulator", "iPhone 16"));
+        assert!(!simulator_title_matches("iPhone 16", " (Simulator)"));
+    }
+
+    #[test]
+    fn sh_single_quote_keeps_metacharacters_literal_and_rejects_control() {
+        assert_eq!(
+            sh_single_quote("https://a.test/?x=1&y=2").as_deref(),
+            Some("'https://a.test/?x=1&y=2'")
+        );
+        assert_eq!(
+            sh_single_quote("a'; reboot; '").as_deref(),
+            Some(r#"'a'\''; reboot; '\'''"#)
+        );
+        assert_eq!(sh_single_quote("$(id)`id`").as_deref(), Some("'$(id)`id`'"));
+        assert_eq!(sh_single_quote("a\0b"), None);
+        assert_eq!(sh_single_quote("a\nb"), None);
+        assert_eq!(sh_single_quote("a\u{1b}b"), None);
+    }
+
+    #[test]
+    fn android_launch_target_accepts_packages_and_components_only() {
+        assert_eq!(
+            android_launch_target("com.android.settings"),
+            Ok(AndroidLaunch::Package("com.android.settings".into()))
+        );
+        assert_eq!(
+            android_launch_target("com.example.app/.MainActivity"),
+            Ok(AndroidLaunch::Component(
+                "com.example.app/.MainActivity".into()
+            ))
+        );
+        assert_eq!(
+            android_launch_target("com.example/com.example.ui.Main$Inner"),
+            Ok(AndroidLaunch::Component(
+                "com.example/com.example.ui.Main$Inner".into()
+            ))
+        );
+        for bad in [
+            "",
+            "com.app; reboot",
+            "com.app&&id",
+            "com..app",
+            "1com.app",
+            "com.app/",
+            "com.app/.Main Activity",
+            "com.app/.Main/x",
+            "com.a\npp",
+            "$(id)",
+        ] {
+            assert!(
+                android_launch_target(bad).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn wda_point_scale_is_orientation_invariant_and_handles_dynamic_island() {
+        // Standard portrait iPhone Pro (3x).
+        assert_eq!(
+            wda_point_scale((1179, 2556), Some((393.0, 852.0)), None),
+            3.0
+        );
+        // Regression (mobile-mcp #554): landscape screenshot paired with portrait /window/size.
+        assert_eq!(
+            wda_point_scale((2556, 1179), Some((393.0, 852.0)), None),
+            3.0
+        );
+        // Regression (midscene #2683): Dynamic Island / status bar height delta in logical rect.
+        assert_eq!(
+            wda_point_scale((1179, 2556), Some((393.0, 846.0)), None),
+            3.0
+        );
+        // Explicit /wda/screen scale takes precedence (e.g. 2x iPad).
+        assert_eq!(
+            wda_point_scale((2048, 2732), Some((393.0, 852.0)), Some(2.0)),
+            2.0
+        );
+        // Out-of-range reported scale falls back to geometry, then default 3.0.
+        assert_eq!(
+            wda_point_scale((1640, 2360), Some((820.0, 1180.0)), Some(0.0)),
+            2.0
+        );
+        assert_eq!(wda_point_scale((0, 0), None, None), 3.0);
+    }
+
+    #[test]
+    fn key_parsing_and_platform_mappings() {
+        assert_eq!(PhoneKey::parse("HOME"), Some(PhoneKey::Home));
+        assert_eq!(PhoneKey::parse("app_switcher"), Some(PhoneKey::Recents));
+        assert_eq!(PhoneKey::parse("mute"), Some(PhoneKey::Mute));
+        assert_eq!(PhoneKey::parse("silent"), Some(PhoneKey::Mute));
+        assert_eq!(PhoneKey::Home.android_keycode(), Some(3));
+        assert_eq!(PhoneKey::Back.android_keycode(), Some(4));
+        assert_eq!(PhoneKey::Mute.android_keycode(), Some(164));
+        assert_eq!(PhoneKey::Home.wda_button(), Some("home"));
+
+        assert!(PhoneKey::Mute.supported_on(PhonePlatform::Android));
+        assert!(PhoneKey::VolumeUp.supported_on(PhonePlatform::Android));
+        assert!(PhoneKey::Power.supported_on(PhonePlatform::Android));
+
+        assert!(!PhoneKey::Mute.supported_on(PhonePlatform::IosUsb));
+        assert!(PhoneKey::VolumeUp.supported_on(PhonePlatform::IosUsb));
+        assert!(PhoneKey::VolumeDown.supported_on(PhonePlatform::IosUsb));
+        assert!(PhoneKey::Lock.supported_on(PhonePlatform::IosUsb));
+
+        assert!(!PhoneKey::VolumeUp.supported_on(PhonePlatform::IosSimulator));
+        assert!(PhoneKey::Lock.supported_on(PhonePlatform::IosSimulator));
+
+        assert!(!PhoneKey::VolumeUp.supported_on(PhonePlatform::IphoneMirroring));
+        assert!(!PhoneKey::Lock.supported_on(PhonePlatform::IphoneMirroring));
+        assert!(PhoneKey::Home.supported_on(PhonePlatform::IphoneMirroring));
+    }
+}

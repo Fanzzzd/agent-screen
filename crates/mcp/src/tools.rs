@@ -223,7 +223,7 @@ pub fn definitions() -> Vec<Value> {
         )),
         tool(
             "use_display",
-            "Attach to a physical display of this Mac",
+            "Attach to the user's screen or a phone",
             &[
                 "Attach to one of the user's physical displays (main or external) when a task must happen on their own screen,",
                 "such as clicking a macOS permission dialog, menu bar item, or window that cannot move.",
@@ -233,11 +233,20 @@ pub fn definitions() -> Vec<Value> {
                 "width and height are in points; scale is screenshot pixels per point. Coordinates cover the full screen including the menu bar.",
                 "Pointer, keyboard, and mutating act_on_element actions use real input through the Input Queue under Autonomy Mode.",
                 "Prefer create_display for isolated background GUI work; call end_display to detach without closing or moving any window.",
+                "With phone, attach instead to a phone connected to this Mac: an Android device or emulator (ADB), an iPhone over USB",
+                "(WebDriverAgent), iPhone Mirroring or a booted iOS Simulator. The reply has display_kind phone, a screenshot, and phones,",
+                "every connected phone. computer, get_window_state, act_on_element, launch_app, request_help, request_control,",
+                "wait_for_control and end_display then take its display_id; input goes straight to the phone, never through the user's",
+                "pointer or keyboard, and needs no \"Allow agents on your screens\". The user may be asked on a card first.",
             ],
             object(
                 json!({
                     "screen": { "type": "string", "description": "\"main\" (default) or part of a physical display's name, such as \"Studio Display\" or \"Built-in\". Omit if passing screen_id." },
                     "screen_id": { "type": "integer", "description": "Exact physical screen_id from a previous use_display reply's screens list. Omit if passing screen." },
+                    "phone": { "type": "string", "description": "Attach to a connected phone: \"any\" when one is connected, its phone_id or part of its name from phones, or a platform (android, ios_usb, iphone_mirroring, ios_simulator). Not with screen or screen_id." },
+                    "user_instruction": user_instruction("operate this phone"),
+                    "reason": { "type": "string", "description": "With phone: a short reason the user sees if they are asked." },
+                    "timeout_seconds": { "type": "number", "minimum": 5, "maximum": 300, "description": "With phone: seconds to wait for the user's answer if they are asked. Default 60." },
                     "title": { "type": "string", "description": "Short task title shown to the user while attached." }
                 }),
                 &[],
@@ -250,7 +259,7 @@ pub fn definitions() -> Vec<Value> {
             &[
                 "Finish with the display. It accepts no more input and its display_id stops working.",
                 "On a virtual Agent Display, windows the user handed over go back to them, remaining windows wait for review (give each a set_disposition first), and an empty display closes.",
-                "On a physical User Display, it detaches without closing or moving any window.",
+                "On a physical User Display, it detaches without closing or moving any window. On a phone, it detaches and closes nothing.",
                 "Your other displays, if any, go on.",
             ],
             object(json!({ "display_id": display_id() }), &["display_id"]),
@@ -294,6 +303,8 @@ pub fn definitions() -> Vec<Value> {
                 "input_pending with a request_id: repeat the action or call input_queue wait. It still runs by itself once the",
                 "user leaves, or at once if they press Let the agent continue, unless another action of yours replaces it.",
                 "The text says how input went in.",
+                "On a phone: left_click taps, double_click double-taps, right_click long-presses, left_click_drag swipes, scroll",
+                "swipes the content, and key takes one phone key: home, back, recents, power, lock, volume_up, volume_down, mute, enter or backspace.",
                 "For a drag left_click_drag can't express, use left_mouse_down, mouse_move steps, then left_mouse_up;",
                 "without a coordinate they act at the pointer.",
                 "A drag that needs the user's pointer, such as one between windows, returns input_pending: nothing was sent; see input_queue.",
@@ -484,6 +495,7 @@ pub fn definitions() -> Vec<Value> {
                 "otherSpace (on a macOS Space the display isn't showing); the note says what to do.",
                 "With strays: true it lists instead your apps' windows that opened off the display, and your windows that left it.",
                 "On a virtual Agent Display it never lists the user's windows (call place_window to ask for one); on a User Display it lists the windows on that physical screen.",
+                "On a phone, its screen is window 1, and apps lists the package or bundle ids launch_app takes.",
             ],
             object(
                 json!({
@@ -543,16 +555,17 @@ pub fn definitions() -> Vec<Value> {
                 "opens in their own process, and the result says shared: true with a note. For a separate profile in a browser",
                 "the user doesn't run, pass arguments such as --user-data-dir=/tmp/profile. It does not reuse the user's existing login session:",
                 "ask the user before making one or signing in.",
+                "On a phone, app is a package or bundle id (list_windows lists them), and open alone opens a URL in its default app.",
             ],
             object(
                 json!({
                     "display_id": display_id(),
-                    "app": { "type": "string", "description": "App name (\"Safari\", \"Finder\"), bundle id (\"com.apple.Safari\") or the absolute path of an .app bundle (\"/tmp/build/MyApp.app\")." },
+                    "app": { "type": "string", "description": "App name (\"Safari\", \"Finder\"), bundle id (\"com.apple.Safari\") or the absolute path of an .app bundle (\"/tmp/build/MyApp.app\"). Required, except on a phone with open." },
                     "open": { "type": "string", "description": "A URL (https://…, file://…) or a file path starting with / or ~/ to open in the app. Relative paths are refused." },
                     "arguments": { "type": "array", "items": { "type": "string" }, "description": "Command-line arguments for a new instance of the app, passed as given." },
                     "environment": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Environment variables for a new instance of the app." }
                 }),
-                &["display_id", "app"],
+                &["display_id"],
             ),
             OPEN_WORLD,
         ),
@@ -592,6 +605,7 @@ pub fn definitions() -> Vec<Value> {
                 "brackets that act_on_element takes, and its center in screenshot pixels. A number stays with its element;",
                 "one whose element went away fails instead of hitting another. In a large window, read first with a small",
                 "max_depth (a branch with unread children is marked \"more inside\"), then read that branch with root.",
+                "On a phone, window 1 is its screen, and the tree comes from Android UI Automator or WebDriverAgent.",
             ],
             object(
                 json!({
@@ -623,6 +637,8 @@ pub fn definitions() -> Vec<Value> {
                 "result picks what comes back: state (default), the whole window state; changes, only the elements that",
                 "appeared (+), changed (~) or went away (-) since the last read with the same root and max_depth, with the",
                 "window image; none, only that it is done. root and max_depth scope the returned state, not the target.",
+                "On a phone: press, click and focus tap; double_click double-taps; right_click and show_menu long-press;",
+                "set_value and insert_text tap the element and type; read_text reads it.",
             ],
             object(
                 json!({
@@ -1027,10 +1043,15 @@ async fn run_tool(
             Ok(Output::Object(out))
         }
         "launch_app" => {
-            let app = a
-                .string("app")?
-                .ok_or_else(|| ControlError::invalid("app is required"))?;
             let display = a.require_int("display_id")?;
+            let app = a.string("app")?.filter(|s| !s.is_empty());
+            // A phone opens a URL in its default app, so app is optional there.
+            let phone_url = u32::try_from(display)
+                .is_ok_and(agent_screen_model::phone::is_phone_handle)
+                && a.string("open")?.is_some_and(|s| !s.is_empty());
+            if app.is_none() && !phone_url {
+                return Err(ControlError::invalid("app is required"));
+            }
             let reply = control
                 .call(
                     "launchApp",
@@ -1177,6 +1198,14 @@ async fn use_display(
         ));
     }
     let title = a.string("title")?.unwrap_or_else(|| session.folder.clone());
+    if let Some(phone) = a.string("phone")? {
+        if screen.is_some() || screen_id.is_some() {
+            return Err(ControlError::invalid(
+                "pass phone, or screen or screen_id, not both",
+            ));
+        }
+        return use_phone(a, session, control, phone, title).await;
+    }
     let reply = control
         .call(
             "useDisplay",
@@ -1235,6 +1264,81 @@ async fn use_display(
         out["note"] = note.clone();
     }
     Ok(Output::Object(out))
+}
+
+/// use_display with phone (ADR 0033): the phone's display handle, the
+/// connected phones and a first screenshot.
+async fn use_phone(
+    a: &Args<'_>,
+    session: &Session,
+    control: &Control,
+    phone: String,
+    title: String,
+) -> Result<Output, ControlError> {
+    let reply = control
+        .call(
+            "useDisplay",
+            json!({
+                "sessionKey": session.key,
+                "client": session.client,
+                "title": title,
+                "phone": phone,
+                "userInstruction": a.user_instruction()?,
+                "reason": a.string("reason")?,
+                "timeoutSeconds": a.number("timeout_seconds")?,
+            }),
+        )
+        .await?;
+    let reused = reply.get("reused").and_then(Value::as_bool) == Some(true);
+    if let Some(id) = reply.get("displayId").and_then(Value::as_u64) {
+        control.ledger().made_display(
+            id,
+            agent_screen_model::model::DisplayKind::Phone,
+            &session.key,
+            reused,
+        );
+    }
+    let phones: Vec<Value> = reply
+        .get("phones")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|p| {
+                    json!({
+                        "display_id": p.get("displayId"),
+                        "phone_id": p.get("phoneId"),
+                        "name": p.get("name"),
+                        "platform": p.get("platform"),
+                        "available": p.get("available"),
+                        "status": p.get("statusNote"),
+                        "attached": p.get("attached"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut out = json!({
+        "display_id": reply.get("displayId"),
+        "display_kind": reply.get("displayKind").unwrap_or(&json!("phone")),
+        "phone_id": reply.get("phoneId"),
+        "name": reply.get("name"),
+        "platform": reply.get("platform"),
+        "width": reply.get("width"),
+        "height": reply.get("height"),
+        "scale": reply.get("scale"),
+        "reused": reply.get("reused"),
+        "phones": phones,
+    });
+    for key in ["autonomyMode", "note", "screenshotError"] {
+        if let Some(value) = reply.get(key) {
+            out[key] = value.clone();
+        }
+    }
+    Ok(match (reply.get("data"), reply.get("mimeType")) {
+        (Some(data), Some(mime)) => Output::ObjectWithImage(out, image(data, mime)),
+        _ => Output::Object(out),
+    })
 }
 
 async fn request_help(a: &Args<'_>, control: &Control) -> Result<Output, ControlError> {
@@ -2699,14 +2803,19 @@ async fn computer(a: &Args<'_>, control: &Control) -> Result<Vec<Value>, Control
 /// Format the `endDisplay` control reply for MCP callers, separating User
 /// Displays (detach only, no window list) from virtual Agent Displays.
 fn end_reply_output(reply: &Object) -> Value {
-    if reply.get("displayKind").and_then(Value::as_str) == Some("user") {
+    if let Some(kind @ ("user" | "phone")) = reply.get("displayKind").and_then(Value::as_str) {
+        let fallback = if kind == "user" {
+            "Detached from the user's screen. No window was closed or moved."
+        } else {
+            "Detached from the phone. Nothing on it was closed."
+        };
         let note = reply
             .get("note")
             .and_then(Value::as_str)
-            .unwrap_or("Detached from the user's screen. No window was closed or moved.");
+            .unwrap_or(fallback);
         return json!({
             "ended": true,
-            "display_kind": "user",
+            "display_kind": kind,
             "note": note,
         });
     }

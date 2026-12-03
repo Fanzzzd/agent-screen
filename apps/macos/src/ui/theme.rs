@@ -117,6 +117,7 @@ impl AssetSource for Assets {
             "icons/chevron-up.svg" => include_bytes!("../../assets/icons/chevron-up.svg"),
             "icons/play.svg" => include_bytes!("../../assets/icons/play.svg"),
             "icons/hand.svg" => include_bytes!("../../assets/icons/hand.svg"),
+            "icons/phone.svg" => include_bytes!("../../assets/icons/phone.svg"),
             "icons/tray.svg" => include_bytes!("../../assets/icons/tray.svg"),
             "icons/alert.svg" => include_bytes!("../../assets/icons/alert.svg"),
             "icons/give.svg" => include_bytes!("../../assets/icons/give.svg"),
@@ -140,46 +141,71 @@ impl AssetSource for Assets {
     }
 }
 
-/// Rounds the corners of a live surface. GPUI clips surfaces to rectangles
-/// only, so this paints the four corners outside the rounded shape in the
-/// color around it.
+/// A phone screen's corner radius as a share of its shorter side. iPhone
+/// Mirroring's frame carries the glass's own black corners, which reach
+/// 52 px on a 428 px wide frame with their soft edge; 0.122 covers them.
+/// The other streams are rectangular and get a phone's rounding.
+pub fn phone_screen_ratio(platform: agent_screen_model::phone::PhonePlatform) -> f32 {
+    use agent_screen_model::phone::PhonePlatform;
+    match platform {
+        PhonePlatform::Android => 0.09,
+        PhonePlatform::IphoneMirroring | PhonePlatform::IosUsb | PhonePlatform::IosSimulator => {
+            0.122
+        }
+    }
+}
+
+/// The corner radius for a phone screen drawn `bounds` big.
+pub fn phone_screen_radius(ratio: f32, bounds: Bounds<Pixels>) -> f32 {
+    let short = f32::from(bounds.size.width).min(f32::from(bounds.size.height));
+    (short * ratio).clamp(4.0, short * 0.45)
+}
+
+/// Rounds the corners of a live surface using a fixed radius.
 pub fn round_corners(radius: f32, color: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
-            let r = radius;
-            let (l, t) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
-            let (rr, b) = (
-                l + f32::from(bounds.size.width),
-                t + f32::from(bounds.size.height),
-            );
-            // Each corner: the corner point and the center of its arc, plus
-            // the quarter of the circle that faces the corner.
-            let corners = [
-                ((l, t), (l + r, t + r), 180.0f32),
-                ((rr, t), (rr - r, t + r), 270.0),
-                ((rr, b), (rr - r, b - r), 0.0),
-                ((l, b), (l + r, b - r), 90.0),
-            ];
-            for (corner, center, start) in corners {
-                let mut path = PathBuilder::fill();
-                path.move_to(point(px(corner.0), px(corner.1)));
-                for step in 0..=8 {
-                    let angle = (start + step as f32 * 90.0 / 8.0).to_radians();
-                    path.line_to(point(
-                        px(center.0 + r * angle.cos()),
-                        px(center.1 + r * angle.sin()),
-                    ));
-                }
-                path.close();
-                if let Ok(path) = path.build() {
-                    window.paint_path(path, color);
-                }
-            }
+            paint_corners(window, bounds, radius, color);
         },
     )
     .absolute()
     .top_0()
     .left_0()
     .size_full()
+}
+
+/// Paints `color` outside a quarter circle of radius `r` at each corner of
+/// `bounds`, so a rectangular surface under it reads as a rounded one.
+pub fn paint_corners(window: &mut Window, bounds: Bounds<Pixels>, r: f32, color: Hsla) {
+    let (l, t) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+    let (rr, b) = (
+        l + f32::from(bounds.size.width),
+        t + f32::from(bounds.size.height),
+    );
+    // Large radii (a phone's glass) need more segments to stay smooth.
+    let steps = ((r / 2.0).ceil() as usize).clamp(12, 32);
+    // Each corner: the corner point and the center of its arc, plus
+    // the quarter of the circle that faces the corner.
+    let corners = [
+        ((l, t), (l + r, t + r), 180.0f32),
+        ((rr, t), (rr - r, t + r), 270.0),
+        ((rr, b), (rr - r, b - r), 0.0),
+        ((l, b), (l + r, b - r), 90.0),
+    ];
+    for (corner, center, start) in corners {
+        let mut path = PathBuilder::fill();
+        path.move_to(point(px(corner.0), px(corner.1)));
+        for step in 0..=steps {
+            let angle = (start + step as f32 * 90.0 / steps as f32).to_radians();
+            path.line_to(point(
+                px(center.0 + r * angle.cos()),
+                px(center.1 + r * angle.sin()),
+            ));
+        }
+        path.close();
+        if let Ok(path) = path.build() {
+            window.paint_path(path, color);
+        }
+    }
 }

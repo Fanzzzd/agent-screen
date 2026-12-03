@@ -15,6 +15,8 @@ mod loan;
 #[cfg(target_os = "macos")]
 mod mac;
 mod park_side;
+#[cfg(target_os = "macos")]
+mod phone;
 mod reports;
 mod transit;
 mod try_once;
@@ -694,6 +696,7 @@ fn main() {
             Err(error) => eprintln!("Agent Screen: control socket failed: {error}"),
         }
     });
+    phone::shutdown();
     if let Some(writer) = LOG_WRITER.get() {
         writer.enter_direct_mode();
     }
