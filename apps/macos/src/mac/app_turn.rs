@@ -62,10 +62,37 @@ impl Drop for Held {
 /// Take `pid`'s turn for `display`, waiting up to `WAIT_MS` for another
 /// display's.
 pub fn hold(pid: i32, display: DisplayId, what: What) -> Result<Held, Busy> {
-    let start = Instant::now();
+    match hold_while(pid, display, what, Instant::now(), || true) {
+        Ok(held) => Ok(held),
+        Err(Stop::Busy(busy)) => Err(busy),
+        Err(Stop::Cancelled) => unreachable!("a wait with no stop never cancels"),
+    }
+}
+
+/// Why [`hold_while`] took no turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    Busy(Busy),
+    /// `go` turned false during the wait.
+    Cancelled,
+}
+
+/// How often a wait for a turn looks at its `go`.
+const LOOK: Duration = Duration::from_millis(50);
+
+/// [`hold`], counting the wait from `since` and giving up as soon as `go`
+/// turns false: a loan's wait ends at once when the user touches their
+/// mouse or keyboard, or stops the grant.
+pub fn hold_while(
+    pid: i32,
+    display: DisplayId,
+    what: What,
+    since: Instant,
+    go: impl Fn() -> bool,
+) -> Result<Held, Stop> {
     let mut held = turns();
     loop {
-        let waited = start.elapsed().as_millis() as u64;
+        let waited = since.elapsed().as_millis() as u64;
         match held.enter(pid, display, what, now_ms(), waited) {
             Enter::Go => return Ok(Held { pid, display }),
             Enter::Refuse { holder } => {
@@ -75,12 +102,15 @@ pub fn hold(pid: i32, display: DisplayId, what: What) -> Result<Held, Busy> {
                     holder.display,
                     holder.what
                 );
-                return Err(Busy::Turn { pid, holder, secs });
+                return Err(Stop::Busy(Busy::Turn { pid, holder, secs }));
             }
             Enter::Wait { .. } => {
+                if !go() {
+                    return Err(Stop::Cancelled);
+                }
                 let left = Duration::from_millis(WAIT_MS.saturating_sub(waited).max(1));
                 held = FREED
-                    .wait_timeout(held, left)
+                    .wait_timeout(held, left.min(LOOK))
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
             }
@@ -202,6 +232,27 @@ mod tests {
         assert_eq!(job_done(), None);
         assert_eq!(other.join().unwrap(), (true, Some(8)));
         assert_eq!(turns().holder(pid), None);
+    }
+
+    #[test]
+    fn a_wait_for_a_turn_ends_when_its_go_turns_false() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let pid = 101_003;
+        let other = hold(pid, 10, What::Keys).unwrap();
+        let go = std::sync::Arc::new(AtomicBool::new(true));
+        let flag = go.clone();
+        let waiter = std::thread::spawn(move || {
+            let start = Instant::now();
+            let got = hold_while(pid, 11, What::Loan, start, || flag.load(Ordering::SeqCst));
+            (got.err(), start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        go.store(false, Ordering::SeqCst);
+        let (stop, waited) = waiter.join().unwrap();
+        assert_eq!(stop, Some(Stop::Cancelled));
+        assert!(waited < Duration::from_secs(1));
+        assert_eq!(turns().holder(pid).map(|t| t.display), Some(10));
+        drop(other);
     }
 
     #[test]

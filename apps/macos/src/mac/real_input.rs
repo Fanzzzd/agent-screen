@@ -6,7 +6,7 @@
 //! any untagged mouse or key event is the user taking control back.
 
 use super::native::{self, Native};
-use crate::model::{DisplayId, Rect, WindowTarget};
+use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
 use agent_screen_model::menu_press;
 use agent_screen_model::real_click::{self, Event};
@@ -21,18 +21,6 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::thread;
 use std::time::Duration;
-
-/// A loan's turn at `pid` for `display` (ADR 0030): background input into
-/// the process waits for it, and it waits for background input already
-/// going in, the display's own included.
-fn loan_turn(pid: i32, display: DisplayId) -> Option<super::app_turn::Held> {
-    super::app_turn::hold(pid, display, What::Loan).ok()
-}
-
-/// A loan refused because background input kept its process's turn.
-const BUSY: &str = "another Agent Session kept sending input to this app; nothing was sent";
-const DROP_BUSY: &str =
-    "another Agent Session kept sending input to the drop window's app; nothing was sent";
 
 /// Keyboard Borrow and a real-input loan use the same session input and
 /// cannot overlap, even if their target processes differ.
@@ -659,9 +647,15 @@ pub fn come_forward(target: WindowTarget, go: impl Fn() -> bool) -> Result<(), &
 /// A loan's focus step alone, for `debugLoanFocus`: whether the window
 /// moved while its app came forward, whether it was back once the step
 /// returned and stayed for `watch`, and whether other windows moved. The
-/// app that was in front comes back afterwards.
-pub fn debug_forward(target: WindowTarget, watch: Duration) -> serde_json::Value {
-    let _turn = loan_turn(target.pid, 0);
+/// app that was in front comes back afterwards. Refused, with nothing
+/// sent, when another display kept its App Turn.
+pub fn debug_forward(
+    target: WindowTarget,
+    watch: Duration,
+) -> Result<serde_json::Value, &'static str> {
+    let Ok(_turn) = super::app_turn::hold(target.pid, 0, What::Loan) else {
+        return Err("another Agent Display kept sending input to the app; nothing was sent");
+    };
     let before = super::cg::window_bounds(target.window_id);
     let others = |frames: Vec<(u32, i64, crate::model::Rect)>| {
         frames
@@ -712,7 +706,7 @@ pub fn debug_forward(target: WindowTarget, watch: Duration) -> serde_json::Value
         write_front(front);
     }
     let (moved_at, trips) = *moved.lock().unwrap();
-    serde_json::json!({
+    Ok(serde_json::json!({
         "before": before.map(|r| [r.x, r.y, r.width, r.height]),
         "after": after.map(|r| [r.x, r.y, r.width, r.height]),
         "came": came.err(),
@@ -721,7 +715,7 @@ pub fn debug_forward(target: WindowTarget, watch: Duration) -> serde_json::Value
         "trips": trips,
         "movedAfterReadyMs": moved_after,
         "othersChanged": changed,
-    })
+    }))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -898,9 +892,7 @@ fn drag_board() -> isize {
 /// stopped, or a window that left the display, ends it. It gets exactly
 /// `from` at the press and exactly `to` at the release. The button goes up
 /// before this returns, however it ends.
-#[allow(clippy::too_many_arguments)]
 pub fn drag(
-    display: DisplayId,
     target: WindowTarget,
     drop: WindowTarget,
     drop_frame: Rect,
@@ -911,17 +903,6 @@ pub fn drag(
 ) -> Outcome {
     let Ok(_session) = SESSION_INPUT.try_lock() else {
         return Outcome::Refused("another operation holds the session's keyboard or pointer");
-    };
-    let Some(_process) = loan_turn(target.pid, display) else {
-        return Outcome::Refused(BUSY);
-    };
-    // Background input into the drop app waits too.
-    let _drop_process = match drop.pid != target.pid {
-        true => match loan_turn(drop.pid, display) {
-            Some(held) => Some(held),
-            None => return Outcome::Refused(DROP_BUSY),
-        },
-        false => None,
     };
     if let Some(why) = inputs_busy() {
         return Outcome::Refused(why);
@@ -1078,7 +1059,6 @@ pub fn drag(
 /// the one the agent aimed at, once the window is forward. Every button
 /// pressed goes up before this returns, however it ends.
 pub fn click_at(
-    display: DisplayId,
     target: WindowTarget,
     at: (f64, f64),
     click: real_click::Click,
@@ -1088,9 +1068,6 @@ pub fn click_at(
 ) -> Outcome {
     let Ok(_session) = SESSION_INPUT.try_lock() else {
         return Outcome::Refused("another operation holds the session's keyboard or pointer");
-    };
-    let Some(_process) = loan_turn(target.pid, display) else {
-        return Outcome::Refused(BUSY);
     };
     if let Some(why) = inputs_busy() {
         return Outcome::Refused(why);
@@ -1275,7 +1252,6 @@ fn title_there(pid: i32, name: &str, at: (f64, f64)) -> bool {
 /// the user's touch, the app still in front and the menu still open. No
 /// key is ever sent; a menu left open on any stop closes with AXCancel.
 pub fn pick_menu_item(
-    display: DisplayId,
     target: WindowTarget,
     area: Rect,
     path: &[(usize, String)],
@@ -1283,9 +1259,6 @@ pub fn pick_menu_item(
 ) -> Outcome {
     let Ok(_session) = SESSION_INPUT.try_lock() else {
         return Outcome::Refused("another operation holds the session's keyboard or pointer");
-    };
-    let Some(_process) = loan_turn(target.pid, display) else {
-        return Outcome::Refused(BUSY);
     };
     if let Some(why) = inputs_busy() {
         return Outcome::Refused(why);
@@ -1959,7 +1932,7 @@ mod tests {
     #[test]
     fn a_loan_fences_only_its_own_process() {
         use super::super::app_turn::hold;
-        let loan = loan_turn(102_001, 1).unwrap();
+        let loan = hold(102_001, 1, What::Loan).unwrap();
         assert!(hold(102_002, 2, What::Keys).is_ok());
         drop(loan);
         assert!(hold(102_001, 2, What::Keys).is_ok());

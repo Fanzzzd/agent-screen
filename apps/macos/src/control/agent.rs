@@ -1235,9 +1235,11 @@ async fn handle_one(
                 .await;
             }
             guard_agent_point(&core, id, point, cx).await?;
-            show_pointer(&core, id, point, false, cx)
-                .wheel(point, delta, modifiers)
-                .await;
+            let forwarder = show_pointer(&core, id, point, false, cx);
+            forwarder.wheel(point, delta, modifiers).await;
+            if let Some(busy) = app_busy(&core, &forwarder, cx).await {
+                return Err(busy);
+            }
             Ok(json!({}))
         }
         "type" => {
@@ -1294,7 +1296,9 @@ async fn handle_one(
                 Duration::from_secs_f64(p.number("seconds").unwrap_or(1.0).clamp(0.05, 10.0));
             let forwarder = core.update(cx, |c, _| c.forwarder(id));
             let within = cg::display_bounds(id);
-            if let Err(e) = keys_allowed(&forwarder, within, cx).await {
+            // The app's turn from the press to the release (ADR 0030).
+            let _turn = keys_turn(&core, id, &forwarder, within, cx).await?;
+            if let Err(e) = keys_allowed(&core, &forwarder, within, cx).await {
                 forwarder.keys_done().await;
                 return Err(e);
             }
@@ -2666,7 +2670,7 @@ async fn type_action(
         // the app mid-way stops the rest; the app coming to the
         // front stops a run at the next key.
         while done < total {
-            let gate = keys_gate(&forwarder, bounds, cx)
+            let gate = keys_gate(core, &forwarder, bounds, cx)
                 .await
                 .map_err(|e| partial(done, e))?;
             if let Gate::Beside(beside) = gate {
@@ -2780,7 +2784,7 @@ async fn key_action(
                     "the user took over display {id} after {pressed} of {total} keys. Call wait_for_control, then take a screenshot before you press the rest."
                 )));
             }
-            let gate = keys_gate(&forwarder, bounds, cx)
+            let gate = keys_gate(core, &forwarder, bounds, cx)
                 .await
                 .map_err(|e| partial(pressed, e))?;
             let name = names.get(pressed).copied().unwrap_or("key");
@@ -2823,7 +2827,7 @@ async fn key_action(
                 }
                 // The app came to the front partway through.
                 Some(sent) if sent < repeat.max(1) => {
-                    let why = match keys_gate(&forwarder, bounds, cx).await {
+                    let why = match keys_gate(core, &forwarder, bounds, cx).await {
                         Ok(Gate::Beside(beside)) => {
                             shared_app::refusal(beside, "the rest").message
                         }
@@ -3379,6 +3383,8 @@ async fn element_action(
             "real_input applies to press on a menu item of an Electron app's menu bar",
         ));
     }
+    // A press on a menu item takes the app's turn (ADR 0030).
+    let mut menu_item = false;
     let menu_note = if action == "press" {
         let (item, target) = (ax::Sendable(element.clone()), window.target);
         let pid = target.pid;
@@ -3412,6 +3418,7 @@ async fn element_action(
             (Some((press, app::is_vs_code_based(pid))), path)
         })
         .await;
+        menu_item = press.is_some();
         if let (Some((press, _)), Some(path)) = (press, &path)
             && press.route() == agent_screen_model::menu_press::Route::RealClick
         {
@@ -3459,6 +3466,12 @@ async fn element_action(
     if let Some(refusal) = shared_app::menu_bar_refusal(window.target, &action, &item, cx).await {
         return Err(refusal);
     }
+    // Held through the press and the focus after it: another session's
+    // keys or click can't move the app's key window in between.
+    let menu_turn = match menu_item {
+        true => Some(app_turn(core, id, window.target.pid, What::Menu, cx).await?),
+        false => None,
+    };
     if matches!(action.as_str(), "focus" | "set_value" | "press") {
         core.update(cx, |c, _| c.forwarder(id))
             .remember_user_window(window.target.pid)
@@ -3479,6 +3492,7 @@ async fn element_action(
         // it waits in the Input Queue as a click at the element's center
         // (#219). Element numbers go stale, so the click holds a point.
         Err(e) if e.code == "front_blocked" => {
+            drop(menu_turn);
             let params =
                 match element_click(core, id, window.target, &action, &element, p, cx).await {
                     Ok(params) => params,
@@ -3511,6 +3525,7 @@ async fn element_action(
         let forwarder = core.update(cx, |c, _| c.forwarder(id));
         forwarder.focus(window.target).await;
     }
+    drop(menu_turn);
     if let Some(note) = menu_note.map(String::from).or(action_note) {
         return Ok(Arm::Early(reply(json!({ "note": note }))));
     }
@@ -8995,6 +9010,20 @@ async fn launch_now(
     // the menu item that opens one. Without such an item, as in Calculator
     // or Notes, there is none to give: say so now.
     let asked_for_window = was_running && (target.is_none() || is_url);
+    // From the New Window press until its window is caught and placed, the
+    // app is this display's turn (ADR 0030): another session's keys or
+    // click can't make its own window key in between. Taken before the
+    // user's keys are held, so they are never held during the wait.
+    let mut launch_turn = None;
+    if asked_for_window {
+        launch_turn = match app_turn(core, id, pid, What::Launch, cx).await {
+            Ok(turn) => Some(turn),
+            Err(busy) => {
+                drop(catch);
+                return Err(busy);
+            }
+        };
+    }
     // The new window takes the app's key focus from the user's window, in
     // their front app, until Agent Screen hands it back: hold their keys
     // meanwhile and send them on to their window after (#110).
@@ -9005,19 +9034,7 @@ async fn launch_now(
     // The page the agents' instance's pipe opened for this launch, and
     // whether it went into a window on the display that was open already.
     let mut pipe_page: Option<(String, PageWindow)> = None;
-    // From the New Window press until its window is caught, the app is
-    // this display's turn (ADR 0030): another session's keys or click
-    // can't make its own window key in between.
-    let mut launch_turn = None;
     if asked_for_window {
-        launch_turn = match app_turn(core, id, pid, What::Launch, cx).await {
-            Ok(turn) => Some(turn),
-            Err(busy) => {
-                finish_key_hold(&mut hold, agent_screen_model::key_hold::End::NoWindow, cx).await;
-                drop(catch);
-                return Err(busy);
-            }
-        };
         launching = Some(note_launching(id, pid));
         match request_running_window(
             core,
@@ -9390,6 +9407,9 @@ async fn launch_now(
                 core.update(cx, |c, _| c.forwarder(id))
                     .wake(placed.target, placed.bounds);
             }
+            // The window is caught and placed: the page's load needs no
+            // turn.
+            drop(launch_turn.take());
             // A page's buttons work only once its scripts have run: an
             // agent clicking straight after would click a dead page.
             if is_url {
@@ -10198,12 +10218,16 @@ enum Gate {
 }
 
 async fn keys_gate(
+    core: &Entity<Core>,
     forwarder: &crate::mac::input::Forwarder,
     within: Rect,
     cx: &mut AsyncApp,
 ) -> Result<Gate, ControlError> {
     let Some(target) = forwarder.keys_target(within).await else {
-        return Err(no_keyboard_target());
+        // Another display's App Turn kept the lookup out (ADR 0030).
+        return Err(app_busy(core, forwarder, cx)
+            .await
+            .unwrap_or_else(no_keyboard_target));
     };
     match shared_app::front(target, cx).await {
         // In front with the agent's window focused, as when an app it
@@ -10220,11 +10244,12 @@ async fn keys_gate(
 /// Keys that go out only as posted events, as a held key or the input
 /// method's: refused beside the user's window.
 async fn keys_allowed(
+    core: &Entity<Core>,
     forwarder: &crate::mac::input::Forwarder,
     within: Rect,
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
-    match keys_gate(forwarder, within, cx).await? {
+    match keys_gate(core, forwarder, within, cx).await? {
         Gate::Post => Ok(()),
         Gate::Beside(beside) => Err(shared_app::refusal(beside, "the keys")),
     }
@@ -10246,10 +10271,12 @@ async fn through_input_method(
 ) -> Result<Params, ControlError> {
     let forwarder = core.update(cx, |c, _| c.forwarder(id));
     let bounds = cg::display_bounds(id);
-    keys_allowed(&forwarder, bounds, cx).await?;
+    keys_allowed(core, &forwarder, bounds, cx).await?;
     let Some(target) = forwarder.keys_target(bounds).await else {
         forwarder.keys_done().await;
-        return Err(no_keyboard_target());
+        return Err(app_busy(core, &forwarder, cx)
+            .await
+            .unwrap_or_else(no_keyboard_target));
     };
     // The target first: a Protected App keeps Ask's rules, ADR 0008's 2 s
     // of quiet included, in every mode (ADR 0025).
@@ -10273,7 +10300,7 @@ async fn through_input_method(
                 "the user took over display {id} or it ended while the keys waited for their hands to rest. Call wait_for_control to wait until they hand it back."
             )));
         }
-        if let Err(refused) = keys_allowed(&forwarder, bounds, cx).await {
+        if let Err(refused) = keys_allowed(core, &forwarder, bounds, cx).await {
             forwarder.keys_done().await;
             return Err(refused);
         }
@@ -10283,6 +10310,21 @@ async fn through_input_method(
                 "the window that would take the keys changed while they waited for the user's hands to rest, so nothing was typed. Take a screenshot and try again",
             ));
         }
+    }
+    // The app's turn from here to the last key (ADR 0030), taken after
+    // the wait for quiet hands so other sessions don't wait on it.
+    let turn = match app_turn(core, id, target.pid, What::Keys, cx).await {
+        Ok(turn) => turn,
+        Err(busy) => {
+            forwarder.keys_done().await;
+            return Err(busy);
+        }
+    };
+    if forwarder.keys_target(bounds).await != Some(target) {
+        forwarder.keys_done().await;
+        return Err(ControlError::failed(
+            "the window that would take the keys changed while they waited for the app's turn, so nothing was typed. Take a screenshot and try again",
+        ));
     }
     // The user may have changed the mode meanwhile.
     let mode = autonomy::for_target(crate::autonomy::mode(), protected);
@@ -10338,6 +10380,7 @@ async fn through_input_method(
             typed
         })
         .await;
+    drop(turn);
     give_back(core, cx);
     sync_glow(cx);
     forwarder.keys_done().await;

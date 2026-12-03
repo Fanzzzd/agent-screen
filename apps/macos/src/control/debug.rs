@@ -329,10 +329,11 @@ pub(super) async fn handle(
             };
             let target = window.target;
             let watch = Duration::from_millis(p.int("watchMs").unwrap_or(2000) as u64);
-            Ok(off(cx, move || {
+            off(cx, move || {
                 crate::mac::real_input::debug_forward(target, watch)
             })
-            .await)
+            .await
+            .map_err(ControlError::app_busy)
         }
         // Test hook: macOS last named `pid` the front app, as when the user
         // had just used it, without making it active.

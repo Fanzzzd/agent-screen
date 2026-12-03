@@ -6,8 +6,9 @@
 
 use crate::input_queue::{Click, Direct, DirectAction, Drag, MenuItem, Plan};
 use crate::mac::real_input::{self, Outcome};
-use crate::mac::{ax, cg, input, screenshot, windows};
+use crate::mac::{app_turn, ax, cg, input, screenshot, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
+use agent_screen_model::app_turn::What;
 use agent_screen_model::direct_input::{
     Lift, LiveObservation, TargetExpectation, verify_execution,
 };
@@ -200,6 +201,46 @@ fn containment_ok(
     }
     why.is_none()
 }
+
+/// The App Turns a loan needs before it runs (ADR 0030): its window's
+/// process, and a drag's drop window's process too. Taken before the
+/// user's mouse is detached in YOLO, so a busy app never holds the mouse.
+/// The wait ends at once when the user touches their mouse or keyboard,
+/// or the grant ends, and lasts `WAIT_MS` in all for both processes.
+pub fn take_turns(
+    display: DisplayId,
+    plan: &Plan,
+    ok: &AtomicBool,
+) -> Result<Vec<app_turn::Held>, Outcome> {
+    let (pid, drop) = match plan {
+        Plan::Click(click) => (click.target.pid, None),
+        Plan::MenuItem(item) => (item.target.pid, None),
+        Plan::Drag(drag) => (
+            drag.target.pid,
+            (drag.drop.pid != drag.target.pid).then_some(drag.drop.pid),
+        ),
+        // On a User Display, no Agent Display sends background input.
+        Plan::Direct(_) => return Ok(Vec::new()),
+    };
+    let since = std::time::Instant::now();
+    let go = || ok.load(Ordering::SeqCst) && !real_input::touched();
+    let take = |pid: i32, busy: &'static str| {
+        app_turn::hold_while(pid, display, What::Loan, since, go).map_err(|stop| match stop {
+            app_turn::Stop::Busy(_) => Outcome::Refused(busy),
+            app_turn::Stop::Cancelled => Outcome::Refused("the loan was cancelled"),
+        })
+    };
+    let mut held = vec![take(pid, BUSY)?];
+    if let Some(drop) = drop {
+        held.push(take(drop, DROP_BUSY)?);
+    }
+    Ok(held)
+}
+
+/// A loan refused because background input kept its process's turn.
+const BUSY: &str = "another Agent Session kept sending input to this app; nothing was sent";
+const DROP_BUSY: &str =
+    "another Agent Session kept sending input to the drop window's app; nothing was sent";
 
 /// Run an approved loan. `user_allowed`: the user allowed this very
 /// request on its card (`Request::approved` of an `each` request), which
@@ -774,7 +815,6 @@ fn execute_click(display: DisplayId, area: Rect, click: Click, ok: &AtomicBool) 
     let menu_target = click.menu.map(|(m, _)| m);
     let menu_frame = click.menu.map(|(_, mf)| mf);
     real_input::click_at(
-        display,
         click.target,
         click.at,
         click.click,
@@ -811,7 +851,7 @@ fn execute_menu_item(display: DisplayId, area: Rect, item: MenuItem, ok: &Atomic
     {
         return Outcome::Refused("the window is no longer on its Agent Display");
     }
-    real_input::pick_menu_item(display, item.target, area, &item.path, |at| {
+    real_input::pick_menu_item(item.target, area, &item.path, |at| {
         containment_ok(display, area, ok, || {
             (!area.contains(at)).then_some("the display geometry changed")
         })
@@ -863,7 +903,6 @@ fn execute_drag(display: DisplayId, area: Rect, plan: Drag, ok: &AtomicBool) -> 
     let windows: Vec<WindowTarget> = on_display.iter().map(|w| w.target).collect();
     let sight = input::DragSight::default();
     real_input::drag(
-        display,
         plan.target,
         plan.drop,
         drop_frame,

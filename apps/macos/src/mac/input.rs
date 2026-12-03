@@ -462,7 +462,6 @@ impl Forwarder {
         let (jobs, rx) = mpsc::channel::<Job>();
         let busy: std::sync::Arc<std::sync::Mutex<Option<super::app_turn::Busy>>> =
             Default::default();
-        let busy_slot = busy.clone();
         thread::Builder::new()
             .name("agent-screen-input".into())
             .spawn(move || {
@@ -490,12 +489,10 @@ impl Forwarder {
                             Err(_) => break,
                         },
                     };
-                    *busy_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     job(&mut worker);
-                    // The job's App Turns end with it.
-                    if let Some(refused) = super::app_turn::job_done() {
-                        *busy_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(refused);
-                    }
+                    // The job's App Turns end with it. A job sent with no
+                    // caller waiting has nobody to tell why it was refused.
+                    super::app_turn::job_done();
                 }
             })
             .expect("input thread");
@@ -627,14 +624,22 @@ impl Forwarder {
         let _ = self.jobs.send(Box::new(job));
     }
 
-    /// Run `job` on the worker and wait for it to finish.
+    /// Run `job` on the worker and wait for it to finish. Its App Turns
+    /// end, and why one refused it is in `take_busy`, before the caller
+    /// hears back.
     async fn run<T: Send + 'static>(
         &self,
         job: impl FnOnce(&mut Worker) -> T + Send + 'static,
     ) -> Option<T> {
         let (tx, rx) = oneshot::channel();
+        let busy = self.busy.clone();
         self.send(move |worker| {
-            let _ = tx.send(job(worker));
+            *busy.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let out = job(worker);
+            if let Some(refused) = super::app_turn::job_done() {
+                *busy.lock().unwrap_or_else(|e| e.into_inner()) = Some(refused);
+            }
+            let _ = tx.send(out);
         });
         rx.await.ok()
     }
