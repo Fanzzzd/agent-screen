@@ -92,6 +92,11 @@ pub fn hold_while(
 ) -> Result<Held, Stop> {
     let mut held = turns();
     loop {
+        // Before every entry, a free pid's too: a touch or a held press
+        // that came while the turn freed still stops the loan.
+        if !go() {
+            return Err(Stop::Cancelled);
+        }
         let waited = since.elapsed().as_millis() as u64;
         match held.enter(pid, display, what, now_ms(), waited) {
             Enter::Go => return Ok(Held { pid, display }),
@@ -105,9 +110,6 @@ pub fn hold_while(
                 return Err(Stop::Busy(Busy::Turn { pid, holder, secs }));
             }
             Enter::Wait { .. } => {
-                if !go() {
-                    return Err(Stop::Cancelled);
-                }
                 let left = Duration::from_millis(WAIT_MS.saturating_sub(waited).max(1));
                 held = FREED
                     .wait_timeout(held, left.min(LOOK))
@@ -262,6 +264,34 @@ mod tests {
         assert!(waited < Duration::from_secs(1));
         assert_eq!(turns().holder(pid).map(|t| t.display), Some(10));
         drop(other);
+    }
+
+    #[test]
+    fn a_false_go_takes_no_free_turn() {
+        let pid = 101_004;
+        let got = hold_while(pid, 12, What::Loan, Instant::now(), || false);
+        assert_eq!(got.err(), Some(Stop::Cancelled));
+        assert_eq!(turns().holder(pid), None);
+    }
+
+    #[test]
+    fn a_go_that_turns_false_as_the_turn_frees_takes_nothing() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let pid = 101_005;
+        let other = hold(pid, 13, What::Keys).unwrap();
+        let go = std::sync::Arc::new(AtomicBool::new(true));
+        let flag = go.clone();
+        let waiter = std::thread::spawn(move || {
+            hold_while(pid, 14, What::Loan, Instant::now(), || {
+                flag.load(Ordering::SeqCst)
+            })
+            .err()
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        go.store(false, Ordering::SeqCst);
+        drop(other);
+        assert_eq!(waiter.join().unwrap(), Some(Stop::Cancelled));
+        assert_eq!(turns().holder(pid), None);
     }
 
     #[test]

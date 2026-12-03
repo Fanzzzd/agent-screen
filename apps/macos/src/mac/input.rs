@@ -2525,16 +2525,26 @@ impl Worker {
 
     fn focus_something_waking(&mut self, within: Rect, wake: bool) -> Option<()> {
         self.refused = None;
+        // Keys from here to the end of the job are this display's turn at
+        // the app: another session's keys or click can't make its own
+        // window key in the middle. The pick is recorded only once the
+        // turn is taken, so a repeat after `app_busy` still sees a window
+        // opened since the last pick.
+        let peeked = self.peek_for_keys(within);
+        if let Some(p) = peeked
+            && !super::app_turn::take(p.host.pid, What::Keys)
+        {
+            return None;
+        }
         let Some(target) = self.pick_for_keys(within) else {
             // The window left the display, as when the user took it back:
             // keys must not follow it to the user's screen.
             self.focused = None;
             return None;
         };
-        // Keys from here to the end of the job are this display's turn at
-        // the app: another session's keys or click can't make its own
-        // window key in the middle.
-        if !super::app_turn::take(target.host.pid, What::Keys) {
+        if peeked.map(|p| p.host.pid) != Some(target.host.pid)
+            && !super::app_turn::take(target.host.pid, What::Keys)
+        {
             return None;
         }
         log::debug!(
