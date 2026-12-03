@@ -53,6 +53,24 @@ enum State {
 
 static STATE: Mutex<State> = Mutex::new(State::Idle);
 static NEXT: AtomicU64 = AtomicU64::new(1);
+static TURN_WAIT: AtomicBool = AtomicBool::new(false);
+
+/// While it lives, a loan waits for an App Turn (ADR 0030) with the
+/// user's mouse attached: in YOLO their moves and scrolls pass, so they
+/// count as a touch, instead of being dropped.
+pub struct TurnWait(());
+
+impl Drop for TurnWait {
+    fn drop(&mut self) {
+        TURN_WAIT.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Mark a loan waiting for an App Turn until the guard drops.
+pub fn turn_wait() -> TurnWait {
+    TURN_WAIT.store(true, Ordering::SeqCst);
+    TurnWait(())
+}
 
 /// What the last hold did, for `debugAutonomy`.
 #[derive(Clone, Copy, Debug)]
@@ -506,8 +524,14 @@ unsafe extern "C-unwind" fn seen(
         }
         // In YOLO the mouse is detached for the loan and a move or a
         // scroll bends nothing: it is dropped, so it neither reaches the
-        // agent's window under the cursor nor counts as a touch.
-        ArmedVerdict::Pass if mode == Mode::Yolo && seen == ArmedEvent::Moved => {
+        // agent's window under the cursor nor counts as a touch. While a
+        // loan waits for an App Turn the mouse is still the user's: it
+        // passes, and the touch ends the wait.
+        ArmedVerdict::Pass
+            if mode == Mode::Yolo
+                && seen == ArmedEvent::Moved
+                && !TURN_WAIT.load(Ordering::SeqCst) =>
+        {
             std::ptr::null_mut()
         }
         ArmedVerdict::Pass | ArmedVerdict::Touched => event.as_ptr(),

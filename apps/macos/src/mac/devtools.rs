@@ -732,10 +732,14 @@ impl Channel {
     }
 
     fn call(&self, method: &str, params: Value, session: Option<&str>) -> Answer {
-        let gate = super::real_input::process_gate(self.pid);
-        let _input = method
-            .starts_with("Input.")
-            .then(|| gate.read().unwrap_or_else(|e| e.into_inner()));
+        // Input goes in the process's App Turn (ADR 0030).
+        if method.starts_with("Input.")
+            && !super::app_turn::take(self.pid, agent_screen_model::app_turn::What::Pointer)
+        {
+            return Err(
+                "another Agent Session kept sending input to the app; nothing was sent".into(),
+            );
+        }
         self.send(method, params, session)
             .recv_timeout(Duration::from_secs(3))
             .unwrap_or_else(|_| Err(format!("{method} got no answer")))

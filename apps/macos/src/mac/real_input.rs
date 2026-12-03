@@ -7,6 +7,7 @@
 
 use super::native::{self, Native};
 use crate::model::{Rect, WindowTarget};
+use agent_screen_model::app_turn::What;
 use agent_screen_model::menu_press;
 use agent_screen_model::real_click::{self, Event};
 use objc2_app_kit::NSEvent;
@@ -20,22 +21,6 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::thread;
 use std::time::Duration;
-
-/// Serialize background input with a real-input loan into the same
-/// process. Other processes keep their own independent gates.
-pub fn process_gate(pid: i32) -> std::sync::Arc<std::sync::RwLock<()>> {
-    static GATES: std::sync::LazyLock<
-        std::sync::Mutex<std::collections::BTreeMap<i32, std::sync::Weak<std::sync::RwLock<()>>>>,
-    > = std::sync::LazyLock::new(Default::default);
-    let mut gates = GATES.lock().unwrap_or_else(|e| e.into_inner());
-    gates.retain(|_, gate| gate.strong_count() != 0);
-    if let Some(gate) = gates.get(&pid).and_then(std::sync::Weak::upgrade) {
-        return gate;
-    }
-    let gate = std::sync::Arc::new(std::sync::RwLock::new(()));
-    gates.insert(pid, std::sync::Arc::downgrade(&gate));
-    gate
-}
 
 /// Keyboard Borrow and a real-input loan use the same session input and
 /// cannot overlap, even if their target processes differ.
@@ -662,10 +647,15 @@ pub fn come_forward(target: WindowTarget, go: impl Fn() -> bool) -> Result<(), &
 /// A loan's focus step alone, for `debugLoanFocus`: whether the window
 /// moved while its app came forward, whether it was back once the step
 /// returned and stayed for `watch`, and whether other windows moved. The
-/// app that was in front comes back afterwards.
-pub fn debug_forward(target: WindowTarget, watch: Duration) -> serde_json::Value {
-    let gate = process_gate(target.pid);
-    let _process = gate.write().unwrap_or_else(|e| e.into_inner());
+/// app that was in front comes back afterwards. Refused, with nothing
+/// sent, when another display kept its App Turn.
+pub fn debug_forward(
+    target: WindowTarget,
+    watch: Duration,
+) -> Result<serde_json::Value, &'static str> {
+    let Ok(_turn) = super::app_turn::hold(target.pid, 0, What::Loan) else {
+        return Err("another Agent Display kept sending input to the app; nothing was sent");
+    };
     let before = super::cg::window_bounds(target.window_id);
     let others = |frames: Vec<(u32, i64, crate::model::Rect)>| {
         frames
@@ -716,7 +706,7 @@ pub fn debug_forward(target: WindowTarget, watch: Duration) -> serde_json::Value
         write_front(front);
     }
     let (moved_at, trips) = *moved.lock().unwrap();
-    serde_json::json!({
+    Ok(serde_json::json!({
         "before": before.map(|r| [r.x, r.y, r.width, r.height]),
         "after": after.map(|r| [r.x, r.y, r.width, r.height]),
         "came": came.err(),
@@ -725,7 +715,7 @@ pub fn debug_forward(target: WindowTarget, watch: Duration) -> serde_json::Value
         "trips": trips,
         "movedAfterReadyMs": moved_after,
         "othersChanged": changed,
-    })
+    }))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -914,23 +904,6 @@ pub fn drag(
     let Ok(_session) = SESSION_INPUT.try_lock() else {
         return Outcome::Refused("another operation holds the session's keyboard or pointer");
     };
-    let gate = process_gate(target.pid);
-    let Ok(_process) = gate.try_write() else {
-        return Outcome::Refused("background input into this process is still running");
-    };
-    // Background input into the drop app waits too.
-    let drop_gate = (drop.pid != target.pid).then(|| process_gate(drop.pid));
-    let _drop_process = match &drop_gate {
-        Some(gate) => match gate.try_write() {
-            Ok(held) => Some(held),
-            Err(_) => {
-                return Outcome::Refused(
-                    "background input into the drop window's app is still running",
-                );
-            }
-        },
-        None => None,
-    };
     if let Some(why) = inputs_busy() {
         return Outcome::Refused(why);
     }
@@ -1095,10 +1068,6 @@ pub fn click_at(
 ) -> Outcome {
     let Ok(_session) = SESSION_INPUT.try_lock() else {
         return Outcome::Refused("another operation holds the session's keyboard or pointer");
-    };
-    let gate = process_gate(target.pid);
-    let Ok(_process) = gate.try_write() else {
-        return Outcome::Refused("background input into this process is still running");
     };
     if let Some(why) = inputs_busy() {
         return Outcome::Refused(why);
@@ -1290,10 +1259,6 @@ pub fn pick_menu_item(
 ) -> Outcome {
     let Ok(_session) = SESSION_INPUT.try_lock() else {
         return Outcome::Refused("another operation holds the session's keyboard or pointer");
-    };
-    let gate = process_gate(target.pid);
-    let Ok(_process) = gate.try_write() else {
-        return Outcome::Refused("background input into this process is still running");
     };
     if let Some(why) = inputs_busy() {
         return Outcome::Refused(why);
@@ -1966,23 +1931,10 @@ mod tests {
 
     #[test]
     fn a_loan_fences_only_its_own_process() {
-        let a = process_gate(101001);
-        let peer = process_gate(101001);
-        let b = process_gate(101002);
-        let loan = a.write().unwrap();
-        assert!(peer.try_read().is_err());
-        assert!(b.try_read().is_ok());
+        use super::super::app_turn::hold;
+        let loan = hold(102_001, 1, What::Loan).unwrap();
+        assert!(hold(102_002, 2, What::Keys).is_ok());
         drop(loan);
-        assert!(peer.try_read().is_ok());
-    }
-
-    #[test]
-    fn a_background_call_blocks_a_loan_until_it_finishes() {
-        let background = process_gate(101003);
-        let loan = process_gate(101003);
-        let held = background.read().unwrap();
-        assert!(loan.try_write().is_err());
-        drop(held);
-        assert!(loan.try_write().is_ok());
+        assert!(hold(102_001, 2, What::Keys).is_ok());
     }
 }

@@ -6,8 +6,9 @@
 
 use crate::input_queue::{Click, Direct, DirectAction, Drag, MenuItem, Plan};
 use crate::mac::real_input::{self, Outcome};
-use crate::mac::{ax, cg, input, screenshot, windows};
+use crate::mac::{app_turn, armed_hold, ax, cg, input, screenshot, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
+use agent_screen_model::app_turn::What;
 use agent_screen_model::direct_input::{
     Lift, LiveObservation, TargetExpectation, verify_execution,
 };
@@ -200,6 +201,50 @@ fn containment_ok(
     }
     why.is_none()
 }
+
+/// The App Turns a loan needs before it runs (ADR 0030): its window's
+/// process, and a drag's drop window's process too. Taken before the
+/// user's mouse is detached in YOLO, so a busy app never holds the mouse.
+/// The wait ends at once when the user touches their mouse or keyboard
+/// (in YOLO, when the armed hold holds their press), or the grant ends,
+/// and lasts `WAIT_MS` in all for both processes.
+pub fn take_turns(
+    display: DisplayId,
+    plan: &Plan,
+    ok: &AtomicBool,
+) -> Result<Vec<app_turn::Held>, Outcome> {
+    let (pid, drop) = match plan {
+        Plan::Click(click) => (click.target.pid, None),
+        Plan::MenuItem(item) => (item.target.pid, None),
+        Plan::Drag(drag) => (
+            drag.target.pid,
+            (drag.drop.pid != drag.target.pid).then_some(drag.drop.pid),
+        ),
+        // On a User Display, no Agent Display sends background input.
+        Plan::Direct(_) => return Ok(Vec::new()),
+    };
+    let since = std::time::Instant::now();
+    // YOLO's armed hold is on for the whole grant: its held press is no
+    // touch, and a loan must not start behind one.
+    let _wait = armed_hold::turn_wait();
+    let go = || ok.load(Ordering::SeqCst) && !real_input::touched() && !armed_hold::holding();
+    let take = |pid: i32, busy: &'static str| {
+        app_turn::hold_while(pid, display, What::Loan, since, go).map_err(|stop| match stop {
+            app_turn::Stop::Busy(_) => Outcome::Refused(busy),
+            app_turn::Stop::Cancelled => Outcome::Refused("the loan was cancelled"),
+        })
+    };
+    let mut held = vec![take(pid, BUSY)?];
+    if let Some(drop) = drop {
+        held.push(take(drop, DROP_BUSY)?);
+    }
+    Ok(held)
+}
+
+/// A loan refused because background input kept its process's turn.
+const BUSY: &str = "another Agent Session kept sending input to this app; nothing was sent";
+const DROP_BUSY: &str =
+    "another Agent Session kept sending input to the drop window's app; nothing was sent";
 
 /// Run an approved loan. `user_allowed`: the user allowed this very
 /// request on its card (`Request::approved` of an `each` request), which

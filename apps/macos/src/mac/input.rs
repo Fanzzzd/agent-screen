@@ -11,6 +11,7 @@ use super::click_diagnostics::{self as diagnostics, Click, Event as ClickEvent, 
 use super::windows::Grab;
 use crate::keychord::{KeyChord, Modifiers};
 use crate::model::{Rect, WindowTarget};
+use agent_screen_model::app_turn::What;
 use agent_screen_model::key_window::{AppWindow, KeyWindow, key_window};
 use agent_screen_model::open_menu::press_reaches;
 use agent_screen_model::shared_app::{ClickEnd, bound_click_reaches, click_end, press_still_bound};
@@ -179,6 +180,9 @@ pub enum PopupTyped {
     Unfocused,
     /// The keys held a space, which is never typed: nothing typed.
     Spaced,
+    /// Another display had the app's turn: nothing typed. `take_busy`
+    /// says which.
+    Busy,
     /// Another window of the app took key focus, or the button's window
     /// left the display, after this many characters.
     Interrupted(usize),
@@ -239,6 +243,8 @@ pub struct Forwarder {
     /// What has the keyboard in the target, for the Viewer's input
     /// method, looked up on a thread of its own.
     probe: std::sync::Arc<(std::sync::Mutex<Probe>, std::sync::Condvar)>,
+    /// Why the last job sent nothing, when an App Turn refused it.
+    busy: std::sync::Arc<std::sync::Mutex<Option<super::app_turn::Busy>>>,
 }
 
 /// Lookups of what has the keyboard in the target and its caret, in
@@ -442,10 +448,26 @@ fn look_again_in(since: Option<Duration>) -> Duration {
 
 impl Default for Forwarder {
     fn default() -> Self {
+        Self::spawn(None)
+    }
+}
+
+impl Forwarder {
+    /// Display `id`'s input queue: its input takes App Turns as `id`'s.
+    pub fn for_display(id: crate::model::DisplayId) -> Self {
+        Self::spawn(Some(id))
+    }
+
+    fn spawn(display: Option<crate::model::DisplayId>) -> Self {
         let (jobs, rx) = mpsc::channel::<Job>();
+        let busy: std::sync::Arc<std::sync::Mutex<Option<super::app_turn::Busy>>> =
+            Default::default();
         thread::Builder::new()
             .name("agent-screen-input".into())
             .spawn(move || {
+                if let Some(display) = display {
+                    super::app_turn::bind(display);
+                }
                 let mut worker = Worker::new();
                 loop {
                     // A hand-back that failed runs again on its own, unless
@@ -456,6 +478,7 @@ impl Default for Forwarder {
                                 Ok(job) => job,
                                 Err(mpsc::RecvTimeoutError::Timeout) => {
                                     worker.restore_focus();
+                                    super::app_turn::job_done();
                                     continue;
                                 }
                                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -467,6 +490,9 @@ impl Default for Forwarder {
                         },
                     };
                     job(&mut worker);
+                    // The job's App Turns end with it. A job sent with no
+                    // caller waiting has nobody to tell why it was refused.
+                    super::app_turn::job_done();
                 }
             })
             .expect("input thread");
@@ -481,6 +507,7 @@ impl Default for Forwarder {
             jobs,
             stopped: Default::default(),
             probe,
+            busy,
         }
     }
 }
@@ -597,14 +624,22 @@ impl Forwarder {
         let _ = self.jobs.send(Box::new(job));
     }
 
-    /// Run `job` on the worker and wait for it to finish.
+    /// Run `job` on the worker and wait for it to finish. Its App Turns
+    /// end, and why one refused it is in `take_busy`, before the caller
+    /// hears back.
     async fn run<T: Send + 'static>(
         &self,
         job: impl FnOnce(&mut Worker) -> T + Send + 'static,
     ) -> Option<T> {
         let (tx, rx) = oneshot::channel();
+        let busy = self.busy.clone();
         self.send(move |worker| {
-            let _ = tx.send(job(worker));
+            *busy.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let out = job(worker);
+            if let Some(refused) = super::app_turn::job_done() {
+                *busy.lock().unwrap_or_else(|e| e.into_inner()) = Some(refused);
+            }
+            let _ = tx.send(out);
         });
         rx.await.ok()
     }
@@ -1040,7 +1075,7 @@ impl Forwarder {
     pub async fn type_text(&self, text: String, within: Rect) -> Sent {
         let stopped = self.stopped.clone();
         self.run(move |w| {
-            let Some(_held) = w.focus_something(within) else {
+            let Some(()) = w.focus_something(within) else {
                 return Sent::Nowhere;
             };
             let Some(target) = w.focused else {
@@ -1132,7 +1167,9 @@ impl Forwarder {
             if !placed() {
                 return PopupTyped::Gone;
             }
-            let _held = AppKeys::hold(target.pid);
+            if !super::app_turn::take(target.pid, What::Keys) {
+                return PopupTyped::Busy;
+            }
             // Keys typed while an earlier search goes on add to it.
             if !wait_typeahead(&stopped) {
                 return PopupTyped::Stopped(0);
@@ -1221,10 +1258,11 @@ impl Forwarder {
                         Some(event)
                     })
                     .collect();
-                // A real-input loan holds the gate: measure the gap once
-                // it is ours, just before the key goes out.
-                let gate = super::real_input::process_gate(key_pid);
-                let input = gate.read().unwrap_or_else(|e| e.into_inner());
+                // The key goes to another process, as a pop-up's own:
+                // take its turn too, before the gap is measured.
+                if !super::app_turn::take(key_pid, What::Keys) {
+                    return PopupTyped::Busy;
+                }
                 if is_stopped() {
                     return PopupTyped::Stopped(typed);
                 }
@@ -1232,7 +1270,7 @@ impl Forwarder {
                 // element: another one now would get the rest, as a window
                 // the user clicked, or a field the page's change handler or
                 // the pop-up's action focused. A Take Back moves the window
-                // off the display. Checked once per key, with the gate held
+                // off the display. Checked once per key, with the turn held
                 // just before the key, so nothing comes between the check
                 // and the key; a second check would push the key past
                 // type_ahead::KEY_GAP.
@@ -1263,7 +1301,6 @@ impl Forwarder {
                 for event in &events {
                     post_now(event, key_pid, true);
                 }
-                drop(input);
                 thread::sleep(Duration::from_millis(4));
             }
             PopupTyped::Typed
@@ -1291,7 +1328,9 @@ impl Forwarder {
             let Some(target) = target else {
                 return false;
             };
-            let _held = AppKeys::hold(pid);
+            if !super::app_turn::take(pid, What::Keys) {
+                return false;
+            }
             w.focus(target);
             true
         })
@@ -1334,24 +1373,27 @@ impl Forwarder {
     /// starts. Input sent after it on this display waits its turn.
     pub fn wake(&self, target: WindowTarget, bounds: Rect) {
         self.send(move |w| {
-            let _held = AppKeys::hold(target.pid);
-            w.wake(target, bounds);
+            if super::app_turn::take(target.pid, What::Pointer) {
+                w.wake(target, bounds);
+            }
         });
     }
 
     /// `wake`, waiting for it, for input that doesn't pass through here.
     pub async fn wake_now(&self, target: WindowTarget, bounds: Rect) {
         self.run(move |w| {
-            let _held = AppKeys::hold(target.pid);
-            w.wake(target, bounds);
+            if super::app_turn::take(target.pid, What::Pointer) {
+                w.wake(target, bounds);
+            }
         })
         .await;
     }
 
     pub async fn focus(&self, target: WindowTarget) {
         self.run(move |w| {
-            let _held = AppKeys::hold(target.pid);
-            w.focus(target)
+            if super::app_turn::take(target.pid, What::Pointer) {
+                w.focus(target)
+            }
         })
         .await;
     }
@@ -1367,7 +1409,7 @@ impl Forwarder {
             if down && stopped.load(std::sync::atomic::Ordering::Relaxed) {
                 return None;
             }
-            let _held = w.focus_something(within)?;
+            w.focus_something(within)?;
             let target = w.focused?;
             w.key(chord.code, down, flags(chord.modifiers), true);
             Some(target)
@@ -1406,10 +1448,25 @@ impl Forwarder {
         .await;
     }
 
+    /// Why the last call sent nothing, if another display's App Turn
+    /// refused it (ADR 0030); cleared by reading it. Read right after a
+    /// call that sent nothing.
+    pub fn take_busy(&self) -> Option<super::app_turn::Busy> {
+        self.busy.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
     /// Why the last keys found nowhere to go, if the app's focused window
     /// was off the Agent Displays; cleared by reading it.
     pub async fn take_refused(&self) -> Option<Refused> {
         self.run(|w| w.refused.take()).await.flatten()
+    }
+
+    /// The app keys on the display would go to, without focusing or
+    /// sending anything.
+    pub async fn keys_app(&self, within: Rect) -> Option<i32> {
+        self.run(move |w| w.peek_for_keys(within).map(|h| h.host.pid))
+            .await
+            .flatten()
     }
 
     /// The window keys would go to now, if any.
@@ -1431,7 +1488,7 @@ impl Forwarder {
     pub async fn press(&self, chord: KeyChord, count: i64, within: Rect) -> Option<i64> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
-            let _held = w.focus_something(within)?;
+            w.focus_something(within)?;
             let pid = w.focused?.pid;
             let front_at_start = is_front(pid);
             for pressed in 0..count.max(1) {
@@ -1486,11 +1543,20 @@ fn key_window_now(target: WindowTarget, tries: usize) -> (KeyWindow, Vec<super::
             .into_iter()
             .filter(|w| w.target.pid == target.pid)
             .collect();
+        let home = windows
+            .iter()
+            .find(|w| w.target.window_id == target.window_id)
+            .and_then(|w| display_id_at(w.bounds));
         let listed: Vec<_> = windows
             .iter()
-            .map(|w| AppWindow {
-                id: w.target.window_id,
-                on_agent_display: on_agent_display_at(w.bounds),
+            .map(|w| {
+                let on_agent_display = on_agent_display_at(w.bounds);
+                AppWindow {
+                    id: w.target.window_id,
+                    on_agent_display,
+                    on_other_display: on_agent_display
+                        && home.is_some_and(|home| display_id_at(w.bounds) != Some(home)),
+                }
             })
             .collect();
         let reach = key_window(target.window_id, focused, &listed);
@@ -1500,6 +1566,18 @@ fn key_window_now(target: WindowTarget, tries: usize) -> (KeyWindow, Vec<super::
         last = (reach, windows);
     }
     last
+}
+
+/// The display a window framed `bounds` is on.
+fn display_id_at(bounds: Rect) -> Option<crate::model::DisplayId> {
+    super::cg::active_displays()
+        .into_iter()
+        .find(|&d| super::cg::display_bounds(d).contains(bounds.mid()))
+}
+
+/// The display window `id` is on.
+fn display_id_of(id: u32) -> Option<crate::model::DisplayId> {
+    display_id_at(super::windows::find(id)?.bounds)
 }
 
 /// The bounds of the display window `id` is on.
@@ -1627,48 +1705,10 @@ fn keep_on_display(press: Grab, at: (f64, f64), drag_moved: bool) {
     });
 }
 
-/// Apps whose keys a display's worker is sending: one at a time per app.
 /// An ANSI keyboard type. A key event carries the Mac's keyboard type, and
 /// apps translate the key code through the layout for that type: on a JIS
 /// type the ANSI `]` key types `[` and `[` types `@`.
 const ANSI_KEYBOARD: i64 = 40;
-
-static APPS_IN_USE: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
-static APP_FREED: std::sync::Condvar = std::sync::Condvar::new();
-
-/// Holds an app for one display's keys until dropped.
-struct AppKeys(i32);
-
-impl AppKeys {
-    /// Waits for another display's keys to that app, at most 2 s, then
-    /// goes ahead.
-    fn hold(pid: i32) -> AppKeys {
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let mut in_use = APPS_IN_USE.lock().unwrap_or_else(|e| e.into_inner());
-        while in_use.contains(&pid) {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            in_use = APP_FREED
-                .wait_timeout(in_use, left)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
-        in_use.push(pid);
-        AppKeys(pid)
-    }
-}
-
-impl Drop for AppKeys {
-    fn drop(&mut self) {
-        let mut in_use = APPS_IN_USE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = in_use.iter().position(|&p| p == self.0) {
-            in_use.swap_remove(i);
-        }
-        APP_FREED.notify_all();
-    }
-}
 
 struct Gesture {
     target: WindowTarget,
@@ -1920,8 +1960,13 @@ impl Worker {
         };
         self.retry_at = None;
         for (window, failures) in std::mem::take(&mut self.restore) {
-            // Not in the middle of another display's keys to the app.
-            let _held = AppKeys::hold(window.pid);
+            // Not in the middle of another display's input to the app:
+            // after its turn, or on the next hand-back.
+            if !super::app_turn::take(window.pid, What::Keys) {
+                self.restore.push((window, failures));
+                self.retry_at = Some(Instant::now() + Duration::from_millis(HAND_BACK_RETRY_MS));
+                continue;
+            }
             let now = super::ax::focused_window_id(window.pid);
             // The window the agent's keys and clicks went to, in that app.
             let agent = self
@@ -2078,6 +2123,10 @@ impl Worker {
         if hit.target != hit.host {
             self.pressed_panels.push(target.window_id);
         }
+        // The press and its release are this display's turn at the app.
+        if !super::app_turn::take(target.pid, What::Pointer) {
+            return None;
+        }
         // A list of the front app takes the user's press as it is: making it key
         // would take key from the window it belongs to, and a list that
         // closes then closes before the press lands. An app in the
@@ -2092,20 +2141,16 @@ impl Worker {
         {
             log::debug!("input: press on a list of the front app at {at:?}, focus kept");
         } else {
-            let _held = AppKeys::hold(target.pid);
-            // The hold can wait up to 2 s for another display's keys:
+            // The turn can wait for another display's input to the app:
             // check an element's click again before the focus goes out.
             if !self.still_goes(at, hit) {
                 return None;
             }
             self.focus(target);
         }
-        // The focus can wait 50 ms to settle, or click to wake the window,
-        // and the process's input gate waits out a real-input loan: an
-        // element's click checks once more with the gate held, so nothing
-        // comes between the check and the press.
-        let gate = super::real_input::process_gate(target.pid);
-        let _input = gate.read().unwrap_or_else(|e| e.into_inner());
+        // The focus can wait 50 ms to settle, or click to wake the window:
+        // an element's click checks once more with the turn held, so
+        // nothing comes between the check and the press.
         if !self.still_goes(at, hit) {
             return None;
         }
@@ -2203,10 +2248,10 @@ impl Worker {
         let Some(grab) = Grab::title_bar(hit.target, hit.bounds, at, display) else {
             return false;
         };
-        {
-            let _held = AppKeys::hold(hit.target.pid);
-            self.focus_waking(hit.target, false);
+        if !super::app_turn::take(hit.target.pid, What::Pointer) {
+            return false;
         }
+        self.focus_waking(hit.target, false);
         log::debug!(
             "input: holding window {} by its title bar",
             hit.target.window_id
@@ -2296,7 +2341,9 @@ impl Worker {
         // a gesture starts, as a click would. Wheel ticks have no phase.
         let starts = matches!(phase, 1 | 128) || (phase == 0 && momentum == 0);
         if starts && self.focused != Some(hit.target) {
-            let _held = AppKeys::hold(hit.target.pid);
+            if !super::app_turn::take(hit.target.pid, What::Pointer) {
+                return;
+            }
             self.focus(hit.target);
         }
         let Some(event) = scroll_event(
@@ -2330,7 +2377,7 @@ impl Worker {
         // Only a window on the Viewer's display: the one focused may have
         // closed or left, and the app would send the key to its own key
         // window, maybe the user's.
-        let Some(_held) = self.focus_something(within) else {
+        let Some(()) = self.focus_something(within) else {
             log::debug!("input: key {code} dropped, no window on the display");
             return;
         };
@@ -2340,7 +2387,7 @@ impl Worker {
     /// Text the user's input method finished in the Viewer: picked and
     /// focused as for the user's keys.
     fn viewer_text(&mut self, text: &str, within: Rect) {
-        let Some(_held) = self.focus_something(within) else {
+        let Some(()) = self.focus_something(within) else {
             log::debug!("input: composed text dropped, no window on the display");
             return;
         };
@@ -2429,9 +2476,6 @@ impl Worker {
     /// Keys go to the last clicked window. When nothing on this display has
     /// been clicked yet, pick its topmost window so typing still lands.
     ///
-    /// Holds the app for this display's keys until the guard drops, so
-    /// another session typing into the same app can't make its own window
-    /// key in the middle.
     /// A file panel takes keys only once clicked: no focus record makes
     /// it key. Click the strip along its top edge, above its controls,
     /// before its first keys.
@@ -2475,19 +2519,34 @@ impl Worker {
         thread::sleep(Duration::from_millis(50));
     }
 
-    fn focus_something(&mut self, within: Rect) -> Option<AppKeys> {
+    fn focus_something(&mut self, within: Rect) -> Option<()> {
         self.focus_something_waking(within, true)
     }
 
-    fn focus_something_waking(&mut self, within: Rect, wake: bool) -> Option<AppKeys> {
+    fn focus_something_waking(&mut self, within: Rect, wake: bool) -> Option<()> {
         self.refused = None;
+        // Keys from here to the end of the job are this display's turn at
+        // the app: another session's keys or click can't make its own
+        // window key in the middle. The pick is recorded only once the
+        // turn is taken, so a repeat after `app_busy` still sees a window
+        // opened since the last pick.
+        let peeked = self.peek_for_keys(within);
+        if let Some(p) = peeked
+            && !super::app_turn::take(p.host.pid, What::Keys)
+        {
+            return None;
+        }
         let Some(target) = self.pick_for_keys(within) else {
             // The window left the display, as when the user took it back:
             // keys must not follow it to the user's screen.
             self.focused = None;
             return None;
         };
-        let held = AppKeys::hold(target.host.pid);
+        if peeked.map(|p| p.host.pid) != Some(target.host.pid)
+            && !super::app_turn::take(target.host.pid, What::Keys)
+        {
+            return None;
+        }
         log::debug!(
             "input: keys go to {:?} (app window {:?})",
             target.target,
@@ -2499,7 +2558,7 @@ impl Worker {
         if wake && !self.keys_reach(target.target) {
             return None;
         }
-        Some(held)
+        Some(())
     }
 
     /// Whether keys posted to `target`'s app now stay on the Agent
@@ -2517,6 +2576,20 @@ impl Worker {
         if !reach.safe() && !is_front(target.pid) && super::ax::make_main(target) {
             log::debug!("input: made {target:?} main through accessibility");
             (reach, windows) = key_window_now(target, 3);
+        }
+        // Still another session's window, as behind its dialog: the keys
+        // would reach it (ADR 0030, App Turn).
+        if let KeyWindow::OtherSession(id) = reach {
+            log::warn!(
+                "input: keys for {target:?} refused: its app's focused window {id} is on another Agent Display"
+            );
+            if let Some(holder) = display_id_of(id) {
+                super::app_turn::note(super::app_turn::Busy::KeyWindow {
+                    pid: target.pid,
+                    holder,
+                });
+            }
+            return false;
         }
         let KeyWindow::Elsewhere(focused) = reach else {
             return true;
@@ -2538,35 +2611,26 @@ impl Worker {
 
     /// The window on the display keys go to: the one last focused, or a
     /// window its app opened on the display since, as a shortcut such as
-    /// cmd+n does, or else the topmost.
+    /// cmd+n does, or else the topmost. Records the display's windows, so
+    /// the next call sees no window opened since this one.
     fn pick_for_keys(&mut self, within: Rect) -> Option<Hit> {
         let list = hits();
         // A panel shown again reuses its window, and needs waking again.
         self.pressed_panels
             .retain(|&id| list.iter().any(|h| h.target.window_id == id));
-        let on: Vec<_> = list
+        let picked = choose_for_keys(&list, within, self.focused, &self.known);
+        self.known = list
             .iter()
-            .filter(|h| within.contains(h.bounds.mid()))
-            .collect();
-        let cached = focused_hit(&list, self.focused).filter(|h| within.intersects(&h.bounds));
-        // Documents only: a suggestions popup or panel is no new window.
-        let opened = cached.and_then(|c| {
-            on.iter()
-                .find(|h| {
-                    h.layer == 0
-                        && h.host.pid == c.host.pid
-                        && !self.known.contains(&h.host.window_id)
-                })
-                .map(|h| **h)
-        });
-        self.known = on
-            .iter()
-            .filter(|h| h.layer == 0)
+            .filter(|h| h.layer == 0 && within.contains(h.bounds.mid()))
             .map(|h| h.host.window_id)
             .collect();
-        opened
-            .or(cached)
-            .or_else(|| on.iter().find(|h| h.layer == 0).or(on.first()).map(|h| **h))
+        picked
+    }
+
+    /// What `pick_for_keys` would pick, recording nothing: a later pick
+    /// still sees a window opened since the last one.
+    fn peek_for_keys(&self, within: Rect) -> Option<Hit> {
+        choose_for_keys(&hits(), within, self.focused, &self.known)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2672,6 +2736,33 @@ impl Worker {
 /// The hit of the window keys last went to, as it takes keys: a popover
 /// whose arrow was clicked is the app's window, not the view that draws
 /// its content (#306). A file panel takes them by its app's window.
+/// The window on `within` keys go to: the app's window opened since
+/// `known` was recorded, as cmd+n opens one, else the focused window, else
+/// the topmost.
+fn choose_for_keys(
+    list: &[Hit],
+    within: Rect,
+    focused: Option<WindowTarget>,
+    known: &[u32],
+) -> Option<Hit> {
+    let on: Vec<_> = list
+        .iter()
+        .filter(|h| within.contains(h.bounds.mid()))
+        .collect();
+    let cached = focused_hit(list, focused).filter(|h| within.intersects(&h.bounds));
+    // Documents only: a suggestions popup or panel is no new window.
+    let opened = cached.and_then(|c| {
+        on.iter()
+            .find(|h| {
+                h.layer == 0 && h.host.pid == c.host.pid && !known.contains(&h.host.window_id)
+            })
+            .map(|h| **h)
+    });
+    opened
+        .or(cached)
+        .or_else(|| on.iter().find(|h| h.layer == 0).or(on.first()).map(|h| **h))
+}
+
 fn focused_hit(hits: &[Hit], focused: Option<WindowTarget>) -> Option<Hit> {
     let focused = focused?;
     let hit = hits
@@ -2764,13 +2855,30 @@ fn stamp_routing_using(
     (bounds, local)
 }
 
+/// Post an event to `pid` in this display's turn at it (ADR 0030): an
+/// event refused the turn is dropped.
 fn deliver(event: &CGEvent, pid: i32, authenticate: bool) {
-    let gate = super::real_input::process_gate(pid);
-    let _input = gate.read().unwrap_or_else(|e| e.into_inner());
+    let kind = CGEvent::r#type(Some(event));
+    let what = match kind {
+        CGEventType::KeyDown | CGEventType::KeyUp | CGEventType::FlagsChanged => What::Keys,
+        // A hover or a wheel tick moves no key focus: it only waits out
+        // a loan, which moves the user's own pointer.
+        CGEventType::MouseMoved | CGEventType::ScrollWheel => {
+            if !super::app_turn::pass(pid) {
+                return;
+            }
+            return post_now(event, pid, authenticate);
+        }
+        _ => What::Pointer,
+    };
+    if !super::app_turn::take(pid, what) {
+        log::debug!("input: event for pid {pid} dropped: another display has its turn");
+        return;
+    }
     post_now(event, pid, authenticate);
 }
 
-/// `deliver` with the process's real-input gate already held.
+/// `deliver` with the process's turn already taken.
 fn post_now(event: &CGEvent, pid: i32, authenticate: bool) {
     super::ime::note_posted();
     stamp_time(event);
@@ -4574,5 +4682,44 @@ mod popup_tests {
             click_check_in(&[own, foreign], 8, pt, &owners),
             Ok(Some((own.target, own.bounds)))
         );
+    }
+}
+
+#[cfg(test)]
+mod keys_pick_tests {
+    use super::*;
+
+    const DISPLAY: Rect = Rect::new(0.0, 0.0, 1000.0, 800.0);
+
+    fn doc(pid: i32, window_id: u32) -> Hit {
+        let target = WindowTarget { pid, window_id };
+        Hit {
+            target,
+            host: target,
+            bounds: Rect::new(100.0, 100.0, 400.0, 300.0),
+            layer: 0,
+            content: None,
+        }
+    }
+
+    #[test]
+    fn a_window_opened_since_the_last_pick_takes_the_keys() {
+        let old = doc(10, 1);
+        let new = doc(10, 2);
+        // cmd+n put the new window in front of the focused one.
+        let list = [new, old];
+        let picked = choose_for_keys(&list, DISPLAY, Some(old.target), &[1]);
+        assert_eq!(picked.map(|h| h.target), Some(new.target));
+        // Once recorded, the focused window keeps the keys.
+        let picked = choose_for_keys(&list, DISPLAY, Some(old.target), &[1, 2]);
+        assert_eq!(picked.map(|h| h.target), Some(old.target));
+    }
+
+    #[test]
+    fn another_apps_new_window_does_not_take_the_keys() {
+        let old = doc(10, 1);
+        let other = doc(20, 3);
+        let picked = choose_for_keys(&[other, old], DISPLAY, Some(old.target), &[1]);
+        assert_eq!(picked.map(|h| h.target), Some(old.target));
     }
 }

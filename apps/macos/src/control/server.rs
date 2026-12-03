@@ -86,6 +86,15 @@ impl ControlError {
             blocked: None,
         }
     }
+    /// Another display's App Turn at the app kept the input out, and
+    /// nothing was sent (ADR 0030).
+    pub fn app_busy(m: impl Into<String>) -> Self {
+        Self {
+            code: "app_busy",
+            message: m.into(),
+            blocked: None,
+        }
+    }
     pub fn failed(m: impl Into<String>) -> Self {
         Self {
             code: "failed",

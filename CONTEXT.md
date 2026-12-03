@@ -121,6 +121,10 @@ _Avoid_: window permission, borrow
 Agent Sessions taking turns at one window with no card, in every Autonomy Mode (ADR 0030). The session that has the window says what it needs of it with `turn` on a call it makes anyway: `use` (正在占用, the default: wait), `free` (暂时不用，可以拿走: take it between its steps, it comes back) or `done` (用完了: take it for good). Its calls on the window count as use; 30 s without one ends `use`, and no call that sends input is cut short. A session that asks with `place_window` waits in line and gets the window when the holder is done, marks it free or has stopped using it. A window taken from a session that was not done goes back to it by itself when the taker is done or idle, or ends its display. A `done` window nobody waits for stays on the agent's display. Replies about such a window carry a short `turns` entry. A Protected App's window and a Review Display's still take a Window Request.
 _Avoid_: lock, lease, mutex, queue, borrow
 
+**App Turn** (轮流输入):
+One Agent Display's exclusive delivery of input to an app's process, for one call: a `type` with its read-back, a key, click, drag, menu press, or a launch until its new window is caught. Another display's call waits up to 15 s, then fails with `app_busy`, naming the holder's session, with nothing sent. A real-input loan takes it too (ADR 0030).
+_Avoid_: app lock, focus lock
+
 **Control Request**:
 During a Takeover, the Agent Session asking the user to hand its display back, with a reason. Agent Screen also opens one itself when the user collapses the Viewer or switches it away, unless they kept control; reopening the Viewer withdraws that one, and the session's own request takes its place (ADR 0027). The user answers Let … Continue, which ends the Takeover, or Keep Control (保持接手), and the Takeover goes on; Keep Control also withdraws any Done Signal, and leaving the Viewer asks nothing, until the user touches the display again. They can also explicitly hand control back in the conversation through the Agent Session. A request alone never ends the Takeover (ADR 0004).
 _Avoid_: resume request, reclaim

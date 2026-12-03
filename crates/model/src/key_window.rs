@@ -10,6 +10,9 @@ pub struct AppWindow {
     pub id: u32,
     /// On one of Agent Screen's displays, not one of the user's screens.
     pub on_agent_display: bool,
+    /// On an Agent Display other than the target window's: another
+    /// session's (ADR 0030, App Turn).
+    pub on_other_display: bool,
 }
 
 /// Where keys posted to the app go.
@@ -17,10 +20,13 @@ pub struct AppWindow {
 pub enum KeyWindow {
     /// The agent's window has key focus.
     Target,
-    /// Another window on an Agent Display has it, or Accessibility doesn't
-    /// say while every window of the app is on one: the keys stay off the
-    /// user's screens.
+    /// Another window on the target's display has it, or Accessibility
+    /// doesn't say while every window of the app is on an Agent Display:
+    /// the keys stay off the user's screens.
     AgentDisplay,
+    /// A window on another Agent Display has it, another session's: the
+    /// keys would reach that session's window. Not safe.
+    OtherSession(u32),
     /// A window off the Agent Displays has it, maybe the user's, or
     /// Accessibility doesn't say while the app has such a window: no key
     /// may go out. The window, when known.
@@ -29,7 +35,7 @@ pub enum KeyWindow {
 
 impl KeyWindow {
     pub fn safe(self) -> bool {
-        !matches!(self, KeyWindow::Elsewhere(_))
+        !matches!(self, KeyWindow::Elsewhere(_) | KeyWindow::OtherSession(_))
     }
 }
 
@@ -39,6 +45,9 @@ impl KeyWindow {
 pub fn key_window(target: u32, focused: Option<u32>, windows: &[AppWindow]) -> KeyWindow {
     match focused {
         Some(id) if id == target => KeyWindow::Target,
+        Some(id) if windows.iter().any(|w| w.id == id && w.on_other_display) => {
+            KeyWindow::OtherSession(id)
+        }
         Some(id) if windows.iter().any(|w| w.id == id && w.on_agent_display) => {
             KeyWindow::AgentDisplay
         }
@@ -55,14 +64,17 @@ mod tests {
     const AGENT: AppWindow = AppWindow {
         id: 1,
         on_agent_display: true,
+        on_other_display: false,
     };
     const OTHER_AGENT: AppWindow = AppWindow {
         id: 2,
         on_agent_display: true,
+        on_other_display: false,
     };
     const USER: AppWindow = AppWindow {
         id: 3,
         on_agent_display: false,
+        on_other_display: false,
     };
 
     #[test]
@@ -86,7 +98,7 @@ mod tests {
     }
 
     #[test]
-    fn another_window_on_an_agent_display_keeps_them_off_the_users_screens() {
+    fn another_window_on_the_same_display_keeps_them_off_the_users_screens() {
         let reach = key_window(1, Some(2), &[AGENT, OTHER_AGENT, USER]);
         assert_eq!(reach, KeyWindow::AgentDisplay);
         assert!(reach.safe());

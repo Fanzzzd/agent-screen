@@ -2612,11 +2612,18 @@ impl Shell {
             let (outcome, popup) = cx
                 .background_executor()
                 .spawn(async move {
+                    // The App Turn comes first (ADR 0030): the user's mouse
+                    // is never detached while the loan waits for one.
+                    let turns = match crate::loan::take_turns(display, &plan, &ok) {
+                        Ok(turns) => turns,
+                        Err(outcome) => return (outcome, None),
+                    };
                     if detach && !real_input::associate_mouse(false) {
                         log::warn!("autonomy: the mouse couldn't be detached for the loan");
                     }
                     let before = clicks.map(|pid| (pid, crate::mac::popups::before()));
                     let outcome = crate::loan::execute(display, plan, &ok, user_allowed);
+                    drop(turns);
                     let popup = before
                         .filter(|_| matches!(outcome, Outcome::Done))
                         .and_then(|(pid, before)| {
