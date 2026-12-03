@@ -1454,16 +1454,14 @@ impl Setup {
     /// The list grows with its rows; only the window scrolls.
     fn client_list(&self, theme: &Theme) -> Option<AnyElement> {
         let rows = self.agents.rows.as_ref().filter(|r| !r.is_empty())?;
-        let list =
-            div()
-                .id("setup-clients")
-                .flex()
-                .flex_col()
-                .children(rows.iter().enumerate().map(|(i, row)| {
-                    div()
-                        .when(i > 0, |d| d.border_t_1().border_color(theme.card_border))
-                        .child(self.client_row(row, theme))
-                }));
+        let list = div()
+            .flex()
+            .flex_col()
+            .children(rows.iter().enumerate().map(|(i, row)| {
+                div()
+                    .when(i > 0, |d| d.border_t_1().border_color(theme.card_border))
+                    .child(self.client_row(row, theme))
+            }));
         Some(list.into_any_element())
     }
 
