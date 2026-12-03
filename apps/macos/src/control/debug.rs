@@ -1643,10 +1643,12 @@ async fn debug_show(
     shell
         .update(cx, |shell, cx| {
             shell.debug_menu_at = menu_at;
+            shell.debug_phone = p.string("phoneId").filter(|s| !s.is_empty());
             let shown = shell.debug_show(&surface, id, cx);
             // A surface that opened no menu leaves no point for
             // the next real one.
             shell.debug_menu_at = None;
+            shell.debug_phone = None;
             shown
         })
         .map_err(|e| ControlError::failed(e.to_string()))?

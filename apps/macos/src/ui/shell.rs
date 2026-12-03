@@ -246,6 +246,9 @@ pub struct Shell {
     /// Where the next Give or Take Back menu opens, in global top-left
     /// points, for `debugShow`: the pointer's place otherwise.
     pub debug_menu_at: Option<(f64, f64)>,
+    /// The phone `debugShow phone-viewer` opens, from its `phoneId`;
+    /// the first connected phone without one.
+    pub debug_phone: Option<PhoneId>,
     /// The Input Queue's executor (ADR 0013): the pointer and front app at
     /// grant start, whether a loan runs, and whether cleanup after a grant
     /// is under way.
@@ -1125,6 +1128,7 @@ impl Shell {
             preview_still_off: false,
             restart: false,
             debug_menu_at: None,
+            debug_phone: None,
             setup_shown_for: None,
             agents: None,
             agents_busy: None,
@@ -4204,8 +4208,18 @@ impl Shell {
             return;
         }
         if let Some(old_display) = self.viewer_display.take() {
+            // As a switch to another display does: the Give menu was for the
+            // display the Viewer leaves, and leaving it during a Takeover is
+            // the user's Done Signal, which asks them with the Control
+            // Request card (ADR 0027).
+            if self.picker_display(cx).is_some() {
+                self.close_picker(false, cx);
+            }
             self.streams
                 .update(cx, |s, cx| s.want(old_display, "viewer", 0, (0, 0), cx));
+            if self.viewer_open {
+                self.viewer_left(old_display, By::User, true, cx);
+            }
         }
         self.phone_streams
             .update(cx, |s, _| s.stop_subscriber("viewer"));
@@ -5012,14 +5026,18 @@ impl Shell {
                 self.refresh_phones(cx);
             }
             "phone-viewer" => {
-                let phone_id = self
-                    .core
-                    .read(cx)
-                    .phones
-                    .ordered()
-                    .first()
-                    .map(|p| p.info.id.clone())
-                    .ok_or("no connected phone")?;
+                let phone_id = match self.debug_phone.take() {
+                    Some(id) if self.core.read(cx).phones.get(&id).is_some() => id,
+                    Some(id) => return Err(format!("no connected phone {id}")),
+                    None => self
+                        .core
+                        .read(cx)
+                        .phones
+                        .ordered()
+                        .first()
+                        .map(|p| p.info.id.clone())
+                        .ok_or("no connected phone")?,
+                };
                 self.open_phone_viewer(phone_id, None, cx);
             }
             "phone-request" => {

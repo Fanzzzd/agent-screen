@@ -434,6 +434,14 @@ pub fn shutdown() {
     ios_usb::shutdown_tunnels();
 }
 
+/// Stop what using phone `phone_id` started: a USB iPhone's `iproxy`
+/// tunnels. Called when its session ends or the phone goes away.
+pub fn released(phone_id: &str) {
+    if let Some(udid) = phone_id.strip_prefix("ios-usb:") {
+        ios_usb::stop_tunnels(udid);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

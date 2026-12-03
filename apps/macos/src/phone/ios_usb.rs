@@ -42,6 +42,10 @@ struct WdaState {
     sessions: HashMap<String, String>,
     /// Cached `(point_width, point_height, scale)` by UDID.
     metrics: HashMap<String, (f64, f64, f64)>,
+    /// The last discovery probe's answer by UDID, when no tunnel was up:
+    /// discovery starts a tunnel only for the probe, so it waits a while
+    /// before starting another.
+    probes: HashMap<String, (Instant, Option<(u32, u32)>)>,
     next_port: u16,
     next_mjpeg_port: u16,
 }
@@ -95,8 +99,7 @@ pub fn discover() -> Vec<PhoneInfo> {
     }
     let mut out = Vec::new();
     for (udid, name, os_version) in raw_devices {
-        let port = resolve_wda_port(&udid);
-        let (available, status_note, screen_size) = match port.and_then(|p| probe_wda(p, &udid)) {
+        let (available, status_note, screen_size) = match probe_for_discovery(&udid) {
             Some(size) => (true, None, size),
             None => (
                 false,
@@ -123,8 +126,13 @@ pub fn discover() -> Vec<PhoneInfo> {
 }
 
 fn discover_via_devicectl() -> Vec<(String, String, Option<String>)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    // Discoveries can overlap (Peek's refresh and use_display), so each
+    // writes its own file.
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = std::env::temp_dir().join(format!(
-        "agent-screen-devicectl-{}.json",
+        "agent-screen-devicectl-{}-{seq}.json",
         std::process::id()
     ));
     let args = [
@@ -245,8 +253,9 @@ fn query_idevice_key(udid: &str, key: &str) -> Option<String> {
     (!val.is_empty()).then_some(val)
 }
 
-/// Resolve a localhost port reaching WDA for `udid`, spawning `iproxy` if needed.
-fn resolve_wda_port(udid: &str) -> Option<u16> {
+/// A port that reaches WDA for `udid` without starting anything: the
+/// `AGENTSCREEN_WDA_URL` override, a WDA already on 8100, or a live tunnel.
+fn existing_wda_port(udid: &str) -> Option<u16> {
     if let Ok(url) = std::env::var("AGENTSCREEN_WDA_URL")
         && let Some(port) = parse_local_port(&url)
     {
@@ -263,6 +272,10 @@ fn resolve_wda_port(udid: &str) -> Option<u16> {
         }
         st.tunnels.remove(udid);
     }
+    None
+}
+
+fn spawn_tunnel(st: &mut WdaState, udid: &str) -> Option<Tunnel> {
     let iproxy = iproxy_path()?;
     let port = st.next_port;
     st.next_port = if port >= 8199 { 8101 } else { port + 1 };
@@ -273,11 +286,63 @@ fn resolve_wda_port(udid: &str) -> Option<u16> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    st.tunnels.insert(udid.to_string(), Tunnel { port, child });
+    Some(Tunnel { port, child })
+}
+
+/// Resolve a localhost port reaching WDA for `udid` while a session uses the
+/// phone, starting an `iproxy` tunnel that lasts until [`stop_tunnels`].
+fn resolve_wda_port(udid: &str) -> Option<u16> {
+    if let Some(port) = existing_wda_port(udid) {
+        return Some(port);
+    }
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    // Another thread may have started one meanwhile.
+    if let Some(tunnel) = st.tunnels.get_mut(udid)
+        && tunnel.child.try_wait().ok().flatten().is_none()
+    {
+        return Some(tunnel.port);
+    }
+    let tunnel = spawn_tunnel(&mut st, udid)?;
+    let port = tunnel.port;
+    st.tunnels.insert(udid.to_string(), tunnel);
     drop(st);
     // Give iproxy a brief moment to bind.
     std::thread::sleep(Duration::from_millis(80));
     Some(port)
+}
+
+/// How long discovery trusts a probe made through a tunnel of its own.
+const PROBE_TTL: Duration = Duration::from_secs(30);
+
+/// Whether WDA answers for `udid`, and the screen's size, for discovery.
+/// Discovery never leaves a tunnel running: without one already up, it
+/// starts one for the probe, stops it after, and reuses the answer for
+/// [`PROBE_TTL`].
+fn probe_for_discovery(udid: &str) -> Option<(u32, u32)> {
+    if let Some(port) = existing_wda_port(udid) {
+        return probe_wda(port, udid);
+    }
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, answer)) = st.probes.get(udid)
+        && at.elapsed() < PROBE_TTL
+    {
+        return *answer;
+    }
+    let tunnel = spawn_tunnel(&mut st, udid);
+    drop(st);
+    let answer = tunnel.and_then(|mut tunnel| {
+        std::thread::sleep(Duration::from_millis(80));
+        let answer = probe_wda(tunnel.port, udid);
+        let _ = tunnel.child.kill();
+        let _ = tunnel.child.wait();
+        answer
+    });
+    state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .probes
+        .insert(udid.to_string(), (Instant::now(), answer));
+    answer
 }
 
 fn parse_local_port(url: &str) -> Option<u16> {
@@ -717,6 +782,24 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
         None
     };
     Ok(ActionOutput { note, apps, shot })
+}
+
+/// Stop the `iproxy` tunnels started for `udid`: its session ended
+/// (`end_display`, the user's Disconnect, the connection closing) or the
+/// phone went away.
+pub fn stop_tunnels(udid: &str) {
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    let tunnels = [st.tunnels.remove(udid), st.mjpeg_tunnels.remove(udid)];
+    st.probes.remove(udid);
+    drop(st);
+    for mut tunnel in tunnels.into_iter().flatten() {
+        let _ = tunnel.child.kill();
+        let _ = tunnel.child.wait();
+        log::debug!(
+            "phone ios-usb:{udid}: stopped the iproxy tunnel on port {}",
+            tunnel.port
+        );
+    }
 }
 
 /// Tear down any spawned `iproxy` tunnels when Agent Screen quits.

@@ -555,17 +555,17 @@ pub fn definitions() -> Vec<Value> {
                 "opens in their own process, and the result says shared: true with a note. For a separate profile in a browser",
                 "the user doesn't run, pass arguments such as --user-data-dir=/tmp/profile. It does not reuse the user's existing login session:",
                 "ask the user before making one or signing in.",
-                "On a phone, app is a package or bundle id (list_windows lists them), and open opens a URL.",
+                "On a phone, app is a package or bundle id (list_windows lists them), and open alone opens a URL in its default app.",
             ],
             object(
                 json!({
                     "display_id": display_id(),
-                    "app": { "type": "string", "description": "App name (\"Safari\", \"Finder\"), bundle id (\"com.apple.Safari\") or the absolute path of an .app bundle (\"/tmp/build/MyApp.app\")." },
+                    "app": { "type": "string", "description": "App name (\"Safari\", \"Finder\"), bundle id (\"com.apple.Safari\") or the absolute path of an .app bundle (\"/tmp/build/MyApp.app\"). Required, except on a phone with open." },
                     "open": { "type": "string", "description": "A URL (https://…, file://…) or a file path starting with / or ~/ to open in the app. Relative paths are refused." },
                     "arguments": { "type": "array", "items": { "type": "string" }, "description": "Command-line arguments for a new instance of the app, passed as given." },
                     "environment": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Environment variables for a new instance of the app." }
                 }),
-                &["display_id", "app"],
+                &["display_id"],
             ),
             OPEN_WORLD,
         ),
@@ -1043,10 +1043,15 @@ async fn run_tool(
             Ok(Output::Object(out))
         }
         "launch_app" => {
-            let app = a
-                .string("app")?
-                .ok_or_else(|| ControlError::invalid("app is required"))?;
             let display = a.require_int("display_id")?;
+            let app = a.string("app")?.filter(|s| !s.is_empty());
+            // A phone opens a URL in its default app, so app is optional there.
+            let phone_url = u32::try_from(display)
+                .is_ok_and(agent_screen_model::phone::is_phone_handle)
+                && a.string("open")?.is_some_and(|s| !s.is_empty());
+            if app.is_none() && !phone_url {
+                return Err(ControlError::invalid("app is required"));
+            }
             let reply = control
                 .call(
                     "launchApp",

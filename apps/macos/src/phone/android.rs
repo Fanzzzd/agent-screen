@@ -2,7 +2,8 @@
 
 use super::{ActionKind, ActionOutput, ActionRequest, PhoneShot, frame};
 use agent_screen_model::phone::{
-    PhoneInfo, PhoneKey, PhonePlatform, adb_ascii_chunks, android_id, scroll_to_swipe,
+    AndroidLaunch, PhoneInfo, PhoneKey, PhonePlatform, adb_ascii_chunks, android_id,
+    android_launch_target, scroll_to_swipe, sh_single_quote,
 };
 use agent_screen_model::phone_tree::{PhoneTree, parse_android_xml};
 use base64::Engine;
@@ -68,6 +69,13 @@ fn run_adb_checked(serial: &str, args: &[&str], timeout: Duration) -> Result<Vec
         });
     }
     Ok(out.stdout)
+}
+
+/// Quote an agent-supplied argument for the phone's `sh` (see `sh_single_quote`).
+fn shell_arg(arg: &str) -> Result<String, String> {
+    sh_single_quote(arg).ok_or_else(|| {
+        "argument has NUL or control characters the phone's shell cannot take".to_string()
+    })
 }
 
 /// Discover all connected Android devices and running emulators.
@@ -349,26 +357,38 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
         }
         ActionKind::LaunchApp => {
             let app = req.app.as_deref().ok_or("app is required for launch_app")?;
-            if app.contains('/') {
-                run_adb_checked(serial, &["shell", "am", "start", "-n", app], CMD_TIMEOUT)?;
-            } else {
-                run_adb_checked(
-                    serial,
-                    &[
-                        "shell",
-                        "monkey",
-                        "-p",
-                        app,
-                        "-c",
-                        "android.intent.category.LAUNCHER",
-                        "1",
-                    ],
-                    CMD_TIMEOUT,
-                )?;
+            // `adb shell` hands its joined arguments to the phone's `sh`, so the
+            // target is validated and quoted before it gets there.
+            match android_launch_target(app)? {
+                AndroidLaunch::Component(component) => {
+                    let quoted = shell_arg(&component)?;
+                    run_adb_checked(
+                        serial,
+                        &["shell", "am", "start", "-n", &quoted],
+                        CMD_TIMEOUT,
+                    )?;
+                }
+                AndroidLaunch::Package(package) => {
+                    let quoted = shell_arg(&package)?;
+                    run_adb_checked(
+                        serial,
+                        &[
+                            "shell",
+                            "monkey",
+                            "-p",
+                            &quoted,
+                            "-c",
+                            "android.intent.category.LAUNCHER",
+                            "1",
+                        ],
+                        CMD_TIMEOUT,
+                    )?;
+                }
             }
         }
         ActionKind::OpenUrl => {
             let url = req.url.as_deref().ok_or("url is required for open_url")?;
+            let quoted = shell_arg(url)?;
             run_adb_checked(
                 serial,
                 &[
@@ -378,7 +398,7 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
                     "-a",
                     "android.intent.action.VIEW",
                     "-d",
-                    url,
+                    &quoted,
                 ],
                 CMD_TIMEOUT,
             )?;
@@ -454,8 +474,16 @@ fn type_text(serial: &str, text: &str) -> Result<Option<String>, String> {
         }
     }
     // Fallback: set clipboard via `cmd clipboard` (Android 13+) and send KEYCODE_PASTE (279).
-    let single = text.replace('\'', "'\\''");
-    let cmd = format!("cmd clipboard set '{single}'");
+    // Newlines and tabs stay literal inside single quotes; other control
+    // characters (NUL, escape) are refused before they reach the phone's shell.
+    let text = text.replace("\r\n", "\n");
+    if text
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return Err("text has control characters the phone's shell cannot take".into());
+    }
+    let cmd = format!("cmd clipboard set '{}'", text.replace('\'', "'\\''"));
     if run_adb_checked(serial, &["shell", &cmd], CMD_TIMEOUT).is_ok() {
         run_adb_checked(serial, &["shell", "input", "keyevent", "279"], CMD_TIMEOUT)?;
         return Ok(Some("Typed text via Android clipboard paste.".to_string()));

@@ -314,9 +314,12 @@ pub enum AccessDecision {
 /// Pure policy function for phone attachment under Autonomy Mode (ADR 0025 + ADR 0017).
 ///
 /// - Another Agent Session's phone is never taken automatically in any mode.
-/// - A Kept phone (one the user declined or took back) is never taken automatically
-///   by Auto/YOLO unless the user explicitly instructed it in chat.
-/// - In Ask mode, an explicit `user_instruction` allows unclaimed phones; otherwise asks.
+/// - The user's explicit instruction in chat, relayed by the agent as
+///   `user_instruction` (checked with `access::user_instruction`), replaces the
+///   confirmation click in every mode, as it does for windows and Takeovers:
+///   it allows an unclaimed phone, a Kept one too.
+/// - Without one, a Kept phone (one the user declined or took back) asks.
+/// - In Ask mode, without an instruction, the Phone Access Request card asks.
 /// - In Auto mode, simulators/emulators auto-allow; physical phones auto-allow only
 ///   when the user's hands are At Rest.
 /// - In YOLO mode, unclaimed non-kept phones allow immediately.
@@ -1028,6 +1031,90 @@ pub fn adb_ascii_chunks(text: &str, max_chars: usize) -> Option<Vec<String>> {
     Some(chunks)
 }
 
+/// Whether a `Simulator.app` window titled `title` shows the simulator named
+/// `device_name` (as `simctl` names it, with or without " (Simulator)").
+///
+/// Recent Xcode titles the window with the device name alone ("iPhone 16");
+/// older releases append the OS ("iPhone 16 – iOS 18.2"). A longer name that
+/// merely starts with it ("iPhone 16 Pro") is another device.
+pub fn simulator_title_matches(title: &str, device_name: &str) -> bool {
+    let name = device_name
+        .strip_suffix(" (Simulator)")
+        .unwrap_or(device_name)
+        .trim();
+    if name.is_empty() {
+        return false;
+    }
+    let title = title.trim();
+    match title.strip_prefix(name) {
+        Some("") => true,
+        Some(rest) => {
+            let rest = rest.trim_start();
+            rest.starts_with('–') || rest.starts_with('—') || rest.starts_with('-')
+        }
+        None => false,
+    }
+}
+
+/// Quote one argument for the POSIX `sh` that `adb shell` runs on the phone.
+///
+/// `adb shell` joins its arguments with spaces and hands the line to `sh`, so
+/// every agent-supplied argument must be single-quoted. Returns `None` for NUL
+/// or other control characters, which have no business in a package name or
+/// URL and could end the command early.
+pub fn sh_single_quote(arg: &str) -> Option<String> {
+    if arg.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(format!("'{}'", arg.replace('\'', "'\\''")))
+}
+
+/// What `launch_app` starts on an Android phone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AndroidLaunch {
+    /// `package/activity`, started with `am start -n`.
+    Component(String),
+    /// A package name, started through its launcher intent with `monkey -p`.
+    Package(String),
+}
+
+fn is_android_package(s: &str) -> bool {
+    !s.is_empty()
+        && s.split('.').all(|part| {
+            part.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+fn is_android_class(s: &str) -> bool {
+    let s = s.strip_prefix('.').unwrap_or(s);
+    !s.is_empty()
+        && s.split('.').all(|part| {
+            part.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        })
+}
+
+/// Validate an Android `launch_app` target: a package name (`com.example.app`)
+/// or a component (`com.example.app/.MainActivity`). Anything else is refused
+/// before it reaches the phone's shell.
+pub fn android_launch_target(app: &str) -> Result<AndroidLaunch, String> {
+    let app = app.trim();
+    match app.split_once('/') {
+        Some((pkg, class)) if is_android_package(pkg) && is_android_class(class) => {
+            Ok(AndroidLaunch::Component(app.to_string()))
+        }
+        None if is_android_package(app) => Ok(AndroidLaunch::Package(app.to_string())),
+        _ => Err(format!(
+            "invalid Android app {app:?}: use a package name (com.example.app) or a component (com.example.app/.MainActivity)"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1175,6 +1262,34 @@ mod tests {
     }
 
     #[test]
+    fn user_instruction_replaces_the_click_but_not_another_sessions_phone() {
+        for mode in [Mode::Ask, Mode::Auto, Mode::Yolo] {
+            // A Kept phone, a physical phone while the user's hands are busy.
+            assert_eq!(
+                decide_access(mode, true, None, true, true, false),
+                AccessDecision::Allow,
+                "{mode:?}"
+            );
+            assert_eq!(
+                decide_access(mode, false, Some("Codex".into()), true, true, true),
+                AccessDecision::AskUser {
+                    kept_note: false,
+                    held_by: Some("Codex".into())
+                },
+                "{mode:?}"
+            );
+        }
+        // Ask without words always shows the card, kept or not.
+        assert_eq!(
+            decide_access(Mode::Ask, true, None, false, false, true),
+            AccessDecision::AskUser {
+                kept_note: true,
+                held_by: None
+            }
+        );
+    }
+
+    #[test]
     fn phones_registry_preserves_state_across_sync_and_handles_takeover() {
         let mut reg = Phones::default();
         let emu = android_phone("emulator-5640", false);
@@ -1275,6 +1390,79 @@ mod tests {
         assert_eq!(chunks[1].len(), 48);
         assert_eq!(chunks[2].len(), 14);
         assert_eq!(adb_ascii_chunks("discount 50% off", 48), None);
+    }
+
+    #[test]
+    fn simulator_title_matches_only_the_named_device() {
+        assert!(simulator_title_matches(
+            "iPhone 16",
+            "iPhone 16 (Simulator)"
+        ));
+        assert!(simulator_title_matches("iPhone 16 – iOS 18.2", "iPhone 16"));
+        assert!(simulator_title_matches("iPhone 16 - iOS 18.2", "iPhone 16"));
+        assert!(!simulator_title_matches(
+            "iPhone 16 Pro",
+            "iPhone 16 (Simulator)"
+        ));
+        assert!(!simulator_title_matches(
+            "iPhone 16 Pro – iOS 18.2",
+            "iPhone 16"
+        ));
+        assert!(!simulator_title_matches("Simulator", "iPhone 16"));
+        assert!(!simulator_title_matches("iPhone 16", " (Simulator)"));
+    }
+
+    #[test]
+    fn sh_single_quote_keeps_metacharacters_literal_and_rejects_control() {
+        assert_eq!(
+            sh_single_quote("https://a.test/?x=1&y=2").as_deref(),
+            Some("'https://a.test/?x=1&y=2'")
+        );
+        assert_eq!(
+            sh_single_quote("a'; reboot; '").as_deref(),
+            Some(r#"'a'\''; reboot; '\'''"#)
+        );
+        assert_eq!(sh_single_quote("$(id)`id`").as_deref(), Some("'$(id)`id`'"));
+        assert_eq!(sh_single_quote("a\0b"), None);
+        assert_eq!(sh_single_quote("a\nb"), None);
+        assert_eq!(sh_single_quote("a\u{1b}b"), None);
+    }
+
+    #[test]
+    fn android_launch_target_accepts_packages_and_components_only() {
+        assert_eq!(
+            android_launch_target("com.android.settings"),
+            Ok(AndroidLaunch::Package("com.android.settings".into()))
+        );
+        assert_eq!(
+            android_launch_target("com.example.app/.MainActivity"),
+            Ok(AndroidLaunch::Component(
+                "com.example.app/.MainActivity".into()
+            ))
+        );
+        assert_eq!(
+            android_launch_target("com.example/com.example.ui.Main$Inner"),
+            Ok(AndroidLaunch::Component(
+                "com.example/com.example.ui.Main$Inner".into()
+            ))
+        );
+        for bad in [
+            "",
+            "com.app; reboot",
+            "com.app&&id",
+            "com..app",
+            "1com.app",
+            "com.app/",
+            "com.app/.Main Activity",
+            "com.app/.Main/x",
+            "com.a\npp",
+            "$(id)",
+        ] {
+            assert!(
+                android_launch_target(bad).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
     }
 
     #[test]

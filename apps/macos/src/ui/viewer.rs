@@ -539,7 +539,7 @@ fn side_key(
     } else {
         let why = match platform {
             PhonePlatform::IphoneMirroring => t("by iPhone Mirroring", "iPhone 镜像"),
-            PhonePlatform::IosUsb => t("over USB WDA", "USB WDA "),
+            PhonePlatform::IosUsb => t("over USB WDA", "USB WDA"),
             PhonePlatform::IosSimulator => t("in Simulator", "模拟器"),
             PhonePlatform::Android => t("on this phone", "此手机"),
         };
@@ -1239,6 +1239,13 @@ impl Viewer {
         };
         let is_live = phone.owner.is_some();
         let in_takeover = phone.takeover;
+        // The words the agent relayed, on hover, as a display's access line
+        // shows them.
+        let instruction = phone
+            .user_instruction
+            .clone()
+            .filter(|_| is_live)
+            .map(|words| tf!("The agent relayed: “{words}”", "agent 转达：“{words}”"));
         let is_direct = matches!(
             phone.info.platform,
             PhonePlatform::IphoneMirroring | PhonePlatform::IosSimulator
@@ -1251,6 +1258,15 @@ impl Viewer {
                 (
                     t("You're in control", "你正在操控").to_string(),
                     theme.accent,
+                    theme.accent,
+                )
+            } else if is_live && phone.user_instruction.is_some() {
+                (
+                    tf!(
+                        "{agent} is operating on your word",
+                        "{agent} 按你的指示操控中"
+                    ),
+                    theme.secondary,
                     theme.accent,
                 )
             } else if is_live {
@@ -1322,12 +1338,17 @@ impl Viewer {
                     )
                     .child(
                         div()
+                            .id("phone-status")
                             .min_w_0()
                             .pl(px(12.))
                             .truncate()
                             .text_size(px(11.))
                             .line_height(px(14.))
                             .text_color(status_color)
+                            .when_some(instruction, |d, words| {
+                                d.tooltip(move |_, cx| super::shell::hint(words.clone(), cx))
+                                    .tooltip_show_delay(super::shell::HINT_DELAY)
+                            })
                             .child(status_text),
                     ),
             );
@@ -1335,7 +1356,7 @@ impl Viewer {
         if is_live {
             let (title, icon, prominent) = if in_takeover {
                 (
-                    tf!("Continue {agent}", "交还 {agent}"),
+                    tf!("Let {agent} Continue", "让 {agent} 继续"),
                     Some("icons/play.svg"),
                     Some(theme.accent),
                 )

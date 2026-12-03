@@ -2034,6 +2034,7 @@ impl Core {
     ) -> Vec<PhoneId> {
         let gone = self.phones.sync(discovered);
         for id in &gone {
+            crate::phone::released(id);
             self.phone_trees.remove(id);
             self.wake_phone_control(id, serde_json::json!({ "event": "disconnected" }));
         }
@@ -2136,6 +2137,7 @@ impl Core {
     ) -> bool {
         let had = self.phones.detach(phone_id, by_user);
         self.phone_trees.remove(phone_id);
+        crate::phone::released(phone_id);
         if had {
             let event = if by_user {
                 "disconnectedByUser"
@@ -2183,6 +2185,7 @@ impl Core {
             }
         }
         for id in &released {
+            crate::phone::released(id);
             self.phone_trees.remove(id);
             self.wake_phone_control(id, serde_json::json!({ "event": "disconnected" }));
         }

@@ -8,12 +8,16 @@
 use super::{ActionKind, ActionOutput, ActionRequest, PhoneShot, frame, window_input};
 use crate::mac::windows;
 use crate::model::Rect;
-use agent_screen_model::phone::{PhoneInfo, PhoneKey, PhonePlatform, ios_sim_id, scroll_to_swipe};
+use agent_screen_model::phone::{
+    PhoneInfo, PhoneKey, PhonePlatform, ios_sim_id, scroll_to_swipe, simulator_title_matches,
+};
 use agent_screen_model::phone_tree::PhoneTree;
 use objc2_core_graphics::CGEventFlags;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const XCRUN: &str = "/usr/bin/xcrun";
@@ -61,9 +65,7 @@ pub fn discover() -> Vec<PhoneInfo> {
                 .and_then(Value::as_str)
                 .unwrap_or("iOS Simulator")
                 .to_string();
-            let screen_size = capture(udid)
-                .map(|s| (s.width, s.height))
-                .unwrap_or((1179, 2556));
+            let screen_size = screen_size(udid);
             phones.push(PhoneInfo {
                 id: ios_sim_id(udid),
                 platform: PhonePlatform::IosSimulator,
@@ -80,6 +82,27 @@ pub fn discover() -> Vec<PhoneInfo> {
     phones
 }
 
+/// A booted simulator's screen size in pixels, measured from one screenshot
+/// and remembered, so discovery doesn't take a screenshot every tick.
+fn screen_size(udid: &str) -> (u32, u32) {
+    static SIZES: OnceLock<Mutex<HashMap<String, (u32, u32)>>> = OnceLock::new();
+    let sizes = SIZES.get_or_init(Default::default);
+    if let Some(&size) = sizes.lock().unwrap_or_else(|e| e.into_inner()).get(udid) {
+        return size;
+    }
+    match capture(udid) {
+        Ok(shot) => {
+            let size = (shot.width, shot.height);
+            sizes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(udid.to_string(), size);
+            size
+        }
+        Err(_) => (1179, 2556),
+    }
+}
+
 fn parse_runtime_version(runtime_id: &str) -> Option<String> {
     // e.g. "com.apple.CoreSimulator.SimRuntime.iOS-18-2" -> "iOS 18.2"
     let tail = runtime_id.rsplit('.').next()?;
@@ -87,19 +110,15 @@ fn parse_runtime_version(runtime_id: &str) -> Option<String> {
     Some(format!("iOS {}", ver.replace('-', ".")))
 }
 
+/// The `Simulator.app` window showing `device_name`, or `None`: input never
+/// goes to another simulator's window when the names don't match.
 fn find_simulator_window(device_name: &str) -> Option<windows::Window> {
-    let base_name = device_name
-        .strip_suffix(" (Simulator)")
-        .unwrap_or(device_name);
-    let sim_windows: Vec<windows::Window> = windows::all()
-        .into_iter()
-        .filter(|w| w.app == "Simulator" && w.layer == 0 && w.bounds.width >= 150.0)
-        .collect();
-    sim_windows
-        .iter()
-        .find(|w| w.title.contains(base_name))
-        .cloned()
-        .or_else(|| sim_windows.into_iter().next())
+    windows::all().into_iter().find(|w| {
+        w.app == "Simulator"
+            && w.layer == 0
+            && w.bounds.width >= 150.0
+            && simulator_title_matches(&w.title, device_name)
+    })
 }
 
 fn sim_content_rect(win: &windows::Window) -> Rect {

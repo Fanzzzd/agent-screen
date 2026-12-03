@@ -14,6 +14,7 @@ use super::server::ControlError;
 use crate::core::Core;
 use crate::model::{DisplayId, DisplayKind, EndReason, Owner};
 use crate::phone::{self, ActionKind, ActionOutput, ActionRequest};
+use agent_screen_model::access;
 use agent_screen_model::display_policy::{ControlOp, admit};
 use agent_screen_model::phone::{
     AccessDecision, PhoneId, PhoneInfo, PhoneKey, ScrollDirection, decide_access,
@@ -200,10 +201,13 @@ pub(super) async fn use_phone(
         .string("title")
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Phone".into());
+    // The user's words as the agent relayed them replace the confirmation
+    // click (ADR 0033), checked like every other user_instruction.
     let user_instruction = p
         .string("userInstruction")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .map(|w| access::user_instruction(&w))
+        .transpose()
+        .map_err(ControlError::invalid)?;
     let reason = p
         .string("reason")
         .map(|s| s.trim().to_string())
@@ -268,6 +272,13 @@ pub(super) async fn use_phone(
             at_rest,
         );
 
+        if let (AccessDecision::Allow, Some(words)) = (&decision, &user_instruction) {
+            log::info!(
+                "phone {}: {} takes it on the user's words as the agent relayed them: {words:?}",
+                target.id,
+                owner.client
+            );
+        }
         if let AccessDecision::AskUser { kept_note, held_by } = decision {
             let (req_id, rx) = core.update(cx, |c, cx| {
                 c.enqueue_phone_access(
@@ -664,7 +675,17 @@ pub(super) async fn on_display(
             Ok(json!({ "withdrawn": withdrawn }))
         }
         ControlOp::AnswerHelp => {
-            let words = p.string("userInstruction").filter(|s| !s.trim().is_empty());
+            let words = p
+                .string("userInstruction")
+                .map(|w| access::user_instruction(&w))
+                .transpose()
+                .map_err(ControlError::invalid)?;
+            if let Some(words) = &words {
+                log::info!(
+                    "phone {}: help answered on the user's words as the agent relayed them: {words:?}",
+                    info.id
+                );
+            }
             core.update(cx, |c, cx| {
                 c.phones.clear_help(&info.id);
                 c.hand_back_phone(&info.id, cx);
@@ -824,12 +845,13 @@ fn request_control(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    if let Some(words) = p
-        .string("userInstruction")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        let to_user = p.string("control").as_deref() == Some("user");
+    if let Some(words) = p.string("userInstruction") {
+        let words = access::user_instruction(&words).map_err(ControlError::invalid)?;
+        let to_user = match p.string("control").as_deref() {
+            None | Some("agent") => false,
+            Some("user") => true,
+            Some(_) => return Err(ControlError::invalid("control must be agent or user")),
+        };
         let changed = core.update(cx, |c, cx| {
             let changed = if to_user {
                 c.take_over_phone(&info.id, cx)
@@ -837,10 +859,16 @@ fn request_control(
                 c.hand_back_phone(&info.id, cx)
             };
             if let Some(phone) = c.phones.get_mut(&info.id) {
-                phone.user_instruction = Some(words);
+                phone.user_instruction = Some(words.clone());
             }
+            cx.notify();
             changed
         });
+        log::info!(
+            "phone {}: {} on the user's words as the agent relayed them: {words:?} (changed: {changed})",
+            info.id,
+            if to_user { "pause" } else { "handBack" }
+        );
         return Ok(json!({ "changed": changed }));
     }
     if p.string("resume").is_some() {

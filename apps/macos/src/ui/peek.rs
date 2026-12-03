@@ -857,8 +857,14 @@ fn phone_tile(
     } else {
         (t("Setup needed", "需要配置").to_string(), theme.orange)
     };
-    let tooltip_text = match &phone.info.status_note {
-        Some(note) if !phone.info.available => format!("{label}\n{platform}\n{note}"),
+    let tooltip_text = match (&phone.info.status_note, &phone.user_instruction) {
+        (Some(note), _) if !phone.info.available => format!("{label}\n{platform}\n{note}"),
+        // The words the agent relayed when it took the phone or asked for
+        // control on the user's word, as a display's Viewer shows them.
+        (_, Some(words)) if phone.owner.is_some() => tf!(
+            "{label}\n{status_text}\nThe agent relayed: “{words}”",
+            "{label}\n{status_text}\nagent 转达：“{words}”"
+        ),
         _ => format!("{label}\n{status_text}"),
     };
     // Like a portrait display's tile: the phone takes its own shape at the

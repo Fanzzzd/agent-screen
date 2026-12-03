@@ -186,6 +186,20 @@ async fn a_phone_goes_through_use_display_and_the_display_tools() {
     let text = state["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("Continue"), "{state}");
 
+    // On a phone, open alone opens a URL; elsewhere app stays required.
+    let opened = call(
+        "launch_app",
+        json!({ "display_id": PHONE, "open": "https://example.com/?a=1&b=2" }),
+    )
+    .await;
+    assert!(opened["result"]["isError"].is_null(), "{opened}");
+    let refused = call(
+        "launch_app",
+        json!({ "display_id": 7, "open": "https://a.test" }),
+    )
+    .await;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+
     let ended = call("end_display", json!({ "display_id": PHONE })).await;
     let text = ended["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("\"phone\""), "{ended}");
@@ -204,6 +218,20 @@ async fn a_phone_goes_through_use_display_and_the_display_tools() {
         "test my app on the phone"
     );
     let click = requests.iter().find(|r| r["method"] == "click").unwrap();
+    let launches: Vec<_> = requests
+        .iter()
+        .filter(|r| r["method"] == "launchApp")
+        .collect();
+    assert_eq!(
+        launches.len(),
+        1,
+        "launch_app without app off a phone must not reach the app"
+    );
+    assert_eq!(
+        launches[0]["params"]["open"],
+        "https://example.com/?a=1&b=2"
+    );
+    assert!(launches[0]["params"]["app"].is_null());
     assert_eq!(click["params"]["displayId"], PHONE);
     assert_eq!(
         requests

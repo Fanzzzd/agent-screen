@@ -53,27 +53,52 @@ pub fn phone_to_window_point(
     )
 }
 
-/// Ask SkyLight to route background events to `target` without raising it.
-/// Skips the 30 ms settle pause when we already focused this window recently so
-/// rapid Viewer clicks, drags, and trackpad scrolls stay zero-latency.
-fn focus_window(target: WindowTarget) {
-    let now = Instant::now();
-    let recent = {
-        let mut guard = last_focus().lock().unwrap_or_else(|e| e.into_inner());
-        let is_recent = guard.is_some_and(|(p, w, at)| {
-            p == target.pid
-                && w == target.window_id
-                && now.duration_since(at) < Duration::from_millis(400)
-        });
-        *guard = Some((target.pid, target.window_id, now));
-        is_recent
-    };
-    if recent {
-        return;
+const FRONT_APP: &str = "the phone's window belongs to the app that is in front on the user's screen, so input would reach the user's window; wait until the user switches to another app, then retry";
+const OTHER_WINDOW_FOCUSED: &str = "another window of the phone's app has key focus, so input would reach or take the user's window; ask the user to click the phone's window once, or close the other window, then retry";
+
+/// Refuse input that would reach the user rather than the phone's window
+/// (ADR 0001): iPhone Mirroring and Simulator.app windows sit on the user's
+/// screen, so their app may be the one the user is using, or another of its
+/// windows (a second Simulator device) may hold its key focus.
+fn ensure_background(target: WindowTarget) -> Result<(), String> {
+    if crate::mac::input::is_front(target.pid) {
+        return Err(FRONT_APP.into());
     }
-    if unsafe { SSFocusWithoutRaise(target.pid, target.window_id) } {
+    if let Some(focused) = ax::focused_window_id(target.pid)
+        && focused != target.window_id
+    {
+        return Err(OTHER_WINDOW_FOCUSED.into());
+    }
+    Ok(())
+}
+
+/// Ask SkyLight to route background events to `target` without raising it,
+/// after [`ensure_background`] says the input stays off the user's windows.
+/// Pointer input skips the focus lookup and the 24 ms settle pause when we
+/// focused this window within 400 ms, so rapid Viewer clicks, drags and
+/// trackpad scrolls stay zero-latency; keys are checked every time, since
+/// they go to the app's key window whatever window number they carry.
+fn focus_window(target: WindowTarget, keys: bool) -> Result<(), String> {
+    let now = Instant::now();
+    let mut last = last_focus().lock().unwrap_or_else(|e| e.into_inner());
+    let recent = last.is_some_and(|(p, w, at)| {
+        p == target.pid
+            && w == target.window_id
+            && now.duration_since(at) < Duration::from_millis(400)
+    });
+    if recent && !keys {
+        if crate::mac::input::is_front(target.pid) {
+            return Err(FRONT_APP.into());
+        }
+    } else {
+        ensure_background(target)?;
+    }
+    *last = Some((target.pid, target.window_id, now));
+    drop(last);
+    if !recent && unsafe { SSFocusWithoutRaise(target.pid, target.window_id) } {
         thread::sleep(Duration::from_millis(24));
     }
+    Ok(())
 }
 
 fn stamp_and_post(
@@ -127,7 +152,7 @@ pub fn pointer_down(
     at: (f64, f64),
     click_count: i64,
 ) -> Result<(), String> {
-    focus_window(target);
+    focus_window(target, false)?;
     post_mouse(target, window_bounds, CGEventType::MouseMoved, at, 0)?;
     post_mouse(
         target,
@@ -164,7 +189,7 @@ pub fn pointer_up(
 }
 
 pub fn tap(target: WindowTarget, window_bounds: Rect, at: (f64, f64)) -> Result<(), String> {
-    focus_window(target);
+    focus_window(target, false)?;
     post_mouse(target, window_bounds, CGEventType::MouseMoved, at, 0)?;
     post_mouse(target, window_bounds, CGEventType::LeftMouseDown, at, 1)?;
     thread::sleep(Duration::from_millis(28));
@@ -173,7 +198,7 @@ pub fn tap(target: WindowTarget, window_bounds: Rect, at: (f64, f64)) -> Result<
 }
 
 pub fn double_tap(target: WindowTarget, window_bounds: Rect, at: (f64, f64)) -> Result<(), String> {
-    focus_window(target);
+    focus_window(target, false)?;
     post_mouse(target, window_bounds, CGEventType::MouseMoved, at, 0)?;
     post_mouse(target, window_bounds, CGEventType::LeftMouseDown, at, 1)?;
     thread::sleep(Duration::from_millis(24));
@@ -191,7 +216,7 @@ pub fn long_press(
     at: (f64, f64),
     duration_ms: u64,
 ) -> Result<(), String> {
-    focus_window(target);
+    focus_window(target, false)?;
     post_mouse(target, window_bounds, CGEventType::MouseMoved, at, 0)?;
     post_mouse(target, window_bounds, CGEventType::LeftMouseDown, at, 1)?;
     thread::sleep(Duration::from_millis(duration_ms.clamp(300, 5000)));
@@ -206,7 +231,7 @@ pub fn swipe(
     to: (f64, f64),
     duration_ms: u64,
 ) -> Result<(), String> {
-    focus_window(target);
+    focus_window(target, false)?;
     post_mouse(target, window_bounds, CGEventType::MouseMoved, from, 0)?;
     post_mouse(target, window_bounds, CGEventType::LeftMouseDown, from, 1)?;
     let steps = ((duration_ms / 16).clamp(8, 36)) as usize;
@@ -232,7 +257,7 @@ pub fn scroll_wheel(
     dy: f64,
     phase: ScrollPhase,
 ) -> Result<(), String> {
-    focus_window(target);
+    focus_window(target, false)?;
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
     let ix = dx.round() as i32;
     let iy = dy.round() as i32;
@@ -297,6 +322,7 @@ pub fn scroll_burst(
         // ScrollLeft = view content to the left (two-finger swipe right -> positive X delta).
         ScrollDirection::Left => (step_px, 0.0),
     };
+    focus_window(target, false)?;
     post_mouse(target, window_bounds, CGEventType::MouseMoved, at, 0)?;
     scroll_wheel(
         target,
@@ -321,6 +347,12 @@ pub fn scroll_burst(
 /// Works completely in the background without stealing focus and works across
 /// all macOS UI languages (since it matches the shortcut key, not localized text).
 pub fn press_menu_shortcut(pid: i32, cmd_char: &str, cmd_modifiers: i64) -> bool {
+    // A menu command acts on the app's key window: while the app is the
+    // user's front app, that is the user's window. The key chord fallback
+    // then refuses with the reason.
+    if crate::mac::input::is_front(pid) {
+        return false;
+    }
     let app = ax::application(pid);
     let Some(menu_bar) = ax::element_attribute(&app, "AXMenuBar") else {
         return false;
@@ -374,7 +406,7 @@ pub fn key_chord(
     keycode: u16,
     flags: CGEventFlags,
 ) -> Result<(), String> {
-    focus_window(target);
+    focus_window(target, true)?;
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
     let down = CGEvent::new_keyboard_event(source.as_deref(), keycode, true)
         .ok_or("could not create key-down CGEvent")?;
@@ -389,7 +421,7 @@ pub fn key_chord(
 }
 
 pub fn type_text(target: WindowTarget, window_bounds: Rect, text: &str) -> Result<(), String> {
-    focus_window(target);
+    focus_window(target, true)?;
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
     let center = window_bounds.mid();
     for ch in text.chars() {
