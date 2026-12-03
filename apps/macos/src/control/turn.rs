@@ -488,8 +488,11 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
                 );
                 core.update(cx, |c, cx| {
                     if back {
-                        // It stays with its taker by today's rules.
-                        c.displays.turns.set_turn(to, window, 0, "", Turn::Done);
+                        // It stays with its taker by today's rules, unless
+                        // its turn went meanwhile (Take Back).
+                        if c.displays.turns.slot(window).is_some() {
+                            c.displays.turns.set_turn(to, window, 0, "", Turn::Done);
+                        }
                     } else {
                         c.displays.turns.leave_call(window, to, c.elapsed_ms());
                         FAILED.with(|f| f.borrow_mut().insert((window, to), message));

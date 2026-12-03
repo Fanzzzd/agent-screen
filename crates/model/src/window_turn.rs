@@ -898,13 +898,18 @@ impl<H> Displays<H> {
     /// Rule 15: the windows display `id` has that go on by turn, not home
     /// or closed, when it ends: to the session it took them from, or to a
     /// session waiting. Dismissing it leaves them out, and so do the
-    /// Handovers its end sends home.
+    /// Handovers its end sends home. A window already moving off it
+    /// counts too, so dismissing never sends it home mid-move.
     pub fn turn_leaving(&self, id: DisplayId) -> Vec<WindowId> {
         self.turns
             .slots()
-            .filter(|&(&w, s)| s.holder == id && !s.moving && self.turn_on_end(w, s) != Next::Stay)
+            .filter(|&(&w, s)| self.leaves_by_turn(id, w, s))
             .map(|(&w, _)| w)
             .collect()
+    }
+
+    fn leaves_by_turn(&self, id: DisplayId, w: WindowId, s: &Slot) -> bool {
+        s.holder == id && (s.moving || self.turn_on_end(w, s) != Next::Stay)
     }
 
     /// Rule 15: display `id` still has windows that go on by turn, or one
@@ -913,7 +918,7 @@ impl<H> Displays<H> {
     pub fn turn_waits_on(&self, id: DisplayId) -> bool {
         self.turns
             .slots()
-            .any(|(&w, s)| s.holder == id && (s.moving || self.turn_on_end(w, s) != Next::Stay))
+            .any(|(&w, s)| self.leaves_by_turn(id, w, s))
     }
 
     /// The move of `target` from display `from` to `to` starts (rules 9,
@@ -2130,6 +2135,20 @@ mod tests {
         assert_eq!(d.turn_leaving(8), vec![123]);
         assert_eq!(d.turn_next(123, 0), Next::Back(7, Why::End));
         assert!(d.turn_leaving(7).is_empty());
+    }
+
+    // Rule 15: a window moving off a display when it is dismissed is left
+    // to its move, never sent home.
+    #[test]
+    fn rule_15_dismissal_leaves_a_window_mid_move() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Use);
+        d.turns.set_moving(123, true);
+        assert_eq!(d.turn_leaving(7), vec![123]);
+        assert!(d.turn_waits_on(7));
+        d.turns.set_moving(123, false);
+        assert!(d.turn_leaving(7).is_empty());
+        assert!(!d.turn_waits_on(7));
     }
 
     // Rule 8: one place per session, whichever of its displays asks.
