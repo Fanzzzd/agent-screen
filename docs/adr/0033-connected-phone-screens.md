@@ -51,7 +51,7 @@ A phone's Help Request and Control Request reach the user as a display's do. `re
 
 ### Tunnels
 
-A USB iPhone's `iproxy` tunnels start on demand: when an agent uses the phone, or Peek, the Viewer or the Help Card shows it. They stop when the phone goes away, when Agent Screen quits, or when no Agent Session uses the phone and nothing shows it: an agent's session ending while the user watches the phone leaves the tunnel to the Viewer, and closing the Viewer stops it a moment later.
+A USB iPhone's `iproxy` tunnels start on demand: when an agent uses the phone, or Peek, the Viewer or the Help Card shows it. They stop when the phone goes away, when Agent Screen quits, or when no Agent Session uses the phone and nothing shows it: an agent's session ending while the user watches the phone leaves the tunnel to the Viewer, and closing the Viewer stops it a moment later. Each instance lists the tunnels it started in `iproxy[-<instance>].pids` under its support folder, and a launch stops the listed ones a run left orphaned when it ended without quitting (killed, crashed or replaced by an install).
 
 ## Considered options
 

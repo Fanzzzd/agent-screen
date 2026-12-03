@@ -305,6 +305,7 @@ fn resolve_wda_port(udid: &str) -> Option<u16> {
     let tunnel = spawn_tunnel(&mut st, udid)?;
     let port = tunnel.port;
     st.tunnels.insert(udid.to_string(), tunnel);
+    save_ledger(&st);
     drop(st);
     // Give iproxy a brief moment to bind.
     std::thread::sleep(Duration::from_millis(80));
@@ -791,6 +792,7 @@ pub fn stop_tunnels(udid: &str) {
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     let tunnels = [st.tunnels.remove(udid), st.mjpeg_tunnels.remove(udid)];
     st.probes.remove(udid);
+    save_ledger(&st);
     drop(st);
     for mut tunnel in tunnels.into_iter().flatten() {
         let _ = tunnel.child.kill();
@@ -813,6 +815,73 @@ pub fn shutdown_tunnels() {
         let _ = tunnel.child.kill();
         let _ = tunnel.child.wait();
     }
+    save_ledger(&st);
+}
+
+/// Where this instance lists the `iproxy` tunnels it started, so the next
+/// launch can stop the ones a run left behind when it ended without its
+/// quit path (killed, crashed or replaced by an install).
+fn ledger_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let name = match agent_screen_mcp::endpoint::instance() {
+        Some(instance) => format!("iproxy-{instance}.pids"),
+        None => "iproxy.pids".to_string(),
+    };
+    Some(
+        PathBuf::from(home)
+            .join("Library/Application Support/Agent Screen")
+            .join(name),
+    )
+}
+
+fn save_ledger(st: &WdaState) {
+    let Some(path) = ledger_path() else {
+        return;
+    };
+    let pids: Vec<String> = st
+        .tunnels
+        .values()
+        .chain(st.mjpeg_tunnels.values())
+        .map(|t| t.child.id().to_string())
+        .collect();
+    let _ = if pids.is_empty() {
+        std::fs::remove_file(&path)
+    } else {
+        std::fs::write(&path, pids.join("\n") + "\n")
+    };
+}
+
+/// Stop the `iproxy` tunnels an earlier run of this instance left behind:
+/// each listed pid that is still an `iproxy` whose parent is gone. A
+/// tunnel this run started has this process as its parent and stays.
+/// Blocking: call off the main thread.
+pub fn reap_leftover_tunnels() {
+    let Some(path) = ledger_path() else {
+        return;
+    };
+    let Ok(listed) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    for pid in listed.lines().filter_map(|l| l.trim().parse::<i32>().ok()) {
+        let Ok(out) = Command::new("/bin/ps")
+            .args(["-o", "ppid=,comm=", "-p", &pid.to_string()])
+            .stderr(Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        let line = String::from_utf8_lossy(&out.stdout);
+        let mut fields = line.split_whitespace();
+        let orphan = fields.next() == Some("1");
+        let iproxy = fields.next().is_some_and(|c| c.ends_with("iproxy"));
+        if orphan && iproxy {
+            // SAFETY: plain kill(2) on a pid just checked to be our orphaned iproxy.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+            log::info!("phone: stopped iproxy {pid}, left by an earlier run");
+        }
+    }
+    let st = state().lock().unwrap_or_else(|e| e.into_inner());
+    save_ledger(&st);
 }
 
 /// Resolve a localhost port reaching WDA's built-in MJPEG server (device port
@@ -850,6 +919,7 @@ pub fn resolve_mjpeg_port(udid: &str) -> Option<u16> {
         .ok()?;
     st.mjpeg_tunnels
         .insert(udid.to_string(), Tunnel { port, child });
+    save_ledger(&st);
     drop(st);
     std::thread::sleep(Duration::from_millis(80));
     Some(port)

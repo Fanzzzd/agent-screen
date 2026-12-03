@@ -434,6 +434,12 @@ pub fn shutdown() {
     ios_usb::shutdown_tunnels();
 }
 
+/// At launch, off the main thread: stop the tunnels an earlier run of this
+/// instance left behind when it ended without [`shutdown`].
+pub fn reap_leftovers() {
+    std::thread::spawn(ios_usb::reap_leftover_tunnels);
+}
+
 /// Whether Peek, the Viewer or the Help Card shows phone `id`, which
 /// keeps its tunnels after its Agent Session ends. Main thread only.
 pub fn shown(id: &str, cx: &gpui::App) -> bool {
