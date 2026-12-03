@@ -92,11 +92,11 @@ pub struct Core {
     /// Connected physical and simulated phones (Android ADB, iPhone USB/WDA,
     /// iPhone Mirroring, iOS Simulator).
     pub phones: Phones,
-    /// Last UI accessibility tree read per phone, used by `phoneActOnElement`.
+    /// Last UI accessibility tree read per phone, used by `elementAction` on a phone handle.
     pub phone_trees: HashMap<PhoneId, PhoneTree>,
-    /// Pending user approval cards for `connectPhone`, keyed by request id.
+    /// Pending user approval cards for `useDisplay` with `phone`, keyed by request id.
     phone_access_waiters: HashMap<u64, futures::channel::oneshot::Sender<bool>>,
-    /// Agent calls waiting in `phoneControl(wait_for_control)` on a phone.
+    /// Agent calls waiting in `waitForControl` on a phone handle.
     phone_control_waiters:
         HashMap<PhoneId, Vec<futures::channel::oneshot::Sender<serde_json::Value>>>,
     pub input_queue: crate::input_queue::InputQueue,

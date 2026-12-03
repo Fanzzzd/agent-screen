@@ -83,6 +83,25 @@ pub async fn handle(
 ) -> Reply {
     // Agent Screen's own, never a caller's to set.
     p.remove(AIMED_POPUP);
+    // A phone's handle goes to the phone (ADR 0033): none of what follows
+    // for Mac windows, menus and pop-ups applies to it.
+    if !method.starts_with("debug")
+        && !matches!(method, "createDisplay" | "useDisplay")
+        && let Some(id) = Args(&p).int("displayId")
+        && let Some(phone) = super::phone::phone_for(&core, id as DisplayId, cx)
+    {
+        return super::phone::on_display(
+            &core,
+            connection,
+            method,
+            id as DisplayId,
+            &phone,
+            &Args(&p),
+            cx,
+        )
+        .await
+        .and_then(reply);
+    }
     // A click, drag, scroll, element action or launch focuses the agent's
     // window too: hand key focus back to the user's window in a shared app
     // once it's done, as after keys.
@@ -661,6 +680,12 @@ async fn handle_one(
             }),
         )
     });
+    // A phone has its own access rules and needs no Mac permission.
+    if method == "useDisplay" && p.string("phone").is_some() {
+        return super::phone::use_phone(&core, connection, &p, cx)
+            .await
+            .and_then(reply);
+    }
     // A setting that is off answers before any permission prompt.
     if method == "useDisplay" && !crate::autonomy::user_displays() {
         return Err(user_displays_off());
@@ -1938,13 +1963,6 @@ async fn handle_one(
             }
             Ok(out)
         }
-        "listPhones" => super::phone::list_phones(&core, cx).await,
-        "connectPhone" => super::phone::connect_phone(&core, connection, &p, cx).await,
-        "disconnectPhone" => super::phone::disconnect_phone(&core, connection, &p, cx).await,
-        "phoneAction" => super::phone::phone_action(&core, connection, &p, cx).await,
-        "phoneUiTree" => super::phone::phone_ui_tree(&core, connection, &p, cx).await,
-        "phoneActOnElement" => super::phone::phone_act_on_element(&core, connection, &p, cx).await,
-        "phoneControl" => super::phone::phone_control(&core, connection, &p, cx).await,
         other => match super::debug::handle(&core, connection, other, &p, cx).await {
             Some(result) => result,
             None => Err(ControlError::invalid(format!("unknown method {other}"))),
@@ -3607,13 +3625,6 @@ fn needs_permissions(method: &str) -> bool {
             | "fileReport"
             | "inputQueue"
             | "cancelWaitForChange"
-            | "listPhones"
-            | "connectPhone"
-            | "disconnectPhone"
-            | "phoneAction"
-            | "phoneUiTree"
-            | "phoneActOnElement"
-            | "phoneControl"
             // The way out of a permission macOS won't turn on.
             | "resetPermissions"
     ) && !method.starts_with("debug")

@@ -255,7 +255,7 @@ pub fn ui_tree(serial: &str) -> Result<PhoneTree, String> {
         );
         if idle_state_hit || e.to_ascii_lowercase().contains("idle state") {
             return Err(format!(
-                "Android uiautomator could not reach idle state (active animation or spinner on screen): {e}. Use phone_action screenshot + coordinates instead."
+                "Android uiautomator could not reach idle state (active animation or spinner on screen): {e}. Use computer with screenshot and coordinates instead."
             ));
         }
         return Err(e);
@@ -277,7 +277,6 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
     let mut apps = None;
 
     match req.kind {
-        ActionKind::Screenshot => {}
         ActionKind::Tap => {
             let (x, y) = req.coordinate.ok_or("coordinate is required for tap")?;
             let (xs, ys) = (x.round().to_string(), y.round().to_string());
@@ -368,13 +367,6 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
                 )?;
             }
         }
-        ActionKind::TerminateApp => {
-            let app = req
-                .app
-                .as_deref()
-                .ok_or("app is required for terminate_app")?;
-            run_adb_checked(serial, &["shell", "am", "force-stop", app], CMD_TIMEOUT)?;
-        }
         ActionKind::OpenUrl => {
             let url = req.url.as_deref().ok_or("url is required for open_url")?;
             run_adb_checked(
@@ -404,17 +396,10 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
             list.sort();
             apps = Some(list);
         }
-        ActionKind::Wait => {
-            let ms = req.duration_ms.unwrap_or(1000).clamp(50, 30_000);
-            std::thread::sleep(Duration::from_millis(ms));
-        }
     }
 
     let shot = if req.screenshot {
-        if !matches!(
-            req.kind,
-            ActionKind::Screenshot | ActionKind::ListApps | ActionKind::Wait
-        ) {
+        if !matches!(req.kind, ActionKind::ListApps) {
             std::thread::sleep(Duration::from_millis(120));
         }
         Some(capture(serial)?)

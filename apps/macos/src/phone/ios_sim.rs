@@ -1,7 +1,7 @@
 //! Xcode iOS Simulator backend (`xcrun simctl` + `Simulator.app`).
 //!
 //! Uses `xcrun simctl io <udid> screenshot` for crisp exact-pixel screenshots
-//! (even if Simulator.app is occluded), `simctl` for app launch/terminate/URLs,
+//! (even if Simulator.app is occluded), `simctl` for app launch and URLs,
 //! and SkyLight background window input into the matching `Simulator.app` window
 //! for taps, swipes, typing, and hardware shortcuts (`⇧⌘H`, `⌘L`).
 
@@ -172,7 +172,7 @@ pub fn capture(udid: &str) -> Result<PhoneShot, String> {
 
 pub fn ui_tree(_udid: &str) -> Result<PhoneTree, String> {
     Err(
-        "iOS Simulator does not expose a native UI hierarchy over simctl without WebDriverAgent. Use phone_action screenshot + coordinates."
+        "iOS Simulator does not expose a native UI hierarchy over simctl without WebDriverAgent. Use computer with screenshot and coordinates."
             .to_string(),
     )
 }
@@ -183,14 +183,9 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
     let mut apps = None;
 
     match req.kind {
-        ActionKind::Screenshot => {}
         ActionKind::LaunchApp => {
             let app = req.app.as_deref().ok_or("app bundle ID is required")?;
             run_simctl(&["launch", udid, app])?;
-        }
-        ActionKind::TerminateApp => {
-            let app = req.app.as_deref().ok_or("app bundle ID is required")?;
-            run_simctl(&["terminate", udid, app])?;
         }
         ActionKind::OpenUrl => {
             let url = req.url.as_deref().ok_or("url is required")?;
@@ -212,10 +207,6 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
             }
             found.sort();
             apps = Some(found);
-        }
-        ActionKind::Wait => {
-            let ms = req.duration_ms.unwrap_or(1000).clamp(50, 30_000);
-            std::thread::sleep(Duration::from_millis(ms));
         }
         _ => {
             let win = find_simulator_window(&info.name).ok_or_else(|| {
@@ -354,10 +345,7 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
     }
 
     let shot = if req.screenshot {
-        if !matches!(
-            req.kind,
-            ActionKind::Screenshot | ActionKind::ListApps | ActionKind::Wait
-        ) {
+        if !matches!(req.kind, ActionKind::ListApps) {
             std::thread::sleep(Duration::from_millis(120));
         }
         Some(capture(udid)?)

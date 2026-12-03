@@ -162,7 +162,7 @@ pub fn capture() -> Result<PhoneShot, String> {
 
 pub fn ui_tree() -> Result<PhoneTree, String> {
     Err(
-        "macOS iPhone Mirroring renders a remote video stream without exposing iOS UI hierarchy. Use phone_action screenshot + coordinates, or connect via USB WebDriverAgent for native iOS UI trees."
+        "macOS iPhone Mirroring renders a remote video stream without exposing iOS UI hierarchy. Use computer with screenshot and coordinates, or connect the iPhone over USB with WebDriverAgent for its element tree."
             .to_string(),
     )
 }
@@ -184,7 +184,6 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
     let mut note = None;
 
     match req.kind {
-        ActionKind::Screenshot => {}
         ActionKind::Tap => {
             let c = req.coordinate.ok_or("coordinate is required for tap")?;
             let pt = window_input::phone_to_window_point(c, screen, content);
@@ -298,25 +297,16 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
                 }
             }
         }
-        ActionKind::LaunchApp
-        | ActionKind::TerminateApp
-        | ActionKind::OpenUrl
-        | ActionKind::ListApps => {
+        ActionKind::LaunchApp | ActionKind::OpenUrl | ActionKind::ListApps => {
             return Err(
                 "iPhone Mirroring does not expose app management APIs; use Spotlight (key: menu) or tap the app icon on screen, or use USB WebDriverAgent."
                     .to_string(),
             );
         }
-        ActionKind::Wait => {
-            let ms = req.duration_ms.unwrap_or(1000).clamp(50, 30_000);
-            std::thread::sleep(Duration::from_millis(ms));
-        }
     }
 
     let shot = if req.screenshot {
-        if !matches!(req.kind, ActionKind::Screenshot | ActionKind::Wait) {
-            std::thread::sleep(Duration::from_millis(140));
-        }
+        std::thread::sleep(Duration::from_millis(140));
         Some(capture()?)
     } else {
         None

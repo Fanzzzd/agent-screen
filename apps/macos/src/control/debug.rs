@@ -106,10 +106,11 @@ pub(super) async fn handle(
             };
             crate::phone::register_test_phone(info);
             let discovered = off(cx, crate::phone::discover_all).await;
-            core.update(cx, |c, cx| {
+            let handle = core.update(cx, |c, cx| {
                 c.sync_phones(discovered, cx);
+                c.phones.handle(&id)
             });
-            Ok(json!({ "phoneId": id }))
+            Ok(json!({ "phoneId": id, "displayId": handle }))
         }
         "debugRemovePhone" => {
             let id = p

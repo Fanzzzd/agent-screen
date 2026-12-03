@@ -519,7 +519,6 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
     let mut apps = None;
 
     match req.kind {
-        ActionKind::Screenshot => {}
         ActionKind::Tap => {
             let (x, y) = to_pt(req.coordinate.ok_or("coordinate is required for tap")?);
             wda_session_post(
@@ -693,16 +692,6 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
                 HTTP_TIMEOUT,
             )?;
         }
-        ActionKind::TerminateApp => {
-            let app = req.app.as_deref().ok_or("app bundle ID is required")?;
-            wda_session_post(
-                port,
-                udid,
-                "/wda/apps/terminate",
-                &json!({ "bundleId": app }),
-                HTTP_TIMEOUT,
-            )?;
-        }
         ActionKind::OpenUrl => {
             let url = req.url.as_deref().ok_or("url is required")?;
             wda_session_post(port, udid, "/url", &json!({ "url": url }), HTTP_TIMEOUT)?;
@@ -717,17 +706,10 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
                 apps = Some(Vec::new());
             }
         }
-        ActionKind::Wait => {
-            let ms = req.duration_ms.unwrap_or(1000).clamp(50, 30_000);
-            std::thread::sleep(Duration::from_millis(ms));
-        }
     }
 
     let shot = if req.screenshot {
-        if !matches!(
-            req.kind,
-            ActionKind::Screenshot | ActionKind::ListApps | ActionKind::Wait
-        ) {
+        if !matches!(req.kind, ActionKind::ListApps) {
             std::thread::sleep(Duration::from_millis(120));
         }
         Some(capture(udid)?)

@@ -1381,7 +1381,11 @@ impl Viewer {
             "icons/chevron-up.svg",
             t("Collapse to Menu Bar", "收起到菜单栏"),
             theme,
-            move |cx| tell(&shell_close, cx, |shell, cx| shell.close_viewer(crate::ui::shell::By::User, cx)),
+            move |cx| {
+                tell(&shell_close, cx, |shell, cx| {
+                    shell.close_viewer(crate::ui::shell::By::User, cx)
+                })
+            },
         ));
 
         let ratio = theme::phone_screen_ratio(phone.info.platform);

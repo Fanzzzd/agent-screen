@@ -99,7 +99,6 @@ pub struct PhoneShot {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionKind {
-    Screenshot,
     Tap,
     DoubleTap,
     LongPress,
@@ -108,35 +107,8 @@ pub enum ActionKind {
     Type,
     Key,
     LaunchApp,
-    TerminateApp,
     OpenUrl,
     ListApps,
-    Wait,
-}
-
-impl ActionKind {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "screenshot" => Some(Self::Screenshot),
-            "tap" | "click" => Some(Self::Tap),
-            "double_tap" | "double_click" => Some(Self::DoubleTap),
-            "long_press" => Some(Self::LongPress),
-            "swipe" | "drag" => Some(Self::Swipe),
-            "scroll" => Some(Self::Scroll),
-            "type" => Some(Self::Type),
-            "key" => Some(Self::Key),
-            "launch_app" => Some(Self::LaunchApp),
-            "terminate_app" => Some(Self::TerminateApp),
-            "open_url" => Some(Self::OpenUrl),
-            "list_apps" => Some(Self::ListApps),
-            "wait" => Some(Self::Wait),
-            _ => None,
-        }
-    }
-
-    pub fn is_read_only(self) -> bool {
-        matches!(self, Self::Screenshot | Self::ListApps | Self::Wait)
-    }
 }
 
 #[derive(Clone, Debug)]
