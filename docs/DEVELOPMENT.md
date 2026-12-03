@@ -385,6 +385,9 @@ AGENTSCREEN_INSTANCE=e2e cargo e2e webdrag     # drags in web pages go through t
 AGENTSCREEN_INSTANCE=e2e cargo e2e agentshots     # a screenshot is the whole display scaled down; a zoom over all of it works
 AGENTSCREEN_INSTANCE=e2e cargo e2e barleak        # screenshots right after the Electron harness quits never show your menu bar's status items; needs target/e2e/Electron.app; 1 display
 
+# phones: connected Phone Screens through use_display, their tiles, Viewer and Takeover
+AGENTSCREEN_INSTANCE=e2e cargo e2e phonescreen # a synthetic test phone through the one display API (ADR 0033): use_display with phone asks on the Phone Access Request card in Ask and attaches as display kind phone with a screenshot and the phone list; click, double click, right click, drag, scroll, type and key reach it as tap, double tap, long press, swipe, scroll, typing and a phone key; mouseDown, placeWindow, recordStart, Mac shortcuts and triple clicks are refused; listWindows, windowState and elementAction read and press its tree; a Takeover refuses input until the hand-back, which waitForControl hears; endDisplay detaches and the handle then answers ended; the card shows on your screen for a moment, no virtual display
+
 # recording: a Recording's video, sound and timeline
 AGENTSCREEN_INSTANCE=e2e cargo e2e recording   # record_display: the video's length and size, the timeline's actions and offsets, ending the display ends it
 AGENTSCREEN_INSTANCE=e2e cargo e2e sound       # a recording has the sound of an app on its display (440 Hz, from the Electron fixture) and not of a process elsewhere (2000 Hz); mutes your output while it runs; needs Electron.app
@@ -670,7 +673,7 @@ The control socket accepts these methods in debug builds. `AGENTSCREEN_DEBUG=1` 
 | `debugPanic` | Panics on the main thread after replying. This aborts the test app. |
 | `debugMoveApp` | Move to Applications as the banner's button runs it, from the bundle `from` into the folder `to`, without opening the copy: `{moved}`, `{exists}` when `replace` is false and a copy is there, or `{error}`. `AGENTSCREEN_INSTANCE=e2e` only, and never into an Applications folder. |
 | `debugResetHelper` | Starts Reset Permissions' helper for `bundleId` and `bundlePath`, waiting for process `pid`, and replies with its `steps`; the app doesn't quit. Refused unless the e2e instance has stand-ins in `AGENTSCREEN_TCCUTIL` and `AGENTSCREEN_OPEN`, and for any id Reset Permissions refuses. A named instance never runs the real tccutil: without `AGENTSCREEN_TCCUTIL` its Reset Permissions fails. |
-| `debugRegisterPhone` | Registers a synthetic test phone (`phoneId`, `name`, `platform`, `width`, `height`, `isPhysical`, `available`) so scripts can test phone discovery, access cards, Viewer, and Takeover without hardware. |
+| `debugRegisterPhone` | Registers a synthetic test phone (`phoneId`, `name`, `platform`, `width`, `height`, `isPhysical`, `available`) and replies with its `displayId`, so scripts can test `use_display` with phone, access cards, the Viewer and Takeover without hardware. |
 | `debugRemovePhone` | Removes a synthetic test phone registered by `debugRegisterPhone`. |
 | `debugPhoneActions` | Returns the recorded actions executed on a synthetic test phone (`phoneId`). |
 | `debugAnswerPhone` | Answers the pending Phone Access Request (`allow` true or false, optional `requestId`). |

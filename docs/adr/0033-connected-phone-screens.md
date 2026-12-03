@@ -1,48 +1,58 @@
-# ADR 0029: Connected phone screens
+# Connected Phone Screens
 
-## Context
+Accepted, 2026-12-03. Amends [ADR 0032](0032-user-displays-and-unrestricted-mode.md). Builds on [ADR 0001](0001-background-input-through-skylight.md), [ADR 0002](0002-display-handles-not-sessions.md) and [ADR 0025](0025-autonomy-modes.md).
 
-Agents working on mobile apps or phone-only flows (testing Android/iOS builds, mobile webviews, or phone apps) previously had no way to operate a connected phone through Agent Screen. Users want agents to see and drive connected phones with the same model they already trust for Mac displays: background input that never steals the Mac's cursor or keyboard, live tiles in Peek, interactive viewing and Takeover in the Viewer, and approval through the menu bar Help Card governed by Autonomy Mode.
+Agents that build or test mobile apps, or finish a task only a phone app offers, had no way to see or operate a phone through Agent Screen. Users want the model they already trust for Mac displays: input that never takes the Mac's pointer or keyboard, a live tile in Peek, the Viewer with Takeover, and approval on the menu bar card under their Autonomy Mode.
 
 ## Decision
 
-### 1. Parallel domain model, unified UI
+### One display API, a third Display kind
 
-Virtual macOS displays remain exclusively in `Core.displays` (`DisplayId`, ColorSync serials, AeroSpace guard, Spares). Connected phones live in a parallel registry `Core.phones: agent_screen_model::phone::Phones` keyed by a stable string `PhoneId` (`android:<serial>`, `ios-usb:<udid>`, `ios-mirroring:<id>`, `ios-sim:<udid>`). Peek, the Viewer, and the Help Card render phones beside Agent Displays using a shared live `CVPixelBuffer` (420f NV12 IOSurface) pipeline (`phone::stream::PhoneStreams`).
+A phone is a display an agent attaches to, as a User Display is. `DisplayKind` gains `Phone` beside `Virtual` and `User`. An agent calls `use_display` with `phone` (`"any"`, a phone id, part of the phone's name, or a platform) and gets a `display_id` of kind `phone`, a first screenshot, and `phones`, every connected phone with its `display_id`. The tools agents already use take that `display_id`:
 
-### 2. Four phone backends, all background
+| Tool | On a phone |
+| --- | --- |
+| `computer` | `left_click` taps, `double_click` double-taps, `right_click` long-presses, `left_click_drag` swipes, `scroll` swipes the content, `type` enters text, `key` presses one phone key (home, back, recents, power, lock, volume_up, volume_down, mute, enter, backspace, tab, escape, arrows), `screenshot` |
+| `list_windows` | The screen as window 1, and `apps`, the package or bundle ids |
+| `get_window_state` | Window 1's numbered element tree, normalized from Android UI Automator or WebDriverAgent XML |
+| `act_on_element` | `press`, `click`, `focus` tap; `double_click`; `right_click` and `show_menu` long-press; `set_value` and `insert_text` tap and type; `read_text` |
+| `launch_app` | `app` is a package or bundle id; `open` opens a URL |
+| `request_help`, `request_control`, `wait_for_control` | The phone's Help Request and Takeover |
+| `end_display` | Detaches; nothing on the phone closes |
 
-| Backend | Platform | Discovery | Capture | Input | UI Tree |
+`display_policy::admit(DisplayKind::Phone, op)` is the one table that says which control methods a phone takes; the rest (`mouse_move`, split presses, `hold_key`, `wait_for_change`, `place_window`, `set_disposition`, `window_access`, `record_display`, the Input Queue) are refused with the alternative to use. There are no phone-only tools. Remote screens later fit the same way: a kind, a row in the table, and `use_display`.
+
+### Handles and registry
+
+Phones live in their own registry, `Core.phones` (`agent_screen_model::phone::Phones`), keyed by a stable `PhoneId` (`android:<serial>`, `ios-usb:<udid>`, `ios-mirroring:<id>`, `ios-sim:<udid>`). They never enter `Displays`, so ColorSync serials, parking, Spares, AeroSpace isolation, Review and window ownership never see them. Each phone gets a display handle from `PHONE_HANDLE_BASE` (`0x7E00_0000`) on first use, stable for the app's run, so a phone unplugged and plugged back keeps its `display_id`. The control seam routes a `displayId` to the phone when it is a phone handle and no real display has that id, before any window, menu or pop-up handling.
+
+### Four backends, all in the background
+
+| Backend | Phones | Discovery | Capture | Input | Element tree |
 | --- | --- | --- | --- | --- | --- |
-| ADB | Android (USB, wireless TCP/IP, Emulator) | `adb devices -l` | `adb exec-out screencap -p` | `adb shell input ...`, `am`/`monkey` | `uiautomator dump` |
-| WebDriverAgent (WDA) | Physical iOS over USB | `idevice_id -l` + `ideviceinfo` | WDA `/screenshot` over managed `iproxy` | WDA touch/swipe/keys/apps HTTP API | WDA `/source` XML |
-| iPhone Mirroring | iPhone via macOS Continuity | `com.apple.ScreenContinuity` window | ScreenCaptureKit window capture | SkyLight `SLEventPostToPid` (ADR 0001) | Vision/screenshot fallback |
-| Xcode iOS Simulator | Booted iOS Simulators | `xcrun simctl list devices booted -j` | `xcrun simctl io screenshot` | SkyLight `SLEventPostToPid` to `Simulator.app` | Vision/screenshot fallback |
+| ADB | Android devices (USB, wireless) and emulators | `adb devices -l` | `adb exec-out screencap -p` | `adb shell input`, `am`, `monkey` | `uiautomator dump` |
+| WebDriverAgent | iPhones and iPads over USB | `idevice_id -l`, `ideviceinfo` | WDA `/screenshot` over a managed `iproxy` | WDA touch, keys and apps | WDA `/source` |
+| iPhone Mirroring | An iPhone through macOS Continuity | the `com.apple.ScreenContinuity` window | ScreenCaptureKit window capture | SkyLight events posted to its process (ADR 0001) | none |
+| Xcode Simulator | Booted iOS Simulators | `xcrun simctl list devices booted -j` | `xcrun simctl io screenshot` | SkyLight events posted to `Simulator.app`; `simctl` for apps and URLs | none |
 
-None of the backends warps the user's cursor, activates an app, or raises a window on the user's Mac screen. ADB and USB WDA work without macOS Screen Recording or Accessibility grants, so phone control socket methods bypass `needs_permissions`.
+None of them warps the pointer, activates an app or raises a window on the user's screen. ADB and WebDriverAgent need neither Screen Recording nor Accessibility, so `use_display` with `phone` skips the permission check, and it needs no "Allow agents on your screens": that switch covers the Mac's own screens (ADR 0032).
 
-### 3. Access control and Takeover
+### Access and Takeover
 
-Attaching an agent session to a phone runs `agent_screen_model::phone::decide_access`:
+Attaching runs `phone::decide_access`:
 
-- A phone another Agent Session holds, or a Kept phone the user previously disconnected or declined, always asks via the menu bar Help Card unless the user gave an explicit `user_instruction` in chat.
-- A physical phone asks on first attachment in `Ask` mode and in `Auto` mode (unless the user's hands are At Rest or `user_instruction` is provided). Simulators and emulators attach immediately in `Auto` and `YOLO`.
-- Clicking, dragging, scrolling, typing, pressing a hardware button, or clicking **Take Over** in the phone Viewer starts a **Takeover**: every agent input call fails with `TAKEOVER_ACTIVE` until the user clicks **Let … Continue** or relays an explicit `user_instruction` through `phone_control`.
+- A phone another Agent Session holds, or one the user declined or disconnected (Kept), asks on the Phone Access Request card unless the agent relays the user's explicit `user_instruction`.
+- Ask asks for every phone. Auto attaches a simulator or emulator at once, and a physical phone at once only while the user's hands are At Rest. YOLO attaches at once.
 
-### 4. Dedicated MCP tools
+Clicking, dragging, scrolling, typing or pressing a key in the phone's Viewer, or Take Over there, starts a Takeover: agent input fails with a `takeover` error until the user presses Let … Continue or the agent relays their words through `request_control`. A phone's Takeover has no Done Signals (ADR 0027): `request_control` with `resume` is refused with `noSignal`.
 
-Seven tools expose phone control over the existing NDJSON control socket without overloading macOS display tools:
+## Considered options
 
-- `list_phones` (upfront)
-- `connect_phone` (upfront)
-- `disconnect_phone`
-- `phone_action` (screenshot, tap, double_tap, long_press, swipe, scroll, type, key, launch_app, terminate_app, open_url, list_apps, wait)
-- `phone_ui_tree` (numbered accessibility tree normalized from Android `uiautomator` or iOS WDA XML)
-- `phone_act_on_element` (tap, double_tap, long_press, set_text, read_text by element number)
-- `phone_control` (wait for Takeover hand-back, request_help, request_control, or relay explicit user_instruction)
+- Seven phone tools (`list_phones`, `connect_phone`, `phone_action`, …). The first version shipped this way to the owner's own build. Rejected: agents had two vocabularies for the same acts, and each new kind of screen would add another set.
+- Phones as entries in `Displays`. Rejected: every rule there assumes a macOS display with windows, and each would need a phone exception.
 
 ## Consequences
 
-- Virtual display invariants (ColorSync budgets, parking, AeroSpace isolation, Spare reuse) are untouched.
-- Pure rules (access decisions, Viewer coordinate mapping, tap/long-press/swipe gesture classification, scroll-to-swipe translation, XML UI tree normalization) live in `crates/model/src/phone.rs` and `crates/model/src/phone_tree.rs` and run in headless unit tests on Linux and macOS.
-- Phone Viewer frames decode PNG screenshots to IOSurface-backed 420f `CVPixelBuffer` off the main thread and reuse GPUI's native `surface` path, polling only while Peek or the Viewer subscribes.
+- An agent that knows `computer` and `get_window_state` can operate a phone with no new tools; the `use_display` reply's note says what each action does there.
+- Pure rules (access, phone selection, handles, Viewer coordinate mapping, gesture classification, scroll-to-swipe, tree normalization, the admission table) live in `crates/model` and run without macOS.
+- Phone frames decode off the main thread into IOSurface-backed `CVPixelBuffer`s and reuse the Viewer's surface path, polling only while Peek or the Viewer shows the phone.

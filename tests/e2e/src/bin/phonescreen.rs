@@ -1,0 +1,285 @@
+//! A connected phone through the one display API (ADR 0033), on a
+//! synthetic test phone, so no real device is touched:
+//!
+//! - `useDisplay` with `phone` asks on the Phone Access Request card in
+//!   Ask, attaches once the user allows it, and answers with a display
+//!   handle of kind `phone`, a screenshot and the connected phones.
+//! - `click`, `drag`, `scroll`, `type` and `key` on that handle reach the
+//!   phone as tap, double tap, long press, swipe, scroll, typing and a
+//!   phone key; Mac-only methods are refused.
+//! - `listWindows`, `windowState` and `elementAction` read and press the
+//!   phone's element tree.
+//! - A Takeover refuses input until the user hands the phone back, and
+//!   `waitForControl` hears the hand-back.
+//! - `endDisplay` detaches, and the handle then answers `ended`.
+//!
+//! The access card shows on your screen for a moment. No virtual display,
+//! nothing moves your pointer.
+//!
+//!     AGENTSCREEN_INSTANCE=e2e cargo e2e phonescreen
+
+use std::process::ExitCode;
+
+use agent_screen_tests::{
+    Control, check, instance, json, put_back_autonomy, run, set_autonomy_file, sleep_ms,
+    start_test_app, stop_test_app,
+};
+use anyhow::Result;
+
+const SESSION: &str = "e2e-phonescreen";
+const PHONE: &str = "android:e2e-phonescreen";
+
+fn main() -> ExitCode {
+    if instance().as_deref() != Some("e2e") {
+        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        return ExitCode::FAILURE;
+    }
+    run(|| {
+        stop_test_app();
+        let before = set_autonomy_file(&json!({
+            "mode": "ask", "protected": [], "yoloEnded": null,
+        }))?;
+        let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test());
+        if let Ok(control) = Control::connect() {
+            let _ = control.call("debugRemovePhone", json!({ "phoneId": PHONE }));
+        }
+        stop_test_app();
+        put_back_autonomy(before);
+        result
+    })
+}
+
+fn code(reply: &agent_screen_tests::control::Reply) -> String {
+    reply
+        .error
+        .as_ref()
+        .map(|e| e.code.clone())
+        .unwrap_or_default()
+}
+
+fn test() -> Result<()> {
+    let control = Control::connect()?;
+    let registered = control.call(
+        "debugRegisterPhone",
+        json!({
+            "phoneId": PHONE, "name": "E2E Pixel", "platform": "android",
+            "width": 1080, "height": 2400, "isPhysical": false,
+        }),
+    )?;
+    let handle = registered["displayId"].as_u64().unwrap_or_default();
+    check(
+        "a phone gets a display handle",
+        handle >= 0x7E00_0000,
+        registered.to_string(),
+    );
+
+    // Ask: the Phone Access Request card waits for the user's Allow.
+    let asked = control.begin(
+        "useDisplay",
+        json!({ "sessionKey": SESSION, "client": "e2e", "phone": PHONE, "title": "phonescreen" }),
+    )?;
+    let mut answered = json!(null);
+    for _ in 0..50 {
+        sleep_ms(100);
+        answered = control.call("debugAnswerPhone", json!({ "allow": true }))?;
+        if answered["answered"] == true {
+            break;
+        }
+    }
+    check(
+        "Ask shows the Phone Access Request card",
+        answered["answered"] == true && answered["phoneId"] == PHONE,
+        answered.to_string(),
+    );
+    let attached = asked.wait()?;
+    check(
+        "useDisplay with phone attaches it as a phone display",
+        attached["displayKind"] == "phone"
+            && attached["displayId"] == handle
+            && attached["width"] == 1080
+            && attached["height"] == 2400,
+        attached.to_string(),
+    );
+    check(
+        "the reply carries a screenshot and the connected phones",
+        attached["data"].as_str().is_some_and(|d| !d.is_empty())
+            && attached["phones"]
+                .as_array()
+                .is_some_and(|l| l.iter().any(|p| p["displayId"] == handle)),
+        format!("phones: {}", attached["phones"]),
+    );
+
+    // The display methods reach the phone.
+    let d = handle;
+    for (method, params) in [
+        ("click", json!({ "displayId": d, "x": 540, "y": 1200 })),
+        (
+            "click",
+            json!({ "displayId": d, "x": 540, "y": 1200, "count": 2 }),
+        ),
+        (
+            "click",
+            json!({ "displayId": d, "x": 540, "y": 1200, "button": "right" }),
+        ),
+        (
+            "drag",
+            json!({ "displayId": d, "fromX": 540, "fromY": 2000, "toX": 540, "toY": 600 }),
+        ),
+        (
+            "scroll",
+            json!({ "displayId": d, "x": 540, "y": 1200, "deltaX": 0, "deltaY": -3 }),
+        ),
+        ("type", json!({ "displayId": d, "text": "hello" })),
+        ("key", json!({ "displayId": d, "keys": "home" })),
+    ] {
+        let r = control.send(method, params.clone())?;
+        check(
+            &format!("{method} {params} reaches the phone"),
+            r.error.is_none(),
+            format!("{:?}", r.error),
+        );
+    }
+    let actions = control.call("debugPhoneActions", json!({ "phoneId": PHONE }))?;
+    let want = json!([
+        "Tap",
+        "DoubleTap",
+        "LongPress",
+        "Swipe",
+        "Scroll",
+        "Type",
+        "Key"
+    ]);
+    check(
+        "they arrive as tap, double tap, long press, swipe, scroll, type and key",
+        actions["actions"] == want,
+        actions.to_string(),
+    );
+    let shot = control.call("screenshot", json!({ "displayId": d }))?;
+    check(
+        "screenshot returns the phone's picture",
+        shot["width"] == 1080 && shot["data"].as_str().is_some(),
+        format!("{}x{}", shot["width"], shot["height"]),
+    );
+
+    // Mac-only methods, keys the phone lacks.
+    for (method, params) in [
+        ("mouseDown", json!({ "displayId": d, "x": 1, "y": 1 })),
+        ("placeWindow", json!({ "displayId": d, "windowId": 1 })),
+        ("recordStart", json!({ "displayId": d })),
+        ("key", json!({ "displayId": d, "keys": "cmd+c" })),
+        (
+            "click",
+            json!({ "displayId": d, "x": 1, "y": 1, "count": 3 }),
+        ),
+    ] {
+        let r = control.send(method, params.clone())?;
+        check(
+            &format!("{method} {params} is refused on a phone"),
+            code(&r) == "invalid",
+            format!("{:?}", r.error),
+        );
+    }
+
+    // The element tree.
+    let windows = control.call("listWindows", json!({ "displayId": d }))?;
+    check(
+        "listWindows names the screen as window 1 and lists the apps",
+        windows["windows"][0]["windowId"] == 1
+            && windows["apps"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|x| x == "com.example.demo")),
+        windows.to_string(),
+    );
+    let state = control.call(
+        "windowState",
+        json!({ "displayId": d, "windowId": 1, "image": false }),
+    )?;
+    check(
+        "windowState reads the numbered tree",
+        state["elements"] == 2
+            && state["tree"]
+                .as_str()
+                .is_some_and(|t| t.contains("Continue")),
+        state.to_string(),
+    );
+    let read = control.call(
+        "elementAction",
+        json!({ "displayId": d, "windowId": 1, "element": 1, "action": "read_text" }),
+    )?;
+    check(
+        "read_text reads an element",
+        read["text"] == "Continue",
+        read.to_string(),
+    );
+    let pressed = control.send(
+        "elementAction",
+        json!({ "displayId": d, "windowId": 1, "element": 2, "action": "set_value", "value": "maps" }),
+    )?;
+    let actions = control.call("debugPhoneActions", json!({ "phoneId": PHONE }))?;
+    let tail: Vec<_> = actions["actions"]
+        .as_array()
+        .map(|a| a.iter().rev().take(2).rev().cloned().collect())
+        .unwrap_or_default();
+    check(
+        "set_value taps the field and types",
+        pressed.error.is_none() && tail == [json!("Tap"), json!("Type")],
+        format!("{:?} {tail:?}", pressed.error),
+    );
+
+    // Takeover: input is refused until the user hands the phone back.
+    control.call(
+        "debugPhoneTakeover",
+        json!({ "phoneId": PHONE, "active": true }),
+    )?;
+    let r = control.send("click", json!({ "displayId": d, "x": 5, "y": 5 }))?;
+    check(
+        "a Takeover refuses input",
+        code(&r) == "takeover",
+        format!("{:?}", r.error),
+    );
+    let waited = control.call(
+        "waitForControl",
+        json!({ "displayId": d, "timeoutSeconds": 0.3 }),
+    )?;
+    check(
+        "waitForControl times out while the user has it",
+        waited["resolution"] == "timedOut",
+        waited.to_string(),
+    );
+    let waiting = control.begin(
+        "waitForControl",
+        json!({ "displayId": d, "timeoutSeconds": 10 }),
+    )?;
+    sleep_ms(200);
+    control.call(
+        "debugPhoneTakeover",
+        json!({ "phoneId": PHONE, "active": false }),
+    )?;
+    let back = waiting.wait()?;
+    check(
+        "waitForControl hears the hand-back",
+        back["resolution"] == "handedBack",
+        back.to_string(),
+    );
+    let r = control.send("click", json!({ "displayId": d, "x": 5, "y": 5 }))?;
+    check(
+        "input works again after the hand-back",
+        r.error.is_none(),
+        format!("{:?}", r.error),
+    );
+
+    // Detach.
+    let ended = control.call("endDisplay", json!({ "displayId": d }))?;
+    check(
+        "endDisplay detaches the phone",
+        ended["ended"] == true && ended["displayKind"] == "phone",
+        ended.to_string(),
+    );
+    let r = control.send("click", json!({ "displayId": d, "x": 5, "y": 5 }))?;
+    check(
+        "the handle answers ended afterwards",
+        code(&r) == "ended",
+        format!("{:?}", r.error),
+    );
+    Ok(())
+}
