@@ -1086,25 +1086,25 @@ impl Forwarder {
             // focused window, maybe the user's: stop before the next key.
             let front_at_start = is_front(target.pid);
             let text = typed_text(&text);
+            // Right after another call, the first key waits, so a page
+            // that drops keys coming too fast gets it (#369). Before the
+            // field is read, so a cmd+a or Delete just sent has applied.
+            if let Some(at) = w.last_key {
+                let since = at.elapsed().as_millis() as u64;
+                let wait = agent_screen_model::typing::first_key_wait(since);
+                if wait > 0 {
+                    thread::sleep(Duration::from_millis(wait));
+                }
+            }
             // A field that says what it holds is read back after, unless
-            // Return or Tab moves on from it. Keys at the caret of a field
-            // that showed earlier typing can only add to it.
+            // Return or Tab moves on from it.
             let field = (!text.contains(['\n', '\r', '\t']))
                 .then(|| super::ax::focused_text(target))
                 .flatten()
                 .map(|f| {
                     let before = super::ax::string_attribute(&f, "AXValue").unwrap_or_default();
-                    let inserts = super::ax::nothing_selected(&f)
-                        && w.showed_typing.as_deref().is_some_and(|s| **s == **f);
-                    (f, before, inserts)
+                    (f, before)
                 });
-            // Right after another call, the first key waits, so a page
-            // that drops keys coming too fast gets it (#369).
-            if let Some(at) = w.last_key {
-                let since = at.elapsed().as_millis() as u64;
-                let wait = agent_screen_model::typing::first_key_wait(since);
-                thread::sleep(Duration::from_millis(wait));
-            }
             for (typed, character) in text.chars().enumerate() {
                 if stopped.load(std::sync::atomic::Ordering::Relaxed) {
                     return Sent::Typed(typed);
@@ -1122,9 +1122,8 @@ impl Forwarder {
             // script is idle: judge once the text has changed and then held
             // still for 1.5 s, within 5 s.
             // A field that never changes, as a word typed over the same
-            // word, is given up on sooner, unless the keys could only add
-            // to it. A Takeover ends the wait.
-            if let Some((field, before, inserts)) = field {
+            // word, is given up on sooner. A Takeover ends the wait.
+            if let Some((field, before)) = field {
                 use agent_screen_model::typing::{READ_EVERY_MS, Readback, readback};
                 let mut shown = before.clone();
                 let mut still = 0;
@@ -1135,12 +1134,11 @@ impl Forwarder {
                     let now = super::ax::string_attribute(&field, "AXValue").unwrap_or_default();
                     still = if now == shown { still + 1 } else { 0 };
                     shown = now;
-                    let verdict = readback(&text, &before, &shown, still, inserts);
-                    if verdict != Readback::Wait {
-                        w.last_key = Some(Instant::now());
-                    }
+                    let verdict = readback(&text, &before, &shown, still);
+                    // The page may take the key a while after it went out:
+                    // spacing counts from when the field showed it.
                     if verdict == Readback::Landed {
-                        w.showed_typing = Some(field.clone());
+                        w.last_key = Some(Instant::now());
                     }
                     match verdict {
                         Readback::Landed | Readback::Unconfirmed => return Sent::All,
@@ -1796,12 +1794,9 @@ struct Worker {
     closed: bool,
     seed: u64,
     /// When this display's last key went out, or a type call's readback
-    /// last saw its text: the next type call's first key waits
+    /// saw its text: the next type call's first key waits
     /// `typing::KEY_SPACING_MS` after it.
     last_key: Option<Instant>,
-    /// The last field where a type call's text showed: it says what it
-    /// holds, so keys at its caret that never show were dropped.
-    showed_typing: Option<super::ax::Element>,
 }
 
 /// A press aimed at a pop-up found it gone: nothing was sent.
@@ -1873,7 +1868,6 @@ impl Worker {
             moved: false,
             seed: std::process::id() as u64 ^ 0x9e37_79b9_7f4a_7c15,
             last_key: None,
-            showed_typing: None,
         }
     }
 
