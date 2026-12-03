@@ -232,11 +232,18 @@ impl<H> Displays<H> {
         if !self.get(to).is_some_and(|d| d.is_live()) {
             return Err("the display has ended".into());
         }
-        if self.get(from).is_none() {
+        let Some(holder) = self.get(from) else {
             return Err(
                 "the display that had the window closed while the user decided. Call place_window again"
                     .into(),
             );
+        };
+        // The user took it back from `from`, or it went to another session
+        // meanwhile: `from` has nothing to give.
+        if holder.returned.contains(&window) || holder.given.contains(&window) {
+            return Err(format!(
+                "display {from} no longer has the window. Call place_window again"
+            ));
         }
         if self
             .list

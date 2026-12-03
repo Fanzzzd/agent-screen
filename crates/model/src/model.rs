@@ -837,9 +837,14 @@ impl<H> Displays<H> {
         }
     }
 
+    /// Display `id` lets `window` go: it closed, or left on its own. Its
+    /// Window Turn there goes with it (ADR 0030).
     pub fn forget_on(&mut self, id: DisplayId, window: WindowId) {
         if let Some(d) = self.get_mut(id) {
             d.forget(window);
+            if self.turns.slot(window).is_some_and(|s| s.holder == id) {
+                self.turns.forget(window);
+            }
             self.publish_recorded_owners();
         }
     }
@@ -1592,6 +1597,9 @@ impl<H> Displays<H> {
             }
         }
         let out = self.get_mut(id)?.give_back(target);
+        // The user's again: no session takes a turn at it or gets it back
+        // (ADR 0030).
+        self.turns.forget(target.window_id);
         self.publish_recorded_owners();
         Some(out)
     }
@@ -1698,6 +1706,7 @@ impl<H> Displays<H> {
             // Its own window again on this display (ADR 0017).
             d.given.remove(&target.window_id);
         }
+        self.turns.moved_within(target.window_id, from, to);
         self.publish_recorded_owners();
         Ok(Moved {
             from,
@@ -1755,6 +1764,7 @@ impl<H> Displays<H> {
         {
             d.records.insert(window, record);
         }
+        self.turns.moved_within(window, moved.to, moved.from);
         self.publish_recorded_owners();
     }
 

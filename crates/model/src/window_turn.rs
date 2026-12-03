@@ -250,6 +250,9 @@ pub struct Slot {
     pub waiters: Vec<Waiter>,
     /// A move runs: one at a time per window.
     pub moving: bool,
+    /// After a restart, the session key of the session it goes back to,
+    /// until that session has a live display again.
+    pub from_key: Option<String>,
 }
 
 impl Slot {
@@ -263,11 +266,16 @@ impl Slot {
             away: None,
             waiters: Vec::new(),
             moving: false,
+            from_key: None,
         }
     }
 
     fn is_plain(&self) -> bool {
-        self.turn == Turn::Use && self.away.is_none() && self.waiters.is_empty() && !self.moving
+        self.turn == Turn::Use
+            && self.away.is_none()
+            && self.from_key.is_none()
+            && self.waiters.is_empty()
+            && !self.moving
     }
 }
 
@@ -361,15 +369,15 @@ pub struct Turns {
     events: Vec<Event>,
 }
 
-/// One saved turn: the holder, the window, its state and the session it
-/// goes back to, for the ledger.
+/// One saved turn: the holder, the window, its state and the session key
+/// of the session it goes back to, for the ledger.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Saved {
     pub holder: DisplayId,
     pub window: WindowId,
     pub pid: i32,
     pub turn: Turn,
-    pub from: Option<DisplayId>,
+    pub from: Option<String>,
 }
 
 impl Turns {
@@ -572,39 +580,16 @@ impl Turns {
     /// by the user.
     pub fn forget(&mut self, window: WindowId) {
         self.slots.remove(&window);
+        // News of it no session read yet would tell of a turn that ended.
+        self.events.retain(|e| e.w != window);
     }
 
-    /// The non-default turns and returns, for the ledger.
-    pub fn saved(&self) -> Vec<Saved> {
-        self.slots
-            .iter()
-            .filter(|(_, s)| s.turn != Turn::Use || s.away.is_some())
-            .map(|(&window, s)| Saved {
-                holder: s.holder,
-                window,
-                pid: s.pid,
-                turn: s.turn,
-                from: s.away.as_ref().map(|a| a.from),
-            })
-            .collect()
-    }
-
-    /// A saved turn back after a restart: `holder` has the window again,
-    /// and it goes back to `from` when that session is live.
-    pub fn restore(&mut self, saved: &Saved, app: &str, now_ms: u64) {
-        let slot = self
-            .slots
-            .entry(saved.window)
-            .or_insert_with(|| Slot::new(saved.holder, saved.pid, app));
-        slot.holder = saved.holder;
-        slot.turn = saved.turn;
-        slot.released = saved.turn == Turn::Free;
-        slot.away = saved.from.map(|from| Away {
-            from,
-            since_ms: now_ms,
-            turn: Turn::Use,
-            record: None,
-        });
+    /// Display `from` moved the window to `to`, another of its session's
+    /// displays: `to` has it now.
+    pub fn moved_within(&mut self, window: WindowId, from: DisplayId, to: DisplayId) {
+        if let Some(slot) = self.slots.get_mut(&window).filter(|s| s.holder == from) {
+            slot.holder = to;
+        }
     }
 
     fn tell(&mut self, event: Event) {
@@ -830,6 +815,35 @@ impl<H> Displays<H> {
         ))
     }
 
+    /// The first live waiter with a call in flight, and the live session
+    /// the window goes back to.
+    fn turn_parties(&self, slot: &Slot) -> (Option<DisplayId>, Option<DisplayId>) {
+        let live = |id: DisplayId| self.get(id).is_some_and(|d| d.is_live());
+        let first = slot
+            .waiters
+            .iter()
+            .find(|w| w.in_flight && w.display != slot.holder && live(w.display))
+            .map(|w| w.display);
+        let from = slot.away.as_ref().map(|a| a.from).filter(|&f| live(f));
+        (first, from)
+    }
+
+    /// Rules 10, 14, 15 for a holder whose display ended, or is about to:
+    /// a window it took on a visit goes back, and one a session waits for
+    /// goes on, unless the holder keeps it for the user's review.
+    fn turn_on_end(&self, window: WindowId, slot: &Slot) -> Next {
+        let (first, from) = self.turn_parties(slot);
+        let kept = self
+            .get(slot.holder)
+            .and_then(|d| d.records.get(&window))
+            .is_some_and(|r| r.disposition == Some(Disposition::Keep));
+        match (first, from) {
+            (Some(to), _) if from.is_some() || !kept => Next::To(to, Why::End),
+            (_, Some(from)) => Next::Back(from, Why::End),
+            _ => Next::Stay,
+        }
+    }
+
     /// Rules 10, 13, 14: where `window` goes next.
     pub fn turn_next(&self, window: WindowId, now_ms: u64) -> Next {
         let Some(slot) = self.turns.slot(window) else {
@@ -838,26 +852,10 @@ impl<H> Displays<H> {
         if slot.moving {
             return Next::Stay;
         }
-        let live = |id: DisplayId| self.get(id).is_some_and(|d| d.is_live());
-        let first = slot
-            .waiters
-            .iter()
-            .find(|w| w.in_flight && w.display != slot.holder && live(w.display))
-            .map(|w| w.display);
-        let from = slot.away.as_ref().map(|a| a.from).filter(|&f| live(f));
-        if !live(slot.holder) {
-            // A window the holder keeps waits for the user's review; one
-            // it took on a visit goes on regardless.
-            let kept = self
-                .get(slot.holder)
-                .and_then(|d| d.records.get(&window))
-                .is_some_and(|r| r.disposition == Some(Disposition::Keep));
-            return match (first, from) {
-                (Some(to), _) if from.is_some() || !kept => Next::To(to, Why::End),
-                (_, Some(from)) => Next::Back(from, Why::End),
-                _ => Next::Stay,
-            };
+        if !self.get(slot.holder).is_some_and(|d| d.is_live()) {
+            return self.turn_on_end(window, slot);
         }
+        let (first, from) = self.turn_parties(slot);
         let why = match self.turn_avail(window, now_ms) {
             Some(Avail::Visit) if slot.turn == Turn::Free => Why::Free,
             Some(Avail::Visit) => Why::Idle,
@@ -869,6 +867,169 @@ impl<H> Displays<H> {
             (None, Some(from)) => Next::Back(from, why),
             (None, None) => Next::Stay,
         }
+    }
+
+    /// Rule 15: the windows display `id` has that go on by turn, not home
+    /// or closed, when it ends: to the session it took them from, or to a
+    /// session waiting. Dismissing it leaves them out, and so do the
+    /// Handovers its end sends home.
+    pub fn turn_leaving(&self, id: DisplayId) -> Vec<WindowId> {
+        self.turns
+            .slots()
+            .filter(|&(&w, s)| s.holder == id && !s.moving && self.turn_on_end(w, s) != Next::Stay)
+            .map(|(&w, _)| w)
+            .collect()
+    }
+
+    /// Rules 2, 20, checked in the same step as a move of `window` from
+    /// `from`: no input call of its holder's runs, and the move the mover
+    /// picked (`due`) is still what [`Displays::turn_next`] picks, with
+    /// `from` still the holder. `None` for a move the user asked for.
+    pub fn turn_still_due(
+        &self,
+        window: WindowId,
+        from: DisplayId,
+        due: Option<Next>,
+        now_ms: u64,
+    ) -> Result<(), &'static str> {
+        if self.turns.usage_of(from, window).inputs > 0 {
+            return Err("its session is sending it input");
+        }
+        let Some(due) = due else {
+            return Ok(());
+        };
+        let held = self
+            .turns
+            .slot(window)
+            .is_some_and(|s| s.holder == from && !s.moving);
+        if held && self.turn_next(window, now_ms) == due {
+            Ok(())
+        } else {
+            Err("it is no longer due to move")
+        }
+    }
+
+    /// Display `waiter` asks for `window`, which `holder` has: one place in
+    /// line per session (rule 8), so a session asking from another of its
+    /// displays keeps its place.
+    pub fn turn_join(
+        &mut self,
+        window: WindowId,
+        holder: DisplayId,
+        pid: i32,
+        app: &str,
+        waiter: DisplayId,
+        now_ms: u64,
+    ) {
+        let ours: Vec<DisplayId> = self
+            .turns
+            .slot(window)
+            .map(|s| {
+                s.waiters
+                    .iter()
+                    .map(|w| w.display)
+                    .filter(|&d| d == waiter || self.same_session(d, waiter))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(slot) = self.turns.slots.get_mut(&window) {
+            let mut first = true;
+            slot.waiters.retain_mut(|w| {
+                if !ours.contains(&w.display) {
+                    return true;
+                }
+                w.display = waiter;
+                std::mem::replace(&mut first, false)
+            });
+        }
+        self.turns.join(window, holder, pid, app, waiter, now_ms);
+    }
+
+    /// The non-default turns and returns, for the ledger: the session a
+    /// window goes back to by its session key, which outlives a restart.
+    pub fn turn_saved(&self) -> Vec<Saved> {
+        let key = |id: DisplayId| {
+            self.get(id)
+                .and_then(|d| d.owner.as_ref())
+                .map(|o| o.session_key.clone())
+        };
+        self.turns
+            .slots()
+            .filter(|(_, s)| s.turn != Turn::Use || s.away.is_some() || s.from_key.is_some())
+            .map(|(&window, s)| Saved {
+                holder: s.holder,
+                window,
+                pid: s.pid,
+                turn: s.turn,
+                from: s
+                    .away
+                    .as_ref()
+                    .and_then(|a| key(a.from))
+                    .or_else(|| s.from_key.clone()),
+            })
+            .collect()
+    }
+
+    /// Rule 21: session `key`'s saved turns back after a restart. Each
+    /// comes back on the live display of the session that adopted the
+    /// window's app, which gathers the window again. One no display of the
+    /// session adopted is dropped: a window on a visit from an app another
+    /// session started went back with that app. The session it goes back
+    /// to stays a key until that session has a live display. The holder
+    /// counts as having just used it, so nothing moves at once.
+    pub fn turn_restore(&mut self, key: &str, saved: &[Saved], now_ms: u64) -> usize {
+        let mut restored = 0;
+        for s in saved {
+            let Some(holder) = self
+                .of_session(key)
+                .into_iter()
+                .find(|&id| self.get(id).is_some_and(|d| d.started.contains(&s.pid)))
+            else {
+                continue;
+            };
+            let slot = self
+                .turns
+                .slots
+                .entry(s.window)
+                .or_insert_with(|| Slot::new(holder, s.pid, ""));
+            slot.holder = holder;
+            slot.pid = s.pid;
+            slot.turn = s.turn;
+            slot.released = false;
+            slot.away = None;
+            slot.from_key = s.from.clone().filter(|f| f != key);
+            let usage = self.turns.usage.entry((holder, s.window)).or_default();
+            usage.last_touch_ms = Some(now_ms);
+            usage.last_input_ms = Some(now_ms);
+            restored += 1;
+        }
+        self.turn_resolve(now_ms);
+        restored
+    }
+
+    /// A return saved across a restart goes back to its session once that
+    /// session has a live display again. True when one did.
+    pub fn turn_resolve(&mut self, now_ms: u64) -> bool {
+        let found: Vec<(WindowId, DisplayId)> = self
+            .turns
+            .slots()
+            .filter_map(|(&w, s)| {
+                let d = self.for_session(s.from_key.as_deref()?)?;
+                (d.is_live() && !self.same_session(d.id, s.holder)).then_some((w, d.id))
+            })
+            .collect();
+        for &(w, from) in &found {
+            if let Some(slot) = self.turns.slots.get_mut(&w) {
+                slot.from_key = None;
+                slot.away = Some(Away {
+                    from,
+                    since_ms: now_ms,
+                    turn: Turn::Use,
+                    record: None,
+                });
+            }
+        }
+        !found.is_empty()
     }
 
     /// Every window due to move, with the display that has it now.
@@ -919,6 +1080,9 @@ impl<H> Displays<H> {
         slot.released = slot.turn == Turn::Free;
         slot.waiters.retain(|w| w.display != to);
         slot.moving = false;
+        // A return saved across a restart whose session is not back: the
+        // window counted as done with its holder, which gave it on.
+        slot.from_key = None;
         self.turns
             .usage
             .entry((to, window))
@@ -1648,16 +1812,15 @@ mod tests {
         d.turns.join(123, 7, 30, "WeCom", 8, 0);
         mv(&mut d, 8, Why::Free, 0);
         d.turns.set_turn(8, 456, 31, "Notes", Turn::Done);
-        let saved = d.turns.saved();
         assert_eq!(
-            saved,
+            d.turn_saved(),
             vec![
                 Saved {
                     holder: 8,
                     window: 123,
                     pid: 30,
                     turn: Turn::Use,
-                    from: Some(7)
+                    from: Some("holder".into())
                 },
                 Saved {
                     holder: 8,
@@ -1668,9 +1831,227 @@ mod tests {
                 },
             ]
         );
-        let mut t = Turns::default();
-        t.restore(&saved[0], "WeCom", 5);
-        assert_eq!(t.slot(123).unwrap().away.as_ref().unwrap().from, 7);
+    }
+
+    /// The app restarted: displays 17 ("asker") and 18 ("holder") are new,
+    /// and each adopted the apps its session started.
+    fn restarted() -> Displays<()> {
+        let mut d = Displays::default();
+        d.add(
+            17,
+            "d17".into(),
+            (800.0, 600.0),
+            Some(owner("asker", "Codex", "Send report", 4)),
+            (),
+        );
+        d.get_mut(17).unwrap().started.insert(30);
+        d
+    }
+
+    fn saved(window: WindowId, pid: i32, turn: Turn, from: Option<&str>) -> Saved {
+        Saved {
+            holder: 8,
+            window,
+            pid,
+            turn,
+            from: from.map(str::to_string),
+        }
+    }
+
+    // Rule 21: a saved turn comes back on the display that adopted its
+    // app; one whose app went home with another session is dropped.
+    #[test]
+    fn rule_21_a_turn_comes_back_where_its_app_was_adopted() {
+        let mut d = restarted();
+        let turns = [
+            saved(123, 30, Turn::Free, None),
+            // A visit to an app the "holder" session started: it went back
+            // with that app.
+            saved(456, 31, Turn::Use, Some("holder")),
+        ];
+        assert_eq!(d.turn_restore("asker", &turns, 1_000), 1);
+        let slot = d.turns.slot(123).unwrap();
+        assert_eq!((slot.holder, slot.turn), (17, Turn::Free));
+        assert!(d.turns.slot(456).is_none());
+        // Another session's saved turns never land on its display.
+        let mut d = restarted();
+        assert_eq!(d.turn_restore("holder", &turns, 1_000), 0);
+    }
+
+    // Rule 21: nothing moves right after a restart: the holder counts as
+    // having just used the window, in use and free alike.
+    #[test]
+    fn rule_21_nothing_moves_right_after_a_restart() {
+        for turn in [Turn::Use, Turn::Free] {
+            let mut d = restarted();
+            d.turn_restore("asker", &[saved(123, 30, turn, None)], 1_000);
+            assert_eq!(d.turn_avail(123, 1_000 + IDLE - 1), Some(Avail::Busy));
+            assert_eq!(d.turn_avail(123, 1_000 + IDLE), Some(Avail::Visit));
+        }
+    }
+
+    // Rule 21: the session a window goes back to is kept by key until it
+    // has a live display again, whichever session comes back first.
+    #[test]
+    fn rule_21_the_return_waits_for_its_session() {
+        let mut d = restarted();
+        d.turn_restore("asker", &[saved(123, 30, Turn::Use, Some("holder"))], 0);
+        let slot = d.turns.slot(123).unwrap();
+        assert!(slot.away.is_none());
+        assert_eq!(slot.from_key.as_deref(), Some("holder"));
+        assert_eq!(d.turn_next(123, IDLE * 2), Next::Stay);
+        // It survives another restart.
+        assert_eq!(
+            d.turn_saved()[0].from.as_deref(),
+            Some("holder"),
+            "a pending return is saved again"
+        );
+        d.add(
+            18,
+            "d18".into(),
+            (800.0, 600.0),
+            Some(owner("holder", "Claude Code", "Watch WeCom", 5)),
+            (),
+        );
+        assert!(d.turn_resolve(IDLE));
+        let slot = d.turns.slot(123).unwrap();
+        assert_eq!(slot.away.as_ref().map(|a| a.from), Some(18));
+        assert_eq!(slot.from_key, None);
+        assert_eq!(d.turn_next(123, IDLE * 2), Next::Back(18, Why::Idle));
+    }
+
+    // Rule 21: a session that is never back: the window counts as done
+    // with its holder, and a waiter's visit forfeits the return.
+    #[test]
+    fn rule_21_a_session_never_back_leaves_it_with_its_holder() {
+        let mut d = restarted();
+        d.add(
+            19,
+            "d19".into(),
+            (800.0, 600.0),
+            Some(owner("third", "Cursor", "Third", 6)),
+            (),
+        );
+        d.turn_restore("asker", &[saved(123, 30, Turn::Use, Some("holder"))], 0);
+        d.turns.join(123, 17, 30, "WeCom", 19, IDLE);
+        assert_eq!(d.turn_next(123, IDLE), Next::To(19, Why::Idle));
+        d.turn_moved(123, 19, Why::Idle, None, IDLE);
+        let slot = d.turns.slot(123).unwrap();
+        assert_eq!(slot.from_key, None);
+        assert_eq!(slot.away.as_ref().map(|a| a.from), Some(17));
+    }
+
+    // Rule 22: Take Back ends the turn and the return: nothing pulls the
+    // user's window back onto an agent display, and the display that had
+    // it has nothing left to give.
+    #[test]
+    fn rule_22_take_back_ends_the_turn() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        let moved = d.transfer(7, 8, wecom()).unwrap();
+        d.finish_transfer(&moved);
+        mv(&mut d, 8, Why::Free, 0);
+        assert_eq!(d.turn_next(123, IDLE * 2), Next::Back(7, Why::Idle));
+        d.give_back(8, wecom()).unwrap();
+        assert!(d.turns.slot(123).is_none());
+        assert!(d.turn_entries(7, None, IDLE).is_empty(), "no stale went");
+        assert_eq!(d.turn_next(123, IDLE * 2), Next::Stay);
+        assert!(d.transfer(8, 7, wecom()).is_err(), "taken back");
+        assert!(d.transfer(7, 9, wecom()).is_err(), "given away before");
+    }
+
+    // Rule 22: a window that closed, or left its holder on its own, has
+    // no turn left.
+    #[test]
+    fn rule_22_a_window_its_holder_lets_go_has_no_turn() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+        d.forget_on(8, 123);
+        assert!(d.turns.slot(123).is_some(), "only its holder's word counts");
+        d.forget_on(7, 123);
+        assert!(d.turns.slot(123).is_none());
+    }
+
+    // Rules 2, 20: right before a move, the mover's pick still stands and
+    // no input call runs; the user's word waits only for input.
+    #[test]
+    fn rule_20_a_move_checks_again_in_its_own_step() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        let due = d.turn_next(123, IDLE);
+        assert_eq!(due, Next::To(8, Why::Free));
+        assert_eq!(d.turn_still_due(123, 7, Some(due), IDLE), Ok(()));
+        d.turns.call_start(7, Some(123), Call::Input, IDLE);
+        assert!(d.turn_still_due(123, 7, Some(due), IDLE).is_err());
+        assert!(d.turn_still_due(123, 7, None, IDLE).is_err());
+        d.turns.call_end(7, Some(123), Call::Input, IDLE);
+        // Input took the free back: the pick no longer stands.
+        assert!(d.turn_still_due(123, 7, Some(due), IDLE).is_err());
+        assert_eq!(d.turn_still_due(123, 7, None, IDLE), Ok(()));
+        assert!(d.turn_still_due(123, 9, Some(due), IDLE * 3).is_err());
+    }
+
+    // Rule 15: the windows a display's end moves on by turn are the ones
+    // dismissing it leaves alone.
+    #[test]
+    fn rule_15_dismissal_leaves_a_visit_to_go_back() {
+        let mut d = sessions();
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+        d.turns.join(123, 7, 30, "WeCom", 8, 0);
+        mv(&mut d, 8, Why::Free, 0);
+        d.turns.set_turn(8, 456, 31, "Notes", Turn::Done);
+        assert_eq!(d.turn_leaving(8), vec![123]);
+        d.end(8, EndReason::ClosedByUser);
+        d.turns.display_ended(8);
+        assert_eq!(d.turn_leaving(8), vec![123]);
+        assert_eq!(d.turn_next(123, 0), Next::Back(7, Why::End));
+        assert!(d.turn_leaving(7).is_empty());
+    }
+
+    // Rule 8: one place per session, whichever of its displays asks.
+    #[test]
+    fn rule_8_one_place_per_session() {
+        let mut d = sessions();
+        d.add(
+            10,
+            "d10".into(),
+            (800.0, 600.0),
+            Some(owner("asker", "Codex", "Send report", 2)),
+            (),
+        );
+        d.turn_join(123, 7, 30, "WeCom", 9, 0);
+        d.turn_join(123, 7, 30, "WeCom", 8, 1_000);
+        d.turn_join(123, 7, 30, "WeCom", 10, 2_000);
+        let waiters: Vec<_> = d
+            .turns
+            .slot(123)
+            .unwrap()
+            .waiters
+            .iter()
+            .map(|w| (w.display, w.since_ms))
+            .collect();
+        assert_eq!(waiters, vec![(9, 0), (10, 1_000)]);
+    }
+
+    // A session moving the window between its own displays keeps its turn
+    // on the display that has it now.
+    #[test]
+    fn a_move_between_own_displays_takes_the_turn_along() {
+        let mut d = sessions();
+        d.add(
+            10,
+            "d10".into(),
+            (800.0, 600.0),
+            Some(owner("holder", "Claude Code", "Watch WeCom", 1)),
+            (),
+        );
+        d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+        let moved = d.move_between(7, 10, wecom(), true).unwrap();
+        assert_eq!(d.turns.slot(123).unwrap().holder, 10);
+        d.undo_move(moved);
+        assert_eq!(d.turns.slot(123).unwrap().holder, 7);
     }
 
     #[test]

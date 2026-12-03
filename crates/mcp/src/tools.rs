@@ -824,7 +824,10 @@ pub async fn run(
         && let Ok(display) = a.require_int("display_id")
     {
         let placed = match &outcome {
-            Ok(Output::Object(out)) => out.get("windowId").and_then(Value::as_i64),
+            Ok(Output::Object(out)) => out
+                .get("windowId")
+                .or_else(|| out.get("window")?.get("windowId"))
+                .and_then(Value::as_i64),
             _ => None,
         };
         let window = a.int("window_id")?.or(placed);
@@ -1073,6 +1076,9 @@ async fn create_display(
             .flat_map(|(_, pids)| pids.clone())
             .collect::<Vec<_>>()
     });
+    // Its windows' Window Turns from before the restart, whenever there
+    // are any (ADR 0030).
+    let turns = Some(control.ledger().orphan_turns(&session.key)).filter(|t| !t.is_empty());
     let reply = control
         .call(
             "createDisplay",
@@ -1085,7 +1091,7 @@ async fn create_display(
                 "new": new,
                 "adopt": adopt,
                 "adoptGroups": groups,
-                "turns": orphans.as_ref().map(|_| control.ledger().orphan_turns(&session.key)),
+                "turns": turns,
             }),
         )
         .await?;
@@ -1093,7 +1099,7 @@ async fn create_display(
     if let Some(id) = reply.get("displayId").and_then(Value::as_u64) {
         // Only a display made takes the orphans: after a refusal, the
         // session's next create_display still hands them on.
-        if orphans.is_some() {
+        if orphans.is_some() || turns.is_some() {
             control.ledger().adopted(&session.key);
         }
         control.ledger().made_display(id, &session.key, reused);

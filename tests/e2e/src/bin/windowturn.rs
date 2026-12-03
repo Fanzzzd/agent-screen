@@ -11,20 +11,24 @@
 //! - B says `done`: it goes back to A by itself (`ev: "back"`);
 //! - idle: with the idle line at 2 s, B takes it again and makes no call;
 //!   it goes back to A, and B reads `why: "idle"`;
+//! - Take Back: B takes it once more and the user takes it back from B's
+//!   display (`debugTakeBack`): it is the user's, with no turn, and
+//!   nothing brings it back to A;
 //! - a Protected App's window still asks on a card, and Hand Over moves it.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e windowturn
 //!
-//! Makes exactly 2 displays. No real pointer or keyboard input, and
-//! nothing on the user's screens moves.
+//! Makes exactly 2 displays. No real pointer or keyboard input. The Take
+//! Back puts Field's window on the user's main screen until Field quits;
+//! none of the user's windows moves.
 
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, McpClient, ToolResult, Value, check, field_app, instance, json, out, pid_of, probe,
-    put_back_autonomy, run, set_autonomy_file, sh_lenient, sign_step, sleep_ms, start_test_app,
-    stop_test_app, tool_app_as, windows_of,
+    Control, McpClient, ToolResult, Value, allow_on_your_screen, check, field_app, instance, json,
+    out, pid_of, probe, put_back_autonomy, run, set_autonomy_file, sh_lenient, sign_step, sleep_ms,
+    start_test_app, stop_test_app, tool_app_as, windows_of,
 };
 use anyhow::{Context, Result};
 
@@ -328,6 +332,58 @@ fn test(tag: &str) -> Result<()> {
         "B's next reply says it left for idle",
         left["ev"] == "left" && left["why"] == "idle",
         told.text(),
+    );
+
+    sign_step("Take Back ends the turn / 收回后不再轮用");
+    let placed = asker.tool(
+        "place_window",
+        json!({ "display_id": b, "window_id": window, "timeout_seconds": 10 }),
+    )?;
+    check(
+        "B takes it once more, a visit that would go back to A",
+        !placed.is_error && within(5, || on(pid, window, b) && settled(window, b)),
+        placed.text(),
+    );
+    // Take Back puts it on the user's main screen, on purpose; Field quits
+    // once the checks are done.
+    allow_on_your_screen("Field", 10_000, "Take Back sends Field's window home");
+    let took = Control::connect()?.call(
+        "debugTakeBack",
+        json!({ "displayId": b, "windowId": window }),
+    )?;
+    check(
+        "the user takes it back from B's display",
+        took["left"] == json!(true) && !on(pid, window, b),
+        took.to_string(),
+    );
+    let slots = || {
+        Control::connect()
+            .and_then(|c| c.call("debugTurn", json!({})))
+            .ok()
+            .and_then(|t| t["slots"].as_array().cloned())
+            .unwrap_or_default()
+    };
+    check(
+        "it has no turn left",
+        !slots().iter().any(|s| s["windowId"] == window),
+        Value::Array(slots()).to_string(),
+    );
+    // Twice the idle line: a return still due would have moved it.
+    sleep_ms(4500);
+    check(
+        "nothing brings it back to A's display or B's",
+        !on(pid, window, a) && !on(pid, window, b),
+        format!("window {window}"),
+    );
+    let told = holder.call("list_windows", json!({ "display_id": a }))?;
+    check(
+        "A's next reply says nothing of it: it is the user's",
+        entry(&told, window).is_null(),
+        told.text(),
+    );
+    sh_lenient(
+        "/usr/bin/pkill",
+        &["-KILL", "-f", "--", &format!("{tag}-field")],
     );
     Control::connect()?.call("debugTurn", json!({ "idleMs": 30000 }))?;
     let icon = Control::connect()?.call("debugIcon", json!({}))?;

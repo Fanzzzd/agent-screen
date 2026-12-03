@@ -5005,7 +5005,7 @@ impl Shell {
         let Some(display) = core.displays.get(id) else {
             return;
         };
-        let items = dismissal::plan(display);
+        let items = without_turns(dismissal::plan(display), &core.displays.turn_leaving(id));
         if !dismissal::needs_confirmation(&items, display) {
             return self.dismiss_now(id, items, cx);
         }
@@ -5057,8 +5057,9 @@ impl Shell {
         // The agent may have opened windows while the sheet was up: plan
         // again now it has stopped, keeping the user's choice for each
         // window they saw.
+        let leaving = self.core.read(cx).displays.turn_leaving(id);
         let items = match self.core.read(cx).displays.get(id) {
-            Some(display) => dismissal::plan(display)
+            Some(display) => without_turns(dismissal::plan(display), &leaving)
                 .into_iter()
                 .map(|mut fresh| {
                     if let Some(seen) = items.iter().find(|i| i.target == fresh.target) {
@@ -5067,7 +5068,7 @@ impl Shell {
                     fresh
                 })
                 .collect(),
-            None => items,
+            None => without_turns(items, &leaving),
         };
         let main_name = main_screen_name();
         cx.spawn(async move |this, cx| {
@@ -7847,6 +7848,15 @@ fn name(app: &str, title: &str) -> String {
     } else {
         format!("{app} — {title}")
     }
+}
+
+/// The dismissal plan without the windows that go on by Window Turn as the
+/// display ends: back to the session they were taken from, or to one
+/// waiting (`Displays::turn_leaving`, ADR 0030). Dismissing neither closes
+/// them nor sends them home.
+fn without_turns(mut items: Vec<dismissal::Item>, leaving: &[u32]) -> Vec<dismissal::Item> {
+    items.retain(|i| !leaving.contains(&i.target.window_id));
+    items
 }
 
 fn main_screen_name() -> Option<String> {

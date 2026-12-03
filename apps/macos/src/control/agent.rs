@@ -137,9 +137,10 @@ pub async fn handle(
     let turn_call = shown
         .filter(|_| agent_call)
         .and_then(|id| super::turn::call_kind(method).map(|call| (id, call)));
-    if let Some((id, call)) = turn_call {
-        super::turn::note_call(&core, id, turn_window, call, true, cx);
-    }
+    // Ends with the call however it ends, an early return or a cancel
+    // included, so the window never stays busy.
+    let call_turn =
+        turn_call.map(|(id, call)| super::turn::CallTurn::start(&core, id, turn_window, call, cx));
     if matches!(method, "click" | "mouseDown" | "key" | "type")
         && let Some(id) = shown
     {
@@ -183,18 +184,18 @@ pub async fn handle(
         .map(|id| MENUS.with(|m| m.borrow().get(&id).cloned().unwrap_or_default()))
         .unwrap_or_default();
     let mut reply = handle_one(core.clone(), connection, method, p, cx).await;
-    if let Some((id, call)) = turn_call {
-        super::turn::note_call(&core, id, turn_window, call, false, cx);
+    if let Some(call_turn) = call_turn {
+        call_turn.end(&core, cx);
     }
     if let Some(guard) = call_guard {
         guard.finish(&core, cx);
     }
-    // The window place_window placed, when the agent named it by app.
+    // The window place_window placed, when the agent named it by app:
+    // `windowId`, or the placed window's own.
     let turn_window = turn_window.or_else(|| {
-        reply
-            .as_ref()
-            .ok()
-            .and_then(|r| r.get("windowId"))
+        let r = reply.as_ref().ok()?;
+        r.get("windowId")
+            .or_else(|| r.get("window")?.get("windowId"))
             .and_then(Value::as_u64)
             .map(|w| w as u32)
             .filter(|_| method == "placeWindow")
@@ -3504,53 +3505,43 @@ fn adopt_orphans(c: &mut Core, key: &str, id: DisplayId, orphans: &[Orphans]) {
 }
 
 /// The Window Turns the session's windows had when the app quit, on the
-/// display that adopted their apps (ADR 0030): their state, and the
-/// session each goes back to while that session has a live display.
+/// display that adopted each window's app (ADR 0030), and any return of
+/// another session's that waited for this session to be back.
 fn restore_turns(core: &Entity<Core>, id: DisplayId, p: &Args, cx: &mut AsyncApp) {
-    let Some(turns) = p.0.get("turns").and_then(Value::as_array).cloned() else {
-        return;
-    };
-    let restored = core.update(cx, |c, cx| {
-        let now = c.elapsed_ms();
-        let mut restored = 0;
-        for t in &turns {
-            let (Some(window), Some(pid), Some(turn)) = (
-                t["window"].as_u64(),
-                t["pid"].as_i64(),
-                t["turn"].as_str().and_then(window_turn::Turn::parse),
-            ) else {
-                continue;
-            };
-            if !c
-                .displays
-                .get(id)
-                .is_some_and(|d| d.started.contains(&(pid as i32)))
-            {
-                continue;
-            }
-            let from = t["from"]
-                .as_str()
-                .and_then(|key| c.displays.for_session(key))
-                .map(|d| d.id)
-                .filter(|&from| from != id);
-            c.displays.turns.restore(
-                &window_turn::Saved {
+    let turns: Vec<window_turn::Saved> =
+        p.0.get("turns")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|t| {
+                Some(window_turn::Saved {
                     holder: id,
-                    window: window as u32,
-                    pid: pid as i32,
-                    turn,
-                    from,
-                },
-                "",
-                now,
-            );
-            restored += 1;
-        }
+                    window: u32::try_from(t["window"].as_u64()?).ok()?,
+                    pid: i32::try_from(t["pid"].as_i64()?).ok()?,
+                    turn: t["turn"].as_str().and_then(window_turn::Turn::parse)?,
+                    from: t["from"].as_str().map(str::to_string),
+                })
+            })
+            .collect();
+    let (restored, resolved) = core.update(cx, |c, cx| {
+        let now = c.elapsed_ms();
+        let key = c
+            .displays
+            .get(id)
+            .and_then(|d| d.session())
+            .map(str::to_string);
+        let restored = match key {
+            Some(key) if !turns.is_empty() => c.displays.turn_restore(&key, &turns, now),
+            _ => 0,
+        };
+        let resolved = c.displays.turn_resolve(now);
         cx.notify();
-        restored
+        (restored, resolved)
     });
     if restored > 0 {
         log::info!("display {id}: {restored} window turn(s) restored from before the restart");
+    }
+    if restored > 0 || resolved {
         super::turn::kick(core, cx);
     }
 }
@@ -4520,6 +4511,7 @@ async fn after_hand_over(
             target,
             app,
             window_turn::Why::User,
+            None,
             cx,
         )
         .await
@@ -4769,6 +4761,7 @@ async fn take_held(
                 target,
                 &app,
                 window_turn::Why::User,
+                None,
                 cx,
             )
             .await?;
@@ -4823,35 +4816,51 @@ pub(super) async fn transfer_window(
     target: WindowTarget,
     app: &str,
     why: window_turn::Why,
+    due: Option<window_turn::Next>,
     cx: &mut AsyncApp,
 ) -> Result<Map<String, Value>, ControlError> {
     let w = target.window_id;
-    let (moved, record, back) = core
-        .update(cx, |c, cx| {
-            cx.notify();
-            let record = c
-                .displays
-                .get(from)
-                .and_then(|d| d.records.get(&w).cloned());
-            let back = c
-                .displays
-                .turns
-                .slot(w)
-                .and_then(|s| s.away.as_ref())
-                .filter(|a| a.from == to)
-                .and_then(|a| a.record.clone());
-            let now = c.elapsed_ms();
-            // Every move has a turn, so both sides hear it.
-            c.displays.turns.join(w, from, target.pid, app, to, now);
-            c.displays.turns.set_moving(w, true);
-            let moved = c.displays.transfer(from, to, target);
-            if moved.is_err() {
-                c.displays.turns.set_moving(w, false);
-                c.displays.turns.leave_call(w, to, now);
-            }
-            moved.map(|m| (m, record, back))
-        })
-        .map_err(ControlError::failed)?;
+    // A move on the user's word waits for the holder's input to end; the
+    // mover's waits for nothing, and its pick is checked below.
+    if due.is_none() {
+        super::turn::inputs_done(core, from, w, cx).await?;
+    }
+    let (moved, record, back) = core.update(cx, |c, cx| {
+        super::turn::settle(c);
+        let now = c.elapsed_ms();
+        // In the same step as the move: no input of the holder's runs,
+        // and the mover's pick still stands (rules 2, 20).
+        if let Err(why_not) = c.displays.turn_still_due(w, from, due, now) {
+            return Err(ControlError {
+                code: super::turn::NOT_DUE,
+                message: format!("the {app} window did not move: {why_not}"),
+                blocked: None,
+            });
+        }
+        cx.notify();
+        let record = c
+            .displays
+            .get(from)
+            .and_then(|d| d.records.get(&w).cloned());
+        let back = c
+            .displays
+            .turns
+            .slot(w)
+            .and_then(|s| s.away.as_ref())
+            .filter(|a| a.from == to)
+            .and_then(|a| a.record.clone());
+        // Every move has a turn, so both sides hear it.
+        c.displays.turn_join(w, from, target.pid, app, to, now);
+        c.displays.turns.set_moving(w, true);
+        let moved = c.displays.transfer(from, to, target);
+        if moved.is_err() {
+            c.displays.turns.set_moving(w, false);
+            c.displays.turns.leave_call(w, to, now);
+        }
+        moved
+            .map(|m| (m, record, back))
+            .map_err(ControlError::failed)
+    })?;
     let handed_over = moved.record.origin == Origin::HandedOver;
     if let Err(e) = place_and_hold(target, to, cx).await {
         core.update(cx, |c, cx| {
