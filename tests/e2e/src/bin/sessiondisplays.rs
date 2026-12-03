@@ -13,8 +13,8 @@
 //!   asks the user nothing and keeps the window's origin;
 //! - ends A with end_display, while B goes on;
 //! - from a second session, launches Field again and asks for its window:
-//!   launch_app, the timed-out request and the user's Keep each name the
-//!   session that has it in a `turns` entry;
+//!   launch_app and the timed-out request each name the session that has
+//!   it in a `turns` entry, and no card asks the user (ADR 0030);
 //! - closes its connection, after which B has ended too. A second client
 //!   of the same session, which joined by reusing B, sees it.
 //!
@@ -258,11 +258,10 @@ fn test(tag: &str) -> Result<()> {
         json!({ "display_id": c, "app": "Field", "timeout_seconds": 1 }),
     )?;
     check(
-        "cross-session request error names the live holder session and connection state",
+        "the request waits for the live holder, which is using the window, and asks nobody",
         held_err.is_error
-            && held_err.text().contains("Two screens")
-            && held_err.text().contains("[session ")
-            && held_err.text().contains("connection open]"),
+            && held_err.text().contains("window_pending")
+            && !held_err.text().contains("Ask the user"),
         held_err.text(),
     );
     check(
@@ -270,26 +269,11 @@ fn test(tag: &str) -> Result<()> {
         turn_line(held_err.text()).is_some_and(|t| is_turn(&t[0], window, "wait")),
         held_err.text(),
     );
-    // The user keeps it with the card's Keep.
-    let keep = std::thread::spawn(move || {
-        sleep_ms(800);
-        Control::connect()?.call(
-            "debugAnswerWindow",
-            json!({ "displayId": c, "give": false }),
-        )
-    });
-    let kept = other.tool(
-        "place_window",
-        json!({ "display_id": c, "window_id": window, "timeout_seconds": 20 }),
-    )?;
-    let answered = keep.join().map_err(|_| anyhow::anyhow!("Keep thread"))?;
+    let icon = control.call("debugIcon", json!({}))?;
     check(
-        "Keep's error ends with a wait turns line naming the holder",
-        answered.is_ok()
-            && kept.is_error
-            && kept.text().contains("kept")
-            && turn_line(kept.text()).is_some_and(|t| is_turn(&t[0], window, "wait")),
-        kept.text(),
+        "no card asks the user for the window (ADR 0030)",
+        icon["askingCount"] == 0,
+        icon.to_string(),
     );
     other.call("end_display", json!({ "display_id": c }))?;
     other.close();

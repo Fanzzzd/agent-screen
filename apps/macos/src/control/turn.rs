@@ -1,0 +1,564 @@
+//! Window Turn on the platform (ADR 0030): what each call does to the
+//! windows it names, the `turn` a call carries, the `turns` entries a
+//! reply carries, and the moves `window_turn` decides.
+//!
+//! The model decides; this side counts calls, moves windows one at a time
+//! with `agent::transfer_window`, and answers place_window for a window
+//! another live session has.
+
+use super::off;
+use super::server::ControlError;
+use crate::core::Core;
+use crate::mac::windows;
+use crate::model::{DisplayId, WindowTarget};
+use agent_screen_model::held::Held;
+use agent_screen_model::window_turn::{self, Call, Next, Turn, Why};
+use gpui::{AsyncApp, Entity};
+use serde_json::{Map, Value, json};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+/// How often the mover looks for a window due to move.
+const TICK: Duration = Duration::from_millis(250);
+
+/// A call dropped before [`CallTurn::end`]: its display, window, kind and
+/// when.
+type Dropped = (DisplayId, Option<u32>, Call, Instant);
+
+thread_local! {
+    /// The mover runs.
+    static MOVING: Cell<bool> = const { Cell::new(false) };
+    /// A move to a waiter that failed, by window and waiter: its
+    /// place_window call answers with it.
+    static FAILED: RefCell<HashMap<(u32, DisplayId), String>> = RefCell::new(HashMap::new());
+    /// Calls that ended without [`CallTurn::end`]: an early return or a
+    /// cancelled call, with when. [`settle`] counts them as ended then.
+    static ENDED: RefCell<Vec<Dropped>> = const { RefCell::new(Vec::new()) };
+}
+
+/// What `method` does to the window or display it names.
+pub(super) fn call_kind(method: &str) -> Option<Call> {
+    match method {
+        "click" | "mouseDown" | "mouseUp" | "move" | "drag" | "scroll" | "key" | "holdKey"
+        | "type" | "elementAction" => Some(Call::Input),
+        "screenshot" | "windowState" => Some(Call::Read),
+        "waitForChange" => Some(Call::Wait),
+        _ => None,
+    }
+}
+
+/// The calls whose reply covers every window of the display: the rest name
+/// one window, or none.
+fn display_wide(method: &str) -> bool {
+    matches!(
+        method,
+        "click"
+            | "mouseDown"
+            | "mouseUp"
+            | "move"
+            | "drag"
+            | "scroll"
+            | "key"
+            | "holdKey"
+            | "type"
+            | "screenshot"
+            | "settle"
+            | "listWindows"
+            | "zoom"
+    )
+}
+
+/// What a call's reply covers: every window (None), one, or only news
+/// (`Some(0)`, a window id nothing has).
+pub(super) fn reply_scope(method: &str, window: Option<u32>) -> Option<u32> {
+    match window {
+        Some(w) => Some(w),
+        None if display_wide(method) => None,
+        None => Some(0),
+    }
+}
+
+/// The `turn` a call carries, checked before it runs.
+pub(super) fn turn_arg(p: &Map<String, Value>) -> Result<Option<Turn>, ControlError> {
+    match p.get("turn").and_then(Value::as_str) {
+        None => Ok(None),
+        Some(text) => Turn::parse(text)
+            .map(Some)
+            .ok_or_else(|| ControlError::invalid("turn must be use, free or done")),
+    }
+}
+
+/// The call on display `id` names window `window`, which is away from it
+/// on a visit: it fails at once with the entry (place_window and
+/// wait_for_change excepted, which the caller leaves out).
+pub(super) fn away_error(
+    core: &Entity<Core>,
+    id: DisplayId,
+    window: u32,
+    cx: &mut AsyncApp,
+) -> Option<ControlError> {
+    core.update(cx, |c, _| {
+        settle(c);
+        let slot = c.displays.turns.slot(window)?;
+        let away = slot.holder != id && slot.away.as_ref().is_some_and(|a| a.from == id);
+        if !away {
+            return None;
+        }
+        let now = c.elapsed_ms();
+        let entries = c.displays.turn_entries(id, Some(window), now);
+        Some(ControlError {
+            code: "away",
+            message: format!(
+                "window {window} is with another agent session for now and comes back to you by itself. Work on something else, or call wait_for_change on it to wait until it is back\n{}",
+                window_turn::line(&entries)
+            ),
+            blocked: None,
+        })
+    })
+}
+
+/// A call on display `id` counted from its start until it ends, however it
+/// ends: one dropped before [`CallTurn::end`], by an early return or a
+/// cancelled call, still ends, so its window never stays busy.
+pub(super) struct CallTurn {
+    id: DisplayId,
+    window: Option<u32>,
+    call: Call,
+    ended: bool,
+}
+
+impl CallTurn {
+    pub(super) fn start(
+        core: &Entity<Core>,
+        id: DisplayId,
+        window: Option<u32>,
+        call: Call,
+        cx: &mut AsyncApp,
+    ) -> Self {
+        core.update(cx, |c, _| {
+            settle(c);
+            let now = c.elapsed_ms();
+            c.displays.turns.call_start(id, window, call, now);
+        });
+        Self {
+            id,
+            window,
+            call,
+            ended: false,
+        }
+    }
+
+    pub(super) fn end(mut self, core: &Entity<Core>, cx: &mut AsyncApp) {
+        self.ended = true;
+        core.update(cx, |c, _| {
+            settle(c);
+            let now = c.elapsed_ms();
+            c.displays
+                .turns
+                .call_end(self.id, self.window, self.call, now);
+        });
+    }
+}
+
+impl Drop for CallTurn {
+    fn drop(&mut self) {
+        // No Core here: the next look at the turns ends it.
+        if !self.ended {
+            ENDED.with(|e| {
+                e.borrow_mut()
+                    .push((self.id, self.window, self.call, Instant::now()))
+            });
+        }
+    }
+}
+
+/// End the calls dropped before they ended, before anything reads the
+/// turns.
+pub(crate) fn settle(c: &mut Core) {
+    let ended = ENDED.with(|e| std::mem::take(&mut *e.borrow_mut()));
+    if ended.is_empty() {
+        return;
+    }
+    let now = c.elapsed_ms();
+    for (id, window, call, at) in ended {
+        let at = now.saturating_sub(at.elapsed().as_millis() as u64);
+        c.displays.turns.call_end(id, window, call, at);
+    }
+}
+
+/// Display `id` says `turn` for `window`, or for every window on it.
+pub(super) async fn apply_turn(
+    core: &Entity<Core>,
+    id: DisplayId,
+    window: Option<u32>,
+    turn: Turn,
+    cx: &mut AsyncApp,
+) {
+    let here = off(cx, move || windows::on_display(id)).await;
+    let changed = core.update(cx, |c, cx| {
+        let mut changed = false;
+        for w in here
+            .iter()
+            .filter(|w| w.layer == 0 && window.is_none_or(|x| x == w.target.window_id))
+        {
+            changed |=
+                c.displays
+                    .turns
+                    .set_turn(id, w.target.window_id, w.target.pid, &w.app, turn);
+        }
+        // A window away from this display: only `done` means anything,
+        // and gives up its return (rule 12).
+        if let Some(w) = window
+            && !here.iter().any(|x| x.target.window_id == w)
+            && c.displays
+                .turns
+                .slot(w)
+                .and_then(|s| s.away.as_ref())
+                .is_some_and(|a| a.from == id)
+        {
+            changed |= c.displays.turns.set_turn(id, w, 0, "", turn);
+        }
+        if changed {
+            log::info!(
+                "display {id}: turn {} for {}",
+                turn.as_str(),
+                window.map_or("every window".to_string(), |w| format!("window {w}"))
+            );
+            cx.notify();
+        }
+        changed
+    });
+    if changed {
+        ensure_mover(core, cx);
+    }
+}
+
+/// The `turns` entries display `id` reads on this reply, put on it: a
+/// `turns` key and its `turnsNote` on an object, a `turns: [...]` line at
+/// the end of an error.
+pub(super) fn attach(
+    core: &Entity<Core>,
+    id: DisplayId,
+    only: Option<u32>,
+    reply: &mut super::server::Reply,
+    cx: &mut AsyncApp,
+) {
+    let entries = core.update(cx, |c, _| {
+        settle(c);
+        let now = c.elapsed_ms();
+        c.displays.turn_entries(id, only, now)
+    });
+    if entries.is_empty() {
+        return;
+    }
+    match reply {
+        Ok(object) => {
+            object.insert("turns".into(), window_turn::value(&entries));
+            if let Some(note) = window_turn::notes(&entries) {
+                object.insert("turnsNote".into(), json!(note));
+            }
+        }
+        Err(error) => {
+            if !error.message.contains("\nturns: ") {
+                error.message.push('\n');
+                error.message.push_str(&window_turn::line(&entries));
+            }
+            if let Some(note) = window_turn::notes(&entries) {
+                error.message.push(' ');
+                error.message.push_str(&note);
+            }
+        }
+    }
+}
+
+/// place_window for `window`, which another live session has (rules 8,
+/// 10): a place in line, kept while the call waits. The window comes when
+/// the holder is done with it, marks it free or stops using it, and the
+/// mover takes it here; until then, `window_pending` at `timeout`.
+pub(super) async fn take_turn(
+    core: &Entity<Core>,
+    id: DisplayId,
+    window: windows::Window,
+    held: Held,
+    timeout: Option<f64>,
+    cx: &mut AsyncApp,
+) -> Result<Map<String, Value>, ControlError> {
+    let target = window.target;
+    let w = target.window_id;
+    let app = window.app.clone();
+    let seconds = timeout.unwrap_or(120.0).clamp(0.0, 600.0);
+    let until = Instant::now() + Duration::from_secs_f64(seconds);
+    core.update(cx, |c, cx| {
+        let now = c.elapsed_ms();
+        c.displays
+            .turn_join(w, held.display, target.pid, &app, id, now);
+        cx.notify();
+    });
+    log::info!(
+        "display {id}: in line for window {w} ({app}), which display {} has",
+        held.display
+    );
+    ensure_mover(core, cx);
+    let mut looked = Instant::now();
+    let outcome = loop {
+        let (arrived, live, known) = core.read_with(cx, |c, _| {
+            let slot = c.displays.turns.slot(w);
+            (
+                slot.is_some_and(|s| s.holder == id && !s.moving),
+                c.displays.get(id).is_some_and(|d| d.is_live()),
+                slot.is_some(),
+            )
+        });
+        if arrived {
+            break Ok(Map::from_iter([("takenFrom".into(), json!(held.label))]));
+        }
+        if !live {
+            break Err(ControlError::failed(format!(
+                "your request for the {app} window was withdrawn: the display ended"
+            )));
+        }
+        if let Some(message) = FAILED.with(|f| f.borrow_mut().remove(&(w, id))) {
+            break Err(ControlError::failed(message));
+        }
+        if !known {
+            break Err(ControlError::not_found(format!(
+                "the {app} window is no longer with another session; call place_window again"
+            )));
+        }
+        if looked.elapsed() >= Duration::from_secs(2) {
+            looked = Instant::now();
+            if off(cx, move || windows::find(w).is_none()).await {
+                core.update(cx, |c, _| c.displays.turns.forget(w));
+                break Err(ControlError::not_found(format!(
+                    "the {app} window closed while you waited for it"
+                )));
+            }
+        }
+        if Instant::now() >= until {
+            let entries = core.update(cx, |c, _| {
+                let now = c.elapsed_ms();
+                c.displays.turn_entries(id, Some(w), now)
+            });
+            let mut message = format!(
+                "the {app} window is with another agent session, which is using it. It moves to you when that session is done with it, marks it free, or has not used it for 30 s. Repeat place_window, or do other work first. Nobody asks the user, so don't ask them to quit the app"
+            );
+            if !entries.is_empty() {
+                message.push('\n');
+                message.push_str(&window_turn::line(&entries));
+            }
+            break Err(ControlError {
+                code: "window_pending",
+                message,
+                blocked: None,
+            });
+        }
+        cx.background_executor().timer(TICK).await;
+    };
+    core.update(cx, |c, cx| {
+        let now = c.elapsed_ms();
+        c.displays.turns.leave_call(w, id, now);
+        cx.notify();
+    });
+    outcome
+}
+
+/// The user's words name the window (rule 17): it moves now, in any state,
+/// once an input call in flight has ended. It does not come back.
+pub(super) async fn user_move(
+    core: &Entity<Core>,
+    id: DisplayId,
+    window: &windows::Window,
+    held: &Held,
+    cx: &mut AsyncApp,
+) -> Result<Map<String, Value>, ControlError> {
+    let target = window.target;
+    let w = target.window_id;
+    core.update(cx, |c, _| {
+        let now = c.elapsed_ms();
+        c.displays
+            .turn_join(w, held.display, target.pid, &window.app, id, now);
+    });
+    let moved = match inputs_done(core, held.display, w, cx).await {
+        Ok(()) => {
+            super::agent::transfer_window(
+                core,
+                held.display,
+                &held.label,
+                id,
+                target,
+                &window.app,
+                Why::User,
+                None,
+                cx,
+            )
+            .await
+        }
+        Err(e) => Err(e),
+    };
+    if moved.is_err() {
+        core.update(cx, |c, _| {
+            let now = c.elapsed_ms();
+            c.displays.turns.leave_call(w, id, now);
+        });
+    }
+    moved
+}
+
+/// How long a move on the user's word waits for the holder's input call
+/// to end.
+const INPUT_WAIT: Duration = Duration::from_secs(60);
+
+/// Wait for display `holder`'s input calls on window `w` to end (rule 2):
+/// no call that sends input is cut short. `window_pending` after
+/// [`INPUT_WAIT`]; the move itself checks again in its own step.
+pub(super) async fn inputs_done(
+    core: &Entity<Core>,
+    holder: DisplayId,
+    w: u32,
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
+    let until = Instant::now() + INPUT_WAIT;
+    loop {
+        let busy = core.update(cx, |c, _| {
+            settle(c);
+            c.displays.turns.usage_of(holder, w).inputs > 0
+        });
+        if !busy {
+            return Ok(());
+        }
+        if Instant::now() >= until {
+            return Err(ControlError {
+                code: "window_pending",
+                message: format!(
+                    "window {w} is still taking input from the agent session that has it, after {} s. Repeat place_window once it is done",
+                    INPUT_WAIT.as_secs()
+                ),
+                blocked: None,
+            });
+        }
+        cx.background_executor().timer(TICK).await;
+    }
+}
+
+/// Start the mover unless it runs.
+pub(super) fn ensure_mover(core: &Entity<Core>, cx: &mut AsyncApp) {
+    if MOVING.with(Cell::get) {
+        return;
+    }
+    MOVING.with(|m| m.set(true));
+    let core = core.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        mover(&core, cx).await;
+        MOVING.with(|m| m.set(false));
+    })
+    .detach();
+}
+
+/// Every window due to move goes, one at a time, while any window is away
+/// or wanted.
+async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
+    loop {
+        cx.background_executor().timer(TICK).await;
+        let (due, active) = core.update(cx, |c, _| {
+            settle(c);
+            let now = c.elapsed_ms();
+            c.displays.turns.prune(now);
+            (c.displays.turn_due(now), c.displays.turns.active())
+        });
+        for (window, from, next) in due {
+            let (to, why, back) = match next {
+                Next::To(to, why) => (to, why, false),
+                Next::Back(to, why) => (to, why, true),
+                Next::Stay => continue,
+            };
+            let moved = move_window(core, window, from, to, why, next, cx).await;
+            if let Err(e) = &moved
+                && e.code == NOT_DUE
+            {
+                log::info!(
+                    "turn: window {window} stays on display {from}: {}",
+                    e.message
+                );
+                continue;
+            }
+            if let Err(ControlError { message, .. }) = moved {
+                log::warn!(
+                    "turn: window {window} could not move from display {from} to display {to}: {message}"
+                );
+                core.update(cx, |c, cx| {
+                    if back {
+                        // It stays with its taker by today's rules, unless
+                        // its turn went meanwhile (Take Back).
+                        if c.displays.turns.slot(window).is_some() {
+                            c.displays.turns.set_turn(to, window, 0, "", Turn::Done);
+                        }
+                    } else {
+                        c.displays.turns.leave_call(window, to, c.elapsed_ms());
+                        FAILED.with(|f| f.borrow_mut().insert((window, to), message));
+                    }
+                    cx.notify();
+                });
+            }
+        }
+        if !active {
+            return;
+        }
+    }
+}
+
+/// A move the mover picked that no longer stands when it starts.
+pub(super) const NOT_DUE: &str = "not_due";
+
+/// One move of `window` from display `from`, which has it, to `to`, as
+/// the mover picked it (`next`).
+async fn move_window(
+    core: &Entity<Core>,
+    window: u32,
+    from: DisplayId,
+    to: DisplayId,
+    why: Why,
+    next: Next,
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
+    let (target, app, label) = core
+        .read_with(cx, |c, _| {
+            let slot = c.displays.turns.slot(window)?;
+            let label = c.displays.get(from).map(|d| d.label())?;
+            Some((
+                WindowTarget {
+                    pid: slot.pid,
+                    window_id: window,
+                },
+                slot.app.clone(),
+                label,
+            ))
+        })
+        .ok_or_else(|| ControlError {
+            code: NOT_DUE,
+            message: "it has no turn any more".into(),
+            blocked: None,
+        })?;
+    super::agent::transfer_window(core, from, &label, to, target, &app, why, Some(next), cx)
+        .await
+        .map(|_| ())
+}
+
+/// Display `id` ended (rules 10, 13, 14, 19): its place in every line and
+/// the windows away from it go; a window it took on a visit, or one a
+/// session waits for, is moved on by the mover instead of going home.
+/// Returns those windows, which stay out of the Handovers it sends home.
+pub fn display_ended(core: &mut Core, id: DisplayId) -> Vec<u32> {
+    settle(core);
+    core.displays.turns.display_ended(id);
+    let due = core.displays.turn_leaving(id);
+    if !due.is_empty() {
+        log::info!("display {id}: windows {due:?} move on by turn as it ends");
+    }
+    due
+}
+
+/// Kick the mover from a model change outside a call.
+pub fn kick(core: &Entity<Core>, cx: &mut AsyncApp) {
+    ensure_mover(core, cx);
+}

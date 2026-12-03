@@ -74,6 +74,12 @@ fn user_instruction(purpose: &str) -> Value {
     json!({ "type": "string", "description": format!("The user's own words from this chat that tell you to {purpose}, quoted exactly. Agent Screen can't see the chat; it shows and records them.") })
 }
 
+/// The `turn` a call carries for its window, described in full on
+/// set_disposition (ADR 0030).
+fn turn(scope: &str) -> Value {
+    json!({ "type": "string", "enum": ["use", "free", "done"], "description": format!("Your state for {scope} once the call ends: use, free or done. See set_disposition.") })
+}
+
 fn object(properties: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false })
 }
@@ -307,7 +313,8 @@ pub fn definitions() -> Vec<Value> {
                     "input_source": {
                         "type": "string",
                         "description": "With via_input_method: the input source for the call, such as com.apple.inputmethod.SCIM.ITABC. Default: the current one."
-                    }
+                    },
+                    "turn": turn("every window on the display")
                 }),
                 &["display_id", "action"],
             ),
@@ -469,7 +476,9 @@ pub fn definitions() -> Vec<Value> {
             &[
                 "Move a window onto the display, by window_id or by app name or bundle id. A window of an app launch_app",
                 "started for you moves at once (ids from list_windows with strays: true), and so does one from another of",
-                "your displays. Any other window is the user's or another session's: Agent Screen asks the user and the call",
+                "your displays. A window another agent session has moves to you when that session is done with it, has marked",
+                "it free, or has not used it for 30 s; until then the call waits up to timeout_seconds and answers window_pending.",
+                "Nobody asks the user. Any other window is the user's: Agent Screen asks the user and the call",
                 "waits up to timeout_seconds; handed over, it is on the display as a Handover. When the user told you in this",
                 "chat to take that window, pass their words as user_instruction and it moves without asking; so does a",
                 "window of an app under window_access. Start GUI apps with launch_app, not open -a, so their windows come",
@@ -482,14 +491,15 @@ pub fn definitions() -> Vec<Value> {
             object(
                 json!({
                     "display_id": display_id(),
-                    "window_id": { "type": "integer", "description": "The window to move: a stray, the user's, one on another of your displays or another session's (the user decides), or one already here." },
+                    "window_id": { "type": "integer", "description": "The window to move: a stray, the user's, one on another of your displays, another session's (it moves by turn), or one already here." },
                     "app": { "type": "string", "description": "Instead of window_id: the app whose front window to move, by name or bundle id, e.g. \"UTM\" or \"com.utmapp.UTM\"." },
                     "x": { "type": "number", "description": "Left edge in screenshot pixels from the display's left edge." },
                     "y": { "type": "number", "description": "Top edge in screenshot pixels from the display's top edge." },
                     "width": { "type": "number", "description": "Width in screenshot pixels." },
                     "height": { "type": "number", "description": "Height in screenshot pixels." },
-                    "timeout_seconds": { "type": "number", "minimum": 1, "maximum": 600, "description": "How long to wait for the user to answer a request for one of their windows, 1 to 600. Default 120." },
-                    "user_instruction": user_instruction("take this window")
+                    "timeout_seconds": { "type": "number", "minimum": 1, "maximum": 600, "description": "How long to wait for the user to answer a request for one of their windows, or for another session's window, 1 to 600. Default 120." },
+                    "user_instruction": user_instruction("take this window"),
+                    "turn": turn("this window")
                 }),
                 &["display_id"],
             ),
@@ -530,14 +540,20 @@ pub fn definitions() -> Vec<Value> {
                 "to review (a result page, a filled form) or close it (scratch windows). Set it as soon as you know and",
                 "change it any time; your session may end without warning. The user has the final say. Windows the user",
                 "handed over always go back to them, whatever you choose.",
+                "turn says what you need of a window another agent session may want, here or on any call that names it",
+                "(on computer, for every window on the display): done when you have finished with it, free when you only",
+                "watch it and others may take it between your steps (it comes back to you), use to take that back. With no",
+                "turn a window is yours while you use it and may be taken after 30 s without a call; it comes back.",
+                "Without window_id, turn covers every window on the display.",
             ],
             object(
                 json!({
                     "display_id": display_id(),
-                    "window_id": { "type": "integer", "description": "A window on the display, from list_windows." },
-                    "disposition": { "type": "string", "enum": ["keep", "close"], "description": "keep or close." }
+                    "window_id": { "type": "integer", "description": "A window on the display, from list_windows. Required with disposition." },
+                    "disposition": { "type": "string", "enum": ["keep", "close"], "description": "keep or close." },
+                    "turn": { "type": "string", "enum": ["use", "free", "done"], "description": "use, free or done." }
                 }),
-                &["display_id", "window_id", "disposition"],
+                &["display_id"],
             ),
             Hints {
                 idempotent: true,
@@ -559,7 +575,8 @@ pub fn definitions() -> Vec<Value> {
                     "window_id": window_id(),
                     "root": tree_root(),
                     "max_depth": max_depth(),
-                    "image": { "type": "boolean", "description": "false leaves out the window image and returns the tree only. Default true." }
+                    "image": { "type": "boolean", "description": "false leaves out the window image and returns the tree only. Default true." },
+                    "turn": turn("this window")
                 }),
                 &["display_id", "window_id"],
             ),
@@ -599,7 +616,8 @@ pub fn definitions() -> Vec<Value> {
                     },
                     "result": { "type": "string", "enum": ["state", "changes", "none"], "description": "What to return after the action. Default state." },
                     "root": tree_root(),
-                    "max_depth": max_depth()
+                    "max_depth": max_depth(),
+                    "turn": turn("this window")
                 }),
                 &["display_id", "window_id", "element", "action"],
             ),
@@ -637,7 +655,8 @@ pub fn definitions() -> Vec<Value> {
                         "minimum": 0,
                         "maximum": 120,
                         "description": "Seconds to wait, at most 120. Default 30; 0 checks once."
-                    }
+                    },
+                    "turn": turn("this window")
                 }),
                 &["display_id", "window_id"],
             ),
@@ -792,6 +811,105 @@ pub async fn run(
     cancelled: Cancelled,
 ) -> Result<Output, ControlError> {
     let a = Args(args);
+    // The turn a call says for its window takes effect as it ends, done or
+    // failed (ADR 0030). set_disposition carries its own.
+    let turn = match name {
+        "act_on_element" | "get_window_state" | "wait_for_change" | "place_window" | "computer" => {
+            a.one_of("turn", &["use", "free", "done"])?
+        }
+        _ => None,
+    };
+    let outcome = run_tool(name, args, session, control, cancelled).await;
+    if let Some(turn) = turn
+        && let Ok(display) = a.require_int("display_id")
+    {
+        let placed = match &outcome {
+            Ok(Output::Object(out)) => out
+                .get("windowId")
+                .or_else(|| out.get("window")?.get("windowId"))
+                .and_then(Value::as_i64),
+            _ => None,
+        };
+        let window = a.int("window_id")?.or(placed);
+        // place_window by app name that placed nothing names no window.
+        if window.is_some() || name == "computer" {
+            let _ = control
+                .call(
+                    "setDisposition",
+                    json!({ "displayId": display, "windowId": window, "turn": turn }),
+                )
+                .await;
+        }
+    }
+    outcome
+}
+
+/// A tool's answer with the `turns` its replies carried (ADR 0030): a
+/// `turns` key on an object, a `turns: [...]` line in a text answer or an
+/// error, and the fixed notes that go with `ev`.
+pub fn with_turns(
+    outcome: Result<Output, ControlError>,
+    turns: &crate::control::Turns,
+) -> Result<Output, ControlError> {
+    if turns.entries.is_empty() {
+        return outcome;
+    }
+    let on_object = |out: &mut Value| {
+        let mut all = crate::control::Turns::default();
+        if let Some(own) = out.get("turns").and_then(Value::as_array) {
+            all.add(own, None);
+        }
+        all.add(&turns.entries, None);
+        out["turns"] = Value::Array(all.entries);
+        if !turns.notes.is_empty() {
+            let notes = turns.notes.join(" ");
+            out["note"] = json!(match out.get("note").and_then(Value::as_str) {
+                Some(note) => format!("{note} {notes}"),
+                None => notes,
+            });
+        }
+    };
+    match outcome {
+        Ok(Output::Object(mut out)) => {
+            on_object(&mut out);
+            Ok(Output::Object(out))
+        }
+        Ok(Output::ObjectWithImage(mut out, image)) => {
+            on_object(&mut out);
+            Ok(Output::ObjectWithImage(out, image))
+        }
+        Ok(Output::Content(mut content)) => {
+            let line = turns.line();
+            match content
+                .iter_mut()
+                .rev()
+                .find(|c| c.get("type").and_then(Value::as_str) == Some("text"))
+            {
+                Some(block) => {
+                    let text = block["text"].as_str().unwrap_or_default().to_string();
+                    block["text"] = json!(format!("{text}\n{line}"));
+                }
+                None => content.push(text(line)),
+            }
+            Ok(Output::Content(content))
+        }
+        Err(mut error) => {
+            if !error.message.contains("\nturns: ") {
+                error.message = format!("{}\n{}", error.message, turns.line());
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn run_tool(
+    name: &str,
+    args: &Object,
+    session: &Session,
+    control: &Control,
+    cancelled: Cancelled,
+) -> Result<Output, ControlError> {
+    let a = Args(args);
     match name {
         "get_diagnostics" => Ok(Output::Object(
             crate::diagnostics::collect(
@@ -860,26 +978,34 @@ pub async fn run(
         }
         "place_window" => place_window(&a, control).await,
         "set_disposition" => {
-            let disposition = a
-                .one_of("disposition", &["keep", "close"])?
-                .ok_or_else(|| ControlError::invalid("disposition is required"))?;
-            let reply = control
-                .call(
-                    "setDisposition",
-                    json!({
-                        "displayId": a.require_int("display_id")?,
-                        "windowId": a.require_int("window_id")?,
-                        "disposition": disposition
-                    }),
-                )
-                .await?;
-            Ok(Output::Object(
-                if reply.get("handedOver") == Some(&Value::Bool(true)) {
-                    json!({ "disposition": disposition, "note": "The user handed this window over; it returns to them regardless." })
-                } else {
-                    json!({ "disposition": disposition })
-                },
-            ))
+            let disposition = a.one_of("disposition", &["keep", "close"])?;
+            let turn = a.one_of("turn", &["use", "free", "done"])?;
+            let window = match &disposition {
+                Some(_) => Some(a.require_int("window_id")?),
+                None if turn.is_some() => a.int("window_id")?,
+                None => return Err(ControlError::invalid("disposition or turn is required")),
+            };
+            let mut params =
+                json!({ "displayId": a.require_int("display_id")?, "windowId": window });
+            if let Some(disposition) = &disposition {
+                params["disposition"] = json!(disposition);
+            }
+            if let Some(turn) = &turn {
+                params["turn"] = json!(turn);
+            }
+            let reply = control.call("setDisposition", params).await?;
+            let mut out = json!({});
+            if let Some(disposition) = disposition {
+                out["disposition"] = json!(disposition);
+            }
+            if let Some(turn) = turn {
+                out["turn"] = json!(turn);
+            }
+            if reply.get("handedOver") == Some(&Value::Bool(true)) {
+                out["note"] =
+                    json!("The user handed this window over; it returns to them regardless.");
+            }
+            Ok(Output::Object(out))
         }
         "launch_app" => {
             let app = a
@@ -950,6 +1076,9 @@ async fn create_display(
             .flat_map(|(_, pids)| pids.clone())
             .collect::<Vec<_>>()
     });
+    // Its windows' Window Turns from before the restart, whenever there
+    // are any (ADR 0030).
+    let turns = Some(control.ledger().orphan_turns(&session.key)).filter(|t| !t.is_empty());
     let reply = control
         .call(
             "createDisplay",
@@ -961,7 +1090,8 @@ async fn create_display(
                 "height": a.int("height")?,
                 "new": new,
                 "adopt": adopt,
-                "adoptGroups": groups
+                "adoptGroups": groups,
+                "turns": turns,
             }),
         )
         .await?;
@@ -969,7 +1099,7 @@ async fn create_display(
     if let Some(id) = reply.get("displayId").and_then(Value::as_u64) {
         // Only a display made takes the orphans: after a refusal, the
         // session's next create_display still hands them on.
-        if orphans.is_some() {
+        if orphans.is_some() || turns.is_some() {
             control.ledger().adopted(&session.key);
         }
         control.ledger().made_display(id, &session.key, reused);
@@ -1505,9 +1635,15 @@ fn place_output(reply: &Object, asked: &[(&str, Option<f64>); 4]) -> Value {
     // From another agent session's display, on the user's word (ADR 0017).
     if let Some(from) = reply.get("takenFrom").and_then(Value::as_str) {
         out["taken_from"] = json!(from);
-        out["note"] = json!(format!(
-            "The user gave you this window, which {from} was using; that session is told. It is yours to work in now."
-        ));
+        out["note"] = json!(if reply.get("by").and_then(Value::as_str) == Some("turn") {
+            format!(
+                "This window came from {from}, the agent session that had it; that session is told. Pass turn: done when you finish with it."
+            )
+        } else {
+            format!(
+                "The user gave you this window, which {from} was using; that session is told. It is yours to work in now."
+            )
+        });
     }
     let Some(window) = reply.get("window") else {
         return out;
@@ -1852,20 +1988,6 @@ fn strayed_note(result: &serde_json::Map<String, Value>) -> String {
             " A new {app} window, {id}, opened on the user's screen and stayed there: the user was using the app too, or it opened long after your last action. {next}"
         ));
     }
-    // Windows the user gave from this display to another agent session
-    // since the agent last heard (ADR 0017).
-    for w in result
-        .get("given")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let app = w.get("app").and_then(Value::as_str).unwrap_or("app");
-        let id = w.get("windowId").cloned().unwrap_or(Value::Null);
-        note.push_str(&format!(
-            " The user gave {app} to another agent session: window {id} is no longer on this display."
-        ));
-    }
     note
 }
 
@@ -2084,6 +2206,16 @@ fn wait_output(display: i64, window: i64, root: Option<usize>, reply: &Object) -
         }
         Some("windowLeft") => format!(
             "window_left after {waited} s: window {window} moved off display {display} and shows elsewhere. See list_windows with strays: true."
+        ),
+        // Window Turn (ADR 0030): it left on a visit, came back, or won't.
+        Some("went") => format!(
+            "went after {waited} s: window {window} went to another agent session for a while and comes back by itself (see turns). Call wait_for_change on it again: it waits until the window is back."
+        ),
+        Some("back") => format!(
+            "back after {waited} s: window {window} is back on display {display}. It changed while away: look before you act."
+        ),
+        Some("gone") => format!(
+            "gone after {waited} s: window {window} will not come back to you (see turns). See list_windows."
         ),
         Some("rootGone") => format!(
             "root_gone after {waited} s: element [{}] left window {window}. Call get_window_state without root to find the current tree.",
@@ -2880,14 +3012,46 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_window_answer_keeps_the_given_note() {
-        let list = json!({ "windows": [], "given": [{ "windowId": 12, "app": "WeChat" }] });
+    fn a_closed_window_answer_names_the_window() {
+        let list = json!({ "windows": [] });
         let text = closed_window_text(5, list.as_object().unwrap(), json!({}).as_object().unwrap());
         assert!(text.contains("closed window 5"), "{text}");
-        assert!(
-            text.contains("The user gave WeChat to another agent session: window 12"),
-            "{text}"
+    }
+
+    #[test]
+    fn turns_ride_on_every_kind_of_answer_once() {
+        let mut turns = crate::control::Turns::default();
+        turns.add(
+            &[json!({ "w": 1, "app": "WeCom", "st": "use", "ev": "got", "why": "free" })],
+            Some("It changed while away: look before you act."),
         );
+        // A later reply in the same call restates the state without `ev`.
+        turns.add(&[json!({ "w": 1, "app": "WeCom", "st": "use" })], None);
+        assert_eq!(turns.entries[0]["ev"], "got");
+        let object = with_turns(Ok(Output::Object(json!({ "placed": true }))), &turns);
+        let Ok(Output::Object(object)) = object else {
+            panic!("object")
+        };
+        assert_eq!(object["turns"][0]["why"], "free");
+        assert!(
+            object["note"]
+                .as_str()
+                .unwrap()
+                .contains("look before you act")
+        );
+        let content = with_turns(Ok(Output::Content(vec![text("Clicked.")])), &turns);
+        let Ok(Output::Content(content)) = content else {
+            panic!("content")
+        };
+        let line = content[0]["text"].as_str().unwrap();
+        assert!(line.starts_with("Clicked.\nturns: [{"), "{line}");
+        let Err(error) = with_turns(Err(ControlError::new("away", "window 1 is away")), &turns)
+        else {
+            panic!("error")
+        };
+        assert!(error.message.contains("\nturns: ["));
+        let none = with_turns(Ok(Output::Object(json!({}))), &Default::default());
+        assert!(matches!(none, Ok(Output::Object(o)) if o.get("turns").is_none()));
     }
 
     #[test]

@@ -1271,7 +1271,15 @@ impl Core {
                 crate::control::agent::catch_again(cx.entity(), to, pids, cx);
             }
             stop_recording(id, cx);
-            self.return_handovers(id, cx);
+            // A window it took on a visit goes back, and one a session
+            // waits for goes on, instead of home (ADR 0030).
+            let moving = crate::control::turn::display_ended(self, id);
+            if !moving.is_empty() {
+                let core = cx.entity();
+                cx.spawn(async move |_, cx| crate::control::turn::kick(&core, cx))
+                    .detach();
+            }
+            self.return_handovers(id, &moving, cx);
         }
         cx.notify();
         schedule_sweep(cx);
@@ -1284,11 +1292,12 @@ impl Core {
     /// screen, stays where the user has it. A window that can't leave stays
     /// a Handover there, for the dismissal to return. The display closes
     /// once none is left.
-    fn return_handovers(&mut self, id: DisplayId, cx: &mut Context<Self>) {
+    fn return_handovers(&mut self, id: DisplayId, moving: &[u32], cx: &mut Context<Self>) {
         let Some(shell) = crate::ui::shell::current() else {
             return;
         };
-        let targets = self.displays.handovers_at_end(id);
+        let mut targets = self.displays.handovers_at_end(id);
+        targets.retain(|t| !moving.contains(&t.window_id));
         if targets.is_empty() {
             return;
         }
@@ -1773,6 +1782,7 @@ impl Core {
                     // Still ended: the user may have taken it back meanwhile.
                     if snap.counts.get(&id).copied().unwrap_or(0) == 0
                         && core.displays.get(id).is_some_and(|d| d.is_ended())
+                        && !core.displays.turn_waits_on(id)
                     {
                         core.remove_with(id, &snap, cx);
                     }

@@ -116,6 +116,31 @@ pub async fn handle(
             })
         })
         .flatten();
+    // Window Turn (ADR 0030): the state the call says for its windows,
+    // and what it does to them.
+    let turn = super::turn::turn_arg(&p)?;
+    let turn_window = Args(&p).int("windowId").map(|w| w as u32);
+    let agent_call = !method.starts_with("debug");
+    let only_turn = method == "setDisposition" && !p.contains_key("disposition");
+    // A call that names a window away on a visit fails at once.
+    if agent_call
+        && let (Some(id), Some(window)) = (shown, turn_window)
+        && !matches!(method, "waitForChange" | "placeWindow")
+        && !only_turn
+        && let Some(error) = super::turn::away_error(&core, id, window, cx)
+    {
+        if let Some(guard) = call_guard {
+            guard.finish(&core, cx);
+        }
+        return Err(error);
+    }
+    let turn_call = shown
+        .filter(|_| agent_call)
+        .and_then(|id| super::turn::call_kind(method).map(|call| (id, call)));
+    // Ends with the call however it ends, an early return or a cancel
+    // included, so the window never stays busy.
+    let call_turn =
+        turn_call.map(|(id, call)| super::turn::CallTurn::start(&core, id, turn_window, call, cx));
     if matches!(method, "click" | "mouseDown" | "key" | "type")
         && let Some(id) = shown
     {
@@ -158,31 +183,59 @@ pub async fn handle(
     let seen = shown
         .map(|id| MENUS.with(|m| m.borrow().get(&id).cloned().unwrap_or_default()))
         .unwrap_or_default();
-    let named = Args(&p)
-        .int("displayId")
-        .zip(Args(&p).int("windowId"))
-        .filter(|_| method != "placeWindow");
-    let reply = handle_one(core.clone(), connection, method, p, cx).await;
+    let mut reply = handle_one(core.clone(), connection, method, p, cx).await;
+    if let Some(call_turn) = call_turn {
+        call_turn.end(&core, cx);
+    }
     if let Some(guard) = call_guard {
         guard.finish(&core, cx);
     }
-    // A window the user gave to another session: say so, rather than that
-    // there is no such window (ADR 0017).
-    let reply = match (reply, named) {
-        (Err(error), Some((id, window))) if error.code == "not_found" => {
-            let given = core.read_with(cx, |c, _| {
-                c.displays
-                    .get(id as DisplayId)
-                    .and_then(|d| d.given_away(window as u32).map(String::from))
-            });
-            Err(match given {
-                Some(app) => ControlError::not_found(held::given_message(window as u32, &app)),
-                None => error,
-            })
+    // The window place_window placed, when the agent named it by app:
+    // `windowId`, or the placed window's own.
+    let turn_window = turn_window.or_else(|| {
+        let r = reply.as_ref().ok()?;
+        r.get("windowId")
+            .or_else(|| r.get("window")?.get("windowId"))
+            .and_then(Value::as_u64)
+            .map(|w| w as u32)
+            .filter(|_| method == "placeWindow")
+    });
+    // The turn takes effect as the call ends: for the window it names, or
+    // every window on the display for computer's calls.
+    if let (Some(turn), Some(id)) = (turn, shown) {
+        let every = turn_window.is_none()
+            && (super::turn::reply_scope(method, None).is_none() || method == "setDisposition");
+        if turn_window.is_some() || every {
+            super::turn::apply_turn(&core, id, turn_window, turn, cx).await;
         }
-        (reply, _) => reply,
-    };
-    let mut reply = reply;
+    }
+    // A call that names a window without reading or acting on it, as
+    // place_window or launch_app, counts as use of it (ADR 0030).
+    if agent_call
+        && turn_call.is_none()
+        && let Some(id) = shown
+        && let Some(w) = turn_window.or_else(|| {
+            reply
+                .as_ref()
+                .ok()
+                .and_then(|r| r.get("window")?.get("windowId")?.as_u64())
+                .map(|w| w as u32)
+        })
+    {
+        core.update(cx, |c, _| {
+            let now = c.elapsed_ms();
+            c.displays.turns.touch(id, w, now);
+        });
+    }
+    if agent_call && let Some(id) = shown {
+        super::turn::attach(
+            &core,
+            id,
+            super::turn::reply_scope(method, turn_window),
+            &mut reply,
+            cx,
+        );
+    }
     // The menus the agent's next input may be meant for.
     if let Some(id) = shown
         && matches!(
@@ -662,6 +715,9 @@ async fn handle_one(
     let result: Result<Value, ControlError> = match method {
         "createDisplay" => {
             let mut reply = create_display(&core, connection, &p, cx).await?;
+            if let Some(id) = reply["displayId"].as_u64() {
+                restore_turns(&core, id as DisplayId, &p, cx);
+            }
             reply["autonomyMode"] = json!(crate::autonomy::mode().as_str());
             // "Displays have separate Spaces" off: the agent hears it with
             // each display, and the user once, on a card (spaces).
@@ -959,7 +1015,7 @@ async fn handle_one(
                         // Windows the user took back or gave away: never
                         // listed as the display's, wherever they are.
                         let not_its: std::collections::HashSet<u32> =
-                            d.returned.iter().chain(d.given.keys()).copied().collect();
+                            d.returned.iter().chain(d.given.iter()).copied().collect();
                         (d.records.clone(), d.started.clone(), not_its)
                     })
                     .unwrap_or_default()
@@ -1007,10 +1063,22 @@ async fn handle_one(
                     json!(record.and_then(|r| r.disposition).map(Disposition::as_str));
                 Some(json)
             });
+            // A turn other than `use` on the window's row (ADR 0030).
+            let turns: std::collections::HashMap<u32, &'static str> = core.read_with(cx, |c, _| {
+                c.displays
+                    .turns
+                    .slots()
+                    .filter(|(_, s)| s.holder == id && s.turn != window_turn::Turn::Use)
+                    .map(|(&w, s)| (w, s.turn.as_str()))
+                    .collect()
+            });
             let list: Vec<Value> = shown
                 .iter()
                 .map(|w| {
                     let mut json = w.display_json(scale);
+                    if let Some(turn) = turns.get(&w.target.window_id) {
+                        json["turn"] = json!(turn);
+                    }
                     let record = records.get(&w.target.window_id);
                     // A further window of an app the agent started, which its
                     // catch moved here, is as launched as the first.
@@ -1045,9 +1113,6 @@ async fn handle_one(
             });
             // list_windows shows the reply as it is: the note says it.
             let mut notes = Vec::new();
-            if let Some(given) = add_given(&core, id, &mut reply, cx) {
-                notes.push(held::given_note(&given));
-            }
             notes.extend(advice);
             notes.extend(system_notes);
             if !notes.is_empty() {
@@ -1057,6 +1122,13 @@ async fn handle_one(
         }
         "setDisposition" => {
             let id = display(&core, &p, true, cx)?;
+            // Only a turn: `handle` applies it as the call ends (ADR 0030).
+            if !p.0.contains_key("disposition") {
+                if p.string("turn").is_none() {
+                    return Err(ControlError::invalid("disposition or turn is required"));
+                }
+                return Ok(Map::new());
+            }
             let wanted = p.int("windowId");
             let window = off(cx, move || {
                 let w = wanted?;
@@ -3432,6 +3504,49 @@ fn adopt_orphans(c: &mut Core, key: &str, id: DisplayId, orphans: &[Orphans]) {
     }
 }
 
+/// The Window Turns the session's windows had when the app quit, on the
+/// display that adopted each window's app (ADR 0030), and any return of
+/// another session's that waited for this session to be back.
+fn restore_turns(core: &Entity<Core>, id: DisplayId, p: &Args, cx: &mut AsyncApp) {
+    let turns: Vec<window_turn::Saved> =
+        p.0.get("turns")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|t| {
+                Some(window_turn::Saved {
+                    holder: id,
+                    window: u32::try_from(t["window"].as_u64()?).ok()?,
+                    pid: i32::try_from(t["pid"].as_i64()?).ok()?,
+                    app: t["app"].as_str().unwrap_or_default().to_string(),
+                    turn: t["turn"].as_str().and_then(window_turn::Turn::parse)?,
+                    from: t["from"].as_str().map(str::to_string),
+                })
+            })
+            .collect();
+    let (restored, resolved) = core.update(cx, |c, cx| {
+        let now = c.elapsed_ms();
+        let key = c
+            .displays
+            .get(id)
+            .and_then(|d| d.session())
+            .map(str::to_string);
+        let restored = match key {
+            Some(key) if !turns.is_empty() => c.displays.turn_restore(&key, &turns, now),
+            _ => 0,
+        };
+        let resolved = c.displays.turn_resolve(now);
+        cx.notify();
+        (restored, resolved)
+    });
+    if restored > 0 {
+        log::info!("display {id}: {restored} window turn(s) restored from before the restart");
+    }
+    if restored > 0 || resolved {
+        super::turn::kick(core, cx);
+    }
+}
+
 /// createDisplay without `new` for a session with a live display: its
 /// latest, which adopts the session's orphans, with a note naming the
 /// session's displays when it has several. None when it has none.
@@ -3628,28 +3743,6 @@ fn add_strayed(core: &Entity<Core>, id: DisplayId, result: &mut Value, cx: &mut 
     if !strayed.is_empty() {
         result["strayed"] = json!(strayed);
     }
-    add_given(core, id, result, cx);
-}
-
-/// Name in `given`, once, the windows the user gave from this display to
-/// another Agent Session since its session last heard (ADR 0017).
-fn add_given(
-    core: &Entity<Core>,
-    id: DisplayId,
-    result: &mut Value,
-    cx: &mut AsyncApp,
-) -> Option<Vec<(u32, String)>> {
-    let given = core.update(cx, |c, _| c.displays.given_news(id));
-    if given.is_empty() {
-        return None;
-    }
-    result["given"] = json!(
-        given
-            .iter()
-            .map(|(window, app)| json!({ "windowId": window, "app": app }))
-            .collect::<Vec<_>>()
-    );
-    Some(given)
 }
 
 /// Whether a kept catch on the display left this window alone as nobody's
@@ -3824,19 +3917,12 @@ struct Holders(std::collections::HashMap<DisplayId, (Holder, String)>);
 
 impl Holders {
     fn of(core: &Core, asking: DisplayId) -> Holders {
-        let now_ms = core.elapsed_ms();
         let session = core.displays.get(asking).and_then(|d| d.session());
         Holders(
             core.displays
                 .list
                 .iter()
-                .map(|d| {
-                    let label = core
-                        .displays
-                        .holder_label_at(d.id, now_ms)
-                        .unwrap_or_else(|| d.label());
-                    (d.id, (d.holder(session), label))
-                })
+                .map(|d| (d.id, (d.holder(session), d.label())))
                 .collect(),
         )
     }
@@ -4122,9 +4208,22 @@ async fn by_mode(
     let mode = crate::autonomy::mode();
     let subjects = subjects(core, candidates, cx).await;
     let hands = off(cx, crate::mac::activity::hands).await;
+    // A window another Agent Session holds is not the user's: it moves by
+    // Window Turn, or on the card for a Protected App, never by the mode
+    // (ADR 0030).
+    let held: Vec<bool> = core.read_with(cx, |c, _| {
+        candidates
+            .iter()
+            .map(|(w, _)| c.displays.owned_elsewhere(id, w.target))
+            .collect()
+    });
     let decisions: Vec<autonomy::Decision> = subjects
         .iter()
-        .map(|s| autonomy::decide(mode, autonomy::Crossing::UserWindow, *s, &hands))
+        .zip(&held)
+        .map(|(s, &held)| match held {
+            true => autonomy::Decision::AskPath,
+            false => autonomy::decide(mode, autonomy::Crossing::UserWindow, *s, &hands),
+        })
         .collect();
     if let Some(i) = decisions.iter().position(|d| *d == autonomy::Decision::Go) {
         let window = candidates[i].0.clone();
@@ -4405,9 +4504,19 @@ async fn after_hand_over(
     };
     match held::decide_after_hand_over(state, named) {
         held::HandOverAction::AlreadyHere => Ok(Asked::Done(Map::new())),
-        held::HandOverAction::Transfer(now) => transfer_window(core, &now, id, target, app, cx)
-            .await
-            .map(Asked::Done),
+        held::HandOverAction::Transfer(now) => transfer_window(
+            core,
+            now.display,
+            &now.label,
+            id,
+            target,
+            app,
+            window_turn::Why::User,
+            None,
+            cx,
+        )
+        .await
+        .map(Asked::Done),
         held::HandOverAction::AskAgain(now) => Ok(Asked::Again(now)),
         held::HandOverAction::FromUser(window) => {
             hand_over(core, id, window, Authority::User, None, cx)
@@ -4420,31 +4529,6 @@ async fn after_hand_over(
         held::HandOverAction::Closed => Err(ControlError::failed(format!(
             "the {app} window closed while the user decided"
         ))),
-    }
-}
-
-/// `text` with the `turns` line of a window place_window asked for that
-/// another live session still holds: who has it and what it is doing.
-fn with_turn(
-    core: &Entity<Core>,
-    held: &Held,
-    target: WindowTarget,
-    app: &str,
-    text: String,
-    cx: &AsyncApp,
-) -> String {
-    let turn = core.read_with(cx, |c, _| {
-        c.displays.turn_entry(
-            held,
-            target.window_id,
-            app,
-            window_turn::St::Wait,
-            c.elapsed_ms(),
-        )
-    });
-    match turn {
-        Some(turn) => format!("{text}\n{}", window_turn::line(&[turn])),
-        None => text,
     }
 }
 
@@ -4509,10 +4593,7 @@ async fn ask_window(
             if held.place == held::Place::Review {
                 core.update(cx, |c, _| c.autonomy.keep(target.window_id));
             }
-            let text = held::declined_message(&app, held);
-            return Err(ControlError::failed(with_turn(
-                core, held, target, &app, text, cx,
-            )));
+            return Err(ControlError::failed(held::declined_message(&app, held)));
         }
         (Resolution::Declined, None) => {
             // Keep: no Autonomy Mode takes it again (ADR 0025).
@@ -4522,11 +4603,11 @@ async fn ask_window(
             )));
         }
         (Resolution::TimedOut, _) => {
-            let text = held::timed_out_message(&app, seconds, held.as_ref());
-            return Err(ControlError::failed(match &held {
-                Some(held) => with_turn(core, held, target, &app, text, cx),
-                None => text,
-            }));
+            return Err(ControlError::failed(held::timed_out_message(
+                &app,
+                seconds,
+                held.as_ref(),
+            )));
         }
         (Resolution::Replaced, _) => {
             return Err(ControlError::failed(format!(
@@ -4609,10 +4690,12 @@ async fn held_window(
     })
 }
 
-/// place_window for a window another session holds (ADR 0017). The user's
-/// words relayed from the conversation move it at once only when they name
-/// the window or its app; otherwise a Window Request naming the holder asks
-/// the user. A Window Authorization never covers it.
+/// place_window for a window another session holds. A live session's
+/// moves by Window Turn, with no card, in every Autonomy Mode (ADR 0030),
+/// except a Protected App's, which the user gives on the Window Request
+/// card. A Review Display's window is the user's to give (ADR 0017): YOLO
+/// moves it, and else the card asks. The user's words relayed from the
+/// conversation move either at once when they name the window or its app.
 #[allow(clippy::too_many_arguments)]
 async fn take_held(
     core: &Entity<Core>,
@@ -4638,12 +4721,7 @@ async fn take_held(
         }
         None => false,
     };
-    // YOLO moves a Review Display's window at once, as the Placement or
-    // the Handover it was; no mode moves a live holder's (ADR 0025).
-    let crossing = match held.place {
-        held::Place::Review => autonomy::Crossing::ReviewWindow,
-        _ => autonomy::Crossing::HeldWindow,
-    };
+    let review = held.place == held::Place::Review;
     let subject = core.read_with(cx, |c, _| autonomy::Subject {
         kept: c.autonomy.kept.contains(target.window_id),
         ..autonomy::Subject::default()
@@ -4654,8 +4732,14 @@ async fn take_held(
         ..subject
     };
     let mode = crate::autonomy::mode();
-    let yolo = words.is_none()
-        && autonomy::decide(mode, crossing, subject, &Default::default()) == autonomy::Decision::Go;
+    let yolo = review
+        && words.is_none()
+        && autonomy::decide(
+            mode,
+            autonomy::Crossing::ReviewWindow,
+            subject,
+            &Default::default(),
+        ) == autonomy::Decision::Go;
     let mut reply = match words {
         _ if yolo => {
             let line = format!(
@@ -4670,7 +4754,18 @@ async fn take_held(
                 id,
                 json!({ "action": "placeWindow", "by": "mode", "autonomyMode": mode.as_str(), "windowId": target.window_id }),
             );
-            let mut reply = transfer_window(core, &held, id, target, &app, cx).await?;
+            let mut reply = transfer_window(
+                core,
+                held.display,
+                &held.label,
+                id,
+                target,
+                &app,
+                window_turn::Why::User,
+                None,
+                cx,
+            )
+            .await?;
             reply.insert("by".into(), json!("mode"));
             reply.insert("authority".into(), json!("mode"));
             reply.insert("autonomyMode".into(), json!(mode.as_str()));
@@ -4690,68 +4785,121 @@ async fn take_held(
                 target.window_id,
                 held.label
             );
-            let mut reply = transfer_window(core, &held, id, target, &app, cx).await?;
+            let mut reply = super::turn::user_move(core, id, &window, &held, cx).await?;
             reply.insert("by".into(), json!("chat"));
             reply
         }
-        _ => request_window(core, id, window, Some(held), timeout, cx).await?,
+        _ if review || subject.protected => {
+            request_window(core, id, window, Some(held), timeout, cx).await?
+        }
+        _ => {
+            let mut reply = super::turn::take_turn(core, id, window, held, timeout, cx).await?;
+            reply.insert("by".into(), json!("turn"));
+            reply.insert("windowId".into(), json!(target.window_id));
+            reply
+        }
     };
     reply.extend(frame_window(core, id, target, asked, cx).await?);
     Ok(reply)
 }
 
-/// Move a window another session holds onto display `to`, on the user's
-/// answer or their words: the holder's records let it go and its session
-/// hears it on its next call; a Handover the user gave the holder still
-/// returns to the user (ADR 0017).
-async fn transfer_window(
+/// Move a window another session holds from display `from` onto display
+/// `to`: on the user's answer or their words, or by Window Turn (ADR 0030).
+/// The holder's records let it go; a Handover the user gave the holder
+/// still returns to the user (ADR 0017). A window coming back from a visit
+/// gets the record its session had. Both sessions hear it once in `turns`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn transfer_window(
     core: &Entity<Core>,
-    held: &Held,
+    from: DisplayId,
+    label: &str,
     to: DisplayId,
     target: WindowTarget,
     app: &str,
+    why: window_turn::Why,
+    due: Option<window_turn::Next>,
     cx: &mut AsyncApp,
 ) -> Result<Map<String, Value>, ControlError> {
-    let from = held.display;
-    let moved = core
-        .update(cx, |c, cx| {
-            cx.notify();
-            c.displays.transfer(from, to, target, app)
-        })
-        .map_err(ControlError::failed)?;
+    let w = target.window_id;
+    // A move on the user's word waits for the holder's input to end; the
+    // mover's waits for nothing, and its pick is checked below.
+    if due.is_none() {
+        super::turn::inputs_done(core, from, w, cx).await?;
+    }
+    let (moved, record, back) = core.update(cx, |c, cx| {
+        super::turn::settle(c);
+        let now = c.elapsed_ms();
+        // In the same step as the move: no input of the holder's runs,
+        // and the mover's pick still stands (rules 2, 20).
+        if let Err(why_not) = c.displays.turn_still_due(w, from, due, now) {
+            return Err(ControlError {
+                code: super::turn::NOT_DUE,
+                message: format!("the {app} window did not move: {why_not}"),
+                blocked: None,
+            });
+        }
+        cx.notify();
+        let record = c
+            .displays
+            .get(from)
+            .and_then(|d| d.records.get(&w).cloned());
+        let back = c
+            .displays
+            .turns
+            .slot(w)
+            .and_then(|s| s.away.as_ref())
+            .filter(|a| a.from == to)
+            .and_then(|a| a.record.clone());
+        // Refused unless `from` holds the window; the turn starts only
+        // with the move.
+        c.displays
+            .turn_transfer(from, to, target, app, now)
+            .map(|m| (m, record, back))
+            .map_err(ControlError::failed)
+    })?;
     let handed_over = moved.record.origin == Origin::HandedOver;
     if let Err(e) = place_and_hold(target, to, cx).await {
         core.update(cx, |c, cx| {
             c.displays.undo_transfer(moved);
+            c.displays.turns.set_moving(w, false);
+            let now = c.elapsed_ms();
+            c.displays.turns.leave_call(w, to, now);
             cx.notify();
         });
         return Err(ControlError::failed(format!(
-            "the user gave you the {app} window, but it could not move from {}: {e}",
-            held.label
+            "the {app} window could not move from {label}: {e}"
         )));
     }
-    core.update(cx, |c, _| c.displays.finish_transfer(&moved));
+    core.update(cx, |c, cx| {
+        c.displays.finish_transfer(&moved);
+        if let Some(record) = back
+            && let Some(d) = c.displays.get_mut(to)
+        {
+            d.records.insert(w, record);
+        }
+        let now = c.elapsed_ms();
+        c.displays.turn_moved(w, to, why, record, now);
+        cx.notify();
+    });
     // The window is the asker's now: the holder's drag in it, held or
     // queued, stops, as it would act on the window on the asker's display.
-    release_hold_on(from, target.window_id);
+    release_hold_on(from, w);
     let stopped = core.update(cx, |c, cx| {
-        let stopped = c.input_queue.window_given(from, target.window_id);
+        let stopped = c.input_queue.window_given(from, w);
         cx.notify();
         stopped
     });
     if stopped > 0 {
         log::info!(
-            "display {from}: {stopped} input request(s) on window {} stopped, the window given away",
-            target.window_id
+            "display {from}: {stopped} input request(s) on window {w} stopped, the window went to another session"
         );
     }
     log::info!(
-        "window {} ({app}) moved from display {from} ({}) to display {to}, another session's, on the user's word",
-        target.window_id,
-        held.label
+        "window {w} ({app}) moved from display {from} ({label}) to display {to}, another session's ({})",
+        why.as_str()
     );
     guard_placed(core, target, to, cx);
-    let mut reply = Map::from_iter([("takenFrom".into(), json!(held.label))]);
+    let mut reply = Map::from_iter([("takenFrom".into(), json!(label))]);
     if handed_over {
         reply.insert("handedOver".into(), Value::Bool(true));
     }
@@ -5580,8 +5728,8 @@ fn foreign_point_error(
         let now_ms = c.elapsed_ms();
         c.displays
             .held_by_at(id, target, Some(owner_display), now_ms)
-            .map(|h| h.agent_label())
-            .or_else(|| c.displays.holder_label_at(owner_display, now_ms))
+            .map(|h| h.label)
+            .or_else(|| c.displays.get(owner_display).map(|d| d.label()))
     });
     ControlError::failed(held::foreign_top_window_message(
         id,
@@ -6237,13 +6385,8 @@ async fn held_turn(
         let now_ms = c.elapsed_ms();
         found.into_iter().find_map(|(on, w)| {
             let held = c.displays.held_by_at(id, w.target, Some(on), now_ms)?;
-            c.displays.turn_entry(
-                &held,
-                w.target.window_id,
-                &w.app,
-                window_turn::St::Held,
-                now_ms,
-            )
+            c.displays
+                .turn_entry(&held, w.target.window_id, &w.app, now_ms)
         })
     })
 }
@@ -10824,6 +10967,12 @@ async fn wait_for_change(
         .map_err(ControlError::invalid)?;
     let timeout = watch::timeout(p.number("timeoutSeconds")).map_err(ControlError::invalid)?;
     let id = display(core, p, true, cx)?;
+    // A window away on a visit: wait until it is back (ADR 0030).
+    if let Some(w) = p.int("windowId").map(|w| w as u32)
+        && away_from(core, id, w, cx)
+    {
+        return wait_back(core, id, w, timeout, &mut cancel, cx).await;
+    }
     let window = window_on(id, p, cx).await?;
     let target = window.target;
     let root = read_root(core, id, target, scope.root, cx).await?;
@@ -10875,6 +11024,14 @@ async fn wait_for_change(
         // closed, or it is still open: minimized, its app hidden, or on a
         // Space the display isn't showing. Why is asked only then.
         let (here, elsewhere) = off(cx, move || windows::window_presence(id, window_id)).await;
+        // It went on a visit to another session: say so now; a wait on it
+        // again waits until it is back.
+        if !here && away_from(core, id, window_id, cx) {
+            return Ok(json!({
+                "outcome": "went",
+                "waitedSeconds": waited(started),
+            }));
+        }
         if !here {
             let presence = if elsewhere {
                 Presence::Elsewhere
@@ -10973,6 +11130,58 @@ async fn wait_for_change(
         "takeover": takeover(core, id, cx),
         "waitedSeconds": waited(started),
     }))
+}
+
+/// Window `window` is away from display `id` on a visit (ADR 0030).
+fn away_from(core: &Entity<Core>, id: DisplayId, window: u32, cx: &AsyncApp) -> bool {
+    core.read_with(cx, |c, _| {
+        c.displays
+            .turns
+            .slot(window)
+            .is_some_and(|s| s.holder != id && s.away.as_ref().is_some_and(|a| a.from == id))
+    })
+}
+
+/// wait_for_change on a window away on a visit: it returns when the window
+/// is back (`back`), when it will not come back (`gone`), or at the
+/// timeout.
+async fn wait_back(
+    core: &Entity<Core>,
+    id: DisplayId,
+    window: u32,
+    timeout: Duration,
+    mut cancel: &mut futures::future::Fuse<futures::channel::oneshot::Receiver<()>>,
+    cx: &mut AsyncApp,
+) -> Result<Value, ControlError> {
+    let started = Instant::now();
+    let waited = || (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+    loop {
+        let (back, away, live) = core.read_with(cx, |c, _| {
+            let slot = c.displays.turns.slot(window);
+            (
+                slot.is_some_and(|s| s.holder == id && !s.moving),
+                slot.is_some_and(|s| s.away.as_ref().is_some_and(|a| a.from == id)),
+                c.displays.get(id).is_some_and(|d| d.is_live()),
+            )
+        });
+        if back {
+            return Ok(json!({ "outcome": "back", "waitedSeconds": waited() }));
+        }
+        if !live {
+            return Ok(json!({ "outcome": "displayEnded", "waitedSeconds": waited() }));
+        }
+        if !away {
+            return Ok(json!({ "outcome": "gone", "waitedSeconds": waited() }));
+        }
+        if started.elapsed() >= timeout {
+            return Ok(json!({ "outcome": "timedOut", "waitedSeconds": waited() }));
+        }
+        let timer = cx.background_executor().timer(Duration::from_millis(250));
+        futures::select! {
+            _ = FutureExt::fuse(timer) => {}
+            _ = cancel => return Err(ControlError::failed("the wait was cancelled")),
+        }
+    }
 }
 
 /// Whether the user is operating display `id`.

@@ -213,6 +213,8 @@ pub fn keep_ledger<H>(displays: &crate::model::Displays<H>) {
     let Some((ledger, seen)) = LEDGER.get() else {
         return;
     };
+    // Window Turns, and the session each window goes back to (ADR 0030).
+    let saved = displays.turn_saved();
     let live: Vec<agent_screen_mcp::ledger::Live> = displays
         .live_apps()
         .into_iter()
@@ -220,6 +222,17 @@ pub fn keep_ledger<H>(displays: &crate::model::Displays<H>) {
             display: id as u64,
             session,
             apps: apps.into_iter().map(i64::from).collect(),
+            turns: saved
+                .iter()
+                .filter(|t| t.holder == id)
+                .map(|t| agent_screen_mcp::ledger::SavedTurn {
+                    window: t.window,
+                    pid: i64::from(t.pid),
+                    app: t.app.clone(),
+                    turn: t.turn.as_str().into(),
+                    from: t.from.clone(),
+                })
+                .collect(),
         })
         .collect();
     let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());

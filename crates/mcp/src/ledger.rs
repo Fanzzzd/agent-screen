@@ -38,6 +38,26 @@ pub struct Live {
     pub display: u64,
     pub session: String,
     pub apps: Vec<i64>,
+    /// The windows it has with a turn other than `use`, or that go back to
+    /// another session (ADR 0030).
+    pub turns: Vec<SavedTurn>,
+}
+
+/// A window's Window Turn in the file: its holder's state and the session
+/// it goes back to (ADR 0030). Places in line are not saved: a place lives
+/// only while a call waits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedTurn {
+    pub window: u32,
+    pub pid: i64,
+    /// The app's name, for its entries until the window is seen again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub app: String,
+    /// `use`, `free` or `done`.
+    pub turn: String,
+    /// The session key of the session it goes back to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 impl Default for Ledger {
@@ -62,6 +82,7 @@ struct State {
 struct Made {
     session: String,
     started: Vec<Started>,
+    turns: Vec<SavedTurn>,
     /// Its apps were handed to a later display.
     adopted: bool,
 }
@@ -80,6 +101,8 @@ struct Saved {
     display: u64,
     session: String,
     apps: Vec<Started>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    turns: Vec<SavedTurn>,
 }
 
 impl Ledger {
@@ -112,6 +135,7 @@ impl Ledger {
                     Made {
                         session: s.session,
                         started: s.apps,
+                        turns: s.turns,
                         adopted: false,
                     },
                 )
@@ -206,6 +230,7 @@ impl Ledger {
                 Made {
                     session: l.session.clone(),
                     started,
+                    turns: l.turns.clone(),
                     adopted: false,
                 },
             );
@@ -257,6 +282,21 @@ impl Ledger {
         (!groups.is_empty()).then_some(groups)
     }
 
+    /// The Window Turns of session `session`'s windows on displays that
+    /// ended when the app quit, for its next create_display to restore with
+    /// its orphans (ADR 0030).
+    pub fn orphan_turns(&self, session: &str) -> Vec<SavedTurn> {
+        let state = self.state.lock().unwrap();
+        let mut turns: Vec<SavedTurn> = state
+            .made
+            .iter()
+            .filter(|&(&(_, r), m)| r < state.run && m.session == session && !m.adopted)
+            .flat_map(|(_, m)| m.turns.clone())
+            .collect();
+        turns.sort_by_key(|t| t.window);
+        turns
+    }
+
     /// A display of session `session` was made with its `orphans`: none is
     /// handed on again.
     pub fn adopted(&self, session: &str) {
@@ -266,6 +306,7 @@ impl Ledger {
             if r < run && m.session == session {
                 m.adopted = true;
                 m.started.clear();
+                m.turns.clear();
             }
         }
     }
@@ -284,6 +325,7 @@ impl Ledger {
                 display,
                 session: m.session.clone(),
                 apps: m.started.clone(),
+                turns: m.turns.clone(),
             })
             .collect();
         saved.sort_by_key(|s| s.display);
@@ -326,11 +368,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn turns_survive_a_restart_until_adopted() {
+        let dir = std::env::temp_dir().join(format!("as-ledger-turns-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ledger.json");
+        let _ = std::fs::remove_file(&file);
+        let first = Ledger::persistent_with(file.clone(), identify, None);
+        let turn = SavedTurn {
+            window: 123,
+            pid: 100,
+            app: "WeCom".into(),
+            turn: "free".into(),
+            from: Some("watcher".into()),
+        };
+        let mut l = live(7, "s", &[100]);
+        l.turns = vec![turn.clone()];
+        first.sync(&[l]);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains(
+                r#""turns":[{"window":123,"pid":100,"app":"WeCom","turn":"free","from":"watcher"}]"#
+            ),
+            "{text}"
+        );
+        let second = Ledger::persistent_with(file.clone(), identify, None);
+        assert_eq!(second.orphan_turns("s"), vec![turn]);
+        assert!(second.orphan_turns("other").is_empty());
+        second.adopted("s");
+        assert!(second.orphan_turns("s").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn live(display: u64, session: &str, apps: &[i64]) -> Live {
         Live {
             display,
             session: session.into(),
             apps: apps.to_vec(),
+            turns: Vec::new(),
         }
     }
 

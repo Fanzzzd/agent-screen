@@ -238,7 +238,7 @@ fn r3_recorded_owners_sink_syncs_automatically_on_return_handover_and_all_mutati
     assert_eq!(sink.read().unwrap().get(&91).copied(), Some(7));
 
     // Transfer 7 -> 8 updates sink without manual sync.
-    let tr = d.transfer(7, 8, w, "Preview").unwrap();
+    let tr = d.transfer(7, 8, w).unwrap();
     assert_eq!(sink.read().unwrap().get(&91).copied(), Some(8));
 
     // Undo transfer restores 7 in sink.

@@ -27,6 +27,7 @@ const INSTRUCTIONS: &[&str] = &[
     "Operate the whole display with computer, or one window at a time with get_window_state and act_on_element.",
     "To wait for a window to update after an action, call wait_for_change instead of sleeping and taking another screenshot.",
     "Mark each window with set_disposition so the user knows what to keep.",
+    "Sessions take turns at a window with no card: a reply carries turns only for a window another agent session wants, has, or just took or returned, and you say what you need of a window with turn (use, free or done) on a call that names it.",
     "If an action returns input_pending, use input_queue to inspect, wait or withdraw. Queue approval is not completion. Complete drags may use the user's pointer after they allow it; only completed means the drag ran. An action that waits for the user to leave their app's window runs by itself once they do, even after input_pending; repeat it or call input_queue wait to read its result. Meanwhile keep reading, or work elsewhere; another action on that display replaces it.",
     "If the user takes over, tools fail with a takeover error: call wait_for_control, or request_control",
     "to ask them to hand the display back when you need it. For a login or",
@@ -192,28 +193,30 @@ impl ServerHandler for Host {
         let ct = context.ct.clone();
         let cancelled: tools::Cancelled = Box::pin(async move { ct.cancelled().await });
         let run = tools::run(&request.name, &args, &session, &self.control, cancelled);
-        let outcome = control::SESSION_KEY
-            .scope(session.key.clone(), run)
-            .await
-            .map_err(|error| {
-                // The restarted app doesn't know the display: whatever it
-                // says, "not_found", or "locked" before it looks, the
-                // display ended when the app quit. "unavailable": it
-                // hasn't restarted yet.
-                let display = args.get("display_id").and_then(Value::as_i64);
-                match display {
-                    Some(id)
-                        if error.code != "unavailable"
-                            && self
-                                .control
-                                .ledger()
-                                .ended_with_app(id as u64, &session.key) =>
-                    {
-                        tools::ended_with_app(id)
-                    }
-                    _ => error,
+        let run = control::TURNS.scope(Default::default(), async move {
+            let outcome = run.await;
+            (outcome, control::TURNS.with(|t| t.take()))
+        });
+        let (outcome, turns) = control::SESSION_KEY.scope(session.key.clone(), run).await;
+        let outcome = tools::with_turns(outcome, &turns).map_err(|error| {
+            // The restarted app doesn't know the display: whatever it
+            // says, "not_found", or "locked" before it looks, the
+            // display ended when the app quit. "unavailable": it
+            // hasn't restarted yet.
+            let display = args.get("display_id").and_then(Value::as_i64);
+            match display {
+                Some(id)
+                    if error.code != "unavailable"
+                        && self
+                            .control
+                            .ledger()
+                            .ended_with_app(id as u64, &session.key) =>
+                {
+                    tools::ended_with_app(id)
                 }
-            });
+                _ => error,
+            }
+        });
         let result = match outcome {
             Ok(Output::Object(mut object)) => {
                 if request.name == "get_diagnostics" {

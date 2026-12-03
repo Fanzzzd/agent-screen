@@ -273,7 +273,6 @@ pub const SCRIPTS: &[Script] = &[
     script("compactstate", &[Elements], Core, Agent, 1),
     script("control", &[Takeover], Full, Hook, 1).no_app().manual(NEEDS_APP),
     script("conversation", &[Takeover, WindowAccess], Full, Hook, 1),
-    script("crosswindow", &[WindowAccess, Windows], Full, Hook, 2).hands_off(),
     script("cursormenu", &[Elements], Full, Agent, 1).hands_off(),
     script("demo", &[], Full, Hook, 3)
         .manual("it records the README's demo and writes docs/media/demo.gif"),
@@ -408,6 +407,7 @@ pub const SCRIPTS: &[Script] = &[
     script("webdrag", &[Browser, AgentInput, InputQueue, Elements], Core, Hook, 1).hands_off(),
     script("webpreview", &[Viewer, Screenshots, Displays], Full, Agent, 1),
     script("windowaccess", &[WindowAccess], Core, Hook, 2),
+    script("windowturn", &[WindowAccess, Windows], Full, Hook, 3).hands_off(),
     script("yoloinput", &[Autonomy, InputQueue], Full, Real, 1).hands_off().manual(HOLDS_KEYS),
 ];
 

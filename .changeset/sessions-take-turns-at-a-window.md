@@ -1,0 +1,5 @@
+---
+default: minor
+---
+
+Agents now take turns at a window without asking you. When one agent wants a window another agent has, such as WeCom shared by an agent that watches it and one that sends a report, it waits in line, and the window moves when the agent that has it says it is done, marks it free because it is only watching, or makes no call on it for 30 seconds. This works the same in Ask, Auto and YOLO. Nothing an agent is typing is cut short. A window taken from an agent that wasn't done goes back to it by itself when the other agent is done or idle, or ends its display, so a watcher keeps its window for hours while others borrow it. A window an agent is done with stays on its display: nothing lands on your screen for that. While an agent waits, the tile of the display that has the window says who is waiting, and the tile it was taken from says where it is. Agents read who has a window and what it is doing in a short `turns` entry, the same in Claude Code, Codex, Cursor and Gemini CLI, and say what they need with `turn` on calls they already make. A Protected App's window and a window waiting for your review still ask you.

@@ -194,12 +194,52 @@ pub fn with_waits(
         None if core.input_queue.hands_line(id) => Some(ModeWait::Hands),
         None => None,
     };
+    if mode.is_none()
+        && working
+        && let Some(line) = turn_line(core, id)
+    {
+        return (
+            Status {
+                short: line.clone(),
+                long: line,
+                ..status
+            },
+            Wait::None,
+        );
+    }
     let wait = match &mode {
         Some(ModeWait::Window(_)) if working => Wait::Window,
         Some(ModeWait::Hands) if working => Wait::Hands,
         _ => Wait::None,
     };
     (status.waiting_by_mode(&agent, mode), wait)
+}
+
+/// The tile's Window Turn line (ADR 0030): a session waits for a window
+/// this display has, or a window of this display's is with another
+/// session for now. None when neither.
+pub fn turn_line(core: &crate::core::Core, id: crate::model::DisplayId) -> Option<String> {
+    let agent = |d: crate::model::DisplayId| {
+        core.displays
+            .get(d)
+            .map(|d| d.agent_name().to_string())
+            .unwrap_or_default()
+    };
+    let turns = &core.displays.turns;
+    if let Some((slot, first)) = turns.slots().find_map(|(_, s)| {
+        let first = s.waiters.iter().find(|w| w.display != id)?;
+        (s.holder == id).then_some((s, first.display))
+    }) {
+        let (peer, app) = (agent(first), slot.app.clone());
+        return Some(tf!("{peer} is waiting for {app}", "{peer} 在等{app}"));
+    }
+    turns.slots().find_map(|(_, s)| {
+        let away = s.away.as_ref()?;
+        (away.from == id && s.holder != id).then(|| {
+            let (peer, app) = (agent(s.holder), s.app.clone());
+            tf!("{app} is with {peer}", "{app}在 {peer} 那里")
+        })
+    })
 }
 
 impl Status {

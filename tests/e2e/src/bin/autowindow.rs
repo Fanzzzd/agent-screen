@@ -8,8 +8,10 @@
 //! - Take Back makes it a Kept Window: the next call opens a card.
 //! - A Protected App's window opens a card.
 //! - YOLO takes a window In Use at once.
-//! - YOLO leaves a window another live session holds.
-//! - The display's end returns the mode's Handovers to the stage.
+//! - A window another live session holds moves by Window Turn, not by the
+//!   mode (ADR 0030).
+//! - The display's end returns the mode's Handovers to the stage, and the
+//!   window taken by turn to its holder.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e autowindow
 //!
@@ -247,22 +249,29 @@ fn test(pids: &mut Vec<u64>) -> Result<()> {
         format!("{} ms {}", started.elapsed().as_millis(), placed.text()),
     );
 
-    sign_step("a live session's window stays / 其他会话的窗口不动");
-    // The stage session's own window: YOLO doesn't take it (ADR 0017).
-    let refused = client.tool(
+    sign_step("a live session's window moves by turn / 其他会话的窗口按轮用移动");
+    // The stage session's own window moves by Window Turn, not by the mode
+    // (ADR 0030), once the stage session has made no call on it for the
+    // idle line.
+    stage.call("debugTurn", json!({ "idleMs": 2000 }))?;
+    sleep_ms(2200);
+    let turned = client.tool(
         "place_window",
-        json!({ "display_id": id, "app": "AutoHeld" }),
+        json!({ "display_id": id, "app": "AutoHeld", "timeout_seconds": 10 }),
     )?;
     check(
-        "YOLO doesn't take a window another live session holds",
-        refused.is_error && refused.get("authority") != "mode",
-        refused.text(),
+        "a window another live session holds moves by turn, not by the mode",
+        !turned.is_error
+            && turned.get("authority") != "mode"
+            && !turned.get("taken_from").is_null(),
+        turned.text(),
     );
     check(
-        "it stays with its holder",
-        on_stage(&stage, stage_id, held_window)?,
+        "it left its holder",
+        !on_stage(&stage, stage_id, held_window)?,
         "",
     );
+    stage.call("debugTurn", json!({ "idleMs": 30000 }))?;
     mode(&stage, "autonomy-ask")?;
     stage.call("debugActivity", json!({ "clear": true }))?;
 
@@ -272,6 +281,11 @@ fn test(pids: &mut Vec<u64>) -> Result<()> {
     check(
         "the display's end returns the windows the mode and the user handed over",
         on_stage(&stage, stage_id, window)? && on_stage(&stage, stage_id, busy_window)?,
+        "",
+    );
+    check(
+        "and the window taken by turn goes back to its holder",
+        on_stage(&stage, stage_id, held_window)?,
         "",
     );
     stage.call("endDisplay", json!({ "displayId": stage_id }))?;

@@ -421,6 +421,37 @@ pub(super) async fn handle(
             crate::mac::activity::set_override(p.0);
             Ok(json!({ "override": crate::mac::activity::overridden() }))
         }
+        // The e2e instance only: Window Turn's idle line, shortened for a
+        // script, and every window's turn, visit and line (ADR 0030).
+        "debugTurn" => {
+            if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
+                return Some(Err(ControlError::invalid(
+                    "debugTurn requires the isolated e2e instance",
+                )));
+            }
+            let idle = p.int("idleMs").map(|ms| ms.max(0) as u64);
+            Ok(core.update(cx, |c, _| {
+                if let Some(ms) = idle {
+                    c.displays.turns.idle_ms = ms;
+                }
+                let slots: Vec<Value> = c
+                    .displays
+                    .turns
+                    .slots()
+                    .map(|(w, s)| {
+                        json!({
+                            "windowId": w,
+                            "holder": s.holder,
+                            "turn": s.turn.as_str(),
+                            "from": s.away.as_ref().map(|a| a.from),
+                            "waiters": s.waiters.iter().map(|w| w.display).collect::<Vec<_>>(),
+                            "moving": s.moving,
+                        })
+                    })
+                    .collect();
+                json!({ "idleMs": c.displays.turns.idle(), "slots": slots })
+            }))
+        }
         _ => return None,
     };
     Some(result)
@@ -1036,6 +1067,15 @@ async fn debug_show(
         }
         cg::debug_user_stage(id, connection);
         return Ok(json!({}));
+    }
+    // The display's Window Turn line on its tile (ADR 0030): who waits
+    // for its window, or where its window is for now.
+    if surface == "turn-line" {
+        display(core, p, true, cx)?;
+        return Ok(core.read_with(
+            cx,
+            |c, _| json!({ "line": crate::ui::status::turn_line(c, id) }),
+        ));
     }
     // An action that has waited 30 s for the user to leave an app, as
     // its display's card and the Viewer header say. It never runs.

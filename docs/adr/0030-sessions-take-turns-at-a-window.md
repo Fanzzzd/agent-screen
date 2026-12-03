@@ -1,0 +1,46 @@
+# Sessions take turns at a window
+
+Accepted, 2026-12-03. Amends [ADR 0017](0017-another-sessions-window.md): it stays for a Review Display's window, a Protected App's window and the user's words, and no longer covers a live holder's window. Amends [ADR 0025](0025-autonomy-modes.md)'s held-window line. The rules are in `agent_screen_model::window_turn`.
+
+ADR 0017 sent every request for a window another live Agent Session holds to the user, on a card. Two agents that share WeCom, one watching it for hours and one sending a report, then needed the user for every hand-off, in every Autonomy Mode. The user was the arbiter of something the two sessions knew better: whether each was in the middle of a step.
+
+## Rule
+
+A window a live session holds moves to another session with no card, in every Autonomy Mode. What moves it is the state the holder reports and its own calls, not the user's activity.
+
+The holder says one of three states with `turn`, a parameter on calls it already makes (`set_disposition`, `act_on_element`, `get_window_state`, `wait_for_change`, `place_window`, `computer`). It takes effect when the call ends. On `computer` it covers every window on the display. `end_display` is `done` for every window on the display.
+
+- `use` (正在占用), the default. A taker waits while a read runs, during the first 30 s of a wait, and for 30 s after the holder's last call on the window.
+- `free` (暂时不用，可以拿走). A taker may take it between the holder's input steps: only 30 s after an input blocks, and not once a later call said `free`. Reads and waits never block. Input does not clear `free`.
+- `done` (用完了). A taker takes it now, for good. Input to a `done` window brings it back to `use`.
+
+A call that sends input is never cut short, in any state. A Takeover of the holder's display makes the asker wait; it reads `pst: "user"`. A holder in its 2 s Disconnect Grace keeps the window.
+
+A session asks with `place_window`. It waits in line, first come first served, one place per session, up to `timeout_seconds`, and then answers `window_pending`. The window moves only to a session whose call is in flight, so nothing arrives unasked. A place is kept for 120 s after its call returns.
+
+A window taken from a session that was not `done` goes back to that session by itself when the taker says `done`, stops using it for 30 s, or ends its display. If another session waits with a call in flight, it goes there first and still comes back after. It carries the record its first session had. A `done` window nobody waits for stays on the agent's display; nothing moves a window onto the user's screen for being done. A Handover stays a Handover through every move and still returns to the user (ADR 0017).
+
+Each move is one `Displays::transfer`, one at a time per window, undone when the window does not arrive. The move checks again, in the same step, that the holder sends no input and the move is still due. A window that leaves the agents ends its turn and its return: Take Back, a close, or a window that left on its own. Dismissing a display neither closes nor sends home a window that goes on by turn as it ends: one it took on a visit goes back.
+
+Replies carry the state in a `turns` array, one entry per window that another session wants, has, or just took or returned. The keys are fixed and short (`w`, `app`, `st`, `n`, `peer`, `pst`, `s`, `from`, `ev`, `why`), so an entry costs about 30 tokens. The state rides on every reply about the window, and a change (`ev`) once per session, so an agent needs no status call and loses nothing when its context is compacted. Object replies carry `turns` as a key; text replies carry one `turns: [...]` line, for every MCP client the same. The holder's states and the session each window goes back to are saved in `ledger.json`; places in line are not. After a restart a state comes back on the session's display that adopted the window's app, and the holder counts as having just used it. A visit to an app another session started went back with that app, so its state is dropped. The session a window goes back to waits by session key until it has a display again; until then the window stays with its holder.
+
+What stays on the card: a Protected App's window, and a Review Display's (YOLO moves the latter, ADR 0025). The user's words naming the app still move a window at once, after an input call in flight ends, and it does not come back.
+
+## Why the holder's own calls answer ADR 0017
+
+ADR 0017 refused to let an agent decide for another agent because nothing told Agent Screen whether the holder was mid-step. Its calls do: a call in flight, or one within 30 s, is a step under way, and `turn` is the holder's own word for the time between calls. ADR 0025 refused an idle rule because "an agent thinking between two steps is quiet too". A taken window comes back by itself, so a holder that thought for 40 s finds its window back after the taker's turn, and its next reply says so.
+
+## Considered options
+
+- A mailbox between sessions. Two agents would negotiate in prose, and a compacted context forgets the deal.
+- One app instance per session. WeCom, WeChat and most chat apps allow one instance and one main window.
+- Letting a session act on another session's display. The Agent Display is the unit of ownership (ADR 0002), and the holder would see its window change under it.
+- A card after 5 minutes of waiting. A holder that keeps using a window keeps it, reads `n` on every reply, and the user still has their words, Take Back and the Viewer.
+- A fourth state that survives the idle rule, for a half-typed draft. A window taken while idle comes back by itself; add the state only if real use loses drafts.
+
+## Consequences
+
+- A holder that thinks for more than 30 s without `free` or `done` can find its window away. It comes back by itself, and its next reply says where it is; the taker reads "look before you act".
+- A session that polls every 20 s without `turn` keeps a window for as long as it likes. It reads `n`; the user's words override it.
+- A visit is two moves, which can change a window's size and scroll position.
+- The clipboard is still one pasteboard for every session and the user.
