@@ -157,6 +157,14 @@ _Avoid_: red edge, border, indicator, halo
 The Agent Session's standing verdict on one of its windows: keep it for the user to review, or close it. The agent can revise it at any time; the user has the final say when dismissing the display.
 _Avoid_: cleanup flag, keep/delete mark
 
+**Phone Screen** (手机屏幕):
+A connected physical or simulated phone managed by Agent Screen alongside Agent Displays: Android over ADB (USB, wireless or emulator), physical iOS over USB via WebDriverAgent, macOS iPhone Mirroring, or a booted Xcode iOS Simulator (ADR 0029). It appears as a live tile in Peek, opens in the Viewer with direct touch, scroll, keyboard and hardware button controls (Home and Back in the dock; mute, volume and power as side keys on the card's edge), and supports Takeover and Autonomy Mode access rules without moving the user's Mac cursor or focus.
+_Avoid_: mobile display, mirrored window, device bay
+
+**Phone Access Request** (手机控制请求):
+An Agent Session asking on the Help Card to connect to a Phone Screen. The user answers Allow (允许) or Decline (拒绝). A phone the user declined or disconnected stays Kept until the user allows it or explicitly instructs the agent in chat.
+_Avoid_: device pairing, phone permission
+
 ## Copy conventions
 
 - One name per concept, in both languages, as the entries above give it.

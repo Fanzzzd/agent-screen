@@ -670,6 +670,11 @@ The control socket accepts these methods in debug builds. `AGENTSCREEN_DEBUG=1` 
 | `debugPanic` | Panics on the main thread after replying. This aborts the test app. |
 | `debugMoveApp` | Move to Applications as the banner's button runs it, from the bundle `from` into the folder `to`, without opening the copy: `{moved}`, `{exists}` when `replace` is false and a copy is there, or `{error}`. `AGENTSCREEN_INSTANCE=e2e` only, and never into an Applications folder. |
 | `debugResetHelper` | Starts Reset Permissions' helper for `bundleId` and `bundlePath`, waiting for process `pid`, and replies with its `steps`; the app doesn't quit. Refused unless the e2e instance has stand-ins in `AGENTSCREEN_TCCUTIL` and `AGENTSCREEN_OPEN`, and for any id Reset Permissions refuses. A named instance never runs the real tccutil: without `AGENTSCREEN_TCCUTIL` its Reset Permissions fails. |
+| `debugRegisterPhone` | Registers a synthetic test phone (`phoneId`, `name`, `platform`, `width`, `height`, `isPhysical`, `available`) so scripts can test phone discovery, access cards, Viewer, and Takeover without hardware. |
+| `debugRemovePhone` | Removes a synthetic test phone registered by `debugRegisterPhone`. |
+| `debugPhoneActions` | Returns the recorded actions executed on a synthetic test phone (`phoneId`). |
+| `debugAnswerPhone` | Answers the pending Phone Access Request (`allow` true or false, optional `requestId`). |
+| `debugPhoneTakeover` | Begins or ends a Takeover on `phoneId` (`active` true or false). |
 | `debugQuit` | Quits the test app after replying. |
 
 `debugShow` accepts these surfaces:
@@ -737,6 +742,7 @@ The control socket accepts these methods in debug builds. `AGENTSCREEN_DEBUG=1` 
 | `setup-agents-mixed`, `setup-agents-prompt`, `setup-agents-prompt-done` | Open Settings with made-up Agents rows: one of each state (live, configured, configured with a restart, old path, unreadable config, not connected; more than five, so the window scrolls), or two configured clients with the test prompt waiting or done. Their buttons write nothing. Done ends the preview. |
 | `stage` | Select the test display that stands in for the user's screen. `displayId` 0 clears the selection. |
 | `userStage` | Supply the selected stage's user-display role to window ownership rules. Only debug-assertion builds compile this surface. |
+| `phone-peek`, `phone-viewer`, `phone-request` | Open Peek with connected phones, open the phone Viewer for `phoneId`, or preview the Phone Access Request card on the Help Card. |
 
 `userStage` requires a selected, live stage owned by the same connection. Layout, capture and the independent sighting watcher keep the real hardware identity. Ending or releasing the stage, closing its connection, or changing the selected stage clears the role. Release builds contain no role override, even with `AGENTSCREEN_DEBUG=1`.
 
