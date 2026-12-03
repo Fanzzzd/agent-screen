@@ -1,6 +1,6 @@
 # Sessions take turns at a window
 
-Accepted, 2026-12-03. Amends [ADR 0017](0017-another-sessions-window.md): it stays for a Review Display's window, a Protected App's window and the user's words, and no longer covers a live holder's window. Amends [ADR 0025](0025-autonomy-modes.md)'s held-window line. The rules are in `agent_screen_model::window_turn`.
+Accepted, 2026-12-03. Amends [ADR 0017](0017-another-sessions-window.md): it stays for a Review Display's window, a Protected App's window and the user's words, and no longer covers a live holder's window. Amends [ADR 0025](0025-autonomy-modes.md)'s held-window line. The rules are in `agent_screen_model::window_turn`. Amended 2026-12-03 with the App Turn, in `agent_screen_model::app_turn`.
 
 ADR 0017 sent every request for a window another live Agent Session holds to the user, on a card. Two agents that share WeCom, one watching it for hours and one sending a report, then needed the user for every hand-off, in every Autonomy Mode. The user was the arbiter of something the two sessions knew better: whether each was in the middle of a step.
 
@@ -26,6 +26,18 @@ Replies carry the state in a `turns` array, one entry per window that another se
 
 What stays on the card: a Protected App's window, and a Review Display's (YOLO moves the latter, ADR 0025). The user's words naming the app still move a window at once, after an input call in flight ends, and it does not come back.
 
+## App Turn
+
+Sessions that each have their own window of one app still share its process. The app sends every key to its key window, and a click makes the window it lands on key. Two sessions typing at once into their own windows each moved the key focus, and the rest of one's text landed in the other's window. Input to a process had a 2 s hold per display, after which the second display went ahead anyway.
+
+One Agent Display at a time delivers input to a process, for one call: a `type` with its read-back, a `key` call, a click, a drag, a menu press, or a `launch_app` from its New Window press until its window is caught. Another display's call waits up to 15 s, then fails with `app_busy`, naming the holder's session, and sends nothing: "Claude Code · Book flights is typing into WeCom (9 s). Nothing was sent. Repeat the call." No call goes ahead after the wait. A display's own calls share its turn, as a launch shares it with its own wake click.
+
+Under the turn, keys whose app's key window is on another Agent Display make the target main first, as for a user's window (ADR 0001). When the key window is still the other session's, as behind its dialog, the call fails with `app_busy` naming that session.
+
+A real-input loan (ADR 0013) takes the same turn, and shares it with nobody, its own display's background input included. Accessibility actions and DevTools input from outside a display's input thread wait out a loan.
+
+Not built: a new window that shows during a display's turn is not yet counted as that display's, so `catch` still leaves one on the user's screen when both sessions acted within 3 s.
+
 ## Why the holder's own calls answer ADR 0017
 
 ADR 0017 refused to let an agent decide for another agent because nothing told Agent Screen whether the holder was mid-step. Its calls do: a call in flight, or one within 30 s, is a step under way, and `turn` is the holder's own word for the time between calls. ADR 0025 refused an idle rule because "an agent thinking between two steps is quiet too". A taken window comes back by itself, so a holder that thought for 40 s finds its window back after the taker's turn, and its next reply says so.
@@ -44,3 +56,4 @@ ADR 0017 refused to let an agent decide for another agent because nothing told A
 - A session that polls every 20 s without `turn` keeps a window for as long as it likes. It reads `n`; the user's words override it.
 - A visit is two moves, which can change a window's size and scroll position.
 - The clipboard is still one pasteboard for every session and the user.
+- A `type` longer than about 15 s holds the app that long. Another session's call into the app fails with `app_busy` and repeats; it never lands in the middle.

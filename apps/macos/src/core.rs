@@ -754,7 +754,10 @@ impl Core {
     /// One input queue per display, so each display remembers its own
     /// focused window. The Viewer and the Agent Session of a display share it.
     pub fn forwarder(&mut self, id: DisplayId) -> Forwarder {
-        self.forwarders.entry(id).or_default().clone()
+        self.forwarders
+            .entry(id)
+            .or_insert_with(|| Forwarder::for_display(id))
+            .clone()
     }
 
     /// The serial and name for the next display, of `size` in points. A

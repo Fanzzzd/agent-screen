@@ -1,0 +1,221 @@
+//! The App Turn (`agent_screen_model::app_turn`, ADR 0030): one Agent
+//! Display at a time delivers input to a process, for one call. A call
+//! that finds another display's turn waits up to `WAIT_MS`, then sends
+//! nothing.
+//!
+//! A display's input thread is bound to its display: input it sends takes
+//! the process's turn for the rest of the job that sends it. A launch and
+//! a real-input loan hold the turn themselves ([`hold`]). Input from a
+//! thread bound to no display, as an accessibility action, takes no turn
+//! but waits out a loan, which moves the user's own pointer.
+
+use crate::model::DisplayId;
+use agent_screen_model::app_turn::{Enter, Turn, Turns, WAIT_MS, What};
+use std::cell::RefCell;
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+static TURNS: Mutex<Turns> = Mutex::new(Turns::new());
+static FREED: Condvar = Condvar::new();
+
+fn turns() -> MutexGuard<'static, Turns> {
+    TURNS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn now_ms() -> u64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    START.elapsed().as_millis() as u64
+}
+
+/// Why a call sent nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Busy {
+    /// Another display's turn at `pid` outlasted the wait.
+    Turn { pid: i32, holder: Turn, secs: u64 },
+    /// `pid`'s key window stayed on display `holder`, another session's,
+    /// after the target was made main.
+    KeyWindow { pid: i32, holder: DisplayId },
+}
+
+impl Busy {
+    pub fn pid(self) -> i32 {
+        match self {
+            Busy::Turn { pid, .. } | Busy::KeyWindow { pid, .. } => pid,
+        }
+    }
+}
+
+/// A display's turn at a process, until dropped.
+#[derive(Debug)]
+pub struct Held {
+    pid: i32,
+    display: DisplayId,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        turns().leave(self.pid, self.display);
+        FREED.notify_all();
+    }
+}
+
+/// Take `pid`'s turn for `display`, waiting up to `WAIT_MS` for another
+/// display's.
+pub fn hold(pid: i32, display: DisplayId, what: What) -> Result<Held, Busy> {
+    let start = Instant::now();
+    let mut held = turns();
+    loop {
+        let waited = start.elapsed().as_millis() as u64;
+        match held.enter(pid, display, what, now_ms(), waited) {
+            Enter::Go => return Ok(Held { pid, display }),
+            Enter::Refuse { holder } => {
+                let secs = now_ms().saturating_sub(holder.since_ms) / 1000;
+                log::info!(
+                    "app turn: display {display} refused at pid {pid}: display {} has held it {secs} s for {:?}",
+                    holder.display,
+                    holder.what
+                );
+                return Err(Busy::Turn { pid, holder, secs });
+            }
+            Enter::Wait { .. } => {
+                let left = Duration::from_millis(WAIT_MS.saturating_sub(waited).max(1));
+                held = FREED
+                    .wait_timeout(held, left)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        }
+    }
+}
+
+/// Wait while a loan holds `pid`, up to `WAIT_MS`. False when it still does.
+fn wait_out_loan(pid: i32) -> bool {
+    let start = Instant::now();
+    let mut held = turns();
+    loop {
+        if held.holder(pid).is_none_or(|t| t.what != What::Loan) {
+            return true;
+        }
+        let left = Duration::from_millis(WAIT_MS).saturating_sub(start.elapsed());
+        if left.is_zero() {
+            log::info!("app turn: a loan still holds pid {pid}; nothing sent");
+            return false;
+        }
+        held = FREED
+            .wait_timeout(held, left)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+}
+
+/// Before input to `pid` that moves no key focus, as a hover: wait out a
+/// loan only, from any thread.
+pub fn pass(pid: i32) -> bool {
+    wait_out_loan(pid)
+}
+
+#[derive(Default)]
+struct Here {
+    display: Option<DisplayId>,
+    held: Vec<Held>,
+    busy: Option<Busy>,
+}
+
+thread_local! {
+    static HERE: RefCell<Here> = RefCell::default();
+}
+
+/// Bind this thread to `display`'s input.
+pub fn bind(display: DisplayId) {
+    HERE.with(|here| here.borrow_mut().display = Some(display));
+}
+
+/// Before input to `pid` goes out from this thread: on a display's input
+/// thread, take the process's turn for the rest of the job; elsewhere, wait
+/// out a loan. False when nothing may go out; the job's [`job_done`] says
+/// why. A process refused once in a job is refused again at once.
+pub fn take(pid: i32, what: What) -> bool {
+    let (display, holding, refused) = HERE.with(|here| {
+        let here = here.borrow();
+        (
+            here.display,
+            here.held.iter().any(|h| h.pid == pid),
+            here.busy.is_some_and(|b| b.pid() == pid),
+        )
+    });
+    let Some(display) = display else {
+        return wait_out_loan(pid);
+    };
+    if holding {
+        return true;
+    }
+    if refused {
+        return false;
+    }
+    match hold(pid, display, what) {
+        Ok(held) => {
+            HERE.with(|here| here.borrow_mut().held.push(held));
+            true
+        }
+        Err(busy) => {
+            note(busy);
+            false
+        }
+    }
+}
+
+/// Note why the job sends nothing.
+pub fn note(busy: Busy) {
+    HERE.with(|here| here.borrow_mut().busy = Some(busy));
+}
+
+/// The job on this thread is done: its turns end. Why it was refused, if
+/// it was.
+pub fn job_done() -> Option<Busy> {
+    let (held, busy) = HERE.with(|here| {
+        let mut here = here.borrow_mut();
+        (std::mem::take(&mut here.held), here.busy.take())
+    });
+    drop(held);
+    busy
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_display_thread_holds_the_turn_for_its_job() {
+        let pid = 101_001;
+        bind(7);
+        assert!(take(pid, What::Keys));
+        assert_eq!(turns().holder(pid).map(|t| t.display), Some(7));
+        // Another display waits; with the turn freed it goes.
+        let other = std::thread::spawn(move || {
+            bind(8);
+            let went = take(pid, What::Pointer);
+            let held_by = turns().holder(pid).map(|t| t.display);
+            job_done();
+            (went, held_by)
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(job_done(), None);
+        assert_eq!(other.join().unwrap(), (true, Some(8)));
+        assert_eq!(turns().holder(pid), None);
+    }
+
+    #[test]
+    fn a_loan_holds_off_a_thread_with_no_display() {
+        let pid = 101_002;
+        let loan = hold(pid, 9, What::Loan).unwrap();
+        let other = std::thread::spawn(move || {
+            let start = Instant::now();
+            (take(pid, What::Pointer), start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        drop(loan);
+        let (went, waited) = other.join().unwrap();
+        assert!(went);
+        assert!(waited >= Duration::from_millis(40));
+    }
+}

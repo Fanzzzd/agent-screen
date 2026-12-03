@@ -774,6 +774,7 @@ fn execute_click(display: DisplayId, area: Rect, click: Click, ok: &AtomicBool) 
     let menu_target = click.menu.map(|(m, _)| m);
     let menu_frame = click.menu.map(|(_, mf)| mf);
     real_input::click_at(
+        display,
         click.target,
         click.at,
         click.click,
@@ -810,7 +811,7 @@ fn execute_menu_item(display: DisplayId, area: Rect, item: MenuItem, ok: &Atomic
     {
         return Outcome::Refused("the window is no longer on its Agent Display");
     }
-    real_input::pick_menu_item(item.target, area, &item.path, |at| {
+    real_input::pick_menu_item(display, item.target, area, &item.path, |at| {
         containment_ok(display, area, ok, || {
             (!area.contains(at)).then_some("the display geometry changed")
         })
@@ -862,6 +863,7 @@ fn execute_drag(display: DisplayId, area: Rect, plan: Drag, ok: &AtomicBool) -> 
     let windows: Vec<WindowTarget> = on_display.iter().map(|w| w.target).collect();
     let sight = input::DragSight::default();
     real_input::drag(
+        display,
         plan.target,
         plan.drop,
         drop_frame,

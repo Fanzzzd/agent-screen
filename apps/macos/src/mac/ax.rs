@@ -136,18 +136,20 @@ pub fn settable(element: &AXUIElement, name: &str) -> bool {
     error == AXError::Success && settable != 0
 }
 
-/// Mutations into a process wait for its real-input loan to let go.
-fn input_gate(element: &AXUIElement) -> std::sync::Arc<std::sync::RwLock<()>> {
+/// A mutation into a process goes in its App Turn (ADR 0030): from a
+/// display's input thread it takes the turn, from elsewhere it waits out a
+/// real-input loan. False when it may not go in.
+fn input_turn(element: &AXUIElement) -> bool {
     let mut pid = 0;
     unsafe { element.pid(NonNull::from(&mut pid)) };
-    super::real_input::process_gate(pid)
+    super::app_turn::take(pid, agent_screen_model::app_turn::What::Pointer)
 }
 
 pub fn set_attribute(element: &AXUIElement, name: &str, value: &CFType) -> bool {
     set_attribute_answer(element, name, value) == AXError::Success
 }
 
-/// Acquire the process input gate, re-check `allowed`, and set the attribute
+/// Take the process's App Turn, re-check `allowed`, and set the attribute
 /// only if `allowed` still returns `true`. Returns `None` when aborted by
 /// `allowed` without touching Accessibility.
 pub fn set_attribute_if(
@@ -156,8 +158,9 @@ pub fn set_attribute_if(
     value: &CFType,
     allowed: impl FnOnce() -> bool,
 ) -> Option<bool> {
-    let gate = input_gate(element);
-    let _input = gate.read().unwrap_or_else(|e| e.into_inner());
+    if !input_turn(element) {
+        return None;
+    }
     if !allowed() {
         return None;
     }
@@ -167,28 +170,31 @@ pub fn set_attribute_if(
 
 /// Set an attribute and return the app's answer.
 fn set_attribute_answer(element: &AXUIElement, name: &str, value: &CFType) -> AXError {
-    let gate = input_gate(element);
-    let _input = gate.read().unwrap_or_else(|e| e.into_inner());
+    if !input_turn(element) {
+        return AXError::CannotComplete;
+    }
     let name = CFString::from_str(name);
     unsafe { element.set_attribute_value(&name, value) }
 }
 
 pub fn perform(element: &AXUIElement, action: &str) -> bool {
-    let gate = input_gate(element);
-    let _input = gate.read().unwrap_or_else(|e| e.into_inner());
+    if !input_turn(element) {
+        return false;
+    }
     let action = CFString::from_str(action);
     unsafe { element.perform_action(&action) == AXError::Success }
 }
 
-/// Acquire the process input gate, re-check `allowed`, and perform `action`
+/// Take the process's App Turn, re-check `allowed`, and perform `action`
 /// only if `allowed` still returns `true`. Returns `None` when aborted.
 pub fn perform_if(
     element: &AXUIElement,
     action: &str,
     allowed: impl FnOnce() -> bool,
 ) -> Option<bool> {
-    let gate = input_gate(element);
-    let _input = gate.read().unwrap_or_else(|e| e.into_inner());
+    if !input_turn(element) {
+        return None;
+    }
     if !allowed() {
         return None;
     }
@@ -204,15 +210,16 @@ pub fn try_action(element: &AXUIElement, action: &str) -> bool {
     !matches!(action_result(element, action), Action::NotTaken)
 }
 
-/// Acquire the process input gate, re-check `allowed`, and try `action` only
+/// Take the process's App Turn, re-check `allowed`, and try `action` only
 /// if `allowed` still returns `true`. Returns `None` when aborted.
 pub fn try_action_if(
     element: &AXUIElement,
     action: &str,
     allowed: impl FnOnce() -> bool,
 ) -> Option<bool> {
-    let gate = input_gate(element);
-    let _input = gate.read().unwrap_or_else(|e| e.into_inner());
+    if !input_turn(element) {
+        return None;
+    }
     if !allowed() {
         return None;
     }
@@ -243,8 +250,9 @@ pub enum Action {
 /// Perform an action and say what the app answered, for a caller that
 /// checks what the action did rather than trusting the answer.
 pub fn action_result(element: &AXUIElement, action: &str) -> Action {
-    let gate = input_gate(element);
-    let _input = gate.read().unwrap_or_else(|e| e.into_inner());
+    if !input_turn(element) {
+        return Action::NotTaken;
+    }
     let action = CFString::from_str(action);
     match unsafe { element.perform_action(&action) } {
         AXError::Success => Action::Done,
