@@ -931,6 +931,41 @@ pub fn parked_safely(id: u32, screens: &[Screen], side: Side) -> bool {
         .is_some_and(|s| out_of_the_way(&s.rect, screens, side))
 }
 
+/// The id `with_stand_in` gives its stand-in user display. CoreGraphics
+/// never uses 0 for a display.
+pub const STAND_IN: u32 = 0;
+
+/// The screens as parking sees them while no user display is online at all:
+/// the lid closed with no external screen, where only AeroSpace's closet,
+/// which is no user display, may be left (#363). There is nothing to keep
+/// clear, but a display parked anywhere could land on the main display when
+/// it comes back. So a stand-in user display goes at 0,0, where macOS puts
+/// the main display, as large as every size in `sizes`: the last main
+/// display seen and the closet that takes its place meanwhile. Agent
+/// Displays park off it by the usual rules, and a spot safe beside it stays
+/// safe beside the main display once it returns, so nothing moves then.
+///
+/// `screens` as they are while they hold a user display, while one is
+/// online but asleep (`users_online`, where no spot can be verified, #286),
+/// or with no size to stand in for.
+pub fn with_stand_in(screens: &[Screen], users_online: bool, sizes: &[(f64, f64)]) -> Vec<Screen> {
+    let mut screens = screens.to_vec();
+    if users_online || sizes.is_empty() || screens.iter().any(|s| s.role == Role::User) {
+        return screens;
+    }
+    let (width, height) = sizes
+        .iter()
+        .fold((0., 0.), |(w, h): (f64, f64), &(sw, sh)| {
+            (w.max(sw), h.max(sh))
+        });
+    screens.push(Screen {
+        id: STAND_IN,
+        rect: Rect::new(0., 0., width, height),
+        role: Role::User,
+    });
+    screens
+}
+
 /// `out_of_the_way` for `Right`: right of every user display, no lower than
 /// the top of the rightmost one.
 fn out_of_the_way_right(rect: &Rect, screens: &[Screen]) -> bool {
@@ -1073,6 +1108,104 @@ mod tests {
     #[test]
     fn nothing_moves_without_a_user_display_to_arrange_around() {
         assert!(plan(&[ours(10, 1, 1280., 800.)], R).is_empty());
+    }
+
+    /// An Agent Display at a spot, already placed.
+    fn ours_at(id: u32, order: u64, x: f64, y: f64, w: f64, h: f64) -> Screen {
+        Screen {
+            id,
+            rect: Rect::new(x, y, w, h),
+            role: Role::Ours { order },
+        }
+    }
+    /// `screens` with every planned origin applied.
+    fn applied(screens: &[Screen], side: Side) -> Vec<Screen> {
+        with_origins(screens, &plan(screens, side))
+    }
+    /// The built-in display's size on this Mac, and its closet's. With the
+    /// lid closed and no external screen (#363), parking sees neither the
+    /// closet, which `active_displays` leaves out, nor a user display.
+    const MAIN: (f64, f64) = (1728., 1117.);
+
+    #[test]
+    fn with_the_lid_closed_no_spot_verifies_without_a_stand_in() {
+        // Where macOS put the new display in the log: beside the closet,
+        // above or left of it. With the closet passed in too, as Fixed,
+        // nothing changes.
+        let closet = Screen {
+            id: 1759,
+            rect: Rect::new(0., 0., 1728., 1117.),
+            role: Role::Fixed,
+        };
+        for (x, y) in [(1728., -800.), (-1280., 0.)] {
+            let alone = [ours_at(19, 1, x, y, 1280., 800.)];
+            let with_closet = [alone[0], closet];
+            for s in [&alone[..], &with_closet[..]] {
+                // No corner to grow from: no plan, and parked_safely
+                // refuses every spot, so park_owned gives up.
+                assert!(plan(s, R).is_empty() && plan(s, L).is_empty());
+                assert!(!parked_safely(19, s, R) && !parked_safely(19, s, L));
+            }
+        }
+    }
+
+    #[test]
+    fn with_the_lid_closed_a_display_parks_off_where_the_main_display_returns() {
+        for side in Side::ALL {
+            let s = with_stand_in(&[ours_at(19, 1, -1280., 0., 1280., 800.)], false, &[MAIN]);
+            let parked = applied(&s, side);
+            assert!(parked_safely(19, &parked, side), "{side:?}");
+            let rect = parked.iter().find(|d| d.id == 19).unwrap().rect;
+            let expected_x = if side == R { 1728. } else { -1280. };
+            assert_eq!((rect.x, rect.y), (expected_x, -800.), "{side:?}");
+            // The lid opens: the built-in display comes back at 0,0. The
+            // display is still parked safely, so the plan leaves it where
+            // it is and its windows stay with it.
+            let back = [user(1, 0., 0., MAIN.0, MAIN.1), parked[0]];
+            assert!(parked_safely(19, &back, side), "{side:?}");
+            assert_eq!(plan(&back, side), vec![(19, (rect.x, rect.y))]);
+        }
+    }
+
+    #[test]
+    fn with_the_lid_closed_more_displays_join_the_grid_and_parked_ones_stay() {
+        // One parked earlier off the stand-in; a second just made.
+        let s = with_stand_in(
+            &[
+                ours_at(19, 1, 1728., -800., 1280., 800.),
+                ours_at(20, 2, -1280., 0., 1280., 800.),
+            ],
+            false,
+            &[MAIN],
+        );
+        let parked = applied(&s, R);
+        assert_eq!(plan(&s, R)[0], (19, (1728., -800.)));
+        assert!(parked_safely(19, &parked, R) && parked_safely(20, &parked, R));
+        assert!(connected(&parked));
+    }
+
+    #[test]
+    fn the_stand_in_covers_the_last_main_display_and_the_closet() {
+        let s = with_stand_in(
+            &[ours(19, 1, 1280., 800.)],
+            false,
+            &[(1512., 982.), (1728., 1117.)],
+        );
+        let stand_in = s.iter().find(|d| d.id == STAND_IN).unwrap();
+        assert_eq!(stand_in.role, Role::User);
+        assert_eq!(stand_in.rect, Rect::new(0., 0., 1728., 1117.));
+    }
+
+    #[test]
+    fn no_stand_in_beside_a_user_display_asleep_or_without_a_size() {
+        let mut desk = desk();
+        desk.push(ours(19, 1, 1280., 800.));
+        assert_eq!(with_stand_in(&desk, false, &[MAIN]), desk);
+        // The user's displays sleep: online, not active. No spot can be
+        // verified out of their way (#286).
+        let alone = [ours(19, 1, 1280., 800.)];
+        assert_eq!(with_stand_in(&alone, true, &[MAIN]), alone);
+        assert_eq!(with_stand_in(&alone, false, &[]), alone);
     }
 
     #[test]

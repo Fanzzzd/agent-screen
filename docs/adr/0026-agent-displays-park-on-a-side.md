@@ -12,6 +12,8 @@ No placement grows neither side: a display touching a user display only at a cor
 
 `outer_edge_is_users(screens, side)` is the invariant: the edge of the bounding box opposite `side` belongs to a user display. The model tests check it for every plan on both sides. Fixed displays are left out of it: another instance parks by its own setting, and AeroSpace places its closet.
 
+With no user display online at all, as with the lid closed and no external screen, there is no corner to park off, and every new display was released unparked (#363). Parking then adds a stand-in user display at 0,0, where macOS puts the main display when it returns, as large as the last main display seen and the closet that holds its place (`arrangement::with_stand_in`). Agent Displays park off it by the rules above, so their spots stay safe once the main display comes back and nothing moves then. While the user's displays are online but asleep there is no stand-in: they keep their places, and no spot can be verified out of their way (#286).
+
 ## The setting
 
 Settings > Agent Displays > Side of Your Screens, Left or Right, default Right. Each instance keeps it in `park-side-<instance>.json`, so the e2e instance never moves the developer's displays. The file stores a name (`left`, `right`); a name this version doesn't know reads as Right, which leaves room for a later `auto` that reads Universal Control's own configuration.

@@ -1780,9 +1780,48 @@ fn parking_refused() -> bool {
         && std::env::var("AGENTSCREEN_INSTANCE").as_deref() == Ok("e2e")
 }
 
+/// The size of the last main display `screens` saw, the user's display at
+/// 0,0. What a stand-in for it is as large as while none is online.
+static LAST_MAIN: std::sync::Mutex<Option<(f64, f64)>> = std::sync::Mutex::new(None);
+
 /// The displays `online`, as the arrangement sees them, with the user's at
-/// the origins in `restore` where it has one.
+/// the origins in `restore` where it has one. With no user display online
+/// at all, as with the lid closed, a stand-in for the main display
+/// (`arrangement::with_stand_in`, #363).
 fn screens(
+    online: &[u32],
+    virtual_ids: &[u32],
+    restore: &[(u32, (f64, f64))],
+) -> Vec<arrangement::Screen> {
+    let screens = listed(online, virtual_ids, restore);
+    let mut last_main = LAST_MAIN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(main) = screens
+        .iter()
+        .find(|s| s.role == arrangement::Role::User && (s.rect.x, s.rect.y) == (0., 0.))
+    {
+        *last_main = Some((main.rect.width, main.rect.height));
+        return screens;
+    }
+    if screens.iter().any(|s| s.role == arrangement::Role::User) {
+        return screens;
+    }
+    // The closet takes the main display's place while it is gone.
+    let all = cg::online();
+    let users_online = all
+        .iter()
+        .any(|&d| !cg::is_closet(d) && !cg::is_agent_screen(d));
+    let sizes: Vec<(f64, f64)> = all
+        .iter()
+        .filter(|&&d| cg::is_closet(d))
+        .map(|&d| cg::display_bounds(d))
+        .map(|b| (b.width, b.height))
+        .chain(*last_main)
+        .collect();
+    arrangement::with_stand_in(&screens, users_online, &sizes)
+}
+
+/// `screens` without the stand-in.
+fn listed(
     online: &[u32],
     virtual_ids: &[u32],
     restore: &[(u32, (f64, f64))],
