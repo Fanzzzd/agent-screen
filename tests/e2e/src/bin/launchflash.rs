@@ -23,7 +23,7 @@ use std::process::ExitCode;
 
 use agent_screen_tests::{
     McpClient, allow_on_your_screen, check, env_count, field_app, instance, json, kill_ours,
-    now_ms, our_binary, pid_of, run, sleep_ms, start_test_app, stop_test_app,
+    now_ms, our_binary, pid_of, run, skip, sleep_ms, start_test_app, stop_test_app,
     system_alert_in_front, watch_flash,
 };
 use anyhow::{Context, Result};
@@ -48,6 +48,20 @@ fn main() -> ExitCode {
 }
 
 fn test(app: &str) -> Result<()> {
+    // Before any display: a run that can't check the modes Agent Screen
+    // controls is a skip, not a pass.
+    let chosen = std::env::var("MODES").unwrap_or_default();
+    let picks = |mode: &str| chosen.is_empty() || chosen.split(',').any(|m| m == mode);
+    if MODES
+        .iter()
+        .any(|&(mode, measured)| !measured && picks(mode))
+        && system_alert_in_front()
+    {
+        skip(
+            "a macOS prompt is the front app, and macOS may give a starting app the front then, \
+             which shows its window whatever Agent Screen does",
+        );
+    }
     let session = format!("launchflash-{}", now_ms());
     let client = McpClient::start(&[("CLAUDE_CODE_SESSION_ID", &session)])?;
     let id = client
@@ -55,18 +69,9 @@ fn test(app: &str) -> Result<()> {
         .display_id()
         .context("display id")?;
     let launches = env_count("LAUNCHES", 10.0) as usize;
-    let chosen = std::env::var("MODES").unwrap_or_default();
-    let alert = system_alert_in_front();
     let result = (|| -> Result<()> {
         for (mode, measured) in MODES {
             if !chosen.is_empty() && !chosen.split(',').any(|m| m == mode) {
-                continue;
-            }
-            if alert && !measured {
-                println!(
-                    "skip {mode}: a macOS prompt is the front app, and macOS may give a starting \
-                     app the front then, which shows its window whatever Agent Screen does"
-                );
                 continue;
             }
             if measured {
@@ -91,10 +96,15 @@ fn test(app: &str) -> Result<()> {
                         }),
                     )
                 })?;
-                if reply.get("window").is_null() {
-                    println!("  {mode}: launch_app gave no window: {reply:?}");
+                // A launch that failed or showed no window would pass vacuously.
+                if reply.is_error || reply.window().is_none() {
+                    anyhow::bail!("{mode}: launch_app gave no window: {reply:?}");
                 }
-                times.push(seen.ms);
+                times.push(if seen.windows > 0 {
+                    seen.ms.max(1)
+                } else {
+                    seen.ms
+                });
                 kill_ours(our_binary("Field"));
                 for _ in 0..50 {
                     if pid_of(&our_binary("Field").to_string_lossy()).is_none() {
