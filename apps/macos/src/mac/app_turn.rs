@@ -118,17 +118,22 @@ pub fn hold_while(
     }
 }
 
-/// Wait while a loan holds `pid`, up to `WAIT_MS`. False when it still does.
+/// Wait while a loan holds `pid`, up to `WAIT_MS`. False when it still
+/// does; on a display's input thread the job's [`job_done`] then says so.
 fn wait_out_loan(pid: i32) -> bool {
     let start = Instant::now();
     let mut held = turns();
     loop {
-        if held.holder(pid).is_none_or(|t| t.what != What::Loan) {
+        let Some(holder) = held.holder(pid).filter(|t| t.what == What::Loan) else {
             return true;
-        }
+        };
         let left = Duration::from_millis(WAIT_MS).saturating_sub(start.elapsed());
         if left.is_zero() {
             log::info!("app turn: a loan still holds pid {pid}; nothing sent");
+            let secs = now_ms().saturating_sub(holder.since_ms) / 1000;
+            if HERE.with(|here| here.borrow().display.is_some()) {
+                note(Busy::Turn { pid, holder, secs });
+            }
             return false;
         }
         held = FREED
@@ -139,8 +144,12 @@ fn wait_out_loan(pid: i32) -> bool {
 }
 
 /// Before input to `pid` that moves no key focus, as a hover: wait out a
-/// loan only, from any thread.
+/// loan only, from any thread. A process refused once in a job is refused
+/// again at once.
 pub fn pass(pid: i32) -> bool {
+    if HERE.with(|here| here.borrow().busy.is_some_and(|b| b.pid() == pid)) {
+        return false;
+    }
     wait_out_loan(pid)
 }
 

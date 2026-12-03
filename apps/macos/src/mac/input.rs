@@ -1464,7 +1464,7 @@ impl Forwarder {
     /// The app keys on the display would go to, without focusing or
     /// sending anything.
     pub async fn keys_app(&self, within: Rect) -> Option<i32> {
-        self.run(move |w| w.pick_for_keys(within).map(|h| h.host.pid))
+        self.run(move |w| w.peek_for_keys(within).map(|h| h.host.pid))
             .await
             .flatten()
     }
@@ -2601,35 +2601,26 @@ impl Worker {
 
     /// The window on the display keys go to: the one last focused, or a
     /// window its app opened on the display since, as a shortcut such as
-    /// cmd+n does, or else the topmost.
+    /// cmd+n does, or else the topmost. Records the display's windows, so
+    /// the next call sees no window opened since this one.
     fn pick_for_keys(&mut self, within: Rect) -> Option<Hit> {
         let list = hits();
         // A panel shown again reuses its window, and needs waking again.
         self.pressed_panels
             .retain(|&id| list.iter().any(|h| h.target.window_id == id));
-        let on: Vec<_> = list
+        let picked = choose_for_keys(&list, within, self.focused, &self.known);
+        self.known = list
             .iter()
-            .filter(|h| within.contains(h.bounds.mid()))
-            .collect();
-        let cached = focused_hit(&list, self.focused).filter(|h| within.intersects(&h.bounds));
-        // Documents only: a suggestions popup or panel is no new window.
-        let opened = cached.and_then(|c| {
-            on.iter()
-                .find(|h| {
-                    h.layer == 0
-                        && h.host.pid == c.host.pid
-                        && !self.known.contains(&h.host.window_id)
-                })
-                .map(|h| **h)
-        });
-        self.known = on
-            .iter()
-            .filter(|h| h.layer == 0)
+            .filter(|h| h.layer == 0 && within.contains(h.bounds.mid()))
             .map(|h| h.host.window_id)
             .collect();
-        opened
-            .or(cached)
-            .or_else(|| on.iter().find(|h| h.layer == 0).or(on.first()).map(|h| **h))
+        picked
+    }
+
+    /// What `pick_for_keys` would pick, recording nothing: a later pick
+    /// still sees a window opened since the last one.
+    fn peek_for_keys(&self, within: Rect) -> Option<Hit> {
+        choose_for_keys(&hits(), within, self.focused, &self.known)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2735,6 +2726,33 @@ impl Worker {
 /// The hit of the window keys last went to, as it takes keys: a popover
 /// whose arrow was clicked is the app's window, not the view that draws
 /// its content (#306). A file panel takes them by its app's window.
+/// The window on `within` keys go to: the app's window opened since
+/// `known` was recorded, as cmd+n opens one, else the focused window, else
+/// the topmost.
+fn choose_for_keys(
+    list: &[Hit],
+    within: Rect,
+    focused: Option<WindowTarget>,
+    known: &[u32],
+) -> Option<Hit> {
+    let on: Vec<_> = list
+        .iter()
+        .filter(|h| within.contains(h.bounds.mid()))
+        .collect();
+    let cached = focused_hit(list, focused).filter(|h| within.intersects(&h.bounds));
+    // Documents only: a suggestions popup or panel is no new window.
+    let opened = cached.and_then(|c| {
+        on.iter()
+            .find(|h| {
+                h.layer == 0 && h.host.pid == c.host.pid && !known.contains(&h.host.window_id)
+            })
+            .map(|h| **h)
+    });
+    opened
+        .or(cached)
+        .or_else(|| on.iter().find(|h| h.layer == 0).or(on.first()).map(|h| **h))
+}
+
 fn focused_hit(hits: &[Hit], focused: Option<WindowTarget>) -> Option<Hit> {
     let focused = focused?;
     let hit = hits
@@ -4654,5 +4672,44 @@ mod popup_tests {
             click_check_in(&[own, foreign], 8, pt, &owners),
             Ok(Some((own.target, own.bounds)))
         );
+    }
+}
+
+#[cfg(test)]
+mod keys_pick_tests {
+    use super::*;
+
+    const DISPLAY: Rect = Rect::new(0.0, 0.0, 1000.0, 800.0);
+
+    fn doc(pid: i32, window_id: u32) -> Hit {
+        let target = WindowTarget { pid, window_id };
+        Hit {
+            target,
+            host: target,
+            bounds: Rect::new(100.0, 100.0, 400.0, 300.0),
+            layer: 0,
+            content: None,
+        }
+    }
+
+    #[test]
+    fn a_window_opened_since_the_last_pick_takes_the_keys() {
+        let old = doc(10, 1);
+        let new = doc(10, 2);
+        // cmd+n put the new window in front of the focused one.
+        let list = [new, old];
+        let picked = choose_for_keys(&list, DISPLAY, Some(old.target), &[1]);
+        assert_eq!(picked.map(|h| h.target), Some(new.target));
+        // Once recorded, the focused window keeps the keys.
+        let picked = choose_for_keys(&list, DISPLAY, Some(old.target), &[1, 2]);
+        assert_eq!(picked.map(|h| h.target), Some(old.target));
+    }
+
+    #[test]
+    fn another_apps_new_window_does_not_take_the_keys() {
+        let old = doc(10, 1);
+        let other = doc(20, 3);
+        let picked = choose_for_keys(&[other, old], DISPLAY, Some(old.target), &[1]);
+        assert_eq!(picked.map(|h| h.target), Some(old.target));
     }
 }

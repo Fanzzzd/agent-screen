@@ -6,7 +6,7 @@
 
 use crate::input_queue::{Click, Direct, DirectAction, Drag, MenuItem, Plan};
 use crate::mac::real_input::{self, Outcome};
-use crate::mac::{app_turn, ax, cg, input, screenshot, windows};
+use crate::mac::{app_turn, armed_hold, ax, cg, input, screenshot, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
 use agent_screen_model::direct_input::{
@@ -205,8 +205,9 @@ fn containment_ok(
 /// The App Turns a loan needs before it runs (ADR 0030): its window's
 /// process, and a drag's drop window's process too. Taken before the
 /// user's mouse is detached in YOLO, so a busy app never holds the mouse.
-/// The wait ends at once when the user touches their mouse or keyboard,
-/// or the grant ends, and lasts `WAIT_MS` in all for both processes.
+/// The wait ends at once when the user touches their mouse or keyboard
+/// (in YOLO, when the armed hold holds their press), or the grant ends,
+/// and lasts `WAIT_MS` in all for both processes.
 pub fn take_turns(
     display: DisplayId,
     plan: &Plan,
@@ -223,7 +224,10 @@ pub fn take_turns(
         Plan::Direct(_) => return Ok(Vec::new()),
     };
     let since = std::time::Instant::now();
-    let go = || ok.load(Ordering::SeqCst) && !real_input::touched();
+    // YOLO's armed hold is on for the whole grant: its held press is no
+    // touch, and a loan must not start behind one.
+    let _wait = armed_hold::turn_wait();
+    let go = || ok.load(Ordering::SeqCst) && !real_input::touched() && !armed_hold::holding();
     let take = |pid: i32, busy: &'static str| {
         app_turn::hold_while(pid, display, What::Loan, since, go).map_err(|stop| match stop {
             app_turn::Stop::Busy(_) => Outcome::Refused(busy),

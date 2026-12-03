@@ -7245,6 +7245,11 @@ impl super::values::ValueAccess for AxValues<'_> {
                     .unwrap_or_else(|| ControlError::failed("nothing was typed; retry")),
             ),
             PopupTyped::Refused => {
+                // Busy first: `take_refused` runs a forwarder job, which
+                // clears it.
+                if let Some(busy) = app_busy(self.core, &self.forwarder, self.cx).await {
+                    return Typed::NotSent(busy);
+                }
                 let app = self
                     .forwarder
                     .take_refused()
@@ -10273,10 +10278,10 @@ async fn through_input_method(
     let bounds = cg::display_bounds(id);
     keys_allowed(core, &forwarder, bounds, cx).await?;
     let Some(target) = forwarder.keys_target(bounds).await else {
+        // Busy first: every forwarder job, `keys_done` too, clears it.
+        let busy = app_busy(core, &forwarder, cx).await;
         forwarder.keys_done().await;
-        return Err(app_busy(core, &forwarder, cx)
-            .await
-            .unwrap_or_else(no_keyboard_target));
+        return Err(busy.unwrap_or_else(no_keyboard_target));
     };
     // The target first: a Protected App keeps Ask's rules, ADR 0008's 2 s
     // of quiet included, in every mode (ADR 0025).
@@ -10305,10 +10310,11 @@ async fn through_input_method(
             return Err(refused);
         }
         if forwarder.keys_target(bounds).await != Some(target) {
+            let busy = app_busy(core, &forwarder, cx).await;
             forwarder.keys_done().await;
-            return Err(ControlError::failed(
+            return Err(busy.unwrap_or_else(|| ControlError::failed(
                 "the window that would take the keys changed while they waited for the user's hands to rest, so nothing was typed. Take a screenshot and try again",
-            ));
+            )));
         }
     }
     // The app's turn from here to the last key (ADR 0030), taken after
