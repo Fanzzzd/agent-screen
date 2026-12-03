@@ -1088,7 +1088,6 @@ fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncApp) -> Value
                 "ended": items.ended,
                 "userDisplays": items.user_displays,
                 "unrestricted": items.unrestricted,
-                "unrestrictedEnded": items.unrestricted_ended,
             });
             (menu, shell.saved_front())
         });

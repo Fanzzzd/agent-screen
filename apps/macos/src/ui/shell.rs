@@ -1324,7 +1324,6 @@ impl Shell {
             core.autonomy.setting.yolo_ended,
             core.autonomy.setting.user_displays,
             core.autonomy.setting.unrestricted,
-            core.autonomy.setting.unrestricted_ended,
         );
         let push_setup = self.setup.is_some() && self.autonomy_seen != Some(seen);
         self.autonomy_seen = Some(seen);
@@ -5792,9 +5791,6 @@ impl Shell {
         if items.unrestricted {
             native::set_checked(&free);
         }
-        if let Some(line) = &items.unrestricted_ended {
-            sub.disabled(line);
-        }
         menu.submenu(&items.title, sub);
         menu.separator();
     }
@@ -5833,13 +5829,6 @@ impl Shell {
                 .map(String::from),
             user_displays: autonomy.setting.user_displays,
             unrestricted: autonomy.setting.unrestricted,
-            unrestricted_ended: autonomy
-                .setting
-                .unrestricted_ended
-                .filter(|_| !autonomy.setting.unrestricted)
-                .map(super::setup::unrestricted_ended_line)
-                .filter(|line| !line.is_empty())
-                .map(String::from),
         }
     }
 
@@ -6721,7 +6710,6 @@ impl Shell {
                 a.setting.yolo_ended,
                 a.setting.user_displays,
                 a.setting.unrestricted,
-                a.setting.unrestricted_ended,
             )
         };
         let yolo_confirm = self.yolo_confirm;
@@ -6734,7 +6722,6 @@ impl Shell {
                     setup.yolo_ended,
                     setup.user_displays,
                     setup.unrestricted,
-                    setup.unrestricted_ended,
                 ) = autonomy;
                 setup.yolo_confirm = yolo_confirm;
                 setup.unrestricted_confirm = unrestricted_confirm;
@@ -8632,7 +8619,6 @@ type AutonomySeen = (
     Option<agent_screen_model::autonomy::YoloEnd>,
     bool,
     bool,
-    Option<agent_screen_model::autonomy::YoloEnd>,
 );
 
 /// The menu's Autonomy items (ADR 0025).
@@ -8649,6 +8635,4 @@ pub struct AutonomyItems {
     pub user_displays: bool,
     /// Whether Agent Screen's app/prompt blocks are off (ADR 0032).
     pub unrestricted: bool,
-    /// Why No restrictions last turned itself off, while it is off.
-    pub unrestricted_ended: Option<String>,
 }

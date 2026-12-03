@@ -22,16 +22,16 @@ A **User Display** is an Agent Session's handle to one of the user's active phys
 
 ## Unrestricted option
 
-**No restrictions** (不拦截任何弹窗与 app) is a separate opt-in toggle under Autonomy in Settings and the menu bar, off by default. It behaves as YOLO does: the menu item and Settings' button open a confirmation in Settings that names what it lifts, and only its Turn On turns it on; it turns itself off when the Mac locks or sleeps, the user switches out, or Agent Screen restarts, and Settings and the menu say why (`unrestrictedEnded`). It is never stored on: while it is on, the autonomy file says it ended on a restart, which a clean end overwrites. A file from a build that stored `"unrestricted": true` loads it off. Stop (⌃⌥⌘.) leaves it as it is: Ask stops input on its own.
+**No restrictions** (不拦截任何弹窗与 app) is a separate opt-in toggle under Autonomy in Settings and the menu bar, off by default. The menu item and Settings' button open a confirmation in Settings that warns it is dangerous and names what it lifts, and only its Turn On turns it on. Once on it stays on until the user turns it off: it is saved in the instance's autonomy file as `"unrestricted": true`, and a lock, sleep, a user switch, a restart or Stop (⌃⌥⌘.) leaves it on. Stop switches to Ask, and Ask stops input on its own. A damaged or incomplete file loads it off, as it does Allow agents on your screens. Unlike YOLO it does not end by itself: the user chose to lift these blocks for their own screens, and turning it off again on every lock would make them confirm the warning several times a day.
 
 When enabled, Agent Screen disables its own blocks on:
 
 - Protected Apps (`autonomy::protected_pid` / `protected`),
 - System Prompts (`Busy::SystemPrompt`),
-- Secure Input (`Busy::SecureInput` and `ime::secure_input()`) and password fields on a User Display,
+- Secure Input (`Busy::SecureInput` and `ime::secure_input()`) and password fields (`AXSecureTextField`) on a User Display,
 - Kept Windows (`autonomy::decide`).
 
-It still respects `Ask` mode (approval is still required unless Auto or YOLO is chosen) and `Busy::Locked` (a locked screen never accepts autonomous input).
+While it is on, nothing on the user's screens needs an Allow beyond what the Autonomy Mode asks, in any mode. It still respects `Ask` mode (approval is still required unless Auto or YOLO is chosen), `Busy::Locked` (a locked screen never accepts autonomous input), the Stop chord and the Red Glow.
 
 macOS itself enforces TCC and WindowServer restrictions on certain privileged prompts (such as Screen Recording, Accessibility, FileVault or Gatekeeper dialogs). Disabling Agent Screen's own blocks removes software-level refusals inside Agent Screen, but macOS can still ignore synthetic HID events on protected system sheets.
 
@@ -46,5 +46,5 @@ macOS itself enforces TCC and WindowServer restrictions on certain privileged pr
 - Agents can view and operate both the main screen and external monitors once the user enables "Allow agents on your screens".
 - Approval cards for a User Display omit the live display thumbnail so the card on the user's screen does not capture itself recursively.
 - Turning off "Allow agents on your screens" detaches active User Displays immediately without disturbing user windows.
-- Enabling "No restrictions" removes Agent Screen's own safety blocks on Protected Apps, System Prompts, Secure Input, password fields and Kept Windows until the Mac locks, sleeps or switches users, or Agent Screen restarts; users bear responsibility for what agents click or type while it is on.
+- Enabling "No restrictions" removes Agent Screen's own safety blocks on Protected Apps, System Prompts, Secure Input, password fields and Kept Windows until the user turns it off, across locks, sleep, user switches and restarts; users bear responsibility for what agents click or type while it is on.
 - On a User Display, a click on a macOS prompt or in a Protected App waits for the user's Allow on its card in every mode. An Allow given for an earlier action doesn't cover it.

@@ -377,7 +377,8 @@ impl Autonomy {
     }
 
     /// The user toggled unrestricted mode (no blocks on Protected Apps,
-    /// System Prompts, Secure Input or Kept Windows).
+    /// System Prompts, password fields, Secure Input or Kept Windows).
+    /// Saved; only the user turns it off (ADR 0032).
     pub fn set_unrestricted(&mut self, on: bool, source: Source) -> bool {
         if self.setting.unrestricted == on {
             return false;
@@ -391,21 +392,6 @@ impl Autonomy {
             if on { "on" } else { "off" },
             source.as_str()
         );
-        log::info!("{line}");
-        crate::lifecycle::line(&line);
-        true
-    }
-
-    /// No restrictions ended by itself: the Mac locked or slept, or the
-    /// user switched out. True when it was on.
-    pub fn end_unrestricted(&mut self, why: YoloEnd) -> bool {
-        if !self.setting.end_unrestricted(why) {
-            return false;
-        }
-        self.since = Instant::now();
-        save(&self.setting);
-        self.publish();
-        let line = format!("autonomy: unrestricted ended ({})", why.as_str());
         log::info!("{line}");
         crate::lifecycle::line(&line);
         true
@@ -454,7 +440,6 @@ impl Autonomy {
             "yoloEnded": self.setting.yolo_ended.map(YoloEnd::as_str),
             "allowUserDisplays": self.setting.user_displays,
             "unrestricted": self.setting.unrestricted,
-            "unrestrictedEnded": self.setting.unrestricted_ended.map(YoloEnd::as_str),
             "sinceS": self.since.elapsed().as_secs(),
         })
     }

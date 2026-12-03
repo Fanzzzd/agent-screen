@@ -5,9 +5,9 @@
 //! - On the User Display, window tools (`placeWindow`, `setDisposition`,
 //!   `recordStart`) are refused.
 //! - No restrictions turns on only after its confirmation; Cancel leaves it
-//!   off. The e2e file never stores it on, and says it ended on a restart.
-//!   `autonomy-lock` turns it off with the line saying why, and so does a
-//!   restart of the app.
+//!   off. Once on it is saved in the e2e file and stays on through
+//!   `autonomy-lock`, Stop and a restart of the app. Only its own switch
+//!   turns it off.
 //! - Turning "Allow agents on your screens" off detaches the screen.
 //!
 //! Settings shows on the user's screen. No virtual display, no input.
@@ -157,22 +157,32 @@ fn test() -> Result<()> {
     );
     let file = stored();
     check(
-        "the file never stores it on, and says a restart would end it",
-        file.get("unrestricted").is_none() && file["unrestrictedEnded"] == "restarted",
+        "the file stores it on",
+        file["unrestricted"] == true && file.get("unrestrictedEnded").is_none(),
         file.to_string(),
     );
 
-    // A lock turns it off and says why.
+    // A lock leaves it on.
     show(&control, "autonomy-lock")?;
     let s = state(&control)?;
     check(
-        "a lock turns No restrictions off",
-        s["unrestricted"] == false && s["unrestrictedEnded"] == "locked",
+        "a lock leaves No restrictions on",
+        s["unrestricted"] == true && s.get("unrestrictedEnded").is_none(),
+        s.to_string(),
+    );
+
+    // Stop switches to Ask and leaves it on.
+    show(&control, "autonomy-auto")?;
+    show(&control, "autonomy-stop")?;
+    let s = state(&control)?;
+    check(
+        "Stop switches to Ask and leaves No restrictions on",
+        s["mode"] == "ask" && s["unrestricted"] == true,
         s.to_string(),
     );
     check(
-        "the menu says why it ended",
-        s["menu"]["unrestrictedEnded"] == "No restrictions turned off when your Mac locked.",
+        "the menu shows it on with no line about it ending",
+        s["menu"]["unrestricted"] == true && s["menu"].get("unrestrictedEnded").is_none(),
         s["menu"].to_string(),
     );
 
@@ -186,19 +196,28 @@ fn test() -> Result<()> {
     );
     drop(control);
 
-    // A restart turns it off too.
-    let control = Control::connect()?;
-    show(&control, "autonomy-unrestricted-on")?;
-    show(&control, "autonomy-unrestricted-confirm")?;
-    drop(control);
+    // A restart keeps it on.
     stop_test_app();
     start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
     let control = Control::connect()?;
     let s = state(&control)?;
     check(
-        "a restart turns No restrictions off and says so",
-        s["unrestricted"] == false && s["unrestrictedEnded"] == "restarted",
+        "a restart keeps No restrictions on",
+        s["unrestricted"] == true,
         s.to_string(),
+    );
+
+    // Only its switch turns it off, at once and saved.
+    let r = show(&control, "autonomy-unrestricted-off")?;
+    check(
+        "its switch turns it off at once",
+        r["unrestricted"] == false && r["unrestrictedConfirming"] == false,
+        r.to_string(),
+    );
+    check(
+        "the file stores it off",
+        stored()["unrestricted"] == false,
+        stored().to_string(),
     );
     Ok(())
 }
