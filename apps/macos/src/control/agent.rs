@@ -2440,7 +2440,13 @@ async fn place_window_action(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
         // Any other window is the user's until they hand it over.
         // The user's windows that match, front to back, with their
         // apps' bundle ids, which Window Access goes by.
-        let spares = core.read_with(cx, |c, _| c.spare_ids());
+        // A window stuck on a spare is the user's, and so is one waiting on
+        // the Transit Display (ADR 0031).
+        let spares = core.read_with(cx, |c, _| {
+            let mut ids = c.spare_ids();
+            ids.extend(c.displays.transit.display);
+            ids
+        });
         let mut candidates: Vec<(windows::Window, Option<String>)> = off(cx, {
             let matcher = matcher.clone();
             move || {
@@ -3252,58 +3258,10 @@ async fn create_display(
     // reconfiguration every app handles, so agents get only so many.
     // A spare of another size takes this one: a mode change, where a new
     // display would add one more for every later display change to cost.
-    let (spare_ids, scope) = core.read_with(cx, |c, _| (c.spare_ids(), c.park_scope()));
-    let spare_snap = off(cx, move || Core::probe_spares(&spare_ids, &scope)).await;
-    let spare = match core.update(cx, |c, _| c.take_spare_with((width, height), &spare_snap)) {
-        Some((handle, name, resize)) => {
-            let others = core.read_with(cx, |c, _| c.virtual_ids());
-            crate::mac::display::reuse_parked(handle, width as u32, height as u32, resize, others)
-                .await
-                .map(|handle| (handle, name))
-        }
-        None => None,
-    };
-    let (made, name) = match spare {
-        Some((handle, name)) => (Some(handle), name),
-        None => {
-            // A new display landed on the user's screen, or parking kept
-            // failing: another try would change the user's screen again.
-            if let Some(why) = crate::mac::display::creation_refusal() {
-                return Err(ControlError::failed(why));
-            }
-            if let Err(why) = core.update(cx, |c, _| c.budget_allows()) {
-                return Err(ControlError::failed(why));
-            }
-            if let Err(wait) = core.update(cx, |c, _| c.may_make()) {
-                return Err(ControlError::failed(format!(
-                    "Agent Screen made many displays in the last minutes, and each one makes every app on this Mac reconfigure its screens. Keep using the display you have, or call create_display again in {} s.",
-                    wait.as_secs().max(1)
-                )));
-            }
-            core.update(cx, |c, _| c.count_made());
-            // macOS takes 300 to 500 ms to make the display: off the main
-            // thread, so Peek and the Viewer keep drawing meanwhile.
-            let (serial, name) = core.update(cx, |c, _| c.next_name((width as u32, height as u32)));
-            let others = core.read_with(cx, |c, _| c.virtual_ids());
-            let made = cx
-                .background_executor()
-                .spawn(crate::mac::display::create_parked(
-                    name.clone(),
-                    width as u32,
-                    height as u32,
-                    serial,
-                    others,
-                ))
-                .await;
-            let made = match made {
-                Ok(made) => Some(made),
-                // A display landed on the user's screen, or would: the
-                // agent hears not to retry.
-                Err(Some(why)) => return Err(ControlError::failed(why)),
-                Err(None) => None,
-            };
-            (made, name)
-        }
+    let (made, name) = match crate::core::make_display(core, (width, height), cx).await {
+        Ok(Some((handle, name))) => (Some(handle), name),
+        Ok(None) => (None, String::new()),
+        Err(why) => return Err(ControlError::failed(why)),
     };
     // The session may have closed, got a display from a parallel call, or
     // reached its cap from one, while macOS made this one: then this one
@@ -4160,13 +4118,14 @@ async fn subjects(
     candidates: &[(windows::Window, Option<String>)],
     cx: &mut AsyncApp,
 ) -> Vec<autonomy::Subject> {
-    let marks: Vec<(bool, bool)> = core.read_with(cx, |c, _| {
+    let marks: Vec<(bool, bool, Option<bool>)> = core.read_with(cx, |c, _| {
         candidates
             .iter()
             .map(|(w, bundle)| {
                 (
                     c.autonomy.kept.contains(w.target.window_id),
                     c.autonomy.protected(bundle.as_deref()),
+                    transit_in_use(c, w.target.window_id),
                 )
             })
             .collect()
@@ -4186,13 +4145,25 @@ async fn subjects(
     marks
         .into_iter()
         .zip(used)
-        .map(|((kept, protected), (in_use, pressed))| autonomy::Subject {
-            protected,
-            kept,
-            in_use,
-            pressed,
-        })
+        .map(
+            |((kept, protected, transit), (in_use, pressed))| autonomy::Subject {
+                protected,
+                kept,
+                in_use: transit.unwrap_or(in_use),
+                pressed,
+            },
+        )
         .collect()
+}
+
+/// For a window on the Transit Display, whether it is In Use: only for a
+/// while after the user's input there in the Viewer, since nothing else
+/// reaches it (ADR 0031). None for any other window.
+fn transit_in_use(c: &Core, window: u32) -> Option<bool> {
+    let transit = &c.displays.transit;
+    transit
+        .holds(window)
+        .then(|| transit.in_use(window, c.elapsed_ms()))
 }
 
 /// The mode decides a Window Request for the user's windows: take the
@@ -4440,10 +4411,18 @@ async fn where_now(
     target: WindowTarget,
     cx: &mut AsyncApp,
 ) -> Now {
+    // A window on the Transit Display is the user's, as one stuck on a
+    // spare is (ADR 0031), as `place_window_action` reads it.
     let (known, spares): (Vec<DisplayId>, Vec<DisplayId>) = core.read_with(cx, |c, _| {
+        let transit = c.displays.transit.display;
         (
-            c.displays.list.iter().map(|d| d.id).collect(),
-            c.spare_ids(),
+            c.displays
+                .list
+                .iter()
+                .map(|d| d.id)
+                .filter(|&d| Some(d) != transit)
+                .collect(),
+            c.spare_ids().into_iter().chain(transit).collect(),
         )
     });
     let window = target.window_id;
@@ -4935,7 +4914,9 @@ async fn hand_over(
     // using the window meanwhile.
     if let Authority::Mode(_) = authority {
         let w = target.window_id;
-        let kept = core.read_with(cx, |c, _| c.autonomy.kept.contains(w));
+        let (kept, transit) = core.read_with(cx, |c, _| {
+            (c.autonomy.kept.contains(w), transit_in_use(c, w))
+        });
         let (in_use, pressed, hands) = off(cx, move || {
             (
                 crate::mac::activity::in_use(w),
@@ -4946,7 +4927,7 @@ async fn hand_over(
         .await;
         let subject = autonomy::Subject {
             kept,
-            in_use,
+            in_use: transit.unwrap_or(in_use),
             pressed,
             ..autonomy::Subject::default()
         };
@@ -5032,6 +5013,8 @@ async fn hand_over(
             c.returning
                 .retain(|(d, k)| !(*d == id && k.pid() == target.pid));
             c.pending_returns.hand_over(id, target.pid);
+            // Taken from the Transit Display: it closes once empty (ADR 0031).
+            c.close_transit_if_empty(cx);
         }
         cx.notify();
         landed
@@ -5559,7 +5542,7 @@ async fn frame_window(
 /// appears (`windows::kept_on`), and an app can put it back on its own
 /// screen: watch it for 1.5 s and move it back each time. Done once it has
 /// stayed 0.5 s since the last move (#47).
-async fn place_and_hold(
+pub(crate) async fn place_and_hold(
     target: WindowTarget,
     id: DisplayId,
     cx: &mut AsyncApp,

@@ -3430,6 +3430,7 @@ pub fn take_front(window: u32) -> bool {
 /// Make `pid` WindowServer's front process with its window `window` key,
 /// as the user's click on that window would: the front hold's hand-back.
 pub fn give_front(pid: i32, window: u32) -> bool {
+    super::catch::note_ours(pid);
     unsafe { SSSetFrontProcess(pid, window) }
 }
 

@@ -220,6 +220,8 @@ pub struct GivenBack {
     pub record: Option<Record>,
     was_returned: bool,
     serial: u64,
+    /// Its place on the Transit Display, when it left that (ADR 0031).
+    transit: Option<crate::transit::InTransit>,
 }
 
 impl GivenBack {
@@ -470,6 +472,7 @@ impl<H> Display<H> {
             record,
             was_returned,
             serial: self.give_back_serial,
+            transit: None,
         }
     }
 
@@ -567,6 +570,8 @@ pub struct Displays<H> {
     /// Every window's Window Turn: its holder's state, the session it goes
     /// back to and the sessions in line for it (ADR 0030).
     pub turns: crate::window_turn::Turns,
+    /// The Transit Display and the user's windows waiting on it (ADR 0031).
+    pub transit: crate::transit::Transit,
 }
 
 impl<H> Default for Displays<H> {
@@ -577,6 +582,7 @@ impl<H> Default for Displays<H> {
             endings: Endings::new(),
             owners_sink: None,
             turns: Default::default(),
+            transit: Default::default(),
         }
     }
 }
@@ -848,8 +854,13 @@ impl<H> Displays<H> {
     }
 
     pub fn give_back_failed_on(&mut self, id: DisplayId, given: GivenBack) -> bool {
+        let transit = given.transit.clone();
         let restored = self.get_mut(id).is_some_and(|d| d.give_back_failed(given));
         if restored {
+            // Still on the Transit Display: it waits there again.
+            if let Some(waiting) = transit.filter(|_| self.transit.display == Some(id)) {
+                self.transit.arrive(id, waiting);
+            }
             self.publish_recorded_owners();
         }
         restored
@@ -940,6 +951,9 @@ impl<H> Displays<H> {
         // No Window Turn outlives its display: a new one with this id
         // inherits nothing (ADR 0030).
         self.turns.display_removed(id);
+        if self.transit.display == Some(id) {
+            self.transit.closed();
+        }
         self.publish_recorded_owners();
         Some(display)
     }
@@ -1352,10 +1366,13 @@ impl<H> Displays<H> {
     /// Access never reaches such a window. The session's own other
     /// displays don't count: moving a window between them is a Placement
     /// (ADR 0016).
+    /// The Transit Display doesn't count: a window there is the user's
+    /// (ADR 0031).
     pub fn owned_elsewhere(&self, id: DisplayId, target: WindowTarget) -> bool {
         self.list
             .iter()
             .filter(|d| d.id != id && !self.same_session(id, d.id))
+            .filter(|d| self.transit.display != Some(d.id))
             .any(|d| d.holds(target))
     }
 
@@ -1428,6 +1445,8 @@ impl<H> Displays<H> {
         home: Option<Home>,
     ) -> Result<Ticket, Refusal> {
         self.may_hand_over(id, target, authority)?;
+        // From the Transit Display: the home it had before (ADR 0031).
+        let home = self.transit.home_of(target.window_id).cloned().or(home);
         let revokes = self.access(id).map_or(0, |a| a.revokes);
         let d = self.get_mut(id).ok_or(Refusal::Ended)?;
         let before = d.records.get(&target.window_id).cloned();
@@ -1524,6 +1543,16 @@ impl<H> Displays<H> {
         if let Some(window) = gave.filter(|_| ticket.authority == Authority::User) {
             self.user_gave(id, window);
         }
+        // Off the Transit Display for good (ADR 0031).
+        let window = ticket.target.window_id;
+        if self.transit.leave(window).is_some()
+            && let Some(t) = self.transit.display
+            && t != id
+            && let Some(d) = self.get_mut(t)
+        {
+            d.forget(window);
+            self.publish_recorded_owners();
+        }
         true
     }
 
@@ -1597,10 +1626,13 @@ impl<H> Displays<H> {
                 }
             }
         }
-        let out = self.get_mut(id)?.give_back(target);
+        let mut out = self.get_mut(id)?.give_back(target);
         // The user's again: no session takes a turn at it or gets it back
         // (ADR 0030).
         self.turns.forget(target.window_id);
+        if self.transit.display == Some(id) {
+            out.transit = self.transit.leave(target.window_id);
+        }
         self.publish_recorded_owners();
         Some(out)
     }
@@ -1966,6 +1998,84 @@ mod tests {
         let mut d = Displays::default();
         d.add(7, "Agent Screen 1".into(), DEFAULT_SIZE, owner(1), ());
         d
+    }
+
+    /// ADR 0031: a window on the Transit Display is the user's for
+    /// another session, which gets it with the home it had before, and it
+    /// leaves the Transit Display once it lands.
+    #[test]
+    fn a_session_takes_a_transit_window_with_its_original_home() {
+        use crate::transit::InTransit;
+        let mut d = displays();
+        d.add(9, "Agent Screen 2".into(), DEFAULT_SIZE, None, ());
+        let target = WindowTarget {
+            pid: 40,
+            window_id: 70,
+        };
+        let home = Home {
+            frame: Rect::new(10.0, 20.0, 600.0, 400.0),
+            workspace: Some("3".into()),
+            minimized: false,
+        };
+        d.claim_on(9, target, Origin::HandedOver, Some(home.clone()));
+        d.transit.arrive(
+            9,
+            InTransit {
+                target,
+                home: Some(home.clone()),
+                from_label: "Codex · 订机票".into(),
+                since_ms: 0,
+            },
+        );
+        assert!(!d.owned_elsewhere(7, target));
+        let here = Home {
+            frame: Rect::new(5000.0, 0.0, 600.0, 400.0),
+            workspace: None,
+            minimized: false,
+        };
+        let ticket = d
+            .hand_over(
+                7,
+                target,
+                &Authority::Mode(crate::autonomy::Mode::Auto),
+                Some(here),
+            )
+            .unwrap();
+        assert_eq!(d.get(7).unwrap().records[&70].home, Some(home));
+        assert!(d.commit_hand_over(7, &ticket, None));
+        assert!(!d.transit.holds(70));
+        assert!(!d.get(9).unwrap().records.contains_key(&70));
+        assert!(d.transit.closes());
+    }
+
+    /// ADR 0031: Take Back from the Transit Display leaves it, and a
+    /// window that couldn't leave waits there again.
+    #[test]
+    fn a_failed_take_back_keeps_the_window_in_transit() {
+        use crate::transit::InTransit;
+        let mut d = displays();
+        d.add(9, "Agent Screen 2".into(), DEFAULT_SIZE, None, ());
+        let target = WindowTarget {
+            pid: 40,
+            window_id: 70,
+        };
+        d.claim_on(9, target, Origin::HandedOver, None);
+        d.transit.arrive(
+            9,
+            InTransit {
+                target,
+                home: None,
+                from_label: String::new(),
+                since_ms: 0,
+            },
+        );
+        let given = d.give_back(9, target).unwrap();
+        assert!(!d.transit.holds(70));
+        assert!(d.give_back_failed_on(9, given));
+        assert!(d.transit.holds(70));
+        d.remove(9);
+        assert_eq!(d.transit.display, None);
+        assert_eq!(d.transit.count(), 0);
     }
 
     #[test]

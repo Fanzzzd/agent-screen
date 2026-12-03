@@ -546,6 +546,7 @@ fn write_main(target: WindowTarget) {
 }
 
 fn write_front(pid: i32) {
+    super::catch::note_ours(pid);
     let key = objc2_core_foundation::CFString::from_static_str("AXFrontmost");
     let yes = objc2_core_foundation::CFBoolean::new(true);
     unsafe { super::ax::application(pid).set_attribute_value(&key, yes) };

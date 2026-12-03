@@ -130,6 +130,8 @@ pub enum MenuAction {
     },
     /// Turn agents' bug reports on or off.
     ToggleReports,
+    /// Turn the Transit Display's experimental setting on or off (ADR 0031).
+    ToggleTransit,
     /// Stop and Switch to Ask, in Auto and YOLO (ADR 0025).
     StopAutonomy,
     /// Ask or Auto at once; YOLO opens Settings with its confirmation.

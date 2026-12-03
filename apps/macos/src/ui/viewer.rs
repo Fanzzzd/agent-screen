@@ -195,7 +195,7 @@ impl Render for Viewer {
         };
         let (status, waiting) =
             super::status::with_waits(core, id, Status::of(display, self.count, &theme));
-        let label = display.label();
+        let label = super::peek::label(core, id);
         let agent = display.agent_name().to_string();
         // The Help Request's steps, for the user to follow while in control.
         let steps = if display.takeover {
