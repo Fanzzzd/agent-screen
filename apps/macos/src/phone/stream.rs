@@ -245,14 +245,24 @@ fn lookup_stream_window(info: &PhoneInfo) -> Option<(u32, (f64, f64, f64, f64))>
 }
 
 /// Refit a live window capture to the phone window's current rect for the
-/// Viewer (60 FPS) or Peek (10 FPS). Blocking: off the main thread.
-fn reconfigure_for(info: &PhoneInfo, cap: &Mutex<WindowCapture>, is_viewer: bool) {
+/// Viewer (60 FPS) or Peek (10 FPS). Blocking: off the main thread. `seq`
+/// counts the refits asked for; one overtaken by a later ask (the user
+/// toggling Viewer and Peek quickly) is dropped, so the last ask wins.
+fn reconfigure_for(
+    info: &PhoneInfo,
+    cap: &Mutex<WindowCapture>,
+    is_viewer: bool,
+    seq: &AtomicU64,
+    mine: u64,
+) {
     let Some((_, source_rect)) = lookup_stream_window(info) else {
         return;
     };
     let target_px = target_window_pixels(source_rect, is_viewer);
     let fps = if is_viewer { 60 } else { 10 };
-    if let Ok(mut guard) = cap.lock() {
+    if let Ok(mut guard) = cap.lock()
+        && seq.load(Ordering::SeqCst) == mine
+    {
         let _ = guard.reconfigure(target_px, source_rect, fps);
     }
 }
@@ -301,6 +311,18 @@ struct PhoneEntry {
     transport: Option<ActiveTransport>,
     running: bool,
     generation: u64,
+    /// Live refits asked for ([`reconfigure_for`]).
+    refits: Arc<AtomicU64>,
+}
+
+impl PhoneEntry {
+    /// Refit the window capture for the Viewer or Peek off the main thread.
+    fn refit(&self, cap: Arc<Mutex<WindowCapture>>, is_viewer: bool) {
+        let mine = self.refits.fetch_add(1, Ordering::SeqCst) + 1;
+        let seq = self.refits.clone();
+        let info = self.info.clone();
+        std::thread::spawn(move || reconfigure_for(&info, &cap, is_viewer, &seq, mine));
+    }
 }
 
 pub struct PhoneStreams {
@@ -383,6 +405,7 @@ impl PhoneStreams {
                 transport: None,
                 running: false,
                 generation: 0,
+                refits: Arc::default(),
             })
             .latest
             .clone();
@@ -424,6 +447,7 @@ impl PhoneStreams {
                 transport: None,
                 running: false,
                 generation: 0,
+                refits: Arc::default(),
             });
         let was_viewer = entry.wants.contains_key("viewer");
         entry.info = info;
@@ -452,10 +476,7 @@ impl PhoneStreams {
                 .as_ref()
                 .and_then(|t| t.window_capture.clone())
         {
-            let info = entry.info.clone();
-            cx.background_executor()
-                .spawn(async move { reconfigure_for(&info, &cap, is_viewer) })
-                .detach();
+            entry.refit(cap, is_viewer);
             return;
         }
 
@@ -484,8 +505,7 @@ impl PhoneStreams {
                     .as_ref()
                     .and_then(|t| t.window_capture.clone())
             {
-                let info = entry.info.clone();
-                std::thread::spawn(move || reconfigure_for(&info, &cap, false));
+                entry.refit(cap, false);
             }
         }
     }

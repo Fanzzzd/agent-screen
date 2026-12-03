@@ -1194,9 +1194,132 @@ pub fn android_launch_target(app: &str) -> Result<AndroidLaunch, String> {
     }
 }
 
+/// One `iproxy <port>:<device_port> -u <udid>` tunnel an instance started,
+/// as its ledger lists it so the next launch can stop it if the run ended
+/// without its quit path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunnelRecord {
+    pub pid: i32,
+    pub port: u16,
+    pub device_port: u16,
+    pub udid: String,
+}
+
+impl TunnelRecord {
+    /// The record's ledger line: `<pid> <port> <device_port> <udid>`.
+    pub fn line(&self) -> String {
+        format!(
+            "{} {} {} {}",
+            self.pid, self.port, self.device_port, self.udid
+        )
+    }
+
+    fn parse(line: &str) -> Option<Self> {
+        let mut fields = line.split_whitespace();
+        let record = Self {
+            pid: fields.next()?.parse().ok()?,
+            port: fields.next()?.parse().ok()?,
+            device_port: fields.next()?.parse().ok()?,
+            udid: fields.next()?.to_string(),
+        };
+        fields.next().is_none().then_some(record)
+    }
+}
+
+/// The records in a tunnel ledger. Lines in any other form (an older
+/// pid-only ledger) are skipped: a bare pid is not enough to stop a process.
+pub fn parse_tunnel_ledger(text: &str) -> Vec<TunnelRecord> {
+    text.lines().filter_map(TunnelRecord::parse).collect()
+}
+
+/// Whether `ps -o ppid=,args= -p <pid>` output shows the tunnel `record`
+/// lists, orphaned: parent pid 1, an executable named exactly `iproxy`,
+/// and the arguments the instance started it with. Anything else (another
+/// program, someone's own `iproxy` on a reused pid, a live parent) stays.
+pub fn is_leftover_tunnel(record: &TunnelRecord, ps_out: &str) -> bool {
+    if record.pid <= 1 || record.udid.is_empty() {
+        return false;
+    }
+    let out = ps_out.trim();
+    if out.lines().count() != 1 {
+        return false;
+    }
+    let Some((ppid, args)) = out.split_once(char::is_whitespace) else {
+        return false;
+    };
+    if ppid != "1" {
+        return false;
+    }
+    let tail = format!(" {}:{} -u {}", record.port, record.device_port, record.udid);
+    let Some(exe) = args.trim().strip_suffix(&tail) else {
+        return false;
+    };
+    exe == "iproxy" || exe.ends_with("/iproxy")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn record() -> TunnelRecord {
+        TunnelRecord {
+            pid: 4242,
+            port: 8103,
+            device_port: 8100,
+            udid: "00008130-00125586187A8D3A".into(),
+        }
+    }
+
+    #[test]
+    fn tunnel_ledger_round_trips_and_skips_bare_pids() {
+        let r = record();
+        let text = format!("1234\n{}\ngarbage line here x y\n", r.line());
+        assert_eq!(parse_tunnel_ledger(&text), vec![r]);
+    }
+
+    #[test]
+    fn leftover_tunnel_needs_orphan_iproxy_with_our_arguments() {
+        let r = record();
+        let ours = "    1 /opt/homebrew/bin/iproxy 8103:8100 -u 00008130-00125586187A8D3A";
+        assert!(is_leftover_tunnel(&r, ours));
+        assert!(is_leftover_tunnel(
+            &r,
+            "1 /Users/me/My Tools/iproxy 8103:8100 -u 00008130-00125586187A8D3A\n"
+        ));
+        assert!(is_leftover_tunnel(
+            &r,
+            "1 iproxy 8103:8100 -u 00008130-00125586187A8D3A"
+        ));
+        // A live parent: some run still owns it.
+        assert!(!is_leftover_tunnel(
+            &r,
+            "  812 /opt/homebrew/bin/iproxy 8103:8100 -u 00008130-00125586187A8D3A"
+        ));
+        // Names that merely end in "iproxy".
+        for exe in ["/usr/local/bin/cliproxy", "apiproxy", "/opt/x/iproxyd"] {
+            let out = format!("1 {exe} 8103:8100 -u 00008130-00125586187A8D3A");
+            assert!(!is_leftover_tunnel(&r, &out), "{exe}");
+        }
+        // The user's own iproxy on a reused pid: other port, phone or extra args.
+        for args in [
+            "8108:8100 -u 00008130-00125586187A8D3A",
+            "8103:9100 -u 00008130-00125586187A8D3A",
+            "8103:8100 -u 00008030-AAAAAAAAAAAAAAAA",
+            "8103:8100 -u 00008130-00125586187A8D3A --debug",
+            "8103:8100 -u 00008130-00125586187A8D3A -n",
+        ] {
+            let out = format!("1 /opt/homebrew/bin/iproxy {args}");
+            assert!(!is_leftover_tunnel(&r, &out), "{args}");
+        }
+        // No process, or ps output that is not one line.
+        assert!(!is_leftover_tunnel(&r, ""));
+        assert!(!is_leftover_tunnel(&r, &format!("{ours}\n{ours}")));
+        // Never pid 0 or 1.
+        for pid in [0, 1, -1] {
+            let r = TunnelRecord { pid, ..record() };
+            assert!(!is_leftover_tunnel(&r, ours), "{pid}");
+        }
+    }
 
     fn session(id: &str, name: &str, platform: PhonePlatform, available: bool) -> PhoneSession {
         PhoneSession::new(PhoneInfo {

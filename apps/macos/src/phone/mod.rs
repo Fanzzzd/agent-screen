@@ -435,7 +435,7 @@ pub fn shutdown() {
 }
 
 /// At launch, off the main thread: stop the tunnels an earlier run of this
-/// instance left behind when it ended without [`shutdown`].
+/// instance listed and left behind when it ended without [`shutdown`].
 pub fn reap_leftovers() {
     std::thread::spawn(ios_usb::reap_leftover_tunnels);
 }
