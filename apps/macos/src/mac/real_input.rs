@@ -306,6 +306,23 @@ pub fn watch() {
         ) == TAG;
         if !ours {
             user_event(kind);
+            // The app switcher (ADR 0031): this tap sees Command-Tab's Tab
+            // before the Dock takes it, whatever app is in front.
+            if matches!(kind, CGEventType::KeyDown | CGEventType::FlagsChanged) {
+                let e = Some(unsafe { event.as_ref() });
+                let flags = CGEvent::flags(e);
+                let mods = agent_screen_model::transit::Mods {
+                    command: flags.contains(CGEventFlags::MaskCommand),
+                    control: flags.contains(CGEventFlags::MaskControl),
+                    option: flags.contains(CGEventFlags::MaskAlternate),
+                };
+                if kind == CGEventType::KeyDown {
+                    let key = CGEvent::integer_value_field(e, CGEventField::KeyboardEventKeycode);
+                    super::catch::user_key_down(key as u16, mods);
+                } else {
+                    super::catch::user_modifiers(mods);
+                }
+            }
         }
         // A listen-only callback never replaces the original event.
         event.as_ptr()

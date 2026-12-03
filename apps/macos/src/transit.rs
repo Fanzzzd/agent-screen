@@ -152,8 +152,10 @@ pub async fn send(
     }
     core.update(cx, |c, cx| {
         cx.notify();
-        if !c.displays.transit.enabled {
-            log::info!("transit: window {w} reached display {to} as the setting went off");
+        if !c.displays.transit.enabled || c.displays.transit.display != Some(to) {
+            log::info!(
+                "transit: window {w} reached display {to} as the setting went off or the display closed"
+            );
             return c
                 .displays
                 .give_back(to, target)

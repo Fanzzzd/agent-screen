@@ -1873,7 +1873,10 @@ impl Core {
                     core.displays.transit.leave(w);
                     cx.notify();
                 }
-                if core.displays.transit.closes() {
+                // A window still on it, as one on its way home after its
+                // record left, keeps it: the sweep after its move closes it.
+                if core.displays.transit.closes() && snap.counts.get(&t).copied().unwrap_or(0) == 0
+                {
                     log::info!("transit: display {t} is empty and closes");
                     core.remove_with(t, &snap, cx);
                 }

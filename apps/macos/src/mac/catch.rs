@@ -96,14 +96,19 @@ static LAUNCHES: Mutex<new_window::LaunchMarks<(DisplayId, i32), std::time::Inst
 /// display's other launches of the app and its cold start's span.
 pub struct Launching {
     id: u64,
+    pid: i32,
 }
 
 /// Mark `display` as launching the running app `pid` until the returned
 /// guard drops.
 pub fn launching(display: DisplayId, pid: i32) -> Launching {
     let now = std::time::Instant::now();
+    // The launch may bring the app forward: its activation is Agent
+    // Screen's own (ADR 0031), also when macOS reports it late.
+    note_ours(pid);
     Launching {
         id: lock(&LAUNCHES).hold((display, pid), now),
+        pid,
     }
 }
 
@@ -120,6 +125,8 @@ impl Launching {
 impl Drop for Launching {
     fn drop(&mut self) {
         lock(&LAUNCHES).release(self.id);
+        // An activation macOS reports after the launch returned.
+        note_ours(self.pid);
     }
 }
 
@@ -151,7 +158,6 @@ fn drive(display: DisplayId, pid: Option<i32>, span: std::time::Duration) {
 /// Note a click or key press of the user's outside Agent Screen.
 pub fn user_acted(towards: Towards) {
     let now = std::time::Instant::now();
-    lock(&SWITCHER).0.pressed();
     let mut input = USER_INPUT.lock().unwrap_or_else(|e| e.into_inner());
     // Kept as long as the launch's watch may ask what came after a
     // window showed.
@@ -307,19 +313,25 @@ pub fn note_ours(pid: i32) {
     ours.push((pid, now));
 }
 
-/// The app switcher as the global monitors see it (`transit::Switcher`),
+/// The app switcher as the input observer sees it (`transit::Switcher`),
 /// and when the user last used it.
 static SWITCHER: Mutex<(
     agent_screen_model::transit::Switcher,
     Option<std::time::Instant>,
 )> = Mutex::new((agent_screen_model::transit::Switcher::new(), None));
 
-/// The user's modifiers changed, Command down or not.
-pub fn user_modifiers(command: bool) {
+/// The user's modifiers changed, from the input observer's tap.
+pub fn user_modifiers(mods: agent_screen_model::transit::Mods) {
     let mut switcher = lock(&SWITCHER);
-    if switcher.0.modifiers(command) {
+    if switcher.0.modifiers(mods) {
+        log::info!("transit: the user switched apps with Command-Tab");
         switcher.1 = Some(std::time::Instant::now());
     }
+}
+
+/// The user pressed key `key`, from the input observer's tap.
+pub fn user_key_down(key: u16, mods: agent_screen_model::transit::Mods) {
+    lock(&SWITCHER).0.key_down(key, mods);
 }
 
 /// What brought `pid` to the front, as the Transit Display reads it (rule
