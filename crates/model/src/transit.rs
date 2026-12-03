@@ -403,8 +403,8 @@ mod tests {
 
     #[test]
     fn rule_7_typing_in_an_app_is_no_gesture() {
-        // A key to the app, Command-C or Command-Space included: the input
-        // observer hears them as typing, and a bare Command tap as nothing.
+        // A key to the app, Command-C included: the global monitor hears it
+        // as typing, and never hears global hotkeys or a bare Command tap.
         let typing = Press::Key { launcher: false };
         assert_eq!(front(false, None, [(typing, 0)]), Front::Unknown);
         assert_eq!(front(false, None, [(Press::Unknown, 0)]), Front::Unknown);
