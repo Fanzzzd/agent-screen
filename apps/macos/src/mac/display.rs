@@ -1211,13 +1211,15 @@ fn unmirror(new: &[u32], others: &[u32], before: &[arrangement::Screen]) -> bool
 }
 
 /// The online displays but the closet, as the arrangement sees them. A
-/// display in a mirror set may be missing from the active list.
+/// display in a mirror set may be missing from the active list. Never the
+/// lid-closed stand-in: there is no user display there to land on or put
+/// back (#363).
 fn online_screens(virtual_ids: &[u32]) -> Vec<arrangement::Screen> {
     let online: Vec<u32> = cg::online()
         .into_iter()
         .filter(|&d| !cg::is_closet(d))
         .collect();
-    screens(&online, virtual_ids, &[])
+    listed(&online, virtual_ids, &[])
 }
 
 /// Where Agent Screen's display `id` landed among the displays `before`
@@ -1781,8 +1783,33 @@ fn parking_refused() -> bool {
 }
 
 /// The displays `online`, as the arrangement sees them, with the user's at
-/// the origins in `restore` where it has one.
+/// the origins in `restore` where it has one. With no user display online
+/// at all, as with the lid closed, a stand-in for the main display with
+/// the closet's bounds (`arrangement::with_stand_in`, #363). Parking only:
+/// the landing check and the snapshot of the user's displays take `listed`.
 fn screens(
+    online: &[u32],
+    virtual_ids: &[u32],
+    restore: &[(u32, (f64, f64))],
+) -> Vec<arrangement::Screen> {
+    let screens = listed(online, virtual_ids, restore);
+    if screens.iter().any(|s| s.role == arrangement::Role::User) {
+        return screens;
+    }
+    // An empty list is a failed query: no closet, no stand-in.
+    let all = cg::online();
+    let users_online = all
+        .iter()
+        .any(|&d| !cg::is_closet(d) && !cg::is_agent_screen(d));
+    let closet = all
+        .iter()
+        .find(|&&d| cg::is_closet(d))
+        .map(|&d| cg::display_bounds(d));
+    arrangement::with_stand_in(&screens, users_online, closet)
+}
+
+/// `screens` without the stand-in.
+fn listed(
     online: &[u32],
     virtual_ids: &[u32],
     restore: &[(u32, (f64, f64))],
