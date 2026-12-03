@@ -26,7 +26,7 @@
 use crate::model::{DisplayId, Home, WindowId, WindowTarget};
 use std::collections::BTreeMap;
 
-/// How recent the user's Dock click, app switch or launcher key must be
+/// How recent the user's Dock click or launcher key must be
 /// for an activation to bring the app's windows home (rule 7).
 pub const GESTURE_MS: u64 = 1_500;
 
@@ -75,7 +75,7 @@ pub fn dest(enabled: bool, cause: ReturnCause, home: Option<&Home>, display_read
 /// What brought an app to the front.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Front {
-    /// The user's click in the Dock, app switch or launcher key, `ms_ago`.
+    /// The user's click in the Dock or key in a launcher, `ms_ago`.
     /// A click on one of the app's own windows is not one: the user asked
     /// for that window.
     UserGesture { ms_ago: u64 },
@@ -99,8 +99,6 @@ pub enum Press {
     Key {
         launcher: bool,
     },
-    /// Command released after Command-Tab: the app switcher.
-    AppSwitch,
     /// A click on a window, `opener` when its app is another one that opens
     /// apps: the Dock, Finder or a launcher.
     Click {
@@ -110,13 +108,14 @@ pub enum Press {
 }
 
 impl Press {
-    /// Rule 7: a click in the Dock, the app switcher, or a key in a
-    /// launcher. Typing in an app is none: an app that activates itself
-    /// while the user types keeps its windows in transit.
+    /// Rule 7: a click in the Dock or a key in a launcher. Typing in an
+    /// app is none, a Command shortcut included: an app that activates
+    /// itself while the user types keeps its windows in transit. The app
+    /// switcher is none either: no event tap sees Command-Tab's Tab.
     pub fn is_gesture(self) -> bool {
         matches!(
             self,
-            Press::Key { launcher: true } | Press::AppSwitch | Press::Click { opener: true }
+            Press::Key { launcher: true } | Press::Click { opener: true }
         )
     }
 }
@@ -143,67 +142,6 @@ pub fn front(
     {
         Some((press, ms_ago)) if press.is_gesture() => Front::UserGesture { ms_ago },
         _ => Front::Unknown,
-    }
-}
-
-/// The macOS key code of Tab.
-pub const TAB: u16 = 48;
-/// The macOS key code of Escape, which closes the app switcher unused.
-pub const ESCAPE: u16 = 53;
-
-/// The modifiers of one key event, as the input observer reads them.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub struct Mods {
-    pub command: bool,
-    pub control: bool,
-    pub option: bool,
-}
-
-/// Tells the app switcher from the user's key events, as the launch-time
-/// input observer sees them before the Dock takes Command-Tab, whatever
-/// app is in front: Tab down with Command held and neither Control nor
-/// Option, then Command up. Escape before that closes the switcher with no
-/// switch. A Command tap, Command-C, Command-Space or Command and a scroll
-/// or click are none.
-#[derive(Clone, Copy, Default, Debug)]
-pub struct Switcher {
-    /// Command is down.
-    command: bool,
-    /// Tab went down with Command held since Command went down.
-    tabbed: bool,
-}
-
-impl Switcher {
-    pub const fn new() -> Self {
-        Self {
-            command: false,
-            tabbed: false,
-        }
-    }
-
-    /// The modifiers changed. True when Command just came up after a
-    /// Command-Tab: the user switched apps.
-    pub fn modifiers(&mut self, mods: Mods) -> bool {
-        if mods.command {
-            self.command = true;
-            return false;
-        }
-        let switched = self.command && self.tabbed;
-        self.command = false;
-        self.tabbed = false;
-        switched
-    }
-
-    /// A key went down, with the modifiers it carried.
-    pub fn key_down(&mut self, key: u16, mods: Mods) {
-        self.command = mods.command;
-        if !mods.command {
-            self.tabbed = false;
-        } else if key == TAB && !mods.control && !mods.option {
-            self.tabbed = true;
-        } else if key == ESCAPE {
-            self.tabbed = false;
-        }
     }
 }
 
@@ -465,15 +403,14 @@ mod tests {
 
     #[test]
     fn rule_7_typing_in_an_app_is_no_gesture() {
+        // A key to the app, Command-C or Command-Space included: the input
+        // observer hears them as typing, and a bare Command tap as nothing.
         let typing = Press::Key { launcher: false };
         assert_eq!(front(false, None, [(typing, 0)]), Front::Unknown);
+        assert_eq!(front(false, None, [(Press::Unknown, 0)]), Front::Unknown);
         let own_click = Press::Click { opener: false };
         assert_eq!(front(false, None, [(own_click, 0)]), Front::Unknown);
-        for gesture in [
-            Press::Key { launcher: true },
-            Press::AppSwitch,
-            Press::Click { opener: true },
-        ] {
+        for gesture in [Press::Key { launcher: true }, Press::Click { opener: true }] {
             assert_eq!(
                 front(false, None, [(typing, 300), (gesture, 10)]),
                 Front::UserGesture { ms_ago: 10 }
@@ -513,7 +450,11 @@ mod tests {
             Front::Unknown
         );
         assert_eq!(
-            front(false, None, [(Press::AppSwitch, 400), (typing, 50)]),
+            front(
+                false,
+                None,
+                [(Press::Key { launcher: true }, 400), (typing, 50)]
+            ),
             Front::Unknown
         );
         // An older one doesn't matter.
@@ -526,71 +467,6 @@ mod tests {
             front(false, None, [(own_click, GESTURE_MS + 1), (dock, 100)]),
             Front::UserGesture { ms_ago: 100 }
         );
-    }
-
-    fn cmd(command: bool) -> Mods {
-        Mods {
-            command,
-            ..Mods::default()
-        }
-    }
-
-    #[test]
-    fn rule_7_command_tab_is_the_app_switcher() {
-        let mut s = Switcher::new();
-        // Command-Tab, Tab twice, then Command up.
-        assert!(!s.modifiers(cmd(true)));
-        s.key_down(TAB, cmd(true));
-        s.key_down(TAB, cmd(true));
-        assert!(s.modifiers(cmd(false)));
-        // Command-Shift-Tab: Shift changes the modifiers, not the switch.
-        assert!(!s.modifiers(cmd(true)));
-        s.key_down(TAB, cmd(true));
-        assert!(!s.modifiers(cmd(true)));
-        assert!(s.modifiers(cmd(false)));
-        // Only once per switch.
-        assert!(!s.modifiers(cmd(false)));
-    }
-
-    #[test]
-    fn rule_7_other_command_use_is_no_app_switch() {
-        let mut s = Switcher::new();
-        // A bare Command tap, as before Command and a scroll, a click or
-        // a hover, which send no key.
-        assert!(!s.modifiers(cmd(true)));
-        assert!(!s.modifiers(cmd(false)));
-        // Command-C and Command-Space.
-        for key in [8, 49] {
-            assert!(!s.modifiers(cmd(true)));
-            s.key_down(key, cmd(true));
-            assert!(!s.modifiers(cmd(false)));
-        }
-        // Control-Command-Tab and Option-Command-Tab.
-        for mods in [
-            Mods {
-                command: true,
-                control: true,
-                option: false,
-            },
-            Mods {
-                command: true,
-                control: false,
-                option: true,
-            },
-        ] {
-            assert!(!s.modifiers(mods));
-            s.key_down(TAB, mods);
-            assert!(!s.modifiers(cmd(false)));
-        }
-        // Escape closes the switcher with no switch.
-        assert!(!s.modifiers(cmd(true)));
-        s.key_down(TAB, cmd(true));
-        s.key_down(ESCAPE, cmd(true));
-        assert!(!s.modifiers(cmd(false)));
-        // Tab alone, then Command.
-        s.key_down(TAB, cmd(false));
-        assert!(!s.modifiers(cmd(true)));
-        assert!(!s.modifiers(cmd(false)));
     }
 
     #[test]

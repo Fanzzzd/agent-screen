@@ -13,7 +13,7 @@ An Agent Display that closed while empty and stays connected, out of sight, for 
 _Avoid_: pooled display, idle display
 
 **Transit Display** (中转区):
-The one hidden display where a Handover waits when it returns without the user asking for it, while that experimental setting is on (ADR 0031). It belongs to no Agent Session. A window on it is the user's own window, out of sight. It goes to its return location when the user activates its app or takes it back, and an Agent Session takes it as it takes any user window. The display is made when the first window needs it and ends when it is empty, as a Spare.
+The one hidden display where a Handover waits when it returns without the user asking for it, while that experimental setting is on (ADR 0031). It belongs to no Agent Session. A window on it is the user's own window, out of sight. It goes to its return location when the user activates its app from the Dock or a launcher, not Command-Tab, or takes it back, and an Agent Session takes it as it takes any user window. The display is made when the first window needs it and ends when it is empty, as a Spare.
 _Avoid_: parking display (Agent Displays park on a side), closet (AeroSpace's), holding display, Review Display
 
 **Display Label**:

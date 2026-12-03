@@ -313,31 +313,10 @@ pub fn note_ours(pid: i32) {
     ours.push((pid, now));
 }
 
-/// The app switcher as the input observer sees it (`transit::Switcher`),
-/// and when the user last used it.
-static SWITCHER: Mutex<(
-    agent_screen_model::transit::Switcher,
-    Option<std::time::Instant>,
-)> = Mutex::new((agent_screen_model::transit::Switcher::new(), None));
-
-/// The user's modifiers changed, from the input observer's tap.
-pub fn user_modifiers(mods: agent_screen_model::transit::Mods) {
-    let mut switcher = lock(&SWITCHER);
-    if switcher.0.modifiers(mods) {
-        log::info!("transit: the user switched apps with Command-Tab");
-        switcher.1 = Some(std::time::Instant::now());
-    }
-}
-
-/// The user pressed key `key`, from the input observer's tap.
-pub fn user_key_down(key: u16, mods: agent_screen_model::transit::Mods) {
-    lock(&SWITCHER).0.key_down(key, mods);
-}
-
 /// What brought `pid` to the front, as the Transit Display reads it (rule
 /// 7 of ADR 0031): Agent Screen's own Input Loan, front hold, Keyboard
-/// Borrow, activation or launch of it, else the user's latest Dock click,
-/// app switch or launcher key. Typing in an app is no such gesture, nor a
+/// Borrow, activation or launch of it, else the user's latest Dock click
+/// or launcher key. Typing in an app is no such gesture, nor a
 /// click on one of `pid`'s own windows: the user asked for that window.
 /// Agent Screen's posted events never reach the monitors that note these.
 /// Blocking.
@@ -373,7 +352,7 @@ pub fn activation_front(pid: i32) -> agent_screen_model::transit::Front {
     } else {
         Vec::new()
     };
-    let mut presses: Vec<(Press, u64)> = recent
+    let presses: Vec<(Press, u64)> = recent
         .into_iter()
         .map(|(at, towards)| {
             let press = match towards {
@@ -393,7 +372,6 @@ pub fn activation_front(pid: i32) -> agent_screen_model::transit::Front {
             (press, ms(at))
         })
         .collect();
-    presses.extend(lock(&SWITCHER).1.map(|at| (Press::AppSwitch, ms(at))));
     front(holding, ours, presses)
 }
 
