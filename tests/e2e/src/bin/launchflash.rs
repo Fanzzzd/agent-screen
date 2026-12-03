@@ -14,8 +14,9 @@
 //! again although it started hidden. It shows its window in the same turn
 //! of its main thread that first answers Accessibility, so no move gets
 //! there first: on 2026-12-03 it showed in 6 of 10 starts, 78 to 132 ms.
-//! While a macOS prompt is the front app, the first two are skipped, since
-//! macOS may then give a start the front.
+//! While a macOS prompt is the front app, the run is skipped when it would
+//! check either of the first two, since macOS may then give a start the
+//! front.
 //!
 //! Makes 1 display and takes about a minute and a half.
 
@@ -36,6 +37,18 @@ fn main() -> ExitCode {
         eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
+    // Before the app starts: a run that can't check the modes Agent Screen
+    // controls is a skip, not a pass.
+    if MODES
+        .iter()
+        .any(|&(mode, measured)| !measured && picks(mode))
+        && system_alert_in_front()
+    {
+        skip(
+            "a macOS prompt is the front app, and macOS may give a starting app the front then, \
+             which shows its window whatever Agent Screen does",
+        );
+    }
     run(|| {
         let app = field_app()?;
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
@@ -47,21 +60,12 @@ fn main() -> ExitCode {
     })
 }
 
-fn test(app: &str) -> Result<()> {
-    // Before any display: a run that can't check the modes Agent Screen
-    // controls is a skip, not a pass.
+fn picks(mode: &str) -> bool {
     let chosen = std::env::var("MODES").unwrap_or_default();
-    let picks = |mode: &str| chosen.is_empty() || chosen.split(',').any(|m| m == mode);
-    if MODES
-        .iter()
-        .any(|&(mode, measured)| !measured && picks(mode))
-        && system_alert_in_front()
-    {
-        skip(
-            "a macOS prompt is the front app, and macOS may give a starting app the front then, \
-             which shows its window whatever Agent Screen does",
-        );
-    }
+    chosen.is_empty() || chosen.split(',').any(|m| m == mode)
+}
+
+fn test(app: &str) -> Result<()> {
     let session = format!("launchflash-{}", now_ms());
     let client = McpClient::start(&[("CLAUDE_CODE_SESSION_ID", &session)])?;
     let id = client
@@ -71,7 +75,7 @@ fn test(app: &str) -> Result<()> {
     let launches = env_count("LAUNCHES", 10.0) as usize;
     let result = (|| -> Result<()> {
         for (mode, measured) in MODES {
-            if !chosen.is_empty() && !chosen.split(',').any(|m| m == mode) {
+            if !picks(mode) {
                 continue;
             }
             if measured {
