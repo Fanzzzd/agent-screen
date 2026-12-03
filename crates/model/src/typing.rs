@@ -198,7 +198,8 @@ fn fold_one(c: char) -> char {
 pub enum Readback {
     /// The typed text shows where the field changed.
     Landed,
-    /// The field changed, then held still without the typed text.
+    /// The field changed, then held still without the typed text, or never
+    /// changed though the keys could only add to it.
     Dropped,
     /// The field never changed: the text may have replaced the same text,
     /// or the app doesn't update what it says. The call can't tell.
@@ -221,10 +222,17 @@ const SAME_TEXT: u32 = 12;
 
 /// The readback's verdict, with `still` the reads in a row that showed
 /// `now`, counting from the first.
-pub fn readback(typed: &str, before: &str, now: &str, still: u32) -> Readback {
+///
+/// `inserts` when the keys went in at a caret, with nothing selected, in
+/// a field that showed earlier typing of this display's: content typed
+/// there changes it, so a field that never changes dropped the keys
+/// (#369). A key typed over the same text needs a selection, and a field
+/// that showed typing says what it holds. Formatting alone, as a space a
+/// field trims, can still leave it unchanged.
+pub fn readback(typed: &str, before: &str, now: &str, still: u32, inserts: bool) -> Readback {
     if landed_in(typed, before, now) {
         Readback::Landed
-    } else if now != before {
+    } else if now != before || (inserts && !letters(typed, true).is_empty()) {
         if still >= HELD_STILL {
             Readback::Dropped
         } else {
@@ -237,9 +245,26 @@ pub fn readback(typed: &str, before: &str, now: &str, still: u32) -> Readback {
     }
 }
 
+/// The least time between this display's last key, or the moment a type
+/// call's readback saw its text, and the next type call's first key, in
+/// ms. A one-character call returns as soon as its key shows, so the next call's key could reach the page a few ms after
+/// the last one, and a page that drops keys coming that fast lost it
+/// (#369): in a test page that drops a key within 10 ms of the last,
+/// calls a character each came 8 to 17 ms apart. Keys within a call stay
+/// as fast as they were.
+pub const KEY_SPACING_MS: u64 = 25;
+
+/// The wait before a type call's first key, `since` ms after the last
+/// one: up to `KEY_SPACING_MS`.
+pub fn first_key_wait(since: u64) -> u64 {
+    KEY_SPACING_MS.saturating_sub(since)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Readback, landed, landed_in, readback, typed_text};
+    use super::{
+        KEY_SPACING_MS, Readback, first_key_wait, landed, landed_in, readback, typed_text,
+    };
 
     #[test]
     fn a_windows_line_ending_is_one_return() {
@@ -665,23 +690,60 @@ mod tests {
 
     #[test]
     fn a_changed_field_is_judged_once_it_holds_still() {
-        assert_eq!(readback("a", "x", "xa", 0), Readback::Landed);
-        assert_eq!(readback("ab", "x", "xa", 10), Readback::Wait);
-        assert_eq!(readback("ab", "x", "xa", 60), Readback::Dropped);
+        assert_eq!(readback("a", "x", "xa", 0, false), Readback::Landed);
+        assert_eq!(readback("ab", "x", "xa", 10, false), Readback::Wait);
+        assert_eq!(readback("ab", "x", "xa", 60, false), Readback::Dropped);
     }
 
     #[test]
     fn an_unchanged_field_is_unconfirmed_soon_after() {
         // A word typed over the same word, selected: the field holds it.
-        assert_eq!(readback("cat", "a cat", "a cat", 5), Readback::Wait);
-        assert_eq!(readback("cat", "a cat", "a cat", 12), Readback::Unconfirmed);
-        // The key may still be on its way.
-        assert_eq!(readback("A", "Avenue ", "Avenue ", 5), Readback::Wait);
-        // The key was dropped, or the app doesn't say what it holds.
-        assert_eq!(readback("z", "Avenue ", "Avenue ", 12), Readback::Wait);
+        assert_eq!(readback("cat", "a cat", "a cat", 5, false), Readback::Wait);
         assert_eq!(
-            readback("z", "Avenue ", "Avenue ", 60),
+            readback("cat", "a cat", "a cat", 12, false),
             Readback::Unconfirmed
         );
+        // The key may still be on its way.
+        assert_eq!(
+            readback("A", "Avenue ", "Avenue ", 5, false),
+            Readback::Wait
+        );
+        // The key was dropped, or the app doesn't say what it holds.
+        assert_eq!(
+            readback("z", "Avenue ", "Avenue ", 12, false),
+            Readback::Wait
+        );
+        assert_eq!(
+            readback("z", "Avenue ", "Avenue ", 60, false),
+            Readback::Unconfirmed
+        );
+    }
+
+    #[test]
+    fn a_key_at_a_caret_that_never_shows_was_dropped() {
+        // "t" typed after "Apartmen" in a field that showed the earlier
+        // keys: a "t" already in it doesn't stand in for the dropped one.
+        let field = "1234 Wonderland Avenue Apartmen";
+        assert_eq!(readback("t", field, field, 12, true), Readback::Wait);
+        assert_eq!(readback("t", field, field, 60, true), Readback::Dropped);
+        assert_eq!(
+            readback("t", field, &format!("{field}t"), 0, true),
+            Readback::Landed
+        );
+        // A space a field may trim is still only unconfirmed.
+        assert_eq!(readback(" ", field, field, 60, true), Readback::Unconfirmed);
+        // With text selected, or a field not seen to change, as before.
+        assert_eq!(
+            readback("t", field, field, 12, false),
+            Readback::Unconfirmed
+        );
+    }
+
+    #[test]
+    fn a_call_right_after_another_waits_for_its_first_key() {
+        assert_eq!(first_key_wait(0), KEY_SPACING_MS);
+        assert_eq!(first_key_wait(10), KEY_SPACING_MS - 10);
+        assert_eq!(first_key_wait(KEY_SPACING_MS), 0);
+        assert_eq!(first_key_wait(5000), 0);
     }
 }

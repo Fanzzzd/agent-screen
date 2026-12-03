@@ -1430,6 +1430,14 @@ pub fn text_focus(target: WindowTarget) -> (Focus, Option<Rect>, Option<u64>, Op
     (focus, caret, id, element_frame)
 }
 
+/// Whether `element` has a caret with nothing selected. False when it
+/// doesn't say.
+pub fn nothing_selected(element: &Element) -> bool {
+    attribute(element, "AXSelectedTextRange")
+        .and_then(|v| range_value(&v))
+        .is_some_and(|range| range.length == 0)
+}
+
 fn range_value(value: &CFType) -> Option<objc2_core_foundation::CFRange> {
     let value = value.downcast_ref::<AXValue>()?;
     let mut range = objc2_core_foundation::CFRange::new(0, 0);

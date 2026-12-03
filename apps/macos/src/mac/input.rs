@@ -1087,14 +1087,24 @@ impl Forwarder {
             let front_at_start = is_front(target.pid);
             let text = typed_text(&text);
             // A field that says what it holds is read back after, unless
-            // Return or Tab moves on from it.
+            // Return or Tab moves on from it. Keys at the caret of a field
+            // that showed earlier typing can only add to it.
             let field = (!text.contains(['\n', '\r', '\t']))
                 .then(|| super::ax::focused_text(target))
                 .flatten()
                 .map(|f| {
                     let before = super::ax::string_attribute(&f, "AXValue").unwrap_or_default();
-                    (f, before)
+                    let inserts = super::ax::nothing_selected(&f)
+                        && w.showed_typing.as_deref().is_some_and(|s| **s == **f);
+                    (f, before, inserts)
                 });
+            // Right after another call, the first key waits, so a page
+            // that drops keys coming too fast gets it (#369).
+            if let Some(at) = w.last_key {
+                let since = at.elapsed().as_millis() as u64;
+                let wait = agent_screen_model::typing::first_key_wait(since);
+                thread::sleep(Duration::from_millis(wait));
+            }
             for (typed, character) in text.chars().enumerate() {
                 if stopped.load(std::sync::atomic::Ordering::Relaxed) {
                     return Sent::Typed(typed);
@@ -1112,8 +1122,9 @@ impl Forwarder {
             // script is idle: judge once the text has changed and then held
             // still for 1.5 s, within 5 s.
             // A field that never changes, as a word typed over the same
-            // word, is given up on sooner. A Takeover ends the wait.
-            if let Some((field, before)) = field {
+            // word, is given up on sooner, unless the keys could only add
+            // to it. A Takeover ends the wait.
+            if let Some((field, before, inserts)) = field {
                 use agent_screen_model::typing::{READ_EVERY_MS, Readback, readback};
                 let mut shown = before.clone();
                 let mut still = 0;
@@ -1124,7 +1135,14 @@ impl Forwarder {
                     let now = super::ax::string_attribute(&field, "AXValue").unwrap_or_default();
                     still = if now == shown { still + 1 } else { 0 };
                     shown = now;
-                    match readback(&text, &before, &shown, still) {
+                    let verdict = readback(&text, &before, &shown, still, inserts);
+                    if verdict != Readback::Wait {
+                        w.last_key = Some(Instant::now());
+                    }
+                    if verdict == Readback::Landed {
+                        w.showed_typing = Some(field.clone());
+                    }
+                    match verdict {
                         Readback::Landed | Readback::Unconfirmed => return Sent::All,
                         Readback::Dropped => return Sent::Dropped(shown),
                         Readback::Wait => thread::sleep(Duration::from_millis(READ_EVERY_MS)),
@@ -1777,6 +1795,13 @@ struct Worker {
     /// was no longer at the point.
     closed: bool,
     seed: u64,
+    /// When this display's last key went out, or a type call's readback
+    /// last saw its text: the next type call's first key waits
+    /// `typing::KEY_SPACING_MS` after it.
+    last_key: Option<Instant>,
+    /// The last field where a type call's text showed: it says what it
+    /// holds, so keys at its caret that never show were dropped.
+    showed_typing: Option<super::ax::Element>,
 }
 
 /// A press aimed at a pop-up found it gone: nothing was sent.
@@ -1847,6 +1872,8 @@ impl Worker {
             front_took: None,
             moved: false,
             seed: std::process::id() as u64 ^ 0x9e37_79b9_7f4a_7c15,
+            last_key: None,
+            showed_typing: None,
         }
     }
 
@@ -2403,7 +2430,7 @@ impl Worker {
     /// One character to `target` as Unicode text, whatever the keyboard
     /// layout, with no modifiers. Newlines and tabs are the Return and Tab
     /// keys, so they submit and move between fields.
-    fn character(&self, target: WindowTarget, character: char) {
+    fn character(&mut self, target: WindowTarget, character: char) {
         let code = match character {
             '\n' | '\r' => Some(36),
             '\t' => Some(48),
@@ -2429,6 +2456,7 @@ impl Worker {
             }
             deliver(&event, target.pid, true);
         }
+        self.last_key = Some(Instant::now());
     }
 
     /// A key to the focused window, already picked and focused. `ansi` for
@@ -2461,6 +2489,7 @@ impl Worker {
             );
         }
         deliver(&event, target.pid, true);
+        self.last_key = Some(Instant::now());
     }
 
     fn flags_changed(&mut self, code: u16, flags: CGEventFlags) {
