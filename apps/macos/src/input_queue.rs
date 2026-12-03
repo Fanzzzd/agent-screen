@@ -1083,15 +1083,13 @@ impl InputQueue {
     /// open the once-a-second shell tick updates elapsed time too.
     pub fn tick(&mut self) -> bool {
         let was = self.queue.grant().map(|grant| grant.id);
-        if let Some(grant) = self.queue.grant() {
-            let admitted: Vec<_> = self
-                .queue
-                .waiting()
-                .filter(|r| grant.admits(&r.owner))
-                .map(|r| r.id)
-                .collect();
-            self.approved.extend(admitted);
-        }
+        let admitted: Vec<_> = self
+            .queue
+            .waiting()
+            .filter(|r| self.queue.grant_covers(r))
+            .map(|r| r.id)
+            .collect();
+        self.approved.extend(admitted);
         self.queue.tick(self.now());
         let queue = &self.queue;
         self.approved.retain(|id| {
@@ -1342,11 +1340,7 @@ impl InputQueue {
                 let state = match request.status {
                     Status::Queued if paused => "takeover",
                     Status::Queued if request.front => "waiting_for_app",
-                    Status::Queued
-                        if self.queue.grant().is_some_and(|g| g.admits(&request.owner)) =>
-                    {
-                        "approved"
-                    }
+                    Status::Queued if self.queue.grant_covers(request) => "approved",
                     // Nothing will ask the user again, so nothing is left
                     // to wait for.
                     Status::Queued if self.approved.contains(&request.id) => "approval_lapsed",
@@ -1478,6 +1472,53 @@ mod tests {
         assert_eq!(state["executorAvailable"], true);
         assert_eq!(state["requests"][0]["state"], "approved");
         assert!(input.queue.active().is_none());
+    }
+
+    /// Ask: the user allowed a click, and the macOS prompt it opened is
+    /// clicked while that grant is still open. The prompt's click is not
+    /// in the grant: once the grant ends it shows its own Allow card, and
+    /// runs only after that Allow (ADR 0032).
+    #[test]
+    fn an_each_request_in_an_open_grant_asks_for_its_own_allow() {
+        use agent_screen_model::input_queue::IDLE_MS;
+        let mut input = InputQueue::default();
+        input.register(1, &display_owner(1));
+        let owner = input.owner(1, 1).unwrap();
+        input
+            .submit(owner.clone(), "click".into(), "Click Save".into(), None)
+            .unwrap();
+        assert!(input.approve(input.queue.approval()));
+        let now = input.now();
+        let prompt = input
+            .queue
+            .enqueue_each(
+                owner.clone(),
+                "click-prompt".into(),
+                "Click Allow in the macOS prompt".into(),
+                now,
+            )
+            .unwrap();
+        input.tick();
+        assert!(input.queue.grant().is_some_and(|g| g.admits(&owner)));
+        let r = input.queue.request(prompt).unwrap();
+        assert!(!input.queue.grant_covers(r));
+        assert!(!input.approved.contains(&prompt));
+        assert_eq!(
+            input.status(&owner, Some(prompt), false)["requests"][0]["state"],
+            "queued"
+        );
+        assert_eq!(input.queue.start(now), None);
+        // The grant ends by itself: the prompt's click asks, not lapses.
+        assert!(input.queue.tick(now + IDLE_MS + 1));
+        let end = input.ending().unwrap();
+        input.ended(end);
+        assert!(input.asks(prompt));
+        let state = input.status(&owner, Some(prompt), false);
+        assert_eq!(state["requests"][0]["state"], "queued");
+        assert_eq!(state["requests"][0]["waitingOn"], "approval");
+        assert!(input.approve(input.queue.approval()));
+        assert!(input.queue.request(prompt).unwrap().approved);
+        assert_eq!(input.queue.start(input.now()), Some(prompt));
     }
 
     #[test]

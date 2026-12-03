@@ -1185,11 +1185,22 @@ impl Queue {
     /// the hold to end and the front to be put back (ADR 0028).
     fn covered(&self, r: &Request) -> bool {
         self.runnable(r)
-            && !(r.ask_only && self.mode_grant().is_some())
-            && (!r.each || r.approved)
+            && self.kind_covered(r)
             && self
                 .held()
                 .is_none_or(|hold| !hold.over && hold.owner == r.owner)
+    }
+
+    /// The open grant covers this request: its owner takes part in the
+    /// grant, an `each` request has the user's own Allow, and a grant the
+    /// mode opened never covers a Protected App's request. What the card,
+    /// the agent's state and the approved set all go by.
+    pub fn grant_covers(&self, r: &Request) -> bool {
+        self.grant.as_ref().is_some_and(|g| g.admits(&r.owner)) && self.kind_covered(r)
+    }
+
+    fn kind_covered(&self, r: &Request) -> bool {
+        (!r.each || r.approved) && !(r.ask_only && self.mode_grant().is_some())
     }
 
     /// One more of the agent's calls waits for it.
@@ -2426,6 +2437,7 @@ mod tests {
         assert!(q.open_by_mode(Mode::Yolo, 0));
         let bank = protected(&mut q, "b", 2, 1);
         assert_eq!(q.request(bank).unwrap().times.allowed, None);
+        assert!(!q.grant_covers(q.request(bank).unwrap()));
         assert_eq!(q.start(1), Some(drag));
         assert!(q.finish(drag, 2));
         assert_eq!(q.start(2), None);
@@ -2463,6 +2475,8 @@ mod tests {
         // it: it waits for its own Allow once that grant ends.
         let again = prompt_click(&mut q, "c", 3, 3);
         assert_eq!(q.request(again).unwrap().times.allowed, None);
+        assert!(!q.grant_covers(q.request(again).unwrap()));
+        assert!(q.grant_covers(q.request(plain).unwrap()));
         assert!(q.finish(prompt, 4));
         assert_eq!(q.start(4), Some(plain));
         assert!(q.finish(plain, 5));

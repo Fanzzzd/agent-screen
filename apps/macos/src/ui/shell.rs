@@ -8612,8 +8612,7 @@ mod onboarding_tests {
 }
 
 /// What Settings shows of the Autonomy section, as last pushed: the mode,
-/// why YOLO ended, the two User Display switches, and why No restrictions
-/// ended.
+/// why YOLO ended, and the two User Display switches.
 type AutonomySeen = (
     agent_screen_model::autonomy::Mode,
     Option<agent_screen_model::autonomy::YoloEnd>,

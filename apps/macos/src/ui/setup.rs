@@ -95,8 +95,7 @@ pub struct Setup {
     /// Whether agents may attach to physical displays (ADR 0032).
     pub user_displays: bool,
     /// Whether Agent Screen skips its own app/prompt/secure-input blocks,
-    /// why it last turned itself off, and whether its confirmation shows
-    /// (ADR 0032).
+    /// and whether its confirmation shows (ADR 0032).
     pub unrestricted: bool,
     pub unrestricted_confirm: bool,
     icon: Arc<gpui::Image>,

@@ -609,7 +609,7 @@ pub fn queue_view(core: &Core, display: Option<DisplayId>) -> QueueView {
     let fallback = display
         .or_else(|| input.card_display(&core.displays))
         .map_or_else(|| "Agent".to_string(), agent_of);
-    let Some(grant) = input.queue.grant() else {
+    if input.queue.grant().is_none() {
         RUN_PREVIEW.with(|p| p.set(false));
         let mut can_approve = false;
         let mut items = Vec::new();
@@ -635,7 +635,7 @@ pub fn queue_view(core: &Core, display: Option<DisplayId>) -> QueueView {
             agents,
             items,
         };
-    };
+    }
     let active = input.queue.active().map(|r| r.id);
     let mut items: Vec<Item> = input
         .ran()
@@ -660,7 +660,8 @@ pub fn queue_view(core: &Core, display: Option<DisplayId>) -> QueueView {
             // Only what can run: not a request on a display in Takeover,
             // nor one whose call stopped waiting, except the preview's.
             .filter(|r| {
-                grant.admits(&r.owner) && (input.queue.runnable(r) || RUN_PREVIEW.with(Cell::get))
+                input.queue.grant_covers(r)
+                    && (input.queue.runnable(r) || RUN_PREVIEW.with(Cell::get))
             })
             .filter_map(|r| {
                 Some(Item {

@@ -1429,6 +1429,11 @@ mod tests {
         // YOLO ends by itself; No restrictions does not.
         for why in [YoloEnd::Locked, YoloEnd::Slept, YoloEnd::SwitchedOut] {
             s.choose(Mode::Yolo);
+            // A restart while YOLO is on keeps it too; YOLO itself ends.
+            let saved = Setting::from_json(&s.to_json().to_string());
+            assert_eq!(saved.mode(), Mode::Ask);
+            assert_eq!(saved.yolo_ended, Some(YoloEnd::Restarted));
+            assert!(saved.unrestricted);
             assert!(s.end_yolo(why));
             assert!(s.unrestricted);
         }
