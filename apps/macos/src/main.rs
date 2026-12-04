@@ -8,6 +8,7 @@ mod i18n;
 mod autonomy;
 mod control;
 mod core;
+mod crash;
 mod dismissal;
 mod input_queue;
 mod lifecycle;
@@ -544,13 +545,13 @@ fn main() {
     // the crash report keeps no message: the log keeps it, and where.
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+        // First: the next launch offers to report it (#379).
+        crash::write_panic(info, &backtrace);
         if let Some(writer) = LOG_WRITER.get() {
             writer.enter_direct_mode();
         }
-        lifecycle::line(&format!(
-            "panic: {info}\n{}",
-            std::backtrace::Backtrace::force_capture()
-        ));
+        lifecycle::line(&format!("panic: {info}\n{backtrace}"));
         report(info);
         mac::display::restore_connect_policy_after_panic();
         mac::claims::delete();
@@ -564,6 +565,7 @@ fn main() {
         if unsafe { libc::pthread_main_np() } == 0 {
             mac::native::main_async(|| {
                 log::warn!("the app lives on after a panic: claims and state written again");
+                crash::lived_on();
                 mac::claims::republish();
                 web::restore_state();
                 mac::display::hold_again_after_panic();
@@ -574,6 +576,9 @@ fn main() {
     mac::display::restore_connect_policy();
     // One killed, or crashed past the panic hook, left its claim file.
     mac::claims::sweep_dead();
+    // A crash, or a quit that wasn't clean, of the last launch: the crash
+    // card offers to report it.
+    crash::at_launch();
     log::debug!("language: {:?}", i18n::lang());
     // An update brings a newer skill: the copies `mcp install` wrote follow.
     std::thread::spawn(|| {

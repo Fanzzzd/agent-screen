@@ -315,6 +315,15 @@ pub fn relay_on() -> bool {
 
 // MARK: The tool
 
+/// The tool names quoted text in a report may keep: the redactor's
+/// `words`, for the app's own reports too.
+pub fn tool_names() -> Vec<String> {
+    crate::tools::definitions()
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(String::from))
+        .collect()
+}
+
 /// The account name, which paths and logs can carry.
 fn account() -> Option<String> {
     std::env::var("USER").ok()
@@ -376,11 +385,7 @@ pub async fn run(
         diagnostics,
         log: strings("log"),
     };
-    let words = crate::tools::definitions()
-        .iter()
-        .filter_map(|t| t["name"].as_str().map(String::from))
-        .collect::<Vec<_>>();
-    let mut redactor = Redactor::new(strings("titles"), words).with_private(
+    let mut redactor = Redactor::new(strings("titles"), tool_names()).with_private(
         strings("private")
             .into_iter()
             .chain([session.folder.clone()])

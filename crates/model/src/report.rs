@@ -545,7 +545,10 @@ fn classify(core: &str) -> Option<&'static str> {
         return Some(SECRET);
     }
     let windows =
-        core.len() > 3 && core.as_bytes()[0].is_ascii_alphabetic() && &core[1..3] == ":\\";
+        // Bytes, not a str slice: byte 3 may sit inside a character ("I’ll").
+        core.len() > 3
+            && core.as_bytes()[0].is_ascii_alphabetic()
+            && core.as_bytes().get(1..3) == Some(b":\\");
     if core.starts_with('/') && core.len() > 1
         || core.starts_with('~')
         || core.starts_with("./")
@@ -2068,5 +2071,12 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("reproducible"));
+    }
+    #[test]
+    fn text_with_a_letter_before_a_wide_character_never_panics() {
+        let r = Redactor::new(Vec::<String>::new(), Vec::<String>::new());
+        for input in ["I’ll go", "a…b", "a—b", "a→b", "a😀b", "C:\\Users\\x"] {
+            let _ = r.text(input);
+        }
     }
 }

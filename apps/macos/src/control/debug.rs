@@ -1061,8 +1061,12 @@ fn debug_card(cx: &mut AsyncApp) -> Result<Value, ControlError> {
     let resumed = crate::ui::shell::current()
         .and_then(|shell| shell.read_with(cx, |shell, _| shell.debug_resumed()).ok())
         .unwrap_or(Value::Null);
+    let crash = crate::ui::shell::current()
+        .and_then(|shell| shell.read_with(cx, |shell, _| shell.debug_crash()).ok())
+        .unwrap_or(Value::Null);
     Ok(json!({
         "report": report,
+        "crash": crash,
         "resumed": resumed,
         "spaces": spaces,
         "width": width,

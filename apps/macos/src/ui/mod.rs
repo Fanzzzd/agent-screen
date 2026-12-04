@@ -1,5 +1,6 @@
 //! Peek, the Viewer and the menu bar icon.
 
+pub mod crash_card;
 pub mod displays;
 pub mod help_card;
 pub mod input_bar;
