@@ -24,7 +24,7 @@ The background input recipe in `apps/macos/native/SkyLight.m` and `apps/macos/sr
 > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 > SOFTWARE.
 
-The app bundles `scrcpy-server` v5.0.1 from [Genymobile/scrcpy](https://github.com/Genymobile/scrcpy) unmodified, as `Contents/Resources/scrcpy-server`, and pushes it to connected Android phones to stream their screens and take their input. `crates/model/src/scrcpy.rs` follows its client's wire protocol. scrcpy is used under the Apache License, Version 2.0:
+The app bundles `scrcpy-server` v5.0.1 from [Genymobile/scrcpy](https://github.com/Genymobile/scrcpy) unmodified, as `Contents/Resources/scrcpy-server` alongside the full Apache 2.0 license text (`Contents/Resources/scrcpy-LICENSE.txt`), and pushes it to connected Android phones to stream their screens and take their input. `crates/model/src/scrcpy.rs` follows its client's wire protocol. scrcpy is used under the Apache License, Version 2.0:
 
 > Copyright (C) 2018 Genymobile
 > Copyright (C) 2018-2026 Romain Vimont

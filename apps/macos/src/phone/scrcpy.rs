@@ -38,6 +38,11 @@ const CONNECT_DEADLINE: Duration = Duration::from_secs(6);
 const MAX_PACKET: u32 = 16 * 1024 * 1024;
 /// Touch moves of a swipe, one per 60 Hz frame.
 const SWIPE_STEP_MS: u64 = 16;
+/// Bound every control socket write so a wedged peer never hangs input or teardown.
+const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Consecutive H.264 setup/decode failures before ending the session so the
+/// supervisor falls back to screenshot polling and retries cleanly.
+const MAX_DECODE_ERRORS: u32 = 15;
 
 /// The server file, from `AGENTSCREEN_SCRCPY_SERVER`, the app bundle's
 /// resources, or the workspace's `target/` for bare `cargo run`.
@@ -388,6 +393,9 @@ pub struct Session {
     port: u16,
     forwarded: bool,
     control: Arc<Control>,
+    /// Cloned handle of the control socket so `Drop` can shut it down without
+    /// waiting on `control.socket`'s mutex if a write is blocked.
+    control_shutdown: TcpStream,
     video: TcpStream,
     stop: Arc<AtomicBool>,
     ended: Arc<AtomicBool>,
@@ -434,6 +442,10 @@ impl Session {
         let control_socket = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
             .map_err(|e| format!("scrcpy control socket: {e}"))?;
         let _ = control_socket.set_nodelay(true);
+        let _ = control_socket.set_write_timeout(Some(CONTROL_WRITE_TIMEOUT));
+        let control_shutdown = control_socket
+            .try_clone()
+            .map_err(|e| format!("scrcpy control socket clone: {e}"))?;
         // Connected: the tunnel has done its job, as the official client does.
         half.remove_forward();
 
@@ -516,6 +528,7 @@ impl Session {
             port,
             forwarded: false,
             control,
+            control_shutdown,
             video,
             stop,
             ended,
@@ -549,11 +562,10 @@ impl Drop for Session {
         self.control.alive.store(false, Ordering::Relaxed);
         unregister(&self.control);
         // Closing both sockets ends the server (it stops when the control
-        // socket closes) and unblocks the reader.
+        // socket closes) and unblocks the reader and any in-flight write without
+        // waiting on `control.socket`'s mutex.
         let _ = self.video.shutdown(Shutdown::Both);
-        if let Ok(s) = self.control.socket.lock() {
-            let _ = s.shutdown(Shutdown::Both);
-        }
+        let _ = self.control_shutdown.shutdown(Shutdown::Both);
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
@@ -733,10 +745,27 @@ fn read_video(
                 if let Some((sps, pps)) = proto::parameter_sets(&packet) {
                     match decoder.configure(sps, pps) {
                         Ok(()) => configured = true,
-                        Err(status) => log::warn!("H.264 decoder setup failed: {status}"),
+                        Err(status) => {
+                            configured = false;
+                            errors += 1;
+                            log::warn!("H.264 decoder setup failed ({status}), {errors} in a row");
+                            if errors >= MAX_DECODE_ERRORS {
+                                return format!(
+                                    "H.264 decoder setup failed {errors} times in a row ({status})"
+                                );
+                            }
+                            let _ = control.reset_video();
+                        }
                     }
                 }
-                if config || !configured {
+                if config {
+                    continue;
+                }
+                if !configured {
+                    errors += 1;
+                    if errors >= MAX_DECODE_ERRORS {
+                        return format!("H.264 decoder stayed unconfigured for {errors} packets");
+                    }
                     continue;
                 }
                 let avcc = proto::annex_b_to_avcc(&packet);
@@ -755,7 +784,13 @@ fn read_video(
                         if errors == 1 || errors.is_power_of_two() {
                             log::warn!("H.264 decode failed ({status}), {errors} in a row");
                         }
-                        // A new key frame resynchronizes the decoder.
+                        // A new key frame resynchronizes the decoder; persistent
+                        // failures end the session so polling takes over.
+                        if errors >= MAX_DECODE_ERRORS {
+                            return format!(
+                                "H.264 decode failed {errors} times in a row (last {status})"
+                            );
+                        }
                         if status == VT_INVALID_SESSION || errors == 3 {
                             let _ = control.reset_video();
                         }

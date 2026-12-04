@@ -62,7 +62,10 @@ cp resources/Assets.car "$app/Contents/Resources/Assets.car"
 # The on-device scrcpy server streams Android phones as H.264 and takes
 # their input. It is a Java archive the app pushes to the phone, not code
 # this Mac runs, so the bundle's signature seals it as a resource.
+# Apache 2.0 §4(a) requires shipping the full license alongside the binary.
 cp "$(scripts/scrcpy.sh)" "$app/Contents/Resources/scrcpy-server"
+cp resources/scrcpy-LICENSE.txt "$app/Contents/Resources/scrcpy-LICENSE.txt"
+cp ../../THIRD_PARTY_NOTICES.md "$app/Contents/Resources/THIRD_PARTY_NOTICES.md"
 # Release builds update themselves through Sparkle (ADR 0012). Agent Screen
 # isn't sandboxed, so Sparkle's XPC services, which only sandboxed apps
 # need, stay out.

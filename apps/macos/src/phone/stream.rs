@@ -825,6 +825,7 @@ impl PhoneStreams {
                         scrcpy_failed_at = Some(Instant::now());
                         let _ = this.update(cx, |streams, _| {
                             if let Some(entry) = streams.entries.get_mut(&id)
+                                && entry.generation == generation
                                 && let Some(mut t) = entry.transport.take()
                             {
                                 t.stop_now();
@@ -976,6 +977,20 @@ async fn start_scrcpy(
     // The encoder sends its first frame right away; give it 3 s.
     let deadline = Instant::now() + Duration::from_secs(3);
     while !push_active.load(Ordering::Relaxed) && Instant::now() < deadline {
+        let still_mine = this
+            .read_with(cx, |streams, _| {
+                streams.entries.get(id).is_some_and(|e| {
+                    e.generation == generation
+                        && e.transport.as_ref().is_some_and(|t| {
+                            Arc::ptr_eq(&t.push_active, &push_active)
+                                && !t.scrcpy.as_ref().is_some_and(scrcpy::Session::ended)
+                        })
+                })
+            })
+            .unwrap_or(false);
+        if !still_mine {
+            return ScrcpyStart::Gone;
+        }
         cx.background_executor()
             .timer(Duration::from_millis(30))
             .await;
@@ -989,6 +1004,11 @@ async fn start_scrcpy(
     );
     let _ = this.update(cx, |streams, _| {
         if let Some(entry) = streams.entries.get_mut(id)
+            && entry.generation == generation
+            && entry
+                .transport
+                .as_ref()
+                .is_some_and(|t| Arc::ptr_eq(&t.push_active, &push_active))
             && let Some(mut t) = entry.transport.take()
         {
             t.stop_now();
