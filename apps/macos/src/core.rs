@@ -1772,6 +1772,9 @@ impl Core {
         // Before anything renders or a card takes the keyboard: the
         // Viewer's composition ends with the Takeover.
         crate::mac::viewer_input::takeover_changed(id, stop);
+        if !stop {
+            crate::mac::passthrough::takeover_ended(id);
+        }
         crate::mac::recording::note(
             id,
             serde_json::json!({ "action": if stop { "takeoverStart" } else { "takeoverEnd" } }),

@@ -166,6 +166,26 @@ pub(super) async fn handle(
             Ok(json!({ "moved": moved }))
         }
         "debugViewer" => debug_viewer(core, cx),
+        // Viewer Passthrough's spike (ADR 0029): its state and measures;
+        // `reset` starts the measures anew, `resize` sizes the Viewer.
+        "debugPassthrough" => {
+            let action = p.string("action");
+            if action.as_deref() == Some("resize") {
+                let width = p.number("width").unwrap_or(900.0);
+                let height = p.number("height").unwrap_or(600.0);
+                if let Err(e) = cx.update(|_| crate::mac::passthrough::debug_resize(width, height))
+                {
+                    return Some(Err(ControlError::failed(e)));
+                }
+            }
+            if action.as_deref() == Some("end") {
+                let why = p.string("why").unwrap_or_else(|| "lock".into());
+                if let Err(e) = crate::mac::passthrough::end(&why) {
+                    return Some(Err(ControlError::invalid(e)));
+                }
+            }
+            Ok(crate::mac::passthrough::debug(action.as_deref()))
+        }
         "debugStreams" => {
             // Each display's capture stream: running, showing another
             // screen, frames delivered, restarts.
@@ -1223,6 +1243,17 @@ async fn debug_show(
     }
     // The display's Window Turn line on its tile (ADR 0030): who waits
     // for its window, or where its window is for now.
+    // Viewer Passthrough's cursor layer at `x`, `y` (global top-left
+    // points) for `ms`, with Passthrough off.
+    if surface == "passthrough-cursor" {
+        let at = (
+            p.number("x").unwrap_or(200.0),
+            p.number("y").unwrap_or(200.0),
+        );
+        let ms = p.int("ms").unwrap_or(2000).max(0) as u64;
+        cx.update(|_| crate::mac::passthrough::preview_cursor(at, ms));
+        return Ok(json!({ "shown": at }));
+    }
     if surface == "turn-line" {
         display(core, p, true, cx)?;
         return Ok(core.read_with(

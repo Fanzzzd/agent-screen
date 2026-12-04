@@ -618,6 +618,8 @@ fn watch_input() {
         crate::mac::real_input::watch();
         // After real_input::watch: a tap inserted later runs first.
         viewer_input::install_private_press();
+        // After the private press: Passthrough's tap sees each event first.
+        crate::mac::passthrough::install();
     });
 }
 
@@ -679,6 +681,7 @@ pub fn start(core: Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<Shell>> 
     })
     .detach();
     install_quit_handlers(&core, mtm, cx);
+    watch_passthrough(&core, cx);
     cursor_guard(core, cx);
     // Permissions: the icon shows what's missing, and the setup window
     // opens by itself at launch. Checked often while the user is granting,
@@ -8867,6 +8870,41 @@ pub fn beep() {
     objc2_app_kit::NSBeep();
 }
 
+/// Tell Viewer Passthrough who holds each Agent Display, on every change
+/// (ADR 0029). Only with the spike's flag.
+fn watch_passthrough(core: &Entity<Core>, cx: &mut App) {
+    use agent_screen_model::passthrough::Holder;
+    if !crate::mac::passthrough::enabled() {
+        return;
+    }
+    let publish = |core: &Core| {
+        let displays = core
+            .displays
+            .virtual_displays()
+            .map(|d| {
+                let holder = if d.is_ended() {
+                    Holder::Review
+                } else if d.owner.is_none() {
+                    Holder::Manual
+                } else if d.takeover {
+                    Holder::Takeover
+                } else {
+                    Holder::Live
+                };
+                let shown = crate::mac::passthrough::Shown {
+                    holder,
+                    keyboard_borrow: d.keyboard_borrowed(),
+                };
+                (d.id, shown)
+            })
+            .collect();
+        crate::mac::passthrough::publish_displays(displays);
+    };
+    publish(core.read(cx));
+    cx.observe(core, move |core, cx| publish(core.read(cx)))
+        .detach();
+}
+
 /// Keep the user's cursor off Agent Displays. They sit outside anything the
 /// user can see, so a cursor there is lost. A window manager can warp it
 /// there: AeroSpace's `move-mouse monitor-lazy-center` does when focus
@@ -8943,6 +8981,11 @@ fn pull_cursor_back(areas: &[Rect], last_good: Option<(f64, f64)>) -> Option<(f6
     let at = (at.x, at.y);
     if !areas.iter().any(|area| area.contains(at)) {
         return Some(at);
+    }
+    // Viewer Passthrough holds the pointer there on purpose; its leave
+    // puts it back (ADR 0029).
+    if crate::mac::passthrough::on_display().is_some_and(|d| d.contains(at)) {
+        return last_good;
     }
     let back = last_good.unwrap_or_else(|| cg::display_bounds(cg::main_display()).mid());
     log::debug!("cursor pulled back from {at:?} to {back:?}");

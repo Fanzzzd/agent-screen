@@ -367,6 +367,25 @@ pub fn dropdown_app() -> Result<PathBuf> {
     swift_app("dropdown", "Dropdown")
 }
 
+/// tools/sidebar.swift as an app: a sidebar of tabs that switch the page on
+/// the mouse up, each taking a click the way one kind of AppKit code does,
+/// WeCom's two among them.
+pub fn sidebar_app() -> Result<PathBuf> {
+    swift_app("sidebar", "Sidebar")
+}
+
+/// tools/pad.swift as an app: a plain window that writes where each mouse
+/// event and the pointer itself are, for Viewer Passthrough's checks.
+pub fn pad_app() -> Result<PathBuf> {
+    swift_app("pad", "Pad")
+}
+
+/// Viewer Passthrough's spike (ADR 0029) is on for this run:
+/// `AGENTSCREEN_PROTO_PASSTHROUGH=1` in the script's environment.
+pub fn passthrough_on() -> bool {
+    env_is("AGENTSCREEN_PROTO_PASSTHROUGH", "1")
+}
+
 /// tools/qtlist.py as an app: a real Qt search box with a list of results,
 /// run by PySide6 from a venv in target/e2e/qtenv. The first call
 /// makes the venv with uv and downloads PySide6 (about 350 MB). None when
@@ -1650,6 +1669,15 @@ fn with_idle_secs(env: &[(&str, &str)]) -> Vec<(String, String)> {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
     all.push(("AGENTSCREEN_IDLE_SECS".into(), idle_secs_of(env)));
+    // The spike's flag reaches every script's instance, and an instance
+    // started without it is not reused (ADR 0029).
+    if passthrough_on()
+        && !env
+            .iter()
+            .any(|(k, _)| *k == "AGENTSCREEN_PROTO_PASSTHROUGH")
+    {
+        all.push(("AGENTSCREEN_PROTO_PASSTHROUGH".into(), "1".into()));
+    }
     all
 }
 
