@@ -15,6 +15,7 @@ use crate::mac::permissions::{Permission, Status};
 use agent_screen_model::arrangement::{ParkChoice, ParkMode, ParkSetting, Side};
 use agent_screen_model::autonomy::{Mode, YoloEnd};
 use agent_screen_model::location::Temporary;
+use agent_screen_model::update::Channel;
 use gpui::{
     AnyElement, App, Context, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, ObjectFit, ParentElement, Render, Role, SharedString,
@@ -76,6 +77,8 @@ pub struct Setup {
     pub park: ParkSetting,
     /// The side Universal Control's stored links ask for.
     pub uc_recommended: Option<Side>,
+    /// The feed updates come from: releases or nightly builds (ADR 0012).
+    pub update_channel: Channel,
     /// Whether agents may report Agent Screen bugs (ADR 0024).
     pub reports_on: bool,
     /// Returned windows wait on the Transit Display (ADR 0031).
@@ -265,6 +268,7 @@ impl Setup {
                 ..ParkSetting::default()
             },
             uc_recommended: None,
+            update_channel: crate::mac::update::channel(),
             reports_on: true,
             transit_on: false,
             spaces_shared: false,
@@ -437,7 +441,14 @@ impl Render for Setup {
                 t("Agent Displays", "Agent 显示器"),
                 displays,
                 &theme,
-            ));
+            ))
+            .when(ready, |d| {
+                d.child(section(
+                    t("Updates", "更新"),
+                    vec![self.updates_row(&theme).into_any_element()],
+                    &theme,
+                ))
+            });
         let footer = div()
             .px(px(32.))
             .pt(px(12.))
@@ -1224,6 +1235,51 @@ impl Setup {
             t("Side of Your Screens", "放在屏幕哪一侧").into(),
             detail.into(),
             None,
+            control,
+            theme,
+        )
+    }
+
+    /// The update channel (ADR 0012): Stable takes releases, Nightly the
+    /// daily builds of main. Names the running version, a nightly's with
+    /// its commit, so the user can tell which they have.
+    fn updates_row(&self, theme: &Theme) -> impl IntoElement {
+        let shell = self.shell.clone();
+        let control = segmented(
+            "setup-update",
+            [
+                (
+                    Channel::Stable,
+                    Channel::Stable.as_str(),
+                    t("Stable", "稳定版"),
+                ),
+                (
+                    Channel::Nightly,
+                    Channel::Nightly.as_str(),
+                    t("Nightly", "每日构建"),
+                ),
+            ],
+            self.update_channel,
+            theme,
+            move |channel, cx| {
+                tell(&shell, cx, move |shell, cx| {
+                    shell.choose_update_channel(channel, cx);
+                })
+            },
+        );
+        let detail = match self.update_channel {
+            Channel::Stable => t("Releases only.", "仅正式发布的版本。"),
+            Channel::Nightly => t(
+                "Daily builds from main before the next release.",
+                "来自 main 的每日构建，提前体验新修复。",
+            ),
+        };
+        let version = running_version();
+        item(
+            badge("icons/check.svg", theme.accent, false),
+            t("Update Channel", "更新渠道").into(),
+            detail.into(),
+            Some((tf!("Version {version}", "版本 {version}"), theme.secondary)),
             control,
             theme,
         )
@@ -2215,6 +2271,63 @@ pub fn park_segments(
                 )
                 .child(label)
         }))
+}
+
+/// The running version as Settings names it: a nightly's with its
+/// commit, `0.1.50-nightly.20261204.1 (abc1234)`.
+fn running_version() -> String {
+    let build = agent_screen_mcp::diagnostics::build_identity(env!("CARGO_PKG_VERSION"));
+    match build.git_revision.as_deref().and_then(|r| r.get(..7)) {
+        Some(short) if agent_screen_model::update::is_nightly_version(&build.package_version) => {
+            format!("{} ({short})", build.package_version)
+        }
+        _ => build.package_version,
+    }
+}
+
+/// Two or more choices in a pill, the chosen one filled: `id-<name>` for
+/// each segment's element id, for scripts and accessibility.
+fn segmented<T: Copy + PartialEq + 'static, const N: usize>(
+    id: &str,
+    options: [(T, &str, &'static str); N],
+    chosen: T,
+    theme: &Theme,
+    pick: impl Fn(T, &mut App) + Clone + 'static,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_none()
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded_full()
+        .bg(theme.card)
+        .children(options.map(|(value, name, label)| {
+            let pick = pick.clone();
+            let chosen = chosen == value;
+            div()
+                .id(gpui::ElementId::Name(format!("{id}-{name}").into()))
+                .role(Role::Button)
+                .aria_label(label)
+                .h(px(24.))
+                .px(px(14.))
+                .flex()
+                .items_center()
+                .rounded_full()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .when(chosen, |d| {
+                    d.bg(theme.accent.opacity(0.9)).text_color(gpui::white())
+                })
+                .when(!chosen, |d| {
+                    d.text_color(theme.label)
+                        .hover(|s| s.bg(theme.control_hover))
+                })
+                .active(|s| s.opacity(0.7))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .keyboard(move |cx| pick(value, cx), theme)
+                .child(label)
+        }))
+        .into_any_element()
 }
 
 /// A button the keyboard reaches: Tab stops on it, Return or Space

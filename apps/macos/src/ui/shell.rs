@@ -908,6 +908,10 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
             TIDIED.with(|t| t.set(true));
             if plans.is_empty() {
                 if !crate::mac::devtools::any_agents() {
+                    if crate::mac::update::disarming() {
+                        crate::mac::update::when_disarmed(native::reply_terminate);
+                        return true;
+                    }
                     return false;
                 }
                 // Left running, the agents' browser would take the user's
@@ -915,7 +919,9 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
                 // may take seconds to quit.
                 std::thread::spawn(|| {
                     crate::mac::devtools::end_agents(true);
-                    native::reply_terminate();
+                    native::main_async(|| {
+                        crate::mac::update::when_disarmed(native::reply_terminate);
+                    });
                 });
                 return true;
             }
@@ -923,7 +929,9 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
             std::thread::spawn(move || {
                 dismissal::execute(&plans, main.as_deref());
                 crate::mac::devtools::end_agents(true);
-                native::reply_terminate();
+                native::main_async(|| {
+                    crate::mac::update::when_disarmed(native::reply_terminate);
+                });
             });
             true
         });
@@ -1969,7 +1977,7 @@ impl Shell {
     /// disk.
     fn preview_crash_card(&mut self, cx: &mut Context<Self>) {
         self.crash = Some(agent_screen_model::crash::Record::panic(
-            env!("CARGO_PKG_VERSION"),
+            &agent_screen_mcp::diagnostics::release_version(env!("CARGO_PKG_VERSION")),
             crate::reports::now_ms(),
             std::process::id(),
             "debugShow crash-card preview",
@@ -2428,6 +2436,17 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Task<Result<(), crate::mac::display::ArrangeError>> {
         self.core.update(cx, |core, cx| core.arrange(tiles, cx))
+    }
+
+    /// The update channel, as Settings' segment sets it (ADR 0012).
+    pub fn choose_update_channel(
+        &mut self,
+        channel: agent_screen_model::update::Channel,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let changed = update::set_channel(channel);
+        self.push_setup(cx);
+        changed
     }
 
     /// Turn On YOLO, in the confirmation: the glow previews once for 2 s.
@@ -8073,6 +8092,7 @@ impl Shell {
         let pinned: Vec<String> = self.conflicts.iter().map(|(w, _)| w.clone()).collect();
         let wallpaper = crate::mac::app::custom_wallpaper();
         let park = self.park_state(cx);
+        let update_channel = update::channel();
         let reports_on = self.reports.automatic;
         let transit_on = self.core.read(cx).displays.transit.enabled;
         let spaces_shared = self.spaces_shared || self.spaces_preview;
@@ -8110,6 +8130,7 @@ impl Shell {
                 setup.pinned = pinned;
                 setup.wallpaper = wallpaper;
                 (setup.park, setup.uc_recommended) = park;
+                setup.update_channel = update_channel;
                 setup.reports_on = reports_on;
                 setup.transit_on = transit_on;
                 setup.spaces_shared = spaces_shared;

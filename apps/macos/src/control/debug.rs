@@ -435,6 +435,10 @@ pub(super) async fn handle(
                 "agentDisplays": crate::mac::update::agents_using(),
                 "installs": crate::mac::update::debug_installs(),
                 "card": card,
+                // Settings' channel and the feed Sparkle's next check reads.
+                "channel": crate::mac::update::channel().as_str(),
+                "feed": crate::mac::update::feed(),
+                "version": agent_screen_mcp::diagnostics::release_version(env!("CARGO_PKG_VERSION")),
             }))
         }
         // Test hook: the user's left click at a global point, as the global
@@ -1597,6 +1601,37 @@ async fn debug_show(
             })
             .map_err(|e| ControlError::failed(e.to_string()))?;
         return park_state(&shell, changed, cx);
+    }
+    // The update channel (ADR 0012), as a click on that segment of
+    // Settings' Updates row, without opening Settings; or Settings opened
+    // at the row. The e2e instance only: it keeps its channel in
+    // `update-channel-e2e.json`, never the user's file.
+    if let Some(channel) = match surface.as_str() {
+        "setup-updates" => Some(None),
+        "update-stable" => Some(Some(agent_screen_model::update::Channel::Stable)),
+        "update-nightly" => Some(Some(agent_screen_model::update::Channel::Nightly)),
+        _ => None,
+    } {
+        if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
+            return Err(ControlError::invalid(
+                "update channel previews require the isolated e2e instance",
+            ));
+        }
+        let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
+        let changed = shell
+            .update(cx, |shell, cx| match channel {
+                Some(channel) => shell.choose_update_channel(channel, cx),
+                None => {
+                    shell.open_setup(cx);
+                    false
+                }
+            })
+            .map_err(|e| ControlError::failed(e.to_string()))?;
+        return Ok(json!({
+            "changed": changed,
+            "channel": crate::mac::update::channel().as_str(),
+            "feed": crate::mac::update::feed(),
+        }));
     }
     // The mode, as the user would change it, on the e2e instance only:
     // a test never changes the developer's mode (ADR 0025).

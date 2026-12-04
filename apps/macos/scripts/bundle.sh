@@ -41,9 +41,12 @@ cp resources/Info.plist "$app/Contents/Info.plist"
 # CFBundleVersion with the feed's, and the template's "1" ranks above every
 # 0.x release, so an installed local build said it was up to date while
 # showing version 0.1.0.
-version="$(awk -F'"' '/^version/ { print $2; exit }' Cargo.toml)"
+# A Nightly build's AGENTSCREEN_VERSION (release.sh) goes in instead, and
+# CFBundleVersion has it with ".nightly.": Sparkle ignores everything from
+# a '-' on.
+version="${AGENTSCREEN_VERSION:-$(awk -F'"' '/^version/ { print $2; exit }' Cargo.toml)}"
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
-plutil -replace CFBundleVersion -string "$version" "$app/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "${version/-nightly./.nightly.}" "$app/Contents/Info.plist"
 if [[ "$config" != release ]]; then
   plutil -replace CFBundleIdentifier -string app.agentscreen.AgentScreen.dev "$app/Contents/Info.plist"
   plutil -replace CFBundleName -string "Agent Screen Dev" "$app/Contents/Info.plist"

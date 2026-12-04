@@ -603,9 +603,10 @@ fn main() {
         // Displays an abort removed fall between this line and the last
         // one before it.
         lifecycle::line(&format!(
-            "app started pid={} version={}",
+            "app started pid={} version={} channel={}",
             std::process::id(),
-            env!("CARGO_PKG_VERSION")
+            agent_screen_mcp::diagnostics::release_version(env!("CARGO_PKG_VERSION")),
+            mac::update::channel().as_str()
         ));
         // No permission prompts at launch: the setup window asks when
         // the user clicks, so each prompt comes with its reason.

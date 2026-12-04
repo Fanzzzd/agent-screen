@@ -20,11 +20,47 @@
 # SUPublicEDKey in Info.plist. SPARKLE_ED_KEY holds the private key, as CI
 # passes it, or SPARKLE_ED_KEY_FILE a file with it. Without either the
 # appcast is left out, for a local build.
+#
+# A Nightly build (nightly.yml) sets AGENTSCREEN_CHANNEL=nightly and
+# AGENTSCREEN_VERSION=X.Y.Z-nightly.YYYYMMDD.N
+# (.github/scripts/nightly-version.sh). The app then calls itself that
+# version, CFBundleVersion and the feed carry it with ".nightly." (Sparkle
+# ignores everything from a '-' on), the DMG and appcast point at the
+# AGENTSCREEN_RELEASE_TAG release ("nightly"), AGENTSCREEN_STABLE_APPCAST,
+# the latest release's appcast.xml, adds that release to the feed, and no
+# cask is written. Unset, the build is the release of Cargo.toml's
+# version, as before.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 target="$(cd ../.. && pwd)/target"
-version="$(awk -F'"' '/^version/ { print $2; exit }' Cargo.toml)"
+channel="${AGENTSCREEN_CHANNEL:-stable}"
+case "$channel" in
+  stable)
+    if [[ -n "${AGENTSCREEN_VERSION:-}" ]]; then
+      echo "error: AGENTSCREEN_VERSION is for AGENTSCREEN_CHANNEL=nightly; a release takes Cargo.toml's version" >&2
+      exit 1
+    fi
+    version="$(awk -F'"' '/^version/ { print $2; exit }' Cargo.toml)"
+    tag="${AGENTSCREEN_RELEASE_TAG:-v$version}"
+    ;;
+  nightly)
+    version="${AGENTSCREEN_VERSION:-}"
+    if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$ ]]; then
+      echo "error: AGENTSCREEN_CHANNEL=nightly needs AGENTSCREEN_VERSION=X.Y.Z-nightly.YYYYMMDD.N, not '$version'" >&2
+      exit 1
+    fi
+    # bundle.sh and the crates' build scripts read it.
+    export AGENTSCREEN_VERSION="$version"
+    tag="${AGENTSCREEN_RELEASE_TAG:-nightly}"
+    ;;
+  *)
+    echo "error: AGENTSCREEN_CHANNEL is stable or nightly, not '$channel'" >&2
+    exit 1
+    ;;
+esac
+# What Sparkle compares: no '-'.
+bundle_version="${version/-nightly./.nightly.}"
 profile="${NOTARY_PROFILE:-agent-screen}"
 # The macOS the app needs: bundle.sh builds for it, and the appcast tells
 # older Macs to skip the update.
@@ -55,7 +91,7 @@ AGENTSCREEN_SIGN_IDENTITY="$identity" scripts/bundle.sh release >/dev/null
 app="$target/Agent Screen.app"
 plist="$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $version" "$plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $bundle_version" "$plist"
 # Notarization wants the hardened runtime and a secure timestamp.
 codesign --force --options runtime --timestamp --sign "$identity" "$app" 2>/dev/null
 codesign --verify --strict "$app"
@@ -91,26 +127,19 @@ if [[ -n "$key_file" ]]; then
   ../../.github/scripts/check-sparkle-key.sh "$key_file" "$plist"
   sparkle="$(scripts/sparkle.sh)"
   signature="$("$sparkle/bin/sign_update" --ed-key-file "$key_file" "$dmg")"
-  cat >"$appcast" <<APPCAST
-<?xml version="1.0" encoding="utf-8"?>
-<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
-  <channel>
-    <title>Agent Screen</title>
-    <item>
-      <title>Agent Screen $version</title>
-      <pubDate>$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S +0000')</pubDate>
-      <sparkle:version>$version</sparkle:version>
-      <sparkle:shortVersionString>$version</sparkle:shortVersionString>
-      <sparkle:minimumSystemVersion>$minimum</sparkle:minimumSystemVersion>
-      <sparkle:releaseNotesLink>https://github.com/$repo/releases/tag/v$version</sparkle:releaseNotesLink>
-      <enclosure url="${AGENTSCREEN_UPDATE_URL:-https://github.com/$repo/releases/download/v$version/AgentScreen-$version.dmg}" $signature type="application/octet-stream"/>
-    </item>
-  </channel>
-</rss>
-APPCAST
+  scripts/appcast.sh "$version" "$bundle_version" "$minimum" \
+    "https://github.com/$repo/releases/tag/$tag" \
+    "${AGENTSCREEN_UPDATE_URL:-https://github.com/$repo/releases/download/$tag/AgentScreen-$version.dmg}" \
+    "$signature" ${AGENTSCREEN_STABLE_APPCAST:+"$AGENTSCREEN_STABLE_APPCAST"} >"$appcast"
   echo "$appcast"
 else
   echo "warning: no SPARKLE_ED_KEY or SPARKLE_ED_KEY_FILE; no appcast.xml" >&2
+fi
+
+if [[ "$channel" == nightly ]]; then
+  # The tap installs releases only.
+  echo "$dmg"
+  exit 0
 fi
 
 # The Homebrew cask for this release, for a tap repo's Casks folder.
