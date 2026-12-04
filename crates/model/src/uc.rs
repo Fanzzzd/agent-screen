@@ -399,6 +399,10 @@ pub fn diagnose(links: Result<Vec<Link>, Unreadable>, inventory: &Inventory) -> 
         .filter_map(|l| match (resolves(&l.first), resolves(&l.second)) {
             (true, false) if unique(&l.first) => Some(l.first.device.as_str()),
             (false, true) if unique(&l.second) => Some(l.second.device.as_str()),
+            (true, true) if unique(&l.first) && !unique(&l.second) => Some(l.first.device.as_str()),
+            (true, true) if !unique(&l.first) && unique(&l.second) => {
+                Some(l.second.device.as_str())
+            }
             _ => None,
         })
         .collect();
@@ -418,6 +422,9 @@ pub fn diagnose(links: Result<Vec<Link>, Unreadable>, inventory: &Inventory) -> 
     let mut peers: Vec<&str> = Vec::new();
     let mut out = Vec::new();
     for link in &links {
+        // Whether a shared built-in display against one that isn't told
+        // the ends apart: the end that isn't built in is this Mac's.
+        let mut told_apart = false;
         // Which end is this Mac's: true for `second`.
         let local_second = match local_device {
             Some(device) if link.second.device == device => Some(true),
@@ -451,6 +458,7 @@ pub fn diagnose(links: Result<Vec<Link>, Unreadable>, inventory: &Inventory) -> 
                     if one.id == two.id {
                         Some(false)
                     } else if one.builtin != two.builtin {
+                        told_apart = true;
                         Some(one.builtin)
                     } else {
                         out.push(Diagnosis::Ambiguous);
@@ -479,15 +487,20 @@ pub fn diagnose(links: Result<Vec<Link>, Unreadable>, inventory: &Inventory) -> 
         };
         // Edge 1: the first display's left meets the second's right, so
         // the other Mac is right of a local second end, left of a local
-        // first end. Two ends that both resolved, with this Mac's device
-        // unknown, give no side.
-        let both = resolves(&link.first) && resolves(&link.second) && local_device.is_none();
+        // first end. Without a learned local device, neither two resolved
+        // ends (unless told apart) nor a lone built-in match can prove which
+        // Mac owns the shared built-in UUID, so the side stays None.
+        let both = resolves(&link.first)
+            && resolves(&link.second)
+            && local_device.is_none()
+            && !told_apart;
+        let unverified_builtin = local_device.is_none() && display.builtin && !told_apart;
         let toward = if local_second == Some(true) {
             Side::Right
         } else {
             Side::Left
         };
-        let side = (link.edge == EDGE_FIRST_LEFT && !both).then_some(toward);
+        let side = (link.edge == EDGE_FIRST_LEFT && !both && !unverified_builtin).then_some(toward);
         out.push(match display.class {
             Class::User | Class::MirrorSecondary => Diagnosis::OnUser {
                 peer,
@@ -506,6 +519,20 @@ pub fn diagnose(links: Result<Vec<Link>, Unreadable>, inventory: &Inventory) -> 
         return no_link(inventory);
     }
     out
+}
+
+/// The side Agent Displays park on in Auto (ADR 0026): away from the
+/// other Macs Universal Control has stored links to. Every stored link
+/// with a known side counts, on a user display or a hidden one. None when
+/// no link gives a side, or when other Macs sit on both sides: then no
+/// side is free, and the side in effect stays.
+pub fn recommended_side(diagnoses: &[Diagnosis]) -> Option<Side> {
+    let mut sides = diagnoses.iter().filter_map(|d| match d {
+        Diagnosis::OnUser { side, .. } | Diagnosis::OnHidden { side, .. } => *side,
+        _ => None,
+    });
+    let first = sides.next()?;
+    sides.all(|s| s == first).then_some(first.other())
 }
 
 /// No stored link here: who would catch a Mac on each side.
@@ -730,6 +757,10 @@ mod tests {
 
     #[test]
     fn a_link_on_the_built_in_display_is_on_user() {
+        // Without a unique non-built-in display to identify this Mac, a lone
+        // built-in UUID match could be a same-model peer's built-in while our
+        // external display is offline, so `side` stays None and Auto never
+        // reverses its inferred side.
         let inv = developer();
         let d = diagnose(Ok(vec![link(1, (PEER, away()), (HERE, uuid(1)))]), &inv);
         assert_eq!(
@@ -737,19 +768,62 @@ mod tests {
             [Diagnosis::OnUser {
                 peer: 1,
                 display: 1,
-                side: Some(Side::Right)
+                side: None,
             }]
         );
         assert!(!d[0].needs_fix());
+        assert_eq!(recommended_side(&d), None);
         let d = diagnose(Ok(vec![link(1, (HERE, uuid(1)), (PEER, away()))]), &inv);
         assert_eq!(
             d,
             [Diagnosis::OnUser {
                 peer: 1,
                 display: 1,
-                side: Some(Side::Left)
+                side: None,
             }]
         );
+        assert_eq!(recommended_side(&d), None);
+
+        // Once this Mac has a unique (non-built-in) user display, the side
+        // is proven and Auto parks away from it.
+        let mut with_ext = developer();
+        with_ext.displays.push(crate::inventory::Online {
+            id: 2,
+            uuid: uuid(2),
+            name: "Studio Display".into(),
+            bounds: crate::model::Rect::new(1728., 0., 2560., 1440.),
+            class: Class::User,
+            builtin: false,
+            main: false,
+            active: true,
+            mirror_of: None,
+        });
+        let d = diagnose(
+            Ok(vec![link(1, (PEER, away()), (HERE, uuid(2)))]),
+            &with_ext,
+        );
+        assert_eq!(
+            d,
+            [Diagnosis::OnUser {
+                peer: 1,
+                display: 2,
+                side: Some(Side::Right),
+            }]
+        );
+        assert_eq!(recommended_side(&d), Some(Side::Left));
+        let d = diagnose(
+            Ok(vec![link(1, (HERE, uuid(2)), (PEER, away()))]),
+            &with_ext,
+        );
+        assert_eq!(
+            d,
+            [Diagnosis::OnUser {
+                peer: 1,
+                display: 2,
+                side: Some(Side::Left),
+            }]
+        );
+        assert_eq!(recommended_side(&d), Some(Side::Right));
     }
 
     #[test]
@@ -777,11 +851,66 @@ mod tests {
                 peer: 1,
                 display: 30,
                 class: Class::Closet,
-                side: None
+                side: Some(Side::Right)
             }]
         );
         assert!(d[0].needs_fix());
         assert_eq!(d[0].park_instead(), None);
+        // The other Mac sits right of the closet: Auto parks on the left.
+        assert_eq!(recommended_side(&d), Some(Side::Left));
+    }
+
+    #[test]
+    fn auto_parks_away_from_every_peer_with_a_known_side() {
+        let on_user = |side| Diagnosis::OnUser {
+            peer: 1,
+            display: 1,
+            side,
+        };
+        let on_hidden = |side| Diagnosis::OnHidden {
+            peer: 2,
+            display: 30,
+            class: Class::Closet,
+            side,
+        };
+        assert_eq!(
+            recommended_side(&[on_user(Some(Side::Right))]),
+            Some(Side::Left)
+        );
+        assert_eq!(
+            recommended_side(&[on_hidden(Some(Side::Left))]),
+            Some(Side::Right)
+        );
+        // Two links on one side agree; an unknown side doesn't count.
+        assert_eq!(
+            recommended_side(&[
+                on_user(Some(Side::Right)),
+                on_hidden(None),
+                on_hidden(Some(Side::Right))
+            ]),
+            Some(Side::Left)
+        );
+        // Peers on both sides: no side is free.
+        assert_eq!(
+            recommended_side(&[on_user(Some(Side::Right)), on_hidden(Some(Side::Left))]),
+            None
+        );
+        // No link, or none with a side.
+        assert_eq!(recommended_side(&[]), None);
+        assert_eq!(recommended_side(&[Diagnosis::NoLink]), None);
+        assert_eq!(recommended_side(&[on_user(None)]), None);
+        assert_eq!(
+            recommended_side(&[Diagnosis::EdgeHeld {
+                side: Side::Right,
+                holder: 10,
+                class: Class::Ours
+            }]),
+            None
+        );
+        assert_eq!(
+            recommended_side(&[Diagnosis::EndpointOffline { peer: 1 }]),
+            None
+        );
     }
 
     #[test]
@@ -828,13 +957,14 @@ mod tests {
             ]),
             &inv,
         );
+        // The closet tells the ends apart, so the side is known even so.
         assert_eq!(
             d[0],
             Diagnosis::OnHidden {
                 peer: 1,
                 display: 30,
                 class: Class::Closet,
-                side: None
+                side: Some(Side::Right)
             }
         );
     }
@@ -896,7 +1026,7 @@ mod tests {
             [Diagnosis::OnUser {
                 peer: 1,
                 display: 1,
-                side: Some(Side::Right)
+                side: None,
             }]
         );
     }

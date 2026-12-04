@@ -13,7 +13,7 @@ An Agent Session's handle to one of the user's active physical screens (main or 
 _Avoid_: host screen, real monitor, primary display (external displays are User Displays too)
 
 **Spare**:
-An Agent Display that closed while empty and stays connected, out of sight, for a few minutes, so the next display of its size reuses it instead of adding one. It belongs to no Agent Session and shows nowhere in the UI.
+An Agent Display that closed while empty and stays connected, out of sight, so the next display of its size reuses it instead of adding one: as long as displays were used within the last hour, and a few minutes past that. It belongs to no Agent Session and shows nowhere in the UI.
 _Avoid_: pooled display, idle display
 
 **Transit Display** (中转区):
@@ -21,8 +21,12 @@ The one hidden display where a Handover waits when it returns without the user a
 _Avoid_: parking display (Agent Displays park on a side), closet (AeroSpace's), holding display, Review Display
 
 **Displays Window** (显示器窗口):
-The read-only window, from the menu bar icon's menu or Settings, that draws the user's own screens to scale and says what Universal Control's Stored Link means for the pointer. It draws no Hidden Display, writes no display configuration, no Universal Control preference and no system setting, and re-reads when it opens, becomes key or the displays change.
+The window, from the menu bar icon's menu or Settings, that draws the user's own screens to scale, lets the user arrange them (ADR 0034), holds the Park Side selector, and says what Universal Control's Stored Link means for the pointer. It draws no Hidden Display. The only display configuration it writes is the user's Apply; it writes no Universal Control preference. It re-reads when it opens, becomes key or the displays change.
 _Avoid_: display settings, arrangement panel
+
+**Park Side** (停放侧):
+The side of the user's screens Agent Displays park on: Auto, which takes the side away from the other Mac a Stored Link names, or Left or Right as the user picks it (ADR 0026). Settings calls it Side of Your Screens.
+_Avoid_: closet side (AeroSpace's closet follows it), parking direction
 
 **Hidden Display** (隐藏的显示器):
 An online display that isn't one of the user's screens: an Agent Display of any instance, a Spare or filler, the Transit Display, or AeroSpace's closet. UI copy calls the closet AeroSpace's hidden display (AeroSpace 的隐藏屏). Universal Control counts Hidden Displays like any other, so one can hold the outer edge where another Mac attaches.

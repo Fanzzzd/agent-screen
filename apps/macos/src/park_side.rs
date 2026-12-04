@@ -1,13 +1,15 @@
-//! The side of the user's screens Agent Displays park on (ADR 0026), the
-//! user's setting in Settings. Kept in `park-side-<instance>.json` in the
-//! state folder, so the e2e instance never changes the developer's side.
+//! The side of the user's screens Agent Displays park on (ADR 0026), and
+//! whether it follows Universal Control (Auto) or the user's pick
+//! (Manual). Kept in `park-side-<instance>.json` in the state folder, so
+//! the e2e instance never changes the developer's side.
 //!
-//! The file holds `{"side": "left"}` or `{"side": "right"}`. A value this
-//! version doesn't know, such as a later "auto", reads as the default,
-//! right, and stays in the file until the user picks a side.
+//! The file holds `{"side": "left" | "right", "mode": "auto" | "manual"}`
+//! (`arrangement::ParkSetting`). `side` is always the side in effect:
+//! AeroSpace's closet reads it from the default instance's file and moves
+//! to the same side. No file, or one without `mode`, is Auto.
 
-use agent_screen_model::arrangement::Side;
-use serde_json::{Value, json};
+use agent_screen_model::arrangement::{ParkSetting, Side};
+use agent_screen_model::uc::Diagnosis;
 use std::path::PathBuf;
 
 fn path() -> PathBuf {
@@ -15,22 +17,58 @@ fn path() -> PathBuf {
     agent_screen_mcp::endpoint::state_dir().join(format!("park-side-{instance}.json"))
 }
 
-/// The side in the file, right without one.
-pub fn load() -> Side {
-    std::fs::read_to_string(path())
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|v| v.get("side").and_then(Value::as_str).and_then(Side::parse))
-        .unwrap_or_default()
+/// The setting in the file, Auto on the right without one.
+pub fn load() -> ParkSetting {
+    ParkSetting::parse(std::fs::read_to_string(path()).ok().as_deref())
 }
 
-pub fn save(side: Side) {
+/// Whether the file exists: Auto writes it the first time it finds a peer
+/// side, even when that is the side in effect, so AeroSpace's closet
+/// follows.
+pub fn saved() -> bool {
+    path().exists()
+}
+
+pub fn save(setting: ParkSetting) {
     let path = path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let text = json!({ "side": side.as_str() }).to_string();
-    if let Err(error) = std::fs::write(&path, text) {
+    if let Err(error) = std::fs::write(&path, setting.to_json()) {
         log::warn!("park side: {}: {error}", path.display());
+    }
+}
+
+/// The side Universal Control's stored links ask for, read now. Off the
+/// main thread: it reads CoreGraphics and CFPreferences.
+///
+/// A test build on the e2e instance takes a made-up peer from
+/// AGENTSCREEN_TEST_UC_PEER (`left`, `right` or `none`), so scripts don't
+/// depend on the developer's own link.
+pub fn recommended() -> Option<Side> {
+    if let Some(peer) = test_peer() {
+        return peer.map(Side::other);
+    }
+    let snapshot = crate::mac::uc::snapshot(&Default::default());
+    recommended_in(&snapshot.diagnoses)
+}
+
+pub fn recommended_in(diagnoses: &[Diagnosis]) -> Option<Side> {
+    if let Some(peer) = test_peer() {
+        return peer.map(Side::other);
+    }
+    agent_screen_model::uc::recommended_side(diagnoses)
+}
+
+/// The made-up peer side of a test build on the e2e instance: Some(None)
+/// for none.
+fn test_peer() -> Option<Option<Side>> {
+    if !cfg!(debug_assertions) || agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
+        return None;
+    }
+    let value = std::env::var("AGENTSCREEN_TEST_UC_PEER").ok()?;
+    match value.trim() {
+        "none" | "" => Some(None),
+        other => Side::parse(other).map(Some),
     }
 }

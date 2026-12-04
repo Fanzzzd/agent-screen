@@ -17,6 +17,7 @@ pub mod connect_policy;
 pub mod crash;
 pub mod devtools;
 pub mod direct_input;
+pub mod display_drag;
 pub mod display_picture;
 pub mod display_policy;
 pub mod ended;

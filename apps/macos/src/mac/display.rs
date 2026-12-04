@@ -35,6 +35,7 @@ unsafe extern "C" {
         options: *const c_void,
     ) -> i32;
     fn CGBeginDisplayConfiguration(config: *mut *mut c_void) -> i32;
+    fn CGCancelDisplayConfiguration(config: *mut c_void) -> i32;
     fn CGConfigureDisplayOrigin(config: *mut c_void, display: u32, x: i32, y: i32) -> i32;
     fn CGCompleteDisplayConfiguration(config: *mut c_void, option: u32) -> i32;
     fn CGConfigureDisplayMirrorOfDisplay(config: *mut c_void, display: u32, master: u32) -> i32;
@@ -1678,6 +1679,93 @@ fn tuck_away_restoring(
         !after.contains(&d) || (now.x, now.y) == (x, y)
     });
     !parking_refused() && restored && placed(id, &self::screens(&after, virtual_ids, &[]), arriving)
+}
+
+/// Why the user's arrangement from the Displays window didn't apply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArrangeError {
+    /// macOS refused the display configuration, with its `CGError`.
+    Refused(i32),
+    /// A display to move is no longer online, or is no user display.
+    Changed,
+    /// macOS took the configuration but put display `id` elsewhere.
+    Moved(u32),
+}
+
+/// Move the user's displays to `origins`, the main display at 0,0, in one
+/// display configuration, and park this instance's displays off the new
+/// arrangement in the same configuration, so no Agent Display ever meets
+/// a moved screen along an edge. Stored permanently, as System Settings
+/// stores the user's arrangement. Runs on the display worker
+/// (`configure`): the configuration waits on WindowServer.
+pub fn arrange(
+    tiles: &[agent_screen_model::display_drag::Tile],
+    virtual_ids: &[u32],
+) -> Result<(), ArrangeError> {
+    let online = cg::active_displays();
+    let mut live_editable: Vec<u32> = online
+        .iter()
+        .copied()
+        .filter(|&d| !cg::is_agent_screen(d) && !cg::is_closet(d) && cg::mirrors(d).is_none())
+        .collect();
+    live_editable.sort_unstable();
+    let mut draft_ids: Vec<u32> = tiles.iter().map(|t| t.id).collect();
+    draft_ids.sort_unstable();
+    draft_ids.dedup();
+    if tiles.is_empty()
+        || draft_ids != live_editable
+        || tiles.iter().any(|t| {
+            let now = cg::display_bounds(t.id);
+            (now.width - t.rect.width).abs() > 0.5 || (now.height - t.rect.height).abs() > 0.5
+        })
+        || !agent_screen_model::display_drag::valid(tiles)
+    {
+        return Err(ArrangeError::Changed);
+    }
+    let origins: Vec<(u32, (f64, f64))> =
+        tiles.iter().map(|t| (t.id, (t.rect.x, t.rect.y))).collect();
+    let screens = screens(&online, virtual_ids, &origins);
+    let parked = plan(&screens, &[]);
+    let code = unsafe {
+        let mut config = std::ptr::null_mut();
+        let begun = CGBeginDisplayConfiguration(&mut config);
+        if begun != 0 {
+            return Err(ArrangeError::Refused(begun));
+        }
+        for &(d, (x, y)) in origins.iter().chain(&parked) {
+            let err = CGConfigureDisplayOrigin(config, d, x.round() as i32, y.round() as i32);
+            if err != 0 {
+                CGCancelDisplayConfiguration(config);
+                log::warn!("arrangement {origins:?}: stage display {d} refused ({err})");
+                return Err(ArrangeError::Refused(err));
+            }
+        }
+        CGCompleteDisplayConfiguration(config, PERMANENTLY)
+    };
+    if code != 0 {
+        log::warn!("arrangement {origins:?}: refused ({code})");
+        return Err(ArrangeError::Refused(code));
+    }
+    log::info!("arrangement: user displays {origins:?}, Agent Displays {parked:?}");
+    // WindowServer reports the new bounds a moment after the change.
+    let started = std::time::Instant::now();
+    loop {
+        let off = origins.iter().find(|&&(d, (x, y))| {
+            let now = cg::display_bounds(d);
+            (now.x - x).abs() > 0.5 || (now.y - y).abs() > 0.5
+        });
+        match off {
+            None => return Ok(()),
+            Some(&(d, _)) if started.elapsed().as_secs() >= 3 => {
+                log::warn!(
+                    "arrangement: display {d} is at {:?}, not where it was put",
+                    cg::display_bounds(d)
+                );
+                return Err(ArrangeError::Moved(d));
+            }
+            Some(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
 }
 
 /// The side Agent Screen's displays park on, and the displays of ours that

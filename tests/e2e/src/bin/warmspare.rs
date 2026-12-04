@@ -1,7 +1,9 @@
 //! While the user is idle, Agent Screen makes the two spares the next two
 //! "+" or create_display of the default size take, so those add no display
 //! and nothing on the Mac stops drawing. The test build counts the user as
-//! idle at once (AGENTSCREEN_IDLE_SECS=0) and tidies every 15 s.
+//! idle at once (AGENTSCREEN_IDLE_SECS=0) and tidies every 25 s
+//! (AGENTSCREEN_TIDY_SECS), so the tidy that refills the pool after both
+//! are taken comes after the two counts, not inside the second.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e warmspare
 //!
@@ -21,7 +23,11 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en"), ("AGENTSCREEN_IDLE_SECS", "0")])?;
+        start_test_app(&[
+            ("AGENTSCREEN_LANG", "en"),
+            ("AGENTSCREEN_IDLE_SECS", "0"),
+            ("AGENTSCREEN_TIDY_SECS", "25"),
+        ])?;
         let result = test();
         stop_test_app();
         result
@@ -66,7 +72,7 @@ fn test() -> Result<()> {
     let first = create(&control, "first")?;
     // The tidies after the display was used make the spares, one each.
     let mut spares = Vec::new();
-    for _ in 0..60 {
+    for _ in 0..90 {
         sleep_ms(1000);
         spares = log()[from..]
             .lines()

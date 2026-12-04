@@ -4,9 +4,14 @@
 //! classes the e2e display as this instance's. Each `displays-*` surface
 //! renders in English and Chinese with its made-up diagnosis, its buttons
 //! and its lines, and is captured under target/e2e. The real Universal
-//! Control config decodes, or that check says why it doesn't. Read-only:
-//! no button is pressed, System Settings is never opened, no pointer or
-//! keyboard. The window shows on your screen for a few seconds.
+//! Control config decodes, or that check says why it doesn't. In
+//! `displays-multi` the arrangement editor drags a screen, snaps it flush
+//! and aligned, sets another main display, resets, fails an Apply as macOS
+//! would and applies the made-up screens, each step captured; a lone
+//! screen can't be dragged. Read-only for the real Mac: no button is
+//! pressed, no real arrangement is applied, System Settings is never
+//! opened, no pointer or keyboard. The window shows on your screen for a
+//! few seconds.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e displayspanel
 //!
@@ -29,8 +34,13 @@ const SURFACES: &[(&str, &str, &[&str])] = &[
         &["displays-open"],
     ),
     (
+        "displays-multi",
+        "uc: peer#1 linked to user display, right edge",
+        &["displays-open"],
+    ),
+    (
         "displays-closet-link",
-        "uc: peer#1 linked to closet display",
+        "uc: peer#1 linked to closet display, right edge",
         &["displays-how", "displays-open"],
     ),
     (
@@ -51,7 +61,7 @@ const SURFACES: &[(&str, &str, &[&str])] = &[
     ("displays-mirror", "uc: no stored link", &["displays-open"]),
     (
         "displays-fix",
-        "uc: peer#1 linked to closet display",
+        "uc: peer#1 linked to closet display, right edge",
         &["displays-fix-open", "displays-fix-done"],
     ),
 ];
@@ -237,6 +247,19 @@ fn surfaces(control: &Control, pid: u32, lang: &str) -> Result<()> {
             );
         }
         capture(pid, &format!("displayspanel-{surface}-{lang}"))?;
+        if *surface == "displays-closet-link" {
+            lone(control, lang)?;
+        }
+        if *surface == "displays-multi" {
+            check(
+                &format!("{lang}: displays-multi parks Auto on the left, away from the peer"),
+                w["park"]["mode"] == "auto"
+                    && w["park"]["side"] == "left"
+                    && w["park"]["recommended"] == "left",
+                w["park"].to_string(),
+            );
+            arrange(control, pid, lang)?;
+        }
     }
     control.call("debugShow", json!({ "surface": "displays-close" }))?;
     sleep_ms(500);
@@ -245,6 +268,149 @@ fn surfaces(control: &Control, pid: u32, lang: &str) -> Result<()> {
         &format!("{lang}: displays-close closes the window"),
         s["window"]["open"] == false && window(pid).is_none(),
         s["window"].to_string(),
+    );
+    Ok(())
+}
+
+fn arrange_call(control: &Control, args: Value) -> Result<Value> {
+    control.call("debugDisplaysArrange", args)
+}
+
+fn arrange_state(control: &Control) -> Result<Value> {
+    Ok(state(control)?["window"]["arrange"].clone())
+}
+
+fn tile(a: &Value, id: u64) -> Vec<f64> {
+    a["tiles"]
+        .as_array()
+        .and_then(|t| t.iter().find(|t| t["id"].as_u64() == Some(id)))
+        .and_then(|t| t["bounds"].as_array())
+        .map(|b| b.iter().filter_map(Value::as_f64).collect())
+        .unwrap_or_default()
+}
+
+/// A single screen: nothing to drag, and the window says one is connected.
+fn lone(control: &Control, lang: &str) -> Result<()> {
+    let a = arrange_state(control)?;
+    let refused = arrange_call(
+        control,
+        json!({ "action": "drag", "id": 1, "x": 100, "y": 100 }),
+    );
+    check(
+        &format!("{lang}: a lone screen can't be dragged"),
+        a["arrangeable"] == false && refused.is_err(),
+        format!("{a} {refused:?}"),
+    );
+    let lines = state(control)?["window"]["lines"].to_string();
+    let one = if lang == "en" {
+        "1 display connected"
+    } else {
+        "已连接 1 块显示器"
+    };
+    check(
+        &format!("{lang}: the window says one display is connected"),
+        lines.contains(one),
+        lines,
+    );
+    Ok(())
+}
+
+/// The editor on the made-up three screens: built-in 1728x1117 at 0,0
+/// (main), Studio Display 2560x1440 left of it, DELL 1920x1080 right of it.
+fn arrange(control: &Control, pid: u32, lang: &str) -> Result<()> {
+    let a = arrange_state(control)?;
+    check(
+        &format!("{lang}: three screens to arrange, nothing changed yet"),
+        a["arrangeable"] == true
+            && a["changed"] == false
+            && a["tiles"].as_array().map(Vec::len) == Some(3),
+        a.to_string(),
+    );
+    // Held: the dashed outline shows where the DELL started.
+    let held = arrange_call(
+        control,
+        json!({ "action": "drag", "id": 3, "x": 10, "y": 1130, "hold": true }),
+    )?;
+    sleep_ms(300);
+    capture(pid, &format!("displayspanel-drag-{lang}"))?;
+    arrange_call(control, json!({ "action": "drop" }))?;
+    check(
+        &format!("{lang}: dropped below the built-in, it snaps flush, left edges aligned"),
+        held["snapped"] == json!([0.0, 1117.0, 1920.0, 1080.0]),
+        held.to_string(),
+    );
+    let a = arrange_state(control)?;
+    let buttons = state(control)?["window"]["arrangeButtons"].clone();
+    check(
+        &format!("{lang}: a changed draft offers Set as Main, Reset and Apply"),
+        a["changed"] == true
+            && a["valid"] == true
+            && buttons == json!(["displays-main", "displays-reset", "displays-apply"]),
+        format!("{a} {buttons}"),
+    );
+    // Into the built-in: pushed out to the nearest edge, never overlapping.
+    let pushed = arrange_call(
+        control,
+        json!({ "action": "drag", "id": 3, "x": 1000, "y": 300 }),
+    )?;
+    check(
+        &format!("{lang}: dropped onto the built-in, it is pushed flush off it"),
+        pushed["snapped"] == json!([1728.0, 300.0, 1920.0, 1080.0]),
+        pushed.to_string(),
+    );
+    arrange_call(
+        control,
+        json!({ "action": "drag", "id": 3, "x": 10, "y": 1130 }),
+    )?;
+    capture(pid, &format!("displayspanel-arranged-{lang}"))?;
+    let main = arrange_call(control, json!({ "action": "main", "id": 2 }))?;
+    let a = arrange_state(control)?;
+    check(
+        &format!("{lang}: Set as Main moves the menu bar to the Studio Display"),
+        main["changed"] == true && a["main"] == 2,
+        a.to_string(),
+    );
+    capture(pid, &format!("displayspanel-main-{lang}"))?;
+    arrange_call(control, json!({ "action": "apply", "fail": true }))?;
+    sleep_ms(200);
+    let a = arrange_state(control)?;
+    let lines = state(control)?["window"]["lines"].to_string();
+    check(
+        &format!("{lang}: a refused Apply says so and keeps the draft"),
+        a["applied"] == "failed" && a["changed"] == true && lines.contains("1001"),
+        format!("{a} {lines}"),
+    );
+    capture(pid, &format!("displayspanel-error-{lang}"))?;
+    arrange_call(control, json!({ "action": "reset" }))?;
+    let a = arrange_state(control)?;
+    check(
+        &format!("{lang}: Reset goes back to the live arrangement"),
+        a["changed"] == false && a["main"] == 1 && tile(&a, 3) == vec![1728., 0., 1920., 1080.],
+        a.to_string(),
+    );
+    arrange_call(
+        control,
+        json!({ "action": "drag", "id": 3, "x": 10, "y": 1130 }),
+    )?;
+    arrange_call(control, json!({ "action": "main", "id": 3 }))?;
+    arrange_call(control, json!({ "action": "apply" }))?;
+    sleep_ms(300);
+    let a = arrange_state(control)?;
+    let real = arrange_call(control, json!({ "action": "apply" }));
+    check(
+        &format!("{lang}: Apply takes the made-up screens, the new main at 0,0"),
+        a["applied"] == "done"
+            && a["changed"] == false
+            && a["main"] == 3
+            && tile(&a, 3) == vec![0., 0., 1920., 1080.]
+            && tile(&a, 1) == vec![0., -1117., 1728., 1117.],
+        a.to_string(),
+    );
+    capture(pid, &format!("displayspanel-applied-{lang}"))?;
+    check(
+        &format!("{lang}: nothing left to apply"),
+        real.is_ok() && arrange_state(control)?["applies"] == a["applies"],
+        format!("{real:?}"),
     );
     Ok(())
 }

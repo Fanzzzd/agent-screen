@@ -77,6 +77,16 @@ pub fn autonomy_file() -> Result<PathBuf> {
     Ok(Path::new(&home).join("Library/Application Support/Agent Screen/autonomy-e2e.json"))
 }
 
+/// The e2e instance's side setting (ADR 0026). Only the e2e instance's:
+/// no script may write the user's, which AeroSpace's closet follows.
+pub fn park_side_file() -> Result<PathBuf> {
+    if instance().as_deref() != Some("e2e") {
+        bail!("the side file is written only for AGENTSCREEN_INSTANCE=e2e");
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    Ok(Path::new(&home).join("Library/Application Support/Agent Screen/park-side-e2e.json"))
+}
+
 /// Give the e2e instance `setting` as its stored Autonomy Mode before it
 /// starts, and return what the file held, for `put_back_autonomy`.
 pub fn set_autonomy_file(setting: &Value) -> Result<Option<String>> {
@@ -1668,7 +1678,9 @@ fn idle_secs_of(env: &[(&str, &str)]) -> String {
         .to_string()
 }
 
-/// `env` with AGENTSCREEN_IDLE_SECS set.
+/// `env` with AGENTSCREEN_IDLE_SECS set, and AGENTSCREEN_TEST_UC_PEER
+/// `none` unless the script sets it: Auto then keeps the e2e instance's
+/// side whatever Universal Control has stored on this Mac (ADR 0026).
 fn with_idle_secs(env: &[(&str, &str)]) -> Vec<(String, String)> {
     let mut all: Vec<(String, String)> = env
         .iter()
@@ -1676,6 +1688,9 @@ fn with_idle_secs(env: &[(&str, &str)]) -> Vec<(String, String)> {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
     all.push(("AGENTSCREEN_IDLE_SECS".into(), idle_secs_of(env)));
+    if !env.iter().any(|(k, _)| *k == "AGENTSCREEN_TEST_UC_PEER") {
+        all.push(("AGENTSCREEN_TEST_UC_PEER".into(), "none".into()));
+    }
     all
 }
 

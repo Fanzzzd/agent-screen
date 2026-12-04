@@ -12,7 +12,7 @@ use crate::mac::aerospace::Ignoring;
 use crate::mac::native::{self, MenuAction, Native};
 use crate::mac::notify;
 use crate::mac::permissions::{Permission, Status};
-use agent_screen_model::arrangement::Side;
+use agent_screen_model::arrangement::{ParkChoice, ParkMode, ParkSetting, Side};
 use agent_screen_model::autonomy::{Mode, YoloEnd};
 use agent_screen_model::location::Temporary;
 use gpui::{
@@ -71,8 +71,11 @@ pub struct Setup {
     pub pinned: Vec<String>,
     /// The picture the user chose for Agent Displays.
     pub wallpaper: Option<PathBuf>,
-    /// The side of the user's screens Agent Displays park on (ADR 0026).
-    pub park_side: Side,
+    /// The side of the user's screens Agent Displays park on, and whether
+    /// it follows Universal Control (ADR 0026).
+    pub park: ParkSetting,
+    /// The side Universal Control's stored links ask for.
+    pub uc_recommended: Option<Side>,
     /// Whether agents may report Agent Screen bugs (ADR 0024).
     pub reports_on: bool,
     /// Returned windows wait on the Transit Display (ADR 0031).
@@ -257,7 +260,11 @@ impl Setup {
             aerospace: None,
             pinned: Vec::new(),
             wallpaper: None,
-            park_side: crate::mac::display::side(),
+            park: ParkSetting {
+                side: crate::mac::display::side(),
+                ..ParkSetting::default()
+            },
+            uc_recommended: None,
             reports_on: true,
             transit_on: false,
             spaces_shared: false,
@@ -1205,63 +1212,17 @@ impl Setup {
     }
 
     /// Which side of the user's screens Agent Displays park on (ADR 0026):
-    /// left keeps the right edge free for a Mac linked by Universal Control.
+    /// Auto parks away from a Mac linked by Universal Control; Left or
+    /// Right keep the user's pick.
     fn side_row(&self, theme: &Theme) -> impl IntoElement {
-        let segments = [
-            (Side::Left, t("Left", "左侧")),
-            (Side::Right, t("Right", "右侧")),
-        ];
-        let control = div()
-            .flex()
-            .flex_none()
-            .p(px(2.))
-            .gap(px(2.))
-            .rounded_full()
-            .bg(theme.card)
-            .children(segments.map(|(side, label)| {
-                let chosen = self.park_side == side;
-                let shell = self.shell.clone();
-                div()
-                    .id(gpui::ElementId::Name(
-                        format!("setup-displays-{}", side.as_str()).into(),
-                    ))
-                    .role(Role::Button)
-                    .aria_label(label)
-                    .h(px(24.))
-                    .px(px(14.))
-                    .flex()
-                    .items_center()
-                    .rounded_full()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when(chosen, |d| {
-                        d.bg(theme.accent.opacity(0.9)).text_color(gpui::white())
-                    })
-                    .when(!chosen, |d| {
-                        d.text_color(theme.label)
-                            .hover(|s| s.bg(theme.control_hover))
-                    })
-                    .active(|s| s.opacity(0.7))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .keyboard(
-                        move |cx| {
-                            tell(&shell, cx, move |shell, cx| {
-                                shell.choose_park_side(side, cx);
-                            })
-                        },
-                        theme,
-                    )
-                    .child(label)
-            }))
-            .into_any_element();
+        let (detail, warn) = park_detail(self.park, self.uc_recommended);
+        let control =
+            park_segments("setup-displays", self.park, &self.shell, true, theme).into_any_element();
+        let badge_color = if warn { theme.orange } else { theme.accent };
         item(
-            badge("icons/display.svg", theme.accent, false),
+            badge("icons/display.svg", badge_color, false),
             t("Side of Your Screens", "放在屏幕哪一侧").into(),
-            t(
-                "Displays in use move when they end",
-                "使用中的显示器结束后再移过去",
-            )
-            .into(),
+            detail.into(),
             None,
             control,
             theme,
@@ -2144,9 +2105,121 @@ fn button_base(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
+fn side_name(side: Side) -> &'static str {
+    match side {
+        Side::Left => t("left", "左侧"),
+        Side::Right => t("right", "右侧"),
+    }
+}
+
+/// What the side setting does now, in one line, and whether it warns:
+/// the user's own pick is the side a Mac linked by Universal Control is
+/// on.
+pub fn park_detail(park: ParkSetting, recommended: Option<Side>) -> (String, bool) {
+    let side = side_name(park.side);
+    match (park.mode, recommended) {
+        (ParkMode::Auto, Some(_)) => {
+            let peer = side_name(park.side.other());
+            (
+                tf!(
+                    "Auto: {side}, away from the Mac linked on the {peer}",
+                    "自动：{side}，避开{peer}链接的 Mac"
+                ),
+                false,
+            )
+        }
+        (ParkMode::Auto, None) => (
+            tf!(
+                "Auto: {side}, until a Mac is linked on one side",
+                "自动：{side}，有 Mac 链接在某一侧时自动避开"
+            ),
+            false,
+        ),
+        (ParkMode::Manual, Some(other)) if other != park.side => {
+            let peer = side_name(park.side);
+            (
+                tf!(
+                    "A Mac is linked on the {peer}. Choose Auto to keep that edge free",
+                    "{peer}链接了一台 Mac。选“自动”可空出这条边"
+                ),
+                true,
+            )
+        }
+        (ParkMode::Manual, _) => (
+            t(
+                "Displays in use move when they end",
+                "使用中的显示器结束后再移过去",
+            )
+            .into(),
+            false,
+        ),
+    }
+}
+
+/// The Auto / Left / Right selector, in Settings and the Displays window.
+/// `live` false shows it and moves nothing, for a made-up preview.
+pub fn park_segments(
+    prefix: &'static str,
+    park: ParkSetting,
+    shell: &WeakEntity<Shell>,
+    live: bool,
+    theme: &Theme,
+) -> gpui::Div {
+    let chosen_now = park.choice();
+    div()
+        .flex()
+        .flex_none()
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded_full()
+        .bg(theme.card)
+        .children(ParkChoice::ALL.map(|choice| {
+            let label = match choice {
+                ParkChoice::Auto => t("Auto", "自动"),
+                ParkChoice::Side(Side::Left) => t("Left", "左侧"),
+                ParkChoice::Side(Side::Right) => t("Right", "右侧"),
+            };
+            let chosen = chosen_now == choice;
+            let shell = shell.clone();
+            div()
+                .id(gpui::ElementId::Name(
+                    format!("{prefix}-{}", choice.as_str()).into(),
+                ))
+                .role(Role::Button)
+                .aria_label(label)
+                .h(px(24.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .rounded_full()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .when(chosen, |d| {
+                    d.bg(theme.accent.opacity(0.9)).text_color(gpui::white())
+                })
+                .when(!chosen, |d| {
+                    d.text_color(theme.label)
+                        .hover(|s| s.bg(theme.control_hover))
+                })
+                .active(|s| s.opacity(0.7))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .keyboard(
+                    move |cx| {
+                        if live {
+                            tell(&shell, cx, move |shell, cx| {
+                                shell.choose_park(choice, cx);
+                            })
+                        }
+                    },
+                    theme,
+                )
+                .child(label)
+        }))
+}
+
 /// A button the keyboard reaches: Tab stops on it, Return or Space
 /// presses it, and a ring shows it has the keyboard.
-trait Keyboard: StatefulInteractiveElement + Styled + Sized {
+pub trait Keyboard: StatefulInteractiveElement + Styled + Sized {
     fn keyboard(self, action: impl Fn(&mut App) + 'static, theme: &Theme) -> Self {
         let action = std::rc::Rc::new(action);
         let press = action.clone();
@@ -2180,6 +2253,31 @@ impl Keyboard for gpui::Stateful<gpui::Div> {}
 mod tests {
     use super::*;
     use agent_screen_mcp::install::State;
+
+    #[test]
+    fn the_side_line_names_the_side_and_warns_only_for_a_manual_conflict() {
+        crate::i18n::set_for_test(crate::i18n::Lang::En);
+        let auto_left = ParkSetting {
+            mode: ParkMode::Auto,
+            side: Side::Left,
+        };
+        assert_eq!(
+            park_detail(auto_left, Some(Side::Left)),
+            (
+                "Auto: left, away from the Mac linked on the right".to_string(),
+                false
+            )
+        );
+        assert!(!park_detail(ParkSetting::default(), None).1);
+        let manual_right = ParkSetting {
+            mode: ParkMode::Manual,
+            side: Side::Right,
+        };
+        let (text, warn) = park_detail(manual_right, Some(Side::Left));
+        assert!(warn && text.contains("linked on the right"), "{text}");
+        assert!(!park_detail(manual_right, Some(Side::Right)).1);
+        assert!(!park_detail(manual_right, None).1);
+    }
 
     #[test]
     fn each_state_has_its_pill() {
