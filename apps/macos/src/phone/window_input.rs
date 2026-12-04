@@ -60,12 +60,38 @@ pub fn phone_to_window_point(
 const FRONT_APP: &str = "the phone's window belongs to the app that is in front on the user's screen, so input would reach the user's window; wait until the user switches to another app, then retry";
 const OTHER_WINDOW_FOCUSED: &str = "another window of the phone's app has key focus, so input would reach or take the user's window; ask the user to click the phone's window once, or close the other window, then retry";
 
+thread_local! {
+    /// Set while the input on this thread is the user's own, from the
+    /// phone's Viewer (`as_user`).
+    static USER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with its input to phone windows counted as the user's: their
+/// click or key in the phone's Viewer. The phone's app being in front on
+/// their screen is then no reason to refuse it, as the input is theirs and
+/// goes to the phone's own window. The user had iPhone Mirroring in front
+/// after opening it, and every Viewer button did nothing.
+pub fn as_user<T>(f: impl FnOnce() -> T) -> T {
+    USER.with(|u| u.set(true));
+    let out = f();
+    USER.with(|u| u.set(false));
+    out
+}
+
+/// Whether the phone's app in front on the user's screen refuses this
+/// input: an agent's, not the user's own (`as_user`).
+fn front_refuses(pid: i32) -> bool {
+    !USER.with(std::cell::Cell::get) && crate::mac::input::is_front(pid)
+}
+
 /// Refuse input that would reach the user rather than the phone's window
 /// (ADR 0001): iPhone Mirroring and Simulator.app windows sit on the user's
 /// screen, so their app may be the one the user is using, or another of its
-/// windows (a second Simulator device) may hold its key focus.
+/// windows (a second Simulator device) may hold its key focus. The user's
+/// own input from the Viewer may go to an app in front (`as_user`), never
+/// to another of its windows.
 fn ensure_background(target: WindowTarget) -> Result<(), String> {
-    if crate::mac::input::is_front(target.pid) {
+    if front_refuses(target.pid) {
         return Err(FRONT_APP.into());
     }
     if let Some(focused) = ax::focused_window_id(target.pid)
@@ -74,6 +100,12 @@ fn ensure_background(target: WindowTarget) -> Result<(), String> {
         return Err(OTHER_WINDOW_FOCUSED.into());
     }
     Ok(())
+}
+
+/// The check input to `target` passes first, for a test phone standing in
+/// for a window-backed one.
+pub fn guard(target: WindowTarget) -> Result<(), String> {
+    ensure_background(target)
 }
 
 /// Ask SkyLight to route background events to `target` without raising it,
@@ -95,7 +127,7 @@ fn focus_window(target: WindowTarget, keys: bool) -> Result<(), String> {
             && now.duration_since(at) < Duration::from_millis(400)
     });
     if recent && !keys {
-        if crate::mac::input::is_front(target.pid) {
+        if front_refuses(target.pid) {
             return Err(FRONT_APP.into());
         }
     } else {
@@ -357,8 +389,8 @@ pub fn scroll_burst(
 pub fn press_menu_shortcut(pid: i32, cmd_char: &str, cmd_modifiers: i64) -> bool {
     // A menu command acts on the app's key window: while the app is the
     // user's front app, that is the user's window. The key chord fallback
-    // then refuses with the reason.
-    if crate::mac::input::is_front(pid) {
+    // then refuses an agent's with the reason; the user's own goes.
+    if front_refuses(pid) {
         return false;
     }
     let app = ax::application(pid);
@@ -434,7 +466,7 @@ pub fn type_text(target: WindowTarget, window_bounds: Rect, text: &str) -> Resul
     let center = window_bounds.mid();
     for ch in text.chars() {
         // The user may bring the phone's app to the front mid-string.
-        if crate::mac::input::is_front(target.pid) {
+        if front_refuses(target.pid) {
             return Err(FRONT_APP.into());
         }
         if ch == '\n' {

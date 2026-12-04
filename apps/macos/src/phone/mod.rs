@@ -140,6 +140,15 @@ pub struct ActionOutput {
 struct TestPhones {
     devices: HashMap<PhoneId, PhoneInfo>,
     last_actions: HashMap<PhoneId, Vec<String>>,
+    /// The keys each phone pressed, by name, in order.
+    last_keys: HashMap<PhoneId, Vec<String>>,
+    /// The Viewer's direct pointer and scroll input each phone took.
+    last_direct: HashMap<PhoneId, Vec<String>>,
+    /// A phone standing in for a window-backed one (iPhone Mirroring,
+    /// Simulator) whose window is this: its input passes the same check.
+    windows: HashMap<PhoneId, crate::model::WindowTarget>,
+    /// A phone whose every action fails with this reason.
+    failures: HashMap<PhoneId, String>,
 }
 
 fn test_phones() -> &'static Mutex<TestPhones> {
@@ -148,25 +157,53 @@ fn test_phones() -> &'static Mutex<TestPhones> {
 }
 
 /// Register a synthetic connected phone for isolated debug/e2e testing.
-pub fn register_test_phone(info: PhoneInfo) {
+/// `window`: the phone stands in for a window-backed phone with that
+/// window, and its input passes the check theirs does. `fail`: every
+/// action fails with that reason.
+pub fn register_test_phone(
+    info: PhoneInfo,
+    window: Option<crate::model::WindowTarget>,
+    fail: Option<String>,
+) {
     let mut g = test_phones().lock().unwrap_or_else(|e| e.into_inner());
-    g.devices.insert(info.id.clone(), info);
+    let id = info.id.clone();
+    g.devices.insert(id.clone(), info);
+    match window {
+        Some(window) => g.windows.insert(id.clone(), window),
+        None => g.windows.remove(&id),
+    };
+    match fail {
+        Some(fail) => g.failures.insert(id, fail),
+        None => g.failures.remove(&id),
+    };
 }
 
 pub fn remove_test_phone(id: &str) {
     let mut g = test_phones().lock().unwrap_or_else(|e| e.into_inner());
     g.devices.remove(id);
     g.last_actions.remove(id);
+    g.last_keys.remove(id);
+    g.last_direct.remove(id);
+    g.windows.remove(id);
+    g.failures.remove(id);
 }
 
-pub fn test_phone_actions(id: &str) -> Vec<String> {
-    test_phones()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .last_actions
-        .get(id)
-        .cloned()
-        .unwrap_or_default()
+/// What a test phone took: its actions, the keys among them, and the
+/// Viewer's direct pointer and scroll input.
+pub fn test_phone_record(id: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let g = test_phones().lock().unwrap_or_else(|e| e.into_inner());
+    let list = |m: &HashMap<PhoneId, Vec<String>>| m.get(id).cloned().unwrap_or_default();
+    (
+        list(&g.last_actions),
+        list(&g.last_keys),
+        list(&g.last_direct),
+    )
+}
+
+/// A test phone's stand-in window and failure, when it has them.
+fn test_phone_setup(id: &str) -> (Option<crate::model::WindowTarget>, Option<String>) {
+    let g = test_phones().lock().unwrap_or_else(|e| e.into_inner());
+    (g.windows.get(id).copied(), g.failures.get(id).cloned())
 }
 
 fn is_test_phone(id: &str) -> bool {
@@ -281,12 +318,22 @@ pub fn ui_tree(info: &PhoneInfo) -> Result<PhoneTree, String> {
 /// Perform an action on `info`. Blocking: call off the main thread.
 pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, String> {
     if is_test_phone(&info.id) {
+        let (window, fail) = test_phone_setup(&info.id);
+        if let Some(window) = window {
+            window_input::guard(window)?;
+        }
+        if let Some(fail) = fail {
+            return Err(fail);
+        }
         {
             let mut g = test_phones().lock().unwrap_or_else(|e| e.into_inner());
             g.last_actions
                 .entry(info.id.clone())
                 .or_default()
                 .push(format!("{:?}", req.kind));
+            if let Some(key) = req.key.clone() {
+                g.last_keys.entry(info.id.clone()).or_default().push(key);
+            }
         }
         let shot = if req.screenshot {
             Some(capture(info)?)
@@ -386,6 +433,29 @@ fn cached_window(
 /// phone (`iPhone Mirroring` or `iOS Simulator`) or to an Android phone with
 /// a live scrcpy session. Zero sleeps, zero screenshots.
 pub fn dispatch_direct(info: &PhoneInfo, input: DirectInput) -> Result<(), String> {
+    if is_test_phone(&info.id) {
+        let (window, fail) = test_phone_setup(&info.id);
+        if let Some(window) = window
+            && matches!(input, DirectInput::PointerDown { .. })
+        {
+            window_input::guard(window)?;
+        }
+        if let Some(fail) = fail {
+            return Err(fail);
+        }
+        let name = match input {
+            DirectInput::PointerDown { .. } => "PointerDown",
+            DirectInput::PointerDrag { .. } => "PointerDrag",
+            DirectInput::PointerUp { .. } => "PointerUp",
+            DirectInput::Scroll { .. } => "Scroll",
+        };
+        let mut g = test_phones().lock().unwrap_or_else(|e| e.into_inner());
+        g.last_direct
+            .entry(info.id.clone())
+            .or_default()
+            .push(name.into());
+        return Ok(());
+    }
     if info.platform == PhonePlatform::Android {
         return scrcpy::dispatch_direct(info, input);
     }
@@ -421,7 +491,8 @@ pub fn dispatch_direct(info: &PhoneInfo, input: DirectInput) -> Result<(), Strin
 
 /// Queue a Viewer input job onto a dedicated FIFO worker thread per phone so
 /// mouse down/drag/up, scroll events, and keystrokes always execute in strict
-/// order without spawning competing threads.
+/// order without spawning competing threads. The input is the user's own
+/// (`window_input::as_user`).
 pub fn enqueue_viewer_job(phone_id: &str, job: impl FnOnce() + Send + 'static) {
     use std::sync::mpsc;
     type QueueMap = HashMap<PhoneId, mpsc::Sender<Box<dyn FnOnce() + Send>>>;
@@ -436,7 +507,7 @@ pub fn enqueue_viewer_job(phone_id: &str, job: impl FnOnce() + Send + 'static) {
             let name = format!("phone-input-{phone_id}");
             let _ = std::thread::Builder::new().name(name).spawn(move || {
                 while let Ok(task) = rx.recv() {
-                    task();
+                    window_input::as_user(task);
                 }
             });
             map.insert(phone_id.to_string(), tx.clone());

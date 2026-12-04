@@ -9,8 +9,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Frame, McpClient, capture, check, debug_pid, instance, json, now_ms, run, sleep_ms,
-    start_test_app, windows_of,
+    Control, Frame, McpClient, capture, card_of, check, debug_pid, instance, json, now_ms, run,
+    sleep_ms, start_test_app, windows_of,
 };
 use anyhow::{Context, Result};
 
@@ -45,12 +45,8 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
             json!({ "surface": surface, "displayId": display_id }),
         )
     };
-    // The card: the app's 320-pt-wide window, if it is on screen.
-    let card = || -> Option<Frame> {
-        windows_of(pid)
-            .into_iter()
-            .find(|w| w.width == 320.0 && w.layer > 0)
-    };
+    // The card: the app's 320-pt-wide card, if it is on screen.
+    let card = || -> Option<Frame> { card_of(pid, 320.0) };
 
     check("no card without a Help Request", card().is_none(), "");
     window_request(control, pid, display_id)?;
@@ -163,7 +159,8 @@ fn window_request(control: &Control, pid: u32, display_id: u64) -> Result<()> {
         sleep_ms(300);
         let shown = windows_of(pid)
             .into_iter()
-            .find(|w| w.layer > 0 && w.height < 200.0 && w.width < 450.0);
+            .map(|w| w.card())
+            .find(|c| c.layer > 0 && c.height < 200.0 && c.width < 450.0);
         check(
             &format!("a Window Request for {app} shows its card"),
             shown.is_some(),

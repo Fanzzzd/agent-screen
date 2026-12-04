@@ -16,8 +16,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Frame, McpClient, capture, check, debug_pid, instance, json, run, sleep_ms,
-    start_test_app, windows_of,
+    Control, Frame, McpClient, capture, card_of, check, debug_pid, instance, json, run, sleep_ms,
+    start_test_app,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -72,11 +72,7 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
         || -> Result<Value> { Ok(control.call("debugCard", json!({}))?["resumed"].clone()) };
     // A card under the menu bar icon: the app's 320-pt-wide window. The
     // Help Card when the Resumed card doesn't show.
-    let card = || -> Option<Frame> {
-        windows_of(pid)
-            .into_iter()
-            .find(|w| w.width == 320.0 && w.layer > 0)
-    };
+    let card = || -> Option<Frame> { card_of(pid, 320.0) };
     let until = |want: &dyn Fn() -> Result<bool>| -> Result<bool> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {

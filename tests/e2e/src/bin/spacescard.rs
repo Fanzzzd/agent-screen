@@ -11,8 +11,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Frame, Value, capture, check, debug_pid, instance, json, run, sleep_ms,
-    start_test_app, stop_test_app, windows_of,
+    Control, Frame, Value, capture, card_of, check, debug_pid, instance, json, run, sleep_ms,
+    start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -38,11 +38,7 @@ fn main() -> ExitCode {
 }
 
 fn test(control: &Control, pid: u32, lang: &str) -> Result<()> {
-    let card = || -> Option<Frame> {
-        windows_of(pid)
-            .into_iter()
-            .find(|w| w.width == 320.0 && w.layer > 0)
-    };
+    let card = || -> Option<Frame> { card_of(pid, 320.0) };
     let state = || -> Result<Value> { control.call("debugCard", json!({})) };
     let noticed = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
         .join("Library/Application Support/Agent Screen/spaces-noticed-e2e");

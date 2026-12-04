@@ -1,0 +1,367 @@
+//! The phone Viewer's frame and controls, on synthetic test phones, so no
+//! real device is touched:
+//!
+//! - The Viewer's window has no WindowServer shadow or outline: the card
+//!   draws one outline, its border, and one shadow, in a clear margin of
+//!   the window (`native::own_shadow`). An iPhone in iPhone Mirroring can
+//!   press no side key, so it shows none and its card has no gutter; a
+//!   phone with side keys (Android) shows the keys it can press.
+//! - Each control the user clicks reaches the phone: Home, Switcher and
+//!   Spotlight, Back and Recents, the side keys, a click on the screen,
+//!   then Collapse, through AppKit's event loop and GPUI's hit testing.
+//! - A window-backed phone whose app is in front on the user's screen
+//!   takes the user's Viewer input, and still refuses an agent's (ADR
+//!   0001). Input the phone refuses shows its reason in the Viewer.
+//!
+//! Captures the Viewer window alone, its shadow included, under target/e2e.
+//! The Viewer shows on your screen for a few seconds. No virtual display,
+//! nothing moves your pointer.
+//!
+//!     AGENTSCREEN_INSTANCE=e2e cargo e2e phoneviewer
+
+use std::process::ExitCode;
+
+use agent_screen_tests::{
+    CARD_MARGIN, Control, Value, check, debug_pid, instance, json, out, probe, run, sh, sleep_ms,
+    start_test_app, stop_test_app,
+};
+use anyhow::{Context, Result};
+
+const MIRRORING: &str = "ios-mirror:e2e-phoneviewer";
+const ANDROID: &str = "android:e2e-phoneviewer";
+const SESSION: &str = "e2e-phoneviewer";
+
+fn main() -> ExitCode {
+    if instance().as_deref() != Some("e2e") {
+        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        return ExitCode::FAILURE;
+    }
+    run(|| {
+        stop_test_app();
+        let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test());
+        if let Ok(control) = Control::connect() {
+            let _ = control.call("debugShow", json!({ "surface": "collapse" }));
+            for id in [MIRRORING, ANDROID] {
+                let _ = control.call("debugRemovePhone", json!({ "phoneId": id }));
+            }
+        }
+        stop_test_app();
+        result
+    })
+}
+
+fn register(control: &Control, id: &str, extra: Value) -> Result<()> {
+    let mut params = if id == MIRRORING {
+        json!({
+            "phoneId": id, "name": "iPhone Mirroring (E2E iPhone)",
+            "platform": "iphone_mirroring", "width": 428, "height": 930,
+            "available": true, "osVersion": null,
+        })
+    } else {
+        json!({
+            "phoneId": id, "name": "E2E Pixel", "platform": "android",
+            "width": 1080, "height": 2400, "available": true,
+        })
+    };
+    if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+        params.extend(extra.clone());
+    }
+    control.call("debugRegisterPhone", params)?;
+    Ok(())
+}
+
+fn rect(value: &Value) -> Option<[f64; 4]> {
+    let list = value.as_array()?;
+    let mut out = [0.0; 4];
+    for (i, v) in list.iter().take(4).enumerate() {
+        out[i] = v.as_f64()?;
+    }
+    (list.len() == 4).then_some(out)
+}
+
+/// Open `id` in the Viewer and wait for it to settle.
+fn open(control: &Control, id: &str) -> Result<Value> {
+    control.call(
+        "debugShow",
+        json!({ "surface": "phone-viewer", "phoneId": id }),
+    )?;
+    // The Viewer springs open from the menu bar.
+    sleep_ms(1500);
+    control.call("debugPhones", json!({}))
+}
+
+/// Capture the Viewer window alone, its shadow included.
+fn capture_viewer(name: &str, frame: [f64; 4]) -> Result<std::path::PathBuf> {
+    let pid = debug_pid().context("no test app")?.to_string();
+    let windows = probe(&["windows", &pid])?;
+    let id = windows
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|w| {
+            let near =
+                |key: &str, want: f64| w[key].as_f64().is_some_and(|v| (v - want).abs() < 2.0);
+            near("width", frame[2]) && near("height", frame[3])
+        })
+        .and_then(|w| w["id"].as_u64())
+        .context("no Viewer window on screen")?;
+    let file = out().join(format!("{name}.png"));
+    sh(
+        "/usr/sbin/screencapture",
+        &["-x", "-l", &id.to_string(), file.to_str().unwrap()],
+    )?;
+    Ok(file)
+}
+
+fn record(control: &Control, id: &str) -> Result<Value> {
+    control.call("debugPhoneActions", json!({ "phoneId": id }))
+}
+
+fn tail(list: &Value, n: usize) -> Vec<String> {
+    let all: Vec<String> = list
+        .as_array()
+        .map(|l| {
+            l.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    all[all.len().saturating_sub(n)..].to_vec()
+}
+
+/// Click the Viewer's control `control` as the user's click arrives and
+/// return what the phone took since.
+fn click(control: &Control, phone: &str, target: &str) -> Result<(Value, Value)> {
+    let before = record(control, phone)?;
+    let clicked = control.send("debugPhoneViewerClick", json!({ "control": target }))?;
+    if let Some(error) = clicked.error {
+        anyhow::bail!("{target}: {}", error.message);
+    }
+    sleep_ms(400);
+    Ok((before, record(control, phone)?))
+}
+
+fn grew(before: &Value, after: &Value, key: &str) -> Vec<String> {
+    let n = before[key].as_array().map_or(0, Vec::len);
+    after[key]
+        .as_array()
+        .map(|l| {
+            l.iter()
+                .skip(n)
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The Viewer's window draws no WindowServer shadow or outline, and its
+/// card sits in it with `CARD_MARGIN` around, where the card's own shadow
+/// goes, plus the side keys' gutter when `gutter`.
+fn layout_checks(name: &str, layout: &Value, gutter: f64) -> Result<[f64; 4]> {
+    let frame = rect(&layout["viewerFrame"]).context("no Viewer frame")?;
+    let card = rect(&layout["viewerControls"]["viewer-phone"]).context("no card")?;
+    // Measured inside the card's 1-pt border.
+    let [top, left, bottom, right] = CARD_MARGIN.map(|m| m + 1.0);
+    check(
+        &format!("{name}: the card sits in the Viewer window with room for its shadow"),
+        (card[0] - left - gutter).abs() < 0.5
+            && (card[1] - top).abs() < 0.5
+            && (card[2] - (frame[2] - left - right - 2.0 * gutter)).abs() < 0.5
+            && (card[3] - (frame[3] - top - bottom)).abs() < 0.5,
+        format!("card {card:?} window {frame:?}"),
+    );
+    check(
+        &format!("{name}: WindowServer draws no shadow or outline for the Viewer"),
+        layout["viewerShadow"] == false,
+        layout["viewerShadow"].to_string(),
+    );
+    Ok(frame)
+}
+
+fn side_keys(layout: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = layout["viewerControls"]
+        .as_object()
+        .map(|m| {
+            m.keys()
+                .filter(|k| k.starts_with("phone-key-"))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    keys.sort();
+    keys
+}
+
+fn test() -> Result<()> {
+    let control = Control::connect()?;
+
+    // iPhone Mirroring: no side keys, so the Viewer is the card alone.
+    register(&control, MIRRORING, json!({}))?;
+    let layout = open(&control, MIRRORING)?;
+    check(
+        "the Viewer shows the iPhone Mirroring phone",
+        layout["viewerPhone"] == MIRRORING,
+        layout["viewerPhone"].to_string(),
+    );
+    let frame = layout_checks("iPhone Mirroring", &layout, 0.0)?;
+    check(
+        "iPhone Mirroring shows no side keys, as it can press none",
+        side_keys(&layout).is_empty(),
+        format!("{:?}", side_keys(&layout)),
+    );
+    let file = capture_viewer("phoneviewer-mirroring", frame)?;
+    println!("     {}", file.display());
+
+    // Each dock key reaches the phone.
+    for (target, key) in [
+        ("phone-home", "home"),
+        ("phone-recents", "recents"),
+        ("phone-menu", "menu"),
+    ] {
+        let (before, after) = click(&control, MIRRORING, target)?;
+        let pressed = grew(&before, &after, "keys");
+        check(
+            &format!("iPhone Mirroring: {target} presses {key}"),
+            pressed == [key],
+            format!("{pressed:?}"),
+        );
+    }
+    // A click on the screen reaches it as a press and a release.
+    let (before, after) = click(&control, MIRRORING, "phone-screen")?;
+    let direct = grew(&before, &after, "direct");
+    check(
+        "iPhone Mirroring: a click on the screen reaches the phone",
+        direct == ["PointerDown", "PointerUp"],
+        format!("{direct:?}"),
+    );
+
+    // The phone's app in front on the user's screen, as iPhone Mirroring
+    // is right after the user opens it.
+    let front = probe(&["frontpid"])?.trim().to_string();
+    let focused = probe(&["focused", &front])?.trim().to_string();
+    register(
+        &control,
+        MIRRORING,
+        json!({
+            "windowPid": front.parse::<i64>().unwrap_or(0),
+            "windowId": focused.parse::<i64>().unwrap_or(0),
+        }),
+    )?;
+    // An agent's key would reach the user's front app: refused (ADR 0001).
+    let attached = control.send(
+        "useDisplay",
+        json!({
+            "sessionKey": SESSION, "client": "e2e", "phone": MIRRORING,
+            "userInstruction": "test the phone Viewer",
+        }),
+    )?;
+    let handle = attached
+        .result
+        .as_ref()
+        .and_then(|r| r["displayId"].as_u64())
+        .context(format!("useDisplay: {:?}", attached.error))?;
+    let refused = control.send("key", json!({ "displayId": handle, "keys": "home" }))?;
+    check(
+        "an agent's key to a phone whose app is in front is refused",
+        refused
+            .error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("in front")),
+        format!("{:?}", refused.error),
+    );
+    let _ = control.call("endDisplay", json!({ "displayId": handle }));
+    // The user's own click in the Viewer is theirs to send.
+    let (before, after) = click(&control, MIRRORING, "phone-home")?;
+    check(
+        "the user's Home reaches a phone whose app is in front",
+        grew(&before, &after, "keys") == ["home"],
+        format!("{:?}", grew(&before, &after, "keys")),
+    );
+    let (before, after) = click(&control, MIRRORING, "phone-screen")?;
+    check(
+        "the user's click reaches the screen of a phone whose app is in front",
+        grew(&before, &after, "direct") == ["PointerDown", "PointerUp"],
+        format!("{:?}", grew(&before, &after, "direct")),
+    );
+
+    // Input the phone refuses says why in the Viewer.
+    register(
+        &control,
+        MIRRORING,
+        json!({ "failWith": "iPhone Mirroring window is not open. Open iPhone Mirroring and unlock once on your Mac." }),
+    )?;
+    click(&control, MIRRORING, "phone-home")?;
+    let layout = control.call("debugPhones", json!({}))?;
+    let notice = layout["viewerNotice"].as_str().unwrap_or_default();
+    check(
+        "a refused Home says why in the Viewer",
+        notice.contains("iPhone Mirroring"),
+        layout["viewerNotice"].to_string(),
+    );
+    register(&control, MIRRORING, json!({}))?;
+
+    // Android: every side key it can press, beside the card.
+    register(&control, ANDROID, json!({}))?;
+    let layout = open(&control, ANDROID)?;
+    let frame = layout_checks("Android", &layout, 6.0)?;
+    let keys = side_keys(&layout);
+    check(
+        "Android shows its four side keys",
+        keys == [
+            "phone-key-mute",
+            "phone-key-power",
+            "phone-key-volume-down",
+            "phone-key-volume-up",
+        ],
+        format!("{keys:?}"),
+    );
+    // Outside the margin, where the window takes the pointer: a key in the
+    // margin would let clicks through to the window below.
+    let [_, left, _, right] = CARD_MARGIN;
+    let inside = keys.iter().all(|k| {
+        rect(&layout["viewerControls"][k])
+            .is_some_and(|r| r[0] >= left - 0.5 && r[0] + r[2] <= frame[2] - right + 0.5)
+    });
+    check(
+        "Android's side keys sit inside the window's clickable area",
+        inside,
+        String::new(),
+    );
+    let file = capture_viewer("phoneviewer-android", frame)?;
+    println!("     {}", file.display());
+    for (target, key) in [
+        ("phone-key-mute", "mute"),
+        ("phone-key-volume-up", "volume_up"),
+        ("phone-key-volume-down", "volume_down"),
+        ("phone-key-power", "power"),
+        ("phone-back", "back"),
+        ("phone-home", "home"),
+        ("phone-recents", "recents"),
+    ] {
+        let (before, after) = click(&control, ANDROID, target)?;
+        let pressed = grew(&before, &after, "keys");
+        check(
+            &format!("Android: {target} presses {key}"),
+            pressed == [key],
+            format!("{pressed:?}"),
+        );
+    }
+    let (before, after) = click(&control, ANDROID, "phone-screen")?;
+    check(
+        "Android: a click on the screen taps the phone",
+        tail(&after["actions"], 1) == ["Tap"]
+            && after["actions"].as_array().map_or(0, Vec::len)
+                > before["actions"].as_array().map_or(0, Vec::len),
+        after["actions"].to_string(),
+    );
+
+    // Collapse puts the Viewer away.
+    click(&control, ANDROID, "phone-collapse")?;
+    sleep_ms(600);
+    let layout = control.call("debugPhones", json!({}))?;
+    check(
+        "Collapse puts the phone Viewer away",
+        layout["viewerPhone"].is_null(),
+        layout["viewerPhone"].to_string(),
+    );
+    Ok(())
+}

@@ -27,8 +27,8 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use agent_screen_tests::{
-    Control, Frame, Value, capture, check, click_card_button, debug_pid, hid, instance, json,
-    probe, run, sh_lenient, sleep_ms, start_test_app, tool, windows_of,
+    Control, Frame, Value, capture, card_of, check, click_card_button, debug_pid, hid, instance,
+    json, probe, run, sh_lenient, sleep_ms, start_test_app, tool, windows_of,
 };
 use anyhow::{Context, Result};
 
@@ -135,18 +135,15 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
             json!({ "sessionKey": key, "surface": surface, "displayId": id }),
         )
     };
-    // The queue card is the Help Card's 320-pt-wide window.
-    let card = || -> Option<Frame> {
-        windows_of(pid)
-            .into_iter()
-            .find(|w| w.width == 320.0 && w.layer > 0)
-    };
+    // The queue card is the Help Card's 320-pt-wide card.
+    let card = || -> Option<Frame> { card_of(pid, 320.0) };
     // The Input Bar: a short window of the app's own, just above the Red
     // Glow's level 1000.
     let bar = || -> Option<Frame> {
         windows_of(pid)
             .into_iter()
-            .find(|w| w.layer == 1001 && w.width != 320.0 && w.height < 120.0)
+            .find(|w| w.layer == 1001 && w.card().width != 320.0 && w.card().height < 120.0)
+            .map(|w| w.card())
     };
     let edges = || windows_of(pid).iter().filter(|w| w.layer == 1000).count();
     let glow = || -> String {
@@ -158,12 +155,13 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     let meets = |a: &Frame, b: &Frame| {
         a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
     };
-    // Another window of the app over the card, apart from the
-    // click-through edge.
+    // Another card of the app over the card, apart from the
+    // click-through edge. Each panel's window has a clear margin around
+    // its card for the card's shadow, which takes no clicks.
     let covering = |c: &Frame| -> Vec<Frame> {
         windows_of(pid)
             .into_iter()
-            .filter(|w| w.layer > 0 && w.layer != 1000 && w.id != c.id && meets(w, c))
+            .filter(|w| w.layer > 0 && w.layer != 1000 && w.id != c.id && meets(&w.card(), c))
             .collect()
     };
     // Each of `ids` was painted by the card's last render, inside its

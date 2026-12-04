@@ -48,12 +48,7 @@ pub const ROW: agent_screen_model::peek::Row = agent_screen_model::peek::Row {
 pub const RADIUS: f32 = 18.;
 /// Room around the card in Peek's window, top, left, bottom, right, for
 /// the shadow Peek draws itself (`native::own_shadow`).
-pub const MARGIN: [f64; 4] = [8., 28., 40., 28.];
-const SHADOW: [(f32, f32, f32); 2] = [
-    // Opacity, drop, blur: a tight contact shadow and a soft wide one.
-    (0.12, 1., 2.5),
-    (0.28, 10., 28.),
-];
+pub const MARGIN: [f64; 4] = theme::PANEL_MARGIN;
 /// A tile grows in or shrinks out over this, as Peek's frame changes with
 /// it (`Shell::show_peek`).
 pub const RESIZE: Duration = Duration::from_millis(260);
@@ -478,18 +473,7 @@ impl Render for Peek {
             .absolute()
             .top(px(top))
             .bottom(px(bottom))
-            .shadow(
-                SHADOW
-                    .iter()
-                    .map(|&(opacity, drop, blur)| gpui::BoxShadow {
-                        color: gpui::black().opacity(opacity),
-                        offset: gpui::point(px(0.), px(drop)),
-                        blur_radius: px(blur),
-                        spread_radius: px(0.),
-                        inset: false,
-                    })
-                    .collect(),
-            )
+            .shadow(theme::panel_shadow())
             .flex()
             .gap(px(SPACING))
             .p(px(PADDING))

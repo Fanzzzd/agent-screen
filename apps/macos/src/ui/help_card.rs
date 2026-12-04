@@ -311,6 +311,21 @@ fn help_request(core: &Entity<Core>, id: DisplayId, cx: &Context<HelpCard>) -> O
 
 impl Render for HelpCard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // One outline, the card's border, and one shadow, the card's own
+        // (`native::own_shadow`). The queue card's shadow follows its
+        // height as it paints, so it draws its own.
+        let queue = self.input_queue;
+        let card = self.card(window, cx);
+        if queue {
+            theme::in_margin(card)
+        } else {
+            theme::shadowed(RADIUS, card)
+        }
+    }
+}
+
+impl HelpCard {
+    fn card(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::theme(window);
         CARD_WIDTH.with(|w| w.set(WIDTH));
         // Only what this render draws reports its bounds.
@@ -1221,6 +1236,10 @@ pub(super) fn card_button(
 pub(super) fn painted(id: &'static str) -> impl IntoElement {
     canvas(
         move |bounds, _, _| {
+            // From the card's corner: its window has a margin around it
+            // for the card's shadow.
+            let [top, left, _, _] = theme::PANEL_MARGIN.map(|m| px(m as f32));
+            let bounds = Bounds::new(bounds.origin - gpui::point(left, top), bounds.size);
             BUTTONS_PAINTED.with(|b| b.borrow_mut().insert(id, bounds));
         },
         |_, _, _, _| {},

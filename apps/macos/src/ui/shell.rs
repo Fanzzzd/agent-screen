@@ -575,17 +575,6 @@ fn keep_inside(card: NSRect, screen: NSRect) -> NSRect {
     rect(x, y, w, h)
 }
 
-/// Peek's card, in Cocoa coordinates: its window less the margin where the
-/// card's shadow is drawn.
-fn peek_card(window: &NSWindow) -> NSRect {
-    native::inset(native::frame(window), peek::MARGIN)
-}
-
-/// Peek's window frame for a card frame.
-fn outset_card(card: NSRect) -> NSRect {
-    native::outset(card, peek::MARGIN)
-}
-
 fn offset(r: NSRect, dy: f64) -> NSRect {
     rect(r.origin.x, r.origin.y + dy, r.size.width, r.size.height)
 }
@@ -759,6 +748,7 @@ fn open_panels(
         .update(cx, |_, window, _| native::ns_window(window))?
         .expect("Help Card window");
     native::style_panel(&card_ns, native::LEVEL_POP_UP_MENU);
+    native::own_shadow(&card_ns, super::theme::PANEL_MARGIN);
     native::set_keyable_while_typing(&card_ns);
     let report = {
         let weak = weak.clone();
@@ -772,6 +762,7 @@ fn open_panels(
     // A non-activating panel that never takes the keyboard, as the Input
     // Bar: its buttons leave the user's app in front.
     native::style_panel(&report_ns, native::LEVEL_POP_UP_MENU);
+    native::own_shadow(&report_ns, super::theme::PANEL_MARGIN);
     native::set_keyable(&report_ns, false);
     let resumed = {
         let weak = weak.clone();
@@ -784,6 +775,7 @@ fn open_panels(
         .expect("Resumed card window");
     // Never takes the keyboard: its buttons leave the user's app in front.
     native::style_panel(&resumed_ns, native::LEVEL_POP_UP_MENU);
+    native::own_shadow(&resumed_ns, super::theme::PANEL_MARGIN);
     native::set_keyable(&resumed_ns, false);
     let update_card = {
         let weak = weak.clone();
@@ -796,6 +788,7 @@ fn open_panels(
         .expect("Update card window");
     // Never takes the keyboard: its buttons leave the user's app in front.
     native::style_panel(&update_ns, native::LEVEL_POP_UP_MENU);
+    native::own_shadow(&update_ns, super::theme::PANEL_MARGIN);
     native::set_keyable(&update_ns, false);
     let spaces = {
         let weak = weak.clone();
@@ -808,6 +801,7 @@ fn open_panels(
         .expect("Spaces card window");
     // Never takes the keyboard: its buttons leave the user's app in front.
     native::style_panel(&spaces_ns, native::LEVEL_POP_UP_MENU);
+    native::own_shadow(&spaces_ns, super::theme::PANEL_MARGIN);
     native::set_keyable(&spaces_ns, false);
     let crash = {
         let weak = weak.clone();
@@ -820,6 +814,7 @@ fn open_panels(
         .expect("crash card window");
     // Never takes the keyboard: its buttons leave the user's app in front.
     native::style_panel(&crash_ns, native::LEVEL_POP_UP_MENU);
+    native::own_shadow(&crash_ns, super::theme::PANEL_MARGIN);
     native::set_keyable(&crash_ns, false);
     let picker = {
         let weak = weak.clone();
@@ -834,6 +829,7 @@ fn open_panels(
     // menu's level: a press on the Viewer's picture meanwhile closes it
     // (`viewer_input::set_menu_open`) rather than passing to AppKit.
     native::style_panel(&picker_ns, native::LEVEL_POP_UP_MENU + 1);
+    native::own_shadow(&picker_ns, super::theme::PANEL_MARGIN);
     native::set_keyable(&picker_ns, true);
     let bar = {
         let (weak, core) = (weak.clone(), core.clone());
@@ -848,6 +844,7 @@ fn open_panels(
     // Stop leaves the user's app in front. Just above the Red Glow, which
     // would tint its Stop.
     native::style_panel(&bar_ns, native::BORDER_LEVEL + 1);
+    native::own_shadow(&bar_ns, super::theme::PANEL_MARGIN);
     native::set_keyable(&bar_ns, false);
     let peek_ns = peek
         .update(cx, |_, window, _| native::ns_window(window))?
@@ -858,6 +855,7 @@ fn open_panels(
     native::style_panel(&peek_ns, native::LEVEL_POP_UP_MENU);
     native::own_shadow(&peek_ns, peek::MARGIN);
     native::style_panel(&viewer_ns, native::LEVEL_FLOATING);
+    native::own_shadow(&viewer_ns, super::theme::PANEL_MARGIN);
     // Peek never takes the keyboard from the user's app; neither panel
     // becomes the main window.
     native::set_keyable(&peek_ns, false);
@@ -1271,7 +1269,7 @@ impl Shell {
                     .peek
                     .as_ref()
                     .filter(|_| self.peek_shown)
-                    .is_some_and(|(_, w)| contains(peek_card(w), (x, y)));
+                    .is_some_and(|(_, w)| contains(native::frame(w), (x, y)));
                 let (pointer, now) = (self.peek_pointer(), self.peek_now());
                 let effect = peek_outside_press(
                     &mut self.peek_intent,
@@ -3672,7 +3670,7 @@ impl Shell {
             .filter(|_| self.peek_shown)
             .is_some_and(|(_, w)| {
                 // Up to the menu bar: Peek hangs 6 pt below the icon.
-                let mut f = peek_card(w);
+                let mut f = native::frame(w);
                 f.size.height += 8.0;
                 contains(f, at)
             });
@@ -3921,7 +3919,7 @@ impl Shell {
         }
         self.peek_generation += 1;
         if self.peek_shown {
-            let now = peek_card(&window);
+            let now = native::frame(&window);
             if now.size.width != frame.size.width && now.size.height == frame.size.height {
                 self.slide_peek(now, frame, cx);
             } else {
@@ -3931,7 +3929,7 @@ impl Shell {
                     self.slide_card = None;
                     let _ = peek.update(cx, |peek, _, _| peek.slide = None);
                 }
-                native::set_frame_later(&window, outset_card(frame));
+                native::set_frame_later(&window, frame);
             }
         } else {
             self.watch_pointer(cx);
@@ -3944,9 +3942,9 @@ impl Shell {
                     return;
                 }
                 native::set_alpha(&window, 0.0);
-                native::set_frame(&window, offset(outset_card(frame), 10.0));
+                native::set_frame(&window, offset(frame, 10.0));
                 native::order_front(&window);
-                native::animate(&window, outset_card(frame), 1.0, 0.24);
+                native::animate(&window, frame, 1.0, 0.24);
             });
         }
         self.peek_shown = true;
@@ -3979,7 +3977,7 @@ impl Shell {
             peek.slide = Some(slide);
             cx.notify();
         });
-        native::set_frame_later(&window, outset_card(span));
+        native::set_frame_later(&window, span);
         self.after(
             peek::RESIZE + Duration::from_millis(30),
             cx,
@@ -3991,7 +3989,7 @@ impl Shell {
                 // Peek draws the card where the slide left it until the
                 // window has this frame, then fills the window.
                 if let Some((_, window)) = shell.peek.clone() {
-                    native::set_frame_later(&window, outset_card(to));
+                    native::set_frame_later(&window, to);
                 }
             },
         );
@@ -4064,7 +4062,7 @@ impl Shell {
         let index = peek::ordered(self.core.read(cx))
             .iter()
             .position(|&d| d == id)?;
-        let card = peek_card(window);
+        let card = native::frame(window);
         let tile = self.peek.as_ref()?.0.read(cx).ok()?.tile;
         let thumb = peek::thumb_height(tile) as f64;
         let step = (tile + peek::SPACING) as f64;
@@ -4407,6 +4405,44 @@ impl Shell {
 
     /// For `debugPhones`: the phone the Viewer shows, Peek's display tile
     /// width and each phone tile's width as Peek lays them out.
+    /// Tests: each floating panel, by name, with its whole window and its
+    /// card in global top-left points, whether it shows, and whether
+    /// WindowServer draws its shadow and outline.
+    pub fn debug_panels(&self) -> serde_json::Value {
+        let top_left = |f: NSRect| {
+            let top = native::primary_height() - f.origin.y - f.size.height;
+            serde_json::json!([f.origin.x, top, f.size.width, f.size.height])
+        };
+        let panels: [(&str, Option<&Retained<NSWindow>>); 10] = [
+            ("peek", self.peek.as_ref().map(|(_, w)| w)),
+            ("viewer", self.viewer.as_ref().map(|(_, w)| w)),
+            ("help", self.card.as_ref().map(|(_, w)| w)),
+            ("report", self.report_card.as_ref().map(|(_, w)| w)),
+            ("resumed", self.resumed_card.as_ref().map(|(_, w)| w)),
+            ("update", self.update_card.as_ref().map(|(_, w)| w)),
+            ("spaces", self.spaces_card.as_ref().map(|(_, w)| w)),
+            ("crash", self.crash_card.as_ref().map(|(_, w)| w)),
+            ("picker", self.picker.as_ref().map(|(_, w)| w)),
+            ("bar", self.bar.as_ref().map(|(_, w)| w)),
+        ];
+        panels
+            .into_iter()
+            .filter_map(|(name, window)| {
+                let window = window?;
+                Some((
+                    name.to_string(),
+                    serde_json::json!({
+                        "window": top_left(native::window_frame(window)),
+                        "card": top_left(native::frame(window)),
+                        "visible": native::is_visible(window),
+                        "shadow": native::has_shadow(window),
+                    }),
+                ))
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
+
     pub fn debug_phones(&self, cx: &App) -> serde_json::Value {
         let tile = self
             .peek
@@ -4424,8 +4460,43 @@ impl Shell {
                 (p.info.id.clone(), serde_json::json!(width))
             })
             .collect();
+        let viewer_phone = self
+            .viewer_open
+            .then(|| self.viewer_phone.clone())
+            .flatten();
+        // The phone Viewer's window, in global top-left points, whether
+        // WindowServer draws its shadow, and its card and controls as last
+        // painted, in points from the window's top-left corner.
+        let (frame, shadow) = match (&self.viewer, &viewer_phone) {
+            (Some((_, window)), Some(_)) => {
+                let f = native::window_frame(window);
+                let top = native::primary_height() - f.origin.y - f.size.height;
+                (
+                    Some([f.origin.x, top, f.size.width, f.size.height]),
+                    Some(native::has_shadow(window)),
+                )
+            }
+            _ => (None, None),
+        };
+        let controls: serde_json::Map<String, serde_json::Value> = viewer_phone
+            .is_some()
+            .then(viewer::phone_controls)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, rect)| (id.to_string(), serde_json::json!(rect)))
+            .collect();
+        let notice = self.viewer.as_ref().and_then(|(viewer, _)| {
+            viewer
+                .read(cx)
+                .ok()
+                .and_then(|v| v.phone_notice().map(str::to_string))
+        });
         serde_json::json!({
-            "viewerPhone": self.viewer_open.then(|| self.viewer_phone.clone()).flatten(),
+            "viewerPhone": viewer_phone,
+            "viewerFrame": frame,
+            "viewerShadow": shadow,
+            "viewerControls": controls,
+            "viewerNotice": notice,
             "peekShown": self.peek_shown,
             "peekTile": tile,
             "peekPhoneTiles": phone_tiles,
@@ -4439,6 +4510,20 @@ impl Shell {
                 .map(|p| (p.info.id.clone(), serde_json::json!(crate::phone::takes_direct(&p.info))))
                 .collect::<serde_json::Map<_, _>>(),
         })
+    }
+
+    /// Tests: a click on the phone Viewer's control `id`, at its middle,
+    /// queued on AppKit's event loop as the user's click arrives.
+    pub fn debug_phone_viewer_click(&self, id: &str) -> Result<(), String> {
+        let Some((_, window)) = self.viewer.as_ref().filter(|_| self.viewer_phone.is_some()) else {
+            return Err("the Viewer shows no phone".into());
+        };
+        let [x, y, w, h] = viewer::phone_controls()
+            .into_iter()
+            .find(|(control, _)| *control == id)
+            .map(|(_, rect)| rect)
+            .ok_or_else(|| format!("the phone Viewer has no {id}"))?;
+        native::post_click(window, (x + w / 2.0, y + h / 2.0))
     }
 
     /// Connected phone tile was clicked in Peek.
@@ -4481,6 +4566,9 @@ impl Shell {
             viewer.sheet = None;
             viewer.display = None;
             viewer.menu_bar = None;
+            if viewer.phone.as_ref() != Some(&id) {
+                viewer.clear_phone_notice();
+            }
             viewer.phone = Some(id.clone());
             viewer.switches += 1;
             cx.notify();
@@ -4489,9 +4577,12 @@ impl Shell {
         let Some((_, visible)) = self.host_screen() else {
             return;
         };
+        let portrait = info.logical_size().1 >= info.logical_size().0;
+        let keys = portrait && !PhoneKey::side_keys(info.platform).is_empty();
         let (w, h) = Viewer::phone_card_size(
             info.logical_size(),
             (visible.size.width, visible.size.height),
+            keys,
         );
         if self.viewer_open {
             self.remember_resting(&window);
@@ -4690,11 +4781,74 @@ impl Shell {
             return;
         };
         if !info.available {
+            // Once per press, not for each move of a drag.
+            if matches!(input, phone::DirectInput::PointerDown { .. }) {
+                self.phone_unavailable(&info, cx);
+            }
             return;
         }
-        phone::enqueue_viewer_job(&id, move || {
-            let _ = phone::dispatch_direct(&info, input);
+        self.phone_viewer_job(id, "pointer input", cx, move || {
+            phone::dispatch_direct(&info, input)
         });
+    }
+
+    /// Run the user's input from the phone's Viewer on the phone's input
+    /// queue. When the phone refuses it, the log and the Viewer say why.
+    fn phone_viewer_job(
+        &mut self,
+        id: PhoneId,
+        what: &'static str,
+        cx: &mut Context<Self>,
+        job: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        phone::enqueue_viewer_job(&id, move || {
+            let _ = tx.send(job());
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(why)) = rx.await {
+                let _ = this.update(cx, |shell, cx| shell.phone_refused(&id, what, why, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// The phone refused the user's input from its Viewer: logged, and the
+    /// Viewer says why while it shows the phone.
+    fn phone_refused(&mut self, id: &str, what: &str, why: String, cx: &mut Context<Self>) {
+        log::warn!("phone {id}: the Viewer's {what} failed: {why}");
+        let notice: SharedString = tf!(
+            "The phone didn't take that: {why}",
+            "手机未执行此操作：{why}"
+        )
+        .into();
+        self.phone_notice(id, notice, cx);
+    }
+
+    /// The user's input from the Viewer, for a phone that isn't available.
+    fn phone_unavailable(
+        &mut self,
+        info: &agent_screen_model::phone::PhoneInfo,
+        cx: &mut Context<Self>,
+    ) {
+        log::info!(
+            "phone {}: the Viewer's input skipped, the phone is not available",
+            info.id
+        );
+        let notice: SharedString = match info.status_note.as_deref().filter(|n| !n.is_empty()) {
+            Some(note) => note.to_string().into(),
+            None => t("The phone isn't available right now.", "手机当前不可用。").into(),
+        };
+        self.phone_notice(&info.id, notice, cx);
+    }
+
+    fn phone_notice(&mut self, id: &str, notice: SharedString, cx: &mut Context<Self>) {
+        if self.viewer_phone.as_deref() != Some(id) {
+            return;
+        }
+        if let Some((viewer, _)) = &self.viewer {
+            let _ = viewer.update(cx, |viewer, _, cx| viewer.show_phone_notice(notice, cx));
+        }
     }
 
     pub fn phone_gesture(&mut self, id: PhoneId, gesture: ViewerGesture, cx: &mut Context<Self>) {
@@ -4822,6 +4976,7 @@ impl Shell {
             return;
         };
         if !info.available {
+            self.phone_unavailable(&info, cx);
             return;
         }
         // Only capture an inline screenshot if no real-time push stream
@@ -4836,19 +4991,32 @@ impl Shell {
                     | agent_screen_model::phone::PhonePlatform::Android
             );
         req.screenshot = needs_shot;
+        let what = match req.kind {
+            ActionKind::Key => "key",
+            ActionKind::Type => "typing",
+            ActionKind::Scroll => "scroll",
+            _ => "gesture",
+        };
         if !needs_shot {
-            phone::enqueue_viewer_job(&id, move || {
-                let _ = phone::perform(&info, &req);
+            self.phone_viewer_job(id, what, cx, move || {
+                phone::perform(&info, &req).map(|_| ())
             });
             return;
         }
         let (tx, rx) = futures::channel::oneshot::channel();
         phone::enqueue_viewer_job(&id, move || {
-            let shot = phone::perform(&info, &req).ok().and_then(|out| out.shot);
-            let _ = tx.send(shot);
+            let _ = tx.send(phone::perform(&info, &req).map(|out| out.shot));
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Some(shot)) = rx.await {
+            let shot = match rx.await {
+                Ok(Ok(shot)) => shot,
+                Ok(Err(why)) => {
+                    let _ = this.update(cx, |shell, cx| shell.phone_refused(&id, what, why, cx));
+                    return;
+                }
+                Err(_) => return,
+            };
+            if let Some(shot) = shot {
                 let _ = this.update(cx, |shell, cx| {
                     shell.core.update(cx, |core, cx| {
                         core.phones
@@ -5650,7 +5818,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let at = button.zip(self.viewer.as_ref()).map(|(b, (_, window))| {
-            let frame = native::frame(window);
+            let frame = native::window_frame(window);
             (
                 frame.origin.x + f64::from(f32::from(b.origin.x)),
                 frame.origin.y + frame.size.height
@@ -5891,7 +6059,7 @@ impl Shell {
             }
             return;
         };
-        let frame = native::frame(&window);
+        let frame = native::window_frame(&window);
         let at = (
             frame.origin.x + bounds[0],
             frame.origin.y + frame.size.height - (bounds[1] + bounds[3]),

@@ -14,8 +14,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Frame, McpClient, capture, check, debug_pid, instance, json, run, sleep_ms,
-    start_test_app, windows_of,
+    Control, Frame, McpClient, capture, card_of, check, debug_pid, instance, json, run, sleep_ms,
+    start_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -58,12 +58,8 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
             json!({ "displayId": display_id, "active": active }),
         )
     };
-    // The card: the app's 320-pt-wide window, if it is on screen.
-    let card = || -> Option<Frame> {
-        windows_of(pid)
-            .into_iter()
-            .find(|w| w.width == 320.0 && w.layer > 0)
-    };
+    // The card: the app's 320-pt-wide card, if it is on screen.
+    let card = || -> Option<Frame> { card_of(pid, 320.0) };
     // Wait for the observed state; the control reply can precede the UI update.
     let wait_card = |visible: bool| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);

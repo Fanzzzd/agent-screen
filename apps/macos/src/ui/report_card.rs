@@ -62,7 +62,15 @@ impl ReportCard {
 }
 
 impl Render for ReportCard {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // One outline, the card's border, and one shadow, the card's own
+        // (`native::own_shadow`).
+        theme::shadowed(RADIUS, self.card(window, cx))
+    }
+}
+
+impl ReportCard {
+    fn card(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::theme(window);
         let Some(shown) = self.shown.clone() else {
             return div().into_any_element();
