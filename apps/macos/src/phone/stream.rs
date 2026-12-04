@@ -335,6 +335,8 @@ impl PhoneEntry {
 pub struct PhoneStreams {
     entries: HashMap<PhoneId, PhoneEntry>,
     wake_tx: Option<mpsc::UnboundedSender<PhoneId>>,
+    /// Monotonic supervisor identity across entry removals and recreations.
+    next_generation: u64,
 }
 
 impl EventEmitter<PhoneFrame> for PhoneStreams {}
@@ -344,7 +346,14 @@ impl PhoneStreams {
         Self {
             entries: HashMap::new(),
             wake_tx: None,
+            next_generation: 1,
         }
+    }
+
+    fn alloc_generation(counter: &mut u64) -> u64 {
+        let g = *counter;
+        *counter = counter.wrapping_add(1).max(1);
+        g
     }
 
     fn ensure_wake_pump(&mut self, cx: &mut Context<Self>) -> mpsc::UnboundedSender<PhoneId> {
@@ -496,7 +505,7 @@ impl PhoneStreams {
             entry.wants.remove(who);
         }
         if entry.wants.is_empty() {
-            entry.generation = entry.generation.wrapping_add(1);
+            entry.generation = Self::alloc_generation(&mut self.next_generation);
             entry.running = false;
             if let Some(mut t) = entry.transport.take() {
                 t.stop_now();
@@ -521,8 +530,8 @@ impl PhoneStreams {
 
         if !entry.running {
             entry.running = true;
-            entry.generation = entry.generation.wrapping_add(1);
-            let generation = entry.generation;
+            let generation = Self::alloc_generation(&mut self.next_generation);
+            entry.generation = generation;
             self.start_stream_supervisor(id, generation, tx, cx);
         }
     }
@@ -535,6 +544,7 @@ impl PhoneStreams {
     /// of the kept phones running: Peek after it swapped which entry of
     /// one iPhone it shows (#378).
     pub fn keep_subscriber(&mut self, who: &'static str, keep: &[PhoneId]) {
+        let next_gen = &mut self.next_generation;
         for (id, entry) in self.entries.iter_mut() {
             if keep.contains(id) || !entry.wants.contains_key(who) {
                 continue;
@@ -542,7 +552,7 @@ impl PhoneStreams {
             let was_viewer = entry.wants.contains_key("viewer");
             entry.wants.remove(who);
             if entry.wants.is_empty() {
-                entry.generation = entry.generation.wrapping_add(1);
+                entry.generation = Self::alloc_generation(next_gen);
                 entry.running = false;
                 if let Some(mut t) = entry.transport.take() {
                     t.stop_now();
@@ -975,21 +985,39 @@ async fn start_scrcpy(
         return ScrcpyStart::Gone;
     }
     // The encoder sends its first frame right away; give it 3 s.
+    #[derive(Clone, Copy)]
+    enum WaitState {
+        Waiting,
+        Ended,
+        Gone,
+    }
     let deadline = Instant::now() + Duration::from_secs(3);
     while !push_active.load(Ordering::Relaxed) && Instant::now() < deadline {
-        let still_mine = this
+        let state = this
             .read_with(cx, |streams, _| {
-                streams.entries.get(id).is_some_and(|e| {
-                    e.generation == generation
-                        && e.transport.as_ref().is_some_and(|t| {
-                            Arc::ptr_eq(&t.push_active, &push_active)
-                                && !t.scrcpy.as_ref().is_some_and(scrcpy::Session::ended)
-                        })
-                })
+                let Some(entry) = streams.entries.get(id) else {
+                    return WaitState::Gone;
+                };
+                if entry.generation != generation {
+                    return WaitState::Gone;
+                }
+                let Some(t) = entry.transport.as_ref() else {
+                    return WaitState::Gone;
+                };
+                if !Arc::ptr_eq(&t.push_active, &push_active) {
+                    return WaitState::Gone;
+                }
+                if t.scrcpy.as_ref().is_some_and(scrcpy::Session::ended) {
+                    WaitState::Ended
+                } else {
+                    WaitState::Waiting
+                }
             })
-            .unwrap_or(false);
-        if !still_mine {
-            return ScrcpyStart::Gone;
+            .unwrap_or(WaitState::Gone);
+        match state {
+            WaitState::Waiting => {}
+            WaitState::Ended => break,
+            WaitState::Gone => return ScrcpyStart::Gone,
         }
         cx.background_executor()
             .timer(Duration::from_millis(30))
