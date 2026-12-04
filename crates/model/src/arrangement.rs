@@ -480,8 +480,9 @@ impl<'a> Grid<'a> {
 /// scored on the bounding box of everything after its plan: user displays,
 /// fixed ones, pinned displays where they stay, and the grid in its actual
 /// sizes. The score is the box's longer side. A candidate that leaves a
-/// display floating is skipped. Only a strictly lower score beats the
-/// user's width, so an arrangement with nothing to gain packs as before.
+/// display floating is skipped. A candidate beats the user's width only
+/// when it moves fewer parked displays, or as few with a strictly lower
+/// score, so an arrangement with nothing to gain packs as before.
 /// A row is never narrower than the user's displays.
 fn wrap_width(grid: &Grid) -> f64 {
     let users_width = grid.users_width;
