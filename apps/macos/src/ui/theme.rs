@@ -155,10 +155,16 @@ pub fn phone_screen_ratio(platform: agent_screen_model::phone::PhonePlatform) ->
     }
 }
 
-/// The corner radius for a phone screen drawn `bounds` big.
+/// The corner radius for a phone screen drawn `bounds` big: at least 4 pt,
+/// at most under half the shorter side. A screen too small for 4 pt, as
+/// in the Viewer's first frames springing open from the menu bar, gets
+/// the smaller bound, never a panic: `f32::clamp` with that upper bound
+/// under 4 quit the app (#378).
 pub fn phone_screen_radius(ratio: f32, bounds: Bounds<Pixels>) -> f32 {
-    let short = f32::from(bounds.size.width).min(f32::from(bounds.size.height));
-    (short * ratio).clamp(4.0, short * 0.45)
+    let short = f32::from(bounds.size.width)
+        .min(f32::from(bounds.size.height))
+        .max(0.0);
+    (short * ratio).max(4.0).min(short * 0.45)
 }
 
 /// Rounds the corners of a live surface using a fixed radius.
@@ -207,5 +213,27 @@ pub fn paint_corners(window: &mut Window, bounds: Bounds<Pixels>, r: f32, color:
         if let Ok(path) = path.build() {
             window.paint_path(path, color);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn screen(w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(0.), px(0.)), gpui::size(px(w), px(h)))
+    }
+
+    #[test]
+    fn a_phone_screen_too_small_for_its_corners_gets_no_panic() {
+        // The Viewer's first frame, springing open from the menu bar
+        // icon, lays the screen out at zero size (#378).
+        for (w, h) in [(0., 0.), (0., 400.), (6., 13.), (-3., 10.), (f32::NAN, 10.)] {
+            let r = phone_screen_radius(0.122, screen(w, h));
+            assert!(r.is_nan() || r <= 4.0, "{w}x{h}: {r}");
+        }
+        assert_eq!(phone_screen_radius(0.122, screen(8., 100.)), 3.6);
+        assert_eq!(phone_screen_radius(0.122, screen(20., 100.)), 4.0);
+        assert!((phone_screen_radius(0.122, screen(428., 930.)) - 52.216).abs() < 0.01);
     }
 }

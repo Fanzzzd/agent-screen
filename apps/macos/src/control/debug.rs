@@ -139,6 +139,26 @@ pub(super) async fn handle(
                 req_id.and_then(|id| core.update(cx, |c, cx| c.answer_phone_access(id, allow, cx)));
             Ok(json!({ "answered": answered.is_some(), "phoneId": answered }))
         }
+        // Every connected phone as agents see it, the ones Peek shows (one
+        // per physical phone), the phone the Viewer shows and Peek's tile
+        // widths.
+        "debugPhones" => {
+            let phones = super::phone::phones_json(core, cx);
+            let shown: Vec<String> = core.read_with(cx, |c, _| {
+                c.phones.shown().iter().map(|p| p.info.id.clone()).collect()
+            });
+            let ui = cx.update(|cx| {
+                crate::ui::shell::current()
+                    .and_then(|shell| shell.upgrade())
+                    .map(|shell| shell.read(cx).debug_phones(cx))
+                    .unwrap_or_else(|| json!({}))
+            });
+            let mut out = json!({ "phones": phones, "shown": shown });
+            if let (Some(out), Some(ui)) = (out.as_object_mut(), ui.as_object()) {
+                out.extend(ui.clone());
+            }
+            Ok(out)
+        }
         "debugPhoneTakeover" => {
             let id = p.string("phoneId").unwrap_or_default();
             let active = p.flag("active");

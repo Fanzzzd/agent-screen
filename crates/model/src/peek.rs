@@ -248,9 +248,130 @@ impl Intent {
     }
 }
 
+/// The measures of Peek's row of tiles, in points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Row {
+    /// A display tile's width with room to spare, and the narrowest it
+    /// shrinks to when many share the card.
+    pub max_tile: f32,
+    pub min_tile: f32,
+    /// Thumbnail height over tile width.
+    pub thumb_ratio: f32,
+    /// The narrowest a phone's tile gets, for its name and status.
+    pub min_phone: f32,
+    pub padding: f32,
+    pub spacing: f32,
+    /// The "+" tile alone in the card, and beside other tiles.
+    pub wide_add: f32,
+    pub narrow_add: f32,
+}
+
+impl Row {
+    /// A phone's tile at display tile width `tile`: as wide as its picture
+    /// at the thumbnail's full height, so a portrait phone takes no
+    /// display-wide slot (#378). Never narrower than `min_phone`, which its
+    /// labels need, nor wider than a display's tile.
+    pub fn phone_tile(&self, tile: f32, phone: (f64, f64)) -> f32 {
+        let aspect = (phone.0.max(1.0) / phone.1.max(1.0)) as f32;
+        let picture = tile * self.thumb_ratio * aspect;
+        picture.max(self.min_phone.min(tile)).min(tile)
+    }
+
+    /// The card's width for `displays` display tiles and the phones
+    /// (screen sizes) at display tile width `tile`, with the "+" at the end.
+    pub fn width(&self, tile: f32, displays: usize, phones: &[(f64, f64)]) -> f32 {
+        let items = displays + phones.len();
+        let add = if items == 0 {
+            self.wide_add
+        } else {
+            self.narrow_add
+        };
+        let phones: f32 = phones.iter().map(|&p| self.phone_tile(tile, p)).sum();
+        self.padding * 2. + add + items as f32 * self.spacing + displays as f32 * tile + phones
+    }
+
+    /// The widest display tile that fits the card in `room`, down to
+    /// `min_tile`; phone tiles shrink with it.
+    pub fn tile(&self, displays: usize, phones: &[(f64, f64)], room: f32) -> f32 {
+        if displays + phones.len() == 0 || self.width(self.max_tile, displays, phones) <= room {
+            return self.max_tile;
+        }
+        if self.width(self.min_tile, displays, phones) >= room {
+            return self.min_tile;
+        }
+        // The width grows with the tile: halve the gap to the widest fit.
+        let (mut fits, mut too_wide) = (self.min_tile, self.max_tile);
+        for _ in 0..24 {
+            let mid = (fits + too_wide) / 2.;
+            if self.width(mid, displays, phones) <= room {
+                fits = mid;
+            } else {
+                too_wide = mid;
+            }
+        }
+        fits
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ROW: Row = Row {
+        max_tile: 208.,
+        min_tile: 120.,
+        thumb_ratio: 130. / 208.,
+        min_phone: 104.,
+        padding: 10.,
+        spacing: 10.,
+        wide_add: 208.,
+        narrow_add: 44.,
+    };
+    const IPHONE: (f64, f64) = (1179., 2556.);
+
+    #[test]
+    fn a_portrait_phone_tile_is_narrower_than_a_display_tile() {
+        let tile = ROW.phone_tile(208., IPHONE);
+        assert_eq!(tile, 104.);
+        // Taller tiles leave the picture room to grow past the minimum.
+        assert!(ROW.phone_tile(400., IPHONE) > 104.);
+        assert!(ROW.phone_tile(400., IPHONE) < 400.);
+    }
+
+    #[test]
+    fn a_landscape_phone_tile_stops_at_a_display_tile() {
+        assert_eq!(ROW.phone_tile(208., (2556., 1179.)), 208.);
+        assert_eq!(ROW.phone_tile(208., (0., 0.)), 130.);
+    }
+
+    #[test]
+    fn a_phone_tile_never_outgrows_a_shrunken_display_tile() {
+        let row = Row {
+            min_phone: 150.,
+            ..ROW
+        };
+        assert_eq!(row.phone_tile(120., IPHONE), 120.);
+    }
+
+    #[test]
+    fn the_card_counts_phones_at_their_own_width() {
+        let two_displays = ROW.width(208., 2, &[]);
+        assert_eq!(two_displays, 20. + 44. + 2. * 218.);
+        let with_phones = ROW.width(208., 2, &[IPHONE, IPHONE]);
+        assert_eq!(with_phones, two_displays + 2. * (104. + 10.));
+        assert_eq!(ROW.width(208., 0, &[]), 20. + 208.);
+    }
+
+    #[test]
+    fn tiles_shrink_to_fit_the_room_and_stop_at_the_minimum() {
+        assert_eq!(ROW.tile(3, &[IPHONE], 1424.), 208.);
+        let tile = ROW.tile(7, &[IPHONE, IPHONE], 1424.);
+        assert!((120. ..208.).contains(&tile));
+        assert!(ROW.width(tile, 7, &[IPHONE, IPHONE]) <= 1424.);
+        assert!(ROW.width(tile + 1., 7, &[IPHONE, IPHONE]) > 1424.);
+        assert_eq!(ROW.tile(30, &[IPHONE], 1424.), 120.);
+        assert_eq!(ROW.tile(0, &[], 100.), 208.);
+    }
     const ICON: Pointer = Pointer {
         icon: true,
         peek: false,

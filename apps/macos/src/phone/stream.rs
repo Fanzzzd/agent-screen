@@ -510,6 +510,15 @@ impl PhoneStreams {
         }
     }
 
+    /// A fresh discovery's view of `info`'s phone, for a stream already
+    /// running: a phone that was in Setup needed starts its picture once
+    /// it answers, while the Viewer stays open on it.
+    pub fn update_info(&mut self, info: &PhoneInfo) {
+        if let Some(entry) = self.entries.get_mut(&info.id) {
+            entry.info = info.clone();
+        }
+    }
+
     pub fn drop_phone(&mut self, id: &str) {
         if let Some(mut entry) = self.entries.remove(id) {
             entry.generation = entry.generation.wrapping_add(1);

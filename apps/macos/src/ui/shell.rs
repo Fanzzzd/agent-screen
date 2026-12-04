@@ -3686,15 +3686,17 @@ impl Shell {
             .core
             .read(cx)
             .phones
-            .ordered()
+            .shown()
             .into_iter()
             .map(|p| p.info.clone())
             .collect();
         let Some((screen, _)) = self.host_screen() else {
             return false;
         };
+        let phone_sizes: Vec<(f64, f64)> = phone_infos.iter().map(|p| p.logical_size()).collect();
         let (w, h, tile) = Peek::size(
-            ids.len() + phone_infos.len() + self.creating,
+            ids.len() + self.creating,
+            &phone_sizes,
             screen.size.width - 16.0,
         );
         let anchor = self.anchor();
@@ -4224,6 +4226,33 @@ impl Shell {
         });
     }
 
+    /// For `debugPhones`: the phone the Viewer shows, Peek's display tile
+    /// width and each phone tile's width as Peek lays them out.
+    pub fn debug_phones(&self, cx: &App) -> serde_json::Value {
+        let tile = self
+            .peek
+            .as_ref()
+            .and_then(|(peek, _)| peek.read(cx).ok())
+            .map_or(peek::TILE_WIDTH, |peek| peek.tile);
+        let phone_tiles: serde_json::Map<String, serde_json::Value> = self
+            .core
+            .read(cx)
+            .phones
+            .shown()
+            .iter()
+            .map(|p| {
+                let width = peek::ROW.phone_tile(tile, p.info.logical_size());
+                (p.info.id.clone(), serde_json::json!(width))
+            })
+            .collect();
+        serde_json::json!({
+            "viewerPhone": self.viewer_open.then(|| self.viewer_phone.clone()).flatten(),
+            "peekShown": self.peek_shown,
+            "peekTile": tile,
+            "peekPhoneTiles": phone_tiles,
+        })
+    }
+
     /// Connected phone tile was clicked in Peek.
     pub fn select_phone(&mut self, id: PhoneId, cx: &mut Context<Self>) {
         self.hide_peek(cx);
@@ -4336,19 +4365,41 @@ impl Shell {
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 shell.phone_discovering = false;
-                let prev_count = shell.core.read(cx).phones.devices.len();
+                // Peek's phone tiles: which phones, and their sizes. One
+                // phone seen two ways swaps tiles with no change in count.
+                let tiles = |shell: &Shell, cx: &Context<Shell>| -> Vec<(PhoneId, (u32, u32))> {
+                    shell
+                        .core
+                        .read(cx)
+                        .phones
+                        .shown()
+                        .iter()
+                        .map(|p| (p.info.id.clone(), p.info.screen_size))
+                        .collect()
+                };
+                let before = tiles(shell, cx);
                 let gone = shell
                     .core
                     .update(cx, |core, cx| core.sync_phones(discovered, cx));
-                if !gone.is_empty() {
-                    shell.phone_streams.update(cx, |s, _| {
-                        for id in &gone {
-                            s.drop_phone(id);
-                        }
-                    });
-                }
-                let next_count = shell.core.read(cx).phones.devices.len();
-                if shell.peek_shown && next_count != prev_count {
+                let infos: Vec<agent_screen_model::phone::PhoneInfo> = shell
+                    .core
+                    .read(cx)
+                    .phones
+                    .devices
+                    .values()
+                    .map(|p| p.info.clone())
+                    .collect();
+                shell.phone_streams.update(cx, |s, _| {
+                    for id in &gone {
+                        s.drop_phone(id);
+                    }
+                    // A phone set up while Peek or the Viewer shows it
+                    // starts its picture.
+                    for info in &infos {
+                        s.update_info(info);
+                    }
+                });
+                if shell.peek_shown && tiles(shell, cx) != before {
                     shell.show_peek(cx);
                 }
             });
@@ -5146,7 +5197,7 @@ impl Shell {
                         .core
                         .read(cx)
                         .phones
-                        .ordered()
+                        .shown()
                         .first()
                         .map(|p| p.info.id.clone())
                         .ok_or("no connected phone")?,

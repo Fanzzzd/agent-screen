@@ -109,15 +109,18 @@ pub fn discover() -> Vec<PhoneInfo> {
         raw_devices = discover_via_idevice();
     }
     let mut out = Vec::new();
+    let has_iproxy = iproxy_path().is_some();
     for (udid, name, os_version) in raw_devices {
         let (available, status_note, screen_size) = match probe_for_discovery(&udid) {
             Some(size) => (true, None, size),
             None => (
                 false,
-                Some(
-                    "Connected via USB. Start WebDriverAgent on port 8100 (or set AGENTSCREEN_WDA_URL), or use iPhone Mirroring."
-                        .to_string(),
-                ),
+                Some(if has_iproxy {
+                    "Connected, but WebDriverAgent isn't answering. Run WebDriverAgentRunner on the iPhone from Xcode (port 8100, or set AGENTSCREEN_WDA_URL), or open iPhone Mirroring on this Mac."
+                } else {
+                    "Connected, but iproxy isn't installed, so WebDriverAgent can't be reached. Install it (brew install libimobiledevice) and run WebDriverAgentRunner on the iPhone from Xcode, or open iPhone Mirroring on this Mac."
+                }
+                .to_string()),
                 (1179, 2556),
             ),
         };
@@ -215,10 +218,17 @@ fn discover_via_devicectl() -> Vec<(String, String, Option<String>)> {
             .filter(|s| !s.is_empty())
             .unwrap_or(device_type)
             .to_string();
+        // iPadOS for an iPad: iPhone Mirroring never shows one
+        // (`phone::mirrored_usb`).
+        let os = if device_type == "iPad" {
+            "iPadOS"
+        } else {
+            "iOS"
+        };
         let os_version = dev
             .pointer("/deviceProperties/osVersionNumber")
             .and_then(Value::as_str)
-            .map(|v| format!("iOS {v}"));
+            .map(|v| format!("{os} {v}"));
         result.push((udid.to_string(), name, os_version));
     }
     result
@@ -241,7 +251,7 @@ fn discover_via_idevice() -> Vec<(String, String, Option<String>)> {
             continue;
         }
         let name = query_idevice_key(udid, "DeviceName")
-            .unwrap_or_else(|| format!("iPhone ({})", &udid[..udid.len().min(8)]));
+            .unwrap_or_else(|| format!("iPhone ({})", udid.chars().take(8).collect::<String>()));
         let os_version = query_idevice_key(udid, "ProductVersion").map(|v| format!("iOS {v}"));
         devices.push((udid.to_string(), name, os_version));
     }
@@ -703,7 +713,7 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
                     wda_session_post(port, udid, "/wda/unlock", &json!({}), HTTP_TIMEOUT)?;
                 }
                 PhoneKey::VolumeUp | PhoneKey::VolumeDown => {
-                    let name = key.wda_button().unwrap();
+                    let name = key.wda_button().ok_or("no WDA button for this key")?;
                     wda_session_post(
                         port,
                         udid,
