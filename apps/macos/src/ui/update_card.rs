@@ -82,8 +82,8 @@ impl Render for UpdateCard {
             None => div().child(
                 reason_text(
                     t(
-                        "Restart now to update. Otherwise it installs by itself once no agent is using a display.",
-                        "现在重启即可更新。否则会在没有 agent 使用显示器时自动安装。",
+                        "Restart now, or it installs by itself once no display is in use or waiting for review.",
+                        "现在重启即可更新。否则会在没有显示器使用中或待查看时自动安装。",
                     )
                     .into(),
                     zh,
