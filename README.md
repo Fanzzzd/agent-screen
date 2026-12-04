@@ -75,7 +75,7 @@ Built-in computer use drives your real mouse and keyboard, so you stop working w
 
    Or download the DMG from the [latest release](https://github.com/Fanzzzd/agent-screen/releases/latest) and drag Agent Screen into Applications. Agent Screen is signed with a Developer ID and notarized by Apple, so it opens like any downloaded app.
 
-   Agent Screen updates itself. It downloads a new version in the background and installs it once no Agent Display is open, so it never ends an agent's work. **Restart to Update…** in the menu bar icon's menu installs it sooner, and **Check for Updates…** checks now.
+   Agent Screen updates itself. It checks at launch and every 4 hours, downloads a new version in the background, and tells you on a card under the menu bar icon, once per version. It installs by itself as soon as no agent is using a display, so it never ends an agent's work; a display left for review that you aren't looking at doesn't hold it back. **Restart to Update** on the card or in the menu installs it sooner; while agents are using displays, it first says how many restarting ends. **Check for Updates…** checks now.
 
 2. Open Agent Screen. Opened from the disk image or Downloads, Settings first asks you to move it: **Move to Applications…** copies it there and opens the copy, since permissions and agent connections set up from a temporary place stop working once the app moves. Its Settings window asks for Screen & System Audio Recording and Accessibility. Both stay on this Mac. Settings works from the keyboard: Tab moves between buttons, Return or Space presses one, Escape closes it.
 3. Connect your agents. Settings lists every agent client it finds on your Mac with its state: live now, configured, an old path left by another copy, not connected, or a config it can't read and leaves alone. Press **Connect All Detected**, or a row's **Connect**, **Fix Path** or **Disconnect** (right-click the menu bar icon and choose **Settings…**), or run:
@@ -160,7 +160,7 @@ The app follows your Mac's language: Chinese when it comes first in your preferr
 
 ## Privacy
 
-Agent Screen runs on your Mac and collects no telemetry. It checks GitHub for updates once a day, through Sparkle. Screen & System Audio Recording lets it show agent displays and take the screenshots agents ask for. Accessibility lets it click, type and place windows on them. Agents reach it through a socket only your user account can open.
+Agent Screen runs on your Mac and collects no telemetry. It checks GitHub for updates at launch and every 4 hours, through Sparkle. Screen & System Audio Recording lets it show agent displays and take the screenshots agents ask for. Accessibility lets it click, type and place windows on them. Agents reach it through a socket only your user account can open.
 
 ## Known limits
 

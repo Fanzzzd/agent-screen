@@ -295,6 +295,8 @@ pub struct StatusIcon {
     working: Cell<bool>,
     /// YOLO is on: the icon is red in every state (ADR 0025).
     yolo: Cell<bool>,
+    /// A downloaded update's version, until it installs (ADR 0012).
+    update: RefCell<Option<String>>,
 }
 
 /// The icon's pictures, made by assets/status/make.py.
@@ -382,6 +384,7 @@ impl StatusIcon {
             needs_setup: Cell::new(false),
             working: Cell::new(false),
             yolo: Cell::new(false),
+            update: RefCell::new(None),
         };
         icon.redraw();
         icon
@@ -426,6 +429,21 @@ impl StatusIcon {
         } else {
             "idle"
         }
+    }
+
+    /// A downloaded update waits: the icon's tooltip says so until it
+    /// installs, as the menu's Restart to Update does.
+    pub fn set_update(&self, version: Option<String>) {
+        if *self.update.borrow() == version {
+            return;
+        }
+        *self.update.borrow_mut() = version;
+        self.redraw();
+    }
+
+    /// The update the icon's tooltip names, for `debugIcon`.
+    pub fn update(&self) -> Option<String> {
+        self.update.borrow().clone()
     }
 
     /// Red while YOLO is on.
@@ -498,6 +516,16 @@ impl StatusIcon {
             (ICON_IDLE, "Agent Screen Dev".to_string())
         } else {
             (ICON_IDLE, "Agent Screen".to_string())
+        };
+        let description = match self.update.borrow().as_deref() {
+            Some(version) => format!(
+                "{description}\n{}",
+                tf!(
+                    "Agent Screen {version} is ready: Restart to Update in this menu",
+                    "Agent Screen {version} 已就绪：在此菜单中重启以更新"
+                )
+            ),
+            None => description,
         };
         // -1.0 is NSVariableStatusItemLength; -2.0 is NSSquareStatusItemLength.
         self.item

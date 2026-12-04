@@ -1,12 +1,14 @@
 //! Agent Screen updates itself through Sparkle (ADR 0012).
 //!
 //! Release builds carry Sparkle.framework. Sparkle checks the feed of the
-//! latest GitHub release once a day and downloads a new version in the
-//! background, checked against the EdDSA key in Info.plist. Installing
-//! replaces the app and restarts it, which ends every Agent Display, so it
-//! waits: Sparkle hands Agent Screen the install, and Agent Screen runs it
-//! once no Agent Display is open (`Shell::watch_updates`), or when the user
-//! picks Restart to Update. Quitting installs it too.
+//! latest GitHub release at launch and every few hours
+//! (`agent_screen_model::update::CHECK_EVERY_SECS`) and downloads a new
+//! version in the background, checked against the EdDSA key in Info.plist.
+//! Installing replaces the app and restarts it, which ends every Agent
+//! Display, so it waits: Sparkle hands Agent Screen the install, the ready
+//! card tells the user, and Agent Screen runs it once no display is in use
+//! (`Shell::watch_updates`), or when the user picks Restart to Update.
+//! Quitting installs it too.
 //!
 //! The framework loads at run time, so a build without it, such as the
 //! development bundle, runs without updates.
@@ -20,13 +22,16 @@ use objc2_foundation::{NSBundle, NSString};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Agent Displays open now, kept current by the Shell on every change of
-/// the model, for Sparkle's callbacks.
-static OPEN_DISPLAYS: AtomicUsize = AtomicUsize::new(0);
+/// Agent Displays an agent uses now, kept current by the Shell on every
+/// change of the model, for Sparkle's callbacks.
+static AGENTS_USING: AtomicUsize = AtomicUsize::new(0);
+
+/// Installs a script's made-up update ran instead of restarting.
+static DEBUG_INSTALLS: AtomicUsize = AtomicUsize::new(0);
 
 /// A downloaded update: its version, and what installs it and restarts
 /// the app.
-type Pending = (String, RcBlock<dyn Fn()>);
+type Pending = (String, Box<dyn Fn()>);
 
 thread_local! {
     static CONTROLLER: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
@@ -62,13 +67,12 @@ define_class!(
         ) -> Bool {
             let version = display_version(item);
             log::info!("update: {version} is downloaded and waits to be installed");
-            PENDING.with(|p| *p.borrow_mut() = Some((version, install.copy())));
-            native::send(Native::UpdateReady);
+            ready(version, sparkle_install(install));
             Bool::YES
         }
 
         /// The user chose Install and Relaunch in Sparkle's own window.
-        /// With Agent Displays open, they confirm first.
+        /// While agents use displays, the ready card warns first.
         #[unsafe(method(updater:shouldPostponeRelaunchForUpdate:untilInvokingBlock:))]
         fn postpone_relaunch(
             &self,
@@ -76,11 +80,11 @@ define_class!(
             item: &AnyObject,
             install: &DynBlock<dyn Fn()>,
         ) -> Bool {
-            if OPEN_DISPLAYS.load(Ordering::Relaxed) == 0 {
+            if AGENTS_USING.load(Ordering::Relaxed) == 0 {
                 return Bool::NO;
             }
             let version = display_version(item);
-            let install = install.copy();
+            let install = sparkle_install(install);
             PENDING.with(|p| *p.borrow_mut() = Some((version, install)));
             native::main_async(|| {
                 native::send(Native::Menu(MenuAction::InstallUpdate));
@@ -89,6 +93,36 @@ define_class!(
         }
     }
 );
+
+/// Sparkle's block that installs and restarts, kept for later.
+fn sparkle_install(install: &DynBlock<dyn Fn()>) -> Box<dyn Fn()> {
+    let block: RcBlock<dyn Fn()> = install.copy();
+    Box::new(move || block.call(()))
+}
+
+/// `version` is downloaded and waits for `install`: the Shell shows the
+/// ready card and watches for a moment no display is in use.
+fn ready(version: String, install: Box<dyn Fn()>) {
+    log::info!("update: {version} is downloaded and waits to be installed");
+    PENDING.with(|p| *p.borrow_mut() = Some((version, install)));
+    native::send(Native::UpdateReady);
+}
+
+/// A made-up downloaded update for scripts, as Sparkle hands one over.
+/// Its install only counts (`debug_installs`); nothing restarts.
+pub fn debug_ready(version: String) {
+    ready(
+        version,
+        Box::new(|| {
+            DEBUG_INSTALLS.fetch_add(1, Ordering::Relaxed);
+        }),
+    );
+}
+
+/// Installs of `debug_ready`'s updates so far.
+pub fn debug_installs() -> usize {
+    DEBUG_INSTALLS.load(Ordering::Relaxed)
+}
 
 fn display_version(item: &AnyObject) -> String {
     let version: Option<Retained<NSString>> = unsafe { msg_send![item, displayVersionString] };
@@ -143,8 +177,14 @@ pub fn start() {
         return;
     };
     log::info!("update: Sparkle started");
+    // Every few hours while the app runs, and once now: a Mac that sleeps
+    // through the scheduled check still hears of a release at launch.
+    let updater: Retained<AnyObject> = unsafe { msg_send![&*controller, updater] };
+    let every = agent_screen_model::update::CHECK_EVERY_SECS as f64;
+    let _: () = unsafe { msg_send![&*updater, setUpdateCheckInterval: every] };
     CONTROLLER.with(|c| *c.borrow_mut() = Some(controller));
     DELEGATE.with(|d| *d.borrow_mut() = Some(delegate));
+    check_in_background();
 }
 
 /// Whether this build updates itself.
@@ -162,7 +202,8 @@ pub fn check() {
     });
 }
 
-/// Check now without a window, as the daily check does; for scripts.
+/// Check now without a window, as the scheduled check does: at launch,
+/// and for scripts.
 pub fn check_in_background() {
     CONTROLLER.with(|c| {
         if let Some(controller) = c.borrow().as_ref() {
@@ -183,17 +224,42 @@ pub fn install() {
     let block = PENDING.with(|p| p.borrow_mut().take()).map(|(_, b)| b);
     if let Some(block) = block {
         log::info!("update: installing and restarting");
-        block.call(());
+        block();
     }
 }
 
-pub fn set_open_displays(count: usize) {
-    if OPEN_DISPLAYS.swap(count, Ordering::Relaxed) != count {
-        log::debug!("update: {count} Agent Displays open");
+pub fn set_agents_using(count: usize) {
+    if AGENTS_USING.swap(count, Ordering::Relaxed) != count {
+        log::debug!("update: agents use {count} Agent Displays");
     }
 }
 
 /// The count Install and Relaunch reads, for scripts.
-pub fn open_displays() -> usize {
-    OPEN_DISPLAYS.load(Ordering::Relaxed)
+pub fn agents_using() -> usize {
+    AGENTS_USING.load(Ordering::Relaxed)
+}
+
+/// The last version the Update card told the user about, in
+/// `update-<instance>.json` in the state folder, so the card shows once
+/// per version across restarts and the e2e instance keeps its own.
+fn told_path() -> std::path::PathBuf {
+    let instance = agent_screen_mcp::endpoint::instance().unwrap_or_else(|| "default".into());
+    agent_screen_mcp::endpoint::state_dir().join(format!("update-{instance}.json"))
+}
+
+pub fn load_told() -> Option<String> {
+    let text = std::fs::read_to_string(told_path()).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value.get("told")?.as_str().map(str::to_string)
+}
+
+pub fn save_told(version: &str) {
+    let path = told_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let text = serde_json::json!({ "told": version }).to_string();
+    if let Err(error) = std::fs::write(&path, text) {
+        log::warn!("update: {}: {error}", path.display());
+    }
 }

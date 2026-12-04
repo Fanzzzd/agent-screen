@@ -377,12 +377,27 @@ pub(super) async fn handle(
             crate::mac::update::check_in_background();
             Ok(json!({ "available": crate::mac::update::available() }))
         }
-        "debugUpdateState" => Ok(json!({
-            "available": crate::mac::update::available(),
-            "pending": crate::mac::update::pending(),
-            // What Install and Relaunch in Sparkle's window reads.
-            "openDisplays": crate::mac::update::open_displays(),
-        })),
+        // Test hook: a made-up update of `version` is downloaded, as
+        // Sparkle hands one over. Its install only counts, in
+        // `debugUpdateState`'s `installs`; the app never restarts.
+        "debugUpdateReady" => {
+            let version = p.string("version").unwrap_or_else(|| "0.2.0".into());
+            crate::mac::update::debug_ready(version);
+            Ok(json!({}))
+        }
+        "debugUpdateState" => {
+            let card = crate::ui::shell::current()
+                .and_then(|shell| shell.read_with(cx, |shell, _| shell.debug_update()).ok())
+                .unwrap_or(Value::Null);
+            Ok(json!({
+                "available": crate::mac::update::available(),
+                "pending": crate::mac::update::pending(),
+                // What Install and Relaunch in Sparkle's window reads.
+                "agentDisplays": crate::mac::update::agents_using(),
+                "installs": crate::mac::update::debug_installs(),
+                "card": card,
+            }))
+        }
         // Test hook: the user's left click at a global point, as the global
         // monitor reports it, such as on an app's Dock icon.
         "debugUserClick" => debug_user_click(p, cx).await,
@@ -1063,11 +1078,14 @@ fn debug_card(cx: &mut AsyncApp) -> Result<Value, ControlError> {
         .unwrap_or(Value::Null);
     let crash = crate::ui::shell::current()
         .and_then(|shell| shell.read_with(cx, |shell, _| shell.debug_crash()).ok())
+    let update = crate::ui::shell::current()
+        .and_then(|shell| shell.read_with(cx, |shell, _| shell.debug_update()).ok())
         .unwrap_or(Value::Null);
     Ok(json!({
         "report": report,
         "crash": crash,
         "resumed": resumed,
+        "update": update,
         "spaces": spaces,
         "width": width,
         "buttons": buttons,
@@ -1217,9 +1235,14 @@ async fn debug_displays_state(cx: &mut AsyncApp) -> Result<Value, ControlError> 
 
 fn debug_icon(cx: &mut AsyncApp) -> Result<Value, ControlError> {
     let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
-    let (state, asking_count, tint) = shell
+    let (state, asking_count, tint, update) = shell
         .update(cx, |shell, _| {
-            (shell.icon_state(), shell.asking_count(), shell.icon_tint())
+            (
+                shell.icon_state(),
+                shell.asking_count(),
+                shell.icon_tint(),
+                shell.icon_update(),
+            )
         })
         .map_err(|e| ControlError::failed(e.to_string()))?;
     Ok(json!({
@@ -1227,6 +1250,7 @@ fn debug_icon(cx: &mut AsyncApp) -> Result<Value, ControlError> {
         "askingCount": asking_count,
         "mode": crate::autonomy::mode().as_str(),
         "tint": tint,
+        "update": update,
     }))
 }
 

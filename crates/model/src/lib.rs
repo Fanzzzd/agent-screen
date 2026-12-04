@@ -67,6 +67,7 @@ pub mod tree;
 pub mod type_ahead;
 pub mod typing;
 pub mod uc;
+pub mod update;
 pub mod user_activity;
 pub mod viewer_keys;
 pub mod viewer_press;
