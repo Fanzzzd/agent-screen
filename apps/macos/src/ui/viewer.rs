@@ -623,6 +623,137 @@ fn steps_view(steps: &[String], theme: &Theme) -> gpui::Div {
         }))
 }
 
+/// What a phone in Setup needed lacks and how to set it up, where its
+/// picture would be (#378). Agent Screen looks for it again every few
+/// seconds, so the picture replaces this once it answers.
+fn setup_view(platform: PhonePlatform, theme: &Theme) -> gpui::Div {
+    let (title, steps, other): (&str, Vec<&str>, Option<&str>) = match platform {
+        PhonePlatform::IosUsb => (
+            t(
+                "WebDriverAgent isn’t answering on this iPhone",
+                "这台 iPhone 上的 WebDriverAgent 没有响应",
+            ),
+            vec![
+                t(
+                    "Install iproxy: brew install libimobiledevice",
+                    "安装 iproxy：brew install libimobiledevice",
+                ),
+                t(
+                    "On the iPhone, trust this Mac and turn on Developer Mode",
+                    "在 iPhone 上信任这台 Mac，并打开开发者模式",
+                ),
+                t(
+                    "In Xcode, run WebDriverAgentRunner on the iPhone (port 8100)",
+                    "在 Xcode 中把 WebDriverAgentRunner 运行到 iPhone 上（端口 8100）",
+                ),
+            ],
+            Some(t(
+                "Or open iPhone Mirroring on this Mac, which needs no setup.",
+                "也可以在这台 Mac 上打开“iPhone 镜像”，无需配置。",
+            )),
+        ),
+        PhonePlatform::IphoneMirroring => (
+            t("iPhone Mirroring isn’t open", "“iPhone 镜像”未打开"),
+            vec![
+                t(
+                    "Open iPhone Mirroring on this Mac",
+                    "在这台 Mac 上打开“iPhone 镜像”",
+                ),
+                t(
+                    "Unlock it once with your Mac password or Touch ID",
+                    "用 Mac 密码或触控 ID 解锁一次",
+                ),
+            ],
+            None,
+        ),
+        PhonePlatform::Android => (
+            t(
+                "This phone isn’t ready for adb",
+                "这台手机尚未允许 adb 连接",
+            ),
+            vec![
+                t(
+                    "Unlock the phone and allow USB debugging for this Mac",
+                    "解锁手机，并允许这台 Mac 进行 USB 调试",
+                ),
+                t(
+                    "If it stays offline, plug it in again or restart adb",
+                    "如果仍然离线，请重新连接或重启 adb",
+                ),
+            ],
+            None,
+        ),
+        PhonePlatform::IosSimulator => (
+            t("This simulator isn’t running", "这个模拟器未运行"),
+            vec![t(
+                "Boot it in Xcode’s Simulator",
+                "在 Xcode 的模拟器中启动它",
+            )],
+            None,
+        ),
+    };
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap(px(10.))
+        .px(px(20.))
+        .child(
+            div().flex().justify_center().child(
+                svg()
+                    .path("icons/phone.svg")
+                    .size(px(26.))
+                    .text_color(theme.orange),
+            ),
+        )
+        .child(
+            div()
+                .text_center()
+                .text_size(px(13.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.label)
+                .child(title),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .children(steps.into_iter().enumerate().map(|(index, step)| {
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .text_size(px(12.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(14.))
+                                .text_color(theme.accent)
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(format!("{}.", index + 1)),
+                        )
+                        .child(div().min_w_0().text_color(theme.label).child(step))
+                })),
+        )
+        .children(other.map(|other| {
+            div()
+                .text_size(px(12.))
+                .text_color(theme.secondary)
+                .child(other)
+        }))
+        .child(
+            div()
+                .text_center()
+                .text_size(px(11.))
+                .text_color(theme.secondary)
+                .child(t(
+                    "Agent Screen checks again every few seconds.",
+                    "Agent Screen 每隔几秒会重新检查。",
+                )),
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn header(
     id: DisplayId,
@@ -1100,7 +1231,10 @@ impl EntityInputHandler for Viewer {
 }
 
 fn content_rect(bounds: Bounds<Pixels>, display: (f64, f64)) -> Bounds<Pixels> {
-    let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    let (w, h) = (
+        f32::from(bounds.size.width).max(0.),
+        f32::from(bounds.size.height).max(0.),
+    );
     let scale = (w / display.0 as f32).min(h / display.1 as f32);
     let fit = size(px(display.0 as f32 * scale), px(display.1 as f32 * scale));
     Bounds::new(
@@ -1293,11 +1427,7 @@ impl Viewer {
             )
         } else {
             (
-                phone
-                    .info
-                    .status_note
-                    .clone()
-                    .unwrap_or_else(|| t("Setup needed", "需要配置").to_string()),
+                t("Setup needed", "需要配置").to_string(),
                 theme.orange,
                 theme.orange,
             )
@@ -1436,41 +1566,37 @@ impl Viewer {
 
         let ratio = theme::phone_screen_ratio(phone.info.platform);
         let has_frame = frame.is_some();
-        let picture =
-            match frame {
-                Some(frame) => surface(frame)
-                    .object_fit(ObjectFit::Contain)
-                    .size_full()
-                    .into_any_element(),
-                None => div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(10.))
-                    .px(px(24.))
-                    .child(
-                        svg()
-                            .path("icons/phone.svg")
-                            .size(px(26.))
-                            .text_color(theme.secondary),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(theme.secondary)
-                            .text_center()
-                            .child(if phone.info.available {
-                                t("Connecting to phone…", "正在连接手机画面…").to_string()
-                            } else {
-                                phone.info.status_note.clone().unwrap_or_else(|| {
-                                    t("Phone not ready", "手机未就绪").to_string()
-                                })
-                            }),
-                    )
-                    .into_any_element(),
-            };
+        let picture = match frame {
+            Some(frame) => surface(frame)
+                .object_fit(ObjectFit::Contain)
+                .size_full()
+                .into_any_element(),
+            None if phone.info.available => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .px(px(24.))
+                .child(
+                    svg()
+                        .path("icons/phone.svg")
+                        .size(px(26.))
+                        .text_color(theme.secondary),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.secondary)
+                        .text_center()
+                        .child(t("Connecting to phone…", "正在连接手机画面…")),
+                )
+                .into_any_element(),
+            // What is missing and how to set it up, in place of a picture
+            // that never comes (#378).
+            None => setup_view(phone.info.platform, theme).into_any_element(),
+        };
 
         // Before a frame arrives, a faint well in the phone's own shape
         // holds the place of the picture.

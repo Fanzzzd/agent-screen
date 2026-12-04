@@ -32,6 +32,19 @@ pub const PADDING: f32 = 10.;
 pub const SPACING: f32 = 10.;
 /// With displays around, adding one is a narrow "+" at the end.
 pub const NARROW: f32 = 44.;
+/// The narrowest a phone's tile gets: room for its name and status.
+pub const MIN_PHONE: f32 = 104.;
+/// Peek's row: display tiles, phone tiles as wide as their picture, the "+".
+pub const ROW: agent_screen_model::peek::Row = agent_screen_model::peek::Row {
+    max_tile: TILE_WIDTH,
+    min_tile: MIN_TILE,
+    thumb_ratio: THUMB_HEIGHT / TILE_WIDTH,
+    min_phone: MIN_PHONE,
+    padding: PADDING,
+    spacing: SPACING,
+    wide_add: TILE_WIDTH,
+    narrow_add: NARROW,
+};
 pub const RADIUS: f32 = 18.;
 /// Room around the card in Peek's window, top, left, bottom, right, for
 /// the shadow Peek draws itself (`native::own_shadow`).
@@ -188,7 +201,7 @@ impl Peek {
             .core
             .read(cx)
             .phones
-            .ordered()
+            .shown()
             .into_iter()
             .map(|p| p.info.id.clone())
             .collect();
@@ -279,17 +292,13 @@ impl Peek {
         self.following = true;
     }
 
-    /// Card size and tile width for `displays` tiles plus the "+", no
-    /// wider than `room`: tiles shrink down to MIN_TILE to fit.
-    pub fn size(displays: usize, room: f64) -> (f64, f64, f32) {
-        let add = if displays == 0 { TILE_WIDTH } else { NARROW };
-        let fixed = PADDING * 2. + add + displays as f32 * SPACING;
-        let tile = if displays == 0 {
-            TILE_WIDTH
-        } else {
-            ((room as f32 - fixed) / displays as f32).clamp(MIN_TILE, TILE_WIDTH)
-        };
-        let width = fixed + displays as f32 * tile;
+    /// Card size and display tile width for `displays` tiles, the phones
+    /// (screen sizes) and the "+", no wider than `room`: tiles shrink down
+    /// to MIN_TILE to fit, and a phone's tile is as wide as its picture
+    /// ([`ROW`]).
+    pub fn size(displays: usize, phones: &[(f64, f64)], room: f64) -> (f64, f64, f32) {
+        let tile = ROW.tile(displays, phones, room as f32);
+        let width = ROW.width(tile, displays, phones);
         let height = PADDING * 2. + thumb_height(tile) + LABEL_HEIGHT;
         (width as f64, height as f64, tile)
     }
@@ -440,7 +449,8 @@ impl Render for Peek {
             tiles
                 .push(grow(("pending", index as u32), self.tile, true, waiting).into_any_element());
         }
-        let phones = core.phones.ordered();
+        // One tile per physical phone, as narrow as its picture (#378).
+        let phones = core.phones.shown();
         let phone_streams = self.phone_streams.read(cx);
         for (pidx, phone) in phones.iter().enumerate() {
             let focus_index = ids.len() + pidx;
@@ -452,6 +462,7 @@ impl Render for Peek {
                     self.active_phone.as_deref() == Some(phone.info.id.as_str()),
                     self.focused == Some(focus_index),
                     self.tile,
+                    ROW.phone_tile(self.tile, phone.info.logical_size()),
                     &theme,
                     &self.shell,
                 )
@@ -822,6 +833,7 @@ fn phone_tile(
     frame: Option<core_video::pixel_buffer::CVPixelBuffer>,
     active: bool,
     focused: bool,
+    tile: f32,
     width: f32,
     theme: &Theme,
     shell: &WeakEntity<Shell>,
@@ -857,11 +869,14 @@ fn phone_tile(
     } else {
         (t("Setup needed", "需要配置").to_string(), theme.orange)
     };
-    let tooltip_text = match (&phone.info.status_note, &phone.user_instruction) {
-        (Some(note), _) if !phone.info.available => format!("{label}\n{platform}\n{note}"),
+    let tooltip_text = match &phone.user_instruction {
+        _ if !phone.info.available && phone.owner.is_none() => tf!(
+            "{label}\n{platform}\nOpen it to see how to set it up",
+            "{label}\n{platform}\n打开查看配置方法"
+        ),
         // The words the agent relayed when it took the phone or asked for
         // control on the user's word, as a display's Viewer shows them.
-        (_, Some(words)) if phone.owner.is_some() => tf!(
+        Some(words) if phone.owner.is_some() => tf!(
             "{label}\n{status_text}\nThe agent relayed: “{words}”",
             "{label}\n{status_text}\nagent 转达：“{words}”"
         ),
@@ -869,9 +884,10 @@ fn phone_tile(
     };
     // Like a portrait display's tile: the phone takes its own shape at the
     // thumbnail's full height, centered, with the corners of its glass and
-    // a ring that follows them.
+    // a ring that follows them. The tile is only as wide as that picture
+    // (or its labels), not a display's slot.
     let size = phone.info.logical_size();
-    let thumb = thumb_height(width);
+    let thumb = thumb_height(tile);
     let fit = (width / size.0 as f32).min(thumb / size.1 as f32);
     let fit = (size.0 as f32 * fit, size.1 as f32 * fit);
     let ratio = theme::phone_screen_ratio(phone.info.platform);
@@ -1425,7 +1441,7 @@ mod tests {
 
     #[test]
     fn a_few_displays_get_full_size_tiles() {
-        let (width, _, tile) = Peek::size(3, 1424.0);
+        let (width, _, tile) = Peek::size(3, &[], 1424.0);
         assert_eq!(tile, TILE_WIDTH);
         assert_eq!(width, 20. + 3. * 218. + 44.);
     }
@@ -1433,7 +1449,7 @@ mod tests {
     #[test]
     fn many_displays_shrink_their_tiles_to_fit() {
         // Seven full-size tiles need 1590 pt on a 1424 pt screen.
-        let (width, height, tile) = Peek::size(7, 1424.0);
+        let (width, height, tile) = Peek::size(7, &[], 1424.0);
         assert!((MIN_TILE..TILE_WIDTH).contains(&tile));
         assert!(width <= 1424.0 + 0.5);
         assert!(height < (PADDING * 2. + THUMB_HEIGHT + LABEL_HEIGHT) as f64);
@@ -1441,7 +1457,7 @@ mod tests {
 
     #[test]
     fn tiles_stop_shrinking_at_the_minimum() {
-        let (_, _, tile) = Peek::size(30, 1424.0);
+        let (_, _, tile) = Peek::size(30, &[], 1424.0);
         assert_eq!(tile, MIN_TILE);
     }
 }

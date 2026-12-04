@@ -26,6 +26,8 @@ A phone is a display an agent attaches to, as a User Display is. `DisplayKind` g
 
 Phones live in their own registry, `Core.phones` (`agent_screen_model::phone::Phones`), keyed by a stable `PhoneId` (`android:<serial>`, `ios-usb:<udid>`, `ios-mirroring:<id>`, `ios-sim:<udid>`). They never enter `Displays`, so ColorSync serials, parking, Spares, AeroSpace isolation, Review and window ownership never see them. Each phone gets a display handle from `PHONE_HANDLE_BASE` (`0x7E00_0000`) on first use, stable for the app's run, so a phone unplugged and plugged back keeps its `display_id`. The control seam routes a `displayId` to the phone when it is a phone handle and no real display has that id, before any window, menu or pop-up handling.
 
+An iPhone on USB and in iPhone Mirroring is two entries in the registry, one physical phone (#378). iPhone Mirroring names no device, so `phone::mirrored_usb` pairs them by the name in the Mirroring window's title when it carries one, and otherwise when exactly one iPhone is on USB (iPads, reported as iPadOS, never pair). Peek and the Viewer's phone list use `Phones::shown`, which hides one of a pair (`phone::hidden_duplicates`): the one an Agent Session uses shows, then USB while WebDriverAgent answers, then iPhone Mirroring while its window is open, then USB. Agents keep both: `use_display` with `phone` counts the pair once for `"any"`, a name or several matches, either is reachable by its id or platform, and the `phones` list names the other entry in `samePhoneAs`.
+
 ### Four backends, all in the background
 
 | Backend | Phones | Discovery | Capture | Input | Element tree |

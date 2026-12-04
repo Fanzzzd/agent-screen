@@ -122,8 +122,9 @@ fn owned_phone(
 }
 
 /// Every connected phone with its display handle, for `useDisplay`'s
-/// replies and errors.
-fn phones_json(core: &Entity<Core>, cx: &mut AsyncApp) -> Value {
+/// replies and errors. A phone seen both over USB and through iPhone
+/// Mirroring lists both entries, each naming the other in `samePhoneAs`.
+pub(super) fn phones_json(core: &Entity<Core>, cx: &mut AsyncApp) -> Value {
     core.update(cx, |c, _| {
         let ids: Vec<PhoneId> = c
             .phones
@@ -138,6 +139,9 @@ fn phones_json(core: &Entity<Core>, cx: &mut AsyncApp) -> Value {
                 let phone = c.phones.get(id)?;
                 let mut item = phone.to_json();
                 item["displayId"] = json!(handle);
+                if let Some(other) = c.phones.same_phone(id) {
+                    item["samePhoneAs"] = json!(other);
+                }
                 Some(item)
             })
             .collect();

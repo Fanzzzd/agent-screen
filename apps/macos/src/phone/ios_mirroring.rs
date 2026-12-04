@@ -84,7 +84,12 @@ pub fn discover() -> Vec<PhoneInfo> {
         Some(win) => {
             let content = local_content_rect(win.bounds);
             let title = win.title.trim();
-            let name = if title.is_empty() || title == "iPhone Mirroring" || title == "iPhone 镜像"
+            // A title that is only the app's name, in any language, names
+            // no phone.
+            let name = if title.is_empty()
+                || title == "iPhone Mirroring"
+                || title == "iPhone 镜像"
+                || title == win.app.trim()
             {
                 "iPhone Mirroring".to_string()
             } else {

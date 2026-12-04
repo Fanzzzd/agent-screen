@@ -41,7 +41,8 @@ fn fake_phone_app(requests: Arc<Mutex<Vec<Value>>>) -> AppLink {
                             "name": "Pixel 8",
                             "platform": "android",
                             "available": true,
-                            "attached": true
+                            "attached": true,
+                            "samePhoneAs": "ios-mirror:default"
                         }],
                         "data": "iVBORw0KGgo=",
                         "mimeType": "image/png"
@@ -167,6 +168,7 @@ async fn a_phone_goes_through_use_display_and_the_display_tools() {
     assert_eq!(reply["display_kind"], "phone");
     assert_eq!(reply["display_id"], PHONE);
     assert_eq!(reply["phones"][0]["phone_id"], "android:emulator-5554");
+    assert_eq!(reply["phones"][0]["same_phone_as"], "ios-mirror:default");
 
     let refused = call("use_display", json!({ "phone": "any", "screen": "main" })).await;
     assert_eq!(refused["result"]["isError"], true, "{refused}");

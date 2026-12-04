@@ -277,6 +277,19 @@ pub fn choose<'a>(
             list(ordered)
         ));
     }
+    // One phone seen two ways counts once: the entry Peek shows stands
+    // for it, the other stays reachable by its id or platform.
+    let hidden = hidden_duplicates(ordered);
+    let matches: Vec<&'a PhoneSession> = if matches.len() > 1 {
+        let kept: Vec<_> = matches
+            .iter()
+            .copied()
+            .filter(|p| !hidden.contains(&p.info.id))
+            .collect();
+        if kept.is_empty() { matches } else { kept }
+    } else {
+        matches
+    };
     if matches.len() == 1 {
         return Ok(matches[0]);
     }
@@ -291,6 +304,85 @@ pub fn choose<'a>(
         "several phones match \"{wanted}\": {}; pass a phone id",
         list(&matches)
     ))
+}
+
+/// The iPhone Mirroring entry and the USB iPhone it shows, when Agent
+/// Screen can tell they are one phone (#378). iPhone Mirroring names no
+/// device: no UDID, and its paired-device id in its preferences matches
+/// none of `devicectl`'s. So:
+///
+/// - When the Mirroring window's title names a phone ("iPhone Mirroring
+///   (name)"), the USB iPhone of that name is the one, and no other is.
+/// - Otherwise, with exactly one iPhone on USB, it is that one: iPhone
+///   Mirroring shows only an iPhone signed in to this Mac's Apple Account.
+///   This guesses wrong only for a second person's iPhone plugged in
+///   while yours is mirrored. iPads (`os_version` "iPadOS …") never pair.
+/// - With several iPhones on USB and no name, none pairs.
+pub fn mirrored_usb<'a>(
+    phones: &[&'a PhoneSession],
+) -> Option<(&'a PhoneSession, &'a PhoneSession)> {
+    let mirroring = phones
+        .iter()
+        .copied()
+        .find(|p| p.info.platform == PhonePlatform::IphoneMirroring)?;
+    let iphones: Vec<&PhoneSession> = phones
+        .iter()
+        .copied()
+        .filter(|p| {
+            p.info.platform == PhonePlatform::IosUsb
+                && !p
+                    .info
+                    .os_version
+                    .as_deref()
+                    .is_some_and(|v| v.starts_with("iPadOS"))
+        })
+        .collect();
+    let titled = mirroring
+        .info
+        .name
+        .strip_prefix("iPhone Mirroring (")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let usb = match titled {
+        // Two iPhones of one name ("iPhone") can't be told apart: no pair.
+        Some(name) => match iphones
+            .iter()
+            .copied()
+            .filter(|p| p.info.name.trim().eq_ignore_ascii_case(name))
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            [one] => *one,
+            _ => return None,
+        },
+        None if iphones.len() == 1 => iphones[0],
+        None => return None,
+    };
+    Some((mirroring, usb))
+}
+
+/// Which entry of a phone seen both over USB and through iPhone Mirroring
+/// the user doesn't see (#378). The one an Agent Session uses shows; with
+/// both in use, both do. Otherwise the one that works shows: USB while
+/// WebDriverAgent answers, else iPhone Mirroring while its window is open,
+/// else USB, the phone actually plugged in, whose note names both ways
+/// to set it up.
+pub fn hidden_duplicates(phones: &[&PhoneSession]) -> BTreeSet<PhoneId> {
+    let mut hidden = BTreeSet::new();
+    let Some((mirroring, usb)) = mirrored_usb(phones) else {
+        return hidden;
+    };
+    let hide = match (usb.owner.is_some(), mirroring.owner.is_some()) {
+        (true, true) => return hidden,
+        (true, false) => mirroring,
+        (false, true) => usb,
+        (false, false) if usb.info.available => mirroring,
+        (false, false) if mirroring.info.available => usb,
+        (false, false) => mirroring,
+    };
+    hidden.insert(hide.info.id.clone());
+    hidden
 }
 
 /// An unanswered request from an Agent Session to attach to a connected phone.
@@ -484,6 +576,32 @@ impl Phones {
                 .then_with(|| a.info.id.cmp(&b.info.id))
         });
         list
+    }
+
+    /// The phones the user sees, one per physical phone (#378): as
+    /// [`Phones::ordered`], without the entry [`hidden_duplicates`] hides
+    /// when iPhone Mirroring shows an iPhone that is also on USB.
+    pub fn shown(&self) -> Vec<&PhoneSession> {
+        let ordered = self.ordered();
+        let hidden = hidden_duplicates(&ordered);
+        ordered
+            .into_iter()
+            .filter(|p| !hidden.contains(&p.info.id))
+            .collect()
+    }
+
+    /// The other entry for the same physical phone as `phone_id`, when
+    /// [`mirrored_usb`] pairs them.
+    pub fn same_phone(&self, phone_id: &str) -> Option<&PhoneId> {
+        let ordered = self.ordered();
+        let (mirroring, usb) = mirrored_usb(&ordered)?;
+        if mirroring.info.id == phone_id {
+            Some(&usb.info.id)
+        } else if usb.info.id == phone_id {
+            Some(&mirroring.info.id)
+        } else {
+            None
+        }
     }
 
     /// Attach `owner` to `phone_id`, clearing any prior Kept mark.
@@ -1363,6 +1481,107 @@ mod tests {
                 .contains("no phone")
         );
         assert_eq!(choose(&[&sim], "", |_| false).unwrap().info.id, "ios-sim:s");
+    }
+
+    fn mirroring(name: &str, available: bool) -> PhoneSession {
+        session(
+            "ios-mirror:default",
+            name,
+            PhonePlatform::IphoneMirroring,
+            available,
+        )
+    }
+
+    fn registry(list: &[&PhoneSession]) -> Phones {
+        let mut phones = Phones::default();
+        phones.sync(list.iter().map(|p| p.info.clone()).collect());
+        for p in list {
+            if let Some(owner) = &p.owner {
+                phones.get_mut(&p.info.id).unwrap().owner = Some(owner.clone());
+            }
+        }
+        phones
+    }
+
+    fn shown_ids(phones: &Phones) -> Vec<String> {
+        phones.shown().iter().map(|p| p.info.id.clone()).collect()
+    }
+
+    #[test]
+    fn one_iphone_on_usb_and_in_mirroring_shows_once() {
+        // The issue's case: Mirroring's window is open, WDA isn't running.
+        let usb = session("ios-usb:u", "fanzzzd", PhonePlatform::IosUsb, false);
+        let mirror = mirroring("iPhone Mirroring", true);
+        let phones = registry(&[&usb, &mirror]);
+        assert_eq!(shown_ids(&phones), ["ios-mirror:default"]);
+        assert_eq!(
+            phones.same_phone("ios-usb:u").map(String::as_str),
+            Some("ios-mirror:default")
+        );
+        assert_eq!(
+            phones.same_phone("ios-mirror:default").map(String::as_str),
+            Some("ios-usb:u")
+        );
+        // WebDriverAgent answering: USB is the one that does more.
+        let usb_ready = session("ios-usb:u", "fanzzzd", PhonePlatform::IosUsb, true);
+        let phones = registry(&[&usb_ready, &mirror]);
+        assert_eq!(shown_ids(&phones), ["ios-usb:u"]);
+        // Neither ready: the phone that is plugged in.
+        let phones = registry(&[&usb, &mirroring("iPhone Mirroring", false)]);
+        assert_eq!(shown_ids(&phones), ["ios-usb:u"]);
+    }
+
+    #[test]
+    fn the_entry_an_agent_uses_stays_shown() {
+        let mut usb = session("ios-usb:u", "fanzzzd", PhonePlatform::IosUsb, true);
+        let mut mirror = mirroring("iPhone Mirroring", true);
+        mirror.owner = Some(owner("s1", "Codex", 1));
+        let phones = registry(&[&usb, &mirror]);
+        assert_eq!(shown_ids(&phones), ["ios-mirror:default"]);
+        usb.owner = Some(owner("s2", "Claude", 2));
+        let phones = registry(&[&usb, &mirror]);
+        assert_eq!(shown_ids(&phones).len(), 2);
+    }
+
+    #[test]
+    fn mirroring_pairs_only_the_iphone_it_can_be() {
+        let a = session("ios-usb:a", "Work iPhone", PhonePlatform::IosUsb, false);
+        let b = session("ios-usb:b", "fanzzzd", PhonePlatform::IosUsb, false);
+        let mirror = mirroring("iPhone Mirroring", true);
+        // Two iPhones and no name: Agent Screen can't tell, both show.
+        assert_eq!(shown_ids(&registry(&[&a, &b, &mirror])).len(), 3);
+        // The window's title names one.
+        let titled = mirroring("iPhone Mirroring (fanzzzd)", true);
+        let phones = registry(&[&a, &b, &titled]);
+        assert_eq!(shown_ids(&phones), ["ios-mirror:default", "ios-usb:a"]);
+        // Two iPhones of the title's name: no pair, all three show.
+        let c = session("ios-usb:c", "iPhone", PhonePlatform::IosUsb, false);
+        let d = session("ios-usb:d", "iPhone", PhonePlatform::IosUsb, false);
+        let named = mirroring("iPhone Mirroring (iPhone)", true);
+        assert_eq!(shown_ids(&registry(&[&c, &d, &named])).len(), 3);
+        // A title naming another phone pairs none.
+        let other = mirroring("iPhone Mirroring (Someone Else)", true);
+        assert_eq!(shown_ids(&registry(&[&b, &other])).len(), 2);
+        // An iPad on USB is never the mirrored iPhone.
+        let mut ipad = session("ios-usb:i", "iPad", PhonePlatform::IosUsb, false);
+        ipad.info.os_version = Some("iPadOS 18.1".into());
+        assert_eq!(shown_ids(&registry(&[&ipad, &mirror])).len(), 2);
+        // Android and simulators never pair.
+        let sim = session("ios-sim:s", "iPhone 16", PhonePlatform::IosSimulator, true);
+        assert_eq!(shown_ids(&registry(&[&sim, &mirror])).len(), 2);
+    }
+
+    #[test]
+    fn choose_counts_one_phone_seen_two_ways_once() {
+        let usb = session("ios-usb:u", "fanzzzd's iPhone", PhonePlatform::IosUsb, true);
+        let mirror = mirroring("iPhone Mirroring", true);
+        let all = [&usb, &mirror];
+        let pick = |sel: &str| choose(&all, sel, |_| false).map(|p| p.info.id.clone());
+        assert_eq!(pick("any").unwrap(), "ios-usb:u");
+        assert_eq!(pick("iphone").unwrap(), "ios-usb:u");
+        // The hidden entry stays reachable.
+        assert_eq!(pick("iphone_mirroring").unwrap(), "ios-mirror:default");
+        assert_eq!(pick("ios-mirror:default").unwrap(), "ios-mirror:default");
     }
 
     #[test]

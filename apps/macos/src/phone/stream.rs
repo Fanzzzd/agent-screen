@@ -489,7 +489,17 @@ impl PhoneStreams {
     }
 
     pub fn stop_subscriber(&mut self, who: &'static str) {
-        for entry in self.entries.values_mut() {
+        self.keep_subscriber(who, &[]);
+    }
+
+    /// Unsubscribe `who` from every phone but `keep`, leaving the streams
+    /// of the kept phones running: Peek after it swapped which entry of
+    /// one iPhone it shows (#378).
+    pub fn keep_subscriber(&mut self, who: &'static str, keep: &[PhoneId]) {
+        for (id, entry) in self.entries.iter_mut() {
+            if keep.contains(id) || !entry.wants.contains_key(who) {
+                continue;
+            }
             let was_viewer = entry.wants.contains_key("viewer");
             entry.wants.remove(who);
             if entry.wants.is_empty() {
@@ -507,6 +517,15 @@ impl PhoneStreams {
             {
                 entry.refit(cap, false);
             }
+        }
+    }
+
+    /// A fresh discovery's view of `info`'s phone, for a stream already
+    /// running: a phone that was in Setup needed starts its picture once
+    /// it answers, while the Viewer stays open on it.
+    pub fn update_info(&mut self, info: &PhoneInfo) {
+        if let Some(entry) = self.entries.get_mut(&info.id) {
+            entry.info = info.clone();
         }
     }
 
