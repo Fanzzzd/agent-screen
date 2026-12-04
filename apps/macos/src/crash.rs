@@ -52,11 +52,20 @@ pub fn write_panic(info: &std::panic::PanicHookInfo<'_>, backtrace: &str) {
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("");
     let location = info.location().map(|l| (l.file(), l.line(), l.column()));
+    // The record stays on disk: no home folder or account name in it.
+    // Environment reads only, no subprocess or lock in the hook.
+    let private = ["HOME", "USER"]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok());
+    let message =
+        agent_screen_model::report::Redactor::new(Vec::<String>::new(), Vec::<String>::new())
+            .with_private(private)
+            .text(message);
     let record = Record::panic(
         env!("CARGO_PKG_VERSION"),
         now_ms(),
         std::process::id(),
-        message,
+        &message,
         location,
         backtrace,
     );
@@ -78,10 +87,56 @@ pub fn lived_on() {
     }
 }
 
-/// Whether process `pid` runs Agent Screen.
-fn runs_agent_screen(pid: u32) -> bool {
-    agent_screen_mcp::process::identity(i64::from(pid))
-        .is_some_and(|i| i.executable.ends_with("/AgentScreen"))
+/// Whether the marker's process still runs: Agent Screen's binary, and,
+/// when the marker knows it, the same start, so a reused pid (an
+/// `AgentScreen mcp` pipe runs the same binary) isn't taken for it.
+fn runs_agent_screen(marker: &Marker) -> bool {
+    agent_screen_mcp::process::identity(i64::from(marker.pid)).is_some_and(|i| {
+        i.executable.ends_with("/AgentScreen")
+            && (marker.start_us == 0 || i.start_us == marker.start_us)
+    })
+}
+
+fn boot_s() -> u64 {
+    agent_screen_mcp::process::boot_time()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The marker's path for the SIGTERM handler, made before it is installed.
+static MARKER_C: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
+
+/// A logout or `kill` ends an accessory app with SIGTERM, often without
+/// its quit hook: that is a quit, not a crash. Remove the marker, then
+/// end as SIGTERM always did. Only async-signal-safe calls.
+extern "C" fn on_sigterm(_: libc::c_int) {
+    if let Some(path) = MARKER_C.get() {
+        // SAFETY: unlink, signal and raise are async-signal-safe; `path`
+        // is a NUL-terminated string made before the handler was set.
+        unsafe {
+            libc::unlink(path.as_ptr());
+        }
+    }
+    // SAFETY: as above.
+    unsafe {
+        libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        libc::raise(libc::SIGTERM);
+    }
+}
+
+fn catch_sigterm() {
+    use std::os::unix::ffi::OsStrExt;
+    if let Ok(path) = std::ffi::CString::new(marker_path().as_os_str().as_bytes())
+        && MARKER_C.set(path).is_ok()
+    {
+        // SAFETY: installs a handler that makes only async-signal-safe calls.
+        unsafe {
+            libc::signal(
+                libc::SIGTERM,
+                on_sigterm as extern "C" fn(libc::c_int) as libc::sighandler_t,
+            );
+        }
+    }
 }
 
 /// At launch, once this app owns the instance: what the last launch left,
@@ -91,12 +146,21 @@ fn runs_agent_screen(pid: u32) -> bool {
 pub fn at_launch() {
     let own = std::process::id();
     let record = read(&record_path()).and_then(|v| Record::from_json(&v));
-    let marker = read(&marker_path()).and_then(|v| Marker::from_json(&v));
+    let boot = boot_s();
+    let marker = read(&marker_path())
+        .and_then(|v| Marker::from_json(&v))
+        .filter(|m| {
+            let this_boot = m.from_this_boot(boot);
+            if !this_boot {
+                log::info!("crash: the running marker is from an earlier boot; not a crash");
+            }
+            this_boot
+        });
     let alive = marker.as_ref().is_some_and(|m| {
         m.pid != own
-            && record.is_none()
+            && record.as_ref().is_none_or(|r| r.shown)
             && (0..50).all(|_| {
-                let alive = runs_agent_screen(m.pid);
+                let alive = runs_agent_screen(m);
                 if alive {
                     std::thread::sleep(Duration::from_millis(100));
                 }
@@ -122,9 +186,12 @@ pub fn at_launch() {
             pid: own,
             version: env!("CARGO_PKG_VERSION").into(),
             started_ms: now_ms(),
+            boot_s: boot,
+            start_us: agent_screen_mcp::process::identity(i64::from(own)).map_or(0, |i| i.start_us),
         }
         .to_json(),
     );
+    catch_sigterm();
     *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = launch.show;
 }
 

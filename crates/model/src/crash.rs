@@ -126,11 +126,22 @@ pub struct Marker {
     pub pid: u32,
     pub version: String,
     pub started_ms: u64,
+    /// When the Mac booted, in seconds since 1970; 0 when unknown.
+    pub boot_s: u64,
+    /// When the process started, in microseconds since 1970, as
+    /// `process::identity` says; 0 when unknown.
+    pub start_us: u64,
 }
 
 impl Marker {
     pub fn to_json(&self) -> Value {
-        json!({ "pid": self.pid, "version": self.version, "started": self.started_ms })
+        json!({
+            "pid": self.pid,
+            "version": self.version,
+            "started": self.started_ms,
+            "boot": self.boot_s,
+            "startUs": self.start_us,
+        })
     }
 
     pub fn from_json(value: &Value) -> Option<Self> {
@@ -138,7 +149,17 @@ impl Marker {
             pid: value.get("pid")?.as_u64()? as u32,
             version: value.get("version")?.as_str()?.into(),
             started_ms: value.get("started").and_then(Value::as_u64).unwrap_or(0),
+            boot_s: value.get("boot").and_then(Value::as_u64).unwrap_or(0),
+            start_us: value.get("startUs").and_then(Value::as_u64).unwrap_or(0),
         })
+    }
+
+    /// Whether the marker was left in the Mac's current boot. One from an
+    /// earlier boot was left by a restart or a shutdown, which may end the
+    /// app without its quit hook: not a crash. Unknown boots count as this
+    /// one.
+    pub fn from_this_boot(&self, boot_s: u64) -> bool {
+        self.boot_s == 0 || boot_s == 0 || self.boot_s.abs_diff(boot_s) <= 1
     }
 }
 
@@ -474,6 +495,8 @@ mod tests {
             pid: 7,
             version: "0.1.48".into(),
             started_ms: 5,
+            boot_s: 1_700_000_000,
+            start_us: 9,
         };
         assert_eq!(Marker::from_json(&m.to_json()), Some(m));
     }
@@ -507,11 +530,30 @@ mod tests {
     }
 
     #[test]
+    fn a_marker_from_an_earlier_boot_is_a_restart_not_a_crash() {
+        let marker = |boot_s| Marker {
+            pid: 42,
+            version: "0.1.48".into(),
+            started_ms: 1,
+            boot_s,
+            start_us: 0,
+        };
+        assert!(marker(1_700_000_000).from_this_boot(1_700_000_000));
+        assert!(marker(1_700_000_000).from_this_boot(1_700_000_001));
+        assert!(!marker(1_700_000_000).from_this_boot(1_700_090_000));
+        // Unknown on either side: counted as this boot.
+        assert!(marker(0).from_this_boot(1_700_090_000));
+        assert!(marker(1_700_000_000).from_this_boot(0));
+    }
+
+    #[test]
     fn a_marker_left_by_a_dead_process_is_an_unclean_exit() {
         let marker = Marker {
             pid: 42,
             version: "0.1.47".into(),
             started_ms: 1,
+            boot_s: 0,
+            start_us: 0,
         };
         let launch = at_launch(None, Some(&marker), 99, false, 2_000);
         let shown = launch.show.expect("an unclean exit");
@@ -588,6 +630,8 @@ mod tests {
                 pid: 1,
                 version: "1".into(),
                 started_ms: 0,
+                boot_s: 0,
+                start_us: 0,
             }),
             2,
             false,
