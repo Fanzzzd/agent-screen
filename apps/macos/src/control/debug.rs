@@ -477,6 +477,10 @@ pub(super) async fn handle(
         "debugCard" => debug_card(cx),
         // Which picture the menu bar icon shows: idle, working, asking or setup.
         "debugIcon" => debug_icon(cx),
+        // The Displays window's snapshot: every display's class, the
+        // tiles it draws and the diagnosis, in English, with the window's
+        // own lines while it is open. Read fresh while it is closed.
+        "debugDisplaysState" => debug_displays_state(cx).await,
         "debugShow" => debug_show(core, connection, p, cx).await,
         "debugGlow" => debug_glow(p, cx).await,
         // The e2e instance only: it shows the user's activity, Kept
@@ -1170,6 +1174,21 @@ fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncApp) -> Value
         }
     }
     reply
+}
+
+async fn debug_displays_state(cx: &mut AsyncApp) -> Result<Value, ControlError> {
+    let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
+    let open = shell
+        .update(cx, |shell, cx| shell.displays_state(cx))
+        .map_err(|e| ControlError::failed(e.to_string()))?;
+    if let Some(state) = open {
+        return Ok(state);
+    }
+    let names = crate::mac::native::screen_names();
+    let snapshot = off(cx, move || crate::mac::uc::snapshot(&names)).await;
+    let mut state = crate::ui::displays::snapshot_json(&snapshot);
+    state["window"] = json!({ "open": false });
+    Ok(state)
 }
 
 fn debug_icon(cx: &mut AsyncApp) -> Result<Value, ControlError> {

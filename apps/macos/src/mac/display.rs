@@ -165,6 +165,17 @@ unsafe impl Send for VirtualDisplay {}
 static FILLERS: std::sync::Mutex<Vec<VirtualDisplay>> = std::sync::Mutex::new(Vec::new());
 const MAX_FILLERS: usize = 2;
 
+/// Whether `id` is one of this instance's displays, Spares included: an
+/// Agent Screen display whose serial this app holds. Serial ranges differ
+/// per instance.
+pub fn is_ours(id: u32) -> bool {
+    cg::is_agent_screen(id)
+        && SERIALS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&cg::serial(id))
+}
+
 /// Ids of the kept twins.
 pub fn filler_ids() -> Vec<u32> {
     FILLERS

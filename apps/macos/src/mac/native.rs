@@ -123,6 +123,9 @@ pub enum MenuAction {
     AllowNewDisplays,
     OpenSettings,
     OpenRecordings,
+    /// The Displays window: the user's screens and Universal Control's
+    /// stored link.
+    OpenDisplays,
     ReportProblem,
     /// Open a bug report an agent filed, newest first (ADR 0024).
     OpenReported {
@@ -969,6 +972,18 @@ fn glow_screens() -> Vec<(u32, NSRect)> {
         .iter()
         .filter_map(|screen| Some((screen_number(&screen)?, screen.frame())))
         .filter(|&(id, _)| !super::cg::is_closet(id) && !super::cg::is_agent_screen(id))
+        .collect()
+}
+
+/// The name macOS shows for each active screen, by display id. Main
+/// thread only; empty elsewhere.
+pub fn screen_names() -> std::collections::HashMap<u32, String> {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return Default::default();
+    };
+    objc2_app_kit::NSScreen::screens(mtm)
+        .iter()
+        .filter_map(|screen| Some((screen_number(&screen)?, screen.localizedName().to_string())))
         .collect()
 }
 

@@ -303,6 +303,7 @@ pub const SCRIPTS: &[Script] = &[
         "it drives your own Dia: run it with E2E_DIA=1 while you type in another Dia window",
     ),
     script("displaychange", &[Peek, Displays], Full, Hook, 2).hands_off(),
+    script("displayspanel", &[Displays, Settings], Full, Hook, 1).hands_off(),
     script("electron", &[AgentInput, Windows, Browser], Full, Agent, 1).hands_off(),
     script("electronfront", &[AgentInput, Browser], Full, Agent, 1).hands_off(),
     script("endedreason", &[Displays], Full, Agent, 1),

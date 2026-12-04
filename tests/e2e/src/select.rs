@@ -66,6 +66,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/mac/recording.rs", &[Recording]),
     ("apps/macos/src/mac/screenshot.rs", &[Screenshots]),
     ("apps/macos/src/mac/shared_app.rs", &[AgentInput]),
+    ("apps/macos/src/mac/uc.rs", &[Settings]),
     ("apps/macos/src/mac/update.rs", &[Release]),
     (
         "apps/macos/src/mac/viewer_input.rs",
@@ -79,6 +80,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
         "apps/macos/src/ui/help_card.rs",
         &[Takeover, WindowAccess, InputQueue],
     ),
+    ("apps/macos/src/ui/displays.rs", &[Settings]),
     ("apps/macos/src/ui/input_bar.rs", &[InputQueue]),
     ("apps/macos/src/ui/peek.rs", &[Peek]),
     ("apps/macos/src/phone/**", &[Phones]),
@@ -123,6 +125,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/devtools.rs", &[Browser]),
     ("crates/model/src/give_list.rs", &[Viewer, Windows]),
     ("crates/model/src/glow.rs", &[InputQueue, InputMethod]),
+    ("crates/model/src/inventory.rs", &[Settings]),
     ("crates/model/src/input_queue.rs", &[InputQueue]),
     ("crates/model/src/key_window.rs", &[AgentInput]),
     ("crates/model/src/keychord.rs", &[AgentInput]),
@@ -152,6 +155,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/takeover_end.rs", &[Takeover]),
     ("crates/model/src/tree.rs", &[Elements]),
     ("crates/model/src/typing.rs", &[AgentInput]),
+    ("crates/model/src/uc.rs", &[Settings]),
     ("crates/model/src/user_activity.rs", &[Autonomy]),
     ("crates/model/src/viewer_press.rs", &[ViewerInput]),
     (

@@ -2,6 +2,7 @@
 //! Viewer, Dismissal and Handover, and the guards that keep the user's
 //! cursor and AeroSpace workspaces off Agent Displays.
 
+use super::displays::Displays;
 use super::help_card::{self, HelpCard};
 use super::input_bar::{self, InputBar};
 use super::peek::{self, Peek};
@@ -440,6 +441,8 @@ pub struct Shell {
     setup_preview: bool,
     setup: Option<WindowHandle<Setup>>,
     recordings: Option<WindowHandle<Recordings>>,
+    /// The Displays window, while it is open.
+    displays: Option<WindowHandle<Displays>>,
     /// The agents whose MCP servers loaded the tools, first to last.
     agent_ready: Vec<String>,
     /// The client that last loaded the tools, in this run or an earlier
@@ -1110,6 +1113,7 @@ impl Shell {
             setup_preview: false,
             setup: None,
             recordings: None,
+            displays: None,
             agent_ready: Vec::new(),
             tools_last: native::tools_last_loaded(),
             report_card: None,
@@ -4868,7 +4872,26 @@ impl Shell {
                         let _ = handle.update(cx, |_, window, _| window.remove_window());
                     });
                 }
-                if self.setup.is_none() {
+                if !self.dock_windows_open() {
+                    leave_dock(cx);
+                }
+            }
+            // The Displays window, with the real displays or made-up data,
+            // without activating the app. `displays-fix` opens How to Fix.
+            "displays" => self.open_displays(None, false, cx),
+            surface if super::displays::PREVIEWS.contains(&surface) => {
+                let preview = super::displays::PREVIEWS
+                    .into_iter()
+                    .find(|p| *p == surface);
+                self.open_displays(preview, false, cx);
+            }
+            "displays-close" => {
+                if let Some(handle) = self.displays.take() {
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    });
+                }
+                if !self.dock_windows_open() {
                     leave_dock(cx);
                 }
             }
@@ -5322,6 +5345,7 @@ impl Shell {
         let create = menu.action(t("New Display", "新建显示器"), MenuAction::CreateDisplay);
         native::set_key_equivalent(&create, "n", true, false, false, false);
         menu.action(t("Recordings…", "录制列表…"), MenuAction::OpenRecordings);
+        menu.action(t("Displays…", "显示器…"), MenuAction::OpenDisplays);
         menu.separator();
         // Agents, wallpaper, AeroSpace and the optional helpers.
         let settings = menu.action(t("Settings…", "设置…"), MenuAction::OpenSettings);
@@ -5662,6 +5686,7 @@ impl Shell {
             MenuAction::AllowNewDisplays => crate::mac::display::allow_new_displays(),
             MenuAction::OpenSettings => self.open_setup(cx),
             MenuAction::OpenRecordings => self.open_recordings(cx),
+            MenuAction::OpenDisplays => self.open_displays(None, true, cx),
             MenuAction::ReportProblem => self.report_problem(cx),
             MenuAction::OpenReported { index } => {
                 if let Some(report) = self.reports.reported().nth(index) {
@@ -6601,6 +6626,87 @@ impl Shell {
         .detach();
     }
 
+    /// Whether a window that puts Agent Screen in the Dock is open:
+    /// Settings, Recordings or Displays.
+    fn dock_windows_open(&self) -> bool {
+        self.setup.is_some() || self.recordings.is_some() || self.displays.is_some()
+    }
+
+    /// Open the Displays window, or show `preview` in it. From the menu
+    /// and Settings it comes forward like Settings; from `debugShow` it
+    /// opens without activating the app.
+    pub fn open_displays(
+        &mut self,
+        preview: Option<&'static str>,
+        activate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(handle) = self.displays
+            && handle
+                .update(cx, |displays, window, cx| {
+                    displays.show(preview, cx);
+                    if activate {
+                        window.activate_window();
+                    }
+                })
+                .is_ok()
+        {
+            if activate {
+                cx.set_activation_policy(gpui::ActivationPolicy::Regular);
+                cx.activate(true);
+            }
+            return;
+        }
+        if activate {
+            cx.set_activation_policy(gpui::ActivationPolicy::Regular);
+        }
+        let visible = cx
+            .primary_display()
+            .map(|d| d.bounds().size)
+            .unwrap_or(size(
+                px(super::displays::WIDTH),
+                px(super::displays::HEIGHT),
+            ));
+        let fitted = size(
+            px(super::displays::WIDTH).min(visible.width - px(40.)),
+            px(super::displays::HEIGHT).min(visible.height - px(80.)),
+        );
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, fitted, cx))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(t("Displays", "显示器").into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(14.), px(14.))),
+            }),
+            focus: activate,
+            show: true,
+            kind: WindowKind::Normal,
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        };
+        let weak = cx.entity().downgrade();
+        match cx.open_window(options, |window, cx| {
+            cx.new(|cx| Displays::new(weak, preview, window, cx))
+        }) {
+            Ok(handle) => {
+                self.displays = Some(handle);
+                if activate {
+                    cx.activate(true);
+                }
+            }
+            Err(error) => log::warn!("displays window: {error}"),
+        }
+    }
+
+    /// What the Displays window shows, or None while it is closed.
+    pub fn displays_state(&self, cx: &mut Context<Self>) -> Option<serde_json::Value> {
+        let handle = self.displays?;
+        handle
+            .read_with(cx, |displays, _| displays.debug_state())
+            .ok()
+    }
+
     fn open_recordings(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.recordings
             && handle
@@ -6779,7 +6885,7 @@ impl Shell {
         self.agents_preview = None;
         self.snippet_copied = None;
         assist::hide();
-        if self.recordings.is_none() {
+        if !self.dock_windows_open() {
             leave_dock(cx);
         }
     }
@@ -6806,13 +6912,19 @@ impl Shell {
             self.setup = None;
             self.waiting = None;
             assist::hide();
-            if self.recordings.is_none() {
+            if !self.dock_windows_open() {
                 leave_dock(cx);
             }
         }
         if self.recordings.is_some_and(|h| h.window_id() == id) {
             self.recordings = None;
-            if self.setup.is_none() {
+            if !self.dock_windows_open() {
+                leave_dock(cx);
+            }
+        }
+        if self.displays.is_some_and(|h| h.window_id() == id) {
+            self.displays = None;
+            if !self.dock_windows_open() {
                 leave_dock(cx);
             }
         }

@@ -36,6 +36,7 @@ mod scan_bench;
 pub mod screenshot;
 pub mod shared_app;
 pub mod spaces;
+pub mod uc;
 pub mod update;
 pub mod viewer_input;
 pub mod windows;

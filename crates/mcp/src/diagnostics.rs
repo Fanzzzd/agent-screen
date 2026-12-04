@@ -134,6 +134,10 @@ pub struct AppReport {
     /// Why the app's last displays ended, newest first (#326). Empty from
     /// an app built before it said.
     pub ended_displays: Vec<EndedDisplay>,
+    /// The app's displays by class and Universal Control's stored link, in
+    /// English (`agent_screen_model::uc::diagnostics_lines`). Empty from an
+    /// app built before it said.
+    pub displays: Vec<String>,
 }
 
 /// One display's end as the app reports it: its id, the reason's tag and
@@ -155,6 +159,27 @@ impl EndedDisplay {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'-')
     }
+}
+
+/// The app's `displays` lines, dropping any it wouldn't write: printable
+/// ASCII, short, and never a UUID.
+fn display_lines(result: &Value) -> Vec<String> {
+    result
+        .get("displays")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .filter(|l| {
+                    l.len() <= 160
+                        && l.bytes().all(|b| (0x20..0x7f).contains(&b))
+                        && !agent_screen_model::uc::uuid_shaped(l)
+                })
+                .take(16)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The app's `endedDisplays`, dropping any entry it wouldn't write.
@@ -210,20 +235,23 @@ async fn collect_with(
     })
     .await
     {
-        Ok(Ok((identity, ended_displays))) => AppReport {
+        Ok(Ok((identity, ended_displays, displays))) => AppReport {
             status: AppStatus::Available,
             identity: Some(identity),
             ended_displays,
+            displays,
         },
         Ok(Err(status)) => AppReport {
             status,
             identity: None,
             ended_displays: Vec::new(),
+            displays: Vec::new(),
         },
         Err(_) => AppReport {
             status: AppStatus::Timeout,
             identity: None,
             ended_displays: Vec::new(),
+            displays: Vec::new(),
         },
     };
     let local = process_identity(package_version);
@@ -324,7 +352,7 @@ fn identity_summary(build: &BuildIdentity) -> String {
 async fn request(
     reader: Reader,
     mut writer: Writer,
-) -> Result<(ProcessIdentity, Vec<EndedDisplay>), AppStatus> {
+) -> Result<(ProcessIdentity, Vec<EndedDisplay>, Vec<String>), AppStatus> {
     writer
         .write_all(b"{\"id\":1,\"method\":\"getDiagnostics\",\"params\":{}}\n")
         .await
@@ -376,6 +404,7 @@ async fn request(
             bundle_version_status: "not_collected".into(),
         },
         ended_displays(result),
+        display_lines(result),
     ))
 }
 
@@ -490,6 +519,25 @@ mod tests {
                 "report_schema_version"
             ]
         );
+    }
+
+    #[test]
+    fn display_lines_drop_uuids_and_anything_unprintable() {
+        let result = json!({ "displays": [
+            "displays: user 1, ours 3, other-instance 0, closet 1, mirror-secondary 0",
+            "uc: peer#1 linked to closet display",
+            "uc: linked to ABCDEF01-2345-6789-ABCD-EF0123456789",
+            "uc: 内建",
+            7,
+        ]});
+        assert_eq!(
+            display_lines(&result),
+            [
+                "displays: user 1, ours 3, other-instance 0, closet 1, mirror-secondary 0",
+                "uc: peer#1 linked to closet display",
+            ]
+        );
+        assert!(display_lines(&json!({})).is_empty());
     }
 
     #[test]

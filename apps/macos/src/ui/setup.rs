@@ -367,6 +367,7 @@ impl Render for Setup {
         if ready {
             displays.push(self.wallpaper_row(&theme).into_any_element());
             displays.push(self.side_row(&theme).into_any_element());
+            displays.push(self.screens_row(&theme).into_any_element());
             if self.aerospace.is_some() || !self.pinned.is_empty() {
                 displays.push(self.aerospace_row(&theme).into_any_element());
             }
@@ -1263,6 +1264,31 @@ impl Setup {
             .into(),
             None,
             control,
+            theme,
+        )
+    }
+
+    /// Opens the Displays window: the user's own screens and where
+    /// Universal Control links another Mac.
+    fn screens_row(&self, theme: &Theme) -> impl IntoElement {
+        let action = key_button(
+            "setup-screens",
+            t("Show…", "查看…").into(),
+            None,
+            theme,
+            |_| native::send(Native::Menu(MenuAction::OpenDisplays)),
+        )
+        .into_any_element();
+        item(
+            badge("icons/display.svg", theme.accent, false),
+            t("Your Screens", "你的屏幕").into(),
+            t(
+                "Where Universal Control links another Mac",
+                "通用控制把另一台 Mac 链接在哪里",
+            )
+            .into(),
+            None,
+            action,
             theme,
         )
     }
