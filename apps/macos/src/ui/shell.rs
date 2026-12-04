@@ -2,6 +2,7 @@
 //! Viewer, Dismissal and Handover, and the guards that keep the user's
 //! cursor and AeroSpace workspaces off Agent Displays.
 
+use super::crash_card::{self, CrashCard};
 use super::displays::Displays;
 use super::help_card::{self, HelpCard};
 use super::input_bar::{self, InputBar};
@@ -346,6 +347,13 @@ pub struct Shell {
     spaces_wanted: bool,
     /// The card is a preview: Not Now marks nothing as seen.
     spaces_preview: bool,
+    /// The crash card (issue #379), the crash it offers and whether it
+    /// shows. A preview's crash is not on disk: Report… and Dismiss leave
+    /// the real one alone.
+    crash_card: Option<(WindowHandle<CrashCard>, Retained<NSWindow>)>,
+    crash: Option<agent_screen_model::crash::Record>,
+    crash_card_shown: bool,
+    crash_preview: bool,
     /// Bug reports: the user's setting and consent, what waits for it and
     /// what was opened.
     pub reports: Reports,
@@ -784,6 +792,18 @@ fn open_panels(
     // Never takes the keyboard: its buttons leave the user's app in front.
     native::style_panel(&spaces_ns, native::LEVEL_POP_UP_MENU);
     native::set_keyable(&spaces_ns, false);
+    let crash = {
+        let weak = weak.clone();
+        cx.open_window(panel_options(), move |_, cx| {
+            cx.new(|_| CrashCard::new(weak))
+        })?
+    };
+    let crash_ns = crash
+        .update(cx, |_, window, _| native::ns_window(window))?
+        .expect("crash card window");
+    // Never takes the keyboard: its buttons leave the user's app in front.
+    native::style_panel(&crash_ns, native::LEVEL_POP_UP_MENU);
+    native::set_keyable(&crash_ns, false);
     let picker = {
         let weak = weak.clone();
         cx.open_window(panel_options(), move |window, cx| {
@@ -833,10 +853,15 @@ fn open_panels(
         shell.report_card = Some((report, report_ns));
         shell.spaces_card = Some((spaces, spaces_ns));
         shell.resumed_card = Some((resumed, resumed_ns));
+        shell.crash_card = Some((crash, crash_ns));
         shell.picker = Some((picker, picker_ns));
         shell.bar = Some((bar, bar_ns));
         shell.check_aerospace(cx);
         shell.check_spaces(cx);
+        // Once the menu bar icon has its place, the crash card drops from it.
+        if shell.crash.is_some() {
+            shell.after(Duration::from_secs(1), cx, |shell, cx| shell.sync_card(cx));
+        }
     });
     Ok(())
 }
@@ -899,6 +924,7 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
             }
             crate::mac::claims::delete();
             crate::web::delete_state();
+            crate::crash::clean_quit();
             // Every display goes with the process: the log says so, as
             // each is a display change all apps handle.
             for id in core.read(cx).virtual_ids() {
@@ -1131,6 +1157,10 @@ impl Shell {
             spaces_shared: false,
             spaces_wanted: false,
             spaces_preview: false,
+            crash_card: None,
+            crash: crate::crash::pending(),
+            crash_card_shown: false,
+            crash_preview: false,
             reports: crate::reports::load(),
             report_previews: HashSet::new(),
             waiting: None,
@@ -1565,6 +1595,7 @@ impl Shell {
         self.sync_help_card(cx);
         self.sync_resumed_card(cx);
         self.sync_report_card(cx);
+        self.sync_crash_card(cx);
         self.sync_spaces_card(cx);
     }
 
@@ -1769,6 +1800,7 @@ impl Shell {
             && self.card_shown.is_none()
             && !self.resumed_card_shown
             && self.report_shown.is_none()
+            && !self.crash_card_shown
             && !self.peek_shown;
         if want == self.spaces_card_shown {
             return;
@@ -1802,6 +1834,118 @@ impl Shell {
             native::order_front(&window);
             native::animate(&window, frame, 1.0, 0.24);
         });
+    }
+
+    // MARK: Crash card
+
+    /// Show the crash card while the last launch's crash waits and no Help
+    /// Card, Resumed card, Bug Report Card or Peek shows. Shown once, it
+    /// counts as seen: a later launch drops the crash.
+    fn sync_crash_card(&mut self, _cx: &mut Context<Self>) {
+        let Some((_, window)) = self.crash_card.clone() else {
+            return;
+        };
+        let want = self.crash.is_some()
+            && self.card_shown.is_none()
+            && !self.resumed_card_shown
+            && self.report_shown.is_none()
+            && !self.peek_shown;
+        if want == self.crash_card_shown {
+            return;
+        }
+        self.crash_card_shown = want;
+        if !want {
+            native::order_out(&window);
+            return;
+        }
+        let Some((screen, _)) = self.host_screen() else {
+            log::debug!("crash card: no screen to show it on");
+            self.crash_card_shown = false;
+            return;
+        };
+        if !self.crash_preview {
+            crate::crash::mark_shown();
+        }
+        let (w, h) = (f64::from(help_card::WIDTH), f64::from(crash_card::height()));
+        let anchor = self.anchor();
+        let (mid, top) = (
+            anchor.origin.x + anchor.size.width / 2.0,
+            anchor.origin.y - 6.0,
+        );
+        let x = (mid - w / 2.0)
+            .min(screen.origin.x + screen.size.width - w - 8.0)
+            .max(screen.origin.x + 8.0);
+        let frame = rect(x.round(), (top - h).round(), w, h);
+        native::later(move || {
+            native::set_alpha(&window, 0.0);
+            native::set_frame(&window, offset(frame, 10.0));
+            native::order_front(&window);
+            native::animate(&window, frame, 1.0, 0.24);
+        });
+    }
+
+    /// Report… on the crash card: the crash goes, and its report, redacted
+    /// off the main thread, waits on the Bug Report Card for the user to
+    /// review. Nothing leaves the Mac before Open on GitHub there. A
+    /// preview's report opens nothing.
+    pub fn report_crash(&mut self, cx: &mut Context<Self>) {
+        let Some(record) = self.crash.take() else {
+            return;
+        };
+        let preview = std::mem::take(&mut self.crash_preview);
+        if !preview {
+            crate::crash::resolve();
+        }
+        let aerospace = self.aerospace_running();
+        self.sync_card(cx);
+        cx.spawn(async move |this, cx| {
+            let filing = cx
+                .background_executor()
+                .spawn(async move { crate::crash::filing(&record, aerospace) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                let id = shell.reports.queue(filing);
+                if preview {
+                    shell.report_previews.insert(id);
+                }
+                log::info!("a crash report waits on the Bug Report Card");
+                shell.sync_card(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Dismiss on the crash card: the crash goes unreported.
+    pub fn dismiss_crash(&mut self, cx: &mut Context<Self>) {
+        if self.crash.take().is_some() && !std::mem::take(&mut self.crash_preview) {
+            crate::crash::resolve();
+        }
+        self.sync_card(cx);
+    }
+
+    /// The crash card for `debugShow`, with a sample panic that is on no
+    /// disk.
+    fn preview_crash_card(&mut self, cx: &mut Context<Self>) {
+        self.crash = Some(agent_screen_model::crash::Record::panic(
+            env!("CARGO_PKG_VERSION"),
+            crate::reports::now_ms(),
+            std::process::id(),
+            "debugShow crash-card preview",
+            Some(("apps/macos/src/ui/shell.rs", 1, 1)),
+            "",
+        ));
+        self.crash_preview = true;
+        self.sync_card(cx);
+    }
+
+    /// The crash card for `debugCard`.
+    pub fn debug_crash(&self) -> serde_json::Value {
+        serde_json::json!({
+            "shown": self.crash_card_shown,
+            "pending": self.crash.is_some(),
+            "preview": self.crash_preview,
+            "record": self.crash.as_ref().map(|r| r.to_json()),
+        })
     }
 
     /// The Spaces card for `debugCard`.
@@ -5060,6 +5204,20 @@ impl Shell {
                 self.dismiss_resumed(front, cx)
             }
             "spaces-card" => self.preview_spaces_card(cx),
+            // The crash card, with a sample crash, or its buttons as a click
+            // presses them for the crash it shows. Report… puts the crash on
+            // the Bug Report Card; nothing opens.
+            "crash-card" => self.preview_crash_card(cx),
+            "crash-card-report" | "crash-card-dismiss" => {
+                if self.crash.is_none() {
+                    return Err("no crash waits".into());
+                }
+                if surface == "crash-card-report" {
+                    self.report_crash(cx);
+                } else {
+                    self.dismiss_crash(cx);
+                }
+            }
             "spaces-card-later" => self.dismiss_spaces_card(cx),
             "report-card-open" | "report-card-later" => {
                 let id = self
@@ -6380,6 +6538,9 @@ impl Shell {
     pub fn debug_reports(&self) -> serde_json::Value {
         serde_json::json!({
             "shown": self.report_shown.as_ref().map(|s| s.id),
+            "agent": self.report_shown.as_ref().map(|s| s.agent.clone()),
+            "title": self.report_shown.as_ref().map(|s| s.title.clone()),
+            "body": self.report_shown.as_ref().map(|s| s.body.clone()),
             "expanded": self.report_shown.as_ref().is_some_and(|s| s.expanded),
             "relayConsent": self.reports.relay_consent,
             "pending": self.reports.pending_count(),
