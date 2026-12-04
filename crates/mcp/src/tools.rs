@@ -1305,7 +1305,7 @@ async fn use_phone(
             items
                 .iter()
                 .map(|p| {
-                    json!({
+                    let mut phone = json!({
                         "display_id": p.get("displayId"),
                         "phone_id": p.get("phoneId"),
                         "name": p.get("name"),
@@ -1313,7 +1313,12 @@ async fn use_phone(
                         "available": p.get("available"),
                         "status": p.get("statusNote"),
                         "attached": p.get("attached"),
-                    })
+                    });
+                    // The other entry of the same iPhone (#378), when one is.
+                    if let Some(same) = p.get("samePhoneAs").filter(|v| !v.is_null()) {
+                        phone["same_phone_as"] = same.clone();
+                    }
+                    phone
                 })
                 .collect()
         })

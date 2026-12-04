@@ -225,10 +225,14 @@ fn discover_via_devicectl() -> Vec<(String, String, Option<String>)> {
         } else {
             "iOS"
         };
-        let os_version = dev
+        // An iPad stays marked iPadOS even without a version number.
+        let os_version = match dev
             .pointer("/deviceProperties/osVersionNumber")
             .and_then(Value::as_str)
-            .map(|v| format!("{os} {v}"));
+        {
+            Some(v) => Some(format!("{os} {v}")),
+            None => (device_type == "iPad").then(|| os.to_string()),
+        };
         result.push((udid.to_string(), name, os_version));
     }
     result
@@ -252,7 +256,15 @@ fn discover_via_idevice() -> Vec<(String, String, Option<String>)> {
         }
         let name = query_idevice_key(udid, "DeviceName")
             .unwrap_or_else(|| format!("iPhone ({})", udid.chars().take(8).collect::<String>()));
-        let os_version = query_idevice_key(udid, "ProductVersion").map(|v| format!("iOS {v}"));
+        // DeviceClass tells an iPad apart: iPhone Mirroring never shows one.
+        let os = match query_idevice_key(udid, "DeviceClass").as_deref() {
+            Some("iPad") => "iPadOS",
+            _ => "iOS",
+        };
+        let os_version = match query_idevice_key(udid, "ProductVersion") {
+            Some(v) => Some(format!("{os} {v}")),
+            None => (os == "iPadOS").then(|| os.to_string()),
+        };
         devices.push((udid.to_string(), name, os_version));
     }
     devices

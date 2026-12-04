@@ -3736,6 +3736,11 @@ impl Shell {
                 s.want(*id, "peek", 12, thumbnail_pixels(size), cx)
             });
         }
+        // A phone Peek no longer shows, as the swapped-out entry of an
+        // iPhone seen two ways, stops its picture.
+        let keep: Vec<PhoneId> = phone_infos.iter().map(|i| i.id.clone()).collect();
+        self.phone_streams
+            .update(cx, |s, _| s.keep_subscriber("peek", &keep));
         for info in phone_infos {
             self.phone_streams
                 .update(cx, |s, cx| s.want(info, "peek", 1200, cx));

@@ -1231,7 +1231,10 @@ impl EntityInputHandler for Viewer {
 }
 
 fn content_rect(bounds: Bounds<Pixels>, display: (f64, f64)) -> Bounds<Pixels> {
-    let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    let (w, h) = (
+        f32::from(bounds.size.width).max(0.),
+        f32::from(bounds.size.height).max(0.),
+    );
     let scale = (w / display.0 as f32).min(h / display.1 as f32);
     let fit = size(px(display.0 as f32 * scale), px(display.1 as f32 * scale));
     Bounds::new(

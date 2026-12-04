@@ -345,10 +345,17 @@ pub fn mirrored_usb<'a>(
         .map(str::trim)
         .filter(|name| !name.is_empty());
     let usb = match titled {
-        Some(name) => iphones
+        // Two iPhones of one name ("iPhone") can't be told apart: no pair.
+        Some(name) => match iphones
             .iter()
             .copied()
-            .find(|p| p.info.name.trim().eq_ignore_ascii_case(name))?,
+            .filter(|p| p.info.name.trim().eq_ignore_ascii_case(name))
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            [one] => *one,
+            _ => return None,
+        },
         None if iphones.len() == 1 => iphones[0],
         None => return None,
     };
@@ -1547,6 +1554,11 @@ mod tests {
         let titled = mirroring("iPhone Mirroring (fanzzzd)", true);
         let phones = registry(&[&a, &b, &titled]);
         assert_eq!(shown_ids(&phones), ["ios-mirror:default", "ios-usb:a"]);
+        // Two iPhones of the title's name: no pair, all three show.
+        let c = session("ios-usb:c", "iPhone", PhonePlatform::IosUsb, false);
+        let d = session("ios-usb:d", "iPhone", PhonePlatform::IosUsb, false);
+        let named = mirroring("iPhone Mirroring (iPhone)", true);
+        assert_eq!(shown_ids(&registry(&[&c, &d, &named])).len(), 3);
         // A title naming another phone pairs none.
         let other = mirroring("iPhone Mirroring (Someone Else)", true);
         assert_eq!(shown_ids(&registry(&[&b, &other])).len(), 2);
