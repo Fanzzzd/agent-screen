@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, check, cut, debug_pid, instance, json, listening, run, sleep_ms,
+    Control, Value, card_of, check, cut, debug_pid, instance, json, listening, run, sleep_ms,
     start_test_app, stop_test_app, windows_of,
 };
 use anyhow::{Context, Result};
@@ -149,9 +149,7 @@ fn test() -> Result<()> {
         shown(&c) && c["crash"]["record"]["message"] == "debugPanic",
         c["crash"].to_string(),
     );
-    let window = windows_of(pid)
-        .into_iter()
-        .find(|w| w.width == 320.0 && w.layer > 0);
+    let window = card_of(pid, 320.0);
     check(
         "the card drops at the Help Card's width",
         window.is_some(),

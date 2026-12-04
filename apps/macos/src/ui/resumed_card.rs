@@ -46,7 +46,15 @@ impl ResumedCard {
 }
 
 impl Render for ResumedCard {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // One outline, the card's border, and one shadow, the card's own
+        // (`native::own_shadow`).
+        theme::shadowed(RADIUS, self.card(window, cx))
+    }
+}
+
+impl ResumedCard {
+    fn card(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::theme(window);
         let zh = help_card::zh();
         let Some(shown) = self.shown.clone() else {

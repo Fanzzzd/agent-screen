@@ -614,7 +614,10 @@ mod tests {
             tier: Some(Tier::Core),
             ..Wanted::default()
         });
-        assert_eq!(names(&core_peek.scripts), ["peekhover", "phonesetup"]);
+        assert_eq!(
+            names(&core_peek.scripts),
+            ["peekhover", "phonesetup", "panelshadow"]
+        );
         assert!(core_peek.by_hand.is_empty());
 
         let narrowed = select(&Wanted {

@@ -242,17 +242,17 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
             // the background across all macOS languages, falling back to key_chord.
             match key {
                 PhoneKey::Home => {
-                    if !window_input::press_menu_shortcut(target.pid, "1", 0) {
+                    if !window_input::press_menu_shortcut(target, "1", 0) {
                         window_input::key_chord(target, bounds, 18, CGEventFlags::MaskCommand)?;
                     }
                 }
                 PhoneKey::Recents => {
-                    if !window_input::press_menu_shortcut(target.pid, "2", 0) {
+                    if !window_input::press_menu_shortcut(target, "2", 0) {
                         window_input::key_chord(target, bounds, 19, CGEventFlags::MaskCommand)?;
                     }
                 }
                 PhoneKey::Menu => {
-                    if !window_input::press_menu_shortcut(target.pid, "3", 0) {
+                    if !window_input::press_menu_shortcut(target, "3", 0) {
                         window_input::key_chord(target, bounds, 20, CGEventFlags::MaskCommand)?;
                     }
                 }

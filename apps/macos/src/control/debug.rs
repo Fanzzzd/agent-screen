@@ -104,7 +104,14 @@ pub(super) async fn handle(
                 status_note: p.string("statusNote"),
                 is_physical,
             };
-            crate::phone::register_test_phone(info);
+            // `windowPid` and `windowId`: the phone stands in for a
+            // window-backed phone with that window. `failWith`: its every
+            // action fails with that reason.
+            let window = p.int("windowPid").map(|pid| WindowTarget {
+                pid: pid as i32,
+                window_id: p.int("windowId").unwrap_or(0) as u32,
+            });
+            crate::phone::register_test_phone(info, window, p.string("failWith"));
             let discovered = off(cx, crate::phone::discover_all).await;
             let handle = core.update(cx, |c, cx| {
                 c.sync_phones(discovered, cx);
@@ -127,7 +134,8 @@ pub(super) async fn handle(
             let id = p
                 .string("phoneId")
                 .unwrap_or_else(|| "android:test-phone".into());
-            Ok(json!({ "actions": crate::phone::test_phone_actions(&id) }))
+            let (actions, keys, direct) = crate::phone::test_phone_record(&id);
+            Ok(json!({ "actions": actions, "keys": keys, "direct": direct }))
         }
         "debugAnswerPhone" => {
             let allow = p.bool("allow").unwrap_or(true);
@@ -142,6 +150,15 @@ pub(super) async fn handle(
         // Every connected phone as agents see it, the ones Peek shows (one
         // per physical phone), the phone the Viewer shows and Peek's tile
         // widths.
+        // Each floating panel's window and card, and whether WindowServer
+        // draws its shadow (`Shell::debug_panels`).
+        "debugPanels" => cx
+            .update(|cx| {
+                crate::ui::shell::current()
+                    .and_then(|shell| shell.upgrade())
+                    .map(|shell| shell.read(cx).debug_panels())
+            })
+            .ok_or_else(|| ControlError::failed("no UI")),
         "debugPhones" => {
             let phones = super::phone::phones_json(core, cx);
             let shown: Vec<String> = core.read_with(cx, |c, _| {
@@ -158,6 +175,28 @@ pub(super) async fn handle(
                 out.extend(ui.clone());
             }
             Ok(out)
+        }
+        // A click on the phone Viewer's control `control` (an element id
+        // `debugPhones` lists under `viewerControls`), queued on AppKit's
+        // event loop as the user's click arrives. The pointer stays put.
+        // Restricted to isolated test instances and synthetic phones so
+        // `AGENTSCREEN_DEBUG=1` on a release build can never replay privileged
+        // Viewer input against a real phone.
+        "debugPhoneViewerClick" => {
+            if agent_screen_mcp::endpoint::instance().is_none() {
+                return Some(Err(ControlError::failed(
+                    "debugPhoneViewerClick is restricted to isolated test instances",
+                )));
+            }
+            let control = p.string("control").unwrap_or_default();
+            cx.update(|cx| {
+                crate::ui::shell::current()
+                    .and_then(|shell| shell.upgrade())
+                    .ok_or_else(|| "no shell".to_string())
+                    .and_then(|shell| shell.read(cx).debug_phone_viewer_click(&control))
+            })
+            .map(|()| json!({ "clicked": control }))
+            .map_err(ControlError::failed)
         }
         "debugPhoneTakeover" => {
             let id = p.string("phoneId").unwrap_or_default();

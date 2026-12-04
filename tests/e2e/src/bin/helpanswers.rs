@@ -25,8 +25,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Frame, McpClient, capture, check, debug_pid, field_app, instance, json, now_ms,
-    open_user_stage, out, run, sh_lenient, sleep_ms, start_test_app, windows_of,
+    Control, Frame, McpClient, capture, card_of, check, debug_pid, field_app, instance, json,
+    now_ms, open_user_stage, out, run, sh_lenient, sleep_ms, start_test_app,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -80,11 +80,7 @@ fn test(
             json!({ "surface": surface, "displayId": display_id }),
         )
     };
-    let card = || -> Option<Frame> {
-        windows_of(pid)
-            .into_iter()
-            .find(|w| w.width == 320.0 && w.layer > 0)
-    };
+    let card = || -> Option<Frame> { card_of(pid, 320.0) };
     let wait_card = |visible: bool| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
         loop {

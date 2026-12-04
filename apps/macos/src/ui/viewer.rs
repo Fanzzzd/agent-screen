@@ -88,6 +88,40 @@ thread_local! {
     static IMAGE: Cell<Option<(f32, f32, f32)>> = const { Cell::new(None) };
     /// Each menu bar title's bounds in the window, by title index.
     static TITLES: std::cell::RefCell<Vec<[f64; 4]>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The phone Viewer's card and each of its controls, by element id,
+    /// in window points, from the last paint, for `debugPhones`.
+    static PHONE_CONTROLS: std::cell::RefCell<Vec<(&'static str, [f64; 4])>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The phone Viewer's card and controls as last painted: element id and
+/// x, y, width, height in window points.
+pub fn phone_controls() -> Vec<(&'static str, [f64; 4])> {
+    PHONE_CONTROLS.with(|c| c.borrow().clone())
+}
+
+/// Records where its parent paints, under `id`, for `phone_controls`.
+fn measure(id: &'static str) -> impl IntoElement {
+    canvas(
+        move |bounds, _, _| {
+            let rect = [
+                f64::from(bounds.origin.x),
+                f64::from(bounds.origin.y),
+                f64::from(bounds.size.width),
+                f64::from(bounds.size.height),
+            ];
+            PHONE_CONTROLS.with(|c| {
+                let mut c = c.borrow_mut();
+                c.retain(|(other, _)| *other != id);
+                c.push((id, rect));
+            });
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 /// The menu bar title under window x, with its bounds as x, y, width, height.
@@ -119,6 +153,10 @@ pub struct Viewer {
     phone_dragging: bool,
     phone_last_scroll: Option<Instant>,
     phone_rect: PhoneRect,
+    /// Why the phone didn't take the user's last input, shown in place of
+    /// the status line until it times out, and how many have shown.
+    phone_notice: Option<SharedString>,
+    phone_notices: u64,
     /// Windows on the display, refreshed by the shell.
     pub count: usize,
     pub sheet: Option<Sheet>,
@@ -200,6 +238,8 @@ impl Viewer {
             phone_press: None,
             phone_dragging: false,
             phone_last_scroll: None,
+            phone_notice: None,
+            phone_notices: 0,
             phone_rect: Rc::new(Cell::new(None)),
             menu_bar: None,
             count: 0,
@@ -215,6 +255,37 @@ impl Viewer {
             typing: cx.focus_handle(),
             marked: None,
         }
+    }
+
+    /// Drop the notice: the Viewer shows another phone, or none.
+    pub fn clear_phone_notice(&mut self) {
+        self.phone_notice = None;
+    }
+
+    /// Why the phone didn't take the user's last input, while it shows.
+    pub fn phone_notice(&self) -> Option<&str> {
+        self.phone_notice.as_ref().map(|text| text.as_ref())
+    }
+
+    /// Show why the phone didn't take the user's input, in place of the
+    /// status line, for a few seconds.
+    pub fn show_phone_notice(&mut self, text: SharedString, cx: &mut Context<Self>) {
+        self.phone_notices += 1;
+        let count = self.phone_notices;
+        self.phone_notice = Some(text);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(6))
+                .await;
+            let _ = this.update(cx, |viewer, cx| {
+                if viewer.phone_notices == count {
+                    viewer.phone_notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Tests: show `text` as the input method's marked text.
@@ -240,12 +311,17 @@ impl Viewer {
 
     /// Card size for a connected phone: the screen, inset `PHONE_INSET` on
     /// each side, keeps the phone's aspect ratio exactly, so the picture
-    /// fills its area with no letterboxing. The size is the window's: the
-    /// card plus the side keys' clear gutter on the left and right.
-    pub fn phone_card_size(phone: (f64, f64), visible: (f64, f64)) -> (f64, f64) {
+    /// fills its area with no letterboxing. The size is the card's, plus
+    /// the side keys' clear gutter on the left and right when `keys`: the
+    /// window's less the margin for its shadow.
+    pub fn phone_card_size(phone: (f64, f64), visible: (f64, f64), keys: bool) -> (f64, f64) {
         // The card's 1-pt border on each side, then the header and dock.
         let border = 2.0;
-        let gutter = PHONE_KEY_GUTTER as f64 * 2.0;
+        let gutter = if keys {
+            PHONE_KEY_GUTTER as f64 * 2.0
+        } else {
+            0.0
+        };
         let chrome_h = (PHONE_HEADER + PHONE_DOCK) as f64 + border;
         let chrome_w = PHONE_INSET as f64 * 2.0 + border + gutter;
         let aspect = (phone.0 / phone.1.max(1.0)).clamp(0.38, 2.5);
@@ -361,7 +437,7 @@ impl Render for Viewer {
         }
         let input = typing.then(|| (self.typing.clone(), cx.entity()));
         let screen = self.screen(id, size, frame, pointer, outline, input, &theme);
-        div()
+        let card = div()
             .id("viewer")
             .role(Role::Group)
             .aria_label(SharedString::from(label.clone()))
@@ -412,8 +488,9 @@ impl Render for Viewer {
                             ))
                         })
                     }),
-            )
-            .into_any_element()
+            );
+        // The card draws the one outline and the one shadow (`native::own_shadow`).
+        theme::shadowed(RADIUS, card).into_any_element()
     }
 }
 
@@ -500,8 +577,8 @@ fn access_view(
 /// user's input to it.
 /// One of a phone's side keys: a machined nub in the card's own fill and
 /// edge, standing `PHONE_KEY_DEPTH` off the card. It reaches out a point
-/// under the pointer and sinks in while pressed. A key the phone's
-/// connection can't press stays in place, quieter, and its tooltip says why.
+/// under the pointer and sinks in while pressed. While the phone is not
+/// available, it stays in place, quieter.
 /// `span` is the key's top and length as fractions of the rail beside the
 /// screen.
 #[allow(clippy::too_many_arguments)]
@@ -510,7 +587,6 @@ fn side_key(
     (top, len): (f32, f32),
     right: bool,
     available: bool,
-    platform: PhonePlatform,
     phone: PhoneId,
     shell: WeakEntity<Shell>,
     theme: &Theme,
@@ -533,19 +609,8 @@ fn side_key(
             t("Power / Lock", "电源 / 锁屏"),
         ),
     };
-    let supported = key.supported_on(platform);
-    let tip: SharedString = if supported {
-        name.into()
-    } else {
-        let why = match platform {
-            PhonePlatform::IphoneMirroring => t("by iPhone Mirroring", "iPhone 镜像"),
-            PhonePlatform::IosUsb => t("over USB WDA", "USB WDA"),
-            PhonePlatform::IosSimulator => t("in Simulator", "模拟器"),
-            PhonePlatform::Android => t("on this phone", "此手机"),
-        };
-        tf!("{name} (not supported {why})", "{name}（{why}暂不支持）").into()
-    };
-    let live = available && supported;
+    let tip: SharedString = name.into();
+    let live = available;
 
     let nub = div()
         .id(id)
@@ -594,6 +659,7 @@ fn side_key(
             })
         })
         .child(nub)
+        .child(measure(id))
 }
 
 fn steps_view(steps: &[String], theme: &Theme) -> gpui::Div {
@@ -1093,7 +1159,7 @@ fn icon_button(
     hint: &'static str,
     theme: &Theme,
     action: impl Fn(&mut App) + 'static,
-) -> impl IntoElement {
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .role(Role::Button)
@@ -1353,6 +1419,7 @@ impl Viewer {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        PHONE_CONTROLS.with(|c| c.borrow_mut().clear());
         let core = self.core.read(cx);
         let Some(phone) = core.phones.get(phone_id).cloned() else {
             return div().size_full().into_any_element();
@@ -1448,6 +1515,12 @@ impl Viewer {
         } else {
             instruction
         };
+        // Why the phone didn't take the user's last input, for a few
+        // seconds, in place of the status, in full on hover.
+        let (status_text, status_color, hover) = match self.phone_notice.clone() {
+            Some(notice) => (notice.to_string(), theme.orange, Some(notice.to_string())),
+            None => (status_text, status_color, hover),
+        };
         let pid_primary = phone.info.id.clone();
         let pid_disconnect = phone.info.id.clone();
         let shell_primary = self.shell.clone();
@@ -1530,13 +1603,8 @@ impl Viewer {
                     None,
                 )
             };
-            header_row = header_row.child(button(
-                "phone-primary",
-                title,
-                icon,
-                prominent,
-                theme,
-                move |cx| {
+            header_row = header_row.child(
+                button("phone-primary", title, icon, prominent, theme, move |cx| {
                     let pid = pid_primary.clone();
                     tell(&shell_primary, cx, move |shell, cx| {
                         if in_takeover {
@@ -1545,32 +1613,39 @@ impl Viewer {
                             shell.phone_take_over(pid, cx);
                         }
                     });
-                },
-            ));
-            header_row = header_row.child(icon_button(
-                "phone-disconnect",
-                "icons/close.svg",
-                t("Disconnect Agent", "断开 agent 控制"),
+                })
+                .child(measure("phone-primary")),
+            );
+            header_row = header_row.child(
+                icon_button(
+                    "phone-disconnect",
+                    "icons/close.svg",
+                    t("Disconnect Agent", "断开 agent 控制"),
+                    theme,
+                    move |cx| {
+                        let pid = pid_disconnect.clone();
+                        tell(&shell_disconnect, cx, move |shell, cx| {
+                            shell.phone_disconnect(pid, cx);
+                        });
+                    },
+                )
+                .child(measure("phone-disconnect")),
+            );
+        }
+        header_row = header_row.child(
+            icon_button(
+                "phone-collapse",
+                "icons/chevron-up.svg",
+                t("Collapse to Menu Bar", "收起到菜单栏"),
                 theme,
                 move |cx| {
-                    let pid = pid_disconnect.clone();
-                    tell(&shell_disconnect, cx, move |shell, cx| {
-                        shell.phone_disconnect(pid, cx);
-                    });
+                    tell(&shell_close, cx, |shell, cx| {
+                        shell.close_viewer(crate::ui::shell::By::User, cx)
+                    })
                 },
-            ));
-        }
-        header_row = header_row.child(icon_button(
-            "phone-collapse",
-            "icons/chevron-up.svg",
-            t("Collapse to Menu Bar", "收起到菜单栏"),
-            theme,
-            move |cx| {
-                tell(&shell_close, cx, |shell, cx| {
-                    shell.close_viewer(crate::ui::shell::By::User, cx)
-                })
-            },
-        ));
+            )
+            .child(measure("phone-collapse")),
+        );
 
         let ratio = theme::phone_screen_ratio(phone.info.platform);
         let has_frame = frame.is_some();
@@ -1682,6 +1757,7 @@ impl Viewer {
             .when(!has_frame, |d| d.child(well))
             .child(picture)
             .child(overlay)
+            .child(measure("phone-screen"))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |viewer, ev: &MouseDownEvent, window, cx| {
@@ -2064,7 +2140,8 @@ impl Viewer {
                         let pid = pid.clone();
                         tell(&shell, cx, move |shell, cx| shell.phone_key(pid, key, cx));
                     })
-                    .child(div().min_w_0().truncate().child(title)),
+                    .child(div().min_w_0().truncate().child(title))
+                    .child(measure(elem_id)),
             );
         }
 
@@ -2090,7 +2167,10 @@ impl Viewer {
             .border_1()
             .border_color(theme.card_border)
             .rounded(px(PHONE_RADIUS))
+            // The one shadow: the window has none (`native::own_shadow`).
+            .shadow(theme::panel_shadow())
             .overflow_hidden()
+            .child(measure("viewer-phone"))
             .child(header_row)
             .when(!steps.is_empty(), |d| d.child(steps_view(&steps, theme)))
             .child(
@@ -2103,15 +2183,15 @@ impl Viewer {
             )
             .child(dock);
 
-        // The side keys, where a phone has them: on the left the mute switch
-        // and the two volume keys, on the right the power key, beside the
-        // screen's upper half. A phone on its side shows none.
-        let platform = phone.info.platform;
+        // The side keys the phone can press, beside the screen's upper
+        // half: on the left the mute switch and the two volume keys, on the
+        // right the power key. A phone on its side shows none, and with
+        // none the card has no gutter beside it.
         let portrait = screen_size.1 >= screen_size.0;
-        let power = if platform == PhonePlatform::Android {
-            PhoneKey::Power
+        let keys = if portrait {
+            PhoneKey::side_keys(phone.info.platform)
         } else {
-            PhoneKey::Lock
+            Vec::new()
         };
         let rail = |right: bool| {
             div()
@@ -2121,35 +2201,39 @@ impl Viewer {
                 .w(px(PHONE_KEY_GUTTER + PHONE_KEY_REACH))
                 .map(|d| if right { d.right_0() } else { d.left_0() })
         };
-        let side_key = |key, top, len, right| {
-            side_key(
+        let span = |key| match key {
+            PhoneKey::Mute => (0.17, 0.045),
+            PhoneKey::VolumeUp => (0.255, 0.085),
+            PhoneKey::VolumeDown => (0.37, 0.085),
+            _ => (0.27, 0.13),
+        };
+        let mut rails = [rail(false), rail(true)];
+        for &(key, right) in &keys {
+            let rail = &mut rails[usize::from(right)];
+            *rail = std::mem::replace(rail, div()).child(side_key(
                 key,
-                (top, len),
+                span(key),
                 right,
                 phone.info.available,
-                platform,
                 phone.info.id.clone(),
                 self.shell.clone(),
                 theme,
-            )
-        };
+            ));
+        }
+        let [left, right] = rails;
+        let (has_left, has_right) = (keys.iter().any(|(_, r)| !r), keys.iter().any(|(_, r)| *r));
 
-        div()
-            .size_full()
-            .relative()
-            .flex()
-            .px(px(PHONE_KEY_GUTTER))
-            .child(card)
-            .when(portrait, |d| {
-                d.child(
-                    rail(false)
-                        .child(side_key(PhoneKey::Mute, 0.17, 0.045, false))
-                        .child(side_key(PhoneKey::VolumeUp, 0.255, 0.085, false))
-                        .child(side_key(PhoneKey::VolumeDown, 0.37, 0.085, false)),
-                )
-                .child(rail(true).child(side_key(power, 0.27, 0.13, true)))
-            })
-            .into_any_element()
+        theme::in_margin(
+            div()
+                .size_full()
+                .relative()
+                .flex()
+                .when(!keys.is_empty(), |d| d.px(px(PHONE_KEY_GUTTER)))
+                .child(card)
+                .when(has_left, |d| d.child(left))
+                .when(has_right, |d| d.child(right)),
+        )
+        .into_any_element()
     }
 
     fn sheet_view(
@@ -2707,31 +2791,38 @@ mod tests {
 
     #[test]
     fn phone_card_hugs_portrait_aspect_without_letterboxing() {
-        // The screen area: inside the side keys' gutters, the 1-pt border,
-        // the side insets, the header and the dock.
-        let gutter = PHONE_KEY_GUTTER as f64 * 2.;
-        let screen = |(w, h): (f64, f64)| {
+        // The screen area: inside the side keys' gutters, if any, the 1-pt
+        // border, the side insets, the header and the dock.
+        let screen = |(w, h): (f64, f64), gutter: f64| {
             (
                 w - gutter - 2. - PHONE_INSET as f64 * 2.,
                 h - 2. - (PHONE_HEADER + PHONE_DOCK) as f64,
             )
         };
-        // iPhone Mirroring's cropped 428x930 frame on a 1728x1080 laptop screen.
-        let card = Viewer::phone_card_size((428., 930.), (1728., 1080.));
-        assert_eq!(card.1, 900.);
-        assert!(
-            (PHONE_MIN_WIDTH + gutter..=420.0 + gutter).contains(&card.0),
-            "{card:?}"
-        );
-        // The card itself, between the gutters, keeps the header's room.
-        assert!(card.0 - gutter >= PHONE_MIN_WIDTH);
-        // The screen keeps the phone's aspect within rounding: no letterbox.
-        let (sw, sh) = screen(card);
-        assert!((sw / sh - 428. / 930.).abs() < 0.002, "{sw}x{sh}");
-        // A landscape phone grows sideways, still without letterboxing.
-        let card = Viewer::phone_card_size((2556., 1179.), (1728., 1080.));
+        for keys in [true, false] {
+            let gutter = if keys {
+                PHONE_KEY_GUTTER as f64 * 2.
+            } else {
+                0.
+            };
+            // A 428x930 portrait phone on a 1728x1080 laptop screen.
+            let card = Viewer::phone_card_size((428., 930.), (1728., 1080.), keys);
+            assert_eq!(card.1, 900.);
+            assert!(
+                (PHONE_MIN_WIDTH + gutter..=420.0 + gutter).contains(&card.0),
+                "{card:?}"
+            );
+            // The card itself, between the gutters, keeps the header's room.
+            assert!(card.0 - gutter >= PHONE_MIN_WIDTH);
+            // The screen keeps the phone's aspect within rounding.
+            let (sw, sh) = screen(card, gutter);
+            assert!((sw / sh - 428. / 930.).abs() < 0.002, "{sw}x{sh}");
+        }
+        // A landscape phone, which shows no side keys, grows sideways,
+        // still without letterboxing.
+        let card = Viewer::phone_card_size((2556., 1179.), (1728., 1080.), false);
         assert!(card.0 > card.1);
-        let (sw, sh) = screen(card);
+        let (sw, sh) = screen(card, 0.);
         assert!((sw / sh - 2556. / 1179.).abs() < 0.01, "{sw}x{sh}");
     }
 

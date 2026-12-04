@@ -60,6 +60,8 @@ impl HelpCard {
             .when(asking, |d| d.border_2().border_color(theme.asking_border))
             .when(!asking, |d| d.border_1().border_color(theme.card_border))
             .rounded(px(RADIUS))
+            // The one shadow, at the card's height as it paints.
+            .shadow(super::theme::panel_shadow())
             .text_color(theme.label)
             // The window takes the card's height once it is painted. The
             // card has its content's height, wherever the window is.

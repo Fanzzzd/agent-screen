@@ -370,6 +370,14 @@ fn refusal_text(refusal: Refusal) -> &'static str {
 
 impl Render for WindowPicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // One outline, the card's border, and one shadow, the card's own
+        // (`native::own_shadow`).
+        theme::shadowed(RADIUS, self.card(window, cx))
+    }
+}
+
+impl WindowPicker {
+    fn card(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::theme(window);
         let rows: Vec<gpui::AnyElement> = (0..self.shown.len())
             .map(|at| self.row(at, &theme, cx))

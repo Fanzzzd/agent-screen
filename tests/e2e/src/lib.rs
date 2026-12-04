@@ -876,10 +876,7 @@ pub fn own_input_now() {
 /// Leave the pointer there: moving it back would revoke an Input Grant.
 /// The caller restores the pointer after the grant ends.
 pub fn click_card_button(control: &Control, pid: u32, button: &str) -> Result<(f64, f64)> {
-    let card = windows_of(pid)
-        .into_iter()
-        .find(|w| w.width == 320.0 && w.layer > 0)
-        .context("no test card; refusing to click")?;
+    let card = card_of(pid, 320.0).context("no test card; refusing to click")?;
     let painted = control.call("debugCard", json!({}))?;
     let b = &painted["buttons"][button];
     let rect: Vec<f64> = (0..4).filter_map(|i| b[i].as_f64()).collect();
@@ -921,6 +918,35 @@ pub struct Frame {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+}
+
+/// The room around each floating card in its window, top, left, bottom,
+/// right, where the app draws the card's shadow (`theme::PANEL_MARGIN`).
+pub const CARD_MARGIN: [f64; 4] = [8., 28., 40., 28.];
+
+impl Frame {
+    /// The card in this window: the window less `CARD_MARGIN`.
+    pub fn card(&self) -> Frame {
+        let [top, left, bottom, right] = CARD_MARGIN;
+        Frame {
+            id: self.id,
+            layer: self.layer,
+            x: self.x + left,
+            y: self.y + top,
+            width: self.width - left - right,
+            height: self.height - top - bottom,
+        }
+    }
+}
+
+/// The test app's floating card `width` points wide (the Help Card and
+/// the cards that drop from the menu bar icon are 320), as the card alone,
+/// less the margin its window keeps for the card's shadow.
+pub fn card_of(pid: u32, width: f64) -> Option<Frame> {
+    windows_of(pid)
+        .into_iter()
+        .find(|w| w.layer > 0 && w.card().width == width)
+        .map(|w| w.card())
 }
 
 pub fn windows_of(pid: u32) -> Vec<Frame> {

@@ -19,9 +19,9 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, click_card_button, debug_pid, field_app, hid, instance, json, kill_ours,
-    open_user_stage, our_binary, out, probe, run, sh_lenient, sign_step, sleep_ms, start_test_app,
-    stop_test_app, windows_of,
+    Control, card_of, check, click_card_button, debug_pid, field_app, hid, instance, json,
+    kill_ours, open_user_stage, our_binary, out, probe, run, sh_lenient, sign_step, sleep_ms,
+    start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -174,11 +174,7 @@ fn test(stage: &Control, pid: u32, field_path: &std::path::Path) -> Result<()> {
         json!({ "displayId": stage_id, "reason": "Sign in to United.", "answers": true }),
     )?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
-    while windows_of(pid)
-        .iter()
-        .all(|w| !(w.width == 320.0 && w.layer > 0))
-        && std::time::Instant::now() < deadline
-    {
+    while card_of(pid, 320.0).is_none() && std::time::Instant::now() < deadline {
         sleep_ms(100);
     }
     sleep_ms(500);

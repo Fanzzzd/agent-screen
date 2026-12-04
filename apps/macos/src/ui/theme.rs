@@ -1,11 +1,67 @@
 //! Colors and the icon set. Light and dark follow the system appearance.
 
 use gpui::{
-    App, AssetSource, Bounds, Hsla, IntoElement, PathBuilder, Pixels, Result, SharedString, Styled,
-    Window, WindowAppearance, canvas, point, px, rgb, rgba,
+    App, AssetSource, Bounds, BoxShadow, Div, Hsla, IntoElement, ParentElement, PathBuilder,
+    Pixels, Result, SharedString, Styled, Window, WindowAppearance, canvas, div, point, px, rgb,
+    rgba,
 };
 use std::borrow::Cow;
 use std::cell::Cell;
+
+/// Room around a floating card in its window, top, left, bottom, right,
+/// where the app draws the card's shadow (`native::own_shadow`). On macOS
+/// 26 WindowServer draws a panel's shadow and a light outline around the
+/// whole window, at its own corner radius and a frame behind the card, so
+/// a card that draws its own border showed two outlines. Every floating
+/// card draws one outline, its border, and one shadow, this one.
+pub const PANEL_MARGIN: [f64; 4] = [8., 28., 40., 28.];
+const PANEL_SHADOW: [(f32, f32, f32); 2] = [
+    // Opacity, drop, blur: a tight contact shadow and a soft wide one.
+    (0.12, 1., 2.5),
+    (0.28, 10., 28.),
+];
+
+/// A floating card's shadow, as Peek's.
+pub fn panel_shadow() -> Vec<BoxShadow> {
+    PANEL_SHADOW
+        .iter()
+        .map(|&(opacity, drop, blur)| BoxShadow {
+            color: gpui::black().opacity(opacity),
+            offset: point(px(0.), px(drop)),
+            blur_radius: px(blur),
+            spread_radius: px(0.),
+            inset: false,
+        })
+        .collect()
+}
+
+/// A window's root for a floating card with corners of `radius`: the card
+/// fills the window less `PANEL_MARGIN`, with its shadow behind it. The
+/// card keeps its own border, the one outline.
+pub fn shadowed(radius: f32, card: impl IntoElement) -> Div {
+    let [top, left, bottom, right] = PANEL_MARGIN.map(|m| px(m as f32));
+    let place = |d: Div| d.absolute().top(top).left(left).bottom(bottom).right(right);
+    div()
+        .size_full()
+        .relative()
+        .child(place(div()).rounded(px(radius)).shadow(panel_shadow()))
+        .child(place(div()).child(card))
+}
+
+/// The window's root around content that draws its own shadow: the content
+/// fills the window less `PANEL_MARGIN`.
+pub fn in_margin(content: impl IntoElement) -> Div {
+    let [top, left, bottom, right] = PANEL_MARGIN.map(|m| px(m as f32));
+    div().size_full().relative().child(
+        div()
+            .absolute()
+            .top(top)
+            .left(left)
+            .bottom(bottom)
+            .right(right)
+            .child(content),
+    )
+}
 
 #[derive(Clone, Copy)]
 pub struct Theme {

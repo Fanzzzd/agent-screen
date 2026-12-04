@@ -167,10 +167,10 @@ impl Render for InputBar {
         // The root fills the window; the bar keeps its own size, which
         // the window then takes. Stretched to the root's height, it would
         // follow the window down a point a paint.
-        div()
-            .flex()
-            .items_start()
-            .child(
+        // The bar draws the one outline and the one shadow; its window has
+        // none (`native::own_shadow`).
+        theme::in_margin(
+            div().flex().items_start().child(
                 div()
                     .id("input-bar")
                     .role(Role::Status)
@@ -187,6 +187,7 @@ impl Render for InputBar {
                     .border_1()
                     .border_color(theme.card_border)
                     .rounded(px(HEIGHT / 2.))
+                    .shadow(theme::panel_shadow())
                     .text_size(px(12.))
                     .text_color(theme.label)
                     .whitespace_nowrap()
@@ -293,7 +294,8 @@ impl Render for InputBar {
                         .left_0()
                         .size_full(),
                     ),
-            )
-            .into_any_element()
+            ),
+        )
+        .into_any_element()
     }
 }

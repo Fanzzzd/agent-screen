@@ -953,6 +953,28 @@ impl PhoneKey {
         }
     }
 
+    /// The keys on a portrait phone's sides that the Viewer draws, with
+    /// whether each sits on the right: the mute switch and volume keys on
+    /// the left, the power key on the right. Only those `platform` can
+    /// press: a key that does nothing is not drawn, and a phone that can
+    /// press none (iPhone Mirroring) shows its card alone.
+    pub fn side_keys(platform: PhonePlatform) -> Vec<(PhoneKey, bool)> {
+        let power = if platform == PhonePlatform::Android {
+            Self::Power
+        } else {
+            Self::Lock
+        };
+        [
+            (Self::Mute, false),
+            (Self::VolumeUp, false),
+            (Self::VolumeDown, false),
+            (power, true),
+        ]
+        .into_iter()
+        .filter(|(key, _)| key.supported_on(platform))
+        .collect()
+    }
+
     /// Whether `platform`'s backend can trigger this hardware/navigation key.
     pub fn supported_on(self, platform: PhonePlatform) -> bool {
         match platform {
@@ -1378,6 +1400,34 @@ pub fn is_leftover_tunnel(record: &TunnelRecord, ps_out: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn side_keys_are_only_those_the_phone_can_press() {
+        let keys = |p| {
+            PhoneKey::side_keys(p)
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect::<Vec<_>>()
+        };
+        assert!(keys(PhonePlatform::IphoneMirroring).is_empty());
+        assert_eq!(
+            keys(PhonePlatform::Android),
+            [
+                PhoneKey::Mute,
+                PhoneKey::VolumeUp,
+                PhoneKey::VolumeDown,
+                PhoneKey::Power
+            ]
+        );
+        assert_eq!(
+            keys(PhonePlatform::IosUsb),
+            [PhoneKey::VolumeUp, PhoneKey::VolumeDown, PhoneKey::Lock]
+        );
+        assert_eq!(
+            PhoneKey::side_keys(PhonePlatform::IosSimulator),
+            [(PhoneKey::Lock, true)]
+        );
+    }
 
     fn record() -> TunnelRecord {
         TunnelRecord {

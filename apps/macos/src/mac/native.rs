@@ -1539,7 +1539,8 @@ pub fn own_shadow(window: &NSWindow, margin: [f64; 4]) {
     });
     if first {
         let follow = |_: &NSEvent| follow_pointer(NSEvent::mouseLocation());
-        let mask = NSEventMask::MouseMoved | NSEventMask::LeftMouseDragged;
+        let mask =
+            NSEventMask::MouseMoved | NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
         let global = RcBlock::new(move |event: NonNull<NSEvent>| follow(unsafe { event.as_ref() }));
         if let Some(monitor) = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global)
         {
@@ -1556,6 +1557,16 @@ pub fn own_shadow(window: &NSWindow, margin: [f64; 4]) {
         }
     }
     follow_pointer(NSEvent::mouseLocation());
+}
+
+/// The margin `own_shadow` gave `window`, or none.
+pub fn margin(window: &NSWindow) -> [f64; 4] {
+    MARGINS.with(|m| {
+        m.borrow()
+            .iter()
+            .find(|(w, _)| std::ptr::eq::<NSWindow>(&**w, window))
+            .map_or([0.0; 4], |(_, margin)| *margin)
+    })
 }
 
 /// `frame` less a margin of top, left, bottom, right, in Cocoa coordinates.
@@ -1579,6 +1590,9 @@ pub fn outset(content: NSRect, [top, left, bottom, right]: [f64; 4]) -> NSRect {
 /// or resizes. Skips hidden windows to avoid WindowServer fence IPCs while
 /// Peek, the Viewer and cards are closed.
 pub fn follow_pointer(at: NSPoint) {
+    // A press keeps its window: a drag in the Viewer's picture that leaves
+    // the card still ends there.
+    let pressed = NSEvent::pressedMouseButtons() != 0;
     MARGINS.with(|m| {
         for (window, margin) in m.borrow().iter() {
             if !window.isVisible() {
@@ -1589,6 +1603,9 @@ pub fn follow_pointer(at: NSPoint) {
                 && at.x <= content.origin.x + content.size.width
                 && at.y >= content.origin.y
                 && at.y <= content.origin.y + content.size.height;
+            if pressed && !over && !window.ignoresMouseEvents() {
+                continue;
+            }
             if window.ignoresMouseEvents() == over {
                 window.setIgnoresMouseEvents(!over);
             }
@@ -1624,11 +1641,10 @@ pub fn ns_window(window: &gpui::Window) -> Option<Retained<NSWindow>> {
     view.window()
 }
 
-/// A panel above other apps' windows, on every Space, with a system shadow
-/// that follows the rounded card.
+/// A panel above other apps' windows, on every Space. Its card draws its
+/// own shadow (`own_shadow`).
 pub fn style_panel(window: &NSWindow, level: isize) {
     window.setLevel(level);
-    window.setHasShadow(true);
     window.setHidesOnDeactivate(false);
     window.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces
@@ -1844,8 +1860,10 @@ pub fn reply_terminate() {
 pub const LEVEL_FLOATING: isize = 3;
 pub const LEVEL_POP_UP_MENU: isize = 101;
 
+/// Move and size `window` so its card fills `frame`: a window that draws
+/// its own shadow (`own_shadow`) takes its margin around it.
 pub fn set_frame(window: &NSWindow, frame: NSRect) {
-    window.setFrame_display(frame, true);
+    window.setFrame_display(outset(frame, margin(window)), true);
     window.invalidateShadow();
     follow_pointer(NSEvent::mouseLocation());
 }
@@ -1961,7 +1979,12 @@ pub fn animate(window: &NSWindow, frame: NSRect, alpha: f64, seconds: f64) {
     animate_alpha(window, alpha, seconds, Curve::Settle);
 }
 
-fn run_animation(seconds: f64, curve: Curve, change: impl Fn() + 'static) {
+fn run_animation(
+    seconds: f64,
+    curve: Curve,
+    change: impl Fn() + 'static,
+    on_done: Option<Box<dyn Fn()>>,
+) {
     use objc2_quartz_core::{CAMediaTimingFunction, kCAMediaTimingFunctionEaseIn};
     let changes = RcBlock::new(move |context: NonNull<NSAnimationContext>| {
         let context = unsafe { context.as_ref() };
@@ -1976,31 +1999,113 @@ fn run_animation(seconds: f64, curve: Curve, change: impl Fn() + 'static) {
         context.setTimingFunction(Some(&timing));
         change();
     });
-    NSAnimationContext::runAnimationGroup(&changes);
+    if let Some(done) = on_done {
+        let completion = RcBlock::new(done);
+        NSAnimationContext::runAnimationGroup_completionHandler(&changes, Some(&completion));
+    } else {
+        NSAnimationContext::runAnimationGroup(&changes);
+    }
 }
 
 pub fn animate_frame(window: &NSWindow, frame: NSRect, seconds: f64, curve: Curve) {
+    let m = margin(window);
+    if m != [0.0; 4] && window.isVisible() {
+        let at = NSEvent::mouseLocation();
+        let over_target = at.x >= frame.origin.x
+            && at.x <= frame.origin.x + frame.size.width
+            && at.y >= frame.origin.y
+            && at.y <= frame.origin.y + frame.size.height;
+        if over_target && window.ignoresMouseEvents() {
+            window.setIgnoresMouseEvents(false);
+        }
+    }
+    let frame = outset(frame, m);
     let window: Retained<NSWindow> = window.retain();
-    run_animation(seconds, curve, move || {
-        let animator: Retained<NSWindow> = unsafe { msg_send![&window, animator] };
-        animator.setFrame_display(frame, true);
-    });
+    // Refresh mouse-ignore state when the frame finishes landing so a
+    // stationary pointer over (or clear of) the landed card gets accurate
+    // hit-testing without needing a MouseMoved event first.
+    let refresh = (m != [0.0; 4])
+        .then(|| Box::new(|| follow_pointer(NSEvent::mouseLocation())) as Box<dyn Fn()>);
+    run_animation(
+        seconds,
+        curve,
+        move || {
+            let animator: Retained<NSWindow> = unsafe { msg_send![&window, animator] };
+            animator.setFrame_display(frame, true);
+        },
+        refresh,
+    );
 }
 
 pub fn animate_alpha(window: &NSWindow, alpha: f64, seconds: f64, curve: Curve) {
     let window: Retained<NSWindow> = window.retain();
-    run_animation(seconds, curve, move || {
-        let animator: Retained<NSWindow> = unsafe { msg_send![&window, animator] };
-        animator.setAlphaValue(alpha);
-    });
+    run_animation(
+        seconds,
+        curve,
+        move || {
+            let animator: Retained<NSWindow> = unsafe { msg_send![&window, animator] };
+            animator.setAlphaValue(alpha);
+        },
+        None,
+    );
 }
 
 pub fn set_alpha(window: &NSWindow, alpha: f64) {
     window.setAlphaValue(alpha);
 }
 
+/// `window`'s card, in Cocoa coordinates: its frame less the margin where
+/// a window that draws its own shadow draws it. Every other window's card
+/// is its frame.
 pub fn frame(window: &NSWindow) -> NSRect {
+    inset(window.frame(), margin(window))
+}
+
+/// `window`'s whole frame, margin included: the origin of GPUI's window
+/// coordinates is its top-left corner.
+pub fn window_frame(window: &NSWindow) -> NSRect {
     window.frame()
+}
+
+pub fn is_visible(window: &NSWindow) -> bool {
+    window.isVisible()
+}
+
+/// Whether WindowServer draws `window`'s shadow.
+pub fn has_shadow(window: &NSWindow) -> bool {
+    window.hasShadow()
+}
+
+/// Tests: a left click at `(x, y)`, in points from `window`'s top-left
+/// corner, queued on AppKit's event loop as the user's click arrives, so
+/// it passes the app's event monitors and the window's hit testing. The
+/// real pointer stays where it is.
+pub fn post_click(window: &NSWindow, (x, y): (f64, f64)) -> Result<(), String> {
+    let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
+    let height = window
+        .contentView()
+        .ok_or("no content view")?
+        .frame()
+        .size
+        .height;
+    let at = NSPoint::new(x, height - y);
+    let app = NSApplication::sharedApplication(mtm);
+    for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind,
+            at,
+            NSEventModifierFlags::empty(),
+            0.0,
+            window.windowNumber(),
+            None,
+            0,
+            1,
+            if kind == NSEventType::LeftMouseDown { 1.0 } else { 0.0 },
+        )
+        .ok_or("no event")?;
+        app.postEvent_atStart(&event, false);
+    }
+    Ok(())
 }
 
 type ScreenEntry = (u32, NSRect, NSRect);

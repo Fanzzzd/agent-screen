@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_screen_tests::{
-    Control, Frame, McpClient, Value, capture, check, debug_pid, instance, json, now_ms, out, run,
-    sleep_ms, start_test_app, stop_test_app, windows_of,
+    Control, Frame, McpClient, Value, capture, card_of, check, debug_pid, instance, json, now_ms,
+    out, run, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -150,11 +150,7 @@ fn test(
 ) -> Result<()> {
     let show = |surface: &str| control.call("debugShow", json!({ "surface": surface }));
     let state = || -> Result<Value> { Ok(control.call("debugCard", json!({}))?["report"].clone()) };
-    let card = || -> Option<Frame> {
-        windows_of(pid)
-            .into_iter()
-            .find(|w| w.width == 320.0 && w.layer > 0)
-    };
+    let card = || -> Option<Frame> { card_of(pid, 320.0) };
     let opened = || -> Vec<String> {
         std::fs::read_to_string(opens)
             .unwrap_or_default()
