@@ -180,16 +180,24 @@ define_class!(
 
     impl Delegate {
         /// The user's channel's feed, or a script's test feed. Sparkle
-        /// asks before every check, so a new channel holds from the next.
-        /// Reaching this during a disarm probe proves no `Autoupdate`
-        /// installer was running (Sparkle skips the feed lookup when
-        /// resuming an installer), so termination no longer needs to wait.
+        /// asks before every check (including configuration validation
+        /// before branching to `resumeInstallingUpdate`), so a new channel
+        /// holds from the next check.
         #[unsafe(method_id(feedURLStringForUpdater:))]
         fn feed(&self, _updater: &AnyObject) -> Option<Retained<NSString>> {
+            Some(NSString::from_str(&feed()))
+        }
+
+        /// Sparkle only fetches and parses an appcast when no prepared
+        /// `Autoupdate` installer was running (`resumeInstallingUpdate`
+        /// skips appcast loading), so reaching this proves any disarm probe
+        /// found no Nightly installer and termination need not wait for a
+        /// Stable download to finish.
+        #[unsafe(method(updater:didFinishLoadingAppcast:))]
+        fn did_finish_loading_appcast(&self, _updater: &AnyObject, _appcast: &AnyObject) {
             if !CANCEL_PREPARED.with(Cell::get) {
                 finish_disarming();
             }
-            Some(NSString::from_str(&feed()))
         }
 
         /// Reject a Nightly update before downloading if the user switched
