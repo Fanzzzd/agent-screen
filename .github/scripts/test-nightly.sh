@@ -84,14 +84,14 @@ nightly "$work/two.xml" >"$work/t.xml"
 expect "only the latest release comes over" "0.1.49" "$(items "$work/t.xml" | sed -n 2p | cut -d' ' -f1)"
 
 if "$appcast_sh" 0.1.50-nightly.1 0.1.50.nightly.1 15.0 \
-  'https://example.com/notes?a=1&b=2' \
-  'https://example.com/AgentScreen.dmg?x=1&y=2' \
+  "https://example.com/notes?a=1&b=<b>&q=\"'\\x" \
+  "https://example.com/AgentScreen.dmg?x=1&tag=<b>&q=\"'\\y" \
   'sparkle:edSignature="SIG" length="123"' >"$work/escaped.xml"; then
-  expect "XML-escapes query strings in URLs" \
-    "0.1.50.nightly.1 0.1.50-nightly.1 https://example.com/AgentScreen.dmg?x=1&y=2 SIG 123" \
+  expect "XML-escapes &, <, >, quotes and backslashes in URLs" \
+    "0.1.50.nightly.1 0.1.50-nightly.1 https://example.com/AgentScreen.dmg?x=1&tag=<b>&q=\"'\\y SIG 123" \
     "$(items "$work/escaped.xml")"
 else
-  fail "XML-escapes query strings in URLs"
+  fail "XML-escapes &, <, >, quotes and backslashes in URLs"
 fi
 
 # Merging a newly published release (0.1.50) into an existing Nightly feed

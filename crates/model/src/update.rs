@@ -130,6 +130,13 @@ pub fn is_nightly_version(version: &str) -> bool {
     version.contains("-nightly.") || version.contains(".nightly.")
 }
 
+/// Whether `channel` may accept and install `version`. Stable never
+/// installs a Nightly build, even one that finished downloading after the
+/// user left Nightly.
+pub fn channel_allows(channel: Channel, version: &str) -> bool {
+    channel == Channel::Nightly || !is_nightly_version(version)
+}
+
 /// The version Sparkle compares: `CFBundleVersion` and the feed's
 /// `sparkle:version`. Sparkle 2's `SUStandardVersionComparator` ignores
 /// everything from a `-` on, so `0.1.50-nightly.20261204.1` ranks equal to
@@ -356,6 +363,11 @@ mod tests {
         assert!(is_nightly_version(&v));
         assert!(is_nightly_version(&sparkle_version(&v)));
         assert!(!is_nightly_version("0.1.50"));
+        assert!(!channel_allows(Channel::Stable, &v));
+        assert!(!channel_allows(Channel::Stable, &sparkle_version(&v)));
+        assert!(channel_allows(Channel::Stable, "0.1.50"));
+        assert!(channel_allows(Channel::Nightly, &v));
+        assert!(channel_allows(Channel::Nightly, "0.1.50"));
         assert_eq!(sparkle_version(&v), "0.1.50.nightly.20261204.1");
         assert_eq!(
             sparkle_version("0.1.50"),

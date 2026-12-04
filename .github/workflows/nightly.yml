@@ -63,9 +63,26 @@ jobs:
           # Only treat a commit as already published when the nightly release
           # carries BOTH the published SHA marker (written after uploads
           # succeed) AND appcast.xml, so a partial failure retries next time.
-          release_json="$(gh release view nightly --json body,assets 2> /dev/null || true)"
-          last="$(printf '%s' "$release_json" | jq -r '.body // ""' | sed -n 's/.*<!-- nightly-sha: \([0-9a-f]\{40\}\) -->.*/\1/p' | head -n 1)"
-          has_appcast="$(printf '%s' "$release_json" | jq -r '[.assets[]?.name] | index("appcast.xml") != null' 2> /dev/null || echo false)"
+          # Distinguish 404 (no nightly yet) from API failures.
+          http_code="$(curl -sS --retry 3 -o "$RUNNER_TEMP/nightly-release.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/nightly")"
+          case "$http_code" in
+            200)
+              last="$(jq -r '.body // ""' "$RUNNER_TEMP/nightly-release.json" | sed -n 's/.*<!-- nightly-sha: \([0-9a-f]\{40\}\) -->.*/\1/p' | head -n 1)"
+              has_appcast="$(jq -r '[.assets[]?.name] | index("appcast.xml") != null' "$RUNNER_TEMP/nightly-release.json")"
+              ;;
+            404)
+              last=""
+              has_appcast=false
+              ;;
+            *)
+              echo "::error::Failed to query nightly release (HTTP $http_code)"
+              cat "$RUNNER_TEMP/nightly-release.json" >&2 || true
+              exit 1
+              ;;
+          esac
           build=true
           if [[ "$last" == "$sha" && "$has_appcast" == true && ( "$EVENT" == schedule || "$FORCE" != true ) ]]; then
             echo "main is still at $sha, and the published nightly already has appcast.xml."
@@ -160,14 +177,6 @@ jobs:
           NEXT: ${{ needs.decide.outputs.next }}
         run: apps/macos/scripts/check-sparkle-order.sh "$RELEASED" "$SPARKLE_VERSION" "$NEXT"
 
-      # Best effort: without it the feed offers the nightly alone, and a
-      # Nightly user reaches the next release with the nightly after it.
-      - name: Fetch the latest release's appcast.xml
-        run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/stable-appcast.xml" \
-            "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/appcast.xml" ||
-            { echo "::warning::No appcast.xml from the latest release"; rm -f "$RUNNER_TEMP/stable-appcast.xml"; }
-
       - name: Build and notarize the DMG
         env:
           AGENTSCREEN_CHANNEL: nightly
@@ -182,12 +191,10 @@ jobs:
           export NOTARY_KEY="$RUNNER_TEMP/notary.p8"
           printf '%s\n' "$KEY_P8" > "$NOTARY_KEY"
           trap 'rm -f "$NOTARY_KEY"' EXIT
-          if [[ -s "$RUNNER_TEMP/stable-appcast.xml" ]]; then
-            export AGENTSCREEN_STABLE_APPCAST="$RUNNER_TEMP/stable-appcast.xml"
-          fi
           apps/macos/scripts/release.sh
           test -s "target/AgentScreen-$AGENTSCREEN_VERSION.dmg"
-          # Nightly installs find updates through it.
+          # Nightly installs find updates through it; publish merges the
+          # live latest release's item under the shared feed lock.
           test -s target/appcast.xml
           cat target/appcast.xml
 
@@ -208,7 +215,11 @@ jobs:
     needs: [decide, build]
     runs-on: ubuntu-latest
     environment: release
-    concurrency: nightly-publish
+    # Serialized with release.yml's refresh-nightly job so neither can
+    # overwrite the other's merged appcast.xml or restore a deleted DMG.
+    concurrency:
+      group: nightly-feed-publish
+      cancel-in-progress: false
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -233,32 +244,80 @@ jobs:
           test -s "target/$dmg"
           test -s target/appcast.xml
 
-          # Refuse to roll back a newer published nightly if an older run is
-          # re-run after a newer build already succeeded.
-          existing_json="$(gh release view nightly --json body,assets 2> /dev/null || true)"
-          if [[ -n "$existing_json" ]]; then
-            existing_run="$(printf '%s' "$existing_json" | jq -r '.body // ""' | sed -n 's/.*<!-- nightly-run: \([0-9][0-9]*\) -->.*/\1/p' | head -n 1)"
-            existing_appcast="$(printf '%s' "$existing_json" | jq -r '[.assets[]?.name] | index("appcast.xml") != null')"
-            if [[ -n "$existing_run" && "$existing_appcast" == true && "$existing_run" -gt "$RUN" ]]; then
-              echo "Existing published nightly run #$existing_run is newer than #$RUN; skipping rollback."
+          # Distinguish 404 (first nightly ever) from API failures so a
+          # transient lookup error never bypasses rollback protection or
+          # enters the bootstrap path.
+          http_code="$(curl -sS --retry 3 -o "$RUNNER_TEMP/nightly-release.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/nightly")"
+          case "$http_code" in
+            200) release_exists=true ;;
+            404) release_exists=false ;;
+            *)
+              echo "::error::Failed to query nightly release (HTTP $http_code)"
+              cat "$RUNNER_TEMP/nightly-release.json" >&2 || true
+              exit 1
+              ;;
+          esac
+
+          # Refuse to roll back a newer nightly run if an older run is
+          # re-run, even when the newer run failed mid-upload and left
+          # appcast.xml missing.
+          if [[ "$release_exists" == true ]]; then
+            existing_run="$(jq -r '.body // ""' "$RUNNER_TEMP/nightly-release.json" | sed -n 's/.*<!-- nightly-run: \([0-9][0-9]*\) -->.*/\1/p' | head -n 1)"
+            if [[ -n "$existing_run" && "$existing_run" -gt "$RUN" ]]; then
+              echo "Existing nightly run #$existing_run is newer than #$RUN; refusing rollback."
               exit 0
             fi
           fi
 
-          # Ensure the rolling pre-release exists before uploading assets.
-          # Do NOT move the tag or write the published SHA/run markers until
-          # BOTH the DMG and appcast.xml uploads succeed.
-          if [[ -z "$existing_json" ]]; then
-            git tag -f nightly "$SHA"
-            git push -f origin refs/tags/nightly
-            gh release create nightly --verify-tag --prerelease --latest=false \
-              --title "Agent Screen Nightly ($VERSION)" \
-              --notes "Publishing nightly build $VERSION..."
+          # Merge the live latest Stable release's appcast.xml here under
+          # the shared feed lock so a concurrent Stable release is never
+          # overwritten with stale build-time data.
+          cp target/appcast.xml "$RUNNER_TEMP/appcast.xml"
+          latest_code="$(curl -sS --retry 3 -o "$RUNNER_TEMP/latest-release.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/latest")"
+          if [[ "$latest_code" == 200 ]]; then
+            latest_tag="$(jq -r '.tag_name // ""' "$RUNNER_TEMP/latest-release.json")"
+            if [[ -n "$latest_tag" ]]; then
+              rm -rf "$RUNNER_TEMP/stable"
+              mkdir -p "$RUNNER_TEMP/stable"
+              if gh release download "$latest_tag" --pattern appcast.xml --dir "$RUNNER_TEMP/stable" \
+                && apps/macos/scripts/appcast.sh --merge-stable \
+                  target/appcast.xml "$RUNNER_TEMP/stable/appcast.xml" \
+                  > "$RUNNER_TEMP/merged-appcast.xml"; then
+                mv "$RUNNER_TEMP/merged-appcast.xml" "$RUNNER_TEMP/appcast.xml"
+              else
+                echo "::warning::Could not merge $latest_tag appcast.xml; publishing nightly item only"
+              fi
+            fi
+          elif [[ "$latest_code" != 404 ]]; then
+            echo "::warning::Could not query latest release (HTTP $latest_code); publishing nightly item only"
           fi
+          cat "$RUNNER_TEMP/appcast.xml"
 
-          # Upload the DMG first so appcast.xml never names a missing file.
-          gh release upload nightly "target/$dmg" --clobber
-          gh release upload nightly target/appcast.xml --clobber
+          in_progress_notes="$(printf 'Publishing nightly build %s...\n\n<!-- nightly-run: %s -->\n' "$VERSION" "$RUN")"
+
+          # Do NOT move the nightly tag or write nightly-sha until BOTH
+          # assets upload cleanly. Writing nightly-run first prevents an
+          # older rerun from rolling back if an upload fails partway.
+          if [[ "$release_exists" == true ]]; then
+            gh release edit nightly --prerelease --latest=false --notes "$in_progress_notes"
+            # Upload the DMG first so appcast.xml never names a missing file.
+            gh release upload nightly "target/$dmg" --clobber
+            gh release upload nightly "$RUNNER_TEMP/appcast.xml" --clobber
+          else
+            # First nightly ever: create the pre-release and upload both
+            # assets directly (DMG first, then appcast.xml) without
+            # force-pushing a tag beforehand.
+            gh release create nightly "target/$dmg" "$RUNNER_TEMP/appcast.xml" \
+              --target "$SHA" --prerelease --latest=false \
+              --title "Agent Screen Nightly ($VERSION)" \
+              --notes "$in_progress_notes"
+          fi
 
           # Both uploads succeeded: now move the tag and publish the final
           # release notes with the SHA and run-number markers.

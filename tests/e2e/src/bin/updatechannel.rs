@@ -124,6 +124,19 @@ fn test(mine: &PathBuf) -> Result<()> {
         after.to_string(),
     );
 
+    // A downloaded nightly waits while on Nightly, is dropped on leaving
+    // Nightly, and an in-flight nightly finishing afterward is ignored.
+    control.call(
+        "debugUpdateReady",
+        json!({ "version": "0.1.50-nightly.20261204.1" }),
+    )?;
+    let queued = state(&control)?;
+    check(
+        "a nightly update queues while on Nightly",
+        queued["pending"] == "0.1.50-nightly.20261204.1",
+        queued.to_string(),
+    );
+
     let back = control.call("debugShow", json!({ "surface": "update-stable" }))?;
     check(
         "Stable goes back to the latest release's feed",
@@ -135,10 +148,20 @@ fn test(mine: &PathBuf) -> Result<()> {
         saved(mine).as_deref() == Some("stable"),
         format!("{:?}", std::fs::read_to_string(mine).ok()),
     );
+    let dropped = state(&control)?;
+    check(
+        "switching to Stable drops any pending nightly",
+        dropped["pending"].is_null(),
+        dropped.to_string(),
+    );
+    control.call(
+        "debugUpdateReady",
+        json!({ "version": "0.1.50-nightly.20261204.2" }),
+    )?;
     let last = state(&control).context("update state")?;
     check(
-        "the update state agrees",
-        last["channel"] == "stable",
+        "a nightly finishing on Stable is ignored",
+        last["channel"] == "stable" && last["pending"].is_null(),
         last.to_string(),
     );
     Ok(())

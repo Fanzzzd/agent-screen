@@ -260,36 +260,6 @@ jobs:
           got="$(sha256sum "$RUNNER_TEMP/check/AgentScreen-$VERSION.dmg" | cut -d' ' -f1)"
           [[ "$want" == "$got" ]] || { echo "::error::downloaded DMG is $got, cask says $want"; exit 1; }
 
-      - name: Refresh the Nightly feed with this release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.build.outputs.version }}
-        run: |
-          set -euo pipefail
-          if ! gh release view nightly > /dev/null 2>&1; then
-            echo "No nightly pre-release exists yet; nothing to refresh."
-            exit 0
-          fi
-          rm -rf "$RUNNER_TEMP/nightly-refresh"
-          mkdir -p "$RUNNER_TEMP/nightly-refresh/stable"
-          if ! gh release download "v$VERSION" --pattern appcast.xml --dir "$RUNNER_TEMP/nightly-refresh/stable"; then
-            echo "::warning::Could not download v$VERSION appcast.xml; skipping refresh"
-            exit 0
-          fi
-          if ! gh release download nightly --pattern appcast.xml --dir "$RUNNER_TEMP/nightly-refresh"; then
-            echo "::warning::Could not download nightly appcast.xml; skipping refresh"
-            exit 0
-          fi
-          if ! apps/macos/scripts/appcast.sh --merge-stable \
-            "$RUNNER_TEMP/nightly-refresh/appcast.xml" "$RUNNER_TEMP/nightly-refresh/stable/appcast.xml" \
-            > "$RUNNER_TEMP/nightly-refresh/merged.xml"; then
-            echo "::warning::Could not merge v$VERSION into nightly appcast.xml; skipping refresh"
-            exit 0
-          fi
-          mv "$RUNNER_TEMP/nightly-refresh/merged.xml" "$RUNNER_TEMP/nightly-refresh/appcast.xml"
-          gh release upload nightly "$RUNNER_TEMP/nightly-refresh/appcast.xml" --clobber ||
-            echo "::warning::Could not upload refreshed nightly appcast.xml"
-
       - name: Point the tap at it
         env:
           TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
@@ -313,3 +283,67 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git commit -qm "agent-screen $VERSION"
           git push -q origin HEAD:main
+
+  # Serialized with nightly.yml's publish job so a concurrent nightly build
+  # and release never overwrite each other's merged appcast.xml or restore a
+  # deleted nightly DMG.
+  refresh-nightly:
+    needs: [build, publish]
+    if: github.event_name != 'workflow_dispatch' || inputs.publish
+    runs-on: ubuntu-latest
+    environment: release
+    concurrency:
+      group: nightly-feed-publish
+      cancel-in-progress: false
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Refresh the Nightly feed with the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          nightly_code="$(curl -sS --retry 3 -o "$RUNNER_TEMP/nightly-release.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/nightly")"
+          if [[ "$nightly_code" == 404 ]]; then
+            echo "No nightly pre-release exists yet; nothing to refresh."
+            exit 0
+          fi
+          if [[ "$nightly_code" != 200 ]]; then
+            echo "::warning::Could not query nightly pre-release (HTTP $nightly_code); skipping refresh"
+            exit 0
+          fi
+          latest_code="$(curl -sS --retry 3 -o "$RUNNER_TEMP/latest-release.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/latest")"
+          if [[ "$latest_code" != 200 ]]; then
+            echo "::warning::Could not query latest release (HTTP $latest_code); skipping refresh"
+            exit 0
+          fi
+          latest_tag="$(jq -r '.tag_name // ""' "$RUNNER_TEMP/latest-release.json")"
+          if [[ -z "$latest_tag" ]]; then
+            echo "::warning::Latest release has no tag_name; skipping refresh"
+            exit 0
+          fi
+          rm -rf "$RUNNER_TEMP/nightly-refresh"
+          mkdir -p "$RUNNER_TEMP/nightly-refresh/stable"
+          if ! gh release download "$latest_tag" --pattern appcast.xml --dir "$RUNNER_TEMP/nightly-refresh/stable"; then
+            echo "::warning::Could not download $latest_tag appcast.xml; skipping refresh"
+            exit 0
+          fi
+          if ! gh release download nightly --pattern appcast.xml --dir "$RUNNER_TEMP/nightly-refresh"; then
+            echo "::warning::Could not download nightly appcast.xml; skipping refresh"
+            exit 0
+          fi
+          if ! apps/macos/scripts/appcast.sh --merge-stable \
+            "$RUNNER_TEMP/nightly-refresh/appcast.xml" "$RUNNER_TEMP/nightly-refresh/stable/appcast.xml" \
+            > "$RUNNER_TEMP/nightly-refresh/merged.xml"; then
+            echo "::warning::Could not merge $latest_tag into nightly appcast.xml; skipping refresh"
+            exit 0
+          fi
+          mv "$RUNNER_TEMP/nightly-refresh/merged.xml" "$RUNNER_TEMP/nightly-refresh/appcast.xml"
+          gh release upload nightly "$RUNNER_TEMP/nightly-refresh/appcast.xml" --clobber ||
+            echo "::warning::Could not upload refreshed nightly appcast.xml"

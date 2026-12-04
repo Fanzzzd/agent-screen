@@ -20,7 +20,7 @@ use block2::{DynBlock, RcBlock};
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol};
 use objc2::{AnyThread, define_class, msg_send};
-use objc2_foundation::{NSBundle, NSString};
+use objc2_foundation::{NSBundle, NSDictionary, NSError, NSLocalizedDescriptionKey, NSString};
 use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -63,9 +63,45 @@ define_class!(
             Some(NSString::from_str(&feed()))
         }
 
+        /// Reject a Nightly update before downloading if the user switched
+        /// back to Stable while the appcast fetch was in flight.
+        #[unsafe(method(updater:shouldProceedWithUpdate:updateCheck:error:))]
+        fn should_proceed(
+            &self,
+            _updater: &AnyObject,
+            item: &AnyObject,
+            _update_check: isize,
+            error: *mut *mut NSError,
+        ) -> Bool {
+            if item_allowed(item) {
+                return Bool::YES;
+            }
+            let version = display_version(item);
+            log::info!(
+                "update: declining {version} because channel is {}",
+                channel().as_str()
+            );
+            if !error.is_null() {
+                let domain = NSString::from_str("com.fanzzzd.AgentScreen.update");
+                let message =
+                    NSString::from_str("Skipped a Nightly build after switching to Stable.");
+                unsafe {
+                    let info: Retained<NSDictionary<NSString, AnyObject>> =
+                        NSDictionary::from_slices(
+                            &[NSLocalizedDescriptionKey],
+                            &[&*message as &AnyObject],
+                        );
+                    let err = NSError::errorWithDomain_code_userInfo(&domain, 1, Some(&info));
+                    *error = Retained::autorelease_return(err);
+                }
+            }
+            Bool::NO
+        }
+
         /// Sparkle downloaded an update and would install it when the app
         /// quits: Agent Screen takes the install, to run it once no Agent
-        /// Display is open.
+        /// Display is open. If the user left Nightly while a download was
+        /// already in flight, refuse to queue it for automatic install.
         #[unsafe(method(updater:willInstallUpdateOnQuit:immediateInstallationBlock:))]
         fn will_install_on_quit(
             &self,
@@ -73,6 +109,14 @@ define_class!(
             item: &AnyObject,
             install: &DynBlock<dyn Fn()>,
         ) -> Bool {
+            if !item_allowed(item) {
+                let version = display_version(item);
+                log::info!(
+                    "update: ignoring downloaded {version} because channel is {}",
+                    channel().as_str()
+                );
+                return Bool::NO;
+            }
             ready(display_version(item), sparkle_install(install));
             Bool::YES
         }
@@ -86,6 +130,14 @@ define_class!(
             item: &AnyObject,
             install: &DynBlock<dyn Fn()>,
         ) -> Bool {
+            if !item_allowed(item) {
+                let version = display_version(item);
+                log::info!(
+                    "update: ignoring relaunch for {version} because channel is {}",
+                    channel().as_str()
+                );
+                return Bool::YES;
+            }
             if AGENTS_USING.load(Ordering::Relaxed) == 0 {
                 return Bool::NO;
             }
@@ -109,6 +161,14 @@ fn sparkle_install(install: &DynBlock<dyn Fn()>) -> Box<dyn Fn()> {
 /// `version` is downloaded and waits for `install`: the Shell shows the
 /// ready card and watches for a moment no display is in use.
 fn ready(version: String, install: Box<dyn Fn()>) {
+    let active = channel();
+    if !agent_screen_model::update::channel_allows(active, &version) {
+        log::info!(
+            "update: ignoring {version} because channel is {}",
+            active.as_str()
+        );
+        return;
+    }
     log::info!("update: {version} is downloaded and waits to be installed");
     PENDING.with(|p| *p.borrow_mut() = Some((version, install)));
     native::send(Native::UpdateReady);
@@ -133,6 +193,17 @@ pub fn debug_installs() -> usize {
 fn display_version(item: &AnyObject) -> String {
     let version: Option<Retained<NSString>> = unsafe { msg_send![item, displayVersionString] };
     version.map(|v| v.to_string()).unwrap_or_default()
+}
+
+fn bundle_version(item: &AnyObject) -> String {
+    let version: Option<Retained<NSString>> = unsafe { msg_send![item, versionString] };
+    version.map(|v| v.to_string()).unwrap_or_default()
+}
+
+fn item_allowed(item: &AnyObject) -> bool {
+    let active = channel();
+    agent_screen_model::update::channel_allows(active, &display_version(item))
+        && agent_screen_model::update::channel_allows(active, &bundle_version(item))
 }
 
 /// A feed for tests: AGENTSCREEN_UPDATE_FEED, honored only where the test
@@ -189,6 +260,7 @@ pub fn set_channel(channel: Channel) -> bool {
             log::info!("update: dropped pending nightly {version} after switching to stable");
             native::send(Native::UpdateReady);
         }
+        reset_update_cycle();
     } else if channel == Channel::Nightly {
         check_in_background();
     }
@@ -300,6 +372,16 @@ pub fn check_in_background() {
     });
 }
 
+/// Re-schedule Sparkle's update cycle after switching feeds.
+fn reset_update_cycle() {
+    CONTROLLER.with(|c| {
+        if let Some(controller) = c.borrow().as_ref() {
+            let updater: Retained<AnyObject> = unsafe { msg_send![&**controller, updater] };
+            let _: () = unsafe { msg_send![&*updater, resetUpdateCycle] };
+        }
+    });
+}
+
 /// The version of the update waiting to be installed.
 pub fn pending() -> Option<String> {
     PENDING.with(|p| p.borrow().as_ref().map(|(v, _)| v.clone()))
@@ -308,8 +390,17 @@ pub fn pending() -> Option<String> {
 /// Install the waiting update and restart Agent Screen. Ends every Agent
 /// Display.
 pub fn install() {
-    let block = PENDING.with(|p| p.borrow_mut().take()).map(|(_, b)| b);
-    if let Some(block) = block {
+    let pending = PENDING.with(|p| p.borrow_mut().take());
+    if let Some((version, block)) = pending {
+        let active = channel();
+        if !agent_screen_model::update::channel_allows(active, &version) {
+            log::info!(
+                "update: dropping pending {version} because channel is {}",
+                active.as_str()
+            );
+            native::send(Native::UpdateReady);
+            return;
+        }
         log::info!("update: installing and restarting");
         block();
     }

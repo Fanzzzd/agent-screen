@@ -15,13 +15,23 @@
 set -euo pipefail
 
 xml_escape() {
-  local s="$1"
-  s="${s//&/&amp;}"
-  s="${s//</&lt;}"
-  s="${s//>/&gt;}"
-  s="${s//\"/&quot;}"
-  s="${s//\'/&apos;}"
-  printf '%s' "$s"
+  # Avoid Bash 5.2 patsub_replacement (& expands to the match) and awk
+  # gsub's own & handling by scanning characters from the environment.
+  XML_IN="$1" awk 'BEGIN {
+    s = ENVIRON["XML_IN"]
+    out = ""
+    n = length(s)
+    for (i = 1; i <= n; i++) {
+      c = substr(s, i, 1)
+      if (c == "&") out = out "&amp;"
+      else if (c == "<") out = out "&lt;"
+      else if (c == ">") out = out "&gt;"
+      else if (c == "\"") out = out "&quot;"
+      else if (c == "\047") out = out "&apos;"
+      else out = out c
+    }
+    printf "%s", out
+  }'
 }
 
 extract_first_item() {
