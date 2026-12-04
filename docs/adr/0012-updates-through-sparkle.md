@@ -9,6 +9,15 @@ Release builds embed Sparkle 2, the update framework most Mac apps outside the A
 - `SUFeedURL` is `appcast.xml` of the latest GitHub release. `release.sh` writes it beside the DMG, and `release.yml` uploads it with the release. It names the DMG users download, its length, its EdDSA signature and the release's minimum macOS.
 - The DMG is signed with an EdDSA key. Its public half is `SUPublicEDKey` in `Info.plist`, and the private half is the `SPARKLE_ED_PRIVATE_KEY` secret. Sparkle refuses an update whose signature doesn't match, and one whose code signature doesn't match the running app's.
 
+## Channels
+
+Settings' Updates row picks the feed: **Stable**, the default, or **Nightly**, builds of `main` before the next release (`agent_screen_model::update::Channel`). The choice lives in `update-channel-<instance>.json`, so the e2e instance never changes the user's. Sparkle asks the delegate for the feed before every check (`feedURLStringForUpdater:`): a script's test feed first, then the channel's. Switching to Nightly checks at once.
+
+- Stable reads `appcast.xml` of the latest GitHub release, as `SUFeedURL` says.
+- Nightly reads `appcast.xml` of the rolling pre-release tagged `nightly`, which `nightly.yml` rebuilds daily from `main`. GitHub's latest release never points at a pre-release, so Stable users never see a nightly. That feed names the nightly and the latest release.
+- A nightly is the next patch, the date and the run: `0.1.50-nightly.20261204.17` is what users see, and diagnostics, crash reports and `report_issue` name it with the channel. Sparkle 2 ignores everything from a `-` on, so `CFBundleVersion` and `sparkle:version` carry it as `0.1.50.nightly.20261204.17`, which Sparkle ranks above `0.1.49`, above earlier nightlies and below `0.1.50`. A Nightly install therefore moves to `0.1.50` the day it ships.
+- A nightly has the release's bundle id, Developer ID and EdDSA key, so it updates in place and keeps the privacy grants. Going back to Stable keeps the installed nightly until a release ranks above it; Sparkle never downgrades.
+
 ## When it installs
 
 Installing replaces the app and restarts it. A restart ends every Agent Display and the agents' work on them (ADR 0004), so an update never installs in the middle of that work without the user's click.

@@ -407,6 +407,7 @@ pub const SCRIPTS: &[Script] = &[
     script("typedrops", &[AgentInput, Browser], Full, Agent, 1),
     script("unmirror", &[Displays], Full, Agent, 4),
     script("updatecard", &[Displays], Full, Hook, 1).hands_off(),
+    script("updatechannel", &[Settings], Full, Hook, 0).hands_off(),
     script("updatewait", &[Displays], Full, Agent, 1),
     script("phonescreen", &[Phones, Takeover], Core, Hook, 0).hands_off(),
     script("phonesetup", &[Phones, Peek, Viewer], Core, Hook, 0).hands_off(),

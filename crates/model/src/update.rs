@@ -12,6 +12,12 @@
 //! 5. The install runs after two idle checks in a row, so a display being
 //!    made isn't cut off.
 //! 6. Restart to Update warns only while an agent uses a display.
+//! 7. The user picks a channel: Stable, the default, reads the latest
+//!    release's feed, and Nightly the rolling `nightly` pre-release's.
+//!    A value this version doesn't know reads as Stable.
+//! 8. A nightly build of the next patch ranks above the current release
+//!    and below that patch's release, and later nightlies rank above
+//!    earlier ones, as Sparkle compares them.
 
 /// How often Sparkle checks the feed while the app runs: every 4 hours.
 /// A release then reaches a user who keeps the app running within half a
@@ -21,6 +27,123 @@
 pub const CHECK_EVERY_SECS: u64 = 4 * 60 * 60;
 // Rule 1: Sparkle's minimum.
 const _: () = assert!(CHECK_EVERY_SECS >= 3_600);
+
+/// The GitHub repository releases and their feeds come from.
+pub const REPO: &str = "Fanzzzd/agent-screen";
+
+/// The tag of the rolling pre-release Nightly builds go up as.
+pub const NIGHTLY_TAG: &str = "nightly";
+
+/// Which feed Sparkle reads (rule 7). Kept per instance in
+/// `update-channel-<instance>.json`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Channel {
+    /// Releases: the latest GitHub release's `appcast.xml`.
+    #[default]
+    Stable,
+    /// Builds of `main` before the next release: the `nightly`
+    /// pre-release's `appcast.xml`, which also names the latest release.
+    Nightly,
+}
+
+impl Channel {
+    pub const ALL: [Channel; 2] = [Channel::Stable, Channel::Nightly];
+
+    /// The name the setting's file and the control socket use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Channel::Stable => "stable",
+            Channel::Nightly => "nightly",
+        }
+    }
+
+    /// A channel from `as_str`'s names. None for anything else, such as a
+    /// value a later version writes; the caller reads that as Stable.
+    pub fn parse(text: &str) -> Option<Channel> {
+        match text.trim() {
+            "stable" => Some(Channel::Stable),
+            "nightly" => Some(Channel::Nightly),
+            _ => None,
+        }
+    }
+
+    /// The feed Sparkle reads on this channel, for `repo` ("owner/name").
+    pub fn feed_url(self, repo: &str) -> String {
+        match self {
+            Channel::Stable => {
+                format!("https://github.com/{repo}/releases/latest/download/appcast.xml")
+            }
+            Channel::Nightly => {
+                format!("https://github.com/{repo}/releases/download/{NIGHTLY_TAG}/appcast.xml")
+            }
+        }
+    }
+}
+
+/// The version of a Nightly build (rule 8): the next patch of the crate's
+/// `X.Y.Z`, the UTC date and the workflow's run number, as
+/// `X.Y.(Z+1)-nightly.YYYYMMDD.N`. Users see it; Sparkle reads
+/// `sparkle_version` of it. `.github/scripts/nightly-version.sh` computes
+/// the same in the workflow.
+pub fn nightly_version(
+    current_cargo_version: &str,
+    date_yyyymmdd: &str,
+    run_number: u64,
+) -> Result<String, String> {
+    let parts: Vec<&str> = current_cargo_version.trim().split('.').collect();
+    let numbers: Vec<u64> = parts
+        .iter()
+        .map(|p| {
+            // Digits, without a leading zero, as SemVer has them.
+            (!p.is_empty()
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && (*p == "0" || !p.starts_with('0')))
+            .then(|| p.parse::<u64>().ok())
+            .flatten()
+        })
+        .collect::<Option<_>>()
+        .filter(|n: &Vec<u64>| n.len() == 3)
+        .ok_or_else(|| format!("{current_cargo_version:?} is not X.Y.Z"))?;
+    let date = date_yyyymmdd.trim();
+    let month = date.get(4..6).and_then(|m| m.parse::<u32>().ok());
+    let day = date.get(6..8).and_then(|d| d.parse::<u32>().ok());
+    if date.len() != 8
+        || !date.bytes().all(|b| b.is_ascii_digit())
+        || !month.is_some_and(|m| (1..=12).contains(&m))
+        || !day.is_some_and(|d| (1..=31).contains(&d))
+    {
+        return Err(format!("{date_yyyymmdd:?} is not a YYYYMMDD date"));
+    }
+    if run_number == 0 {
+        return Err("the run number starts at 1".into());
+    }
+    Ok(format!(
+        "{}.{}.{}-nightly.{date}.{run_number}",
+        numbers[0],
+        numbers[1],
+        numbers[2] + 1
+    ))
+}
+
+/// Whether `version` is a Nightly build's, in either form.
+pub fn is_nightly_version(version: &str) -> bool {
+    version.contains("-nightly.") || version.contains(".nightly.")
+}
+
+/// The version Sparkle compares: `CFBundleVersion` and the feed's
+/// `sparkle:version`. Sparkle 2's `SUStandardVersionComparator` ignores
+/// everything from a `-` on, so `0.1.50-nightly.20261204.1` ranks equal to
+/// `0.1.50` and to every other nightly of it, and no nightly would ever
+/// update to the next. With dots it ranks as rule 8 wants, as checked
+/// against Sparkle 2.10.1 (`apps/macos/scripts/check-sparkle-order.sh`):
+///
+/// `0.1.49 < 0.1.50.nightly.20261204.1 < 0.1.50.nightly.20261204.2
+///  < 0.1.50.nightly.20261205.1 < 0.1.50`
+///
+/// A release's version stays as it is.
+pub fn sparkle_version(version: &str) -> String {
+    version.replacen("-nightly.", ".nightly.", 1)
+}
 
 /// One Agent Display or Phone Display, as the install gate sees it.
 /// Spares aren't Agent Displays and never get here.
@@ -179,6 +302,114 @@ mod tests {
         viewed: false,
         review: false,
     };
+
+    #[test]
+    fn channels_name_themselves_and_their_feeds() {
+        for channel in Channel::ALL {
+            assert_eq!(Channel::parse(channel.as_str()), Some(channel));
+        }
+        assert_eq!(Channel::default(), Channel::Stable);
+        // A later version's value, or a broken file, reads as Stable.
+        for unknown in ["beta", "", "Nightly ", "NIGHTLY"] {
+            assert_eq!(Channel::parse(unknown).unwrap_or_default(), Channel::Stable);
+        }
+        assert_eq!(
+            Channel::Stable.feed_url(REPO),
+            "https://github.com/Fanzzzd/agent-screen/releases/latest/download/appcast.xml"
+        );
+        assert_eq!(
+            Channel::Nightly.feed_url(REPO),
+            "https://github.com/Fanzzzd/agent-screen/releases/download/nightly/appcast.xml"
+        );
+    }
+
+    #[test]
+    fn nightly_versions_name_the_next_patch() {
+        assert_eq!(
+            nightly_version("0.1.49", "20261204", 1).as_deref(),
+            Ok("0.1.50-nightly.20261204.1")
+        );
+        assert_eq!(
+            nightly_version("1.9.9", "20270101", 42).as_deref(),
+            Ok("1.9.10-nightly.20270101.42")
+        );
+        for bad in [
+            "0.1",
+            "0.1.49.1",
+            "0.1.x",
+            "v0.1.49",
+            "0.1.49-rc1",
+            "01.1.49",
+            "",
+        ] {
+            assert!(nightly_version(bad, "20261204", 1).is_err(), "{bad}");
+        }
+        for bad in ["2026124", "2026-12-04", "20261304", "20261200", "abcdefgh"] {
+            assert!(nightly_version("0.1.49", bad, 1).is_err(), "{bad}");
+        }
+        assert!(nightly_version("0.1.49", "20261204", 0).is_err());
+    }
+
+    #[test]
+    fn nightlies_rank_between_releases_as_sparkle_compares() {
+        let v = nightly_version("0.1.49", "20261204", 1).unwrap();
+        assert!(is_nightly_version(&v));
+        assert!(is_nightly_version(&sparkle_version(&v)));
+        assert!(!is_nightly_version("0.1.50"));
+        assert_eq!(sparkle_version(&v), "0.1.50.nightly.20261204.1");
+        assert_eq!(
+            sparkle_version("0.1.50"),
+            "0.1.50",
+            "a release keeps its own"
+        );
+        // Sparkle drops everything from a '-': no dash may reach it.
+        assert!(!sparkle_version(&v).contains('-'));
+        // The order Sparkle 2.10.1 gave these, numbers compared as numbers
+        // and a trailing word ranking below the bare release.
+        let ordered = [
+            "0.1.49".to_string(),
+            sparkle_version(&nightly_version("0.1.49", "20261204", 1).unwrap()),
+            sparkle_version(&nightly_version("0.1.49", "20261204", 2).unwrap()),
+            sparkle_version(&nightly_version("0.1.49", "20261204", 10).unwrap()),
+            sparkle_version(&nightly_version("0.1.49", "20261205", 11).unwrap()),
+            "0.1.50".to_string(),
+        ];
+        for pair in ordered.windows(2) {
+            assert_eq!(
+                sparkle_order(&pair[0], &pair[1]),
+                std::cmp::Ordering::Less,
+                "{} < {}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    /// Sparkle's standard comparison for the versions above: dot-separated
+    /// parts, numbers as numbers, words as text, and a version with one
+    /// more word part ranking below the shorter one, as `1.0b1 < 1.0`.
+    /// The real one is checked by `check-sparkle-order.sh`.
+    fn sparkle_order(a: &str, b: &str) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let (a, b): (Vec<&str>, Vec<&str>) = (a.split('.').collect(), b.split('.').collect());
+        for (x, y) in a.iter().zip(&b) {
+            let order = match (x.parse::<u64>(), y.parse::<u64>()) {
+                (Ok(x), Ok(y)) => x.cmp(&y),
+                (Ok(_), Err(_)) => Ordering::Greater,
+                (Err(_), Ok(_)) => Ordering::Less,
+                (Err(_), Err(_)) => x.cmp(y),
+            };
+            if order != Ordering::Equal {
+                return order;
+            }
+        }
+        let word = |rest: &[&str]| rest.first().is_some_and(|p| p.parse::<u64>().is_err());
+        match a.len().cmp(&b.len()) {
+            Ordering::Greater if word(&a[b.len()..]) => Ordering::Less,
+            Ordering::Less if word(&b[a.len()..]) => Ordering::Greater,
+            order => order,
+        }
+    }
 
     #[test]
     fn the_card_shows_once_per_version() {

@@ -1,7 +1,8 @@
 //! Agent Screen updates itself through Sparkle (ADR 0012).
 //!
 //! Release builds carry Sparkle.framework. Sparkle checks the feed of the
-//! latest GitHub release at launch and every few hours
+//! user's channel (Stable: the latest GitHub release; Nightly: the rolling
+//! `nightly` pre-release) at launch and every few hours
 //! (`agent_screen_model::update::CHECK_EVERY_SECS`) and downloads a new
 //! version in the background, checked against the EdDSA key in Info.plist.
 //! Installing replaces the app and restarts it, which ends every Agent
@@ -14,17 +15,23 @@
 //! development bundle, runs without updates.
 
 use super::native::{self, MenuAction, Native};
+use agent_screen_model::update::Channel;
 use block2::{DynBlock, RcBlock};
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol};
 use objc2::{AnyThread, define_class, msg_send};
 use objc2_foundation::{NSBundle, NSString};
 use std::cell::RefCell;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Agent Displays an agent uses now, kept current by the Shell on every
 /// change of the model, for Sparkle's callbacks.
 static AGENTS_USING: AtomicUsize = AtomicUsize::new(0);
+
+/// The update channel, read from its file on first use. The control
+/// socket's diagnostics read it off the main thread.
+static CHANNEL: Mutex<Option<Channel>> = Mutex::new(None);
 
 /// Installs a script's made-up update ran instead of restarting.
 static DEBUG_INSTALLS: AtomicUsize = AtomicUsize::new(0);
@@ -49,10 +56,11 @@ define_class!(
     unsafe impl NSObjectProtocol for Delegate {}
 
     impl Delegate {
-        /// A test feed in place of the release's, for scripts only.
+        /// The user's channel's feed, or a script's test feed. Sparkle
+        /// asks before every check, so a new channel holds from the next.
         #[unsafe(method_id(feedURLStringForUpdater:))]
         fn feed(&self, _updater: &AnyObject) -> Option<Retained<NSString>> {
-            test_feed().map(|feed| NSString::from_str(&feed))
+            Some(NSString::from_str(&feed()))
         }
 
         /// Sparkle downloaded an update and would install it when the app
@@ -138,6 +146,66 @@ fn test_feed() -> Option<String> {
         .filter(|f| !f.is_empty())
 }
 
+/// The feed Sparkle reads: a script's test feed first, then the channel's.
+pub fn feed() -> String {
+    test_feed().unwrap_or_else(|| channel().feed_url(agent_screen_model::update::REPO))
+}
+
+/// The update channel the user picked in Settings, Stable without one.
+pub fn channel() -> Channel {
+    let mut cached = CHANNEL.lock().unwrap_or_else(|e| e.into_inner());
+    *cached.get_or_insert_with(load_channel)
+}
+
+/// Settings' Stable or Nightly: kept in `update-channel-<instance>.json`,
+/// and read by Sparkle's next check. Switching to Nightly checks at once,
+/// so the latest nightly downloads without waiting hours. A downloaded
+/// update stays: it is newer than the running app either way. False when
+/// `channel` was already the one.
+pub fn set_channel(channel: Channel) -> bool {
+    {
+        let mut cached = CHANNEL.lock().unwrap_or_else(|e| e.into_inner());
+        if *cached.get_or_insert_with(load_channel) == channel {
+            return false;
+        }
+        *cached = Some(channel);
+    }
+    save_channel(channel);
+    log::info!("update: channel is {}, feed {}", channel.as_str(), feed());
+    if channel == Channel::Nightly {
+        check_in_background();
+    }
+    true
+}
+
+/// `update-channel-<instance>.json` in the state folder, as the park side
+/// and Autonomy Mode keep theirs: the e2e instance never writes the
+/// user's. It holds `{"channel": "stable"}` or `{"channel": "nightly"}`;
+/// a value this version doesn't know reads as Stable.
+fn channel_path() -> std::path::PathBuf {
+    let instance = agent_screen_mcp::endpoint::instance().unwrap_or_else(|| "default".into());
+    agent_screen_mcp::endpoint::state_dir().join(format!("update-channel-{instance}.json"))
+}
+
+fn load_channel() -> Channel {
+    std::fs::read_to_string(channel_path())
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|v| v.get("channel")?.as_str().and_then(Channel::parse))
+        .unwrap_or_default()
+}
+
+fn save_channel(channel: Channel) {
+    let path = channel_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let text = serde_json::json!({ "channel": channel.as_str() }).to_string();
+    if let Err(error) = std::fs::write(&path, text) {
+        log::warn!("update: {}: {error}", path.display());
+    }
+}
+
 /// Start Sparkle, when this build carries it. Only the user's own Agent
 /// Screen updates itself; a test or development instance doesn't, unless
 /// a script gives it a test feed.
@@ -174,7 +242,11 @@ pub fn start() {
     let Some(controller) = controller else {
         return;
     };
-    log::info!("update: Sparkle started");
+    log::info!(
+        "update: Sparkle started, channel {}, feed {}",
+        channel().as_str(),
+        feed()
+    );
     // Every few hours while the app runs, and once now: a Mac that sleeps
     // through the scheduled check still hears of a release at launch.
     let updater: Retained<AnyObject> = unsafe { msg_send![&*controller, updater] };

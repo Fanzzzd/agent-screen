@@ -55,12 +55,22 @@ impl BuildIdentity {
     }
 }
 
+/// The version this build calls itself: a Nightly build's, which
+/// release.sh passes as AGENTSCREEN_VERSION at build time and stamps into
+/// the bundle (ADR 0012), else the crate's `package_version`.
+pub fn release_version(package_version: &str) -> String {
+    match env!("AGENTSCREEN_STAMPED_VERSION") {
+        "" => package_version.to_string(),
+        stamped => stamped.to_string(),
+    }
+}
+
 pub fn build_identity(package_version: &str) -> BuildIdentity {
     fn known(s: &str) -> Option<String> {
         (s != "unknown").then(|| s.to_string())
     }
     BuildIdentity {
-        package_version: package_version.into(),
+        package_version: release_version(package_version),
         git_revision: known(env!("AGENTSCREEN_REVISION")),
         dirty: match env!("AGENTSCREEN_DIRTY") {
             "true" => Some(true),
@@ -138,6 +148,9 @@ pub struct AppReport {
     /// English (`agent_screen_model::uc::diagnostics_lines`). Empty from an
     /// app built before it said.
     pub displays: Vec<String>,
+    /// The update channel the app reads ("stable" or "nightly"). None from
+    /// an app built before it said.
+    pub update_channel: Option<String>,
 }
 
 /// One display's end as the app reports it: its id, the reason's tag and
@@ -180,6 +193,15 @@ fn display_lines(result: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The app's `updateChannel`, only a name it writes.
+fn update_channel(result: &Value) -> Option<String> {
+    result
+        .get("updateChannel")
+        .and_then(Value::as_str)
+        .and_then(agent_screen_model::update::Channel::parse)
+        .map(|c| c.as_str().to_string())
 }
 
 /// The app's `endedDisplays`, dropping any entry it wouldn't write.
@@ -235,23 +257,26 @@ async fn collect_with(
     })
     .await
     {
-        Ok(Ok((identity, ended_displays, displays))) => AppReport {
+        Ok(Ok((identity, ended_displays, displays, update_channel))) => AppReport {
             status: AppStatus::Available,
             identity: Some(identity),
             ended_displays,
             displays,
+            update_channel,
         },
         Ok(Err(status)) => AppReport {
             status,
             identity: None,
             ended_displays: Vec::new(),
             displays: Vec::new(),
+            update_channel: None,
         },
         Err(_) => AppReport {
             status: AppStatus::Timeout,
             identity: None,
             ended_displays: Vec::new(),
             displays: Vec::new(),
+            update_channel: None,
         },
     };
     let local = process_identity(package_version);
@@ -352,7 +377,15 @@ fn identity_summary(build: &BuildIdentity) -> String {
 async fn request(
     reader: Reader,
     mut writer: Writer,
-) -> Result<(ProcessIdentity, Vec<EndedDisplay>, Vec<String>), AppStatus> {
+) -> Result<
+    (
+        ProcessIdentity,
+        Vec<EndedDisplay>,
+        Vec<String>,
+        Option<String>,
+    ),
+    AppStatus,
+> {
     writer
         .write_all(b"{\"id\":1,\"method\":\"getDiagnostics\",\"params\":{}}\n")
         .await
@@ -405,6 +438,7 @@ async fn request(
         },
         ended_displays(result),
         display_lines(result),
+        update_channel(result),
     ))
 }
 
@@ -554,6 +588,29 @@ mod tests {
         assert_eq!(ends.iter().map(|e| e.display).collect::<Vec<_>>(), [7, 8]);
         assert_eq!(ends[0].reason, "disconnected");
         assert!(ended_displays(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn update_channel_keeps_only_known_names() {
+        let channel = |v: Value| update_channel(&json!({ "updateChannel": v }));
+        assert_eq!(channel(json!("nightly")).as_deref(), Some("nightly"));
+        assert_eq!(channel(json!("stable")).as_deref(), Some("stable"));
+        assert_eq!(channel(json!("/Users/x/PRIVATE")), None);
+        assert_eq!(channel(json!(3)), None);
+        assert_eq!(update_channel(&json!({})), None);
+    }
+
+    #[test]
+    fn a_build_without_a_stamp_names_the_crate_version() {
+        if env!("AGENTSCREEN_STAMPED_VERSION").is_empty() {
+            assert_eq!(release_version("0.1.49"), "0.1.49");
+            assert_eq!(build_identity("0.1.49").package_version, "0.1.49");
+        } else {
+            assert_eq!(
+                release_version("0.1.49"),
+                env!("AGENTSCREEN_STAMPED_VERSION")
+            );
+        }
     }
 
     fn ends<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(

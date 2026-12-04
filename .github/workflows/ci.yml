@@ -64,6 +64,10 @@ jobs:
       - name: Does the release decision hold?
         run: .github/scripts/test-release-decision.sh
 
+      # nightly.yml's version and feed (ADR 0012).
+      - name: Do the nightly version and feed hold?
+        run: .github/scripts/test-nightly.sh
+
       # A reminder, not a gate: tests and refactors need no changeset.
       - name: Does the app change come with a changeset?
         if: github.event_name == 'push'

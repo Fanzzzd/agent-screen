@@ -9,13 +9,23 @@
 # the key (notary-api-check.py) and also checks the Developer ID
 # certificate's password and expiry and the two deploy keys.
 #
-# Env: the secrets named below, as release.yml passes them.
+# Env: the secrets named below, as release.yml passes them. NO_TAP=1, as
+# nightly.yml sets it on macOS, leaves out the tap's deploy key: a Nightly
+# build never pushes to the tap.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
+tap=TAP_DEPLOY_KEY
+if [[ "${NO_TAP:-}" == 1 ]]; then
+  if [[ "$(uname)" != Darwin ]]; then
+    echo "::error::NO_TAP is for the macOS check only; the Linux check reaches the tap" >&2
+    exit 1
+  fi
+  tap=
+fi
 missing=()
 for name in DEVELOPER_ID_P12_BASE64 DEVELOPER_ID_P12_PASSWORD APP_STORE_CONNECT_KEY_P8 \
-  APP_STORE_CONNECT_KEY_ID APP_STORE_CONNECT_ISSUER_ID SPARKLE_ED_PRIVATE_KEY TAP_DEPLOY_KEY \
+  APP_STORE_CONNECT_KEY_ID APP_STORE_CONNECT_ISSUER_ID SPARKLE_ED_PRIVATE_KEY $tap \
   ${EXTRA_SECRETS:-}; do
   [[ -n "${!name:-}" ]] || missing+=("$name")
 done

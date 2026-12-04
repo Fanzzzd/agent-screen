@@ -1,0 +1,262 @@
+# Builds main every night and publishes it as the rolling `nightly`
+# pre-release, which Agent Screen reads on its Nightly update channel
+# (ADR 0012). A Nightly build is signed, notarized and EdDSA-signed as a
+# release is, with the same bundle id, so it updates in place and keeps
+# its privacy grants.
+#
+# It never changes main, the changelog, the changesets or knope's
+# versions, never touches /releases/latest, and never pushes to the
+# Homebrew tap. The `nightly` release keeps one DMG and its appcast.xml.
+#
+# Run it from the Actions tab, on main, to cut a nightly at once; "force"
+# builds even if main hasn't changed since the last one.
+#
+# Secrets: those of release.yml, in the same `release` environment,
+# except TAP_DEPLOY_KEY.
+name: Nightly
+
+on:
+  schedule:
+    # 20:00 UTC, 04:00 in China.
+    - cron: "0 20 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even if main hasn't changed since the last nightly"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  decide:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+      sha: ${{ steps.decide.outputs.sha }}
+      version: ${{ steps.decide.outputs.version }}
+      sparkle_version: ${{ steps.decide.outputs.sparkle_version }}
+      released: ${{ steps.decide.outputs.released }}
+      next: ${{ steps.decide.outputs.next }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Does main need a new nightly?
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          FORCE: ${{ inputs.force }}
+          REF: ${{ github.ref }}
+          RUN: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          # The release environment's secrets are for main only.
+          if [[ "$REF" != refs/heads/main ]]; then
+            echo "::error::Nightly builds main only, not $REF."
+            exit 1
+          fi
+          sha="$(git rev-parse HEAD)"
+          # The commit the last nightly was built from: the tag points at it.
+          last="$(gh api "repos/$GITHUB_REPOSITORY/commits/nightly" --jq .sha 2> /dev/null || true)"
+          build=true
+          if [[ "$last" == "$sha" && ( "$EVENT" == schedule || "$FORCE" != true ) ]]; then
+            echo "main is still at $sha, the last nightly's commit."
+            build=false
+          fi
+          released="$(awk -F'"' '/^version/ { print $2; exit }' apps/macos/Cargo.toml)"
+          day="$(date -u +%Y%m%d)"
+          version="$(.github/scripts/nightly-version.sh "$released" "$day" "$RUN")"
+          sparkle_version="$(.github/scripts/nightly-version.sh --sparkle "$released" "$day" "$RUN")"
+          next="${version%%-*}"
+          {
+            echo "build=$build"
+            echo "sha=$sha"
+            echo "version=$version"
+            echo "sparkle_version=$sparkle_version"
+            echo "released=$released"
+            echo "next=$next"
+          } >> "$GITHUB_OUTPUT"
+          echo "Nightly $version from $sha (build: $build)"
+
+  build:
+    needs: decide
+    if: needs.decide.outputs.build == 'true'
+    runs-on: macos-26
+    environment: release
+    # One nightly at a time; a release builds under its own group.
+    concurrency: nightly
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ needs.decide.outputs.sha }}
+
+      - name: Check the release credentials
+        env:
+          NO_TAP: "1"
+          DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          APP_STORE_CONNECT_KEY_P8: ${{ secrets.APP_STORE_CONNECT_KEY_P8 }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: .github/scripts/check-release-credentials.sh
+
+      - name: Import the Developer ID certificate
+        env:
+          P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password="$(uuidgen)"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          echo "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+          security import "$RUNNER_TEMP/developer-id.p12" -P "$P12_PASSWORD" -f pkcs12 -k "$keychain" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/developer-id.p12"
+          security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain" > /dev/null
+          existing=()
+          while IFS= read -r line; do existing+=("$(echo "$line" | xargs)"); done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$keychain" "${existing[@]}"
+          security find-identity -v -p codesigning "$keychain" | grep -F "Developer ID Application"
+
+      # As in release.yml, so CI's cache fits.
+      - name: Build for LSMinimumSystemVersion
+        run: echo "MACOSX_DEPLOYMENT_TARGET=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' apps/macos/resources/Info.plist)" >> "$GITHUB_ENV"
+      - run: rustup show active-toolchain
+      - name: Keep only the pinned toolchain
+        run: |
+          pinned="$(rustup show active-toolchain | cut -d' ' -f1)"
+          rustup toolchain list --quiet | while read -r toolchain; do
+            [[ "$toolchain" == "$pinned" ]] || rustup toolchain uninstall "$toolchain"
+          done
+      # CI on main saves this cache; a nightly only reads it.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust
+          save-if: false
+      - name: Check
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+
+      # The order installed apps see, from Sparkle itself: the release
+      # before, this nightly, the release it leads to.
+      - name: Does Sparkle rank the nightly between the releases?
+        env:
+          RELEASED: ${{ needs.decide.outputs.released }}
+          SPARKLE_VERSION: ${{ needs.decide.outputs.sparkle_version }}
+          NEXT: ${{ needs.decide.outputs.next }}
+        run: apps/macos/scripts/check-sparkle-order.sh "$RELEASED" "$SPARKLE_VERSION" "$NEXT"
+
+      # Best effort: without it the feed offers the nightly alone, and a
+      # Nightly user reaches the next release with the nightly after it.
+      - name: Fetch the latest release's appcast.xml
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/stable-appcast.xml" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/appcast.xml" ||
+            { echo "::warning::No appcast.xml from the latest release"; rm -f "$RUNNER_TEMP/stable-appcast.xml"; }
+
+      - name: Build and notarize the DMG
+        env:
+          AGENTSCREEN_CHANNEL: nightly
+          AGENTSCREEN_VERSION: ${{ needs.decide.outputs.version }}
+          AGENTSCREEN_RELEASE_TAG: nightly
+          KEY_P8: ${{ secrets.APP_STORE_CONNECT_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          SPARKLE_ED_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          export NOTARY_KEY="$RUNNER_TEMP/notary.p8"
+          printf '%s\n' "$KEY_P8" > "$NOTARY_KEY"
+          trap 'rm -f "$NOTARY_KEY"' EXIT
+          if [[ -s "$RUNNER_TEMP/stable-appcast.xml" ]]; then
+            export AGENTSCREEN_STABLE_APPCAST="$RUNNER_TEMP/stable-appcast.xml"
+          fi
+          apps/macos/scripts/release.sh
+          test -s "target/AgentScreen-$AGENTSCREEN_VERSION.dmg"
+          # Nightly installs find updates through it.
+          test -s target/appcast.xml
+          cat target/appcast.xml
+
+      - name: Keep the DMG and appcast
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly
+          path: |
+            target/AgentScreen-*.dmg
+            target/appcast.xml
+          if-no-files-found: error
+
+      - name: Remove the signing keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2> /dev/null || true
+
+  publish:
+    needs: [decide, build]
+    runs-on: ubuntu-latest
+    environment: release
+    concurrency: nightly-publish
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          # History and tags, for the log since the last release.
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nightly
+          path: target
+
+      - name: Publish the nightly pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.decide.outputs.sha }}
+          VERSION: ${{ needs.decide.outputs.version }}
+          RELEASED: ${{ needs.decide.outputs.released }}
+        run: |
+          set -euo pipefail
+          dmg="AgentScreen-$VERSION.dmg"
+          test -s "target/$dmg"
+          test -s target/appcast.xml
+          # The tag follows the commit this nightly was built from.
+          git tag -f nightly "$SHA"
+          git push -f origin refs/tags/nightly
+
+          {
+            echo "A build of \`main\` at $SHA, for the Nightly update channel. It is not a release and may break."
+            echo
+            echo "Turn it on in Agent Screen: Settings, Updates, Nightly. Installed nightlies update by themselves, and move to the next release when it ships."
+            echo
+            if git rev-parse -q --verify "refs/tags/v$RELEASED^{commit}" > /dev/null; then
+              echo "Changes since v$RELEASED:"
+              echo
+              git log --no-merges -n 60 --format='- %s (%h)' "v$RELEASED..$SHA"
+            fi
+          } > "$RUNNER_TEMP/notes.md"
+
+          title="Agent Screen Nightly ($VERSION)"
+          if gh release view nightly > /dev/null 2>&1; then
+            gh release edit nightly --prerelease --latest=false --title "$title" --notes-file "$RUNNER_TEMP/notes.md"
+          else
+            gh release create nightly --verify-tag --prerelease --latest=false --title "$title" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+          # The DMG first: the feed must never name a file not there yet.
+          gh release upload nightly "target/$dmg" --clobber
+          gh release upload nightly target/appcast.xml --clobber
+          # Only the latest DMG stays.
+          gh release view nightly --json assets --jq '.assets[].name' |
+            { grep -E '^AgentScreen-.*-nightly\..*\.dmg$' || true; } |
+            { grep -vxF "$dmg" || true; } |
+            while IFS= read -r old; do
+              gh release delete-asset nightly "$old" --yes
+            done
+          gh release view nightly --json isPrerelease,assets --jq '{isPrerelease, assets: [.assets[].name]}'

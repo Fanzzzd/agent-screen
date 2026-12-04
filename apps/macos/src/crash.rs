@@ -63,7 +63,7 @@ pub fn write_panic(info: &std::panic::PanicHookInfo<'_>, backtrace: &str) {
         }
     }
     let record = Record::panic(
-        env!("CARGO_PKG_VERSION"),
+        &agent_screen_mcp::diagnostics::release_version(env!("CARGO_PKG_VERSION")),
         now_ms(),
         std::process::id(),
         &message,
@@ -213,7 +213,7 @@ pub fn at_launch() {
         &marker_path(),
         &Marker {
             pid: own,
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: agent_screen_mcp::diagnostics::release_version(env!("CARGO_PKG_VERSION")),
             started_ms: now_ms(),
             boot: boot.clone(),
             start_us: agent_screen_mcp::process::identity(i64::from(own)).map_or(0, |i| i.start_us),
@@ -276,6 +276,7 @@ pub fn filing(record: &Record, aerospace: bool) -> agent_screen_model::report::F
             "running_app": agent_screen_mcp::diagnostics::app_identity(env!("CARGO_PKG_VERSION")),
             "crashed_version": record.version,
             "crash_kind": format!("{:?}", record.kind),
+            "update_channel": crate::mac::update::channel().as_str(),
         }),
         log: Vec::new(),
     };

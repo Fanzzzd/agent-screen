@@ -602,6 +602,8 @@ async fn serve<R, W>(
             // Why the last displays ended, from memory the main thread
             // doesn't hold (#326).
             reply["result"]["endedDisplays"] = crate::lifecycle::recent_ends();
+            // The feed this app updates from (ADR 0012), for reports.
+            reply["result"]["updateChannel"] = json!(crate::mac::update::channel().as_str());
             reply["result"]["autonomy"] = crate::autonomy::diagnostics();
             // The displays' classes and Universal Control's stored link,
             // in English, with no UUID and no name.

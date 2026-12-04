@@ -28,6 +28,14 @@ fn main() {
     let repository = git(&root, &["rev-parse", "--show-toplevel"])
         .and_then(|p| PathBuf::from(p).canonicalize().ok())
         == root.canonicalize().ok();
+    // A Nightly build's version, which release.sh stamps into the bundle
+    // too (ADR 0012): diagnostics, crash reports and Settings name it in
+    // place of the crate's. Empty for every other build.
+    println!("cargo:rerun-if-env-changed=AGENTSCREEN_VERSION");
+    println!(
+        "cargo:rustc-env=AGENTSCREEN_STAMPED_VERSION={}",
+        std::env::var("AGENTSCREEN_VERSION").unwrap_or_default()
+    );
     if !repository {
         for (key, value) in [
             ("REVISION", "unknown".to_string()),
