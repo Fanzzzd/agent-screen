@@ -14,6 +14,7 @@ use super::resumed_card::{self, ResumedCard};
 use super::setup::{self, Setup};
 use super::spaces_card::{self, SpacesCard};
 use super::stream::Streams;
+use super::update_card::{self, UpdateCard};
 use super::viewer::{self, Sheet, Viewer, WindowMenu};
 use super::window_picker::{self, WindowPicker};
 use crate::core::Core;
@@ -354,6 +355,10 @@ pub struct Shell {
     crash: Option<agent_screen_model::crash::Record>,
     crash_card_shown: bool,
     crash_preview: bool,
+    /// The Update card (ADR 0012), what it shows, and whether it shows.
+    update_card: Option<(WindowHandle<UpdateCard>, Retained<NSWindow>)>,
+    update_notice: agent_screen_model::update::Notice,
+    update_card_shown: bool,
     /// Bug reports: the user's setting and consent, what waits for it and
     /// what was opened.
     pub reports: Reports,
@@ -780,6 +785,18 @@ fn open_panels(
     // Never takes the keyboard: its buttons leave the user's app in front.
     native::style_panel(&resumed_ns, native::LEVEL_POP_UP_MENU);
     native::set_keyable(&resumed_ns, false);
+    let update_card = {
+        let weak = weak.clone();
+        cx.open_window(panel_options(), move |_, cx| {
+            cx.new(|_| UpdateCard::new(weak))
+        })?
+    };
+    let update_ns = update_card
+        .update(cx, |_, window, _| native::ns_window(window))?
+        .expect("Update card window");
+    // Never takes the keyboard: its buttons leave the user's app in front.
+    native::style_panel(&update_ns, native::LEVEL_POP_UP_MENU);
+    native::set_keyable(&update_ns, false);
     let spaces = {
         let weak = weak.clone();
         cx.open_window(panel_options(), move |_, cx| {
@@ -854,6 +871,7 @@ fn open_panels(
         shell.spaces_card = Some((spaces, spaces_ns));
         shell.resumed_card = Some((resumed, resumed_ns));
         shell.crash_card = Some((crash, crash_ns));
+        shell.update_card = Some((update_card, update_ns));
         shell.picker = Some((picker, picker_ns));
         shell.bar = Some((bar, bar_ns));
         shell.check_aerospace(cx);
@@ -1161,6 +1179,9 @@ impl Shell {
             crash: crate::crash::pending(),
             crash_card_shown: false,
             crash_preview: false,
+            update_card: None,
+            update_notice: agent_screen_model::update::Notice::new(update::load_told()),
+            update_card_shown: false,
             reports: crate::reports::load(),
             report_previews: HashSet::new(),
             waiting: None,
@@ -1312,7 +1333,7 @@ impl Shell {
             Native::LauncherTyped => self.launcher_typed(cx),
             Native::Activated { pid, previous } => self.activated(pid, previous, cx),
             Native::UserClicked { x, y } => self.user_clicked((x, y), cx).detach(),
-            Native::UpdateReady => self.watch_updates(cx),
+            Native::UpdateReady => self.update_ready(cx),
             Native::MenuBarClick { display, x } => self.menu_bar(display, x, cx),
             // A press in the Viewer: it takes the keyboard, as a click there
             // does.
@@ -1372,11 +1393,12 @@ impl Shell {
             self.colorsync = helper;
             self.push_setup(cx);
         }
-        let core = self.core.read(cx);
         // Sparkle's Install and Relaunch asks this count on the main thread,
         // whenever the user clicks it: keep it current, not only while an
         // update waits (ADR 0012).
-        update::set_open_displays(core.displays.list.len());
+        let uses = self.display_uses(cx);
+        update::set_agents_using(agent_screen_model::update::agents_using(&uses));
+        let core = self.core.read(cx);
         // Take Back, closing a display and its grace running out change the
         // model outside a control request: the ledger follows them too.
         crate::control::server::keep_ledger(&core.displays);
@@ -1596,6 +1618,7 @@ impl Shell {
         self.sync_resumed_card(cx);
         self.sync_report_card(cx);
         self.sync_crash_card(cx);
+        self.sync_update_card(cx);
         self.sync_spaces_card(cx);
     }
 
@@ -1801,6 +1824,7 @@ impl Shell {
             && !self.resumed_card_shown
             && self.report_shown.is_none()
             && !self.crash_card_shown
+            && !self.update_card_shown
             && !self.peek_shown;
         if want == self.spaces_card_shown {
             return;
@@ -1849,6 +1873,7 @@ impl Shell {
             && self.card_shown.is_none()
             && !self.resumed_card_shown
             && self.report_shown.is_none()
+            && !self.update_card_shown
             && !self.peek_shown;
         if want == self.crash_card_shown {
             return;
@@ -3735,6 +3760,11 @@ impl Shell {
         self.icon.tint()
     }
 
+    /// The update the icon's tooltip names, for `debugIcon`.
+    pub fn icon_update(&self) -> Option<String> {
+        self.icon.update()
+    }
+
     /// Whether Settings shows YOLO's confirmation, for `debugAutonomy`.
     pub fn yolo_confirming(&self) -> bool {
         self.yolo_confirm
@@ -5259,6 +5289,13 @@ impl Shell {
                 let front = self.notices.front().map_or(id, |n| n.display);
                 self.dismiss_resumed(front, cx)
             }
+            // The Update card for a made-up update that never restarts
+            // the app, and its buttons as a click presses them.
+            "update-card" => self.preview_update("0.2.0".into(), cx),
+            "update-card-restart" => self.update_restart(cx),
+            "update-card-later" => self.update_later(cx),
+            // Restart to Update in the menu, as a click picks it.
+            "update-menu-restart" => self.install_update(cx),
             "spaces-card" => self.preview_spaces_card(cx),
             // The crash card, with a sample crash, or its buttons as a click
             // presses them for the crash it shows. Report… puts the crash on
@@ -6730,46 +6767,174 @@ impl Shell {
 
     // MARK: Permissions
 
-    /// The official bug report: with the user's consent, put this app's
-    /// read-only diagnostics on the clipboard and open the issue form. It
-    /// reads only build and connection metadata, starts nothing and uploads
-    /// nothing; the user pastes and submits it.
-    /// Restart to Update: with Agent Displays open, the user confirms
-    /// first, as the restart ends them.
+    // MARK: Updates
+
+    /// Each Agent Display and Phone Display, as the update's install gate
+    /// sees it (ADR 0012). Spares aren't in the list: they block nothing.
+    fn display_uses(&self, cx: &App) -> Vec<agent_screen_model::update::DisplayUse> {
+        let viewing = self.viewer_open.then_some(self.viewer_display).flatten();
+        let viewing_phone = self
+            .viewer_open
+            .then_some(self.viewer_phone.as_ref())
+            .flatten();
+        let core = self.core.read(cx);
+        let displays = core
+            .displays
+            .list
+            .iter()
+            .map(|d| agent_screen_model::update::DisplayUse {
+                agent: d.is_live(),
+                user_made: d.owner.is_none() && !d.is_ended(),
+                viewed: viewing == Some(d.id),
+                review: d.is_ended(),
+            });
+        let phones =
+            core.phones
+                .devices
+                .iter()
+                .map(|(id, p)| agent_screen_model::update::DisplayUse {
+                    agent: p.is_live(),
+                    viewed: viewing_phone == Some(id),
+                    ..Default::default()
+                });
+        displays.chain(phones).collect()
+    }
+
+    /// Sparkle downloaded an update: the Update card tells the user, once
+    /// per version, and the watch installs it once no display is in use.
+    fn update_ready(&mut self, cx: &mut Context<Self>) {
+        if let Some(version) = update::pending()
+            && self.update_notice.ready(&version)
+        {
+            update::save_told(&version);
+        }
+        self.sync_card(cx);
+        self.watch_updates(cx);
+    }
+
+    /// Restart to Update in the menu, or Install and Relaunch in Sparkle's
+    /// window: installs at once, or, while agents use displays, the Update
+    /// card says what restarting ends and asks again.
     fn install_update(&mut self, cx: &mut Context<Self>) {
         let Some(version) = update::pending() else {
             return;
         };
-        let open = self.core.read(cx).displays.list.len();
-        if open > 0
-            && !native::confirm(
-                &tf!(
-                    "Update to Agent Screen {version}?",
-                    "更新到 Agent Screen {version}？"
-                ),
-                &if open == 1 {
-                    t(
-                        "Agent Screen restarts to update, which ends the Agent Display open now and the agent's work on it. Otherwise the update installs by itself once no Agent Display is open, or when you quit.",
-                        "更新需要重启 Agent Screen，当前打开的 Agent 显示器将结束，agent 在其上的工作也会中断。暂不更新的话，更新会在没有 Agent 显示器打开时或你退出时自动安装。",
-                    )
-                    .to_string()
-                } else {
-                    tf!(
-                        "Agent Screen restarts to update, which ends the {open} Agent Displays open now and the agents' work on them. Otherwise the update installs by itself once no Agent Display is open, or when you quit.",
-                        "更新需要重启 Agent Screen，当前打开的 {open} 块 Agent 显示器将结束，agent 在其上的工作也会中断。暂不更新的话，更新会在没有 Agent 显示器打开时或你退出时自动安装。"
-                    )
-                },
-                t("Restart and Update", "重启并更新"),
-            )
-        {
+        let agents = agent_screen_model::update::agents_using(&self.display_uses(cx));
+        if self.update_notice.restart_from_menu(&version, agents) {
+            update::install();
+        } else {
+            // Later on the warning leaves the install to the watch.
             self.watch_updates(cx);
-            return;
         }
-        update::install();
+        self.sync_card(cx);
     }
 
-    /// A downloaded update installs once no Agent Display has been open for
-    /// a while: the restart ends none, and agents' MCP servers reconnect.
+    /// Restart to Update, or Restart Anyway, on the Update card.
+    pub fn update_restart(&mut self, cx: &mut Context<Self>) {
+        let agents = agent_screen_model::update::agents_using(&self.display_uses(cx));
+        if self.update_notice.restart(agents) {
+            log::info!("update: the user chose Restart to Update on the card");
+            update::install();
+        }
+        self.sync_card(cx);
+    }
+
+    /// Later on the Update card: the menu keeps offering the update.
+    pub fn update_later(&mut self, cx: &mut Context<Self>) {
+        self.update_notice.dismiss();
+        self.sync_card(cx);
+    }
+
+    /// Show the Update card while an update waits and the user hasn't put
+    /// it off, and no other card or Peek shows; or hide it.
+    fn sync_update_card(&mut self, cx: &mut Context<Self>) {
+        let Some((card, window)) = self.update_card.clone() else {
+            return;
+        };
+        let pending = update::pending();
+        if pending.is_none() {
+            self.update_notice.clear();
+        }
+        // The icon's tooltip names the update until it installs.
+        self.icon.set_update(pending);
+        let agents = agent_screen_model::update::agents_using(&self.display_uses(cx));
+        let free = self.card_shown.is_none()
+            && !self.resumed_card_shown
+            && self.report_shown.is_none()
+            && !self.crash_card_shown
+            && !self.peek_shown;
+        let shown = self
+            .update_notice
+            .showing()
+            .filter(|_| free)
+            .map(|version| update_card::Shown {
+                version: version.to_string(),
+                warn: (self.update_notice.warned() && agents > 0).then_some(agents),
+            });
+        let want = shown.is_some();
+        let _ = card.update(cx, |card, _, cx| {
+            if card.shown != shown {
+                card.shown = shown;
+                cx.notify();
+            }
+        });
+        if want == self.update_card_shown {
+            return;
+        }
+        self.update_card_shown = want;
+        if !want {
+            native::order_out(&window);
+            return;
+        }
+        let Some((screen, _)) = self.host_screen() else {
+            log::debug!("update card: no screen to show it on");
+            self.update_card_shown = false;
+            return;
+        };
+        let (w, h) = (
+            f64::from(help_card::WIDTH),
+            f64::from(update_card::height()),
+        );
+        let anchor = self.anchor();
+        let (mid, top) = (
+            anchor.origin.x + anchor.size.width / 2.0,
+            anchor.origin.y - 6.0,
+        );
+        let x = (mid - w / 2.0)
+            .min(screen.origin.x + screen.size.width - w - 8.0)
+            .max(screen.origin.x + 8.0);
+        let frame = rect(x.round(), (top - h).round(), w, h);
+        native::later(move || {
+            native::set_alpha(&window, 0.0);
+            native::set_frame(&window, offset(frame, 10.0));
+            native::order_front(&window);
+            native::animate(&window, frame, 1.0, 0.24);
+        });
+    }
+
+    /// The Update card and its update for `debugCard` and
+    /// `debugUpdateState`.
+    pub fn debug_update(&self) -> serde_json::Value {
+        serde_json::json!({
+            "shown": self.update_card_shown,
+            "showing": self.update_notice.showing(),
+            "told": self.update_notice.told(),
+            "warned": self.update_notice.warned(),
+        })
+    }
+
+    /// A preview of the Update card for `debugShow`: a made-up update of
+    /// `version` that never restarts the app.
+    pub fn preview_update(&mut self, version: String, cx: &mut Context<Self>) {
+        update::debug_ready(version.clone());
+        self.update_notice.show(&version);
+        self.sync_card(cx);
+    }
+
+    /// A downloaded update installs once no display has been in use for
+    /// two checks in a row: the restart ends nothing anyone uses, and
+    /// agents' MCP servers reconnect. A Review Display holds it, so no
+    /// window closes or lands on the user's screen unasked.
     fn watch_updates(&mut self, cx: &mut Context<Self>) {
         if self.watching_updates {
             return;
@@ -6785,21 +6950,29 @@ impl Shell {
                 .unwrap_or(30),
         );
         cx.spawn(async move |this, cx| {
-            let mut idle = 0;
+            let mut gate = agent_screen_model::update::Gate::default();
             loop {
                 cx.background_executor().timer(every).await;
-                let Ok(open) = this.update(cx, |shell, cx| shell.core.read(cx).displays.list.len())
-                else {
+                // A display being made counts: it is someone's in a moment.
+                let Ok(in_use) = this.update(cx, |shell, cx| {
+                    agent_screen_model::update::in_use(&shell.display_uses(cx)) + shell.creating
+                }) else {
                     return;
                 };
                 if update::pending().is_none() {
-                    let _ = this.update(cx, |shell, _| shell.watching_updates = false);
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.watching_updates = false;
+                        shell.sync_card(cx);
+                    });
                     return;
                 }
-                idle = if open == 0 { idle + 1 } else { 0 };
-                // Twice in a row, so a display that is being made isn't cut off.
-                if idle >= 2 {
+                if gate.check(in_use) {
+                    log::info!("update: no display is in use, so it installs");
                     update::install();
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.watching_updates = false;
+                        shell.sync_card(cx);
+                    });
                     return;
                 }
             }
@@ -6807,6 +6980,10 @@ impl Shell {
         .detach();
     }
 
+    /// The official bug report: with the user's consent, put this app's
+    /// read-only diagnostics on the clipboard and open the issue form. It
+    /// reads only build and connection metadata, starts nothing and uploads
+    /// nothing; the user pastes and submits it.
     fn report_problem(&mut self, cx: &mut Context<Self>) {
         let go = native::confirm(
             t("Report a Problem", "报告问题"),

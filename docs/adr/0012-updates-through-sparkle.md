@@ -11,13 +11,14 @@ Release builds embed Sparkle 2, the update framework most Mac apps outside the A
 
 ## When it installs
 
-Installing replaces the app and restarts it. A restart ends every Agent Display and the agents' work on them (ADR 0004), so an update never installs in the middle of that work.
+Installing replaces the app and restarts it. A restart ends every Agent Display and the agents' work on them (ADR 0004), so an update never installs in the middle of that work without the user's click.
 
-- Sparkle checks once a day and downloads in the background (`SUAutomaticallyUpdate`), showing nothing.
-- Agent Screen takes the install from Sparkle. It runs it once no Agent Display has been open for two checks 30 s apart. Agents' MCP servers reconnect after the restart; since ADR 0021 their pipes reconnect and the new app serves their tools.
-- Meanwhile the status menu offers **Restart to Update to x.y.z…**. With Agent Displays open, it says how many the restart ends and asks first.
+- Sparkle checks at launch and every 4 hours (`agent_screen_model::update::CHECK_EVERY_SECS`), and downloads in the background (`SUAutomaticallyUpdate`). The daily check let a Mac run an old version for a day or more after a fix shipped; a Mac that slept through the scheduled check now hears of it at its next launch. Sparkle allows no interval under an hour, and six checks a day are one small file from GitHub each.
+- Agent Screen takes the install from Sparkle. The Update card drops from the menu bar icon, in the Help Card's family, once per version (kept in `update-<instance>.json`): "Agent Screen x.y.z is ready.", with **Restart to Update** and **Later**. It waits while the Help Card, the Resumed card, the Bug Report Card or Peek shows. Until the update installs, the status menu offers **Restart to Update to x.y.z…** and the icon's tooltip names the version.
+- Restart to Update, on the card or in the menu, installs at once when no agent uses a display. While agents do, the card says in one line how many displays restarting ends, and **Restart Anyway** installs.
+- The update installs by itself once no display has been in use for two checks 30 s apart. A display is in use while an Agent Session uses it (a Takeover too, and a Phone Display), while the user made it from Peek and hasn't closed it, while the Viewer shows it, and while it waits for review: restarting would close a Review Display's windows or hand them back onto the user's screen mid-work, and an app's save prompt could take their focus. A spare holds nothing. A Review Display left open no longer keeps an old version running unnoticed: the Update card, the menu item and the icon's tooltip ask the user to restart, and Restart to Update is their click. Agents' MCP servers reconnect after the restart; since ADR 0021 their pipes reconnect and the new app serves their tools.
 - Quitting installs it too.
-- **Check for Updates…** in the status menu shows Sparkle's own window. Its Install and Relaunch asks the same question when Agent Displays are open.
+- **Check for Updates…** in the status menu shows Sparkle's own window. Its Install and Relaunch goes through Restart to Update: it warns on the card while agents use displays.
 
 Only the user's own Agent Screen updates. A test or development instance doesn't, unless a script gives it a test feed with `AGENTSCREEN_DEBUG=1` and `AGENTSCREEN_UPDATE_FEED`.
 

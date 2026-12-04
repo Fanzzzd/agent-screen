@@ -17,5 +17,6 @@ pub mod spaces_card;
 pub mod status;
 pub mod stream;
 pub mod theme;
+pub mod update_card;
 pub mod viewer;
 pub mod window_picker;

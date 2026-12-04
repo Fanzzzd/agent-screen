@@ -1,8 +1,8 @@
-//! Install and Relaunch in Sparkle's own window asks the user first while
-//! an Agent Display is open (ADR 0012). Sparkle's delegate reads the count
-//! of open displays when the user clicks, so the count must follow every
-//! display made and ended, not only while a downloaded update waits (#284).
-//! `debugUpdateState` reports the count the delegate reads.
+//! Install and Relaunch in Sparkle's own window warns the user first while
+//! an agent uses a display (ADR 0012). Sparkle's delegate reads the count
+//! of displays agents use when the user clicks, so the count must follow
+//! every display made and ended, not only while a downloaded update waits
+//! (#284). `debugUpdateState` reports the count the delegate reads.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e updatewait
 //!
@@ -28,14 +28,14 @@ fn main() -> ExitCode {
     })
 }
 
-/// The count of open displays Install and Relaunch reads, once it is
-/// `want` or after 3 s.
+/// The count of displays agents use that Install and Relaunch reads, once
+/// it is `want` or after 3 s.
 fn open_displays(control: &Control, want: u64) -> Result<u64> {
     let mut open = u64::MAX;
     for _ in 0..30 {
-        open = control.call("debugUpdateState", json!({}))?["openDisplays"]
+        open = control.call("debugUpdateState", json!({}))?["agentDisplays"]
             .as_u64()
-            .context("openDisplays")?;
+            .context("agentDisplays")?;
         if open == want {
             break;
         }
@@ -59,9 +59,9 @@ fn test() -> Result<()> {
     let id = made["displayId"].as_u64().context("display id")?;
     let open = open_displays(&control, 1)?;
     check(
-        "with a display open, Install and Relaunch would ask first",
+        "with an agent's display up, Install and Relaunch would warn first",
         open == 1,
-        format!("open displays it reads: {open}"),
+        format!("agents' displays it reads: {open}"),
     );
     control.call(
         "endDisplay",
@@ -71,7 +71,7 @@ fn test() -> Result<()> {
     check(
         "once the display ended, Install and Relaunch restarts at once",
         open == 0,
-        format!("open displays it reads: {open}"),
+        format!("agents' displays it reads: {open}"),
     );
     Ok(())
 }
