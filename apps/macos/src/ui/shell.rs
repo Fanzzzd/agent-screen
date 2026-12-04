@@ -6652,6 +6652,7 @@ impl Shell {
                 .is_ok()
         {
             if activate {
+                cx.set_activation_policy(gpui::ActivationPolicy::Regular);
                 cx.activate(true);
             }
             return;

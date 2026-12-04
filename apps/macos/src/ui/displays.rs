@@ -142,6 +142,10 @@ impl Displays {
                 .await;
             let _ = this.update(cx, |d, cx| {
                 if d.generation == generation {
+                    // A repaired link shows its confirmation, not the card.
+                    if !snapshot.diagnoses.iter().any(|x| x.needs_fix()) {
+                        d.fix = false;
+                    }
                     d.snapshot = Some(snapshot);
                     d.reads += 1;
                     cx.notify();

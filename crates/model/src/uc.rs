@@ -321,7 +321,7 @@ impl Diagnosis {
             ),
             Diagnosis::NoLink => "uc: no stored link".into(),
             Diagnosis::Unreadable(why) => format!("uc: config unreadable ({})", why.as_str()),
-            Diagnosis::Ambiguous => "uc: edge holder ambiguous".into(),
+            Diagnosis::Ambiguous => "uc: link end or edge holder ambiguous".into(),
         }
     }
 }
@@ -378,10 +378,10 @@ pub fn uuid_shaped(s: &str) -> bool {
 /// An end is local when its display's UUID is online here. Two Macs of one
 /// model share their built-in display's UUID, so both ends of a link can
 /// resolve. Then this Mac's device is learned from links in the same node
-/// where exactly one end resolves. When that tells nothing, an end on a
-/// hidden display is taken as local: that reading is the one that leaves
-/// the pointer stranded, and the user's drag in System Settings settles it,
-/// since a link between two user displays reads `OnUser` either way.
+/// where exactly one end resolves on a display that isn't built in. When
+/// that tells nothing and both ends resolve, the end that isn't on the
+/// built-in display is local; two ends neither or both built in are
+/// `Ambiguous`, never a guess.
 pub fn diagnose(links: Result<Vec<Link>, Unreadable>, inventory: &Inventory) -> Vec<Diagnosis> {
     let links = match links {
         Ok(links) => links,
@@ -391,11 +391,14 @@ pub fn diagnose(links: Result<Vec<Link>, Unreadable>, inventory: &Inventory) -> 
         return no_link(inventory);
     }
     let resolves = |end: &End| inventory.by_uuid(&end.display).is_some();
+    // A built-in display's UUID may be another Mac's too, so a match on
+    // one says nothing about which device is this Mac.
+    let unique = |end: &End| inventory.by_uuid(&end.display).is_some_and(|d| !d.builtin);
     let mut learned: Vec<&str> = links
         .iter()
         .filter_map(|l| match (resolves(&l.first), resolves(&l.second)) {
-            (true, false) => Some(l.first.device.as_str()),
-            (false, true) => Some(l.second.device.as_str()),
+            (true, false) if unique(&l.first) => Some(l.first.device.as_str()),
+            (false, true) if unique(&l.second) => Some(l.second.device.as_str()),
             _ => None,
         })
         .collect();
@@ -405,6 +408,13 @@ pub fn diagnose(links: Result<Vec<Link>, Unreadable>, inventory: &Inventory) -> 
         [one] => Some(*one),
         _ => None,
     };
+    // Devices with an end online here: one of them is this Mac.
+    let present: Vec<&str> = links
+        .iter()
+        .flat_map(|l| [&l.first, &l.second])
+        .filter(|end| resolves(end))
+        .map(|end| end.device.as_str())
+        .collect();
     let mut peers: Vec<&str> = Vec::new();
     let mut out = Vec::new();
     for link in &links {
@@ -415,16 +425,37 @@ pub fn diagnose(links: Result<Vec<Link>, Unreadable>, inventory: &Inventory) -> 
             // A link between two other Macs.
             Some(_) => continue,
             None => match (resolves(&link.first), resolves(&link.second)) {
+                // Neither device has an end here while another does: a
+                // link between two other Macs.
+                (false, false)
+                    if !present.is_empty()
+                        && !present.contains(&link.first.device.as_str())
+                        && !present.contains(&link.second.device.as_str()) =>
+                {
+                    continue;
+                }
                 (false, false) => None,
                 (true, false) => Some(false),
                 (false, true) => Some(true),
                 (true, true) => {
-                    let hidden = |end: &End| {
-                        inventory
-                            .by_uuid(&end.display)
-                            .is_some_and(|d| d.class.hidden())
+                    // Both ends are online here. Only a shared built-in
+                    // display against one that isn't tells them apart:
+                    // the other end is this Mac's. Any other pair stays
+                    // unclaimed.
+                    let (Some(one), Some(two)) = (
+                        inventory.by_uuid(&link.first.display),
+                        inventory.by_uuid(&link.second.display),
+                    ) else {
+                        continue;
                     };
-                    Some(!(hidden(&link.first) && !hidden(&link.second)))
+                    if one.id == two.id {
+                        Some(false)
+                    } else if one.builtin != two.builtin {
+                        Some(one.builtin)
+                    } else {
+                        out.push(Diagnosis::Ambiguous);
+                        continue;
+                    }
                 }
             },
         };
@@ -782,6 +813,46 @@ mod tests {
                 class: Class::Ours,
                 side: None
             }
+        );
+    }
+
+    #[test]
+    fn a_shared_built_in_display_teaches_no_device() {
+        // A same-model peer's link from its built-in display to an iPad
+        // resolves at one end only, yet says nothing about this Mac.
+        let inv = developer();
+        let d = diagnose(
+            Ok(vec![
+                link(1, (PEER, uuid(1)), (HERE, uuid(30))),
+                link(1, (PEER, uuid(1)), ("IPAD", away())),
+            ]),
+            &inv,
+        );
+        assert_eq!(
+            d[0],
+            Diagnosis::OnHidden {
+                peer: 1,
+                display: 30,
+                class: Class::Closet,
+                side: None
+            }
+        );
+    }
+
+    #[test]
+    fn two_resolved_ends_neither_built_in_are_ambiguous() {
+        let inv = developer();
+        let d = diagnose(Ok(vec![link(1, (PEER, uuid(10)), (HERE, uuid(30)))]), &inv);
+        assert_eq!(d, [Diagnosis::Ambiguous]);
+        let d = diagnose(Ok(vec![link(1, (PEER, uuid(30)), (HERE, uuid(30)))]), &inv);
+        assert_eq!(
+            d,
+            [Diagnosis::OnHidden {
+                peer: 1,
+                display: 30,
+                class: Class::Closet,
+                side: None
+            }]
         );
     }
 

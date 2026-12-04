@@ -129,7 +129,13 @@ pub fn read_stored() -> Stored {
     });
     Stored {
         configuration,
-        configuration_id: data(CONFIGURATION_ID).map(|d| d.bytes().to_vec()),
+        // Present but not data reads as an ID that matches no node.
+        configuration_id: data(CONFIGURATION_ID)
+            .map(|d| d.bytes().to_vec())
+            .or_else(|| {
+                dict.find(CFString::new(CONFIGURATION_ID))
+                    .map(|_| Vec::new())
+            }),
     }
 }
 
