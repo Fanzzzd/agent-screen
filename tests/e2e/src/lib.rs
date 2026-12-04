@@ -18,7 +18,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 
@@ -365,6 +365,25 @@ pub fn menu_choice_app() -> Result<PathBuf> {
 /// a Qt pop-up is.
 pub fn dropdown_app() -> Result<PathBuf> {
     swift_app("dropdown", "Dropdown")
+}
+
+/// tools/sidebar.swift as an app: a sidebar of tabs that switch the page on
+/// the mouse up, each taking a click the way one kind of AppKit code does,
+/// WeCom's two among them.
+pub fn sidebar_app() -> Result<PathBuf> {
+    swift_app("sidebar", "Sidebar")
+}
+
+/// tools/pad.swift as an app: a plain window that writes where each mouse
+/// event and the pointer itself are, for Viewer Passthrough's checks.
+pub fn pad_app() -> Result<PathBuf> {
+    swift_app("pad", "Pad")
+}
+
+/// Viewer Passthrough's spike (ADR 0029) is on for this run:
+/// `AGENTSCREEN_PROTO_PASSTHROUGH=1` in the script's environment.
+pub fn passthrough_on() -> bool {
+    env_is("AGENTSCREEN_PROTO_PASSTHROUGH", "1")
 }
 
 /// tools/qtlist.py as an app: a real Qt search box with a list of results,
@@ -1650,6 +1669,15 @@ fn with_idle_secs(env: &[(&str, &str)]) -> Vec<(String, String)> {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
     all.push(("AGENTSCREEN_IDLE_SECS".into(), idle_secs_of(env)));
+    // The spike's flag reaches every script's instance, and an instance
+    // started without it is not reused (ADR 0029).
+    if passthrough_on()
+        && !env
+            .iter()
+            .any(|(k, _)| *k == "AGENTSCREEN_PROTO_PASSTHROUGH")
+    {
+        all.push(("AGENTSCREEN_PROTO_PASSTHROUGH".into(), "1".into()));
+    }
     all
 }
 
@@ -1877,6 +1905,54 @@ pub fn window_titled(control: &Control, key: &str, id: u64, prefix: &str) -> Res
                 .cloned()
         })
         .with_context(|| format!("no {prefix} window on the display"))
+}
+
+/// Give the window titled `prefix` on display `id` the frame `frame`
+/// (x, y, width, height in display points), listing it again before each
+/// try. A just-launched app can leave its window out of AXWindows for a
+/// moment while it is busy, and placeWindow then says "no such window"
+/// though CoreGraphics lists it: try for up to 5 s. The last error, with
+/// the window as listed, if every try failed.
+pub fn place_titled(
+    control: &Control,
+    key: &str,
+    id: u64,
+    prefix: &str,
+    frame: (f64, f64, f64, f64),
+) -> Result<Value> {
+    let started = Instant::now();
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let window = window_titled(control, key, id, prefix);
+        let placed = window.as_ref().map_err(|e| anyhow!("{e:#}")).and_then(|w| {
+            control.call(
+                "placeWindow",
+                json!({
+                    "sessionKey": key,
+                    "displayId": id,
+                    "windowId": w["windowId"],
+                    "x": frame.0, "y": frame.1, "width": frame.2, "height": frame.3,
+                }),
+            )
+        });
+        match placed {
+            Ok(placed) => {
+                if tries > 1 {
+                    println!("note: placing the {prefix} window took {tries} tries");
+                }
+                return Ok(placed);
+            }
+            Err(e) if started.elapsed() < Duration::from_secs(5) => {
+                println!("note: placing the {prefix} window, try {tries}: {e:#}");
+                sleep_ms(500);
+            }
+            Err(e) => {
+                let listed = window.map_or_else(|e| format!("{e:#}"), |w| w.to_string());
+                bail!("placing the {prefix} window failed {tries} times: {e:#}; listed {listed}");
+            }
+        }
+    }
 }
 
 /// Start recording the stage display, the stand-in for the user's screen,

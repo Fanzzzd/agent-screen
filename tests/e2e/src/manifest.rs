@@ -249,6 +249,7 @@ use Drive::{Agent, Hook, Real};
 use Tier::{Core, Full};
 
 const MEASURES: &str = "a measurement: it prints numbers and checks nothing";
+const PASSTHROUGH: &str = "the Viewer Passthrough spike's measures: it moves your pointer for a minute, run it while you are away";
 const NEEDS_APP: &str = "it needs a debug build already running, and starts none";
 const HOLDS_KEYS: &str =
     "it holds your keys for up to 3 s and moves your pointer: run it when the user is away or asks";
@@ -405,6 +406,11 @@ pub const SCRIPTS: &[Script] = &[
     script("typedrops", &[AgentInput, Browser], Full, Agent, 1),
     script("unmirror", &[Displays], Full, Agent, 4),
     script("updatewait", &[Displays], Full, Agent, 1),
+    // Viewer Passthrough's spike (ADR 0029). It moves the pointer through
+    // the Viewer: the suite leaves it to a run while the user is away.
+    script("passthrough", &[ViewerInput], Full, Real, 1)
+        .env(&[("AGENTSCREEN_PROTO_PASSTHROUGH", "1")])
+        .manual(PASSTHROUGH),
     script("phonescreen", &[Phones, Takeover], Core, Hook, 0).hands_off(),
     script("userscreens", &[Autonomy, Settings, Displays], Full, Hook, 0).hands_off(),
     script("viewerdrag", &[ViewerInput], Full, Hook, 2),
@@ -412,8 +418,10 @@ pub const SCRIPTS: &[Script] = &[
     script("viewerime", &[InputMethod, ViewerInput], Core, Hook, 2).hands_off(),
     script("viewerkey", &[ViewerInput], Full, Hook, 2),
     script("viewerpicture", &[Viewer, Screenshots, Displays], Core, Hook, 3),
+    script("viewermenu", &[ViewerInput], Full, Real, 1).hands_off(),
     script("viewerpopup", &[ViewerInput], Core, Real, 2).hands_off(),
     script("viewerqt", &[ViewerInput], Core, Real, 2).hands_off(),
+    script("viewersidebar", &[ViewerInput], Core, Real, 2).hands_off(),
     script("viewerwetype", &[InputMethod, ViewerInput], Core, Real, 1).hands_off(),
     script("waitchange", &[Elements], Full, Agent, 1),
     script("warmspare", &[Displays], Full, Agent, 3),

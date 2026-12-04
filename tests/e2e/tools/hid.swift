@@ -11,6 +11,14 @@
 //   hid source [ID]            print the keyboard input source, or select ID
 //   hid where                  print the pointer's location "x y"
 //   hid warp X Y               put the pointer there
+//   hid at                     print the pointer's location "x y", with fractions
+//   hid press | release        left button down or up where the pointer is
+//   hid nudge DX DY N MS [drag] [from X Y]
+//                              N moves of DX,DY each, MS apart, as a mouse sends
+//                              them: at the cursor's own place with the delta in
+//                              the event. With `from`, at absolute places from
+//                              X,Y on instead, as a remote control posts them.
+//                              `drag` holds the left button meanwhile.
 //
 // HID_STAY=1 leaves the pointer where a command took it.
 import Carbon
@@ -114,6 +122,37 @@ if args[1] == "source" {
 }
 if args[1] == "where" {
   print(Int(saved.x), Int(saved.y))
+  exit(0)
+}
+if args[1] == "at" {
+  print(saved.x, saved.y)
+  exit(0)
+}
+if args[1] == "press" || args[1] == "release" {
+  let here = CGEvent(source: nil)!.location
+  post(args[1] == "press" ? .leftMouseDown : .leftMouseUp, here)
+  usleep(30_000)
+  exit(0)
+}
+if args[1] == "nudge" {
+  let dx = Double(args[2])!, dy = Double(args[3])!
+  let steps = Int(args[4])!, pause = useconds_t(Int(args[5])! * 1000)
+  let drag = args.contains("drag")
+  var from: CGPoint? = nil
+  if let i = args.firstIndex(of: "from"), args.count > i + 2 {
+    from = CGPoint(x: Double(args[i + 1])!, y: Double(args[i + 2])!)
+  }
+  for i in 1...steps {
+    let at = from.map { CGPoint(x: $0.x + dx * Double(i), y: $0.y + dy * Double(i)) } ?? CGEvent(source: nil)!.location
+    let e = CGEvent(mouseEventSource: nil, mouseType: drag ? .leftMouseDragged : .mouseMoved, mouseCursorPosition: at, mouseButton: .left)!
+    e.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx.rounded()))
+    e.setIntegerValueField(.mouseEventDeltaY, value: Int64(dy.rounded()))
+    e.setDoubleValueField(.mouseEventDeltaX, value: dx)
+    e.setDoubleValueField(.mouseEventDeltaY, value: dy)
+    e.post(tap: .cghidEventTap)
+    usleep(pause)
+  }
+  usleep(100_000)
   exit(0)
 }
 if args[1] == "warp" {

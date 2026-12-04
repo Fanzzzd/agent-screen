@@ -59,6 +59,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/mac/mux.rs", &[Recording]),
     ("apps/macos/src/mac/native.rs", &[Peek, InputQueue]),
     ("apps/macos/src/mac/notify.rs", &[Takeover, WindowAccess]),
+    ("apps/macos/src/mac/passthrough.rs", &[ViewerInput]),
     ("apps/macos/src/mac/permissions.rs", &[Settings]),
     ("apps/macos/src/mac/playback.rs", &[Recording]),
     ("apps/macos/src/mac/popups.rs", &[InputQueue, AgentInput]),
@@ -509,12 +510,14 @@ mod tests {
                 "viewerdrag",
                 "viewerime",
                 "viewerkey",
+                "viewermenu",
                 "viewerpopup",
                 "viewerqt",
+                "viewersidebar",
                 "viewerwetype"
             ]
         );
-        assert_eq!(names(&picked.by_hand), ["run"]);
+        assert_eq!(names(&picked.by_hand), ["run", "passthrough"]);
         assert_eq!(picked.notes, ["Areas changed: viewer-input, input-method."]);
     }
 
@@ -625,6 +628,7 @@ mod tests {
                 "viewerime",
                 "viewerpopup",
                 "viewerqt",
+                "viewersidebar",
                 "viewerwetype"
             ]
         );

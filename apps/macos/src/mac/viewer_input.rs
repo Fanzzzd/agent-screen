@@ -1858,6 +1858,13 @@ fn publish_picture(s: &State) {
             (window.windowNumber() as u32, content)
         });
     *PICTURE.lock().unwrap() = picture;
+    let window = (s.window != 0).then(|| unsafe { &*(s.window as *const NSWindow) });
+    super::passthrough::publish_picture(
+        window,
+        s.content,
+        s.display.as_ref().map(|(d, _)| *d),
+        s.blocked,
+    );
 }
 
 /// Whether the private press's tap is installed and enabled.

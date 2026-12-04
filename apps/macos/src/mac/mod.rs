@@ -25,6 +25,7 @@ pub mod menubar;
 pub mod mux;
 pub mod native;
 pub mod notify;
+pub mod passthrough;
 pub mod permissions;
 pub mod playback;
 pub mod popups;
