@@ -1078,6 +1078,7 @@ fn debug_card(cx: &mut AsyncApp) -> Result<Value, ControlError> {
         .unwrap_or(Value::Null);
     let crash = crate::ui::shell::current()
         .and_then(|shell| shell.read_with(cx, |shell, _| shell.debug_crash()).ok())
+        .unwrap_or(Value::Null);
     let update = crate::ui::shell::current()
         .and_then(|shell| shell.read_with(cx, |shell, _| shell.debug_update()).ok())
         .unwrap_or(Value::Null);
