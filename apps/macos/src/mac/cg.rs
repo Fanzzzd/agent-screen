@@ -174,6 +174,17 @@ pub fn serial(id: DisplayId) -> u32 {
     unsafe { CGDisplaySerialNumber(id) }
 }
 
+/// A display's vendor and model numbers, as its EDID or virtual display
+/// descriptor gives them.
+pub fn vendor_model(id: DisplayId) -> (u32, u32) {
+    unsafe { (CGDisplayVendorNumber(id), CGDisplayModelNumber(id)) }
+}
+
+/// Whether a display is the Mac's own built-in panel.
+pub fn is_builtin(id: DisplayId) -> bool {
+    objc2_core_graphics::CGDisplayIsBuiltin(id)
+}
+
 pub fn is_closet(id: DisplayId) -> bool {
     unsafe { CGDisplayVendorNumber(id) == 0x4145 && CGDisplayModelNumber(id) == 1 }
 }

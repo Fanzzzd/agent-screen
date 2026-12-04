@@ -603,6 +603,9 @@ async fn serve<R, W>(
             // doesn't hold (#326).
             reply["result"]["endedDisplays"] = crate::lifecycle::recent_ends();
             reply["result"]["autonomy"] = crate::autonomy::diagnostics();
+            // The displays' classes and Universal Control's stored link,
+            // in English, with no UUID and no name.
+            reply["result"]["displays"] = crate::mac::uc::diagnostics();
             let mut bytes = serde_json::to_vec(&reply).unwrap_or_default();
             bytes.push(b'\n');
             let _ = lines.send(bytes);

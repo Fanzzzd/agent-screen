@@ -20,6 +20,18 @@ _Avoid_: pooled display, idle display
 The one hidden display where a Handover waits when it returns without the user asking for it, while that experimental setting is on (ADR 0031). It belongs to no Agent Session. A window on it is the user's own window, out of sight. It goes to its return location when the user activates its app from the Dock or a launcher, not Command-Tab, or takes it back, and an Agent Session takes it as it takes any user window. The display is made when the first window needs it and ends when it is empty, as a Spare.
 _Avoid_: parking display (Agent Displays park on a side), closet (AeroSpace's), holding display, Review Display
 
+**Displays Window** (显示器窗口):
+The read-only window, from the menu bar icon's menu or Settings, that draws the user's own screens to scale and says what Universal Control's Stored Link means for the pointer. It draws no Hidden Display, writes no display configuration, no Universal Control preference and no system setting, and re-reads when it opens, becomes key or the displays change.
+_Avoid_: display settings, arrangement panel
+
+**Hidden Display** (隐藏的显示器):
+An online display that isn't one of the user's screens: an Agent Display of any instance, a Spare or filler, the Transit Display, or AeroSpace's closet. UI copy calls the closet AeroSpace's hidden display (AeroSpace 的隐藏屏). Universal Control counts Hidden Displays like any other, so one can hold the outer edge where another Mac attaches.
+_Avoid_: virtual display (the user's Sidecar iPad is virtual too), fake display
+
+**Stored Link** (已存的链接):
+What Universal Control has stored about where another Mac's screen meets a display of this Mac, as the user arranged it in System Settings. The Displays Window reads it and resolves its end against every online display, Hidden Displays included. "Linked" means stored: a Stored Link isn't a live connection. Only System Settings writes it.
+_Avoid_: connection, UC config, edge
+
 **Display Label**:
 How the user tells Agent Displays apart: the client's name plus a task title the agent gives when creating the display, or the project folder when it gives none.
 _Avoid_: display name, title
