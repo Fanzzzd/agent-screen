@@ -2424,10 +2424,10 @@ impl Shell {
     /// Displays parked off the new arrangement in the same change.
     pub fn arrange(
         &mut self,
-        origins: Vec<(DisplayId, (f64, f64))>,
+        tiles: Vec<agent_screen_model::display_drag::Tile>,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), crate::mac::display::ArrangeError>> {
-        self.core.update(cx, |core, cx| core.arrange(origins, cx))
+        self.core.update(cx, |core, cx| core.arrange(tiles, cx))
     }
 
     /// Turn On YOLO, in the confirmation: the glow previews once for 2 s.

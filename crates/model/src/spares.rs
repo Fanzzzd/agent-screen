@@ -136,14 +136,29 @@ pub fn keep_spares(
 ) -> Vec<bool> {
     let mut keep: Vec<bool> = spares
         .iter()
-        .map(|s| s.frozen || (!s.has_windows && (!s.expired || s.physically_covered)))
+        .map(|s| s.frozen || (!s.has_windows && s.physically_covered))
         .collect();
     let mut kept_count = (0..spares.len())
         .filter(|&i| keep[i] && !spares[i].frozen)
         .count();
 
+    // Unexpired windowless spares stay up to `max_spares`, preferring the
+    // lowest unit numbers so overflow after an old side thaws releases from
+    // the top down.
+    let mut fresh_low_first: Vec<usize> = (0..spares.len())
+        .filter(|&i| !keep[i] && !spares[i].has_windows && !spares[i].expired)
+        .collect();
+    fresh_low_first.sort_by_key(|&i| unit_key(spares[i].unit, i));
+    for &i in &fresh_low_first {
+        if kept_count >= max_spares {
+            break;
+        }
+        keep[i] = true;
+        kept_count += 1;
+    }
+
     let mut expired_low_first: Vec<usize> = (0..spares.len())
-        .filter(|&i| !keep[i] && !spares[i].has_windows)
+        .filter(|&i| !keep[i] && !spares[i].has_windows && spares[i].expired)
         .collect();
     expired_low_first.sort_by_key(|&i| unit_key(spares[i].unit, i));
 
@@ -405,6 +420,26 @@ mod tests {
         ];
         assert_eq!(
             keep_spares(&spares, true, 3, &[]),
+            vec![true, true, true, false]
+        );
+    }
+
+    #[test]
+    fn fresh_spares_past_the_cap_release_from_the_top_unit_after_thaw() {
+        // Fresh spares from both sides after an old side thaws still respect
+        // max_spares, releasing highest units first.
+        let spares = [
+            spare(9, false),
+            spare(7, false),
+            spare(8, false),
+            spare(10, false),
+        ];
+        assert_eq!(
+            keep_spares(&spares, true, 3, &[]),
+            vec![true, true, true, false]
+        );
+        assert_eq!(
+            keep_spares(&spares, false, 3, &[]),
             vec![true, true, true, false]
         );
     }

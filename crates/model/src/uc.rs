@@ -399,6 +399,10 @@ pub fn diagnose(links: Result<Vec<Link>, Unreadable>, inventory: &Inventory) -> 
         .filter_map(|l| match (resolves(&l.first), resolves(&l.second)) {
             (true, false) if unique(&l.first) => Some(l.first.device.as_str()),
             (false, true) if unique(&l.second) => Some(l.second.device.as_str()),
+            (true, true) if unique(&l.first) && !unique(&l.second) => Some(l.first.device.as_str()),
+            (true, true) if !unique(&l.first) && unique(&l.second) => {
+                Some(l.second.device.as_str())
+            }
             _ => None,
         })
         .collect();
@@ -483,20 +487,20 @@ pub fn diagnose(links: Result<Vec<Link>, Unreadable>, inventory: &Inventory) -> 
         };
         // Edge 1: the first display's left meets the second's right, so
         // the other Mac is right of a local second end, left of a local
-        // first end. Two ends that both resolved, with this Mac's device
-        // unknown, give no side, unless a shared built-in display told
-        // them apart: the other end is a display only this Mac has, such
-        // as AeroSpace's closet on the developer's Mac.
+        // first end. Without a learned local device, neither two resolved
+        // ends (unless told apart) nor a lone built-in match can prove which
+        // Mac owns the shared built-in UUID, so the side stays None.
         let both = resolves(&link.first)
             && resolves(&link.second)
             && local_device.is_none()
             && !told_apart;
+        let unverified_builtin = local_device.is_none() && display.builtin && !told_apart;
         let toward = if local_second == Some(true) {
             Side::Right
         } else {
             Side::Left
         };
-        let side = (link.edge == EDGE_FIRST_LEFT && !both).then_some(toward);
+        let side = (link.edge == EDGE_FIRST_LEFT && !both && !unverified_builtin).then_some(toward);
         out.push(match display.class {
             Class::User | Class::MirrorSecondary => Diagnosis::OnUser {
                 peer,
@@ -753,6 +757,10 @@ mod tests {
 
     #[test]
     fn a_link_on_the_built_in_display_is_on_user() {
+        // Without a unique non-built-in display to identify this Mac, a lone
+        // built-in UUID match could be a same-model peer's built-in while our
+        // external display is offline, so `side` stays None and Auto never
+        // reverses its inferred side.
         let inv = developer();
         let d = diagnose(Ok(vec![link(1, (PEER, away()), (HERE, uuid(1)))]), &inv);
         assert_eq!(
@@ -760,19 +768,62 @@ mod tests {
             [Diagnosis::OnUser {
                 peer: 1,
                 display: 1,
-                side: Some(Side::Right)
+                side: None,
             }]
         );
         assert!(!d[0].needs_fix());
+        assert_eq!(recommended_side(&d), None);
         let d = diagnose(Ok(vec![link(1, (HERE, uuid(1)), (PEER, away()))]), &inv);
         assert_eq!(
             d,
             [Diagnosis::OnUser {
                 peer: 1,
                 display: 1,
-                side: Some(Side::Left)
+                side: None,
             }]
         );
+        assert_eq!(recommended_side(&d), None);
+
+        // Once this Mac has a unique (non-built-in) user display, the side
+        // is proven and Auto parks away from it.
+        let mut with_ext = developer();
+        with_ext.displays.push(crate::inventory::Online {
+            id: 2,
+            uuid: uuid(2),
+            name: "Studio Display".into(),
+            bounds: crate::model::Rect::new(1728., 0., 2560., 1440.),
+            class: Class::User,
+            builtin: false,
+            main: false,
+            active: true,
+            mirror_of: None,
+        });
+        let d = diagnose(
+            Ok(vec![link(1, (PEER, away()), (HERE, uuid(2)))]),
+            &with_ext,
+        );
+        assert_eq!(
+            d,
+            [Diagnosis::OnUser {
+                peer: 1,
+                display: 2,
+                side: Some(Side::Right),
+            }]
+        );
+        assert_eq!(recommended_side(&d), Some(Side::Left));
+        let d = diagnose(
+            Ok(vec![link(1, (HERE, uuid(2)), (PEER, away()))]),
+            &with_ext,
+        );
+        assert_eq!(
+            d,
+            [Diagnosis::OnUser {
+                peer: 1,
+                display: 2,
+                side: Some(Side::Left),
+            }]
+        );
+        assert_eq!(recommended_side(&d), Some(Side::Right));
     }
 
     #[test]
@@ -975,7 +1026,7 @@ mod tests {
             [Diagnosis::OnUser {
                 peer: 1,
                 display: 1,
-                side: Some(Side::Right)
+                side: None,
             }]
         );
     }

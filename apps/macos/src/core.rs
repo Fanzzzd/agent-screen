@@ -1558,13 +1558,13 @@ impl Core {
     /// display of ours that moved follow it, as after any display change.
     pub fn arrange(
         &mut self,
-        origins: Vec<(DisplayId, (f64, f64))>,
+        tiles: Vec<agent_screen_model::display_drag::Tile>,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), display::ArrangeError>> {
         let virtual_ids = self.virtual_ids();
         self.note_in_use();
         cx.spawn(async move |this, cx| {
-            let result = display::configure(move || display::arrange(&origins, &virtual_ids)).await;
+            let result = display::configure(move || display::arrange(&tiles, &virtual_ids)).await;
             let _ = this.update(cx, |core, cx| core.repark(cx));
             result
         })

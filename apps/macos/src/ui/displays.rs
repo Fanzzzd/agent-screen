@@ -426,7 +426,7 @@ impl Displays {
         if self.applying || !self.draft.changed() || self.grab.is_some() {
             return;
         }
-        let moves = self.draft.moves();
+        let plan = self.draft.applied();
         if self.preview.is_some() {
             let result = if fail {
                 Err(ArrangeError::Refused(1001))
@@ -442,7 +442,7 @@ impl Displays {
         cx.notify();
         let shell = self.shell.clone();
         cx.spawn(async move |this, cx| {
-            let task = shell.update(cx, |shell, cx| shell.arrange(moves, cx));
+            let task = shell.update(cx, |shell, cx| shell.arrange(plan, cx));
             let result = match task {
                 Ok(task) => task.await,
                 Err(_) => Err(ArrangeError::Changed),

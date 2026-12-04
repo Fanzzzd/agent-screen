@@ -35,6 +35,7 @@ unsafe extern "C" {
         options: *const c_void,
     ) -> i32;
     fn CGBeginDisplayConfiguration(config: *mut *mut c_void) -> i32;
+    fn CGCancelDisplayConfiguration(config: *mut c_void) -> i32;
     fn CGConfigureDisplayOrigin(config: *mut c_void, display: u32, x: i32, y: i32) -> i32;
     fn CGCompleteDisplayConfiguration(config: *mut c_void, option: u32) -> i32;
     fn CGConfigureDisplayMirrorOfDisplay(config: *mut c_void, display: u32, master: u32) -> i32;
@@ -1697,15 +1698,26 @@ pub enum ArrangeError {
 /// a moved screen along an edge. Stored permanently, as System Settings
 /// stores the user's arrangement. Runs on the display worker
 /// (`configure`): the configuration waits on WindowServer.
-pub fn arrange(origins: &[(u32, (f64, f64))], virtual_ids: &[u32]) -> Result<(), ArrangeError> {
+pub fn arrange(
+    tiles: &[agent_screen_model::display_drag::Tile],
+    virtual_ids: &[u32],
+) -> Result<(), ArrangeError> {
     let online = cg::active_displays();
-    if origins
-        .iter()
-        .any(|&(d, _)| !online.contains(&d) || cg::is_agent_screen(d))
+    if tiles.is_empty()
+        || tiles.iter().any(|t| {
+            if !online.contains(&t.id) || cg::is_agent_screen(t.id) {
+                return true;
+            }
+            let now = cg::display_bounds(t.id);
+            (now.width - t.rect.width).abs() > 0.5 || (now.height - t.rect.height).abs() > 0.5
+        })
+        || !agent_screen_model::display_drag::valid(tiles)
     {
         return Err(ArrangeError::Changed);
     }
-    let screens = screens(&online, virtual_ids, origins);
+    let origins: Vec<(u32, (f64, f64))> =
+        tiles.iter().map(|t| (t.id, (t.rect.x, t.rect.y))).collect();
+    let screens = screens(&online, virtual_ids, &origins);
     let parked = plan(&screens, &[]);
     let code = unsafe {
         let mut config = std::ptr::null_mut();
@@ -1714,7 +1726,12 @@ pub fn arrange(origins: &[(u32, (f64, f64))], virtual_ids: &[u32]) -> Result<(),
             return Err(ArrangeError::Refused(begun));
         }
         for &(d, (x, y)) in origins.iter().chain(&parked) {
-            CGConfigureDisplayOrigin(config, d, x.round() as i32, y.round() as i32);
+            let err = CGConfigureDisplayOrigin(config, d, x.round() as i32, y.round() as i32);
+            if err != 0 {
+                CGCancelDisplayConfiguration(config);
+                log::warn!("arrangement {origins:?}: stage display {d} refused ({err})");
+                return Err(ArrangeError::Refused(err));
+            }
         }
         CGCompleteDisplayConfiguration(config, PERMANENTLY)
     };

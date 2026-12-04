@@ -96,27 +96,44 @@ pub fn snap(tiles: &[Tile], id: DisplayId, to: (f64, f64), magnet: f64) -> Optio
         return None;
     }
     let (w, h) = (moving.rect.width, moving.rect.height);
-    let mut spots: Vec<(f64, f64)> = Vec::new();
+    let mut candidates: Vec<(f64, bool, f64, (f64, f64))> = Vec::new();
+    let aligned_y = aligned(&others, h, false);
+    let aligned_x = aligned(&others, w, true);
     for o in &others {
         let o = o.rect;
         // Beside: right of `o`, then left of it, sliding along y.
         for x in [o.max_x(), o.x - w] {
             let shared = MIN_SHARED.min(h).min(o.height);
             let (lo, hi) = (o.y - h + shared, o.max_y() - shared);
-            let y = catch(to.1, lo, hi, &aligned(&others, h, false), magnet);
-            spots.push((x, y));
+            let free = to.1.clamp(lo.min(hi), hi.max(lo));
+            let edge_dist = (x - to.0).powi(2) + (free - to.1).powi(2);
+            for &t in &aligned_y {
+                if (lo - EPSILON..=hi + EPSILON).contains(&t) && (t - free).abs() <= magnet {
+                    candidates.push((edge_dist, false, (t - free).abs(), (x, t)));
+                }
+            }
+            candidates.push((edge_dist, true, 0.0, (x, free)));
         }
         // Above and below, sliding along x.
         for y in [o.max_y(), o.y - h] {
             let shared = MIN_SHARED.min(w).min(o.width);
             let (lo, hi) = (o.x - w + shared, o.max_x() - shared);
-            let x = catch(to.0, lo, hi, &aligned(&others, w, true), magnet);
-            spots.push((x, y));
+            let free = to.0.clamp(lo.min(hi), hi.max(lo));
+            let edge_dist = (free - to.0).powi(2) + (y - to.1).powi(2);
+            for &t in &aligned_x {
+                if (lo - EPSILON..=hi + EPSILON).contains(&t) && (t - free).abs() <= magnet {
+                    candidates.push((edge_dist, false, (t - free).abs(), (t, y)));
+                }
+            }
+            candidates.push((edge_dist, true, 0.0, (free, y)));
         }
     }
-    let distance = |(x, y): (f64, f64)| (x - to.0).powi(2) + (y - to.1).powi(2);
-    spots.sort_by(|a, b| distance(*a).total_cmp(&distance(*b)));
-    spots.into_iter().find_map(|(x, y)| {
+    candidates.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.total_cmp(&b.2))
+    });
+    candidates.into_iter().find_map(|(_, _, _, (x, y))| {
         let rect = Rect::new(x.round(), y.round(), w, h);
         let mut after: Vec<Tile> = tiles.to_vec();
         for t in &mut after {
@@ -142,19 +159,6 @@ fn aligned(others: &[&Tile], size: f64, horizontal: bool) -> Vec<f64> {
             [start, start + len - size, start + (len - size) / 2.]
         })
         .collect()
-}
-
-/// `want` kept within `lo..=hi`, caught by the nearest of `targets`
-/// within `magnet` that also lies within range.
-fn catch(want: f64, lo: f64, hi: f64, targets: &[f64], magnet: f64) -> f64 {
-    let free = want.clamp(lo.min(hi), hi.max(lo));
-    targets
-        .iter()
-        .copied()
-        .filter(|t| (lo - EPSILON..=hi + EPSILON).contains(t))
-        .filter(|t| (t - free).abs() <= magnet)
-        .min_by(|a, b| (a - free).abs().total_cmp(&(b - free).abs()))
-        .unwrap_or(free)
 }
 
 /// `tiles` moved together so that `main` sits at 0,0, as macOS keeps the
@@ -211,17 +215,19 @@ impl Draft {
 
     /// A fresh read of the displays: kept as the draft when nothing was
     /// changed, else the draft stays and only `live` moves on, unless the
-    /// set of displays changed, which starts over.
+    /// set of displays or any display's size changed, which starts over.
     pub fn update_live(&mut self, live: Vec<Tile>, main: Option<DisplayId>) {
-        let same_set = {
-            let ids = |v: &[Tile]| {
-                let mut ids: Vec<DisplayId> = v.iter().map(|t| t.id).collect();
-                ids.sort_unstable();
-                ids
-            };
-            ids(&live) == ids(&self.live)
-        };
-        if !self.changed() || !same_set {
+        let same_geometry = live.len() == self.live.len()
+            && live.iter().all(|t| {
+                self.live
+                    .iter()
+                    .find(|old| old.id == t.id)
+                    .is_some_and(|old| {
+                        (old.rect.width - t.rect.width).abs() <= EPSILON
+                            && (old.rect.height - t.rect.height).abs() <= EPSILON
+                    })
+            });
+        if !self.changed() || !same_geometry {
             *self = Draft::new(live, main);
             return;
         }
@@ -570,5 +576,36 @@ mod tests {
         assert_eq!((rect.x, rect.max_y()), (0., 0.));
         draft.end();
         assert!(valid(&draft.applied()));
+    }
+
+    #[test]
+    fn magnetic_alignment_does_not_reject_a_valid_three_display_bridge() {
+        // Two fixed 100x100 tiles at (-100,-80) and (20,80); an 80x80 bridge
+        // at (-60,20) touches both. Aligning x to -80 (within 24 pt magnet)
+        // would drop the contact with (20,80), so snap falls back to (-60,20).
+        let tiles = vec![
+            tile(1, -100., -80., 100., 100.),
+            tile(2, 20., 80., 100., 100.),
+            tile(3, -60., 20., 80., 80.),
+        ];
+        assert!(valid(&tiles));
+        let snapped = snap(&tiles, 3, (-60., 20.), MAGNET).expect("valid bridge spot");
+        assert_eq!(snapped, Rect::new(-60., 20., 80., 80.));
+    }
+
+    #[test]
+    fn a_resolution_change_resets_an_in_progress_draft() {
+        let mut draft = Draft::new(desk(), Some(1));
+        draft.begin(2);
+        draft.drag_to((-2560., 0.));
+        draft.end();
+        assert!(draft.changed());
+        let resized = vec![
+            tile(1, 0., 0., 1728., 1117.),
+            tile(2, 1728., 0., 1920., 1080.),
+        ];
+        draft.update_live(resized.clone(), Some(1));
+        assert!(!draft.changed());
+        assert_eq!(draft.tiles(), resized.as_slice());
     }
 }
