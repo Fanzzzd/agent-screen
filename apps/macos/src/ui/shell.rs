@@ -7483,7 +7483,10 @@ impl Shell {
                 .map(|at| at.elapsed().as_millis().min(u64::MAX as u128) as u64),
             docked,
         );
-        if places.is_empty() || recent || pid == std::process::id() as i32 {
+        // The user clicked the app on a display through Viewer Passthrough
+        // (ADR 0029): they are looking at it in the Viewer.
+        let there = !docked && crate::mac::passthrough::user_is_there();
+        if places.is_empty() || recent || there || pid == std::process::id() as i32 {
             return gpui::Task::ready(Vec::new());
         }
         cx.spawn(async move |this, cx| {
@@ -7740,7 +7743,9 @@ impl Shell {
                     }
                     return;
                 }
-                let used = crate::mac::catch::user_acted_recently(pid);
+                // A click through Viewer Passthrough is the user's own.
+                let used = crate::mac::catch::user_acted_recently(pid)
+                    || crate::mac::passthrough::user_is_there();
                 if used {
                     return;
                 }
@@ -8982,10 +8987,13 @@ fn pull_cursor_back(areas: &[Rect], last_good: Option<(f64, f64)>) -> Option<(f6
     if !areas.iter().any(|area| area.contains(at)) {
         return Some(at);
     }
-    // Viewer Passthrough holds the pointer there on purpose; its leave
-    // puts it back (ADR 0029).
-    if crate::mac::passthrough::on_display().is_some_and(|d| d.contains(at)) {
-        return last_good;
+    // Viewer Passthrough holds the pointer there on purpose, and its leave
+    // puts it back (ADR 0029): the cursor read here may be from just
+    // before that leave's warp landed.
+    match crate::mac::passthrough::guard(at) {
+        Some(crate::mac::passthrough::Guard::Hold) => return last_good,
+        Some(crate::mac::passthrough::Guard::Left(back)) => return Some((back.x, back.y)),
+        None => {}
     }
     let back = last_good.unwrap_or_else(|| cg::display_bounds(cg::main_display()).mid());
     log::debug!("cursor pulled back from {at:?} to {back:?}");

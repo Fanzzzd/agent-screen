@@ -42,6 +42,15 @@ const WATCH_EVERY: Duration = Duration::from_millis(50);
 /// How often a Takeover's watch hears of motion while Passthrough is on.
 const REPORT_EVERY: Duration = Duration::from_millis(100);
 
+/// How old the picture's window bounds may be when a move could enter.
+/// The Viewer moves without a repaint, as its open animation's last steps
+/// do, and the picture published at the last paint is then stale.
+const FRAME_EVERY: Duration = Duration::from_millis(100);
+
+/// How long after a leave the cursor guard leaves the pointer alone: it
+/// may read the cursor on the display just before the leave's warp lands.
+const LEAVE_SETTLES: Duration = Duration::from_millis(500);
+
 /// Whether the spike runs: `AGENTSCREEN_PROTO_PASSTHROUGH=1` at launch.
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -113,6 +122,13 @@ struct Shared {
     disassociated: bool,
     display_point: Option<Point>,
     reported: Option<Instant>,
+    /// When the picture's window bounds were last read.
+    frame_read: Option<Instant>,
+    /// When and where the last leave put the pointer back: the cursor
+    /// guard leaves that alone for `LEAVE_SETTLES`.
+    last_leave: Option<(Instant, Point)>,
+    /// When a move that could enter was last declined in the log.
+    declined_noted: Option<Instant>,
     stats: Stats,
 }
 
@@ -127,6 +143,9 @@ static SHARED: LazyLock<Mutex<Shared>> = LazyLock::new(|| {
         disassociated: false,
         display_point: None,
         reported: None,
+        frame_read: None,
+        last_leave: None,
+        declined_noted: None,
         stats: Stats::default(),
     })
 });
@@ -321,6 +340,7 @@ unsafe extern "C-unwind" fn seen(
         return event.as_ptr();
     }
     let tapped = Instant::now();
+    refresh_frame(kind);
     let mut s = shared();
     let Some(g) = s.geometry() else {
         if s.state.is_on() {
@@ -347,6 +367,101 @@ unsafe extern "C-unwind" fn seen(
     }
 }
 
+/// Read the Viewer window's bounds again while Off, for a press or scroll
+/// at once and for a move at most every `FRAME_EVERY`: the picture the
+/// main thread published at its last paint is stale once the Viewer moved
+/// without repainting, and a press on the real picture then went by.
+/// Outside the lock: the window list call asks WindowServer.
+fn refresh_frame(kind: CGEventType) {
+    use CGEventType as T;
+    let entry = matches!(
+        kind,
+        T::LeftMouseDown | T::RightMouseDown | T::OtherMouseDown | T::ScrollWheel
+    );
+    if !entry && kind != T::MouseMoved {
+        return;
+    }
+    let window = {
+        let s = shared();
+        if s.state.is_on() {
+            return;
+        }
+        let Some(picture) = s.picture else {
+            return;
+        };
+        if !entry && s.frame_read.is_some_and(|t| t.elapsed() < FRAME_EVERY) {
+            return;
+        }
+        picture.window
+    };
+    let bounds = super::cg::window_bounds(window);
+    let mut s = shared();
+    s.frame_read = Some(Instant::now());
+    if let (Some(bounds), Some(picture)) = (bounds, s.picture.as_mut())
+        && picture.window == window
+    {
+        picture.frame = bounds;
+    }
+}
+
+/// What keeps a press or move on the picture from entering: a window over
+/// the point, or an open menu, which closes on a press anywhere and takes
+/// it. Agent Screen's own windows at the Red Glow's level and above let
+/// clicks through; its own panels at the pop-up menu level (Peek, the
+/// cards) are no menu, and keep the press only where they cover it.
+fn obstruction(window: u32, at: Point) -> Option<String> {
+    let me = std::process::id() as i32;
+    let Some((_, above)) = super::cg::over(window) else {
+        return Some("the Viewer's window is not on screen".into());
+    };
+    for w in above {
+        if w.pid == me && w.layer >= super::native::BORDER_LEVEL as i64 {
+            continue;
+        }
+        if w.alpha <= 0.0 {
+            continue;
+        }
+        let menu =
+            w.layer == super::native::LEVEL_POP_UP_MENU as i64 && !w.on_agent_screen && w.pid != me;
+        let covers = w.bounds.contains((at.x, at.y));
+        if menu || covers {
+            return Some(format!(
+                "{} {} (pid {}, window {}, layer {}, {:?})",
+                if menu {
+                    "a menu is open:"
+                } else {
+                    "a window covers it:"
+                },
+                w.owner,
+                w.pid,
+                w.id,
+                w.layer,
+                w.bounds
+            ));
+        }
+    }
+    None
+}
+
+/// Say why an event that could enter didn't: every press and scroll, and
+/// a move at most once a second.
+fn declined(s: &mut Shared, input: Option<Input>, at: Point, why: &str) {
+    if input.is_none() {
+        if s.declined_noted
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        s.declined_noted = Some(Instant::now());
+    }
+    let by = match input {
+        None => "hover",
+        Some(Input::Press) => "press",
+        Some(Input::Scroll) => "scroll",
+    };
+    log::debug!("passthrough: a {by} at {at:?} stays off: {why}");
+}
+
 /// While Off: the move that enters, or the press or scroll that enters a
 /// live display. None lets the event go on untouched.
 fn off_event(
@@ -358,25 +473,35 @@ fn off_event(
     use CGEventType as T;
     let at = CGEvent::location(Some(cg));
     let at = Point::new(at.x, at.y);
-    if !rules::on_picture(at, g.picture) {
-        return None;
-    }
-    let picture = s.picture?;
-    let holder = s.holder();
     let input = match kind {
         T::MouseMoved => None,
         T::LeftMouseDown | T::RightMouseDown | T::OtherMouseDown => Some(Input::Press),
         T::ScrollWheel => Some(Input::Scroll),
         _ => return None,
     };
-    // Hover never enters a live display; a refused holder never enters:
-    // skip the window list call for both.
-    if !holder.operable() || (input.is_none() && holder == Holder::Live) {
+    if !rules::on_picture(at, g.picture) {
+        // A press near the picture that misses it says where the picture
+        // was taken to be, in case it was stale.
+        let p = g.picture;
+        let near = Rect::new(p.x - 300.0, p.y - 300.0, p.width + 600.0, p.height + 600.0);
+        if input == Some(Input::Press) && near.contains((at.x, at.y)) {
+            declined(s, input, at, &format!("not on the picture {p:?}"));
+        }
         return None;
     }
-    // Another window over the picture, or an open menu, keeps the event.
-    let (_, covered, menu) = super::cg::above(picture.window, (at.x, at.y))?;
-    if covered || menu {
+    let picture = s.picture?;
+    let holder = s.holder();
+    // Hover never enters a live display; a refused holder never enters:
+    // skip the window list call for both.
+    if input.is_none() && holder == Holder::Live {
+        return None;
+    }
+    if !holder.operable() {
+        declined(s, input, at, &format!("the display is {holder:?}"));
+        return None;
+    }
+    if let Some(why) = obstruction(picture.window, at) {
+        declined(s, input, at, &why);
         return None;
     }
     // Another button already down: the observer runs after this tap, so
@@ -520,6 +645,7 @@ fn report(s: &mut Shared, kind: CGEventType) {
 /// Interpret the model's effects in order. `event` is the tapped event,
 /// None for a forced end, which has no event to stamp.
 fn apply(s: &mut Shared, effects: &[Effect], event: Option<&CGEvent>, tapped: Instant) {
+    let mut warped = None;
     for effect in effects {
         match *effect {
             Effect::Disassociate => {
@@ -529,6 +655,15 @@ fn apply(s: &mut Shared, effects: &[Effect], event: Option<&CGEvent>, tapped: In
             Effect::Reassociate => {
                 super::real_input::associate_mouse(true);
                 s.disassociated = false;
+                // Associating again puts the cursor on whole points: a
+                // forced end, with no tapped event to carry the place on,
+                // left it up to 2 device px off `drawn`. A move posted
+                // there lands on the fraction, as a tapped move does.
+                if event.is_none()
+                    && let Some(p) = warped
+                {
+                    post_move(p);
+                }
             }
             Effect::HideSystemCursor => {
                 if !s.hidden {
@@ -553,6 +688,7 @@ fn apply(s: &mut Shared, effects: &[Effect], event: Option<&CGEvent>, tapped: In
                 }
             }
             Effect::WarpTo(p) => {
+                warped = Some(p);
                 let _ = objc2_core_graphics::CGWarpMouseCursorPosition(CGPoint::new(p.x, p.y));
                 if s.state.is_on() {
                     s.display_point = Some(p);
@@ -583,6 +719,23 @@ fn apply(s: &mut Shared, effects: &[Effect], event: Option<&CGEvent>, tapped: In
     }
 }
 
+/// A mouse move at `p`, marked as this module's, so the taps let it by.
+fn post_move(p: Point) {
+    let Some(event) = CGEvent::new_mouse_event(
+        None,
+        CGEventType::MouseMoved,
+        CGPoint::new(p.x, p.y),
+        objc2_core_graphics::CGMouseButton::Left,
+    ) else {
+        return;
+    };
+    CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUserData, OWN_TAG);
+    CGEvent::post(
+        objc2_core_graphics::CGEventTapLocation::HIDEventTap,
+        Some(&event),
+    );
+}
+
 fn note_display_point(stats: &mut Stats, p: Point) {
     let min = stats.display_min.get_or_insert(p);
     min.x = min.x.min(p.x);
@@ -604,6 +757,7 @@ fn note_leave(s: &mut Shared, why: Leave, drawn: Point, effects: &[Effect]) {
         "ms": super::activity::now_ms(),
     });
     log::info!("passthrough: off ({why:?}) at {warp:?}");
+    s.last_leave = Some((Instant::now(), warp.unwrap_or(drawn)));
     s.stats.leaves.push(leave);
     if s.stats.leaves.len() > 32 {
         s.stats.leaves.remove(0);
@@ -641,15 +795,45 @@ pub fn end(why: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The display Passthrough is on and its bounds, for the cursor guard to
-/// skip.
-pub fn on_display() -> Option<Rect> {
+/// What the cursor guard does with the cursor at `at` on an Agent Display.
+pub enum Guard {
+    /// Passthrough holds the pointer there on purpose: leave it, and keep
+    /// the last good place.
+    Hold,
+    /// A leave just put the pointer back at this point, and the guard may
+    /// have read it before the warp landed: leave it, and take this as the
+    /// last good place, never the place from before Passthrough came on.
+    Left(Point),
+}
+
+/// The cursor guard asks before it pulls the cursor off an Agent Display.
+pub fn guard(at: (f64, f64)) -> Option<Guard> {
     if !enabled() {
         return None;
     }
     let s = shared();
-    let display = s.state.display()?;
-    Some(super::cg::display_bounds(display))
+    if let Some(display) = s.state.display()
+        && super::cg::display_bounds(display).contains(at)
+    {
+        return Some(Guard::Hold);
+    }
+    match s.last_leave {
+        Some((when, back)) if when.elapsed() < LEAVE_SETTLES => Some(Guard::Left(back)),
+        _ => None,
+    }
+}
+
+/// The user is working on a display through the Viewer: Passthrough is
+/// on, or went off moments ago. An app they clicked there comes to the
+/// front by their own click, and needs no reminder of where it is.
+pub fn user_is_there() -> bool {
+    if !enabled() {
+        return false;
+    }
+    let s = shared();
+    s.state.is_on()
+        || s.last_leave
+            .is_some_and(|(when, _)| when.elapsed() < Duration::from_secs(2))
 }
 
 // MARK: What the main thread publishes
@@ -688,6 +872,7 @@ pub fn publish_picture(
         _ => None,
     };
     let mut s = shared();
+    s.frame_read = Some(Instant::now());
     if s.state.is_on() {
         let on = s.state.display();
         let held = super::real_input::user_button_down();
@@ -1134,12 +1319,14 @@ pub fn debug_resize(width: f64, height: f64) -> Result<(), String> {
     let window = unsafe { &*(window as *const objc2_app_kit::NSWindow) };
     let f = window.frame();
     let top = f.origin.y + f.size.height;
-    window.setFrame_display(
+    // After the GPUI update this runs in: a GPUI window resized inside one
+    // never hears of it, and kept laying the picture out at its old size.
+    super::native::set_frame_later(
+        window,
         objc2_foundation::NSRect::new(
             objc2_foundation::NSPoint::new(f.origin.x, top - height),
             objc2_foundation::NSSize::new(width, height),
         ),
-        true,
     );
     Ok(())
 }

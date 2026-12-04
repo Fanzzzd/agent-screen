@@ -310,6 +310,7 @@ fn cases(stage: &mut Stage) -> Result<()> {
         stage.pad().to_string(),
     );
     cursor_layer(stage)?;
+    picture_scales(stage)?;
     if env_is("PASSTHROUGH_NO_POINTER", "1") {
         println!("note: PASSTHROUGH_NO_POINTER=1: the checks that move the pointer are skipped");
         return Ok(());
@@ -510,20 +511,78 @@ fn cursor_shape(stage: &mut Stage) -> Result<()> {
     Ok(())
 }
 
+/// The Viewer's widths the speed is measured at: three picture scales.
+const WIDTHS: [f64; 3] = [640.0, 900.0, 1200.0];
+
+/// Size the Viewer to `width` at its aspect, and return the picture's
+/// scale once Passthrough's picture and the Viewer's image agree on it.
+fn resize_to(stage: &Stage, width: f64, aspect: f64) -> Result<f64> {
+    stage.act(json!({ "action": "resize", "width": width, "height": width * aspect }))?;
+    let mut scale = 0.0;
+    for _ in 0..30 {
+        sleep_ms(100);
+        let viewer = stage.control.call("debugViewer", json!({}))?;
+        let (Some(image), Ok(picture), Ok(display)) =
+            (rect(&viewer["image"]), stage.picture(), stage.display())
+        else {
+            continue;
+        };
+        scale = picture[2] / display[2];
+        let agree = image
+            .iter()
+            .zip(picture.iter())
+            .all(|(a, b)| (a - b).abs() < 0.5);
+        let fits = viewer["frame"][2]
+            .as_f64()
+            .is_some_and(|w| (w - width).abs() < 1.0);
+        if agree && fits {
+            break;
+        }
+    }
+    Ok(scale)
+}
+
+/// The Viewer's frame now, and its aspect.
+fn viewer_frame(stage: &Stage) -> Result<(Rect, f64)> {
+    let viewer = stage.control.call("debugViewer", json!({}))?;
+    let frame = rect(&viewer["frame"]).context("debugViewer frame")?;
+    Ok((frame, frame[3] / frame[2]))
+}
+
+/// Sizing the Viewer changes the picture's scale, and Passthrough's picture
+/// follows: the speed is measured at three distinct scales.
+fn picture_scales(stage: &mut Stage) -> Result<()> {
+    let (frame, aspect) = viewer_frame(stage)?;
+    let mut scales = Vec::new();
+    for width in WIDTHS {
+        scales.push(resize_to(stage, width, aspect)?);
+    }
+    stage.act(json!({ "action": "resize", "width": frame[2], "height": frame[3] }))?;
+    sleep_ms(600);
+    let after = viewer_frame(stage)?.0;
+    stage.measure("pictureScales", json!(scales));
+    let distinct = scales.windows(2).all(|w| (w[1] - w[0]).abs() > 0.05);
+    check(
+        "sizing the Viewer gives three distinct picture scales, and Passthrough's picture follows",
+        distinct,
+        format!("scales {scales:?} at widths {WIDTHS:?}, Viewer {frame:?} then {after:?}"),
+    );
+    Ok(())
+}
+
 /// The drawn cursor moves exactly by the motion's deltas at three picture
 /// scales, and the display point by the deltas times the scale.
 fn speed(stage: &mut Stage) -> Result<()> {
-    let viewer = stage.control.call("debugViewer", json!({}))?;
-    let frame = rect(&viewer["frame"]).context("debugViewer frame")?;
-    let aspect = frame[3] / frame[2];
+    let (frame, aspect) = viewer_frame(stage)?;
     let mut latencies = Vec::new();
-    for width in [640.0, 900.0, 1200.0] {
+    let mut scales = Vec::new();
+    for width in WIDTHS {
         stage.off()?;
-        stage.act(json!({ "action": "resize", "width": width, "height": width * aspect }))?;
-        sleep_ms(900);
+        resize_to(stage, width, aspect)?;
         let picture = stage.picture()?;
         let display = stage.display()?;
         let scale = picture[2] / display[2];
+        scales.push(scale);
         stage.hover((400.0, 300.0))?;
         if !stage.wait_state(true, 1000) {
             check(
@@ -580,6 +639,11 @@ fn speed(stage: &mut Stage) -> Result<()> {
     stage.off()?;
     stage.act(json!({ "action": "resize", "width": frame[2], "height": frame[3] }))?;
     sleep_ms(900);
+    check(
+        "the speed was measured at three distinct picture scales",
+        scales.len() == 3 && scales.windows(2).all(|w| (w[1] - w[0]).abs() > 0.05),
+        format!("scales {scales:?}"),
+    );
     let worst = latencies.iter().copied().fold(f64::NAN, f64::max);
     stage.measure("latencyP95Ms", json!(worst));
     check(
