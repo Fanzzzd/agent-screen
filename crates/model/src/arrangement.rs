@@ -99,6 +99,138 @@ impl Side {
     }
 }
 
+/// How the side is chosen (ADR 0026). `Auto` follows Universal Control:
+/// Agent Displays park on the side away from a linked Mac. `Manual` is the
+/// side the user picked, which Agent Screen never changes by itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
+pub enum ParkMode {
+    #[default]
+    Auto,
+    Manual,
+}
+
+impl ParkMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ParkMode::Auto => "auto",
+            ParkMode::Manual => "manual",
+        }
+    }
+}
+
+/// What Settings' Auto / Left / Right selector picks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum ParkChoice {
+    Auto,
+    Side(Side),
+}
+
+impl ParkChoice {
+    pub const ALL: [ParkChoice; 3] = [
+        ParkChoice::Auto,
+        ParkChoice::Side(Side::Left),
+        ParkChoice::Side(Side::Right),
+    ];
+
+    /// The name the control socket uses: `auto`, `left` or `right`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ParkChoice::Auto => "auto",
+            ParkChoice::Side(side) => side.as_str(),
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<ParkChoice> {
+        match text.trim() {
+            "auto" => Some(ParkChoice::Auto),
+            other => Side::parse(other).map(ParkChoice::Side),
+        }
+    }
+}
+
+/// The setting as `park-side-<instance>.json` keeps it:
+/// `{"side": "left" | "right", "mode": "auto" | "manual"}`. `side` is
+/// always the side in effect, so AeroSpace's closet, which reads only
+/// `side` (`"left"`, anything else is right), follows it in Auto too.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
+pub struct ParkSetting {
+    pub mode: ParkMode,
+    pub side: Side,
+}
+
+impl ParkSetting {
+    /// The setting in the file's text. No file, or a file without
+    /// `mode`, as an earlier version wrote, is Auto; a side this version
+    /// doesn't know is right.
+    pub fn parse(text: Option<&str>) -> ParkSetting {
+        let value = text.and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok());
+        let field = |name: &str| {
+            value
+                .as_ref()
+                .and_then(|v| v.get(name))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        };
+        ParkSetting {
+            mode: match field("mode").as_deref().map(str::trim) {
+                Some("manual") => ParkMode::Manual,
+                _ => ParkMode::Auto,
+            },
+            side: field("side")
+                .as_deref()
+                .and_then(Side::parse)
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn to_json(self) -> String {
+        serde_json::json!({ "side": self.side.as_str(), "mode": self.mode.as_str() }).to_string()
+    }
+
+    /// The selector's state.
+    pub fn choice(self) -> ParkChoice {
+        match self.mode {
+            ParkMode::Auto => ParkChoice::Auto,
+            ParkMode::Manual => ParkChoice::Side(self.side),
+        }
+    }
+
+    /// The setting after the user picks `choice`. Auto takes the side
+    /// Universal Control asks for, `recommended`, or keeps the one in
+    /// effect.
+    pub fn chosen(self, choice: ParkChoice, recommended: Option<Side>) -> ParkSetting {
+        match choice {
+            ParkChoice::Auto => ParkSetting {
+                mode: ParkMode::Auto,
+                side: recommended.unwrap_or(self.side),
+            },
+            ParkChoice::Side(side) => ParkSetting {
+                mode: ParkMode::Manual,
+                side,
+            },
+        }
+    }
+
+    /// In Auto, the side to switch to for `recommended`, the side away
+    /// from Universal Control's peer: None when it is the side in effect,
+    /// when no peer side is known, and always in Manual.
+    pub fn follow(self, recommended: Option<Side>) -> Option<Side> {
+        match (self.mode, recommended) {
+            (ParkMode::Auto, Some(side)) if side != self.side => Some(side),
+            _ => None,
+        }
+    }
+
+    /// In Manual, the side Universal Control asks for when the user's
+    /// pick is the peer's side: the window offers it in one click.
+    pub fn conflict(self, recommended: Option<Side>) -> Option<Side> {
+        match (self.mode, recommended) {
+            (ParkMode::Manual, Some(side)) if side != self.side => Some(side),
+            _ => None,
+        }
+    }
+}
+
 /// `rect` mirrored around x = 0. Mirroring twice gives `rect` back.
 fn mirror(rect: &Rect) -> Rect {
     Rect::new(flip(rect.x, rect.width), rect.y, rect.width, rect.height)
@@ -1089,6 +1221,97 @@ fn shares_edge(a: &Rect, b: &Rect) -> bool {
     let overlap = |a0: f64, a1: f64, b0: f64, b1: f64| a1.min(b1) > a0.max(b0);
     ((a.x == b.max_x() || a.max_x() == b.x) && overlap(a.y, a.max_y(), b.y, b.max_y()))
         || ((a.y == b.max_y() || a.max_y() == b.y) && overlap(a.x, a.max_x(), b.x, b.max_x()))
+}
+
+#[cfg(test)]
+mod park_setting_tests {
+    use super::*;
+
+    #[test]
+    fn no_file_or_no_mode_reads_as_auto() {
+        assert_eq!(ParkSetting::parse(None), ParkSetting::default());
+        assert_eq!(ParkSetting::default().mode, ParkMode::Auto);
+        assert_eq!(ParkSetting::default().side, Side::Right);
+        // As 0.1.49 wrote it: a side, no mode.
+        assert_eq!(
+            ParkSetting::parse(Some(r#"{"side":"left"}"#)),
+            ParkSetting {
+                mode: ParkMode::Auto,
+                side: Side::Left
+            }
+        );
+        assert_eq!(
+            ParkSetting::parse(Some(r#"{"side":"left","mode":"manual"}"#)),
+            ParkSetting {
+                mode: ParkMode::Manual,
+                side: Side::Left
+            }
+        );
+        // Unknown values and broken files fall back.
+        assert_eq!(
+            ParkSetting::parse(Some(r#"{"side":"up","mode":"later"}"#)),
+            ParkSetting::default()
+        );
+        assert_eq!(ParkSetting::parse(Some("{")), ParkSetting::default());
+    }
+
+    #[test]
+    fn the_file_always_names_the_side_in_effect() {
+        // AeroSpace's ClosetSide.swift reads `side` alone: "left", else right.
+        let auto_left = ParkSetting {
+            mode: ParkMode::Auto,
+            side: Side::Left,
+        };
+        let text = auto_left.to_json();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["side"], "left");
+        assert_eq!(v["mode"], "auto");
+        assert_eq!(ParkSetting::parse(Some(&text)), auto_left);
+    }
+
+    #[test]
+    fn auto_follows_the_peer_and_manual_never_moves() {
+        let auto = ParkSetting::default();
+        assert_eq!(auto.follow(Some(Side::Left)), Some(Side::Left));
+        assert_eq!(auto.follow(Some(Side::Right)), None);
+        assert_eq!(auto.follow(None), None);
+        let manual = ParkSetting {
+            mode: ParkMode::Manual,
+            side: Side::Right,
+        };
+        assert_eq!(manual.follow(Some(Side::Left)), None);
+        assert_eq!(manual.conflict(Some(Side::Left)), Some(Side::Left));
+        assert_eq!(manual.conflict(Some(Side::Right)), None);
+        assert_eq!(manual.conflict(None), None);
+        assert_eq!(auto.conflict(Some(Side::Left)), None);
+    }
+
+    #[test]
+    fn choosing_sets_the_mode_and_the_side() {
+        let manual_left = ParkSetting {
+            mode: ParkMode::Manual,
+            side: Side::Left,
+        };
+        assert_eq!(manual_left.choice(), ParkChoice::Side(Side::Left));
+        let auto = manual_left.chosen(ParkChoice::Auto, None);
+        assert_eq!(auto.mode, ParkMode::Auto);
+        assert_eq!(auto.side, Side::Left, "no peer: the side stays");
+        assert_eq!(
+            manual_left.chosen(ParkChoice::Auto, Some(Side::Right)).side,
+            Side::Right
+        );
+        assert_eq!(
+            auto.chosen(ParkChoice::Side(Side::Right), Some(Side::Left)),
+            ParkSetting {
+                mode: ParkMode::Manual,
+                side: Side::Right
+            }
+        );
+        for choice in ParkChoice::ALL {
+            assert_eq!(ParkChoice::parse(choice.as_str()), Some(choice));
+        }
+        assert_eq!(ParkChoice::parse("middle"), None);
+    }
 }
 
 #[cfg(test)]

@@ -6,6 +6,12 @@
 //! while it is in use, it stays where it is; once it ends, it crosses to
 //! the right, and the next display parks there.
 //!
+//! Then Auto (ADR 0026): with no side file and a made-up Universal Control
+//! peer on the right (AGENTSCREEN_TEST_UC_PEER), the app parks on the left
+//! by itself and writes `{"side": "left", "mode": "auto"}`, which AeroSpace's
+//! closet reads; Right picked by hand stays right and reports the conflict;
+//! Auto again goes back to the left.
+//!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e parkside
 //!
 //! Makes 2 displays at most, one at a time; the second is usually the
@@ -14,7 +20,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, instance, json, run, sh, sleep_ms, start_test_app, stop_test_app,
+    Control, Value, check, instance, json, park_side_file, run, sh, sleep_ms, start_test_app,
+    stop_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -25,7 +32,7 @@ fn main() -> ExitCode {
     }
     run(|| {
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test();
+        let result = test().and_then(|()| auto());
         // Right again, whatever happened, for the scripts after this one.
         if let Ok(control) = Control::connect() {
             let _ = set_side(&control, "right");
@@ -91,11 +98,72 @@ print(d, CGDisplayVendorNumber(d), CGDisplayModelNumber(d), b.origin.x, b.origin
 }
 
 fn set_side(control: &Control, side: &str) -> Result<String> {
-    let reply = control.call(
+    Ok(choose(control, side)?["side"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string())
+}
+
+/// Pick Auto, Left or Right as the selector does; the reply has the side
+/// in effect, the mode and the side Universal Control asks for.
+fn choose(control: &Control, choice: &str) -> Result<Value> {
+    control.call(
         "debugShow",
-        json!({ "surface": format!("displays-{side}") }),
-    )?;
-    Ok(reply["side"].as_str().unwrap_or_default().to_string())
+        json!({ "surface": format!("displays-{choice}") }),
+    )
+}
+
+/// Auto with a made-up peer on the right, from no side file.
+fn auto() -> Result<()> {
+    stop_test_app();
+    let file = park_side_file()?;
+    let _ = std::fs::remove_file(&file);
+    start_test_app(&[
+        ("AGENTSCREEN_LANG", "en"),
+        ("AGENTSCREEN_TEST_UC_PEER", "right"),
+    ])?;
+    let control = Control::connect()?;
+    // The first read runs at launch, off the main thread.
+    let mut state = Value::Null;
+    for _ in 0..40 {
+        state = choose(&control, "auto")?;
+        if state["side"] == "left" && state["saved"] == true {
+            break;
+        }
+        sleep_ms(250);
+    }
+    check(
+        "Auto parks on the left, away from a Mac linked on the right",
+        state["mode"] == "auto" && state["side"] == "left" && state["recommended"] == "left",
+        state.to_string(),
+    );
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    let stored: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    check(
+        "the file names the side in effect for AeroSpace, in Auto",
+        stored["side"] == "left" && stored["mode"] == "auto",
+        text,
+    );
+    let manual = choose(&control, "right")?;
+    check(
+        "Right picked by hand stays right though the peer is there",
+        manual["mode"] == "manual" && manual["side"] == "right" && manual["recommended"] == "left",
+        manual.to_string(),
+    );
+    sleep_ms(1000);
+    let still = choose(&control, "right")?;
+    check(
+        "Auto doesn't take a manual side back",
+        still["changed"] == false && still["side"] == "right",
+        still.to_string(),
+    );
+    let back = choose(&control, "auto")?;
+    check(
+        "Auto again goes back to the left",
+        back["changed"] == true && back["mode"] == "auto" && back["side"] == "left",
+        back.to_string(),
+    );
+    Ok(())
 }
 
 fn create(control: &Control, key: &str) -> Result<u64> {

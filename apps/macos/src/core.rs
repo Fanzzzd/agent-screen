@@ -14,7 +14,7 @@ use agent_screen_model::phone::{PhoneId, PhoneInfo, PhonePlatform, Phones};
 use agent_screen_model::phone_tree::PhoneTree;
 use agent_screen_model::request::{Answer, Effect, Kind, RequestId, Unanswered};
 use agent_screen_model::retry::Backoff;
-use gpui::{App, AsyncApp, Context, Entity};
+use gpui::{App, AsyncApp, Context, Entity, Task};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -36,8 +36,10 @@ const MADE: usize = 10;
 /// every `TIDY_EVERY`.
 const IDLE: Duration = Duration::from_secs(60);
 const TIDY_EVERY: Duration = Duration::from_secs(15);
-/// `READY` spares stay ready while displays were used within `WARM`, so
-/// that many "+" in a row add no display.
+/// While displays were used within `WARM`, the pool makes spares until
+/// `READY` are ready, so that many "+" in a row add no display, and no
+/// spare expires: up to `SPARES` stay, so idle tidy changes no display
+/// that Universal Control would recompute and send to a linked Mac.
 const WARM: Duration = Duration::from_secs(60 * 60);
 const READY: usize = 2;
 const MADE_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -164,6 +166,15 @@ pub struct Core {
     /// The user changed the side Agent Displays park on in this run: each
     /// display that ends may now cross to it (ADR 0026).
     side_switched: bool,
+    /// The side setting: Auto follows Universal Control, Manual is the
+    /// user's pick (ADR 0026). Its `side` is the side in effect.
+    park: agent_screen_model::arrangement::ParkSetting,
+    /// The side Universal Control's stored links ask for, from the last
+    /// read; None when no link gives one.
+    pub uc_recommended: Option<agent_screen_model::arrangement::Side>,
+    /// A read of Universal Control's links is under way, and another was
+    /// asked for meanwhile.
+    uc_reading: (bool, bool),
     /// Monotonic origin for session activity and disconnect grace timestamps.
     started_at: Instant,
     /// In-flight calls whose `handle` future dropped mid-await (L8).
@@ -198,7 +209,8 @@ const RECLAIM_EVERY: Duration = Duration::from_secs(30 * 60);
 
 impl Core {
     pub fn new() -> Self {
-        display::set_side(crate::park_side::load());
+        let park = crate::park_side::load();
+        display::set_side(park.side);
         let mut displays = Displays::default();
         displays.bind_recorded_owners(windows::recorded_owners_handle());
         displays.transit = agent_screen_model::transit::Transit::new(crate::transit::load());
@@ -233,6 +245,9 @@ impl Core {
             spares: Vec::new(),
             retiring: Vec::new(),
             side_switched: false,
+            park,
+            uc_recommended: None,
+            uc_reading: (false, false),
             started_at: Instant::now(),
             dropped_calls: Default::default(),
             last_used: None,
@@ -573,8 +588,9 @@ impl Core {
     }
 
     /// While the user is idle: release what waited for it, spares kept
-    /// longer than `SPARE_LIFE` among them, and make spares when displays
-    /// were used lately and fewer than `READY` are ready. Window and display
+    /// longer than `SPARE_LIFE` once displays went unused for `WARM` among
+    /// them, and make spares when displays were used lately and fewer than
+    /// `READY` are ready. Window and display
     /// queries run off the UI thread.
     fn tidy(&mut self, cx: &mut Context<Self>) {
         if crate::mac::ime::user_idle() < idle().as_secs_f64() {
@@ -646,13 +662,8 @@ impl Core {
                     .iter()
                     .filter_map(|&id| Self::online_unit_in(id, &online))
                     .collect();
-                let keep = agent_screen_model::spares::keep_spares(
-                    &infos,
-                    warm,
-                    READY,
-                    SPARES,
-                    &live_units,
-                );
+                let keep =
+                    agent_screen_model::spares::keep_spares(&infos, warm, SPARES, &live_units);
                 let mut kept = Vec::new();
                 let mut kept_infos = Vec::new();
                 for ((spare, info), stay) in std::mem::take(&mut core.spares)
@@ -1541,26 +1552,130 @@ impl Core {
         changed
     }
 
-    /// The side of the user's screens Agent Displays park on, as the user
-    /// picked it in Settings (ADR 0026). New displays go there at once,
-    /// and the old side's displays too unless one of them has a session or
-    /// windows: then the old side stays as it is until none has
-    /// (`arrangement::OldSide`). True when it changed.
-    pub fn set_park_side(
+    /// Move the user's displays to `origins` in one display change from
+    /// the Displays window, this instance's displays parked off the new
+    /// arrangement in the same change (`display::arrange`). Windows on a
+    /// display of ours that moved follow it, as after any display change.
+    pub fn arrange(
         &mut self,
-        side: agent_screen_model::arrangement::Side,
+        origins: Vec<(DisplayId, (f64, f64))>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), display::ArrangeError>> {
+        let virtual_ids = self.virtual_ids();
+        self.note_in_use();
+        cx.spawn(async move |this, cx| {
+            let result = display::configure(move || display::arrange(&origins, &virtual_ids)).await;
+            let _ = this.update(cx, |core, cx| core.repark(cx));
+            result
+        })
+    }
+
+    /// The side setting as Settings and the Displays window show it.
+    pub fn park_setting(&self) -> agent_screen_model::arrangement::ParkSetting {
+        self.park
+    }
+
+    /// The user picked Auto, Left or Right (ADR 0026). Left and Right are
+    /// kept as the user's pick; Auto takes the side away from Universal
+    /// Control's peer, or keeps the side in effect when no link gives
+    /// one. True when the setting changed.
+    pub fn choose_park(
+        &mut self,
+        choice: agent_screen_model::arrangement::ParkChoice,
         cx: &mut Context<Self>,
     ) -> bool {
-        if display::side() == side {
+        let next = self.park.chosen(choice, self.uc_recommended);
+        if next == self.park {
             return false;
         }
-        crate::park_side::save(side);
-        display::switch_side(side);
-        log::info!("Agent Displays park on the {} now", side.as_str());
-        self.side_switched = true;
-        self.repark(cx);
-        cx.notify();
+        self.set_park(next, cx);
+        if choice == agent_screen_model::arrangement::ParkChoice::Auto {
+            self.read_uc(cx);
+        }
         true
+    }
+
+    /// Keep `next` and park on its side. New displays go there at once,
+    /// and the old side's displays too unless one of them has a session
+    /// or windows: then the old side stays as it is until none has
+    /// (`arrangement::OldSide`).
+    fn set_park(
+        &mut self,
+        next: agent_screen_model::arrangement::ParkSetting,
+        cx: &mut Context<Self>,
+    ) {
+        let moved = next.side != display::side();
+        self.park = next;
+        crate::park_side::save(next);
+        if moved {
+            display::switch_side(next.side);
+            log::info!(
+                "Agent Displays park on the {} now ({})",
+                next.side.as_str(),
+                next.mode.as_str()
+            );
+            self.side_switched = true;
+            self.repark(cx);
+        }
+        cx.notify();
+    }
+
+    /// Read Universal Control's stored links off the main thread and, in
+    /// Auto, follow them: at launch, after a display change, and every
+    /// `UC_EVERY`, since a link is stored with no display change. Reads
+    /// asked for during one merge into one after it.
+    pub fn read_uc(&mut self, cx: &mut Context<Self>) {
+        if self.uc_reading.0 {
+            self.uc_reading.1 = true;
+            return;
+        }
+        self.uc_reading = (true, false);
+        cx.spawn(async move |this, cx| {
+            let recommended = cx
+                .background_executor()
+                .spawn(async move { crate::park_side::recommended() })
+                .await;
+            let _ = this.update(cx, |core, cx| {
+                let again = core.uc_reading.1;
+                core.uc_reading = (false, false);
+                core.follow_uc(recommended, cx);
+                if again {
+                    core.read_uc(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// What a read of Universal Control's links found. In Auto, the side
+    /// moves away from the peer, and the file is written the first time a
+    /// peer side is known, so AeroSpace's closet follows. Manual stays;
+    /// the Displays window and Settings offer the other side instead.
+    pub fn follow_uc(
+        &mut self,
+        recommended: Option<agent_screen_model::arrangement::Side>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.uc_recommended != recommended {
+            self.uc_recommended = recommended;
+            cx.notify();
+        }
+        if let Some(side) = self.park.follow(recommended) {
+            log::info!(
+                "Universal Control links another Mac on the {}: Agent Displays park on the {}",
+                side.other().as_str(),
+                side.as_str()
+            );
+            self.set_park(
+                agent_screen_model::arrangement::ParkSetting { side, ..self.park },
+                cx,
+            );
+        } else if recommended.is_some()
+            && self.park.mode == agent_screen_model::arrangement::ParkMode::Auto
+            && !crate::park_side::saved()
+        {
+            crate::park_side::save(self.park);
+        }
     }
 
     /// Stop in Auto or YOLO: the chord, the Input Bar's Stop or the menu's.
@@ -2339,6 +2454,22 @@ fn tidy_every() -> Duration {
     TIDY_EVERY
 }
 
+/// How often Universal Control's stored links are read again: a link is
+/// stored when the user first moves the pointer to the other Mac, which
+/// changes no display here.
+const UC_EVERY: Duration = Duration::from_secs(30);
+
+/// Read Universal Control's links now and every `UC_EVERY` (`read_uc`).
+pub fn watch_uc(core: Entity<Core>, cx: &mut App) {
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        loop {
+            core.update(cx, |core, cx| core.read_uc(cx));
+            cx.background_executor().timer(UC_EVERY).await;
+        }
+    })
+    .detach();
+}
+
 /// Releases and the ready spare wait for the user to be idle (`tidy`).
 pub fn watch_idle(core: Entity<Core>, cx: &mut App) {
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -2691,7 +2822,7 @@ mod tests {
         );
         // `keep_spares` keeps both spares so idle `tidy` causes zero churn (M1).
         assert_eq!(
-            agent_screen_model::spares::keep_spares(&infos, true, 2, 3, &[]),
+            agent_screen_model::spares::keep_spares(&infos, true, 3, &[]),
             vec![true, true]
         );
     }

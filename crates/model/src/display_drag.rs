@@ -1,0 +1,574 @@
+//! Arranging the user's own displays in the Displays window, as System
+//! Settings > Displays > Arrange does: a dragged display snaps flush
+//! against another one, with no gap and no overlap, aligned edges catch
+//! within a magnet distance, and every display stays attached to the
+//! others along an edge. Applying puts the main display at 0,0 and
+//! moves the rest by the same amount, as macOS keeps the main display
+//! at the origin.
+//!
+//! Only the user's displays take part. Agent Displays and AeroSpace's
+//! closet are parked by their own rules (`arrangement::plan`) after the
+//! user's displays have moved.
+
+use crate::model::{DisplayId, Rect};
+
+/// How close, in points, an edge must come to an aligned position to
+/// catch on it.
+pub const MAGNET: f64 = 24.;
+/// How long a shared edge must be, in points, for two displays to count
+/// as attached. A corner alone attaches nothing in System Settings.
+pub const MIN_SHARED: f64 = 40.;
+/// Two coordinates this close are the same.
+const EPSILON: f64 = 0.5;
+
+/// One of the user's displays as the editor has it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tile {
+    pub id: DisplayId,
+    pub rect: Rect,
+}
+
+/// Whether two rects overlap over a positive area.
+pub fn overlaps(a: &Rect, b: &Rect) -> bool {
+    a.x < b.max_x() - EPSILON
+        && b.x < a.max_x() - EPSILON
+        && a.y < b.max_y() - EPSILON
+        && b.y < a.max_y() - EPSILON
+}
+
+/// The length of the edge `a` and `b` share, 0 when they share none.
+pub fn shared_edge(a: &Rect, b: &Rect) -> f64 {
+    let span = |a0: f64, a1: f64, b0: f64, b1: f64| (a1.min(b1) - a0.max(b0)).max(0.);
+    let near = |p: f64, q: f64| (p - q).abs() <= EPSILON;
+    let mut best: f64 = 0.;
+    if near(a.max_x(), b.x) || near(b.max_x(), a.x) {
+        best = best.max(span(a.y, a.max_y(), b.y, b.max_y()));
+    }
+    if near(a.max_y(), b.y) || near(b.max_y(), a.y) {
+        best = best.max(span(a.x, a.max_x(), b.x, b.max_x()));
+    }
+    best
+}
+
+/// Whether two displays are attached: an edge of positive length shared.
+pub fn touch(a: &Rect, b: &Rect) -> bool {
+    shared_edge(a, b) > EPSILON
+}
+
+/// Whether every tile reaches every other through shared edges, and no
+/// two overlap: the arrangements macOS accepts as they are.
+pub fn valid(tiles: &[Tile]) -> bool {
+    let overlap = tiles
+        .iter()
+        .enumerate()
+        .any(|(i, a)| tiles[i + 1..].iter().any(|b| overlaps(&a.rect, &b.rect)));
+    !overlap && connected(tiles)
+}
+
+/// Whether every tile reaches every other through shared edges.
+pub fn connected(tiles: &[Tile]) -> bool {
+    if tiles.is_empty() {
+        return true;
+    }
+    let mut reached = vec![false; tiles.len()];
+    reached[0] = true;
+    let mut stack = vec![0];
+    while let Some(i) = stack.pop() {
+        for j in 0..tiles.len() {
+            if !reached[j] && touch(&tiles[i].rect, &tiles[j].rect) {
+                reached[j] = true;
+                stack.push(j);
+            }
+        }
+    }
+    reached.into_iter().all(|r| r)
+}
+
+/// Where tile `id` goes when dragged so that its top-left corner would be
+/// at `to`: the flush spot against another tile nearest to `to`, with
+/// aligned edges caught within `magnet`, overlapping no tile, and keeping
+/// every tile attached. None when `id` is unknown or no spot keeps the
+/// arrangement whole, as with a lone tile.
+pub fn snap(tiles: &[Tile], id: DisplayId, to: (f64, f64), magnet: f64) -> Option<Rect> {
+    let moving = tiles.iter().find(|t| t.id == id)?;
+    let others: Vec<&Tile> = tiles.iter().filter(|t| t.id != id).collect();
+    if others.is_empty() {
+        return None;
+    }
+    let (w, h) = (moving.rect.width, moving.rect.height);
+    let mut spots: Vec<(f64, f64)> = Vec::new();
+    for o in &others {
+        let o = o.rect;
+        // Beside: right of `o`, then left of it, sliding along y.
+        for x in [o.max_x(), o.x - w] {
+            let shared = MIN_SHARED.min(h).min(o.height);
+            let (lo, hi) = (o.y - h + shared, o.max_y() - shared);
+            let y = catch(to.1, lo, hi, &aligned(&others, h, false), magnet);
+            spots.push((x, y));
+        }
+        // Above and below, sliding along x.
+        for y in [o.max_y(), o.y - h] {
+            let shared = MIN_SHARED.min(w).min(o.width);
+            let (lo, hi) = (o.x - w + shared, o.max_x() - shared);
+            let x = catch(to.0, lo, hi, &aligned(&others, w, true), magnet);
+            spots.push((x, y));
+        }
+    }
+    let distance = |(x, y): (f64, f64)| (x - to.0).powi(2) + (y - to.1).powi(2);
+    spots.sort_by(|a, b| distance(*a).total_cmp(&distance(*b)));
+    spots.into_iter().find_map(|(x, y)| {
+        let rect = Rect::new(x.round(), y.round(), w, h);
+        let mut after: Vec<Tile> = tiles.to_vec();
+        for t in &mut after {
+            if t.id == id {
+                t.rect = rect;
+            }
+        }
+        valid(&after).then_some(rect)
+    })
+}
+
+/// The positions along one axis an edge of a `size`-long display aligns
+/// to: the others' starts, ends and centers. `horizontal` reads x, else y.
+fn aligned(others: &[&Tile], size: f64, horizontal: bool) -> Vec<f64> {
+    others
+        .iter()
+        .flat_map(|t| {
+            let (start, len) = if horizontal {
+                (t.rect.x, t.rect.width)
+            } else {
+                (t.rect.y, t.rect.height)
+            };
+            [start, start + len - size, start + (len - size) / 2.]
+        })
+        .collect()
+}
+
+/// `want` kept within `lo..=hi`, caught by the nearest of `targets`
+/// within `magnet` that also lies within range.
+fn catch(want: f64, lo: f64, hi: f64, targets: &[f64], magnet: f64) -> f64 {
+    let free = want.clamp(lo.min(hi), hi.max(lo));
+    targets
+        .iter()
+        .copied()
+        .filter(|t| (lo - EPSILON..=hi + EPSILON).contains(t))
+        .filter(|t| (t - free).abs() <= magnet)
+        .min_by(|a, b| (a - free).abs().total_cmp(&(b - free).abs()))
+        .unwrap_or(free)
+}
+
+/// `tiles` moved together so that `main` sits at 0,0, as macOS keeps the
+/// main display. Unchanged when `main` is unknown.
+pub fn normalize(tiles: &[Tile], main: DisplayId) -> Vec<Tile> {
+    let Some(m) = tiles.iter().find(|t| t.id == main) else {
+        return tiles.to_vec();
+    };
+    let (dx, dy) = (-m.rect.x, -m.rect.y);
+    tiles
+        .iter()
+        .map(|t| Tile {
+            id: t.id,
+            rect: t.rect.offset(dx, dy),
+        })
+        .collect()
+}
+
+/// A drag in progress: the tile, where it was when it started, and its
+/// snapped spot now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Drag {
+    pub id: DisplayId,
+    pub from: Rect,
+}
+
+/// The editor: the arrangement as macOS has it (`live`), the one the user
+/// is making (`tiles`), the main display of each, and the drag under way.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Draft {
+    live: Vec<Tile>,
+    live_main: DisplayId,
+    tiles: Vec<Tile>,
+    main: DisplayId,
+    drag: Option<Drag>,
+}
+
+impl Draft {
+    /// A draft equal to the live arrangement. `main` is the display at
+    /// 0,0; the first tile when none is.
+    pub fn new(live: Vec<Tile>, main: Option<DisplayId>) -> Draft {
+        let main = main
+            .filter(|m| live.iter().any(|t| t.id == *m))
+            .or_else(|| live.first().map(|t| t.id))
+            .unwrap_or_default();
+        Draft {
+            tiles: live.clone(),
+            live,
+            live_main: main,
+            main,
+            drag: None,
+        }
+    }
+
+    /// A fresh read of the displays: kept as the draft when nothing was
+    /// changed, else the draft stays and only `live` moves on, unless the
+    /// set of displays changed, which starts over.
+    pub fn update_live(&mut self, live: Vec<Tile>, main: Option<DisplayId>) {
+        let same_set = {
+            let ids = |v: &[Tile]| {
+                let mut ids: Vec<DisplayId> = v.iter().map(|t| t.id).collect();
+                ids.sort_unstable();
+                ids
+            };
+            ids(&live) == ids(&self.live)
+        };
+        if !self.changed() || !same_set {
+            *self = Draft::new(live, main);
+            return;
+        }
+        self.live = live;
+        self.live_main = main.unwrap_or(self.live_main);
+        // Applied: the draft is what macOS has now, and starts from there.
+        if !self.changed() {
+            *self = Draft::new(self.live.clone(), Some(self.live_main));
+        }
+    }
+
+    pub fn tiles(&self) -> &[Tile] {
+        &self.tiles
+    }
+
+    pub fn live(&self) -> &[Tile] {
+        &self.live
+    }
+
+    pub fn main(&self) -> DisplayId {
+        self.main
+    }
+
+    pub fn drag(&self) -> Option<Drag> {
+        self.drag
+    }
+
+    /// Whether a display can be dragged: there is another to attach to.
+    pub fn arrangeable(&self) -> bool {
+        self.tiles.len() >= 2
+    }
+
+    pub fn rect(&self, id: DisplayId) -> Option<Rect> {
+        self.tiles.iter().find(|t| t.id == id).map(|t| t.rect)
+    }
+
+    /// Start dragging `id`. False when it can't be dragged.
+    pub fn begin(&mut self, id: DisplayId) -> bool {
+        let Some(from) = self.rect(id).filter(|_| self.arrangeable()) else {
+            return false;
+        };
+        self.drag = Some(Drag { id, from });
+        true
+    }
+
+    /// The dragged tile follows the pointer: its top-left corner would be
+    /// at `to`, and it takes the snapped spot nearest to that. Returns
+    /// its spot.
+    pub fn drag_to(&mut self, to: (f64, f64)) -> Option<Rect> {
+        let drag = self.drag?;
+        // Snap against the others as they are, the dragged one back where
+        // the drag started, so a spot is never judged against itself.
+        let mut base = self.tiles.clone();
+        for t in &mut base {
+            if t.id == drag.id {
+                t.rect = drag.from;
+            }
+        }
+        let rect = snap(&base, drag.id, to, MAGNET)?;
+        for t in &mut self.tiles {
+            if t.id == drag.id {
+                t.rect = rect;
+            }
+        }
+        Some(rect)
+    }
+
+    /// The drag ends where the tile is.
+    pub fn end(&mut self) {
+        self.drag = None;
+    }
+
+    /// The drag ends and the tile goes back where it started.
+    pub fn cancel(&mut self) {
+        if let Some(drag) = self.drag.take() {
+            for t in &mut self.tiles {
+                if t.id == drag.id {
+                    t.rect = drag.from;
+                }
+            }
+        }
+    }
+
+    /// Make `id` the main display: the menu bar goes there on Apply.
+    pub fn set_main(&mut self, id: DisplayId) -> bool {
+        if self.main == id || !self.tiles.iter().any(|t| t.id == id) {
+            return false;
+        }
+        self.main = id;
+        true
+    }
+
+    /// Back to the live arrangement.
+    pub fn reset(&mut self) {
+        self.tiles = self.live.clone();
+        self.main = self.live_main;
+        self.drag = None;
+    }
+
+    /// Whether Apply would change anything: a display moved relative to
+    /// the others, or another main display.
+    pub fn changed(&self) -> bool {
+        !self.moves().is_empty()
+    }
+
+    /// The origins Apply sets: the draft with the main display at 0,0,
+    /// each display that would end up somewhere else than it is now.
+    pub fn moves(&self) -> Vec<(DisplayId, (f64, f64))> {
+        normalize(&self.tiles, self.main)
+            .into_iter()
+            .filter(|t| {
+                self.live.iter().find(|l| l.id == t.id).is_none_or(|l| {
+                    (l.rect.x - t.rect.x).abs() > EPSILON || (l.rect.y - t.rect.y).abs() > EPSILON
+                })
+            })
+            .map(|t| (t.id, (t.rect.x, t.rect.y)))
+            .collect()
+    }
+
+    /// The draft as applied: the main display at 0,0.
+    pub fn applied(&self) -> Vec<Tile> {
+        normalize(&self.tiles, self.main)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tile(id: DisplayId, x: f64, y: f64, w: f64, h: f64) -> Tile {
+        Tile {
+            id,
+            rect: Rect::new(x, y, w, h),
+        }
+    }
+
+    /// A built-in laptop display at the origin and a 27" monitor right of
+    /// it, tops aligned.
+    fn desk() -> Vec<Tile> {
+        vec![
+            tile(1, 0., 0., 1728., 1117.),
+            tile(2, 1728., 0., 2560., 1440.),
+        ]
+    }
+
+    #[test]
+    fn edges_touch_only_along_a_positive_length() {
+        let a = Rect::new(0., 0., 100., 100.);
+        assert!(touch(&a, &Rect::new(100., 50., 100., 100.)));
+        assert!(touch(&a, &Rect::new(-100., 0., 100., 100.)));
+        assert!(touch(&a, &Rect::new(20., 100., 50., 50.)));
+        // A corner alone.
+        assert!(!touch(&a, &Rect::new(100., 100., 50., 50.)));
+        // A gap.
+        assert!(!touch(&a, &Rect::new(101., 0., 50., 50.)));
+        assert!(overlaps(&a, &Rect::new(99., 0., 50., 50.)));
+        assert!(!overlaps(&a, &Rect::new(100., 0., 50., 50.)));
+    }
+
+    #[test]
+    fn a_drag_snaps_flush_against_the_nearest_edge() {
+        let tiles = desk();
+        // Dragged to float a little left of the laptop, a bit low.
+        let rect = snap(&tiles, 2, (-2600., 200.), MAGNET).unwrap();
+        assert_eq!(rect.max_x(), 0., "flush with the laptop's left edge");
+        assert_eq!(rect.y, 200.);
+        // Dragged up above the laptop.
+        let rect = snap(&tiles, 2, (-300., -1500.), MAGNET).unwrap();
+        assert_eq!(rect.max_y(), 0., "flush with the laptop's top edge");
+        assert_eq!(rect.x, -300.);
+        // Dragged into the laptop: pushed out to the nearest edge.
+        let rect = snap(&tiles, 2, (1000., 300.), MAGNET).unwrap();
+        assert!(!overlaps(&rect, &tiles[0].rect));
+        assert!(touch(&rect, &tiles[0].rect));
+    }
+
+    #[test]
+    fn aligned_edges_catch_within_the_magnet() {
+        let tiles = desk();
+        // Tops 15 pt apart catch top to top.
+        let rect = snap(&tiles, 2, (1728., 15.), MAGNET).unwrap();
+        assert_eq!((rect.x, rect.y), (1728., 0.));
+        // Bottoms 20 pt apart catch bottom to bottom.
+        let bottom = 1117. - 1440.;
+        let rect = snap(&tiles, 2, (1728., bottom + 20.), MAGNET).unwrap();
+        assert_eq!(rect.max_y(), 1117.);
+        // Centers 10 pt apart catch center to center.
+        let center = (1117. - 1440.) / 2.;
+        let rect = snap(&tiles, 2, (1728., center - 10.), MAGNET).unwrap();
+        assert_eq!(rect.y, center.round());
+        // Past the magnet, the spot is where the user put it.
+        let rect = snap(&tiles, 2, (1728., 100.), MAGNET).unwrap();
+        assert_eq!(rect.y, 100.);
+        // Left edges align for a display dropped above.
+        let rect = snap(&tiles, 2, (12., -1500.), MAGNET).unwrap();
+        assert_eq!((rect.x, rect.max_y()), (0., 0.));
+        // Right edges too.
+        let rect = snap(&tiles, 2, (1728. - 2560. - 18., 1200.), MAGNET).unwrap();
+        assert_eq!((rect.max_x(), rect.y), (1728., 1117.));
+    }
+
+    #[test]
+    fn a_snapped_spot_always_shares_a_real_edge() {
+        let tiles = desk();
+        // Far off a corner: slid back until the shared edge is long enough.
+        let rect = snap(&tiles, 2, (1728., -3000.), MAGNET).unwrap();
+        assert!(shared_edge(&rect, &tiles[0].rect) >= MIN_SHARED - 0.5);
+        let rect = snap(&tiles, 2, (5000., 5000.), MAGNET).unwrap();
+        assert!(shared_edge(&rect, &tiles[0].rect) >= MIN_SHARED - 0.5);
+    }
+
+    #[test]
+    fn spots_are_whole_points() {
+        let tiles = desk();
+        let rect = snap(&tiles, 2, (1728.4, 333.6), 0.).unwrap();
+        assert_eq!((rect.x, rect.y), (1728., 334.));
+    }
+
+    #[test]
+    fn moving_the_middle_display_never_strands_another() {
+        // Laptop, monitor right of it, and a third right of the monitor.
+        let tiles = vec![
+            tile(1, 0., 0., 1728., 1117.),
+            tile(2, 1728., 0., 1920., 1080.),
+            tile(3, 3648., 0., 1920., 1080.),
+        ];
+        assert!(valid(&tiles));
+        // Dragging the middle one above the laptop would leave 3 floating.
+        let rect = snap(&tiles, 2, (0., -1080.), MAGNET).unwrap();
+        let mut after = tiles.clone();
+        after[1].rect = rect;
+        assert!(valid(&after), "{rect:?}");
+        assert!(touch(&rect, &tiles[2].rect), "still holds the third");
+    }
+
+    #[test]
+    fn a_lone_display_has_nowhere_to_go() {
+        let tiles = vec![tile(1, 0., 0., 1728., 1117.)];
+        assert_eq!(snap(&tiles, 1, (100., 100.), MAGNET), None);
+        assert_eq!(snap(&tiles, 9, (100., 100.), MAGNET), None);
+        let mut draft = Draft::new(tiles, Some(1));
+        assert!(!draft.arrangeable());
+        assert!(!draft.begin(1));
+        assert!(!draft.changed());
+    }
+
+    #[test]
+    fn normalizing_puts_the_main_display_at_the_origin() {
+        let tiles = vec![
+            tile(1, 0., 0., 1728., 1117.),
+            tile(2, 1728., -200., 2560., 1440.),
+        ];
+        let n = normalize(&tiles, 2);
+        assert_eq!((n[1].rect.x, n[1].rect.y), (0., 0.));
+        assert_eq!((n[0].rect.x, n[0].rect.y), (-1728., 200.));
+        assert_eq!(normalize(&tiles, 7), tiles);
+    }
+
+    #[test]
+    fn a_draft_drags_resets_and_lists_its_moves() {
+        let mut draft = Draft::new(desk(), Some(1));
+        assert!(draft.arrangeable());
+        assert!(!draft.changed());
+        assert!(draft.begin(2));
+        // Several moves in one drag snap against where the drag began.
+        draft.drag_to((1800., 400.));
+        let rect = draft.drag_to((-2560., 10.)).unwrap();
+        assert_eq!((rect.x, rect.y), (-2560., 0.));
+        draft.end();
+        assert!(draft.changed());
+        assert_eq!(draft.moves(), vec![(2, (-2560., 0.))]);
+        draft.reset();
+        assert!(!draft.changed());
+        assert_eq!(draft.tiles(), desk().as_slice());
+    }
+
+    #[test]
+    fn cancel_puts_the_tile_back() {
+        let mut draft = Draft::new(desk(), Some(1));
+        draft.begin(2);
+        draft.drag_to((-2560., 0.));
+        draft.cancel();
+        assert!(!draft.changed());
+        assert_eq!(draft.drag(), None);
+    }
+
+    #[test]
+    fn set_main_moves_every_display_so_the_new_main_is_at_the_origin() {
+        let mut draft = Draft::new(desk(), Some(1));
+        assert!(!draft.set_main(1));
+        assert!(!draft.set_main(42));
+        assert!(draft.set_main(2));
+        assert!(draft.changed());
+        let mut moves = draft.moves();
+        moves.sort_by_key(|m| m.0);
+        assert_eq!(moves, vec![(1, (-1728., 0.)), (2, (0., 0.))]);
+        let applied = draft.applied();
+        assert!(valid(&applied));
+        draft.reset();
+        assert_eq!(draft.main(), 1);
+    }
+
+    #[test]
+    fn a_drag_of_the_main_display_moves_the_others_on_apply() {
+        // Dragging the laptop (main) to the right of the monitor: on Apply
+        // the laptop stays at 0,0 and the monitor goes left of it.
+        let mut draft = Draft::new(desk(), Some(1));
+        draft.begin(1);
+        draft.drag_to((4288., 0.));
+        draft.end();
+        assert_eq!(draft.moves(), vec![(2, (-2560., 0.))]);
+    }
+
+    #[test]
+    fn a_fresh_read_replaces_an_unchanged_draft_and_keeps_a_changed_one() {
+        let mut draft = Draft::new(desk(), Some(1));
+        let moved = vec![
+            tile(1, 0., 0., 1728., 1117.),
+            tile(2, 1728., 100., 2560., 1440.),
+        ];
+        draft.update_live(moved.clone(), Some(1));
+        assert_eq!(draft.tiles(), moved.as_slice());
+        // A change of the user's survives a read.
+        draft.begin(2);
+        draft.drag_to((-2560., 0.));
+        draft.end();
+        draft.update_live(desk(), Some(1));
+        assert!(draft.changed());
+        // Another set of displays starts over.
+        draft.update_live(vec![tile(1, 0., 0., 1728., 1117.)], Some(1));
+        assert!(!draft.changed());
+        assert_eq!(draft.tiles().len(), 1);
+    }
+
+    #[test]
+    fn three_displays_can_stack_and_align() {
+        let tiles = vec![
+            tile(1, 0., 0., 1728., 1117.),
+            tile(2, 1728., 0., 1920., 1080.),
+            tile(3, -1920., 0., 1920., 1080.),
+        ];
+        let mut draft = Draft::new(tiles, Some(1));
+        draft.begin(3);
+        // Dropped above the laptop, left edges 10 pt apart.
+        let rect = draft.drag_to((10., -1100.)).unwrap();
+        assert_eq!((rect.x, rect.max_y()), (0., 0.));
+        draft.end();
+        assert!(valid(&draft.applied()));
+    }
+}

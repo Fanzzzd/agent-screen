@@ -456,6 +456,12 @@ pub struct Shell {
     recordings: Option<WindowHandle<Recordings>>,
     /// The Displays window, while it is open.
     displays: Option<WindowHandle<Displays>>,
+    /// The side setting and Universal Control's side as Settings and the
+    /// Displays window last showed them.
+    park_seen: (
+        agent_screen_model::arrangement::ParkSetting,
+        Option<agent_screen_model::arrangement::Side>,
+    ),
     /// The agents whose MCP servers loaded the tools, first to last.
     agent_ready: Vec<String>,
     /// The client that last loaded the tools, in this run or an earlier
@@ -1156,6 +1162,7 @@ impl Shell {
             setup: None,
             recordings: None,
             displays: None,
+            park_seen: Default::default(),
             agent_ready: Vec::new(),
             tools_last: native::tools_last_loaded(),
             report_card: None,
@@ -1345,6 +1352,7 @@ impl Shell {
                     core.repark(cx);
                     core.hold_modes(cx);
                     core.relabel();
+                    core.read_uc(cx);
                 });
                 self.streams.update(cx, |s, cx| s.restart_misrouted(cx));
                 self.schedule_guard(cx);
@@ -1390,6 +1398,17 @@ impl Shell {
         if helper.is_some() && helper != self.colorsync {
             self.colorsync = helper;
             self.push_setup(cx);
+        }
+        let park = {
+            let core = self.core.read(cx);
+            (core.park_setting(), core.uc_recommended)
+        };
+        if park != self.park_seen {
+            self.park_seen = park;
+            self.push_setup(cx);
+            if let Some(handle) = self.displays {
+                let _ = handle.update(cx, |d, _, cx| d.set_park(park, cx));
+            }
         }
         // Sparkle's Install and Relaunch asks this count on the main thread,
         // whenever the user clicks it: keep it current, not only while an
@@ -2364,17 +2383,51 @@ impl Shell {
         self.unrestricted_confirm
     }
 
-    /// The side Agent Displays park on, as Settings' segment sets it.
-    pub fn choose_park_side(
+    /// Auto, Left or Right, as Settings' and the Displays window's
+    /// selector sets it.
+    pub fn choose_park(
         &mut self,
-        side: agent_screen_model::arrangement::Side,
+        choice: agent_screen_model::arrangement::ParkChoice,
         cx: &mut Context<Self>,
     ) -> bool {
         let changed = self
             .core
-            .update(cx, |core, cx| core.set_park_side(side, cx));
+            .update(cx, |core, cx| core.choose_park(choice, cx));
         self.push_setup(cx);
         changed
+    }
+
+    /// The side setting and Universal Control's side, for the Displays
+    /// window.
+    pub fn park_state(
+        &self,
+        cx: &App,
+    ) -> (
+        agent_screen_model::arrangement::ParkSetting,
+        Option<agent_screen_model::arrangement::Side>,
+    ) {
+        let core = self.core.read(cx);
+        (core.park_setting(), core.uc_recommended)
+    }
+
+    /// A fresh read the Displays window made: Auto follows it at once.
+    pub fn uc_read(
+        &mut self,
+        recommended: Option<agent_screen_model::arrangement::Side>,
+        cx: &mut Context<Self>,
+    ) {
+        self.core
+            .update(cx, |core, cx| core.follow_uc(recommended, cx));
+    }
+
+    /// Move the user's displays to `origins` in one display change, Agent
+    /// Displays parked off the new arrangement in the same change.
+    pub fn arrange(
+        &mut self,
+        origins: Vec<(DisplayId, (f64, f64))>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), crate::mac::display::ArrangeError>> {
+        self.core.update(cx, |core, cx| core.arrange(origins, cx))
     }
 
     /// Turn On YOLO, in the confirmation: the glow previews once for 2 s.
@@ -7260,8 +7313,13 @@ impl Shell {
             ..Default::default()
         };
         let weak = cx.entity().downgrade();
+        let park = self.park_state(cx);
         match cx.open_window(options, |window, cx| {
-            cx.new(|cx| Displays::new(weak, preview, window, cx))
+            cx.new(|cx| {
+                let mut displays = Displays::new(weak, preview, window, cx);
+                displays.set_park(park, cx);
+                displays
+            })
         }) {
             Ok(handle) => {
                 self.displays = Some(handle);
@@ -7271,6 +7329,25 @@ impl Shell {
             }
             Err(error) => log::warn!("displays window: {error}"),
         }
+    }
+
+    /// A script's action in the Displays window's arrangement editor
+    /// (`Displays::debug_arrange`). Err while the window is closed.
+    pub fn displays_arrange(
+        &mut self,
+        action: &str,
+        id: Option<DisplayId>,
+        to: Option<(f64, f64)>,
+        fail: bool,
+        hold: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        let handle = self.displays.ok_or("the Displays window is closed")?;
+        handle
+            .update(cx, |displays, _, cx| {
+                displays.debug_arrange(action, id, to, fail, hold, cx)
+            })
+            .map_err(|e| e.to_string())?
     }
 
     /// What the Displays window shows, or None while it is closed.
@@ -7995,7 +8072,7 @@ impl Shell {
         let aerospace = self.aerospace;
         let pinned: Vec<String> = self.conflicts.iter().map(|(w, _)| w.clone()).collect();
         let wallpaper = crate::mac::app::custom_wallpaper();
-        let park_side = crate::mac::display::side();
+        let park = self.park_state(cx);
         let reports_on = self.reports.automatic;
         let transit_on = self.core.read(cx).displays.transit.enabled;
         let spaces_shared = self.spaces_shared || self.spaces_preview;
@@ -8032,7 +8109,7 @@ impl Shell {
                 setup.aerospace = aerospace;
                 setup.pinned = pinned;
                 setup.wallpaper = wallpaper;
-                setup.park_side = park_side;
+                (setup.park, setup.uc_recommended) = park;
                 setup.reports_on = reports_on;
                 setup.transit_on = transit_on;
                 setup.spaces_shared = spaces_shared;

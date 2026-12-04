@@ -555,6 +555,28 @@ pub(super) async fn handle(
         // tiles it draws and the diagnosis, in English, with the window's
         // own lines while it is open. Read fresh while it is closed.
         "debugDisplaysState" => debug_displays_state(cx).await,
+        // The Displays window's arrangement editor, as the user drives it:
+        // `action` drag (`id`, `x`, `y`: the top-left corner the screen
+        // would take before it snaps), select, main (`id`), reset, or
+        // apply, which a script may run on a preview only (`fail` makes it
+        // fail as macOS would). A drag with `hold` stays under way, as with
+        // the button down, until `drop`. The window must be open.
+        "debugDisplaysArrange" => {
+            let action = p.string("action").unwrap_or_default();
+            let id = p.int("id").map(|v| v as DisplayId);
+            let to = p.number("x").zip(p.number("y"));
+            let fail = p.flag("fail");
+            let hold = p.flag("hold");
+            match crate::ui::shell::current() {
+                None => Err(ControlError::failed("no UI")),
+                Some(shell) => shell
+                    .update(cx, |shell, cx| {
+                        shell.displays_arrange(&action, id, to, fail, hold, cx)
+                    })
+                    .map_err(|e| ControlError::failed(e.to_string()))
+                    .and_then(|r| r.map_err(ControlError::invalid)),
+            }
+        }
         "debugShow" => debug_show(core, connection, p, cx).await,
         "debugGlow" => debug_glow(p, cx).await,
         // The e2e instance only: it shows the user's activity, Kept
@@ -1258,6 +1280,26 @@ fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncApp) -> Value
     reply
 }
 
+/// The side setting as the e2e scripts read it: the side in effect, the
+/// mode, the side Universal Control asks for, and whether the file exists.
+fn park_state(
+    shell: &gpui::WeakEntity<crate::ui::shell::Shell>,
+    changed: bool,
+    cx: &mut AsyncApp,
+) -> Result<Value, ControlError> {
+    let (park, recommended) = shell
+        .update(cx, |shell, cx| shell.park_state(cx))
+        .map_err(|e| ControlError::failed(e.to_string()))?;
+    Ok(json!({
+        "changed": changed,
+        "side": crate::mac::display::side().as_str(),
+        "settingSide": park.side.as_str(),
+        "mode": park.mode.as_str(),
+        "recommended": recommended.map(|s| s.as_str()),
+        "saved": crate::park_side::saved(),
+    }))
+}
+
 async fn debug_displays_state(cx: &mut AsyncApp) -> Result<Value, ControlError> {
     let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
     let open = shell
@@ -1530,10 +1572,13 @@ async fn debug_show(
             .map_err(ControlError::failed)?;
         return Ok(core.read_with(cx, |c, _| transit_state(c)));
     }
-    if let Some(side) = match surface.as_str() {
+    if let Some(choice) = match surface.as_str() {
         "setup-displays" => Some(None),
-        "displays-left" => Some(Some(agent_screen_model::arrangement::Side::Left)),
-        "displays-right" => Some(Some(agent_screen_model::arrangement::Side::Right)),
+        "displays-auto" | "displays-left" | "displays-right" => {
+            Some(agent_screen_model::arrangement::ParkChoice::parse(
+                surface.trim_start_matches("displays-"),
+            ))
+        }
         _ => None,
     } {
         if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
@@ -1543,18 +1588,15 @@ async fn debug_show(
         }
         let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
         let changed = shell
-            .update(cx, |shell, cx| match side {
-                Some(side) => shell.choose_park_side(side, cx),
+            .update(cx, |shell, cx| match choice {
+                Some(choice) => shell.choose_park(choice, cx),
                 None => {
                     shell.open_setup(cx);
                     false
                 }
             })
             .map_err(|e| ControlError::failed(e.to_string()))?;
-        return Ok(json!({
-            "changed": changed,
-            "side": crate::mac::display::side().as_str(),
-        }));
+        return park_state(&shell, changed, cx);
     }
     // The mode, as the user would change it, on the e2e instance only:
     // a test never changes the developer's mode (ADR 0025).

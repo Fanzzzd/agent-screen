@@ -16,7 +16,19 @@ With no user display online at all, as with the lid closed and no external scree
 
 ## The setting
 
-Settings > Agent Displays > Side of Your Screens, Left or Right, default Right. Each instance keeps it in `park-side-<instance>.json`, so the e2e instance never moves the developer's displays. The file stores a name (`left`, `right`); a name this version doesn't know reads as Right, which leaves room for a later `auto` that reads Universal Control's own configuration.
+Settings > Agent Displays > Side of Your Screens, and the same selector in the Displays window: Auto, Left or Right, default Auto (2026-12-04). Each instance keeps it in `park-side-<instance>.json`, so the e2e instance never moves the developer's displays. The file holds `{"side": "left" | "right", "mode": "auto" | "manual"}` (`arrangement::ParkSetting`). `side` is always the side in effect, in Auto too: the owner's AeroSpace fork (`ClosetSide.swift`) watches the default instance's file, reads `side` alone (`"left"`, anything else is right) and puts its closet in the bottom corner on that side, so the closet leaves the peer's edge with the Agent Displays. No file, or a file without `mode` as 0.1.49 and earlier wrote, is Auto with the file's side; a side this version doesn't know is right.
+
+### Auto
+
+Auto parks away from the other Macs Universal Control has stored links to (`uc::recommended_side`): a link whose side is known, on a user display or a hidden one, puts the peer on that side, and Agent Displays park on the other. Peers on both sides leave no free side, and no link with a known side tells nothing: then the side in effect stays, never a fallback to Right, so a link that goes offline (`EndpointOffline`) or a read that fails moves nothing. Who holds an outer edge with no stored link (`EdgeHeld`) is no peer and moves nothing either; the window offers Park on … for it.
+
+The developer's own link ran from the peer's built-in display to AeroSpace's closet, with the same built-in display UUID on both Macs. `diagnose` already took the closet's end as this Mac's, since a shared built-in display against one that isn't tells the ends apart, but gave no side. It now gives the side too: the closet, an Agent Display or another non-built-in display that resolves here is this Mac's, so its edge is known. Two ends neither built in, or the same display at both ends, still give none.
+
+`Core` reads the links off the main thread at launch, after every display change, every 30 s (a link is stored when the user first moves the pointer across, which changes no display here), when the Displays window reads, and when the user picks Auto. In Auto a new side goes through the same switch as a click (`set_park`), and the file is written as soon as a peer side is known, even when it is the side in effect, so AeroSpace has a file to follow. The resolved side changes only when the stored links change, so displays parking on the new side, which changes the displays and triggers another read, find the same side and move nothing more.
+
+Left and Right are Manual: Agent Screen never changes them. When the pick is the peer's side, Settings says so in orange and the Displays window offers Park on the other side; Auto is one click in the same selector.
+
+A test build on the e2e instance takes a made-up peer from `AGENTSCREEN_TEST_UC_PEER` (`left`, `right`, `none`), so scripts never depend on the developer's own link.
 
 ## Switching sides
 
@@ -39,4 +51,4 @@ While the switch is under way, Agent Displays may sit on both sides. Settings sa
 
 ## Not done here
 
-Detecting the side from Universal Control's configuration, storing the parked arrangement permanently (ADR 0020), and moving AeroSpace's closet, which holds the right edge whenever no Agent Display does.
+Storing every parked arrangement permanently (ADR 0020). The Displays window's Apply, which moves the user's screens (ADR 0034), stores its configuration permanently, Agent Displays parked off the new arrangement in it.

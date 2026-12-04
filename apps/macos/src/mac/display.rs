@@ -1680,6 +1680,70 @@ fn tuck_away_restoring(
     !parking_refused() && restored && placed(id, &self::screens(&after, virtual_ids, &[]), arriving)
 }
 
+/// Why the user's arrangement from the Displays window didn't apply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArrangeError {
+    /// macOS refused the display configuration, with its `CGError`.
+    Refused(i32),
+    /// A display to move is no longer online, or is no user display.
+    Changed,
+    /// macOS took the configuration but put display `id` elsewhere.
+    Moved(u32),
+}
+
+/// Move the user's displays to `origins`, the main display at 0,0, in one
+/// display configuration, and park this instance's displays off the new
+/// arrangement in the same configuration, so no Agent Display ever meets
+/// a moved screen along an edge. Stored permanently, as System Settings
+/// stores the user's arrangement. Runs on the display worker
+/// (`configure`): the configuration waits on WindowServer.
+pub fn arrange(origins: &[(u32, (f64, f64))], virtual_ids: &[u32]) -> Result<(), ArrangeError> {
+    let online = cg::active_displays();
+    if origins
+        .iter()
+        .any(|&(d, _)| !online.contains(&d) || cg::is_agent_screen(d))
+    {
+        return Err(ArrangeError::Changed);
+    }
+    let screens = screens(&online, virtual_ids, origins);
+    let parked = plan(&screens, &[]);
+    let code = unsafe {
+        let mut config = std::ptr::null_mut();
+        let begun = CGBeginDisplayConfiguration(&mut config);
+        if begun != 0 {
+            return Err(ArrangeError::Refused(begun));
+        }
+        for &(d, (x, y)) in origins.iter().chain(&parked) {
+            CGConfigureDisplayOrigin(config, d, x.round() as i32, y.round() as i32);
+        }
+        CGCompleteDisplayConfiguration(config, PERMANENTLY)
+    };
+    if code != 0 {
+        log::warn!("arrangement {origins:?}: refused ({code})");
+        return Err(ArrangeError::Refused(code));
+    }
+    log::info!("arrangement: user displays {origins:?}, Agent Displays {parked:?}");
+    // WindowServer reports the new bounds a moment after the change.
+    let started = std::time::Instant::now();
+    loop {
+        let off = origins.iter().find(|&&(d, (x, y))| {
+            let now = cg::display_bounds(d);
+            (now.x - x).abs() > 0.5 || (now.y - y).abs() > 0.5
+        });
+        match off {
+            None => return Ok(()),
+            Some(&(d, _)) if started.elapsed().as_secs() >= 3 => {
+                log::warn!(
+                    "arrangement: display {d} is at {:?}, not where it was put",
+                    cg::display_bounds(d)
+                );
+                return Err(ArrangeError::Moved(d));
+            }
+            Some(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+}
+
 /// The side Agent Screen's displays park on, and the displays of ours that
 /// are busy: with a session (`in_use`), or with windows left on a spare or
 /// ended display (`with_windows`). While one of them sits on the old side
