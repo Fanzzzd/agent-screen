@@ -342,6 +342,14 @@ fn hidden_line(inventory: &Inventory) -> Option<String> {
             )
             .into(),
         ),
+        (1, false) => Some(t("1 Agent Display is not shown", "未显示 1 个 Agent 显示器").into()),
+        (1, true) => Some(
+            t(
+                "1 Agent Display and AeroSpace's hidden display are not shown",
+                "未显示 1 个 Agent 显示器和 AeroSpace 的隐藏屏",
+            )
+            .into(),
+        ),
         (n, false) => Some(tf!(
             "{n} Agent Displays are not shown",
             "未显示 {n} 个 Agent 显示器"
