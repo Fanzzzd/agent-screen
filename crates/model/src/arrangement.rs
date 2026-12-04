@@ -9,9 +9,9 @@
 //! stacks on the one below. macOS won't leave a display floating
 //! unattached, so the grid grows from a corner a user display actually has,
 //! not from the corner of their union, which is empty when the screens' tops
-//! don't line up (#155). A row is as wide as the user's displays, so the
-//! whole arrangement stays close to square and System Settings shows the
-//! user's displays at a usable size. Unparked displays go in serial order;
+//! don't line up (#155). A row is as wide as the user's displays, or wider
+//! when that keeps the whole arrangement closer to square, so System
+//! Settings shows the user's displays at a usable size. Unparked displays go in serial order;
 //! displays already parked safely stay put so windows on them keep their
 //! session (#204).
 //!
@@ -378,66 +378,160 @@ fn corner_right(screens: &[Screen]) -> Option<(f64, f64)> {
 /// slot (#204). If a vacated slot would leave a pinned display floating, macOS
 /// would refuse the layout and move displays itself, so `plan` unpins one
 /// disconnected display at a time from the far end until every display is
-/// connected to a user screen.
+/// connected to a user screen. The rows of the unparked displays are as wide
+/// as `wrap_width` picks.
 fn plan_right(screens: &[Screen]) -> Vec<(u32, (f64, f64))> {
-    let (Some(user), Some((right, top))) = (user_bounds(screens), corner_right(screens)) else {
-        return Vec::new();
-    };
-    // Keep clear of fixed displays above the corner: another instance's
-    // grid. AeroSpace's closet hangs below, out of the way.
-    let fixed: Vec<Rect> = screens
-        .iter()
-        .filter(|s| s.role == Role::Fixed && s.rect.y < top && s.rect.max_x() > right)
-        .map(|s| s.rect)
-        .collect();
-    let mut start = right;
-    while let Some(end) = fixed
-        .iter()
-        .filter(|f| f.x <= start && f.max_x() > start)
-        .map(|f| f.max_x())
-        .reduce(f64::max)
-    {
-        start = end;
-    }
-    let row_limit = start + user.width;
-    let mut ours: Vec<(u64, u32, Rect)> = screens
-        .iter()
-        .filter_map(|s| match s.role {
-            Role::Ours { order } => Some((order, s.id, s.rect)),
-            _ => None,
-        })
-        .collect();
-    ours.sort_by_key(|&(order, id, _)| (order, id));
+    Grid::new(screens).map_or_else(Vec::new, |grid| grid.plan(grid.start + wrap_width(&grid)))
+}
 
-    let mut pinned_allowed: Vec<u32> = ours.iter().map(|&(_, id, _)| id).collect();
-    loop {
-        let placed = place_grid(
+/// What `plan_right` lays out: the screens, the corner the grid grows from
+/// (`start`, `top`), the width of the user's displays, the fixed displays it
+/// keeps clear of, and ours in serial order.
+struct Grid<'a> {
+    screens: &'a [Screen],
+    start: f64,
+    top: f64,
+    users_width: f64,
+    fixed: Vec<Rect>,
+    ours: Vec<(u64, u32, Rect)>,
+}
+
+impl<'a> Grid<'a> {
+    /// None without a user display to arrange around.
+    fn new(screens: &'a [Screen]) -> Option<Grid<'a>> {
+        let user = user_bounds(screens)?;
+        let (right, top) = corner_right(screens)?;
+        // Keep clear of fixed displays above the corner: another instance's
+        // grid. AeroSpace's closet hangs below, out of the way.
+        let fixed: Vec<Rect> = screens
+            .iter()
+            .filter(|s| s.role == Role::Fixed && s.rect.y < top && s.rect.max_x() > right)
+            .map(|s| s.rect)
+            .collect();
+        let mut start = right;
+        while let Some(end) = fixed
+            .iter()
+            .filter(|f| f.x <= start && f.max_x() > start)
+            .map(|f| f.max_x())
+            .reduce(f64::max)
+        {
+            start = end;
+        }
+        let mut ours: Vec<(u64, u32, Rect)> = screens
+            .iter()
+            .filter_map(|s| match s.role {
+                Role::Ours { order } => Some((order, s.id, s.rect)),
+                _ => None,
+            })
+            .collect();
+        ours.sort_by_key(|&(order, id, _)| (order, id));
+        Some(Grid {
             screens,
             start,
             top,
-            row_limit,
-            &fixed,
-            &ours,
-            &pinned_allowed,
-        );
-        let planned_screens = with_origins(screens, &placed);
-        let reached = reachable_from_user(&planned_screens);
-        let drop_pin = pinned_allowed
-            .iter()
-            .copied()
-            .filter(|id| !reached.contains(id))
-            .max_by(|&a, &b| {
-                let ra = ours.iter().find(|&&(_, id, _)| id == a).unwrap().2;
-                let rb = ours.iter().find(|&&(_, id, _)| id == b).unwrap().2;
-                (-ra.y, ra.x)
-                    .partial_cmp(&(-rb.y, rb.x))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-        match drop_pin {
-            Some(id) => pinned_allowed.retain(|&p| p != id),
-            None => return placed,
+            users_width: user.width,
+            fixed,
+            ours,
+        })
+    }
+
+    /// The plan with rows that end at `row_limit`. Pinned displays keep their
+    /// origins; if a vacated slot would leave one floating, it is unpinned,
+    /// one at a time from the far end, until every display is connected.
+    fn plan(&self, row_limit: f64) -> Vec<(u32, (f64, f64))> {
+        let ours = &self.ours;
+        let mut pinned_allowed: Vec<u32> = ours.iter().map(|&(_, id, _)| id).collect();
+        loop {
+            let placed = place_grid(
+                self.screens,
+                self.start,
+                self.top,
+                row_limit,
+                &self.fixed,
+                ours,
+                &pinned_allowed,
+            );
+            let planned_screens = with_origins(self.screens, &placed);
+            let reached = reachable_from_user(&planned_screens);
+            let drop_pin = pinned_allowed
+                .iter()
+                .copied()
+                .filter(|id| !reached.contains(id))
+                .max_by(|&a, &b| {
+                    let ra = ours.iter().find(|&&(_, id, _)| id == a).unwrap().2;
+                    let rb = ours.iter().find(|&&(_, id, _)| id == b).unwrap().2;
+                    (-ra.y, ra.x)
+                        .partial_cmp(&(-rb.y, rb.x))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            match drop_pin {
+                Some(id) => pinned_allowed.retain(|&p| p != id),
+                None => return placed,
+            }
         }
     }
+}
+
+/// How wide a row of the grid is: as wide as the user's displays, or wider
+/// when that brings the whole arrangement closer to square, so System
+/// Settings' Arrange page shrinks the user's displays less (ADR 0018).
+///
+/// Each candidate holds a whole number of the widest of ours. Each is
+/// scored on the bounding box of everything after its plan: user displays,
+/// fixed ones, pinned displays where they stay, and the grid in its actual
+/// sizes. The score is the box's longer side. A candidate that leaves a
+/// display floating is skipped. A candidate beats the user's width only
+/// when it moves fewer parked displays, or as few with a strictly lower
+/// score, so an arrangement with nothing to gain packs as before.
+/// A row is never narrower than the user's displays.
+fn wrap_width(grid: &Grid) -> f64 {
+    let users_width = grid.users_width;
+    // The longer side of everything's bounding box after a plan.
+    let score = |after: &[Screen]| -> f64 {
+        after
+            .iter()
+            .map(|s| s.rect)
+            .reduce(|a, b| a.union(&b))
+            .map_or(0., |b| b.width.max(b.height))
+    };
+    // Parked displays a plan moves. Each is live, and its windows stay at
+    // their global coordinates (#204), so fewer moves beat a smaller box.
+    let moved = |planned: &[(u32, (f64, f64))]| -> usize {
+        grid.ours
+            .iter()
+            .filter(|&&(_, id, r)| {
+                out_of_the_way_right(&r, grid.screens)
+                    && planned.iter().any(|&(p, at)| p == id && at != (r.x, r.y))
+            })
+            .count()
+    };
+    let widths = grid.ours.iter().map(|&(_, _, r)| r.width);
+    let widest = widths.clone().fold(0., f64::max);
+    let total: f64 = widths.sum();
+    let planned = grid.plan(grid.start + users_width);
+    let mut best = users_width;
+    let mut best_rank = (
+        moved(&planned),
+        score(&with_origins(grid.screens, &planned)),
+    );
+    for columns in 1..=grid.ours.len() {
+        let row_width = columns as f64 * widest;
+        if row_width <= users_width {
+            continue;
+        }
+        let planned = grid.plan(grid.start + row_width);
+        let after = with_origins(grid.screens, &planned);
+        let rank = (moved(&planned), score(&after));
+        if connected(&after)
+            && (rank.0 < best_rank.0 || (rank.0 == best_rank.0 && rank.1 < best_rank.1))
+        {
+            (best, best_rank) = (row_width, rank);
+        }
+        if row_width >= total {
+            break;
+        }
+    }
+    best
 }
 
 fn place_grid(
@@ -2286,5 +2380,229 @@ mod tests {
         // Nothing busy: nothing stays, and the displays cross.
         let old = OldSide::new(&s, L, &[], &[]);
         assert!(!old.stays(20) && old.busy_ids().is_empty());
+    }
+
+    /// The built-in display of the audit's case: 1728 x 1117 alone.
+    fn built_in() -> Screen {
+        user(1, 0., 0., 1728., 1117.)
+    }
+    /// The size of the bounding box of every display once `planned` applies.
+    fn union_after(s: &[Screen], planned: &[(u32, (f64, f64))]) -> (f64, f64) {
+        let b = with_origins(s, planned)
+            .iter()
+            .map(|d| d.rect)
+            .reduce(|a, b| a.union(&b))
+            .unwrap();
+        (b.width, b.height)
+    }
+    /// The `Right` plan with rows `columns` times `width` wide.
+    fn forced(s: &[Screen], columns: usize, width: f64) -> Vec<(u32, (f64, f64))> {
+        let grid = Grid::new(s).unwrap();
+        grid.plan(grid.start + columns as f64 * width)
+    }
+
+    #[test]
+    fn six_displays_beside_a_narrow_built_in_pack_into_two_columns() {
+        let mut s = vec![built_in()];
+        for i in 0..6 {
+            s.push(ours(10 + i, i as u64, 1280., 800.));
+        }
+        // A row as wide as the built-in holds one display: a column six
+        // high. The audit's numbers for two and three columns.
+        assert_eq!(union_after(&s, &forced(&s, 1, 1280.)), (3008., 5917.));
+        assert_eq!(union_after(&s, &forced(&s, 2, 1280.)), (4288., 3517.));
+        assert_eq!(union_after(&s, &forced(&s, 3, 1280.)), (5568., 2717.));
+        // Longer sides 5917, 4288 and 5568: two columns, three rows.
+        let planned = plan(&s, R);
+        assert_eq!(planned, forced(&s, 2, 1280.));
+        assert_eq!(
+            planned.iter().map(|p| p.1).collect::<Vec<_>>(),
+            vec![
+                (1728., -800.),
+                (3008., -800.),
+                (1728., -1600.),
+                (3008., -1600.),
+                (1728., -2400.),
+                (3008., -2400.),
+            ]
+        );
+        assert_plan_safe(&s);
+    }
+
+    #[test]
+    fn on_the_left_the_packed_grid_is_the_mirror_image() {
+        let mut s = vec![built_in()];
+        for i in 0..6 {
+            s.push(ours(10 + i, i as u64, 1280., 800.));
+        }
+        let left = plan(&s, L);
+        assert_eq!(
+            left.iter().map(|p| p.1).collect::<Vec<_>>(),
+            vec![
+                (-1280., -800.),
+                (-2560., -800.),
+                (-1280., -1600.),
+                (-2560., -1600.),
+                (-1280., -2400.),
+                (-2560., -2400.),
+            ]
+        );
+        assert_eq!(union_after(&s, &left), (4288., 3517.));
+        assert!(outer_edge_is_users(&with_origins(&s, &left), L));
+    }
+
+    #[test]
+    fn mixed_sizes_are_scored_by_the_box_they_make() {
+        let mut s = vec![built_in()];
+        s.extend([
+            ours(10, 1, 1920., 1080.),
+            ours(11, 2, 1280., 800.),
+            ours(12, 3, 1440., 900.),
+            ours(13, 4, 1280., 800.),
+        ]);
+        // Two of the widest a row would make a box 4928 wide; the column is
+        // 4697 high. The column is closer to square, so it stays.
+        assert_eq!(union_after(&s, &forced(&s, 1, 1920.)), (3648., 4697.));
+        assert_eq!(union_after(&s, &forced(&s, 2, 1920.)), (4928., 3097.));
+        assert_eq!(plan(&s, R), forced(&s, 1, 1920.));
+        assert_plan_safe(&s);
+        // A fifth makes the column 5417 high: rows two of the widest wide.
+        // The 1280 one sits beside the taller 1920 one, the next row on the
+        // taller's top, the last on the 1440 one.
+        s.push(ours(14, 5, 1280., 720.));
+        let planned = plan(&s, R);
+        assert_eq!(union_after(&s, &forced(&s, 1, 1920.)), (3648., 5417.));
+        assert_eq!(planned, forced(&s, 2, 1920.));
+        assert_eq!(
+            planned.iter().map(|p| p.1).collect::<Vec<_>>(),
+            vec![
+                (1728., -1080.),
+                (3648., -800.),
+                (1728., -1980.),
+                (3168., -1880.),
+                (1728., -2700.),
+            ]
+        );
+        assert_eq!(union_after(&s, &planned), (4928., 3817.));
+        assert_plan_safe(&s);
+    }
+
+    #[test]
+    fn a_column_already_parked_stays_and_a_new_display_packs_beside_it() {
+        // Six parked one above the other before rows widened, windows on
+        // them: they stay six high until they end (#204).
+        let mut s = vec![built_in()];
+        for k in 0..6 {
+            s.push(ours_at(
+                10 + k,
+                u64::from(k),
+                1728.,
+                -800. * f64::from(k + 1),
+                1280.,
+                800.,
+            ));
+        }
+        let pinned: Vec<(u32, (f64, f64))> = s[1..]
+            .iter()
+            .map(|d| (d.id, (d.rect.x, d.rect.y)))
+            .collect();
+        assert_eq!(plan(&s, R), pinned);
+        assert_plan_safe(&s);
+        // A seventh goes beside the column's foot, not on its top.
+        s.push(ours(16, 6, 1280., 800.));
+        let planned = plan(&s, R);
+        assert_eq!(planned[..6], pinned[..]);
+        assert_eq!(planned[6], (16, (3008., -800.)));
+        assert_plan_safe(&s);
+    }
+
+    /// The six-high parked column of the test above.
+    fn parked_column() -> Vec<Screen> {
+        let mut s = vec![built_in()];
+        for k in 0..6 {
+            s.push(ours_at(
+                10 + k,
+                u64::from(k),
+                1728.,
+                -800. * f64::from(k + 1),
+                1280.,
+                800.,
+            ));
+        }
+        s
+    }
+
+    #[test]
+    fn a_vacated_bridge_is_refilled_rather_than_a_live_display_moved() {
+        // The column's second display ended and a new one arrives: it takes
+        // the gap, and no live display moves, though wider rows would make
+        // a smaller box by moving the four above (#204).
+        let mut s = parked_column();
+        s.remove(2);
+        s.push(ours(16, 6, 1280., 800.));
+        let planned = plan(&s, R);
+        for d in &s[1..6] {
+            assert!(
+                planned.contains(&(d.id, (d.rect.x, d.rect.y))),
+                "{} moved",
+                d.id
+            );
+        }
+        assert!(planned.contains(&(16, (1728., -1600.))));
+        assert_plan_safe(&s);
+    }
+
+    #[test]
+    fn a_vacated_bridge_moves_no_more_displays_than_the_users_width() {
+        let mut s = parked_column();
+        s.remove(2);
+        let narrow = forced(&s, 1, 1280.);
+        let still = |planned: &[(u32, (f64, f64))]| {
+            s[1..]
+                .iter()
+                .filter(|d| planned.contains(&(d.id, (d.rect.x, d.rect.y))))
+                .count()
+        };
+        assert!(still(&plan(&s, R)) >= still(&narrow));
+        assert_plan_safe(&s);
+    }
+
+    #[test]
+    fn the_users_outer_edge_holds_for_every_plan_and_every_row_width() {
+        let layouts = [
+            vec![built_in()],
+            desk(),
+            unaligned(),
+            vec![
+                user(1, 0., 0., 2560., 1440.),
+                user(2, 2560., -200., 1920., 1080.),
+                user(3, 4480., 300., 1728., 1117.),
+            ],
+            vec![
+                user(1, 0., 0., 1728., 1117.),
+                user(2, 0., -1080., 1728., 1080.),
+            ],
+        ];
+        let sizes = [(1280., 800.), (1920., 1080.), (1440., 900.), (1280., 720.)];
+        for layout in layouts {
+            for n in 1..=8u32 {
+                let mut s = layout.clone();
+                for i in 0..n {
+                    let (w, h) = sizes[i as usize % sizes.len()];
+                    s.push(ours(10 + i, u64::from(i), w, h));
+                }
+                assert_plan_safe(&s);
+                for side in Side::ALL {
+                    let f = facing(&s, side);
+                    for columns in 1..=n as usize {
+                        let planned = forced(&f, columns, 1920.);
+                        assert!(
+                            outer_edge_is_users(&with_origins(&f, &planned), R),
+                            "{columns} columns {side:?} for {s:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
