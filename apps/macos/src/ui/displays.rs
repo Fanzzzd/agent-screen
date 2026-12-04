@@ -399,6 +399,10 @@ impl Displays {
             Grip::MenuBar { .. } => {}
         }
         self.held_fit = None;
+        // Apply any snapshot that arrived while the drag held the draft.
+        if let Some(snapshot) = self.snapshot.take() {
+            self.take(snapshot);
+        }
         cx.notify();
     }
 
@@ -416,6 +420,9 @@ impl Displays {
         self.grab = None;
         self.held_fit = None;
         self.applied = None;
+        if let Some(snapshot) = self.snapshot.take() {
+            self.take(snapshot);
+        }
         cx.notify();
     }
 

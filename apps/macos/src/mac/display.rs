@@ -1703,11 +1703,18 @@ pub fn arrange(
     virtual_ids: &[u32],
 ) -> Result<(), ArrangeError> {
     let online = cg::active_displays();
+    let mut live_editable: Vec<u32> = online
+        .iter()
+        .copied()
+        .filter(|&d| !cg::is_agent_screen(d) && !cg::is_closet(d) && cg::mirrors(d).is_none())
+        .collect();
+    live_editable.sort_unstable();
+    let mut draft_ids: Vec<u32> = tiles.iter().map(|t| t.id).collect();
+    draft_ids.sort_unstable();
+    draft_ids.dedup();
     if tiles.is_empty()
+        || draft_ids != live_editable
         || tiles.iter().any(|t| {
-            if !online.contains(&t.id) || cg::is_agent_screen(t.id) {
-                return true;
-            }
             let now = cg::display_bounds(t.id);
             (now.width - t.rect.width).abs() > 0.5 || (now.height - t.rect.height).abs() > 0.5
         })

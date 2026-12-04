@@ -96,9 +96,11 @@ pub fn snap(tiles: &[Tile], id: DisplayId, to: (f64, f64), magnet: f64) -> Optio
         return None;
     }
     let (w, h) = (moving.rect.width, moving.rect.height);
-    let mut candidates: Vec<(f64, bool, f64, (f64, f64))> = Vec::new();
+    let mut magnetic: Vec<(f64, (f64, f64))> = Vec::new();
+    let mut free_spots: Vec<(f64, (f64, f64))> = Vec::new();
     let aligned_y = aligned(&others, h, false);
     let aligned_x = aligned(&others, w, true);
+    let dist_sq = |(x, y): (f64, f64)| (x - to.0).powi(2) + (y - to.1).powi(2);
     for o in &others {
         let o = o.rect;
         // Beside: right of `o`, then left of it, sliding along y.
@@ -106,43 +108,53 @@ pub fn snap(tiles: &[Tile], id: DisplayId, to: (f64, f64), magnet: f64) -> Optio
             let shared = MIN_SHARED.min(h).min(o.height);
             let (lo, hi) = (o.y - h + shared, o.max_y() - shared);
             let free = to.1.clamp(lo.min(hi), hi.max(lo));
-            let edge_dist = (x - to.0).powi(2) + (free - to.1).powi(2);
             for &t in &aligned_y {
                 if (lo - EPSILON..=hi + EPSILON).contains(&t) && (t - free).abs() <= magnet {
-                    candidates.push((edge_dist, false, (t - free).abs(), (x, t)));
+                    magnetic.push((dist_sq((x, t)), (x, t)));
                 }
             }
-            candidates.push((edge_dist, true, 0.0, (x, free)));
+            free_spots.push((dist_sq((x, free)), (x, free)));
         }
         // Above and below, sliding along x.
         for y in [o.max_y(), o.y - h] {
             let shared = MIN_SHARED.min(w).min(o.width);
             let (lo, hi) = (o.x - w + shared, o.max_x() - shared);
             let free = to.0.clamp(lo.min(hi), hi.max(lo));
-            let edge_dist = (free - to.0).powi(2) + (y - to.1).powi(2);
             for &t in &aligned_x {
                 if (lo - EPSILON..=hi + EPSILON).contains(&t) && (t - free).abs() <= magnet {
-                    candidates.push((edge_dist, false, (t - free).abs(), (t, y)));
+                    magnetic.push((dist_sq((t, y)), (t, y)));
                 }
             }
-            candidates.push((edge_dist, true, 0.0, (free, y)));
+            free_spots.push((dist_sq((free, y)), (free, y)));
         }
     }
-    candidates.sort_by(|a, b| {
-        a.0.total_cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.total_cmp(&b.2))
-    });
-    candidates.into_iter().find_map(|(_, _, _, (x, y))| {
-        let rect = Rect::new(x.round(), y.round(), w, h);
-        let mut after: Vec<Tile> = tiles.to_vec();
-        for t in &mut after {
-            if t.id == id {
-                t.rect = rect;
+    let first_valid = |mut list: Vec<(f64, (f64, f64))>| -> Option<(f64, Rect)> {
+        list.sort_by(|a, b| a.0.total_cmp(&b.0));
+        list.into_iter().find_map(|(d, (x, y))| {
+            let rect = Rect::new(x.round(), y.round(), w, h);
+            let mut after: Vec<Tile> = tiles.to_vec();
+            for t in &mut after {
+                if t.id == id {
+                    t.rect = rect;
+                }
+            }
+            valid(&after).then_some((d, rect))
+        })
+    };
+    let best_mag = first_valid(magnetic);
+    let best_free = first_valid(free_spots);
+    match (best_mag, best_free) {
+        (Some((dm, rm)), Some((df, rf))) => {
+            if dm.sqrt() <= df.sqrt() + magnet + EPSILON {
+                Some(rm)
+            } else {
+                Some(rf)
             }
         }
-        valid(&after).then_some(rect)
-    })
+        (Some((_, rm)), None) => Some(rm),
+        (None, Some((_, rf))) => Some(rf),
+        (None, None) => None,
+    }
 }
 
 /// The positions along one axis an edge of a `size`-long display aligns
@@ -607,5 +619,16 @@ mod tests {
         draft.update_live(resized.clone(), Some(1));
         assert!(!draft.changed());
         assert_eq!(draft.tiles(), resized.as_slice());
+    }
+
+    #[test]
+    fn closer_valid_magnetic_position_beats_farther_magnetic_position() {
+        // Fixed 100x100 at (0,0), moving 80x60 dragged to (41, 41):
+        // Right edge aligned bottom = (100, 40) -> dist^2 = 59^2 + 1^2 = 3482.
+        // Bottom edge aligned right = (20, 100) -> dist^2 = 21^2 + 59^2 = 3922.
+        // The closer valid magnetic position (100, 40) must win.
+        let tiles = vec![tile(1, 0., 0., 100., 100.), tile(2, 100., 0., 80., 60.)];
+        let snapped = snap(&tiles, 2, (41., 41.), MAGNET).unwrap();
+        assert_eq!(snapped, Rect::new(100., 40., 80., 60.));
     }
 }
