@@ -65,9 +65,7 @@ define_class!(
             item: &AnyObject,
             install: &DynBlock<dyn Fn()>,
         ) -> Bool {
-            let version = display_version(item);
-            log::info!("update: {version} is downloaded and waits to be installed");
-            ready(version, sparkle_install(install));
+            ready(display_version(item), sparkle_install(install));
             Bool::YES
         }
 

@@ -4,9 +4,11 @@
 //! The rules, one test each below:
 //! 1. Sparkle checks at launch and every `CHECK_EVERY_SECS`.
 //! 2. The ready card shows once per version, across restarts.
-//! 3. A display an agent uses blocks the install; so does one the user
-//!    made, and one the Viewer shows.
-//! 4. A Review Display nobody looks at, and a spare, block nothing.
+//! 3. A display an agent uses blocks the install, a Phone Display too; so
+//!    does one the user made, and one the Viewer shows.
+//! 4. A Review Display blocks it as well: restarting would close or hand
+//!    back its windows mid-work. The card and the menu ask the user
+//!    instead. A spare blocks nothing.
 //! 5. The install runs after two idle checks in a row, so a display being
 //!    made isn't cut off.
 //! 6. Restart to Update warns only while an agent uses a display.
@@ -20,8 +22,8 @@ pub const CHECK_EVERY_SECS: u64 = 4 * 60 * 60;
 // Rule 1: Sparkle's minimum.
 const _: () = assert!(CHECK_EVERY_SECS >= 3_600);
 
-/// One Agent Display, as the install gate sees it. Spares aren't Agent
-/// Displays and never get here.
+/// One Agent Display or Phone Display, as the install gate sees it.
+/// Spares aren't Agent Displays and never get here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DisplayUse {
     /// An Agent Session uses it: live, Takeover or not.
@@ -30,12 +32,15 @@ pub struct DisplayUse {
     pub user_made: bool,
     /// The Viewer shows it now.
     pub viewed: bool,
+    /// It waits for review: restarting would close its windows or hand
+    /// them back onto the user's screen.
+    pub review: bool,
 }
 
 impl DisplayUse {
     /// Restarting would end it under someone (rules 3 and 4).
     pub fn in_use(&self) -> bool {
-        self.agent || self.user_made || self.viewed
+        self.agent || self.user_made || self.viewed || self.review
     }
 }
 
@@ -160,11 +165,19 @@ mod tests {
         agent: true,
         user_made: false,
         viewed: false,
+        review: false,
     };
     const REVIEW: DisplayUse = DisplayUse {
         agent: false,
         user_made: false,
         viewed: false,
+        review: true,
+    };
+    const IDLE: DisplayUse = DisplayUse {
+        agent: false,
+        user_made: false,
+        viewed: false,
+        review: false,
     };
 
     #[test]
@@ -186,23 +199,25 @@ mod tests {
         assert!(AGENT.in_use());
         let made = DisplayUse {
             user_made: true,
-            ..REVIEW
+            ..IDLE
         };
         assert!(made.in_use());
         let viewed = DisplayUse {
             viewed: true,
-            ..REVIEW
+            ..IDLE
         };
         assert!(viewed.in_use());
         assert_eq!(in_use(&[AGENT, made, viewed]), 3);
     }
 
     #[test]
-    fn review_displays_nobody_looks_at_block_nothing() {
-        assert!(!REVIEW.in_use());
-        assert_eq!(in_use(&[REVIEW, REVIEW]), 0);
+    fn review_displays_block_and_spares_do_not() {
+        assert!(REVIEW.in_use(), "its windows would close mid-work");
+        assert_eq!(in_use(&[REVIEW, IDLE]), 1);
         // Spares never reach the gate: none means nothing blocks.
         assert_eq!(in_use(&[]), 0);
+        // Restart to Update still warns only about agents.
+        assert_eq!(agents_using(&[REVIEW]), 0);
     }
 
     #[test]

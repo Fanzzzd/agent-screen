@@ -6769,12 +6769,16 @@ impl Shell {
 
     // MARK: Updates
 
-    /// Each Agent Display, as the update's install gate sees it (ADR 0012).
-    /// Spares aren't in the list: they block nothing.
+    /// Each Agent Display and Phone Display, as the update's install gate
+    /// sees it (ADR 0012). Spares aren't in the list: they block nothing.
     fn display_uses(&self, cx: &App) -> Vec<agent_screen_model::update::DisplayUse> {
         let viewing = self.viewer_open.then_some(self.viewer_display).flatten();
-        self.core
-            .read(cx)
+        let viewing_phone = self
+            .viewer_open
+            .then_some(self.viewer_phone.as_ref())
+            .flatten();
+        let core = self.core.read(cx);
+        let displays = core
             .displays
             .list
             .iter()
@@ -6782,8 +6786,18 @@ impl Shell {
                 agent: d.is_live(),
                 user_made: d.owner.is_none() && !d.is_ended(),
                 viewed: viewing == Some(d.id),
-            })
-            .collect()
+                review: d.is_ended(),
+            });
+        let phones =
+            core.phones
+                .devices
+                .iter()
+                .map(|(id, p)| agent_screen_model::update::DisplayUse {
+                    agent: p.is_live(),
+                    viewed: viewing_phone == Some(id),
+                    ..Default::default()
+                });
+        displays.chain(phones).collect()
     }
 
     /// Sparkle downloaded an update: the Update card tells the user, once
@@ -6808,6 +6822,9 @@ impl Shell {
         let agents = agent_screen_model::update::agents_using(&self.display_uses(cx));
         if self.update_notice.restart_from_menu(&version, agents) {
             update::install();
+        } else {
+            // Later on the warning leaves the install to the watch.
+            self.watch_updates(cx);
         }
         self.sync_card(cx);
     }
@@ -6911,14 +6928,13 @@ impl Shell {
     pub fn preview_update(&mut self, version: String, cx: &mut Context<Self>) {
         update::debug_ready(version.clone());
         self.update_notice.show(&version);
-        update::save_told(&version);
         self.sync_card(cx);
     }
 
     /// A downloaded update installs once no display has been in use for
     /// two checks in a row: the restart ends nothing anyone uses, and
-    /// agents' MCP servers reconnect. A Review Display nobody looks at
-    /// doesn't hold it.
+    /// agents' MCP servers reconnect. A Review Display holds it, so no
+    /// window closes or lands on the user's screen unasked.
     fn watch_updates(&mut self, cx: &mut Context<Self>) {
         if self.watching_updates {
             return;
@@ -6937,8 +6953,9 @@ impl Shell {
             let mut gate = agent_screen_model::update::Gate::default();
             loop {
                 cx.background_executor().timer(every).await;
+                // A display being made counts: it is someone's in a moment.
                 let Ok(in_use) = this.update(cx, |shell, cx| {
-                    agent_screen_model::update::in_use(&shell.display_uses(cx))
+                    agent_screen_model::update::in_use(&shell.display_uses(cx)) + shell.creating
                 }) else {
                     return;
                 };

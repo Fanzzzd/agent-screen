@@ -7,7 +7,9 @@
 //! the icon's tooltip names it; Restart to Update, on the card or in the
 //! menu, warns in one line and installs nothing; the same version again
 //! shows no card, and the install waits. Once the agent ends its display,
-//! leaving Calculator on it for review, the update installs by itself.
+//! leaving Calculator on it for review, the Review Display still holds the
+//! install; once Calculator quits and the display closes, the update
+//! installs by itself.
 //! After a restart of the app the version is still told, and with no
 //! display the update installs by itself.
 //!
@@ -142,9 +144,18 @@ fn test() -> Result<()> {
         !review.is_empty(),
         ended.first_text(),
     );
-    let s = wait(&control, 6000, |s| installs(s) > before)?;
+    sleep_ms(3500);
+    let s = state(&control)?;
     check(
-        "with only a Review Display nobody looks at, the update installs by itself",
+        "a Review Display holds the install: its windows would close mid-work",
+        installs(&s) == before && !s["pending"].is_null(),
+        s.to_string(),
+    );
+    // The Review Display closes with its last window.
+    quit_app("Calculator");
+    let s = wait(&control, 8000, |s| installs(s) > before)?;
+    check(
+        "once the Review Display closes, the update installs by itself",
         installs(&s) == before + 1 && s["pending"].is_null() && s["card"]["shown"] == false,
         s.to_string(),
     );
@@ -156,9 +167,6 @@ fn test() -> Result<()> {
     );
     client.close();
 
-    // Calculator first, so the quit hands no window back to your screen.
-    quit_app("Calculator");
-    sleep_ms(500);
     stop_test_app();
     start_test_app(ENV)?;
     let control = Control::connect()?;
