@@ -493,22 +493,38 @@ fn wrap_width(grid: &Grid) -> f64 {
             .reduce(|a, b| a.union(&b))
             .map_or(0., |b| b.width.max(b.height))
     };
+    // Parked displays a plan moves. Each is live, and its windows stay at
+    // their global coordinates (#204), so fewer moves beat a smaller box.
+    let moved = |planned: &[(u32, (f64, f64))]| -> usize {
+        grid.ours
+            .iter()
+            .filter(|&&(_, id, r)| {
+                out_of_the_way_right(&r, grid.screens)
+                    && planned.iter().any(|&(p, at)| p == id && at != (r.x, r.y))
+            })
+            .count()
+    };
     let widths = grid.ours.iter().map(|&(_, _, r)| r.width);
     let widest = widths.clone().fold(0., f64::max);
     let total: f64 = widths.sum();
+    let planned = grid.plan(grid.start + users_width);
     let mut best = users_width;
-    let mut best_score = score(&with_origins(
-        grid.screens,
-        &grid.plan(grid.start + users_width),
-    ));
+    let mut best_rank = (
+        moved(&planned),
+        score(&with_origins(grid.screens, &planned)),
+    );
     for columns in 1..=grid.ours.len() {
         let row_width = columns as f64 * widest;
         if row_width <= users_width {
             continue;
         }
-        let after = with_origins(grid.screens, &grid.plan(grid.start + row_width));
-        if connected(&after) && score(&after) < best_score {
-            (best, best_score) = (row_width, score(&after));
+        let planned = grid.plan(grid.start + row_width);
+        let after = with_origins(grid.screens, &planned);
+        let rank = (moved(&planned), score(&after));
+        if connected(&after)
+            && (rank.0 < best_rank.0 || (rank.0 == best_rank.0 && rank.1 < best_rank.1))
+        {
+            (best, best_rank) = (row_width, rank);
         }
         if row_width >= total {
             break;
@@ -2496,6 +2512,57 @@ mod tests {
         let planned = plan(&s, R);
         assert_eq!(planned[..6], pinned[..]);
         assert_eq!(planned[6], (16, (3008., -800.)));
+        assert_plan_safe(&s);
+    }
+
+    /// The six-high parked column of the test above.
+    fn parked_column() -> Vec<Screen> {
+        let mut s = vec![built_in()];
+        for k in 0..6 {
+            s.push(ours_at(
+                10 + k,
+                u64::from(k),
+                1728.,
+                -800. * f64::from(k + 1),
+                1280.,
+                800.,
+            ));
+        }
+        s
+    }
+
+    #[test]
+    fn a_vacated_bridge_is_refilled_rather_than_a_live_display_moved() {
+        // The column's second display ended and a new one arrives: it takes
+        // the gap, and no live display moves, though wider rows would make
+        // a smaller box by moving the four above (#204).
+        let mut s = parked_column();
+        s.remove(2);
+        s.push(ours(16, 6, 1280., 800.));
+        let planned = plan(&s, R);
+        for d in &s[1..6] {
+            assert!(
+                planned.contains(&(d.id, (d.rect.x, d.rect.y))),
+                "{} moved",
+                d.id
+            );
+        }
+        assert!(planned.contains(&(16, (1728., -1600.))));
+        assert_plan_safe(&s);
+    }
+
+    #[test]
+    fn a_vacated_bridge_moves_no_more_displays_than_the_users_width() {
+        let mut s = parked_column();
+        s.remove(2);
+        let narrow = forced(&s, 1, 1280.);
+        let still = |planned: &[(u32, (f64, f64))]| {
+            s[1..]
+                .iter()
+                .filter(|d| planned.contains(&(d.id, (d.rect.x, d.rect.y))))
+                .count()
+        };
+        assert!(still(&plan(&s, R)) >= still(&narrow));
         assert_plan_safe(&s);
     }
 
