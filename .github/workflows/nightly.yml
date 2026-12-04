@@ -215,10 +215,10 @@ jobs:
     needs: [decide, build]
     runs-on: ubuntu-latest
     environment: release
-    # Serialized with release.yml's refresh-nightly job so neither can
-    # overwrite the other's merged appcast.xml or restore a deleted DMG.
+    # One nightly publish at a time; release.yml's refresh-nightly uses its
+    # own group so neither workflow can evict the other's queued job.
     concurrency:
-      group: nightly-feed-publish
+      group: nightly-publish
       cancel-in-progress: false
     timeout-minutes: 15
     steps:
@@ -272,31 +272,49 @@ jobs:
             fi
           fi
 
-          # Merge the live latest Stable release's appcast.xml here under
-          # the shared feed lock so a concurrent Stable release is never
-          # overwritten with stale build-time data.
-          cp target/appcast.xml "$RUNNER_TEMP/appcast.xml"
-          latest_code="$(curl -sS --retry 3 -o "$RUNNER_TEMP/latest-release.json" -w '%{http_code}' \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/latest")"
-          if [[ "$latest_code" == 200 ]]; then
-            latest_tag="$(jq -r '.tag_name // ""' "$RUNNER_TEMP/latest-release.json")"
-            if [[ -n "$latest_tag" ]]; then
-              rm -rf "$RUNNER_TEMP/stable"
-              mkdir -p "$RUNNER_TEMP/stable"
-              if gh release download "$latest_tag" --pattern appcast.xml --dir "$RUNNER_TEMP/stable" \
-                && apps/macos/scripts/appcast.sh --merge-stable \
-                  target/appcast.xml "$RUNNER_TEMP/stable/appcast.xml" \
-                  > "$RUNNER_TEMP/merged-appcast.xml"; then
-                mv "$RUNNER_TEMP/merged-appcast.xml" "$RUNNER_TEMP/appcast.xml"
-              else
-                echo "::warning::Could not merge $latest_tag appcast.xml; publishing nightly item only"
-              fi
+          # Merge the live latest Stable release's appcast.xml before touching
+          # the nightly release. Never drop the Stable item on a transient
+          # lookup, download or merge error; fail fast instead so the live
+          # feed stays intact and the next run retries.
+          build_merged_appcast() {
+            latest_code="$(curl -sS --retry 3 -o "$RUNNER_TEMP/latest-release.json" -w '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/latest")"
+            if [[ "$latest_code" == 404 ]]; then
+              MERGED_STABLE_TAG=""
+              cp target/appcast.xml "$RUNNER_TEMP/appcast.xml"
+              return 0
             fi
-          elif [[ "$latest_code" != 404 ]]; then
-            echo "::warning::Could not query latest release (HTTP $latest_code); publishing nightly item only"
-          fi
+            if [[ "$latest_code" != 200 ]]; then
+              echo "::error::Failed to query latest Stable release (HTTP $latest_code)"
+              cat "$RUNNER_TEMP/latest-release.json" >&2 || true
+              return 1
+            fi
+            latest_tag="$(jq -r '.tag_name // ""' "$RUNNER_TEMP/latest-release.json")"
+            latest_has_appcast="$(jq -r '[.assets[]?.name] | index("appcast.xml") != null' "$RUNNER_TEMP/latest-release.json")"
+            if [[ -z "$latest_tag" ]]; then
+              echo "::error::Latest Stable release has no tag_name"
+              return 1
+            fi
+            if [[ "$latest_has_appcast" != true ]]; then
+              echo "::warning::Latest Stable release $latest_tag has no appcast.xml asset; publishing nightly item only"
+              MERGED_STABLE_TAG="$latest_tag"
+              cp target/appcast.xml "$RUNNER_TEMP/appcast.xml"
+              return 0
+            fi
+            rm -rf "$RUNNER_TEMP/stable"
+            mkdir -p "$RUNNER_TEMP/stable"
+            gh release download "$latest_tag" --pattern appcast.xml --dir "$RUNNER_TEMP/stable"
+            apps/macos/scripts/appcast.sh --merge-stable \
+              target/appcast.xml "$RUNNER_TEMP/stable/appcast.xml" \
+              > "$RUNNER_TEMP/merged-appcast.xml"
+            mv "$RUNNER_TEMP/merged-appcast.xml" "$RUNNER_TEMP/appcast.xml"
+            MERGED_STABLE_TAG="$latest_tag"
+          }
+
+          MERGED_STABLE_TAG=""
+          build_merged_appcast
           cat "$RUNNER_TEMP/appcast.xml"
 
           in_progress_notes="$(printf 'Publishing nightly build %s...\n\n<!-- nightly-run: %s -->\n' "$VERSION" "$RUN")"
@@ -350,4 +368,17 @@ jobs:
             while IFS= read -r old; do
               gh release delete-asset nightly "$old" --yes
             done
+
+          # If a Stable release finished while we were uploading, re-merge so
+          # the newly published Stable item is never overwritten with stale data.
+          for _ in 1 2 3; do
+            prev_tag="$MERGED_STABLE_TAG"
+            build_merged_appcast
+            if [[ "$MERGED_STABLE_TAG" == "$prev_tag" ]]; then
+              break
+            fi
+            echo "Stable release advanced ($prev_tag -> $MERGED_STABLE_TAG) during publish; refreshing appcast.xml"
+            gh release upload nightly "$RUNNER_TEMP/appcast.xml" --clobber
+          done
+
           gh release view nightly --json isPrerelease,assets --jq '{isPrerelease, assets: [.assets[].name]}'

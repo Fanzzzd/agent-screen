@@ -18,12 +18,20 @@ use super::native::{self, MenuAction, Native};
 use agent_screen_model::update::Channel;
 use block2::{DynBlock, RcBlock};
 use objc2::rc::{Allocated, Retained};
-use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol};
-use objc2::{AnyThread, define_class, msg_send};
-use objc2_foundation::{NSBundle, NSDictionary, NSError, NSLocalizedDescriptionKey, NSString};
-use std::cell::RefCell;
+use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol, Sel};
+use objc2::{AnyThread, define_class, msg_send, sel};
+use objc2_foundation::{
+    NSBundle, NSDictionary, NSError, NSLocalizedDescriptionKey, NSString, NSUserDefaults,
+};
+use std::cell::{Cell, RefCell};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// `SPUUserUpdateChoiceSkip` in Sparkle's `SPUUserUpdateState.h`. Replying
+/// with this during `SPUUserUpdateStageInstalling` calls `cancelUpdate`,
+/// sending `SPUCancelInstallation` to `Autoupdate` so it exits without
+/// installing on quit.
+const SPU_USER_UPDATE_CHOICE_SKIP: isize = 0;
 
 /// Agent Displays an agent uses now, kept current by the Shell on every
 /// change of the model, for Sparkle's callbacks.
@@ -41,11 +49,118 @@ static DEBUG_INSTALLS: AtomicUsize = AtomicUsize::new(0);
 type Pending = (String, Box<dyn Fn()>);
 
 thread_local! {
-    static CONTROLLER: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+    static UPDATER: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+    static USER_DRIVER: RefCell<Option<Retained<UserDriver>>> = const { RefCell::new(None) };
+    static STANDARD_DRIVER: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
     static DELEGATE: RefCell<Option<Retained<Delegate>>> = const { RefCell::new(None) };
     /// A downloaded update waiting to be installed.
     static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
+    /// Set when `will_install_on_quit` sees a disallowed update finish in
+    /// flight so the next idle tick cancels Sparkle's prepared `Autoupdate`.
+    static CANCEL_PREPARED: Cell<bool> = const { Cell::new(false) };
+    /// Whether the update currently shown by Sparkle's UI driver is a Nightly.
+    static ACTIVE_ITEM_NIGHTLY: Cell<bool> = const { Cell::new(false) };
 }
+
+define_class!(
+    /// Thin proxy around `SPUStandardUserDriver` so Agent Screen can cancel a
+    /// prepared Nightly `Autoupdate` installer (via `SPUUserUpdateChoiceSkip`)
+    /// when the user leaves the Nightly channel while keeping Sparkle's
+    /// standard UI for every allowed update.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = AnyThread]
+    #[name = "AgentScreenUserDriver"]
+    struct UserDriver;
+
+    unsafe impl NSObjectProtocol for UserDriver {}
+
+    impl UserDriver {
+        #[unsafe(method(respondsToSelector:))]
+        fn responds_to_selector(&self, sel: Sel) -> Bool {
+            if sel == sel!(showUpdateFoundWithAppcastItem:state:reply:)
+                || sel == sel!(showReadyToInstallAndRelaunch:)
+                || sel == sel!(forwardingTargetForSelector:)
+                || sel == sel!(conformsToProtocol:)
+            {
+                return Bool::YES;
+            }
+            STANDARD_DRIVER.with(|d| {
+                d.borrow()
+                    .as_ref()
+                    .map_or(Bool::NO, |inner| unsafe { msg_send![&**inner, respondsToSelector: sel] })
+            })
+        }
+
+        #[unsafe(method(conformsToProtocol:))]
+        fn conforms_to_protocol(&self, protocol: &AnyObject) -> Bool {
+            STANDARD_DRIVER.with(|d| {
+                d.borrow()
+                    .as_ref()
+                    .map_or(Bool::NO, |inner| unsafe { msg_send![&**inner, conformsToProtocol: protocol] })
+            })
+        }
+
+        #[unsafe(method(forwardingTargetForSelector:))]
+        fn forwarding_target(&self, _sel: Sel) -> *mut AnyObject {
+            STANDARD_DRIVER.with(|d| {
+                d.borrow()
+                    .as_ref()
+                    .map_or(std::ptr::null_mut(), |inner| {
+                        Retained::as_ptr(inner) as *mut AnyObject
+                    })
+            })
+        }
+
+        #[unsafe(method(showUpdateFoundWithAppcastItem:state:reply:))]
+        fn show_update_found(
+            &self,
+            item: &AnyObject,
+            state: &AnyObject,
+            reply: &DynBlock<dyn Fn(isize)>,
+        ) {
+            if !item_allowed(item) {
+                let version = display_version(item);
+                log::info!(
+                    "update: canceling disallowed {version} installer because channel is {}",
+                    channel().as_str()
+                );
+                ACTIVE_ITEM_NIGHTLY.with(|f| f.set(false));
+                reply.call((SPU_USER_UPDATE_CHOICE_SKIP,));
+                return;
+            }
+            ACTIVE_ITEM_NIGHTLY.with(|f| f.set(item_is_nightly(item)));
+            STANDARD_DRIVER.with(|d| {
+                if let Some(inner) = d.borrow().as_ref() {
+                    let _: () = unsafe {
+                        msg_send![
+                            &**inner,
+                            showUpdateFoundWithAppcastItem: item,
+                            state: state,
+                            reply: reply
+                        ]
+                    };
+                }
+            });
+        }
+
+        #[unsafe(method(showReadyToInstallAndRelaunch:))]
+        fn show_ready_to_install(&self, reply: &DynBlock<dyn Fn(isize)>) {
+            if channel() == Channel::Stable && ACTIVE_ITEM_NIGHTLY.with(|f| f.get()) {
+                log::info!("update: canceling ready nightly install because channel is stable");
+                ACTIVE_ITEM_NIGHTLY.with(|f| f.set(false));
+                reply.call((SPU_USER_UPDATE_CHOICE_SKIP,));
+                return;
+            }
+            STANDARD_DRIVER.with(|d| {
+                if let Some(inner) = d.borrow().as_ref() {
+                    let _: () = unsafe {
+                        msg_send![&**inner, showReadyToInstallAndRelaunch: reply]
+                    };
+                }
+            });
+        }
+    }
+);
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -92,7 +207,7 @@ define_class!(
                             &[&*message as &AnyObject],
                         );
                     let err = NSError::errorWithDomain_code_userInfo(&domain, 1, Some(&info));
-                    *error = Retained::autorelease_return(err);
+                    *error = Retained::autorelease_ptr(err);
                 }
             }
             Bool::NO
@@ -101,7 +216,8 @@ define_class!(
         /// Sparkle downloaded an update and would install it when the app
         /// quits: Agent Screen takes the install, to run it once no Agent
         /// Display is open. If the user left Nightly while a download was
-        /// already in flight, refuse to queue it for automatic install.
+        /// already in flight, refuse to queue it and schedule cancellation
+        /// of Sparkle's prepared `Autoupdate` installer once this cycle ends.
         #[unsafe(method(updater:willInstallUpdateOnQuit:immediateInstallationBlock:))]
         fn will_install_on_quit(
             &self,
@@ -112,13 +228,29 @@ define_class!(
             if !item_allowed(item) {
                 let version = display_version(item);
                 log::info!(
-                    "update: ignoring downloaded {version} because channel is {}",
+                    "update: rejecting downloaded {version} because channel is {}",
                     channel().as_str()
                 );
+                CANCEL_PREPARED.with(|c| c.set(true));
                 return Bool::NO;
             }
             ready(display_version(item), sparkle_install(install));
             Bool::YES
+        }
+
+        /// When an automatic cycle finishes after rejecting a disallowed
+        /// download, trigger a background probe so Sparkle resumes the
+        /// prepared installer into `UserDriver`, which cancels it.
+        #[unsafe(method(updater:didFinishUpdateCycleForUpdateCheck:error:))]
+        fn did_finish_cycle(
+            &self,
+            _updater: &AnyObject,
+            _update_check: isize,
+            _error: Option<&NSError>,
+        ) {
+            if CANCEL_PREPARED.with(|c| c.replace(false)) {
+                native::main_async(check_in_background);
+            }
         }
 
         /// The user chose Install and Relaunch in Sparkle's own window.
@@ -200,6 +332,11 @@ fn bundle_version(item: &AnyObject) -> String {
     version.map(|v| v.to_string()).unwrap_or_default()
 }
 
+fn item_is_nightly(item: &AnyObject) -> bool {
+    agent_screen_model::update::is_nightly_version(&display_version(item))
+        || agent_screen_model::update::is_nightly_version(&bundle_version(item))
+}
+
 fn item_allowed(item: &AnyObject) -> bool {
     let active = channel();
     agent_screen_model::update::channel_allows(active, &display_version(item))
@@ -260,8 +397,15 @@ pub fn set_channel(channel: Channel) -> bool {
             log::info!("update: dropped pending nightly {version} after switching to stable");
             native::send(Native::UpdateReady);
         }
-        reset_update_cycle();
+        // Abort any in-flight Nightly download (via old SPUUpdater dealloc)
+        // and immediately probe on a fresh SPUUpdater so any already-prepared
+        // Nightly `Autoupdate` installer is resumed into `UserDriver` and
+        // canceled with `SPUUserUpdateChoiceSkip` before the app can quit.
+        if available() {
+            restart_updater();
+        }
     } else if channel == Channel::Nightly {
+        clear_skipped_version();
         check_in_background();
     }
     true
@@ -302,35 +446,87 @@ pub fn start() {
     if agent_screen_mcp::endpoint::instance().is_some() && test_feed().is_none() {
         return;
     }
-    let Some(frameworks) = NSBundle::mainBundle().privateFrameworksPath() else {
-        return;
-    };
-    let path = format!("{frameworks}/Sparkle.framework");
-    let Some(bundle) = NSBundle::bundleWithPath(&NSString::from_str(&path)) else {
-        return;
-    };
-    // Sparkle, signed with the app, from its own Frameworks folder.
-    if !unsafe { bundle.load() } {
-        log::warn!("update: couldn't load {path}");
-        return;
+    if AnyClass::get(c"SPUUpdater").is_none() {
+        let Some(frameworks) = NSBundle::mainBundle().privateFrameworksPath() else {
+            return;
+        };
+        let path = format!("{frameworks}/Sparkle.framework");
+        let Some(bundle) = NSBundle::bundleWithPath(&NSString::from_str(&path)) else {
+            return;
+        };
+        // Sparkle, signed with the app, from its own Frameworks folder.
+        if !unsafe { bundle.load() } {
+            log::warn!("update: couldn't load {path}");
+            return;
+        }
     }
-    let Some(class) = AnyClass::get(c"SPUStandardUpdaterController") else {
-        log::warn!("update: Sparkle has no SPUStandardUpdaterController");
-        return;
+    if start_updater() {
+        check_in_background();
+    }
+}
+
+/// Drop the current `SPUUpdater` (whose `dealloc` aborts any in-flight fetch
+/// or download driver) and start a fresh one, then probe in the background so
+/// any already-prepared `Autoupdate` installer is resumed and canceled.
+fn restart_updater() {
+    CANCEL_PREPARED.with(|c| c.set(false));
+    ACTIVE_ITEM_NIGHTLY.with(|f| f.set(false));
+    UPDATER.with(|u| *u.borrow_mut() = None);
+    USER_DRIVER.with(|u| *u.borrow_mut() = None);
+    STANDARD_DRIVER.with(|d| *d.borrow_mut() = None);
+    DELEGATE.with(|d| *d.borrow_mut() = None);
+    if start_updater() {
+        check_in_background();
+    }
+}
+
+fn start_updater() -> bool {
+    let Some(updater_class) = AnyClass::get(c"SPUUpdater") else {
+        log::warn!("update: Sparkle has no SPUUpdater");
+        return false;
     };
-    let delegate: Retained<Delegate> = unsafe { msg_send![Delegate::alloc(), init] };
-    let controller: Option<Retained<AnyObject>> = unsafe {
-        let allocated: Allocated<AnyObject> = msg_send![class, alloc];
+    let Some(driver_class) = AnyClass::get(c"SPUStandardUserDriver") else {
+        log::warn!("update: Sparkle has no SPUStandardUserDriver");
+        return false;
+    };
+    let host = NSBundle::mainBundle();
+    let standard: Option<Retained<AnyObject>> = unsafe {
+        let allocated: Allocated<AnyObject> = msg_send![driver_class, alloc];
         msg_send![
             allocated,
-            initWithStartingUpdater: true,
-            updaterDelegate: &*delegate,
-            userDriverDelegate: std::ptr::null::<AnyObject>()
+            initWithHostBundle: &*host,
+            delegate: std::ptr::null::<AnyObject>()
         ]
     };
-    let Some(controller) = controller else {
-        return;
+    let Some(standard) = standard else {
+        return false;
     };
+    let user_driver: Retained<UserDriver> = unsafe { msg_send![UserDriver::alloc(), init] };
+    let delegate: Retained<Delegate> = unsafe { msg_send![Delegate::alloc(), init] };
+    // Store the standard driver before initializing SPUUpdater so any
+    // forwarded protocol checks during init see it.
+    STANDARD_DRIVER.with(|d| *d.borrow_mut() = Some(standard));
+    let updater: Option<Retained<AnyObject>> = unsafe {
+        let allocated: Allocated<AnyObject> = msg_send![updater_class, alloc];
+        msg_send![
+            allocated,
+            initWithHostBundle: &*host,
+            applicationBundle: &*host,
+            userDriver: &*user_driver,
+            delegate: &*delegate
+        ]
+    };
+    let Some(updater) = updater else {
+        STANDARD_DRIVER.with(|d| *d.borrow_mut() = None);
+        return false;
+    };
+    let started: Bool =
+        unsafe { msg_send![&*updater, startUpdater: std::ptr::null_mut::<*mut NSError>()] };
+    if !started.as_bool() {
+        log::warn!("update: Sparkle failed to start");
+        STANDARD_DRIVER.with(|d| *d.borrow_mut() = None);
+        return false;
+    }
     log::info!(
         "update: Sparkle started, channel {}, feed {}",
         channel().as_str(),
@@ -338,25 +534,31 @@ pub fn start() {
     );
     // Every few hours while the app runs, and once now: a Mac that sleeps
     // through the scheduled check still hears of a release at launch.
-    let updater: Retained<AnyObject> = unsafe { msg_send![&*controller, updater] };
     let every = agent_screen_model::update::CHECK_EVERY_SECS as f64;
     let _: () = unsafe { msg_send![&*updater, setUpdateCheckInterval: every] };
-    CONTROLLER.with(|c| *c.borrow_mut() = Some(controller));
+    UPDATER.with(|u| *u.borrow_mut() = Some(updater));
+    USER_DRIVER.with(|u| *u.borrow_mut() = Some(user_driver));
     DELEGATE.with(|d| *d.borrow_mut() = Some(delegate));
-    check_in_background();
+    true
+}
+
+/// Clear Sparkle's skipped version marker when opting back into Nightly so a
+/// Nightly previously canceled on leaving the channel can be offered again.
+fn clear_skipped_version() {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    defaults.removeObjectForKey(&NSString::from_str("SUSkippedVersion"));
 }
 
 /// Whether this build updates itself.
 pub fn available() -> bool {
-    CONTROLLER.with(|c| c.borrow().is_some())
+    UPDATER.with(|u| u.borrow().is_some())
 }
 
 /// Check now, with Sparkle's window: Check for Updates… in the menu.
 pub fn check() {
-    CONTROLLER.with(|c| {
-        if let Some(controller) = c.borrow().as_ref() {
-            let _: () =
-                unsafe { msg_send![&**controller, checkForUpdates: std::ptr::null::<AnyObject>()] };
+    UPDATER.with(|u| {
+        if let Some(updater) = u.borrow().as_ref() {
+            let _: () = unsafe { msg_send![&**updater, checkForUpdates] };
         }
     });
 }
@@ -364,20 +566,9 @@ pub fn check() {
 /// Check now without a window, as the scheduled check does: at launch,
 /// and for scripts.
 pub fn check_in_background() {
-    CONTROLLER.with(|c| {
-        if let Some(controller) = c.borrow().as_ref() {
-            let updater: Retained<AnyObject> = unsafe { msg_send![&**controller, updater] };
-            let _: () = unsafe { msg_send![&*updater, checkForUpdatesInBackground] };
-        }
-    });
-}
-
-/// Re-schedule Sparkle's update cycle after switching feeds.
-fn reset_update_cycle() {
-    CONTROLLER.with(|c| {
-        if let Some(controller) = c.borrow().as_ref() {
-            let updater: Retained<AnyObject> = unsafe { msg_send![&**controller, updater] };
-            let _: () = unsafe { msg_send![&*updater, resetUpdateCycle] };
+    UPDATER.with(|u| {
+        if let Some(updater) = u.borrow().as_ref() {
+            let _: () = unsafe { msg_send![&**updater, checkForUpdatesInBackground] };
         }
     });
 }
