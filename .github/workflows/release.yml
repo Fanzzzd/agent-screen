@@ -260,6 +260,36 @@ jobs:
           got="$(sha256sum "$RUNNER_TEMP/check/AgentScreen-$VERSION.dmg" | cut -d' ' -f1)"
           [[ "$want" == "$got" ]] || { echo "::error::downloaded DMG is $got, cask says $want"; exit 1; }
 
+      - name: Refresh the Nightly feed with this release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          if ! gh release view nightly > /dev/null 2>&1; then
+            echo "No nightly pre-release exists yet; nothing to refresh."
+            exit 0
+          fi
+          rm -rf "$RUNNER_TEMP/nightly-refresh"
+          mkdir -p "$RUNNER_TEMP/nightly-refresh/stable"
+          if ! gh release download "v$VERSION" --pattern appcast.xml --dir "$RUNNER_TEMP/nightly-refresh/stable"; then
+            echo "::warning::Could not download v$VERSION appcast.xml; skipping refresh"
+            exit 0
+          fi
+          if ! gh release download nightly --pattern appcast.xml --dir "$RUNNER_TEMP/nightly-refresh"; then
+            echo "::warning::Could not download nightly appcast.xml; skipping refresh"
+            exit 0
+          fi
+          if ! apps/macos/scripts/appcast.sh --merge-stable \
+            "$RUNNER_TEMP/nightly-refresh/appcast.xml" "$RUNNER_TEMP/nightly-refresh/stable/appcast.xml" \
+            > "$RUNNER_TEMP/nightly-refresh/merged.xml"; then
+            echo "::warning::Could not merge v$VERSION into nightly appcast.xml; skipping refresh"
+            exit 0
+          fi
+          mv "$RUNNER_TEMP/nightly-refresh/merged.xml" "$RUNNER_TEMP/nightly-refresh/appcast.xml"
+          gh release upload nightly "$RUNNER_TEMP/nightly-refresh/appcast.xml" --clobber ||
+            echo "::warning::Could not upload refreshed nightly appcast.xml"
+
       - name: Point the tap at it
         env:
           TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}

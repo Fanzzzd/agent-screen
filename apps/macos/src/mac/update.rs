@@ -159,9 +159,10 @@ pub fn channel() -> Channel {
 
 /// Settings' Stable or Nightly: kept in `update-channel-<instance>.json`,
 /// and read by Sparkle's next check. Switching to Nightly checks at once,
-/// so the latest nightly downloads without waiting hours. A downloaded
-/// update stays: it is newer than the running app either way. False when
-/// `channel` was already the one.
+/// so the latest nightly downloads without waiting hours. Switching back to
+/// Stable drops any pending Nightly install block so the idle timer or
+/// Restart to Update never installs a Nightly after leaving the channel.
+/// False when `channel` was already the one.
 pub fn set_channel(channel: Channel) -> bool {
     {
         let mut cached = CHANNEL.lock().unwrap_or_else(|e| e.into_inner());
@@ -172,7 +173,23 @@ pub fn set_channel(channel: Channel) -> bool {
     }
     save_channel(channel);
     log::info!("update: channel is {}, feed {}", channel.as_str(), feed());
-    if channel == Channel::Nightly {
+    if channel == Channel::Stable {
+        let dropped = PENDING.with(|p| {
+            let mut slot = p.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|(v, _)| agent_screen_model::update::is_nightly_version(v))
+            {
+                slot.take().map(|(v, _)| v)
+            } else {
+                None
+            }
+        });
+        if let Some(version) = dropped {
+            log::info!("update: dropped pending nightly {version} after switching to stable");
+            native::send(Native::UpdateReady);
+        }
+    } else if channel == Channel::Nightly {
         check_in_background();
     }
     true

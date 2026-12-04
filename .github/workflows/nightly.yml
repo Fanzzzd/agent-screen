@@ -60,11 +60,15 @@ jobs:
             exit 1
           fi
           sha="$(git rev-parse HEAD)"
-          # The commit the last nightly was built from: the tag points at it.
-          last="$(gh api "repos/$GITHUB_REPOSITORY/commits/nightly" --jq .sha 2> /dev/null || true)"
+          # Only treat a commit as already published when the nightly release
+          # carries BOTH the published SHA marker (written after uploads
+          # succeed) AND appcast.xml, so a partial failure retries next time.
+          release_json="$(gh release view nightly --json body,assets 2> /dev/null || true)"
+          last="$(printf '%s' "$release_json" | jq -r '.body // ""' | sed -n 's/.*<!-- nightly-sha: \([0-9a-f]\{40\}\) -->.*/\1/p' | head -n 1)"
+          has_appcast="$(printf '%s' "$release_json" | jq -r '[.assets[]?.name] | index("appcast.xml") != null' 2> /dev/null || echo false)"
           build=true
-          if [[ "$last" == "$sha" && ( "$EVENT" == schedule || "$FORCE" != true ) ]]; then
-            echo "main is still at $sha, the last nightly's commit."
+          if [[ "$last" == "$sha" && "$has_appcast" == true && ( "$EVENT" == schedule || "$FORCE" != true ) ]]; then
+            echo "main is still at $sha, and the published nightly already has appcast.xml."
             build=false
           fi
           released="$(awk -F'"' '/^version/ { print $2; exit }' apps/macos/Cargo.toml)"
@@ -222,12 +226,42 @@ jobs:
           SHA: ${{ needs.decide.outputs.sha }}
           VERSION: ${{ needs.decide.outputs.version }}
           RELEASED: ${{ needs.decide.outputs.released }}
+          RUN: ${{ github.run_number }}
         run: |
           set -euo pipefail
           dmg="AgentScreen-$VERSION.dmg"
           test -s "target/$dmg"
           test -s target/appcast.xml
-          # The tag follows the commit this nightly was built from.
+
+          # Refuse to roll back a newer published nightly if an older run is
+          # re-run after a newer build already succeeded.
+          existing_json="$(gh release view nightly --json body,assets 2> /dev/null || true)"
+          if [[ -n "$existing_json" ]]; then
+            existing_run="$(printf '%s' "$existing_json" | jq -r '.body // ""' | sed -n 's/.*<!-- nightly-run: \([0-9][0-9]*\) -->.*/\1/p' | head -n 1)"
+            existing_appcast="$(printf '%s' "$existing_json" | jq -r '[.assets[]?.name] | index("appcast.xml") != null')"
+            if [[ -n "$existing_run" && "$existing_appcast" == true && "$existing_run" -gt "$RUN" ]]; then
+              echo "Existing published nightly run #$existing_run is newer than #$RUN; skipping rollback."
+              exit 0
+            fi
+          fi
+
+          # Ensure the rolling pre-release exists before uploading assets.
+          # Do NOT move the tag or write the published SHA/run markers until
+          # BOTH the DMG and appcast.xml uploads succeed.
+          if [[ -z "$existing_json" ]]; then
+            git tag -f nightly "$SHA"
+            git push -f origin refs/tags/nightly
+            gh release create nightly --verify-tag --prerelease --latest=false \
+              --title "Agent Screen Nightly ($VERSION)" \
+              --notes "Publishing nightly build $VERSION..."
+          fi
+
+          # Upload the DMG first so appcast.xml never names a missing file.
+          gh release upload nightly "target/$dmg" --clobber
+          gh release upload nightly target/appcast.xml --clobber
+
+          # Both uploads succeeded: now move the tag and publish the final
+          # release notes with the SHA and run-number markers.
           git tag -f nightly "$SHA"
           git push -f origin refs/tags/nightly
 
@@ -241,17 +275,15 @@ jobs:
               echo
               git log --no-merges -n 60 --format='- %s (%h)' "v$RELEASED..$SHA"
             fi
+            echo
+            echo "<!-- nightly-sha: $SHA -->"
+            echo "<!-- nightly-run: $RUN -->"
           } > "$RUNNER_TEMP/notes.md"
 
-          title="Agent Screen Nightly ($VERSION)"
-          if gh release view nightly > /dev/null 2>&1; then
-            gh release edit nightly --prerelease --latest=false --title "$title" --notes-file "$RUNNER_TEMP/notes.md"
-          else
-            gh release create nightly --verify-tag --prerelease --latest=false --title "$title" --notes-file "$RUNNER_TEMP/notes.md"
-          fi
-          # The DMG first: the feed must never name a file not there yet.
-          gh release upload nightly "target/$dmg" --clobber
-          gh release upload nightly target/appcast.xml --clobber
+          gh release edit nightly --prerelease --latest=false \
+            --title "Agent Screen Nightly ($VERSION)" \
+            --notes-file "$RUNNER_TEMP/notes.md"
+
           # Only the latest DMG stays.
           gh release view nightly --json assets --jq '.assets[].name' |
             { grep -E '^AgentScreen-.*-nightly\..*\.dmg$' || true; } |

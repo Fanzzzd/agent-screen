@@ -83,6 +83,29 @@ sed -n '/<item>/,$p' "$work/stable.xml" | sed 's/0\.1\.49/0.1.48/g' >>"$work/two
 nightly "$work/two.xml" >"$work/t.xml"
 expect "only the latest release comes over" "0.1.49" "$(items "$work/t.xml" | sed -n 2p | cut -d' ' -f1)"
 
+if "$appcast_sh" 0.1.50-nightly.1 0.1.50.nightly.1 15.0 \
+  'https://example.com/notes?a=1&b=2' \
+  'https://example.com/AgentScreen.dmg?x=1&y=2' \
+  'sparkle:edSignature="SIG" length="123"' >"$work/escaped.xml"; then
+  expect "XML-escapes query strings in URLs" \
+    "0.1.50.nightly.1 0.1.50-nightly.1 https://example.com/AgentScreen.dmg?x=1&y=2 SIG 123" \
+    "$(items "$work/escaped.xml")"
+else
+  fail "XML-escapes query strings in URLs"
+fi
+
+# Merging a newly published release (0.1.50) into an existing Nightly feed
+# keeps the nightly item and replaces the older release (0.1.49) with 0.1.50.
+"$appcast_sh" 0.1.50 0.1.50 15.0 \
+  https://github.com/o/r/releases/tag/v0.1.50 \
+  https://github.com/o/r/releases/download/v0.1.50/AgentScreen-0.1.50.dmg \
+  'sparkle:edSignature="NEWSTABLE" length="300"' >"$work/stable-next.xml"
+"$appcast_sh" --merge-stable "$work/merged.xml" "$work/stable-next.xml" >"$work/refreshed.xml"
+expect "refreshing the Nightly feed swaps in the newly published release" \
+  "0.1.50.nightly.20261204.1 0.1.50-nightly.20261204.1 https://github.com/o/r/releases/download/nightly/AgentScreen-0.1.50-nightly.20261204.1.dmg NIGHTLYSIG 200
+0.1.50 0.1.50 https://github.com/o/r/releases/download/v0.1.50/AgentScreen-0.1.50.dmg NEWSTABLE 300" \
+  "$(items "$work/refreshed.xml")"
+
 if "$appcast_sh" 0.1.50-nightly.1 0.1.50-nightly.1 15.0 n u 's' >/dev/null 2>&1; then
   fail "refuses a sparkle:version with a dash"
 else
