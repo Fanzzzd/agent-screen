@@ -14,7 +14,7 @@ use std::process::ExitCode;
 
 use agent_screen_tests::{
     Control, Rect, check, hid, instance, json, kill_ours, on_screen, our_binary, out, pad_app,
-    passthrough_on, pid_of, probe, run, sleep_ms, start_test_app, stop_test_app, window_titled,
+    passthrough_on, pid_of, place_titled, probe, run, sleep_ms, start_test_app, stop_test_app,
     windows_of,
 };
 use anyhow::{Context, Result};
@@ -83,16 +83,7 @@ fn test() -> Result<()> {
         }
         sleep_ms(100);
     }
-    let pad = window_titled(&control, KEY, id, "pad")?;
-    control.call(
-        "placeWindow",
-        json!({
-            "sessionKey": KEY,
-            "displayId": id,
-            "windowId": pad["windowId"],
-            "x": 0, "y": 30, "width": SIZE.0, "height": SIZE.1 - 30.0,
-        }),
-    )?;
+    place_titled(&control, KEY, id, "pad", (0.0, 30.0, SIZE.0, SIZE.1 - 30.0))?;
     control.call("debugShow", json!({ "surface": "viewer", "displayId": id }))?;
     sleep_ms(1200);
     let result = cases(&control, id, &state);

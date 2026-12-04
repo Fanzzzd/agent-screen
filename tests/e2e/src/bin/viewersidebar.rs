@@ -274,8 +274,19 @@ fn cases(bar: &Sidebar) -> Result<()> {
             let at = bar.in_viewer(tab)?;
             let before = bar.count(tab);
             bar.mark(&format!("viewer {tab}, {front} in front ({app})"));
-            hid(&["click", &at.0.to_string(), &at.1.to_string()])?;
+            // The pointer stays on the tab until the app has the up, as a
+            // hand rests after a click. `hid click` alone puts it back 200
+            // ms after the up, a jump no hand makes: an app the click just
+            // brought to the front handled its up 200 ms late or more, read
+            // +[NSEvent mouseLocation] off the display, and the pointer tab
+            // missed it.
+            let home = hid(&["at"])?;
+            hid(&["click", &at.0.to_string(), &at.1.to_string(), "--stay"])?;
             let (acted, page) = bar.acted(tab, before);
+            let home: Vec<&str> = home.split_whitespace().collect();
+            if let [x, y] = home[..] {
+                hid(&["warp", x, y])?;
+            }
             check(
                 &format!(
                     "with {front} in front, a real click in the Viewer on the {tab} tab switches the page"

@@ -26,8 +26,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Rect, check, env_is, hid, instance, json, kill_ours, our_binary, out, pad_app, run,
-    sleep_ms, start_test_app, stop_test_app, window_titled,
+    Control, Rect, check, env_is, hid, instance, json, kill_ours, our_binary, out, pad_app,
+    place_titled, run, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -256,16 +256,21 @@ fn test() -> Result<()> {
         sleep_ms(100);
     }
     // The pad fills the display, so every press lands on it.
-    let pad = window_titled(&stage.control, KEY, id, "pad")?;
-    stage.control.call(
-        "placeWindow",
-        json!({
-            "sessionKey": KEY,
-            "displayId": id,
-            "windowId": pad["windowId"],
-            "x": 0, "y": 30, "width": SIZE.0, "height": SIZE.1 - 30.0,
-        }),
-    )?;
+    if let Err(e) = place_titled(
+        &stage.control,
+        KEY,
+        id,
+        "pad",
+        (0.0, 30.0, SIZE.0, SIZE.1 - 30.0),
+    ) {
+        // The cases still run, so every measure is taken; the presses that
+        // miss a pad left at its launch frame fail their own checks.
+        check(
+            "the pad is placed to fill the display",
+            false,
+            format!("{e:#}"),
+        );
+    }
     stage
         .control
         .call("debugShow", json!({ "surface": "viewer", "displayId": id }))?;
@@ -309,21 +314,36 @@ fn cases(stage: &mut Stage) -> Result<()> {
         stage.pad()["content"].is_array(),
         stage.pad().to_string(),
     );
-    cursor_layer(stage)?;
-    picture_scales(stage)?;
+    type Case = fn(&mut Stage) -> Result<()>;
+    let mut run: Vec<(&str, Case)> = vec![
+        ("the cursor layer", cursor_layer),
+        ("the picture scales", picture_scales),
+    ];
     if env_is("PASSTHROUGH_NO_POINTER", "1") {
         println!("note: PASSTHROUGH_NO_POINTER=1: the checks that move the pointer are skipped");
+    } else {
+        run.extend([
+            ("entering by press", enter_by_press as Case),
+            ("leaving by motion", leave_by_motion),
+            ("entering by hover", enter_by_hover),
+            ("the cursor's shape", cursor_shape),
+            ("the speed", speed),
+            ("the display's edges", edges),
+            ("a lock's end", forced_lock),
+            ("endDisplay's end", forced_end_display),
+        ]);
+    }
+    // A case that can't go on fails alone: the ones after it still run,
+    // with Passthrough off first, so every measure is taken.
+    for (name, case) in run {
+        if let Err(e) = case(stage) {
+            check(&format!("{name} ran to its end"), false, format!("{e:#}"));
+            let _ = stage.off();
+        }
+    }
+    if env_is("PASSTHROUGH_NO_POINTER", "1") {
         return Ok(());
     }
-
-    enter_by_press(stage)?;
-    leave_by_motion(stage)?;
-    enter_by_hover(stage)?;
-    cursor_shape(stage)?;
-    speed(stage)?;
-    edges(stage)?;
-    forced_lock(stage)?;
-    forced_end_display(stage)?;
     println!(
         "note: a Universal Control peer on an edge of your screen: not set up by the script. With one there, push the pointer out of the picture toward that edge and back by hand; it must stay on your screen."
     );
