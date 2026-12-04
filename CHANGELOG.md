@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.49 (2026-12-04)
+
+### Features
+
+- A Displays window shows your own screens without Agent Displays, and tells you when Universal Control is linked to a hidden display. Open it with Displays… in the menu bar icon's menu or Your Screens in Settings. When the other Mac is linked to AeroSpace's hidden display or an Agent Display, your pointer can't reach it; How to Fix shows where to drag the other Mac's screen in System Settings, and the window confirms the link once you're back. It changes no setting.
+
+### Fixes
+
+- Agent Displays park in a more compact block beside a narrow screen. Six of them next to a laptop's built-in display now sit two across instead of one tall column, so System Settings' Arrange page shows your own screens larger. Displays already parked stay where they are until they end.
+- Opening a USB iPhone that still needs setup no longer quits Agent Screen. The Viewer now shows what is missing (WebDriverAgent, iproxy) and how to set it up, and the picture starts on its own once the iPhone answers. An iPhone that is both plugged in and open in iPhone Mirroring shows as one tile in Peek, over USB while WebDriverAgent answers and through iPhone Mirroring otherwise. Phone tiles in Peek are only as wide as the phone.
+
 ## 0.1.48 (2026-12-04)
 
 ### Features
