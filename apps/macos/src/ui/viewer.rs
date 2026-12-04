@@ -1380,10 +1380,7 @@ impl Viewer {
             .clone()
             .filter(|_| is_live)
             .map(|words| tf!("The agent relayed: “{words}”", "agent 转达：“{words}”"));
-        let is_direct = matches!(
-            phone.info.platform,
-            PhonePlatform::IphoneMirroring | PhonePlatform::IosSimulator
-        );
+        let is_direct = crate::phone::takes_direct(&phone.info);
 
         // As a display's Viewer says it (`status::Status::of`).
         let (status_text, status_color, dot_color): (String, Hsla, Hsla) = if in_takeover {

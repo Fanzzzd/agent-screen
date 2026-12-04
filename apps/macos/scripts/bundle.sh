@@ -59,6 +59,10 @@ fi
 #   cp <dir>/i.iconset/icon_128x128@2x.png assets/app-icon.png
 cp resources/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 cp resources/Assets.car "$app/Contents/Resources/Assets.car"
+# The on-device scrcpy server streams Android phones as H.264 and takes
+# their input. It is a Java archive the app pushes to the phone, not code
+# this Mac runs, so the bundle's signature seals it as a resource.
+cp "$(scripts/scrcpy.sh)" "$app/Contents/Resources/scrcpy-server"
 # Release builds update themselves through Sparkle (ADR 0012). Agent Screen
 # isn't sandboxed, so Sparkle's XPC services, which only sandboxed apps
 # need, stay out.

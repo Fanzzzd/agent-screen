@@ -6,6 +6,7 @@ pub mod frame;
 pub mod ios_mirroring;
 pub mod ios_sim;
 pub mod ios_usb;
+pub mod scrcpy;
 pub mod stream;
 pub mod window_input;
 
@@ -307,7 +308,8 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
 }
 
 /// Real-time direct pointer/scroll event forwarded from the Phone Viewer to
-/// macOS window-backed phones (`iPhone Mirroring` and `iOS Simulator`).
+/// macOS window-backed phones (`iPhone Mirroring` and `iOS Simulator`) and
+/// to Android phones while their scrcpy session is live ([`takes_direct`]).
 #[derive(Clone, Copy, Debug)]
 pub enum DirectInput {
     PointerDown {
@@ -331,6 +333,16 @@ pub enum DirectInput {
         dy: f64,
         phase: window_input::ScrollPhase,
     },
+}
+
+/// Whether the Viewer can stream pointer and wheel events to `info` as they
+/// happen, instead of sending one gesture after the mouse comes up.
+pub fn takes_direct(info: &PhoneInfo) -> bool {
+    match info.platform {
+        PhonePlatform::IphoneMirroring | PhonePlatform::IosSimulator => true,
+        PhonePlatform::Android => scrcpy::is_live(&info.serial),
+        PhonePlatform::IosUsb => false,
+    }
 }
 
 type CachedWindow = (
@@ -371,8 +383,12 @@ fn cached_window(
 }
 
 /// Dispatch a real-time pointer/scroll event directly to a macOS-window-backed
-/// phone (`iPhone Mirroring` or `iOS Simulator`). Zero sleeps, zero screenshots.
+/// phone (`iPhone Mirroring` or `iOS Simulator`) or to an Android phone with
+/// a live scrcpy session. Zero sleeps, zero screenshots.
 pub fn dispatch_direct(info: &PhoneInfo, input: DirectInput) -> Result<(), String> {
+    if info.platform == PhonePlatform::Android {
+        return scrcpy::dispatch_direct(info, input);
+    }
     let Some((target, bounds, content)) = cached_window(info) else {
         return Err("phone window not available for direct input".into());
     };

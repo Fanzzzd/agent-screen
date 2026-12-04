@@ -6,6 +6,7 @@ fn main() {
     cc::Build::new()
         .file("native/SkyLight.m")
         .file("native/Playback.m")
+        .file("native/VideoDecoder.m")
         .include("native")
         .flag("-fobjc-arc")
         .compile("agent_screen_private");

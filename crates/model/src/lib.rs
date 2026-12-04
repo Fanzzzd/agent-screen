@@ -52,6 +52,7 @@ pub mod report;
 pub mod request;
 pub mod retry;
 pub mod returns;
+pub mod scrcpy;
 pub mod screen_edge;
 pub mod scroll;
 pub mod selection;

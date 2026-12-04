@@ -8,11 +8,12 @@
 //! - **iPhone USB (WebDriverAgent)**: built-in WDA MJPEG stream on port 9100
 //!   (`multipart/x-mixed-replace`) at 15–30 FPS, falling back seamlessly to
 //!   HTTP `/screenshot` polling when MJPEG is unavailable.
-//! - **Android (ADB)**: uncompressed `adb exec-out screencap` RGBA framebuffer
-//!   converted directly to 420f (3–5x faster than on-device PNG compression),
-//!   with automatic `screencap -p` fallback.
+//! - **Android (ADB)**: scrcpy-server v5.0.1 streaming H.264 that VideoToolbox
+//!   decodes into GPU-backed 420f `CVPixelBuffer`s at up to 60 FPS, falling
+//!   back to `screencap -p` polling (retrying scrcpy every 15 s) when the
+//!   server can't start.
 
-use super::{android, frame, ios_mirroring, ios_sim, ios_usb};
+use super::{android, frame, ios_mirroring, ios_sim, ios_usb, scrcpy};
 use agent_screen_model::phone::{PhoneId, PhoneInfo, PhonePlatform};
 use core_foundation::base::TCFType;
 use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef};
@@ -290,6 +291,8 @@ struct ActiveTransport {
     push_active: Arc<AtomicBool>,
     /// Live `SCStream` handle when streaming a macOS window directly.
     window_capture: Option<Arc<Mutex<WindowCapture>>>,
+    /// Live scrcpy session when streaming an Android phone.
+    scrcpy: Option<scrcpy::Session>,
 }
 
 impl ActiveTransport {
@@ -299,6 +302,10 @@ impl ActiveTransport {
         if let Some(cap) = self.window_capture.take() {
             // Drop `SCStream` off the main thread so `stop_capture` never blocks UI.
             std::thread::spawn(move || drop(cap));
+        }
+        if let Some(session) = self.scrcpy.take() {
+            // Teardown waits on adb: never on the main thread.
+            std::thread::spawn(move || drop(session));
         }
     }
 }
@@ -379,6 +386,38 @@ impl PhoneStreams {
                 .as_ref()
                 .is_some_and(|t| t.push_active.load(Ordering::Relaxed))
         })
+    }
+
+    /// Each phone stream for `debugPhones`: how frames arrive, whether a
+    /// push stream is live, and the frames shown so far.
+    pub fn debug(&self) -> serde_json::Value {
+        let map: serde_json::Map<String, serde_json::Value> = self
+            .entries
+            .iter()
+            .map(|(id, e)| {
+                let transport = e.transport.as_ref().map(|t| {
+                    if t.scrcpy.is_some() {
+                        "scrcpy"
+                    } else if t.window_capture.is_some() {
+                        "window"
+                    } else {
+                        "mjpeg"
+                    }
+                });
+                let live = e
+                    .transport
+                    .as_ref()
+                    .is_some_and(|t| t.push_active.load(Ordering::Relaxed));
+                let value = serde_json::json!({
+                    "transport": transport.unwrap_or(if e.running { "poll" } else { "none" }),
+                    "live": live,
+                    "frames": e.latest.count(),
+                    "wants": e.wants.keys().copied().collect::<Vec<_>>(),
+                });
+                (id.clone(), value)
+            })
+            .collect();
+        serde_json::Value::Object(map)
     }
 
     /// Push a freshly captured PNG (e.g. from an agent tool call) into the
@@ -547,6 +586,7 @@ impl PhoneStreams {
     ) {
         cx.spawn(async move |this, cx| {
             let mut mjpeg_failed_at: Option<Instant> = None;
+            let mut scrcpy_failed_at: Option<Instant> = None;
             loop {
                 let snapshot = this
                     .read_with(cx, |streams, _| {
@@ -565,6 +605,11 @@ impl PhoneStreams {
                             .transport
                             .as_ref()
                             .is_some_and(|t| t.push_active.load(Ordering::Relaxed));
+                        let scrcpy_ended = entry
+                            .transport
+                            .as_ref()
+                            .and_then(|t| t.scrcpy.as_ref())
+                            .is_some_and(scrcpy::Session::ended);
                         Some((
                             entry.info.clone(),
                             entry.latest.clone(),
@@ -573,13 +618,22 @@ impl PhoneStreams {
                             has_transport,
                             window_cap,
                             push_active,
+                            scrcpy_ended,
                         ))
                     })
                     .ok()
                     .flatten();
 
-                let Some((info, latest, is_viewer, min_ms, has_transport, window_cap, push_active)) =
-                    snapshot
+                let Some((
+                    info,
+                    latest,
+                    is_viewer,
+                    min_ms,
+                    mut has_transport,
+                    window_cap,
+                    mut push_active,
+                    scrcpy_ended,
+                )) = snapshot
                 else {
                     break;
                 };
@@ -669,6 +723,7 @@ impl PhoneStreams {
                                         stop: Arc::new(AtomicBool::new(false)),
                                         push_active: Arc::new(AtomicBool::new(true)),
                                         window_capture: Some(Arc::new(Mutex::new(cap))),
+                                        scrcpy: None,
                                     });
                                     true
                                 })
@@ -718,6 +773,7 @@ impl PhoneStreams {
                                 stop,
                                 push_active,
                                 window_capture: None,
+                                scrcpy: None,
                             });
                             true
                         })
@@ -727,7 +783,9 @@ impl PhoneStreams {
                     }
 
                     std::thread::spawn(move || {
-                        run_wda_mjpeg_loop(&udid, max_dim, &stop_bg, &active_bg, &latest_bg, &tx_bg, &id_bg);
+                        run_wda_mjpeg_loop(
+                            &udid, max_dim, &stop_bg, &active_bg, &latest_bg, &tx_bg, &id_bg,
+                        );
                     });
 
                     // Give MJPEG up to 1.2s to deliver its first frame before
@@ -759,6 +817,35 @@ impl PhoneStreams {
                     });
                 }
 
+                // 3) scrcpy-server H.264 stream for Android, decoded by VideoToolbox.
+                if info.platform == PhonePlatform::Android && !super::is_test_phone(&info.id) {
+                    if scrcpy_ended {
+                        // The phone went away or the server died: poll, and
+                        // try again after the back-off.
+                        scrcpy_failed_at = Some(Instant::now());
+                        let _ = this.update(cx, |streams, _| {
+                            if let Some(entry) = streams.entries.get_mut(&id)
+                                && let Some(mut t) = entry.transport.take()
+                            {
+                                t.stop_now();
+                            }
+                        });
+                        has_transport = false;
+                        push_active = false;
+                    }
+                    if !has_transport
+                        && scrcpy_failed_at.is_none_or(|t| t.elapsed() > Duration::from_secs(15))
+                    {
+                        match start_scrcpy(&this, &id, generation, &info, &latest, &wake_tx, cx)
+                            .await
+                        {
+                            ScrcpyStart::Streaming => continue,
+                            ScrcpyStart::Gone => break,
+                            ScrcpyStart::Failed => scrcpy_failed_at = Some(Instant::now()),
+                        }
+                    }
+                }
+
                 if push_active {
                     cx.background_executor()
                         .timer(Duration::from_millis(600))
@@ -766,8 +853,8 @@ impl PhoneStreams {
                     continue;
                 }
 
-                // 3) Fast polling path:
-                //    - Android uses uncompressed `exec-out screencap` RGBA -> 420f
+                // 4) Fast polling path:
+                //    - Android uses `screencap -p` -> 420f
                 //    - Fallback for other platforms uses `super::capture`
                 let max_dim = if is_viewer { 1080 } else { 420 };
                 let info_bg = info.clone();
@@ -805,6 +892,109 @@ impl PhoneStreams {
         })
         .detach();
     }
+}
+
+enum ScrcpyStart {
+    /// The session runs and delivered its first frame.
+    Streaming,
+    /// Nobody wants the phone any more.
+    Gone,
+    /// The server didn't start or stream; poll instead.
+    Failed,
+}
+
+/// Start a scrcpy session for an Android phone off the main thread and
+/// install it as the phone's transport once it delivers a frame.
+async fn start_scrcpy(
+    this: &WeakEntity<PhoneStreams>,
+    id: &PhoneId,
+    generation: u64,
+    info: &PhoneInfo,
+    latest: &Arc<LatestPhoneFrame>,
+    wake_tx: &mpsc::UnboundedSender<PhoneId>,
+    cx: &mut gpui::AsyncApp,
+) -> ScrcpyStart {
+    let push_active = Arc::new(AtomicBool::new(false));
+    let serial = info.serial.clone();
+    let started = {
+        let (latest, tx, id, active) = (
+            latest.clone(),
+            wake_tx.clone(),
+            id.clone(),
+            push_active.clone(),
+        );
+        cx.background_executor()
+            .spawn(async move {
+                scrcpy::Session::start(&serial, move |pb| {
+                    latest.store(pb);
+                    active.store(true, Ordering::Relaxed);
+                    if latest
+                        .wake_pending
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        let _ = tx.unbounded_send(id.clone());
+                    }
+                })
+            })
+            .await
+    };
+    let session = match started {
+        Ok(session) => session,
+        Err(e) => {
+            log::warn!(
+                "scrcpy stream of {} unavailable, polling screencap: {e}",
+                info.serial
+            );
+            return ScrcpyStart::Failed;
+        }
+    };
+    let installed = this
+        .update(cx, |streams, _| {
+            let Some(entry) = streams.entries.get_mut(id) else {
+                return Err(session);
+            };
+            if entry.generation != generation || entry.wants.is_empty() {
+                return Err(session);
+            }
+            if let Some(mut old) = entry.transport.take() {
+                old.stop_now();
+            }
+            entry.transport = Some(ActiveTransport {
+                stop: Arc::new(AtomicBool::new(false)),
+                push_active: push_active.clone(),
+                window_capture: None,
+                scrcpy: Some(session),
+            });
+            Ok(())
+        })
+        .unwrap_or_else(|_| Ok(()));
+    if let Err(session) = installed {
+        std::thread::spawn(move || drop(session));
+        return ScrcpyStart::Gone;
+    }
+    // The encoder sends its first frame right away; give it 3 s.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !push_active.load(Ordering::Relaxed) && Instant::now() < deadline {
+        cx.background_executor()
+            .timer(Duration::from_millis(30))
+            .await;
+    }
+    if push_active.load(Ordering::Relaxed) {
+        return ScrcpyStart::Streaming;
+    }
+    log::warn!(
+        "scrcpy stream of {} sent no frame, polling screencap",
+        info.serial
+    );
+    let _ = this.update(cx, |streams, _| {
+        if let Some(entry) = streams.entries.get_mut(id)
+            && let Some(mut t) = entry.transport.take()
+        {
+            t.stop_now();
+        }
+    });
+    ScrcpyStart::Failed
 }
 
 /// Connect to WDA's built-in MJPEG server (port 9100) and push decoded frames
