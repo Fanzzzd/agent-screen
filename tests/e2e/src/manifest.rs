@@ -260,6 +260,7 @@ pub const SCRIPTS: &[Script] = &[
     script("agentfront", &[Browser, Windows], Full, Agent, 1),
     script("agentshots", &[Screenshots], Core, Agent, 1),
     script("alerts", &[Windows], Full, Hook, 1).hands_off(),
+    script("androidstream", &[Phones, Viewer], Full, Hook, 0).hands_off(),
     script("appturn", &[AgentInput, Windows], Full, Agent, 2).hands_off(),
     script("appwhere", &[Peek, WindowAccess], Full, Hook, 1).hands_off(),
     script("arrangement", &[Displays], Full, Agent, 2),

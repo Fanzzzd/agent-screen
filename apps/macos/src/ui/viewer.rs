@@ -1363,9 +1363,20 @@ impl Viewer {
             phone.info.platform.display_name_en(),
             phone.info.platform.display_name_zh(),
         );
-        let size = phone.info.logical_size();
-        let screen_size = phone.info.screen_size;
         let frame = self.phone_streams.read(cx).frame(phone_id);
+        // Match the layout and input space to the live frame's aspect and
+        // orientation: when the phone rotates to landscape while `wm size`
+        // still reports portrait, `surface` fits the landscape frame, so
+        // `content_rect` and `map_viewer_point` must follow it.
+        let frame_dims = frame.as_ref().and_then(|f| {
+            let (w, h) = (f.get_width() as u32, f.get_height() as u32);
+            (w > 0 && h > 0).then_some((w, h))
+        });
+        let (size, screen_size) = oriented_phone_sizes(
+            frame_dims,
+            phone.info.logical_size(),
+            phone.info.screen_size,
+        );
         let steps = if phone.takeover {
             phone.help_steps.clone()
         } else {
@@ -1380,10 +1391,7 @@ impl Viewer {
             .clone()
             .filter(|_| is_live)
             .map(|words| tf!("The agent relayed: “{words}”", "agent 转达：“{words}”"));
-        let is_direct = matches!(
-            phone.info.platform,
-            PhonePlatform::IphoneMirroring | PhonePlatform::IosSimulator
-        );
+        let is_direct = crate::phone::takes_direct(&phone.info);
 
         // As a display's Viewer says it (`status::Status::of`).
         let (status_text, status_color, dot_color): (String, Hsla, Hsla) = if in_takeover {
@@ -2628,9 +2636,59 @@ fn menu_strip(
         })
 }
 
+/// Aspect size for `content_rect` and screen pixel size for input mapping,
+/// oriented to match the live `frame` when the phone rotates (e.g. a
+/// landscape stream while `wm size` still reports the natural portrait size).
+fn oriented_phone_sizes(
+    frame_dims: Option<(u32, u32)>,
+    logical: (f64, f64),
+    screen: (u32, u32),
+) -> ((f64, f64), (u32, u32)) {
+    match frame_dims {
+        Some((fw, fh)) if fw > 0 && fh > 0 => {
+            let (mut sw, mut sh) = screen;
+            if (sw > sh) != (fw > fh) && sw != sh && fw != fh {
+                std::mem::swap(&mut sw, &mut sh);
+            }
+            ((fw as f64, fh as f64), (sw, sh))
+        }
+        _ => (logical, screen),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn landscape_frame_maps_viewer_input_to_landscape_video_edges() {
+        let natural = (1080, 2160);
+        let video = (1080, 540);
+        let (aspect, screen) = oriented_phone_sizes(Some(video), (1080., 2160.), natural);
+        assert_eq!(aspect, (1080., 540.));
+        assert_eq!(screen, (2160, 1080));
+
+        // Portrait Viewer box showing a rotated landscape frame, letterboxed vertically.
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(300.), px(600.)));
+        let fit = content_rect(bounds, aspect);
+        assert_eq!(fit.size.width, px(300.));
+        assert_eq!(fit.size.height, px(150.));
+        assert_eq!(fit.origin.y, px(225.));
+
+        let rect = [
+            f32::from(fit.origin.x) as f64,
+            f32::from(fit.origin.y) as f64,
+            f32::from(fit.size.width) as f64,
+            f32::from(fit.size.height) as f64,
+        ];
+        // Click near right-middle of the landscape picture (x=270 => 90%, y=300 => 50%).
+        let mapped = map_viewer_point((270.0, 300.0), rect, screen).unwrap();
+        let pos = agent_screen_model::scrcpy::to_video_position(mapped, natural, video);
+        assert_eq!(pos.width, 1080);
+        assert_eq!(pos.height, 540);
+        assert!((pos.x - 972).abs() <= 1, "{pos:?}");
+        assert!((pos.y - 270).abs() <= 1, "{pos:?}");
+    }
 
     #[test]
     fn card_fits_the_screen() {

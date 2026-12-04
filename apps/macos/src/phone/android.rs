@@ -71,6 +71,11 @@ fn run_adb_checked(serial: &str, args: &[&str], timeout: Duration) -> Result<Vec
     Ok(out.stdout)
 }
 
+/// Run `adb -s <serial> <args>`, failing on a non-zero exit.
+pub(super) fn adb(serial: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
+    run_adb_checked(serial, args, timeout)
+}
+
 /// Quote an agent-supplied argument for the phone's `sh` (see `sh_single_quote`).
 fn shell_arg(arg: &str) -> Result<String, String> {
     sh_single_quote(arg).ok_or_else(|| {
@@ -150,7 +155,7 @@ pub fn discover() -> Vec<PhoneInfo> {
     phones
 }
 
-fn probe_size(serial: &str) -> Option<(u32, u32)> {
+pub(super) fn probe_size(serial: &str) -> Option<(u32, u32)> {
     let bytes = run_adb_checked(serial, &["shell", "wm", "size"], Duration::from_secs(3)).ok()?;
     let text = String::from_utf8_lossy(&bytes);
     // Prefer "Override size: WxH" if present, else "Physical size: WxH".
@@ -284,6 +289,40 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
     let mut note = None;
     let mut apps = None;
 
+    // A live scrcpy session (the Viewer, Peek or the card shows the phone)
+    // injects in milliseconds; `adb shell input` stays the fallback.
+    let injected = match super::scrcpy::perform(info, req) {
+        Some(Ok(())) => true,
+        Some(Err(e)) => {
+            log::warn!("scrcpy input on {serial} failed, using adb input: {e}");
+            false
+        }
+        None => false,
+    };
+
+    if !injected {
+        perform_adb(info, req, &mut note, &mut apps)?;
+    }
+
+    let shot = if req.screenshot {
+        if !matches!(req.kind, ActionKind::ListApps) {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        Some(capture(serial)?)
+    } else {
+        None
+    };
+    Ok(ActionOutput { note, apps, shot })
+}
+
+/// `req` through `adb shell` commands, one process per input event.
+fn perform_adb(
+    info: &PhoneInfo,
+    req: &ActionRequest,
+    note: &mut Option<String>,
+    apps: &mut Option<Vec<String>>,
+) -> Result<(), String> {
+    let serial = &info.serial;
     match req.kind {
         ActionKind::Tap => {
             let (x, y) = req.coordinate.ok_or("coordinate is required for tap")?;
@@ -343,7 +382,7 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
         }
         ActionKind::Type => {
             let text = req.text.as_deref().ok_or("text is required for type")?;
-            note = type_text(serial, text)?;
+            *note = type_text(serial, text)?;
         }
         ActionKind::Key => {
             let key_str = req.key.as_deref().ok_or("key is required for key")?;
@@ -414,19 +453,10 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
                 .filter_map(|l| l.trim().strip_prefix("package:").map(String::from))
                 .collect();
             list.sort();
-            apps = Some(list);
+            *apps = Some(list);
         }
     }
-
-    let shot = if req.screenshot {
-        if !matches!(req.kind, ActionKind::ListApps) {
-            std::thread::sleep(Duration::from_millis(120));
-        }
-        Some(capture(serial)?)
-    } else {
-        None
-    };
-    Ok(ActionOutput { note, apps, shot })
+    Ok(())
 }
 
 fn type_text(serial: &str, text: &str) -> Result<Option<String>, String> {

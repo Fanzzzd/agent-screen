@@ -4429,6 +4429,15 @@ impl Shell {
             "peekShown": self.peek_shown,
             "peekTile": tile,
             "peekPhoneTiles": phone_tiles,
+            "phoneStreams": self.phone_streams.read(cx).debug(),
+            "phoneDirect": self
+                .core
+                .read(cx)
+                .phones
+                .shown()
+                .iter()
+                .map(|p| (p.info.id.clone(), serde_json::json!(crate::phone::takes_direct(&p.info))))
+                .collect::<serde_json::Map<_, _>>(),
         })
     }
 
