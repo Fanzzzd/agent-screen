@@ -96,11 +96,21 @@ pub fn snap(tiles: &[Tile], id: DisplayId, to: (f64, f64), magnet: f64) -> Optio
         return None;
     }
     let (w, h) = (moving.rect.width, moving.rect.height);
-    let mut magnetic: Vec<(f64, (f64, f64))> = Vec::new();
-    let mut free_spots: Vec<(f64, (f64, f64))> = Vec::new();
+    let mut magnetic: Vec<(f64, Rect)> = Vec::new();
+    let mut free_spots: Vec<(f64, Rect)> = Vec::new();
     let aligned_y = aligned(&others, h, false);
     let aligned_x = aligned(&others, w, true);
-    let dist_sq = |(x, y): (f64, f64)| (x - to.0).powi(2) + (y - to.1).powi(2);
+    let dist_sq = |r: Rect| (r.x - to.0).powi(2) + (r.y - to.1).powi(2);
+    let make = |x: f64, y: f64| Rect::new(x.round(), y.round(), w, h);
+    let is_valid = |rect: Rect| {
+        let mut after: Vec<Tile> = tiles.to_vec();
+        for t in &mut after {
+            if t.id == id {
+                t.rect = rect;
+            }
+        }
+        valid(&after)
+    };
     for o in &others {
         let o = o.rect;
         // Beside: right of `o`, then left of it, sliding along y.
@@ -110,10 +120,16 @@ pub fn snap(tiles: &[Tile], id: DisplayId, to: (f64, f64), magnet: f64) -> Optio
             let free = to.1.clamp(lo.min(hi), hi.max(lo));
             for &t in &aligned_y {
                 if (lo - EPSILON..=hi + EPSILON).contains(&t) && (t - free).abs() <= magnet {
-                    magnetic.push((dist_sq((x, t)), (x, t)));
+                    let r = make(x, t);
+                    if is_valid(r) {
+                        magnetic.push((dist_sq(r), r));
+                    }
                 }
             }
-            free_spots.push((dist_sq((x, free)), (x, free)));
+            let r = make(x, free);
+            if is_valid(r) {
+                free_spots.push((dist_sq(r), r));
+            }
         }
         // Above and below, sliding along x.
         for y in [o.max_y(), o.y - h] {
@@ -122,39 +138,27 @@ pub fn snap(tiles: &[Tile], id: DisplayId, to: (f64, f64), magnet: f64) -> Optio
             let free = to.0.clamp(lo.min(hi), hi.max(lo));
             for &t in &aligned_x {
                 if (lo - EPSILON..=hi + EPSILON).contains(&t) && (t - free).abs() <= magnet {
-                    magnetic.push((dist_sq((t, y)), (t, y)));
+                    let r = make(t, y);
+                    if is_valid(r) {
+                        magnetic.push((dist_sq(r), r));
+                    }
                 }
             }
-            free_spots.push((dist_sq((free, y)), (free, y)));
-        }
-    }
-    let first_valid = |mut list: Vec<(f64, (f64, f64))>| -> Option<(f64, Rect)> {
-        list.sort_by(|a, b| a.0.total_cmp(&b.0));
-        list.into_iter().find_map(|(d, (x, y))| {
-            let rect = Rect::new(x.round(), y.round(), w, h);
-            let mut after: Vec<Tile> = tiles.to_vec();
-            for t in &mut after {
-                if t.id == id {
-                    t.rect = rect;
-                }
-            }
-            valid(&after).then_some((d, rect))
-        })
-    };
-    let best_mag = first_valid(magnetic);
-    let best_free = first_valid(free_spots);
-    match (best_mag, best_free) {
-        (Some((dm, rm)), Some((df, rf))) => {
-            if dm.sqrt() <= df.sqrt() + magnet + EPSILON {
-                Some(rm)
-            } else {
-                Some(rf)
+            let r = make(free, y);
+            if is_valid(r) {
+                free_spots.push((dist_sq(r), r));
             }
         }
-        (Some((_, rm)), None) => Some(rm),
-        (None, Some((_, rf))) => Some(rf),
-        (None, None) => None,
     }
+    free_spots.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let best_free = free_spots.first().map(|&(_, r)| r);
+    // Keep only magnetic spots within `magnet` of the nearest valid free spot
+    // (if one exists) so magnetism never jumps across to an unrelated edge.
+    if let Some(rf) = best_free {
+        magnetic.retain(|&(_, rm)| (rm.x - rf.x).hypot(rm.y - rf.y) <= magnet + EPSILON);
+    }
+    magnetic.sort_by(|a, b| a.0.total_cmp(&b.0));
+    magnetic.first().map(|&(_, r)| r).or(best_free)
 }
 
 /// The positions along one axis an edge of a `size`-long display aligns
@@ -630,5 +634,30 @@ mod tests {
         let tiles = vec![tile(1, 0., 0., 100., 100.), tile(2, 100., 0., 80., 60.)];
         let snapped = snap(&tiles, 2, (41., 41.), MAGNET).unwrap();
         assert_eq!(snapped, Rect::new(100., 40., 80., 60.));
+    }
+
+    #[test]
+    fn snap_ranks_after_rounding_and_never_jumps_beyond_magnet() {
+        // Fixed 100x100 at (0,0), moving 80x59: center alignment is y=20.5,
+        // which rounds to y=21. Dragged to (100, 10.4), rounded (100, 0)
+        // is closer (10.4 pt) than rounded (100, 21) (10.6 pt).
+        let tiles = vec![tile(1, 0., 0., 100., 100.), tile(2, 100., 0., 80., 59.)];
+        let snapped = snap(&tiles, 2, (100., 10.4), MAGNET).unwrap();
+        assert_eq!(snapped, Rect::new(100., 0., 80., 59.));
+
+        // Never jump > magnet from the nearest valid free spot to an aligned
+        // spot on a different edge (even if both are similar distance to `to`).
+        let tiles = vec![tile(1, 0., 0., 100., 100.), tile(2, 100., 0., 80., 80.)];
+        let to = (40., 40.);
+        let snapped = snap(&tiles, 2, to, MAGNET).unwrap();
+        // Nearest free spot is (100, 40) or (40, 100); both are 60 pt from (40, 40),
+        // and aligned (100, 20) / (20, 100) are within 20 pt of their own edge's free
+        // spot, while jumping from (100, 40) to (20, 100) would be ~100 pt.
+        let free_a = (100.0_f64, 40.0_f64);
+        let free_b = (40.0_f64, 100.0_f64);
+        let d_min = (snapped.x - free_a.0)
+            .hypot(snapped.y - free_a.1)
+            .min((snapped.x - free_b.0).hypot(snapped.y - free_b.1));
+        assert!(d_min <= MAGNET + EPSILON, "jumped {d_min} pt: {snapped:?}");
     }
 }
