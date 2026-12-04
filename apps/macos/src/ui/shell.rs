@@ -4515,9 +4515,12 @@ impl Shell {
     /// Tests: a click on the phone Viewer's control `id`, at its middle,
     /// queued on AppKit's event loop as the user's click arrives.
     pub fn debug_phone_viewer_click(&self, id: &str) -> Result<(), String> {
-        let Some((_, window)) = self.viewer.as_ref().filter(|_| self.viewer_phone.is_some()) else {
+        let (Some(phone_id), Some((_, window))) = (&self.viewer_phone, &self.viewer) else {
             return Err("the Viewer shows no phone".into());
         };
+        if !crate::phone::is_test_phone(phone_id) {
+            return Err("debugPhoneViewerClick only targets synthetic test phones".into());
+        }
         let [x, y, w, h] = viewer::phone_controls()
             .into_iter()
             .find(|(control, _)| *control == id)

@@ -126,10 +126,10 @@ fn focus_window(target: WindowTarget, keys: bool) -> Result<(), String> {
             && seen == activations
             && now.duration_since(at) < Duration::from_millis(400)
     });
-    if recent && !keys {
-        if front_refuses(target.pid) {
-            return Err(FRONT_APP.into());
-        }
+    if recent && !keys && !crate::mac::input::is_front(target.pid) {
+        // The target app is in the background, so its focused window cannot
+        // change without activating it (which increments `activations` and
+        // voids `recent`).
     } else {
         ensure_background(target)?;
     }
@@ -386,14 +386,14 @@ pub fn scroll_burst(
 ///
 /// Works completely in the background without stealing focus and works across
 /// all macOS UI languages (since it matches the shortcut key, not localized text).
-pub fn press_menu_shortcut(pid: i32, cmd_char: &str, cmd_modifiers: i64) -> bool {
-    // A menu command acts on the app's key window: while the app is the
-    // user's front app, that is the user's window. The key chord fallback
-    // then refuses an agent's with the reason; the user's own goes.
-    if front_refuses(pid) {
+pub fn press_menu_shortcut(target: WindowTarget, cmd_char: &str, cmd_modifiers: i64) -> bool {
+    // A menu command acts on the app's key window: guard both front-app
+    // ownership and focused-window identity so neither agent input nor a
+    // Viewer click can fire a menu command on another window of the app.
+    if ensure_background(target).is_err() {
         return false;
     }
-    let app = ax::application(pid);
+    let app = ax::application(target.pid);
     let Some(menu_bar) = ax::element_attribute(&app, "AXMenuBar") else {
         return false;
     };

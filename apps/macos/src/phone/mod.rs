@@ -206,7 +206,7 @@ fn test_phone_setup(id: &str) -> (Option<crate::model::WindowTarget>, Option<Str
     (g.windows.get(id).copied(), g.failures.get(id).cloned())
 }
 
-fn is_test_phone(id: &str) -> bool {
+pub(crate) fn is_test_phone(id: &str) -> bool {
     test_phones()
         .lock()
         .unwrap_or_else(|e| e.into_inner())

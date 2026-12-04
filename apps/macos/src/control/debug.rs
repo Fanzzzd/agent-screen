@@ -179,7 +179,15 @@ pub(super) async fn handle(
         // A click on the phone Viewer's control `control` (an element id
         // `debugPhones` lists under `viewerControls`), queued on AppKit's
         // event loop as the user's click arrives. The pointer stays put.
+        // Restricted to isolated test instances and synthetic phones so
+        // `AGENTSCREEN_DEBUG=1` on a release build can never replay privileged
+        // Viewer input against a real phone.
         "debugPhoneViewerClick" => {
+            if agent_screen_mcp::endpoint::instance().is_none() {
+                return Some(Err(ControlError::failed(
+                    "debugPhoneViewerClick is restricted to isolated test instances",
+                )));
+            }
             let control = p.string("control").unwrap_or_default();
             cx.update(|cx| {
                 crate::ui::shell::current()

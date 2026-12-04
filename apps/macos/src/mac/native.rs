@@ -1979,7 +1979,12 @@ pub fn animate(window: &NSWindow, frame: NSRect, alpha: f64, seconds: f64) {
     animate_alpha(window, alpha, seconds, Curve::Settle);
 }
 
-fn run_animation(seconds: f64, curve: Curve, change: impl Fn() + 'static) {
+fn run_animation(
+    seconds: f64,
+    curve: Curve,
+    change: impl Fn() + 'static,
+    on_done: Option<Box<dyn Fn()>>,
+) {
     use objc2_quartz_core::{CAMediaTimingFunction, kCAMediaTimingFunctionEaseIn};
     let changes = RcBlock::new(move |context: NonNull<NSAnimationContext>| {
         let context = unsafe { context.as_ref() };
@@ -1994,24 +1999,55 @@ fn run_animation(seconds: f64, curve: Curve, change: impl Fn() + 'static) {
         context.setTimingFunction(Some(&timing));
         change();
     });
-    NSAnimationContext::runAnimationGroup(&changes);
+    if let Some(done) = on_done {
+        let completion = RcBlock::new(done);
+        NSAnimationContext::runAnimationGroup_completionHandler(&changes, Some(&completion));
+    } else {
+        NSAnimationContext::runAnimationGroup(&changes);
+    }
 }
 
 pub fn animate_frame(window: &NSWindow, frame: NSRect, seconds: f64, curve: Curve) {
-    let frame = outset(frame, margin(window));
+    let m = margin(window);
+    if m != [0.0; 4] && window.isVisible() {
+        let at = NSEvent::mouseLocation();
+        let over_target = at.x >= frame.origin.x
+            && at.x <= frame.origin.x + frame.size.width
+            && at.y >= frame.origin.y
+            && at.y <= frame.origin.y + frame.size.height;
+        if over_target && window.ignoresMouseEvents() {
+            window.setIgnoresMouseEvents(false);
+        }
+    }
+    let frame = outset(frame, m);
     let window: Retained<NSWindow> = window.retain();
-    run_animation(seconds, curve, move || {
-        let animator: Retained<NSWindow> = unsafe { msg_send![&window, animator] };
-        animator.setFrame_display(frame, true);
-    });
+    // Refresh mouse-ignore state when the frame finishes landing so a
+    // stationary pointer over (or clear of) the landed card gets accurate
+    // hit-testing without needing a MouseMoved event first.
+    let refresh = (m != [0.0; 4])
+        .then(|| Box::new(|| follow_pointer(NSEvent::mouseLocation())) as Box<dyn Fn()>);
+    run_animation(
+        seconds,
+        curve,
+        move || {
+            let animator: Retained<NSWindow> = unsafe { msg_send![&window, animator] };
+            animator.setFrame_display(frame, true);
+        },
+        refresh,
+    );
 }
 
 pub fn animate_alpha(window: &NSWindow, alpha: f64, seconds: f64, curve: Curve) {
     let window: Retained<NSWindow> = window.retain();
-    run_animation(seconds, curve, move || {
-        let animator: Retained<NSWindow> = unsafe { msg_send![&window, animator] };
-        animator.setAlphaValue(alpha);
-    });
+    run_animation(
+        seconds,
+        curve,
+        move || {
+            let animator: Retained<NSWindow> = unsafe { msg_send![&window, animator] };
+            animator.setAlphaValue(alpha);
+        },
+        None,
+    );
 }
 
 pub fn set_alpha(window: &NSWindow, alpha: f64) {
