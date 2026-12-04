@@ -907,9 +907,11 @@ pub fn reap_leftover_tunnels() {
         {
             continue;
         }
+        // SIGKILL, as `Child::kill` sends: an orphaned iproxy left
+        // SIGTERM unanswered here (10 of them on 2026-12-04).
         // SAFETY: plain kill(2) on a pid > 1 just checked to be the
         // orphaned iproxy this instance recorded.
-        unsafe { libc::kill(record.pid, libc::SIGTERM) };
+        unsafe { libc::kill(record.pid, libc::SIGKILL) };
         log::info!(
             "phone: stopped iproxy {} on port {}, left by an earlier run",
             record.pid,
