@@ -1,5 +1,0 @@
----
-default: minor
----
-
-A Takeover no longer leaves the agent waiting after you finish and walk away. When you collapse the Viewer or switch it to another display, a card asks at once whether the agent may continue. Let It Continue hands the display back. Keep Control keeps it, and the card doesn't come back until you touch the display again. Reopening the Viewer puts the card away. While the card is up, the agent may also check the screen and go on by itself. If you leave the display alone for 20 seconds after using it instead, the agent hears that you may be done and gets a screenshot. It goes on by itself only if it sees its step done, never within 5 seconds of your last click or key on that display, and never once you touched the display again or chose Keep Control. A long drag never counts as leaving it alone. When the agent goes on by itself, a card under the menu bar icon names the agent and its reason, with Take Over to take the display back; cards from several displays show one after another. Before, the agent waited until its request timed out unless you pressed Let … Continue.

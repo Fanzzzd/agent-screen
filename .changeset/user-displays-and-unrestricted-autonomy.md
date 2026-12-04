@@ -1,5 +1,0 @@
----
-default: minor
----
-
-Agents can now inspect and operate your main screen and external physical displays through the new `use_display` tool when you opt in. Turn on **Allow agents on your screens** under Autonomy in Settings or the menu bar to allow it; turning it off detaches active sessions immediately without moving or closing any window. All input on your physical screens runs through the Input Queue under your Autonomy Mode, with the red glow and ⌃⌥⌘. stop chord active. An agent's click on a macOS permission prompt or in a Protected App on your screen waits for your **Allow** on its card in every mode, and that Allow covers that one action. Password fields on your screens stay out. A separate **No restrictions** switch under Autonomy lifts Agent Screen's own blocks on System Settings, password managers and other Protected Apps, macOS prompts, Secure Input and password fields, and Kept Windows. It warns you that it is dangerous and asks you to confirm first. Once on it stays on until you turn it off, through locks, sleep, restarts and Stop (macOS itself may still restrict synthetic clicks on privileged system privacy dialogs).
