@@ -53,14 +53,15 @@ pub fn write_panic(info: &std::panic::PanicHookInfo<'_>, backtrace: &str) {
         .unwrap_or("");
     let location = info.location().map(|l| (l.file(), l.line(), l.column()));
     // The record stays on disk: no home folder or account name in it.
-    // Environment reads only, no subprocess or lock in the hook.
-    let private = ["HOME", "USER"]
-        .into_iter()
-        .filter_map(|k| std::env::var(k).ok());
-    let message =
-        agent_screen_model::report::Redactor::new(Vec::<String>::new(), Vec::<String>::new())
-            .with_private(private)
-            .text(message);
+    // Plain replaces only: nothing in the hook that could panic again.
+    let mut message = message.to_string();
+    for (key, marker) in [("HOME", "~"), ("USER", "[user]")] {
+        if let Ok(value) = std::env::var(key)
+            && value.len() >= 3
+        {
+            message = message.replace(&value, marker);
+        }
+    }
     let record = Record::panic(
         env!("CARGO_PKG_VERSION"),
         now_ms(),
@@ -97,24 +98,45 @@ fn runs_agent_screen(marker: &Marker) -> bool {
     })
 }
 
-fn boot_s() -> u64 {
-    agent_screen_mcp::process::boot_time()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs())
+/// This boot's session id, `kern.bootsessionuuid`: fixed for a boot,
+/// whatever NTP or sleep do to the clock. Empty when macOS won't say.
+fn boot_session() -> String {
+    let name = c"kern.bootsessionuuid";
+    let mut buf = [0u8; 64];
+    let mut size = buf.len();
+    // SAFETY: sysctlbyname writes at most `size` bytes into `buf`.
+    let result = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 {
+        return String::new();
+    }
+    let bytes = &buf[..size.min(buf.len())];
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).trim().to_string()
 }
 
-/// The marker's path for the SIGTERM handler, made before it is installed.
-static MARKER_C: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
+/// The marker's path for the SIGTERM handler, set before it is installed
+/// and never freed: an atomic load is all the handler does to find it.
+static MARKER_C: std::sync::atomic::AtomicPtr<libc::c_char> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 /// A logout or `kill` ends an accessory app with SIGTERM, often without
 /// its quit hook: that is a quit, not a crash. Remove the marker, then
 /// end as SIGTERM always did. Only async-signal-safe calls.
 extern "C" fn on_sigterm(_: libc::c_int) {
-    if let Some(path) = MARKER_C.get() {
+    let path = MARKER_C.load(std::sync::atomic::Ordering::Acquire);
+    if !path.is_null() {
         // SAFETY: unlink, signal and raise are async-signal-safe; `path`
-        // is a NUL-terminated string made before the handler was set.
+        // is a leaked NUL-terminated string set before the handler was.
         unsafe {
-            libc::unlink(path.as_ptr());
+            libc::unlink(path);
         }
     }
     // SAFETY: as above.
@@ -127,7 +149,14 @@ extern "C" fn on_sigterm(_: libc::c_int) {
 fn catch_sigterm() {
     use std::os::unix::ffi::OsStrExt;
     if let Ok(path) = std::ffi::CString::new(marker_path().as_os_str().as_bytes())
-        && MARKER_C.set(path).is_ok()
+        && MARKER_C
+            .compare_exchange(
+                std::ptr::null_mut(),
+                path.into_raw(),
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
     {
         // SAFETY: installs a handler that makes only async-signal-safe calls.
         unsafe {
@@ -146,11 +175,11 @@ fn catch_sigterm() {
 pub fn at_launch() {
     let own = std::process::id();
     let record = read(&record_path()).and_then(|v| Record::from_json(&v));
-    let boot = boot_s();
+    let boot = boot_session();
     let marker = read(&marker_path())
         .and_then(|v| Marker::from_json(&v))
         .filter(|m| {
-            let this_boot = m.from_this_boot(boot);
+            let this_boot = m.from_this_boot(&boot);
             if !this_boot {
                 log::info!("crash: the running marker is from an earlier boot; not a crash");
             }
@@ -186,7 +215,7 @@ pub fn at_launch() {
             pid: own,
             version: env!("CARGO_PKG_VERSION").into(),
             started_ms: now_ms(),
-            boot_s: boot,
+            boot: boot.clone(),
             start_us: agent_screen_mcp::process::identity(i64::from(own)).map_or(0, |i| i.start_us),
         }
         .to_json(),
