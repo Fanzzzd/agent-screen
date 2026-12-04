@@ -282,7 +282,7 @@ jobs:
               -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/latest")"
             if [[ "$latest_code" == 404 ]]; then
-              MERGED_STABLE_TAG=""
+              MERGED_STABLE_STATE="none"
               cp target/appcast.xml "$RUNNER_TEMP/appcast.xml"
               return 0
             fi
@@ -292,14 +292,15 @@ jobs:
               return 1
             fi
             latest_tag="$(jq -r '.tag_name // ""' "$RUNNER_TEMP/latest-release.json")"
-            latest_has_appcast="$(jq -r '[.assets[]?.name] | index("appcast.xml") != null' "$RUNNER_TEMP/latest-release.json")"
+            latest_appcast_id="$(jq -r '.assets[]? | select(.name == "appcast.xml") | .id' "$RUNNER_TEMP/latest-release.json" | head -n 1)"
+            latest_appcast_updated="$(jq -r '.assets[]? | select(.name == "appcast.xml") | .updated_at' "$RUNNER_TEMP/latest-release.json" | head -n 1)"
             if [[ -z "$latest_tag" ]]; then
               echo "::error::Latest Stable release has no tag_name"
               return 1
             fi
-            if [[ "$latest_has_appcast" != true ]]; then
+            if [[ -z "$latest_appcast_id" ]]; then
               echo "::warning::Latest Stable release $latest_tag has no appcast.xml asset; publishing nightly item only"
-              MERGED_STABLE_TAG="$latest_tag"
+              MERGED_STABLE_STATE="$latest_tag|none|"
               cp target/appcast.xml "$RUNNER_TEMP/appcast.xml"
               return 0
             fi
@@ -310,10 +311,10 @@ jobs:
               target/appcast.xml "$RUNNER_TEMP/stable/appcast.xml" \
               > "$RUNNER_TEMP/merged-appcast.xml"
             mv "$RUNNER_TEMP/merged-appcast.xml" "$RUNNER_TEMP/appcast.xml"
-            MERGED_STABLE_TAG="$latest_tag"
+            MERGED_STABLE_STATE="$latest_tag|$latest_appcast_id|$latest_appcast_updated"
           }
 
-          MERGED_STABLE_TAG=""
+          MERGED_STABLE_STATE=""
           build_merged_appcast
           cat "$RUNNER_TEMP/appcast.xml"
 
@@ -342,6 +343,12 @@ jobs:
           git tag -f nightly "$SHA"
           git push -f origin refs/tags/nightly
 
+          # Embed the signed nightly-only appcast in the release body (single
+          # writer: this workflow) so release.yml's refresh-nightly always reads
+          # the authoritative current nightly item even if a concurrent upload
+          # raced with appcast.xml.
+          nightly_item_b64="$(base64 -w 0 target/appcast.xml)"
+
           {
             echo "A build of \`main\` at $SHA, for the Nightly update channel. It is not a release and may break."
             echo
@@ -355,6 +362,7 @@ jobs:
             echo
             echo "<!-- nightly-sha: $SHA -->"
             echo "<!-- nightly-run: $RUN -->"
+            echo "<!-- nightly-item-b64: $nightly_item_b64 -->"
           } > "$RUNNER_TEMP/notes.md"
 
           gh release edit nightly --prerelease --latest=false \
@@ -369,15 +377,15 @@ jobs:
               gh release delete-asset nightly "$old" --yes
             done
 
-          # If a Stable release finished while we were uploading, re-merge so
-          # the newly published Stable item is never overwritten with stale data.
+          # If a Stable release or its appcast.xml appeared/updated under the
+          # same or a newer tag while we were uploading, re-merge and upload.
           for _ in 1 2 3; do
-            prev_tag="$MERGED_STABLE_TAG"
+            prev_state="$MERGED_STABLE_STATE"
             build_merged_appcast
-            if [[ "$MERGED_STABLE_TAG" == "$prev_tag" ]]; then
+            if [[ "$MERGED_STABLE_STATE" == "$prev_state" ]]; then
               break
             fi
-            echo "Stable release advanced ($prev_tag -> $MERGED_STABLE_TAG) during publish; refreshing appcast.xml"
+            echo "Stable feed changed ($prev_state -> $MERGED_STABLE_STATE) during publish; refreshing appcast.xml"
             gh release upload nightly "$RUNNER_TEMP/appcast.xml" --clobber
           done
 

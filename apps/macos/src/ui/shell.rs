@@ -908,6 +908,10 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
             TIDIED.with(|t| t.set(true));
             if plans.is_empty() {
                 if !crate::mac::devtools::any_agents() {
+                    if crate::mac::update::disarming() {
+                        crate::mac::update::when_disarmed(native::reply_terminate);
+                        return true;
+                    }
                     return false;
                 }
                 // Left running, the agents' browser would take the user's
@@ -915,7 +919,9 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
                 // may take seconds to quit.
                 std::thread::spawn(|| {
                     crate::mac::devtools::end_agents(true);
-                    native::reply_terminate();
+                    native::main_async(|| {
+                        crate::mac::update::when_disarmed(native::reply_terminate);
+                    });
                 });
                 return true;
             }
@@ -923,7 +929,9 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
             std::thread::spawn(move || {
                 dismissal::execute(&plans, main.as_deref());
                 crate::mac::devtools::end_agents(true);
-                native::reply_terminate();
+                native::main_async(|| {
+                    crate::mac::update::when_disarmed(native::reply_terminate);
+                });
             });
             true
         });

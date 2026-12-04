@@ -319,6 +319,8 @@ jobs:
               continue
             fi
             before_sha="$(jq -r '.body // ""' "$RUNNER_TEMP/nightly-release.json" | sed -n 's/.*<!-- nightly-sha: \([0-9a-f]\{40\}\) -->.*/\1/p' | head -n 1)"
+            before_item_b64="$(jq -r '.body // ""' "$RUNNER_TEMP/nightly-release.json" | sed -n 's/.*<!-- nightly-item-b64: \([A-Za-z0-9+/=][A-Za-z0-9+/=]*\) -->.*/\1/p' | head -n 1)"
+            before_appcast_id="$(jq -r '.assets[]? | select(.name == "appcast.xml") | .id' "$RUNNER_TEMP/nightly-release.json" | head -n 1)"
             before_updated="$(jq -r '.assets[]? | select(.name == "appcast.xml") | .updated_at' "$RUNNER_TEMP/nightly-release.json" | head -n 1)"
             if [[ -z "$before_sha" || -z "$before_updated" ]]; then
               echo "Nightly publish appears in progress (attempt $attempt); waiting before refresh..."
@@ -343,9 +345,18 @@ jobs:
             rm -rf "$RUNNER_TEMP/nightly-refresh"
             mkdir -p "$RUNNER_TEMP/nightly-refresh/stable"
             gh release download "$latest_tag" --pattern appcast.xml --dir "$RUNNER_TEMP/nightly-refresh/stable"
-            gh release download nightly --pattern appcast.xml --dir "$RUNNER_TEMP/nightly-refresh"
+            # Prefer the authoritative nightly item stored in the release body
+            # (written only by nightly.yml) so a retry after a concurrent
+            # nightly publish always repairs from the current nightly item
+            # instead of re-reading a stale appcast.xml.
+            if [[ -n "$before_item_b64" ]]; then
+              printf '%s' "$before_item_b64" | base64 -d > "$RUNNER_TEMP/nightly-refresh/source.xml"
+            else
+              gh release download nightly --pattern appcast.xml --dir "$RUNNER_TEMP/nightly-refresh"
+              mv "$RUNNER_TEMP/nightly-refresh/appcast.xml" "$RUNNER_TEMP/nightly-refresh/source.xml"
+            fi
             apps/macos/scripts/appcast.sh --merge-stable \
-              "$RUNNER_TEMP/nightly-refresh/appcast.xml" "$RUNNER_TEMP/nightly-refresh/stable/appcast.xml" \
+              "$RUNNER_TEMP/nightly-refresh/source.xml" "$RUNNER_TEMP/nightly-refresh/stable/appcast.xml" \
               > "$RUNNER_TEMP/nightly-refresh/merged.xml"
 
             # Verify the nightly DMG referenced in the merged feed exists and
@@ -360,12 +371,14 @@ jobs:
               continue
             fi
             cur_sha="$(jq -r '.body // ""' "$RUNNER_TEMP/nightly-check.json" | sed -n 's/.*<!-- nightly-sha: \([0-9a-f]\{40\}\) -->.*/\1/p' | head -n 1)"
+            cur_item_b64="$(jq -r '.body // ""' "$RUNNER_TEMP/nightly-check.json" | sed -n 's/.*<!-- nightly-item-b64: \([A-Za-z0-9+/=][A-Za-z0-9+/=]*\) -->.*/\1/p' | head -n 1)"
+            cur_appcast_id="$(jq -r '.assets[]? | select(.name == "appcast.xml") | .id' "$RUNNER_TEMP/nightly-check.json" | head -n 1)"
             cur_updated="$(jq -r '.assets[]? | select(.name == "appcast.xml") | .updated_at' "$RUNNER_TEMP/nightly-check.json" | head -n 1)"
             dmg_present=true
             if [[ -n "$nightly_dmg" ]]; then
               dmg_present="$(jq -r --arg dmg "$nightly_dmg" '[.assets[]?.name] | index($dmg) != null' "$RUNNER_TEMP/nightly-check.json")"
             fi
-            if [[ "$cur_sha" != "$before_sha" || "$cur_updated" != "$before_updated" || "$dmg_present" != true ]]; then
+            if [[ "$cur_sha" != "$before_sha" || "$cur_item_b64" != "$before_item_b64" || "$cur_appcast_id" != "$before_appcast_id" || "$cur_updated" != "$before_updated" || "$dmg_present" != true ]]; then
               echo "Nightly release changed before upload (attempt $attempt); retrying refresh..."
               sleep 10
               continue
@@ -374,18 +387,24 @@ jobs:
             mv "$RUNNER_TEMP/nightly-refresh/merged.xml" "$RUNNER_TEMP/nightly-refresh/appcast.xml"
             gh release upload nightly "$RUNNER_TEMP/nightly-refresh/appcast.xml" --clobber
 
-            # Confirm nightly did not advance and prune the DMG during upload.
+            # Confirm nightly did not advance and prune the DMG during upload,
+            # and verify the uploaded appcast.xml still matches what we wrote.
             post_code="$(curl -sS --retry 3 -o "$RUNNER_TEMP/nightly-post.json" -w '%{http_code}' \
               -H "Authorization: Bearer $GH_TOKEN" \
               -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/nightly")"
             if [[ "$post_code" == 200 ]]; then
               post_sha="$(jq -r '.body // ""' "$RUNNER_TEMP/nightly-post.json" | sed -n 's/.*<!-- nightly-sha: \([0-9a-f]\{40\}\) -->.*/\1/p' | head -n 1)"
+              post_item_b64="$(jq -r '.body // ""' "$RUNNER_TEMP/nightly-post.json" | sed -n 's/.*<!-- nightly-item-b64: \([A-Za-z0-9+/=][A-Za-z0-9+/=]*\) -->.*/\1/p' | head -n 1)"
               post_dmg_present=true
               if [[ -n "$nightly_dmg" ]]; then
                 post_dmg_present="$(jq -r --arg dmg "$nightly_dmg" '[.assets[]?.name] | index($dmg) != null' "$RUNNER_TEMP/nightly-post.json")"
               fi
-              if [[ "$post_sha" == "$before_sha" && "$post_dmg_present" == true ]]; then
+              rm -rf "$RUNNER_TEMP/nightly-verify"
+              mkdir -p "$RUNNER_TEMP/nightly-verify"
+              if [[ "$post_sha" == "$before_sha" && "$post_item_b64" == "$before_item_b64" && "$post_dmg_present" == true ]] \
+                && gh release download nightly --pattern appcast.xml --dir "$RUNNER_TEMP/nightly-verify" \
+                && cmp -s "$RUNNER_TEMP/nightly-refresh/appcast.xml" "$RUNNER_TEMP/nightly-verify/appcast.xml"; then
                 echo "Refreshed nightly appcast.xml with $latest_tag."
                 exit 0
               fi

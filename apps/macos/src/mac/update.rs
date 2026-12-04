@@ -25,7 +25,7 @@ use objc2_foundation::{
 };
 use std::cell::{Cell, RefCell};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// `SPUUserUpdateChoiceSkip` in Sparkle's `SPUUserUpdateState.h`. Replying
 /// with this during `SPUUserUpdateStageInstalling` calls `cancelUpdate`,
@@ -44,6 +44,10 @@ static CHANNEL: Mutex<Option<Channel>> = Mutex::new(None);
 /// Installs a script's made-up update ran instead of restarting.
 static DEBUG_INSTALLS: AtomicUsize = AtomicUsize::new(0);
 
+/// True while Stable mode is disarming a potentially prepared Nightly
+/// `Autoupdate` installer before the app may terminate.
+static DISARMING_NIGHTLY: AtomicBool = AtomicBool::new(false);
+
 /// A downloaded update: its version, and what installs it and restarts
 /// the app.
 type Pending = (String, Box<dyn Fn()>);
@@ -56,10 +60,12 @@ thread_local! {
     /// A downloaded update waiting to be installed.
     static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
     /// Set when `will_install_on_quit` sees a disallowed update finish in
-    /// flight so the next idle tick cancels Sparkle's prepared `Autoupdate`.
+    /// flight so `did_finish_cycle` immediately probes and cancels `Autoupdate`.
     static CANCEL_PREPARED: Cell<bool> = const { Cell::new(false) };
     /// Whether the update currently shown by Sparkle's UI driver is a Nightly.
     static ACTIVE_ITEM_NIGHTLY: Cell<bool> = const { Cell::new(false) };
+    /// Deferred termination callback waiting for `DISARMING_NIGHTLY` to clear.
+    static ON_DISARMED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 define_class!(
@@ -125,6 +131,7 @@ define_class!(
                     channel().as_str()
                 );
                 ACTIVE_ITEM_NIGHTLY.with(|f| f.set(false));
+                CANCEL_PREPARED.with(|c| c.set(false));
                 reply.call((SPU_USER_UPDATE_CHOICE_SKIP,));
                 return;
             }
@@ -148,6 +155,7 @@ define_class!(
             if channel() == Channel::Stable && ACTIVE_ITEM_NIGHTLY.with(|f| f.get()) {
                 log::info!("update: canceling ready nightly install because channel is stable");
                 ACTIVE_ITEM_NIGHTLY.with(|f| f.set(false));
+                CANCEL_PREPARED.with(|c| c.set(false));
                 reply.call((SPU_USER_UPDATE_CHOICE_SKIP,));
                 return;
             }
@@ -173,8 +181,14 @@ define_class!(
     impl Delegate {
         /// The user's channel's feed, or a script's test feed. Sparkle
         /// asks before every check, so a new channel holds from the next.
+        /// Reaching this during a disarm probe proves no `Autoupdate`
+        /// installer was running (Sparkle skips the feed lookup when
+        /// resuming an installer), so termination no longer needs to wait.
         #[unsafe(method_id(feedURLStringForUpdater:))]
         fn feed(&self, _updater: &AnyObject) -> Option<Retained<NSString>> {
+            if !CANCEL_PREPARED.with(Cell::get) {
+                finish_disarming();
+            }
             Some(NSString::from_str(&feed()))
         }
 
@@ -216,8 +230,9 @@ define_class!(
         /// Sparkle downloaded an update and would install it when the app
         /// quits: Agent Screen takes the install, to run it once no Agent
         /// Display is open. If the user left Nightly while a download was
-        /// already in flight, refuse to queue it and schedule cancellation
-        /// of Sparkle's prepared `Autoupdate` installer once this cycle ends.
+        /// already in flight, refuse to queue it, hold termination, and
+        /// cancel Sparkle's prepared `Autoupdate` installer as soon as this
+        /// driver finishes aborting.
         #[unsafe(method(updater:willInstallUpdateOnQuit:immediateInstallationBlock:))]
         fn will_install_on_quit(
             &self,
@@ -231,7 +246,16 @@ define_class!(
                     "update: rejecting downloaded {version} because channel is {}",
                     channel().as_str()
                 );
+                DISARMING_NIGHTLY.store(true, Ordering::Release);
                 CANCEL_PREPARED.with(|c| c.set(true));
+                // Sparkle skips `didFinishUpdateCycleForUpdateCheck` when it
+                // starts a follow-up check immediately; schedule a fallback
+                // tick so the cancellation probe always runs.
+                native::main_async(|| {
+                    if CANCEL_PREPARED.with(|c| c.replace(false)) {
+                        check_in_background();
+                    }
+                });
                 return Bool::NO;
             }
             ready(display_version(item), sparkle_install(install));
@@ -239,8 +263,9 @@ define_class!(
         }
 
         /// When an automatic cycle finishes after rejecting a disallowed
-        /// download, trigger a background probe so Sparkle resumes the
-        /// prepared installer into `UserDriver`, which cancels it.
+        /// download, immediately start the background probe so Sparkle
+        /// resumes the prepared installer into `UserDriver`, which cancels
+        /// it. When that cancellation cycle finishes, release any held quit.
         #[unsafe(method(updater:didFinishUpdateCycleForUpdateCheck:error:))]
         fn did_finish_cycle(
             &self,
@@ -249,8 +274,10 @@ define_class!(
             _error: Option<&NSError>,
         ) {
             if CANCEL_PREPARED.with(|c| c.replace(false)) {
-                native::main_async(check_in_background);
+                check_in_background();
+                return;
             }
+            finish_disarming();
         }
 
         /// The user chose Install and Relaunch in Sparkle's own window.
@@ -476,7 +503,42 @@ fn restart_updater() {
     STANDARD_DRIVER.with(|d| *d.borrow_mut() = None);
     DELEGATE.with(|d| *d.borrow_mut() = None);
     if start_updater() {
+        // Set after `start_updater()` so its initial configuration check
+        // doesn't clear the flag before `check_in_background()` probes
+        // `SPUProbeInstallStatus`.
+        DISARMING_NIGHTLY.store(true, Ordering::Release);
         check_in_background();
+    } else {
+        finish_disarming();
+    }
+}
+
+/// True while a prepared Nightly `Autoupdate` installer is still being
+/// canceled after leaving the Nightly channel.
+pub fn disarming() -> bool {
+    DISARMING_NIGHTLY.load(Ordering::Acquire)
+}
+
+/// Run `done` on the main thread once any in-progress Nightly installer
+/// cancellation finishes, or immediately if none is active. Caps the wait at
+/// 3 seconds so quitting can never hang.
+pub fn when_disarmed(done: impl FnOnce() + 'static) {
+    if !disarming() {
+        done();
+        return;
+    }
+    ON_DISARMED.with(|slot| *slot.borrow_mut() = Some(Box::new(done)));
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        native::main_async(finish_disarming);
+    });
+}
+
+fn finish_disarming() {
+    if DISARMING_NIGHTLY.swap(false, Ordering::AcqRel)
+        && let Some(done) = ON_DISARMED.with(|slot| slot.borrow_mut().take())
+    {
+        done();
     }
 }
 
