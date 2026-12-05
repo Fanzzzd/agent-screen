@@ -5,6 +5,7 @@
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
+#import <mach/vm_prot.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -324,7 +325,7 @@ int SSWindowSpaces(CGWindowID windowID, int *unshown) {
 
 // The address of a symbol the image holding `inImage` has in its symbol
 // table but doesn't export, as yabai finds it; NULL when absent or if any
-// Mach-O table bound is invalid.
+// Mach-O table bound, runtime range, or executable section check fails.
 static void *SSFindLocalSymbol(const void *inImage, const char *symbol) {
     if (inImage == NULL || symbol == NULL) return NULL;
     size_t symlen = strlen(symbol);
@@ -335,10 +336,12 @@ static void *SSFindLocalSymbol(const void *inImage, const char *symbol) {
     if (header->magic != MH_MAGIC_64) return NULL;
     const struct segment_command_64 *text = NULL, *linkedit = NULL;
     const struct symtab_command *symtab = NULL;
-    const uint8_t *cmdsStart = (const uint8_t *)(header + 1);
-    const uint8_t *cmdsEnd = cmdsStart + header->sizeofcmds;
-    if (cmdsEnd < cmdsStart) return NULL;
-    const uint8_t *command = cmdsStart;
+    uintptr_t textStart = (uintptr_t)header;
+    uintptr_t cmdsStartAddr = 0, cmdsEndAddr = 0;
+    if (__builtin_add_overflow(textStart, sizeof(struct mach_header_64), &cmdsStartAddr)) return NULL;
+    if (__builtin_add_overflow(cmdsStartAddr, (uintptr_t)header->sizeofcmds, &cmdsEndAddr)) return NULL;
+    const uint8_t *command = (const uint8_t *)cmdsStartAddr;
+    const uint8_t *cmdsEnd = (const uint8_t *)cmdsEndAddr;
     for (uint32_t i = 0; i < header->ncmds; i++) {
         if ((size_t)(cmdsEnd - command) < sizeof(struct load_command)) return NULL;
         const struct load_command *load = (const struct load_command *)command;
@@ -349,6 +352,8 @@ static void *SSFindLocalSymbol(const void *inImage, const char *symbol) {
         if (load->cmd == LC_SEGMENT_64) {
             if (load->cmdsize < sizeof(struct segment_command_64)) return NULL;
             const struct segment_command_64 *segment = (const struct segment_command_64 *)command;
+            uint64_t sectBytes = (uint64_t)segment->nsects * sizeof(struct section_64);
+            if (sectBytes > load->cmdsize - sizeof(struct segment_command_64)) return NULL;
             if (strncmp(segment->segname, SEG_TEXT, sizeof(segment->segname)) == 0) text = segment;
             if (strncmp(segment->segname, SEG_LINKEDIT, sizeof(segment->segname)) == 0) linkedit = segment;
         } else if (load->cmd == LC_SYMTAB) {
@@ -358,18 +363,40 @@ static void *SSFindLocalSymbol(const void *inImage, const char *symbol) {
         command += load->cmdsize;
     }
     if (text == NULL || linkedit == NULL || symtab == NULL) return NULL;
-    if (text->vmsize == 0 || linkedit->filesize == 0 || linkedit->vmsize < linkedit->filesize) return NULL;
-    uint64_t leStart = linkedit->fileoff;
-    uint64_t leEnd = leStart + linkedit->filesize;
-    if (leEnd < leStart) return NULL;
-    uint64_t symBytes = (uint64_t)symtab->nsyms * sizeof(struct nlist_64);
-    if (symtab->symoff < leStart || symtab->symoff > leEnd || symBytes > leEnd - symtab->symoff) return NULL;
-    if (symtab->stroff < leStart || symtab->stroff > leEnd || (uint64_t)symtab->strsize > leEnd - symtab->stroff) return NULL;
+    if ((text->initprot & VM_PROT_EXECUTE) == 0) return NULL;
+    if (text->vmsize < sizeof(struct mach_header_64) ||
+        (uint64_t)header->sizeofcmds > text->vmsize - sizeof(struct mach_header_64)) {
+        return NULL;
+    }
+    uintptr_t textEnd = 0;
+    if (__builtin_add_overflow(textStart, (uintptr_t)text->vmsize, &textEnd)) return NULL;
+    if (linkedit->filesize == 0 || linkedit->vmsize < linkedit->filesize) return NULL;
+    if (linkedit->vmaddr < text->vmaddr) return NULL;
+    uint64_t leDelta = linkedit->vmaddr - text->vmaddr;
+    uintptr_t leAddr = 0, leEndAddr = 0;
+    if (__builtin_add_overflow(textStart, (uintptr_t)leDelta, &leAddr)) return NULL;
+    if (__builtin_add_overflow(leAddr, (uintptr_t)linkedit->vmsize, &leEndAddr)) return NULL;
 
-    intptr_t slide = (intptr_t)header - (intptr_t)text->vmaddr;
-    uintptr_t base = (uintptr_t)((intptr_t)linkedit->vmaddr - (intptr_t)linkedit->fileoff + slide);
-    const struct nlist_64 *symbols = (const struct nlist_64 *)(base + (uintptr_t)symtab->symoff);
-    const char *strings = (const char *)(base + (uintptr_t)symtab->stroff);
+    uint64_t leFileStart = linkedit->fileoff;
+    uint64_t leFileEnd = 0;
+    if (__builtin_add_overflow(leFileStart, linkedit->filesize, &leFileEnd)) return NULL;
+    uint64_t symBytes = (uint64_t)symtab->nsyms * sizeof(struct nlist_64);
+    if (symtab->symoff < leFileStart || symtab->symoff > leFileEnd ||
+        symBytes > leFileEnd - symtab->symoff) {
+        return NULL;
+    }
+    if (symtab->stroff < leFileStart || symtab->stroff > leFileEnd ||
+        (uint64_t)symtab->strsize > leFileEnd - symtab->stroff) {
+        return NULL;
+    }
+    uintptr_t symRel = (uintptr_t)(symtab->symoff - leFileStart);
+    uintptr_t strRel = (uintptr_t)(symtab->stroff - leFileStart);
+    uintptr_t symAddr = 0, strAddr = 0;
+    if (__builtin_add_overflow(leAddr, symRel, &symAddr)) return NULL;
+    if (__builtin_add_overflow(leAddr, strRel, &strAddr)) return NULL;
+    const struct nlist_64 *symbols = (const struct nlist_64 *)symAddr;
+    const char *strings = (const char *)strAddr;
+    const struct section_64 *textSects = (const struct section_64 *)(text + 1);
     for (uint32_t i = 0; i < symtab->nsyms; i++) {
         uint8_t nType = symbols[i].n_type;
         if ((nType & N_STAB) != 0 || (nType & N_TYPE) != N_SECT) continue;
@@ -379,9 +406,23 @@ static void *SSFindLocalSymbol(const void *inImage, const char *symbol) {
         if (index == 0 || index >= symtab->strsize) continue;
         size_t avail = (size_t)(symtab->strsize - index);
         if (symlen >= avail) continue;
-        if (memcmp(strings + index, symbol, symlen + 1) == 0) {
-            return (void *)((intptr_t)addr + slide);
+        if (memcmp(strings + index, symbol, symlen + 1) != 0) continue;
+        bool inCodeSection = false;
+        for (uint32_t s = 0; s < text->nsects; s++) {
+            uint32_t flags = textSects[s].flags;
+            if ((flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) == 0) continue;
+            if (addr >= textSects[s].addr && addr - textSects[s].addr < textSects[s].size) {
+                inCodeSection = true;
+                break;
+            }
         }
+        if (!inCodeSection) continue;
+        uintptr_t resolved = 0;
+        if (__builtin_add_overflow(textStart, (uintptr_t)(addr - text->vmaddr), &resolved) ||
+            resolved >= textEnd) {
+            return NULL;
+        }
+        return (void *)resolved;
     }
     return NULL;
 }
