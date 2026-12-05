@@ -14,7 +14,9 @@
 //!   server can't start.
 
 use super::{android, frame, ios_mirroring, ios_sim, ios_usb, scrcpy};
-use agent_screen_model::phone::{PhoneId, PhoneInfo, PhonePlatform};
+use agent_screen_model::phone::{
+    MjpegAction, PhoneId, PhoneInfo, PhonePlatform, mjpeg_action, mjpeg_max_dim,
+};
 use core_foundation::base::TCFType;
 use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef};
 use futures::StreamExt;
@@ -293,6 +295,28 @@ struct ActiveTransport {
     window_capture: Option<Arc<Mutex<WindowCapture>>>,
     /// Live scrcpy session when streaming an Android phone.
     scrcpy: Option<scrcpy::Session>,
+    /// Live MJPEG stream when streaming a physical iPhone over USB.
+    mjpeg: Option<MjpegState>,
+}
+
+/// The size and liveness of an iPhone USB MJPEG thread.
+struct MjpegState {
+    max_dim: u32,
+    /// Set by the thread's drop guard on any exit, panics included.
+    ended: Arc<AtomicBool>,
+}
+
+/// Marks an MJPEG thread as ended and no longer pushing, however it exits.
+struct MjpegEndGuard {
+    ended: Arc<AtomicBool>,
+    push_active: Arc<AtomicBool>,
+}
+
+impl Drop for MjpegEndGuard {
+    fn drop(&mut self) {
+        self.push_active.store(false, Ordering::Relaxed);
+        self.ended.store(true, Ordering::Relaxed);
+    }
 }
 
 impl ActiveTransport {
@@ -620,6 +644,11 @@ impl PhoneStreams {
                             .as_ref()
                             .and_then(|t| t.scrcpy.as_ref())
                             .is_some_and(scrcpy::Session::ended);
+                        let mjpeg = entry
+                            .transport
+                            .as_ref()
+                            .and_then(|t| t.mjpeg.as_ref())
+                            .map(|m| (m.max_dim, m.ended.load(Ordering::Relaxed)));
                         Some((
                             entry.info.clone(),
                             entry.latest.clone(),
@@ -629,6 +658,7 @@ impl PhoneStreams {
                             window_cap,
                             push_active,
                             scrcpy_ended,
+                            mjpeg,
                         ))
                     })
                     .ok()
@@ -643,6 +673,7 @@ impl PhoneStreams {
                     window_cap,
                     mut push_active,
                     scrcpy_ended,
+                    mjpeg,
                 )) = snapshot
                 else {
                     break;
@@ -718,6 +749,13 @@ impl PhoneStreams {
                             .await;
 
                         if let Ok(cap) = started {
+                            // A rejected capture must not drop on the main
+                            // thread: `SCStream::stop_capture` blocks. It
+                            // stays in `slot` until installed, and any
+                            // leftover (also when the update never ran) is
+                            // dropped on a background thread.
+                            let slot = Arc::new(Mutex::new(Some(cap)));
+                            let slot_in = slot.clone();
                             let still_valid = this
                                 .update(cx, |streams, _| {
                                     let Some(entry) = streams.entries.get_mut(&id) else {
@@ -726,6 +764,10 @@ impl PhoneStreams {
                                     if entry.generation != generation || entry.wants.is_empty() {
                                         return false;
                                     }
+                                    let Some(cap) = slot_in.lock().ok().and_then(|mut g| g.take())
+                                    else {
+                                        return false;
+                                    };
                                     if let Some(mut old) = entry.transport.take() {
                                         old.stop_now();
                                     }
@@ -734,10 +776,15 @@ impl PhoneStreams {
                                         push_active: Arc::new(AtomicBool::new(true)),
                                         window_capture: Some(Arc::new(Mutex::new(cap))),
                                         scrcpy: None,
+                                        mjpeg: None,
                                     });
                                     true
                                 })
                                 .unwrap_or(false);
+                            let leftover = slot.lock().ok().and_then(|mut g| g.take());
+                            if let Some(cap) = leftover {
+                                std::thread::spawn(move || drop(cap));
+                            }
                             if !still_valid {
                                 break;
                             }
@@ -757,74 +804,111 @@ impl PhoneStreams {
                 }
 
                 // 2) WDA MJPEG stream (port 9100) for physical iOS USB devices.
-                if info.platform == PhonePlatform::IosUsb
-                    && !has_transport
-                    && mjpeg_failed_at.is_none_or(|t| t.elapsed() > Duration::from_secs(15))
-                {
-                    let udid = info.serial.clone();
-                    let stop = Arc::new(AtomicBool::new(false));
-                    let push_active = Arc::new(AtomicBool::new(false));
-                    let stop_bg = stop.clone();
-                    let active_bg = push_active.clone();
-                    let latest_bg = latest.clone();
-                    let tx_bg = wake_tx.clone();
-                    let id_bg = id.clone();
-                    let max_dim = if is_viewer { 1080 } else { 420 };
-
-                    let installed = this
-                        .update(cx, |streams, _| {
-                            let Some(entry) = streams.entries.get_mut(&id) else {
-                                return false;
-                            };
-                            if entry.generation != generation || entry.wants.is_empty() {
-                                return false;
-                            }
-                            entry.transport = Some(ActiveTransport {
-                                stop,
-                                push_active,
-                                window_capture: None,
-                                scrcpy: None,
-                            });
-                            true
-                        })
-                        .unwrap_or(false);
-                    if !installed {
-                        break;
-                    }
-
-                    std::thread::spawn(move || {
-                        run_wda_mjpeg_loop(
-                            &udid, max_dim, &stop_bg, &active_bg, &latest_bg, &tx_bg, &id_bg,
-                        );
-                    });
-
-                    // Give MJPEG up to 1.2s to deliver its first frame before
-                    // falling back to polling if WDA MJPEG port 9100 isn't open.
-                    let before = latest.count();
-                    cx.background_executor()
-                        .timer(Duration::from_millis(600))
-                        .await;
-                    let active_now = this
-                        .read_with(cx, |streams, _| {
-                            streams.entries.get(&id).is_some_and(|e| {
-                                e.transport
-                                    .as_ref()
-                                    .is_some_and(|t| t.push_active.load(Ordering::Relaxed))
-                            })
-                        })
-                        .unwrap_or(false);
-                    if active_now || latest.count() > before {
-                        continue;
-                    }
-                    // Port 9100 didn't stream; mark failed and fall through to polling.
-                    mjpeg_failed_at = Some(Instant::now());
-                    let _ = this.update(cx, |streams, _| {
-                        if let Some(entry) = streams.entries.get_mut(&id)
-                            && let Some(mut t) = entry.transport.take()
-                        {
-                            t.stop_now();
+                //    While it pushes, this loop wakes every 600 ms, which
+                //    bounds how long a Peek <-> Viewer switch waits to refit.
+                if info.platform == PhonePlatform::IosUsb {
+                    let desired_dim = mjpeg_max_dim(is_viewer);
+                    let backoff_elapsed =
+                        mjpeg_failed_at.is_none_or(|t| t.elapsed() > Duration::from_secs(15));
+                    let action = mjpeg_action(
+                        mjpeg.map(|m| m.0),
+                        mjpeg.is_some_and(|m| m.1),
+                        desired_dim,
+                        backoff_elapsed,
+                    );
+                    let max_dim = match action {
+                        MjpegAction::Keep => None,
+                        MjpegAction::CleanupAndBackoff => {
+                            mjpeg_failed_at = Some(Instant::now());
+                            teardown_transport(&this, &id, generation, cx);
+                            has_transport = false;
+                            push_active = false;
+                            None
                         }
-                    });
+                        MjpegAction::Restart { max_dim } => {
+                            teardown_transport(&this, &id, generation, cx);
+                            has_transport = false;
+                            push_active = false;
+                            Some(max_dim)
+                        }
+                        MjpegAction::Start { max_dim } => Some(max_dim),
+                    };
+                    if let Some(max_dim) = max_dim
+                        && !has_transport
+                    {
+                        let udid = info.serial.clone();
+                        let stop = Arc::new(AtomicBool::new(false));
+                        let push_arc = Arc::new(AtomicBool::new(false));
+                        let ended = Arc::new(AtomicBool::new(false));
+                        let stop_bg = stop.clone();
+                        let active_bg = push_arc.clone();
+                        let guard = MjpegEndGuard {
+                            ended: ended.clone(),
+                            push_active: push_arc.clone(),
+                        };
+                        let latest_bg = latest.clone();
+                        let tx_bg = wake_tx.clone();
+                        let id_bg = id.clone();
+
+                        let installed = this
+                            .update(cx, |streams, _| {
+                                let Some(entry) = streams.entries.get_mut(&id) else {
+                                    return false;
+                                };
+                                if entry.generation != generation || entry.wants.is_empty() {
+                                    return false;
+                                }
+                                entry.transport = Some(ActiveTransport {
+                                    stop,
+                                    push_active: push_arc,
+                                    window_capture: None,
+                                    scrcpy: None,
+                                    mjpeg: Some(MjpegState { max_dim, ended }),
+                                });
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !installed {
+                            break;
+                        }
+
+                        std::thread::spawn(move || {
+                            let _guard = guard;
+                            run_wda_mjpeg_loop(
+                                &udid,
+                                max_dim as usize,
+                                &stop_bg,
+                                &active_bg,
+                                &latest_bg,
+                                &tx_bg,
+                                &id_bg,
+                            );
+                        });
+
+                        // Give MJPEG up to 0.6s to deliver its first frame before
+                        // falling back to polling if WDA MJPEG port 9100 isn't open.
+                        let before = latest.count();
+                        cx.background_executor()
+                            .timer(Duration::from_millis(600))
+                            .await;
+                        let active_now = this
+                            .read_with(cx, |streams, _| {
+                                streams.entries.get(&id).is_some_and(|e| {
+                                    e.generation == generation
+                                        && e.transport
+                                            .as_ref()
+                                            .is_some_and(|t| t.push_active.load(Ordering::Relaxed))
+                                })
+                            })
+                            .unwrap_or(false);
+                        if active_now || latest.count() > before {
+                            continue;
+                        }
+                        // Port 9100 didn't stream; mark failed and fall through to polling.
+                        mjpeg_failed_at = Some(Instant::now());
+                        teardown_transport(&this, &id, generation, cx);
+                        push_active = false;
+                    }
                 }
 
                 // 3) scrcpy-server H.264 stream for Android, decoded by VideoToolbox.
@@ -905,6 +989,23 @@ impl PhoneStreams {
     }
 }
 
+/// Stop and remove the phone's transport, unless a newer supervisor owns it.
+fn teardown_transport(
+    this: &WeakEntity<PhoneStreams>,
+    id: &PhoneId,
+    generation: u64,
+    cx: &mut gpui::AsyncApp,
+) {
+    let _ = this.update(cx, |streams, _| {
+        if let Some(entry) = streams.entries.get_mut(id)
+            && entry.generation == generation
+            && let Some(mut t) = entry.transport.take()
+        {
+            t.stop_now();
+        }
+    });
+}
+
 enum ScrcpyStart {
     /// The session runs and delivered its first frame.
     Streaming,
@@ -976,6 +1077,7 @@ async fn start_scrcpy(
                 push_active: push_active.clone(),
                 window_capture: None,
                 scrcpy: Some(session),
+                mjpeg: None,
             });
             Ok(())
         })
