@@ -1500,6 +1500,56 @@ pub fn is_leftover_tunnel(record: &TunnelRecord, ps_out: &str) -> bool {
     exe == "iproxy" || exe.ends_with("/iproxy")
 }
 
+/// Longest side of an iPhone USB MJPEG frame for Peek and the cards.
+pub const MJPEG_PEEK_DIM: u32 = 420;
+/// Longest side of an iPhone USB MJPEG frame for the Viewer.
+pub const MJPEG_VIEWER_DIM: u32 = 1080;
+
+pub fn mjpeg_max_dim(is_viewer: bool) -> u32 {
+    if is_viewer {
+        MJPEG_VIEWER_DIM
+    } else {
+        MJPEG_PEEK_DIM
+    }
+}
+
+/// What the stream supervisor does with an iPhone USB MJPEG transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MjpegAction {
+    /// Leave the transport (or the polling fallback) as it is.
+    Keep,
+    /// No transport: start one at `max_dim`.
+    Start { max_dim: u32 },
+    /// Healthy transport at the wrong size (Peek <-> Viewer): replace it at
+    /// once, with no failure back-off.
+    Restart { max_dim: u32 },
+    /// The MJPEG thread exited: drop the transport and back off before the
+    /// next start, so a dead port 9100 isn't hammered.
+    CleanupAndBackoff,
+}
+
+/// Decide the MJPEG transport's next step. `running_dim` is the size of the
+/// installed transport, `thread_ended` whether its thread has exited, and
+/// `backoff_elapsed` whether the last failure is old enough to retry.
+pub fn mjpeg_action(
+    running_dim: Option<u32>,
+    thread_ended: bool,
+    desired_dim: u32,
+    backoff_elapsed: bool,
+) -> MjpegAction {
+    match running_dim {
+        Some(_) if thread_ended => MjpegAction::CleanupAndBackoff,
+        Some(dim) if dim != desired_dim => MjpegAction::Restart {
+            max_dim: desired_dim,
+        },
+        Some(_) => MjpegAction::Keep,
+        None if backoff_elapsed => MjpegAction::Start {
+            max_dim: desired_dim,
+        },
+        None => MjpegAction::Keep,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1603,6 +1653,60 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0], up_at("a", (1.0, 1.0), 1));
         assert_eq!(p.target(), Some(&"b"));
+    }
+
+    #[test]
+    fn mjpeg_cold_start_uses_the_surface_size() {
+        assert_eq!(mjpeg_max_dim(false), 420);
+        assert_eq!(mjpeg_max_dim(true), 1080);
+        assert_eq!(
+            mjpeg_action(None, false, 420, true),
+            MjpegAction::Start { max_dim: 420 }
+        );
+        assert_eq!(
+            mjpeg_action(None, false, 1080, true),
+            MjpegAction::Start { max_dim: 1080 }
+        );
+        assert_eq!(mjpeg_action(None, false, 420, false), MjpegAction::Keep);
+    }
+
+    #[test]
+    fn mjpeg_resizes_at_once_between_peek_and_viewer() {
+        // Even inside a failure back-off window, a size change is not a failure.
+        assert_eq!(
+            mjpeg_action(Some(420), false, 1080, false),
+            MjpegAction::Restart { max_dim: 1080 }
+        );
+        assert_eq!(
+            mjpeg_action(Some(1080), false, 420, false),
+            MjpegAction::Restart { max_dim: 420 }
+        );
+    }
+
+    #[test]
+    fn mjpeg_thread_exit_cleans_up_backs_off_then_restarts() {
+        assert_eq!(
+            mjpeg_action(Some(420), true, 420, true),
+            MjpegAction::CleanupAndBackoff
+        );
+        assert_eq!(
+            mjpeg_action(Some(420), true, 1080, true),
+            MjpegAction::CleanupAndBackoff
+        );
+        assert_eq!(mjpeg_action(None, false, 420, false), MjpegAction::Keep);
+        assert_eq!(
+            mjpeg_action(None, false, 420, true),
+            MjpegAction::Start { max_dim: 420 }
+        );
+    }
+
+    #[test]
+    fn mjpeg_healthy_transport_is_kept() {
+        assert_eq!(mjpeg_action(Some(420), false, 420, true), MjpegAction::Keep);
+        assert_eq!(
+            mjpeg_action(Some(1080), false, 1080, false),
+            MjpegAction::Keep
+        );
     }
 
     #[test]
