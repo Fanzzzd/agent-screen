@@ -3,6 +3,7 @@
 #import <dlfcn.h>
 #import <limits.h>
 #import <mach-o/dyld.h>
+#import <mach-o/getsect.h>
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
 #import <mach/vm_prot.h>
@@ -334,6 +335,15 @@ static void *SSFindLocalSymbol(const void *inImage, const char *symbol) {
     if (dladdr(inImage, &info) == 0 || info.dli_fbase == NULL) return NULL;
     const struct mach_header_64 *header = (const struct mach_header_64 *)info.dli_fbase;
     if (header->magic != MH_MAGIC_64) return NULL;
+    // Establish the mapped __TEXT bound via libmacho before dereferencing any
+    // load command, so malformed sizeofcmds can never read past __TEXT.
+    unsigned long mappedTextSize = 0;
+    const uint8_t *mappedText = getsegmentdata(header, SEG_TEXT, &mappedTextSize);
+    if (mappedText != (const uint8_t *)header ||
+        mappedTextSize < sizeof(struct mach_header_64) ||
+        (uint64_t)header->sizeofcmds > (uint64_t)mappedTextSize - sizeof(struct mach_header_64)) {
+        return NULL;
+    }
     const struct segment_command_64 *text = NULL, *linkedit = NULL;
     const struct symtab_command *symtab = NULL;
     uintptr_t textStart = (uintptr_t)header;
