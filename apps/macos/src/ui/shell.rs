@@ -265,7 +265,10 @@ pub struct Shell {
     /// way; when the open grant was opened by the mode; and the monitor's
     /// faster sampling while a request waits for the mode (ADR 0025).
     mode_opening: bool,
-    mode_opened: Option<Instant>,
+    mode_opened: bool,
+    /// Tracks Auto's `LEAD_MS` warning from the moment the Armed Red Glow is
+    /// confirmed visible on every user screen.
+    auto_lead: glow::ArmedLead,
     mode_waiting: Option<crate::mac::activity::Waiting>,
     /// A next look for the mode is scheduled (`relook_mode`): one at a
     /// time, however often the queue is driven meanwhile.
@@ -1159,7 +1162,8 @@ impl Shell {
             loan_running: false,
             quiet_check: false,
             mode_opening: false,
-            mode_opened: None,
+            mode_opened: false,
+            auto_lead: glow::ArmedLead::default(),
             mode_waiting: None,
             mode_relook: false,
             mode_retry: Default::default(),
@@ -1371,7 +1375,17 @@ impl Shell {
             Native::ScreensChanged => {
                 self.space_epoch
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                self.sync_glow(cx);
+                let shown = self.sync_glow_result(cx);
+                if !self.loan_running
+                    && !shown.covered
+                    && self.core.read(cx).input_queue.queue.mode_grant().is_some()
+                {
+                    log::warn!(
+                        "autonomy: the Red Glow lost coverage on screen change; ending grant"
+                    );
+                    self.mode_blocked(agent_screen_model::autonomy::Blocker::Glow, cx);
+                    self.revoke_input(cx);
+                }
                 self.core.update(cx, |core, cx| {
                     core.repark(cx);
                     core.hold_modes(cx);
@@ -2256,6 +2270,10 @@ impl Shell {
     /// hold and a preview call for (`agent_screen_model::glow`). Returns
     /// whether every user screen shows it, as real input may run only then.
     pub fn sync_glow(&mut self, cx: &mut Context<Self>) -> bool {
+        self.sync_glow_result(cx).covered
+    }
+
+    fn sync_glow_result(&mut self, cx: &mut Context<Self>) -> native::GlowShown {
         use agent_screen_model::input_queue::Status;
         let core = self.core.read(cx);
         let input = &core.input_queue;
@@ -2287,6 +2305,27 @@ impl Shell {
             self.glow = state;
         }
         let shown = native::show_glow(state);
+        self.auto_lead
+            .sync(state, shown.covered, shown.fresh, Instant::now());
+        if self.loan_running && self.core.read(cx).input_queue.queue.grant().is_some() {
+            let mode_grant = self.core.read(cx).input_queue.queue.mode_grant();
+            let is_auto =
+                self.mode_opened && mode_grant == Some(agent_screen_model::autonomy::Mode::Auto);
+            if !shown.covered || (is_auto && shown.fresh) {
+                log::warn!(
+                    "red glow: sync during a loan was not ready (covered={}, fresh={}); revoking grant",
+                    shown.covered,
+                    shown.fresh
+                );
+                if !shown.covered && mode_grant.is_some() {
+                    self.mode_blocked(agent_screen_model::autonomy::Blocker::Glow, cx);
+                }
+                self.core.update(cx, |core, cx| {
+                    core.input_queue.revoke();
+                    cx.notify();
+                });
+            }
+        }
         // The bar names the agent during a Keyboard Borrow too; during a
         // grant `drive_queue` shows it.
         if facts.keyboard_borrow || input_bar::previewing() {
@@ -2829,20 +2868,20 @@ impl Shell {
         }
         // In YOLO, once the user's first input is held, no further loan
         // starts: the running one has its grace, then the grant ends.
-        if self.mode_opened.is_some() && crate::mac::armed_hold::holding() {
+        if self.mode_opened && crate::mac::armed_hold::holding() {
             return;
         }
         // In Auto the Red Glow shows Armed for `LEAD_MS` before the first
         // event of a grant the mode opened; a touch meanwhile cancels it.
-        if let Some(opened) = self.mode_opened
+        if self.mode_opened
             && self.core.read(cx).input_queue.queue.mode_grant()
                 == Some(agent_screen_model::autonomy::Mode::Auto)
         {
             let lead = Duration::from_millis(agent_screen_model::user_activity::LEAD_MS);
-            if opened.elapsed() < lead {
+            if let Some(left) = self.auto_lead.remaining(Instant::now(), lead) {
                 if !self.quiet_check {
                     self.quiet_check = true;
-                    let wait = lead - opened.elapsed() + Duration::from_millis(10);
+                    let wait = left + Duration::from_millis(10);
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(wait).await;
                         let _ = this.update(cx, |shell, cx| {
@@ -2866,8 +2905,26 @@ impl Shell {
         let Some(((id, plan), display)) = loan else {
             return;
         };
+        let is_auto = self.mode_opened
+            && self.core.read(cx).input_queue.queue.mode_grant()
+                == Some(agent_screen_model::autonomy::Mode::Auto);
+        self.auto_lead.loan_started();
         self.loan_running = true;
-        self.sync_glow(cx);
+        let shown = self.sync_glow_result(cx);
+        if !shown.covered || (is_auto && shown.fresh) {
+            self.loan_running = false;
+            let why = if !shown.covered {
+                "the Red Glow could not cover every user screen"
+            } else {
+                "the screens changed before the Red Glow warning finished"
+            };
+            self.core.update(cx, |core, cx| {
+                core.input_queue.finish_loan(id, Some(why.into()), false);
+                cx.notify();
+            });
+            self.drive_queue(cx);
+            return;
+        }
         self.sync_bar(true, cx);
         let ok = self.core.read(cx).input_queue.loan_ok.clone();
         let grant_ms = {
@@ -3140,7 +3197,8 @@ impl Shell {
                 shell.mode_waiting = None;
                 shell.mode_retry.clear();
                 shell.real_saved = Some(saved);
-                shell.mode_opened = Some(Instant::now());
+                shell.mode_opened = true;
+                shell.auto_lead.reset();
                 shell.drive_queue(cx);
                 shell.sync_card(cx);
             });
@@ -3346,7 +3404,8 @@ impl Shell {
             touched,
             has_held_keys,
         );
-        self.mode_opened = None;
+        self.mode_opened = false;
+        self.auto_lead.reset();
         self.sync_bar(false, cx);
         self.restoring = true;
         self.sync_glow(cx);

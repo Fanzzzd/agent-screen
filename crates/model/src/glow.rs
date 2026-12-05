@@ -234,9 +234,211 @@ pub fn meets(row: (f64, f64, f64), alpha: f64, glow: Glow) -> bool {
 /// glass there.
 pub const FOLLOW: f64 = 0.12;
 
+/// Whether real input may run: every expected user display has a visible
+/// glow window. Duplicates and windows for other displays do not count
+/// for a display that has none; no expected display means no coverage.
+pub fn covers_all(expected: &[u32], windows: &[(u32, bool)]) -> bool {
+    !expected.is_empty()
+        && expected
+            .iter()
+            .all(|id| windows.iter().any(|&(w, visible)| w == *id && visible))
+}
+
+/// Tracks Auto's `LEAD_MS` warning before real input starts: the Red Glow must
+/// show `Armed` continuously on every user display for `lead` before Auto runs
+/// a loan. Rebuilding or showing a glow window restarts the wait so a newly
+/// connected display never receives input before its warning, and any `Live`,
+/// `Off`, or uncovered sync clears the running timestamp so intervening time
+/// does not count toward the `Armed` lead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArmedLead {
+    armed_since: Option<std::time::Instant>,
+    served: bool,
+}
+
+impl ArmedLead {
+    /// Reset for a new or ended grant.
+    pub fn reset(&mut self) {
+        self.armed_since = None;
+        self.served = false;
+    }
+
+    /// Record the result of syncing the glow windows for `state`.
+    ///
+    /// `covered` is whether every user display currently has a visible glow
+    /// window; `fresh` is whether glow windows were rebuilt or any glow window
+    /// newly appeared during the sync.
+    pub fn sync(&mut self, state: Glow, covered: bool, fresh: bool, now: std::time::Instant) {
+        if !covered || state == Glow::Off {
+            self.armed_since = None;
+            self.served = false;
+            return;
+        }
+        if fresh {
+            self.served = false;
+        }
+        match state {
+            Glow::Armed => {
+                if fresh || self.armed_since.is_none() {
+                    self.armed_since = Some(now);
+                }
+            }
+            Glow::Live => {
+                self.armed_since = None;
+            }
+            Glow::Off => unreachable!(),
+        }
+    }
+
+    /// Record that a loan has started under the current grant.
+    pub fn loan_started(&mut self) {
+        self.served = true;
+    }
+
+    /// Remaining wait before an Auto grant may start a loan, or `None` when
+    /// the lead is satisfied.
+    pub fn remaining(
+        &self,
+        now: std::time::Instant,
+        lead: std::time::Duration,
+    ) -> Option<std::time::Duration> {
+        if self.served {
+            return None;
+        }
+        let Some(since) = self.armed_since else {
+            return Some(lead);
+        };
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed >= lead {
+            None
+        } else {
+            Some(lead - elapsed)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn coverage_needs_every_expected_display_visible() {
+        assert!(!covers_all(&[], &[]));
+        assert!(!covers_all(&[], &[(1, true)]));
+        assert!(covers_all(&[1], &[(1, true)]));
+        assert!(!covers_all(&[1], &[(1, false)]));
+        assert!(!covers_all(&[1], &[]));
+        assert!(!covers_all(&[1, 2], &[(1, true)]));
+        assert!(!covers_all(&[1, 2], &[(1, true), (2, false)]));
+        assert!(covers_all(&[1, 2], &[(2, true), (1, true)]));
+        assert!(!covers_all(&[1, 2], &[(1, true), (3, true)]));
+        assert!(covers_all(&[1], &[(1, true), (3, false)]));
+    }
+
+    #[test]
+    fn armed_lead_waits_full_duration_from_visible_armed_glow() {
+        let lead = Duration::from_millis(400);
+        let t0 = Instant::now();
+        let mut tracker = ArmedLead::default();
+
+        assert_eq!(tracker.remaining(t0, lead), Some(lead));
+
+        tracker.sync(Glow::Armed, true, true, t0);
+        assert_eq!(tracker.remaining(t0, lead), Some(lead));
+        assert_eq!(
+            tracker.remaining(t0 + Duration::from_millis(250), lead),
+            Some(Duration::from_millis(150))
+        );
+        // Steady sync preserves the existing timestamp.
+        tracker.sync(Glow::Armed, true, false, t0 + Duration::from_millis(300));
+        assert_eq!(
+            tracker.remaining(t0 + Duration::from_millis(300), lead),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(
+            tracker.remaining(t0 + Duration::from_millis(400), lead),
+            None
+        );
+    }
+
+    #[test]
+    fn armed_lead_restarts_on_rebuild_or_newly_appeared_screen() {
+        let lead = Duration::from_millis(400);
+        let t0 = Instant::now();
+        let mut tracker = ArmedLead::default();
+
+        tracker.sync(Glow::Armed, true, true, t0);
+        // A newly connected display rebuilds the glow at t = 350 ms.
+        let t1 = t0 + Duration::from_millis(350);
+        tracker.sync(Glow::Armed, true, true, t1);
+        assert_eq!(
+            tracker.remaining(t0 + Duration::from_millis(400), lead),
+            Some(Duration::from_millis(350))
+        );
+        assert_eq!(tracker.remaining(t1 + lead, lead), None);
+
+        // Even after a loan already ran, a newly rebuilt display requires a fresh lead.
+        tracker.loan_started();
+        assert_eq!(tracker.remaining(t1 + lead, lead), None);
+        let t2 = t1 + Duration::from_millis(500);
+        tracker.sync(Glow::Armed, true, true, t2);
+        assert_eq!(tracker.remaining(t2, lead), Some(lead));
+    }
+
+    #[test]
+    fn armed_lead_does_not_count_intervening_live_time() {
+        let lead = Duration::from_millis(400);
+        let t0 = Instant::now();
+        let mut tracker = ArmedLead::default();
+
+        tracker.sync(Glow::Armed, true, true, t0);
+        // Transition to Live at 100 ms, then back to Armed at 350 ms between queue drives.
+        tracker.sync(Glow::Live, true, false, t0 + Duration::from_millis(100));
+        assert_eq!(
+            tracker.remaining(t0 + Duration::from_millis(200), lead),
+            Some(lead)
+        );
+        let t_back = t0 + Duration::from_millis(350);
+        tracker.sync(Glow::Armed, true, false, t_back);
+        assert_eq!(
+            tracker.remaining(t0 + Duration::from_millis(450), lead),
+            Some(Duration::from_millis(300))
+        );
+        assert_eq!(tracker.remaining(t_back + lead, lead), None);
+    }
+
+    #[test]
+    fn armed_lead_skips_re_wait_for_second_loan_unless_uncovered_or_reset() {
+        let lead = Duration::from_millis(400);
+        let t0 = Instant::now();
+        let mut tracker = ArmedLead::default();
+
+        tracker.sync(Glow::Armed, true, true, t0);
+        assert_eq!(tracker.remaining(t0 + lead, lead), None);
+        tracker.loan_started();
+        tracker.sync(Glow::Live, true, false, t0 + lead);
+        tracker.sync(Glow::Armed, true, false, t0 + Duration::from_millis(500));
+        assert_eq!(
+            tracker.remaining(t0 + Duration::from_millis(500), lead),
+            None
+        );
+
+        // Uncovered sync clears both served and armed_since.
+        tracker.sync(Glow::Armed, false, false, t0 + Duration::from_millis(600));
+        assert_eq!(
+            tracker.remaining(t0 + Duration::from_millis(600), lead),
+            Some(lead)
+        );
+
+        // Reset clears prior Armed preview before a new grant.
+        tracker.sync(Glow::Armed, true, true, t0 + Duration::from_millis(700));
+        tracker.reset();
+        assert_eq!(
+            tracker.remaining(t0 + Duration::from_millis(1200), lead),
+            Some(lead)
+        );
+    }
 
     fn facts() -> Facts {
         Facts::default()

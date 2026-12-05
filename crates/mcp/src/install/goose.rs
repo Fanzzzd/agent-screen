@@ -265,6 +265,159 @@ fn checked(text: String, expected: &Yaml) -> Result<String, String> {
     }
 }
 
+/// The trailing `# ...` comment of a value, with the spaces before it.
+/// Quotes only start at the beginning of a scalar (or flow-collection item),
+/// so an apostrophe inside a plain scalar like `/tmp/O'Brien` does not hide a
+/// real trailing comment.
+fn trailing_comment(region: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut prev_space = true;
+    let mut can_quote = true;
+    let mut flow_depth: usize = 0;
+    let mut chars = region.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match quote {
+            Some('"') => {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    quote = None;
+                }
+            }
+            Some('\'') => {
+                if c == '\'' {
+                    if chars.peek().is_some_and(|&(_, next)| next == '\'') {
+                        chars.next();
+                    } else {
+                        quote = None;
+                    }
+                }
+            }
+            Some(_) => unreachable!(),
+            None => {
+                if c == '#' && prev_space {
+                    return &region[region[..i].trim_end().len()..];
+                } else if c.is_whitespace() {
+                    // Leading whitespace before a scalar keeps `can_quote` as-is.
+                } else if can_quote && (c == '"' || c == '\'') {
+                    quote = Some(c);
+                    can_quote = false;
+                } else if can_quote && (c == '[' || c == '{') {
+                    flow_depth += 1;
+                    can_quote = true;
+                } else if flow_depth > 0 && (c == ']' || c == '}') {
+                    flow_depth -= 1;
+                    can_quote = false;
+                } else {
+                    can_quote = flow_depth > 0 && (c == ',' || c == ':');
+                }
+            }
+        }
+        prev_space = c.is_whitespace();
+    }
+    ""
+}
+
+/// Edits the entry's block mapping line by line: a changed field gets a new
+/// value on its own line with its comment kept, a missing field is added
+/// after the last one, and every other line, comments included, stays. None
+/// when the layout isn't plain `key: value` lines.
+fn edit_in_place(
+    text: &str,
+    lines: &[Line],
+    (first, last): (usize, usize),
+    indent: usize,
+    old: &Yaml,
+    fields: &[(Yaml, Yaml)],
+) -> Option<String> {
+    let Yaml::Hash(old) = old else { return None };
+    if !opens_block(lines[first].key()?.1) {
+        return None;
+    }
+    let body = &lines[first + 1..last];
+    let child = body.iter().find(|l| l.content())?.indent;
+    if child <= indent {
+        return None;
+    }
+    let eol_of = |i: usize| {
+        let raw = &text[lines[i].start..lines[i].end];
+        if raw.ends_with("\r\n") {
+            "\r\n"
+        } else if raw.ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        }
+    };
+    let pad = " ".repeat(child);
+    let mut replaced: Vec<(usize, String)> = Vec::new();
+    let mut added: Vec<(&str, String)> = Vec::new();
+    for (k, v) in fields {
+        let k = k.as_str()?;
+        let current = old.get(&key(k));
+        if current.is_some_and(|c| same(c, v)) {
+            continue;
+        }
+        let new = flow(v).ok()?;
+        let Some(_) = current else {
+            added.push((k, new));
+            continue;
+        };
+        let i = (first + 1..last).find(|&i| {
+            let l = &lines[i];
+            l.content() && l.indent == child && l.key().is_some_and(|(name, _)| name == k)
+        })?;
+        // A value on the lines below can't be swapped on one line.
+        if let Some(next) = lines[i + 1..last].iter().find(|l| l.content())
+            && (next.indent > child || (next.indent == child && next.body.starts_with('-')))
+        {
+            return None;
+        }
+        let body = lines[i].body;
+        let colon = if body.starts_with(['"', '\'']) {
+            body[1..].find(&body[..1])? + 2
+        } else {
+            body.find(':')?
+        };
+        let value_region = &body[colon + 1..];
+        // Block scalars (`|` / `>`) span indented lines below whose contents
+        // may start with `#`, so fall back instead of stranding their body.
+        if value_region.trim_start().starts_with(['|', '>']) {
+            return None;
+        }
+        let comment = trailing_comment(value_region);
+        replaced.push((
+            i,
+            format!("{pad}{}: {new}{comment}{}", &body[..colon], eol_of(i)),
+        ));
+    }
+    let tail = (first + 1..last).rev().find(|&i| lines[i].content())?;
+    let mut out = text[..lines[first].start].to_string();
+    for i in first..last {
+        match replaced.iter().find(|(r, _)| *r == i) {
+            Some((_, line)) => out.push_str(line),
+            None => out.push_str(&text[lines[i].start..lines[i].end]),
+        }
+        if i == tail && !added.is_empty() {
+            let eol = match eol_of(i) {
+                "" => {
+                    out.push('\n');
+                    "\n"
+                }
+                eol => eol,
+            };
+            for (k, new) in &added {
+                out.push_str(&format!("{pad}{}: {new}{eol}", scalar(k)));
+            }
+        }
+    }
+    out.push_str(&text[lines[last - 1].end..]);
+    Some(out)
+}
+
 pub fn with_entry(text: &str, exe: &str) -> Result<String, String> {
     let name = server_name(exe);
     let doc = load(text)?;
@@ -306,12 +459,22 @@ pub fn with_entry(text: &str, exe: &str) -> Result<String, String> {
                 &text[line.end..]
             )
         }
-        (Some(_), Some((first, last))) => format!(
-            "{}{}{}",
-            &text[..lines[first].start],
-            emit(name, &fields, found.indent)?,
-            &text[lines[last - 1].end..]
-        ),
+        (Some(_), Some((first, last))) => {
+            let in_place = existing
+                .and_then(|old| {
+                    edit_in_place(text, &lines, (first, last), found.indent, old, &fields)
+                })
+                .and_then(|edited| checked(edited, &expected).ok());
+            match in_place {
+                Some(edited) => return Ok(edited),
+                None => format!(
+                    "{}{}{}",
+                    &text[..lines[first].start],
+                    emit(name, &fields, found.indent)?,
+                    &text[lines[last - 1].end..]
+                ),
+            }
+        }
         (Some(h), None) => {
             // After the block's last line with content.
             let last = lines[h..found.block_end]
@@ -433,6 +596,97 @@ mod tests {
             text.ends_with("    other:\n        type: builtin\n        name: other\n"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn repairing_a_stale_path_keeps_the_entrys_comments() {
+        let before = format!(
+            "extensions:\n  agent-screen:\n    # mine, do not touch\n    type: stdio # kind\n    name: agent-screen\n    cmd: {OLD:?} # where \"#\" is # fine\n    enabled: false # off for now\n    # slow machine\n    timeout: 900 # seconds\n  other:\n    type: builtin\n"
+        );
+        let text = with_entry(&before, EXE).unwrap();
+        assert_eq!(state(&text, EXE), State::Connected);
+        for kept in [
+            "    # mine, do not touch\n    type: stdio # kind\n",
+            " # where \"#\" is # fine\n",
+            "    enabled: false # off for now\n",
+            "    # slow machine\n    timeout: 900 # seconds\n",
+            "  other:\n    type: builtin\n",
+        ] {
+            assert!(text.contains(kept), "lost {kept:?} from:\n{text}");
+        }
+        assert!(!text.contains("Downloads"), "{text}");
+        // Missing fields are added after the last one, nothing else moves.
+        assert!(text.contains("    args: [mcp]\n"), "{text}");
+        let doc = load(&text).unwrap();
+        assert_eq!(
+            doc["extensions"]["agent-screen"]["enabled"],
+            Yaml::Boolean(false)
+        );
+        assert_eq!(
+            doc["extensions"]["agent-screen"]["timeout"],
+            Yaml::Integer(900)
+        );
+    }
+
+    #[test]
+    fn repairing_args_keeps_comments_and_falls_back_for_block_lists() {
+        let before = format!(
+            "extensions:\n  agent-screen:\n    type: stdio\n    name: agent-screen\n    cmd: {EXE:?}\n    args: [old] # the args\n    enabled: true\n    envs: {{}}\n    env_keys: []\n    timeout: 700\n"
+        );
+        let text = with_entry(&before, EXE).unwrap();
+        assert!(text.contains("    args: [mcp] # the args\n"), "{text}");
+        assert_eq!(state(&text, EXE), State::Connected);
+        let block = format!(
+            "extensions:\n  agent-screen:\n    type: stdio\n    name: agent-screen\n    cmd: {EXE:?}\n    args:\n      - old\n    enabled: true\n    envs: {{}}\n    env_keys: []\n    timeout: 700\n"
+        );
+        let text = with_entry(&block, EXE).unwrap();
+        assert_eq!(state(&text, EXE), State::Connected);
+        assert_eq!(
+            load(&text).unwrap()["extensions"]["agent-screen"]["args"][0].as_str(),
+            Some("mcp")
+        );
+    }
+
+    #[test]
+    fn plain_scalar_with_apostrophe_keeps_comment_and_block_scalar_does_not_strand_body() {
+        // An apostrophe or '[' inside a plain scalar must not hide the trailing comment.
+        let plain = "extensions:\n  agent-screen:\n    type: stdio\n    name: agent-screen\n    cmd: /tmp/O'Brien#old # keep me\n    args: [mcp]\n    enabled: true\n    envs: {}\n    env_keys: []\n    timeout: 700\n";
+        let repaired = with_entry(plain, EXE).unwrap();
+        assert!(
+            repaired.contains(&format!("    cmd: {EXE:?} # keep me\n")),
+            "{repaired}"
+        );
+        assert_eq!(state(&repaired, EXE), State::Connected);
+
+        let bracket = "extensions:\n  agent-screen:\n    type: stdio\n    name: agent-screen\n    cmd: /tmp/['old # keep bracket\n    args: [mcp]\n    enabled: true\n    envs: {}\n    env_keys: []\n    timeout: 700\n";
+        let repaired_bracket = with_entry(bracket, EXE).unwrap();
+        assert!(
+            repaired_bracket.contains(&format!("    cmd: {EXE:?} # keep bracket\n")),
+            "{repaired_bracket}"
+        );
+        assert_eq!(state(&repaired_bracket, EXE), State::Connected);
+
+        // Single-quoted scalar with doubled apostrophe and '#' keeps trailing comment.
+        let single = "extensions:\n  agent-screen:\n    type: stdio\n    name: agent-screen\n    cmd: 'it''s # not a comment' # keep single\n    args: [mcp]\n    enabled: true\n    envs: {}\n    env_keys: []\n    timeout: 700\n";
+        let repaired_single = with_entry(single, EXE).unwrap();
+        assert!(
+            repaired_single.contains(&format!("    cmd: {EXE:?} # keep single\n")),
+            "{repaired_single}"
+        );
+
+        // Block scalar (`|` and `>`) whose body starts with `#` must not leave its
+        // body stranded as a YAML comment after repair.
+        for indicator in ["|", ">"] {
+            let block = format!(
+                "extensions:\n  agent-screen:\n    type: stdio\n    name: agent-screen\n    cmd: {indicator}\n      # old command\n    args: [mcp]\n    enabled: true\n    envs: {{}}\n    env_keys: []\n    timeout: 700\n"
+            );
+            let repaired_block = with_entry(&block, EXE).unwrap();
+            assert_eq!(state(&repaired_block, EXE), State::Connected);
+            assert!(
+                !repaired_block.contains("# old command"),
+                "block scalar body stranded as comment:\n{repaired_block}"
+            );
+        }
     }
 
     #[test]
