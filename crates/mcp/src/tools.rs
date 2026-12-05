@@ -873,7 +873,7 @@ pub async fn run(
                 .and_then(Value::as_i64),
             _ => None,
         };
-        let window = a.int("window_id")?.or(placed);
+        let window = a.int("window_id").ok().flatten().or(placed);
         // place_window by app name that placed nothing names no window.
         if window.is_some() || name == "computer" {
             let _ = control
@@ -1767,9 +1767,15 @@ async fn act_on_element(a: &Args<'_>, control: &Control) -> Result<Output, Contr
     };
     // The window state shows the action's result once the display
     // stops changing. Skip the window picture when result is "none".
-    control
+    if let Err(error) = control
         .call("settle", json!({ "displayId": display }))
-        .await?;
+        .await
+    {
+        return noted(Ok(Output::Content(vec![text(format!(
+            "Done. The action ran, but waiting for the display to settle failed: {}. Do not repeat the action; check with get_window_state.",
+            error.message
+        ))])));
+    }
     let need_image = result != "none";
     noted(
         match window_state(control, display, window, scope, need_image).await {
@@ -1797,19 +1803,40 @@ async fn act_on_element(a: &Args<'_>, control: &Control) -> Result<Output, Contr
                 if error.code == "not_found"
                     && !error.message.contains("to another agent session") =>
             {
-                let list = control
+                match control
                     .call("listWindows", json!({ "displayId": display }))
-                    .await?;
-                let shot = control
-                    .call("screenshot", json!({ "displayId": display }))
-                    .await?;
-                let get = |key: &str| shot.get(key).cloned().unwrap_or(Value::Null);
-                Ok(Output::Content(vec![
-                    text(closed_window_text(window, &list, &shot)),
-                    image(&get("data"), &get("mimeType")),
-                ]))
+                    .await
+                {
+                    Ok(list) => match control
+                        .call("screenshot", json!({ "displayId": display }))
+                        .await
+                    {
+                        Ok(shot) => {
+                            let get = |key: &str| shot.get(key).cloned().unwrap_or(Value::Null);
+                            Ok(Output::Content(vec![
+                                text(closed_window_text(window, &list, &shot)),
+                                image(&get("data"), &get("mimeType")),
+                            ]))
+                        }
+                        Err(err) => Ok(Output::Content(vec![text(format!(
+                            "Done; the action closed window {window}. Windows on the display now: {}{} Taking a follow-up screenshot failed: {}. Do not repeat the action; check with computer(screenshot).",
+                            list.get("windows").cloned().unwrap_or(Value::Null),
+                            strayed_note(&list),
+                            err.message
+                        ))])),
+                    },
+                    Err(err) => Ok(Output::Content(vec![text(format!(
+                        "Done; the action closed window {window}, but listing the remaining windows failed: {}. Do not repeat the action; check with list_windows.",
+                        err.message
+                    ))])),
+                }
             }
-            Err(error) => Err(error),
+            // Any other failed read: the action ran, so do not report it
+            // as a failure the agent would retry.
+            Err(error) => Ok(Output::Content(vec![text(format!(
+                "Done. The action ran, but reading the window state afterward failed: {}. Do not repeat the action; check with get_window_state.",
+                error.message
+            ))])),
             Ok(state) => Ok(Output::Content(match result.as_str() {
                 "none" => vec![text(format!("Done.{}", state.strayed))],
                 "changes" => state.changes(depth),
@@ -2576,6 +2603,9 @@ async fn computer(a: &Args<'_>, control: &Control) -> Result<Vec<Value>, Control
             "real_input applies to left_click, double_click, triple_click, left_click_drag and left_mouse_down only",
         ));
     }
+    // Parsed before the action runs: a bad argument must fail first.
+    let settle = action != "screenshot";
+    let want_shot = !settle || a.bool("screenshot")?.unwrap_or(true);
     let mut waited = None;
     let mut route = None;
     let coordinate = a.coordinate("coordinate")?;
@@ -2762,14 +2792,39 @@ async fn computer(a: &Args<'_>, control: &Control) -> Result<Vec<Value>, Control
     // After an action the app waits until the display stops changing, so
     // the screenshot shows the result: no fixed delay, up to 1.5 s. Without
     // a screenshot it still waits, so the next call sees the result too.
-    let settle = action != "screenshot";
-    let want_shot = !settle || a.bool("screenshot")?.unwrap_or(true);
-    let shot = control
+    let followed = control
         .call(
             if want_shot { "screenshot" } else { "settle" },
             json!({ "displayId": display, "settle": settle, "news": true }),
         )
-        .await?;
+        .await;
+    let shot = match followed {
+        Ok(shot) => shot,
+        // The screenshot is the action itself: nothing ran.
+        Err(error) if !settle => return Err(error),
+        // The action ran: say so, or the agent repeats it.
+        Err(error) => {
+            let mut header = format!(
+                "Done on display {display}. The action ran, but the follow-up {} failed: {}.",
+                if want_shot { "screenshot" } else { "settle" },
+                error.message
+            );
+            if let Some(route) = route {
+                header.push_str(&format!(" Input route: {route}."));
+            }
+            if let Some(waited) = waited {
+                header.push_str(&format!(
+                    " The request waited {waited} s for the user's answer."
+                ));
+            }
+            if let Some(note) = note.as_ref().and_then(Value::as_str) {
+                header.push(' ');
+                header.push_str(note);
+            }
+            header.push_str(" Do not repeat the action; take a screenshot to see the result.");
+            return Ok(vec![text(header)]);
+        }
+    };
     let get = |key: &str| shot.get(key).cloned().unwrap_or(Value::Null);
     let mut header = if want_shot {
         format!(
@@ -3969,7 +4024,12 @@ mod tests {
                         }
                         Some(Err(message)) => {
                             seen.lock().unwrap().push(method);
-                            json!({ "id": request["id"], "error": { "code": "not_found", "message": message } })
+                            {
+                                // "code|message" picks the error's code.
+                                let (code, message) =
+                                    message.split_once('|').unwrap_or(("not_found", message));
+                                json!({ "id": request["id"], "error": { "code": code, "message": message } })
+                            }
                         }
                         None => json!({ "id": request["id"], "result": {} }),
                     };
@@ -4019,6 +4079,189 @@ mod tests {
         assert_eq!(out["signal_id"], 3);
         assert_eq!(image.unwrap()["type"], "image");
         assert_eq!(*called.lock().unwrap(), ["waitForControl"]);
+    }
+
+    fn object(value: Value) -> Object {
+        value.as_object().unwrap().clone()
+    }
+
+    fn click_args(extra: Value) -> Object {
+        let mut args =
+            object(json!({ "display_id": 7, "action": "left_click", "coordinate": [10, 10] }));
+        for (k, v) in extra.as_object().unwrap() {
+            args.insert(k.clone(), v.clone());
+        }
+        args
+    }
+
+    fn only_text(content: &[Value]) -> String {
+        content[0]["text"].as_str().unwrap().to_string()
+    }
+
+    /// as-ee5: the click ran, so a failed screenshot afterwards is not an
+    /// error the agent would answer by clicking again.
+    #[tokio::test]
+    async fn a_click_whose_screenshot_fails_reports_that_it_ran() {
+        let (control, _) = scripted(vec![
+            ("click", Ok(json!({ "route": "background" }))),
+            ("screenshot", Err("display 7 ended")),
+        ]);
+        let out = computer(&Args(&click_args(json!({}))), &control)
+            .await
+            .unwrap();
+        let said = only_text(&out);
+        assert!(said.contains("action ran"), "{said}");
+        assert!(
+            said.contains("screenshot failed: display 7 ended"),
+            "{said}"
+        );
+        assert!(said.contains("Input route: background"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_click_whose_settle_fails_reports_that_it_ran() {
+        let (control, _) = scripted(vec![
+            ("click", Ok(json!({}))),
+            ("settle", Err("display 7 ended")),
+        ]);
+        let args = click_args(json!({ "screenshot": false }));
+        let out = computer(&Args(&args), &control).await.unwrap();
+        let said = only_text(&out);
+        assert!(said.contains("action ran"), "{said}");
+        assert!(said.contains("settle failed: display 7 ended"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_bad_screenshot_argument_fails_before_the_click() {
+        let (control, called) = scripted(vec![("click", Ok(json!({})))]);
+        let args = click_args(json!({ "screenshot": "yes" }));
+        assert!(computer(&Args(&args), &control).await.is_err());
+        assert!(called.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_screenshot_action_is_still_an_error() {
+        let (control, _) = scripted(vec![("screenshot", Err("capture failed"))]);
+        let args = object(json!({ "display_id": 7, "action": "screenshot" }));
+        let error = computer(&Args(&args), &control).await.unwrap_err();
+        assert!(
+            error.message.contains("capture failed"),
+            "{}",
+            error.message
+        );
+    }
+
+    fn press_args() -> Object {
+        object(json!({ "display_id": 7, "window_id": 3, "element": 5, "action": "press" }))
+    }
+
+    fn content_text(output: Output) -> String {
+        let Output::Content(content) = output else {
+            panic!("not content");
+        };
+        content
+            .iter()
+            .filter_map(|c| c["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn an_element_action_whose_settle_fails_reports_that_it_ran() {
+        let (control, _) = scripted(vec![
+            ("elementAction", Ok(json!({ "note": "pressed it" }))),
+            ("settle", Err("display 7 ended")),
+        ]);
+        let out = act_on_element(&Args(&press_args()), &control)
+            .await
+            .unwrap();
+        let said = content_text(out);
+        assert!(said.contains("pressed it"), "{said}");
+        assert!(said.contains("action ran"), "{said}");
+        assert!(said.contains("display 7 ended"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn an_element_action_whose_state_read_fails_reports_that_it_ran() {
+        let (control, _) = scripted(vec![
+            ("elementAction", Ok(json!({}))),
+            ("settle", Ok(json!({}))),
+            ("windowState", Err("capture_failed|capture failed")),
+        ]);
+        let out = act_on_element(&Args(&press_args()), &control)
+            .await
+            .unwrap();
+        let said = content_text(out);
+        assert!(said.contains("action ran"), "{said}");
+        assert!(said.contains("capture failed"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_closed_window_action_keeps_its_note_when_list_windows_fails() {
+        let (control, _) = scripted(vec![
+            ("elementAction", Ok(json!({ "note": "closed dialog" }))),
+            ("settle", Ok(json!({}))),
+            ("windowState", Err("not_found|window 3 is gone")),
+            ("listWindows", Err("display 7 ended")),
+        ]);
+        let out = act_on_element(&Args(&press_args()), &control)
+            .await
+            .unwrap();
+        let said = content_text(out);
+        assert!(said.contains("closed dialog"), "{said}");
+        assert!(said.contains("closed window 3"), "{said}");
+        assert!(said.contains("display 7 ended"), "{said}");
+        assert!(said.contains("Do not repeat"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_closed_window_action_keeps_list_and_note_when_screenshot_fails() {
+        let (control, _) = scripted(vec![
+            ("elementAction", Ok(json!({ "note": "saved and closed" }))),
+            ("settle", Ok(json!({}))),
+            ("windowState", Err("not_found|window 3 is gone")),
+            (
+                "listWindows",
+                Ok(json!({
+                    "windows": [{ "windowId": 9, "app": "Safari" }],
+                    "strayed": [{ "windowId": 12, "app": "Safari", "placeable": true }]
+                })),
+            ),
+            ("screenshot", Err("capture timed out")),
+        ]);
+        let out = act_on_element(&Args(&press_args()), &control)
+            .await
+            .unwrap();
+        let said = content_text(out);
+        assert!(said.contains("saved and closed"), "{said}");
+        assert!(said.contains("closed window 3"), "{said}");
+        assert!(said.contains("Safari"), "{said}");
+        assert!(said.contains("12"), "{said}");
+        assert!(said.contains("capture timed out"), "{said}");
+        assert!(said.contains("Do not repeat"), "{said}");
+    }
+
+    /// as-ee5: a malformed window_id on a tool that ignores it must not
+    /// discard the outcome of a tool that already ran.
+    #[tokio::test]
+    async fn a_bad_window_id_after_the_tool_ran_keeps_its_outcome() {
+        let (control, _) = scripted(vec![("screenshot", shot())]);
+        let args = args(
+            json!({ "display_id": 7, "action": "screenshot", "turn": "use", "window_id": "x" }),
+        );
+        let out = run(
+            "computer",
+            &args,
+            &Session {
+                key: "k".into(),
+                client: "test".into(),
+                folder: "proj".into(),
+            },
+            &control,
+            Box::pin(std::future::pending()),
+        )
+        .await;
+        assert!(out.is_ok(), "{:?}", out.err());
     }
 
     #[tokio::test]

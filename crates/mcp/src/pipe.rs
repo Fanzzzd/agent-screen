@@ -275,6 +275,7 @@ where
         // app's reader takes when the connection closes, so a request is
         // either answered by the app or failed here, never lost.
         let mut registered = false;
+        let mut replied = false;
         for _ in 0..2 {
             if app.is_none() {
                 // A client that starts over with initialize needs no replay.
@@ -296,6 +297,7 @@ where
                         if let Some((id, method)) = &request {
                             let _ = to_client.send(failure(id, method, &message));
                         }
+                        replied = true;
                         break;
                     }
                 }
@@ -328,6 +330,14 @@ where
                 app = None;
             }
             break;
+        }
+        // Closed again before the retry registered: the request was never
+        // written, so say so rather than leave the client waiting.
+        if !registered
+            && !replied
+            && let Some((id, method)) = &request
+        {
+            let _ = to_client.send(failure(id, method, CLOSED));
         }
     }
 
@@ -750,6 +760,209 @@ mod tests {
         app.send(json!({ "jsonrpc": "2.0", "id": 3, "result": { "tools": [] } }))
             .await;
         assert_eq!(client.next().await["id"], 3);
+    }
+
+    /// Reader wrapper that fires a oneshot when dropped. `forward()` drops its
+    /// reader only after taking `inflight` to `None`, so awaiting the signal
+    /// deterministically proves the connection is marked closed.
+    struct DropSignalReader<R> {
+        inner: R,
+        on_drop: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl<R> Drop for DropSignalReader<R> {
+        fn drop(&mut self) {
+            if let Some(tx) = self.on_drop.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    impl<R: AsyncRead + Unpin> AsyncRead for DropSignalReader<R> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    /// Writer wrapper that lets the hello write proceed, then on the replay
+    /// write signals the test to close the app end and waits until `forward()`
+    /// has exited (marking `inflight = None`) before completing the write.
+    struct PauseOnReplayWrite<W> {
+        inner: W,
+        seen_hello: bool,
+        on_replay: Option<tokio::sync::oneshot::Sender<()>>,
+        wait_closed: Option<tokio::sync::oneshot::Receiver<()>>,
+    }
+
+    impl<W: AsyncWrite + Unpin> AsyncWrite for PauseOnReplayWrite<W> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if !self.seen_hello {
+                self.seen_hello = true;
+                return std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+            }
+            if let Some(tx) = self.on_replay.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.wait_closed.as_mut() {
+                match std::pin::Pin::new(rx).poll(cx) {
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                    std::task::Poll::Ready(_) => self.wait_closed = None,
+                }
+            }
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// as-9uf: both the existing connection and the reopened retry connection
+    /// close and finish their `forward()` teardown before the request registers
+    /// in `inflight`. The request is never written, the client gets one CLOSED
+    /// reply (not MAY_HAVE_RUN), and the next request recovers cleanly.
+    #[tokio::test]
+    async fn a_request_whose_retry_connection_also_closes_is_still_answered() {
+        let (first_done_tx, first_done_rx) = tokio::sync::oneshot::channel();
+        let (retry_done_tx, retry_done_rx) = tokio::sync::oneshot::channel();
+        let (retry_replay_tx, retry_replay_rx) = tokio::sync::oneshot::channel();
+        let (conn_tx, mut accepted): (UnboundedSender<DuplexStream>, _) = unbounded_channel();
+
+        let state = Arc::new(Mutex::new((
+            0usize,
+            Some(first_done_tx),
+            Some(retry_done_tx),
+            Some(retry_replay_tx),
+            Some(retry_done_rx),
+        )));
+        let connect = move || {
+            let conn_tx = conn_tx.clone();
+            let state = state.clone();
+            Box::pin(async move {
+                let (pipe_end, app_end) = duplex(1 << 16);
+                conn_tx.send(app_end).unwrap();
+                let (r, w) = tokio::io::split(pipe_end);
+                let mut guard = state.lock().unwrap();
+                let index = guard.0;
+                guard.0 += 1;
+                match index {
+                    0 => {
+                        let on_drop = guard.1.take();
+                        Ok((
+                            Box::new(DropSignalReader { inner: r, on_drop }) as Reader,
+                            Box::new(w) as Writer,
+                        ))
+                    }
+                    1 => {
+                        let on_drop = guard.2.take();
+                        let on_replay = guard.3.take();
+                        let wait_closed = guard.4.take();
+                        Ok((
+                            Box::new(DropSignalReader { inner: r, on_drop }) as Reader,
+                            Box::new(PauseOnReplayWrite {
+                                inner: w,
+                                seen_hello: false,
+                                on_replay,
+                                wait_closed,
+                            }) as Writer,
+                        ))
+                    }
+                    _ => Ok((Box::new(r) as Reader, Box::new(w) as Writer)),
+                }
+            }) as Connecting
+        };
+
+        let (client_end, pipe_end) = duplex(1 << 16);
+        let (pipe_in, pipe_out) = tokio::io::split(pipe_end);
+        let _task = tokio::spawn(async move { run(pipe_in, pipe_out, hello(), connect).await });
+        let (cr, cw) = tokio::io::split(client_end);
+        let mut client = Client {
+            to_pipe: cw,
+            from_pipe: BufReader::new(cr).lines(),
+        };
+
+        client.send(initialize()).await;
+        let mut app = FakeApp::accept(&mut accepted).await;
+        app.hello().await;
+        app.next().await;
+        app.send(json!({ "jsonrpc": "2.0", "id": 1, "result": {} }))
+            .await;
+        client.next().await;
+
+        // Close connection 1 and wait until its `forward()` has set `inflight = None`.
+        drop(app);
+        tokio::time::timeout(Duration::from_secs(5), first_done_rx)
+            .await
+            .expect("first forward exited")
+            .unwrap();
+
+        // Send a non-read-only tool call: if registration ever won and `forward()`
+        // failed it, the reply would be MAY_HAVE_RUN instead of CLOSED.
+        client
+            .send(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "computer", "arguments": { "action": "left_click" } }
+            }))
+            .await;
+
+        // Connection 2 accepts hello, then closes as soon as `replay()` starts —
+        // before the pipe tries to register request id 2 in `inflight`.
+        let mut again = FakeApp::accept(&mut accepted).await;
+        assert!(again.hello().await.resumed);
+        tokio::time::timeout(Duration::from_secs(5), retry_replay_rx)
+            .await
+            .expect("retry reached replay")
+            .unwrap();
+        drop(again);
+
+        let reply = client.next().await;
+        assert_eq!(reply["id"], 2);
+        assert_eq!(reply["result"]["isError"], true);
+        let said = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(said.contains(CLOSED), "expected CLOSED, got: {said}");
+        assert!(
+            !said.contains("may or may not have taken effect"),
+            "must not emit MAY_HAVE_RUN for unregistered request: {said}"
+        );
+
+        // Subsequent request recovers cleanly on connection 3, with no extra
+        // reply for id 2 and no stale dispatch of id 2.
+        client
+            .send(json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }))
+            .await;
+        let mut recovered = FakeApp::accept(&mut accepted).await;
+        assert!(recovered.hello().await.resumed);
+        assert_eq!(recovered.next().await["id"], REPLAY_ID);
+        assert_eq!(recovered.next().await["id"], 3);
+        recovered
+            .send(json!({ "jsonrpc": "2.0", "id": REPLAY_ID, "result": {} }))
+            .await;
+        recovered
+            .send(json!({ "jsonrpc": "2.0", "id": 3, "result": { "tools": [] } }))
+            .await;
+        let ok = client.next().await;
+        assert_eq!(ok["id"], 3);
+        assert_eq!(ok["result"]["tools"], json!([]));
     }
 
     #[tokio::test]
