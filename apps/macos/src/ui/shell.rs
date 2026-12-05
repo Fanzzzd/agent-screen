@@ -266,9 +266,9 @@ pub struct Shell {
     /// faster sampling while a request waits for the mode (ADR 0025).
     mode_opening: bool,
     mode_opened: bool,
-    /// When the Armed Red Glow was confirmed visible on every user screen
-    /// for a grant the mode opened: Auto's lead counts from here.
-    armed_glow_since: Option<Instant>,
+    /// Tracks Auto's `LEAD_MS` warning from the moment the Armed Red Glow is
+    /// confirmed visible on every user screen.
+    auto_lead: glow::ArmedLead,
     mode_waiting: Option<crate::mac::activity::Waiting>,
     /// A next look for the mode is scheduled (`relook_mode`): one at a
     /// time, however often the queue is driven meanwhile.
@@ -1149,7 +1149,7 @@ impl Shell {
             quiet_check: false,
             mode_opening: false,
             mode_opened: false,
-            armed_glow_since: None,
+            auto_lead: glow::ArmedLead::default(),
             mode_waiting: None,
             mode_relook: false,
             mode_retry: Default::default(),
@@ -2270,9 +2270,8 @@ impl Shell {
             self.glow = state;
         }
         let shown = native::show_glow(state);
-        if !shown || state == Glow::Off {
-            self.armed_glow_since = None;
-        }
+        self.auto_lead
+            .sync(state, shown.covered, shown.fresh, Instant::now());
         // The bar names the agent during a Keyboard Borrow too; during a
         // grant `drive_queue` shows it.
         if facts.keyboard_borrow || input_bar::previewing() {
@@ -2280,7 +2279,7 @@ impl Shell {
         } else if !facts.grant_open {
             self.sync_bar(false, cx);
         }
-        shown
+        shown.covered
     }
 
     /// Preview the Red Glow in `glow`, or end the preview with Off. It ends
@@ -2824,18 +2823,11 @@ impl Shell {
             && self.core.read(cx).input_queue.queue.mode_grant()
                 == Some(agent_screen_model::autonomy::Mode::Auto)
         {
-            // The lead starts once the Armed glow is confirmed visible.
-            let since = if self.glow == Glow::Armed {
-                *self.armed_glow_since.get_or_insert_with(Instant::now)
-            } else {
-                self.armed_glow_since = None;
-                Instant::now()
-            };
             let lead = Duration::from_millis(agent_screen_model::user_activity::LEAD_MS);
-            if since.elapsed() < lead {
+            if let Some(left) = self.auto_lead.remaining(Instant::now(), lead) {
                 if !self.quiet_check {
                     self.quiet_check = true;
-                    let wait = lead.saturating_sub(since.elapsed()) + Duration::from_millis(10);
+                    let wait = left + Duration::from_millis(10);
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(wait).await;
                         let _ = this.update(cx, |shell, cx| {
@@ -2859,6 +2851,7 @@ impl Shell {
         let Some(((id, plan), display)) = loan else {
             return;
         };
+        self.auto_lead.loan_started();
         self.loan_running = true;
         self.sync_glow(cx);
         self.sync_bar(true, cx);
@@ -3134,7 +3127,7 @@ impl Shell {
                 shell.mode_retry.clear();
                 shell.real_saved = Some(saved);
                 shell.mode_opened = true;
-                shell.armed_glow_since = None;
+                shell.auto_lead.reset();
                 shell.drive_queue(cx);
                 shell.sync_card(cx);
             });
@@ -3341,7 +3334,7 @@ impl Shell {
             has_held_keys,
         );
         self.mode_opened = false;
-        self.armed_glow_since = None;
+        self.auto_lead.reset();
         self.sync_bar(false, cx);
         self.restoring = true;
         self.sync_glow(cx);
