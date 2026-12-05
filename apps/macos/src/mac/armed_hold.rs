@@ -504,8 +504,8 @@ unsafe extern "C-unwind" fn seen(
             && let Some(copy) = CGEvent::new_copy(Some(cg))
         {
             held.push((input, Held(copy)));
-            drop(guard);
             super::real_input::held_user_buttons(kind);
+            drop(guard);
             return std::ptr::null_mut();
         }
         return event.as_ptr();
@@ -551,21 +551,22 @@ unsafe extern "C-unwind" fn seen(
                 return event.as_ptr();
             };
             held.push((input, Held(copy)));
+            super::real_input::held_user_buttons(kind);
             let id = *id;
             drop(guard);
             if !was_holding {
                 limit_later(id);
             }
-            // The observer never sees a held event: note the buttons the
-            // user holds here, and in Auto their touch, which ends the
-            // grant. In YOLO the operation runs on for `HELD_GRACE_MS`.
+            // The observer never sees a held event: buttons were recorded under
+            // STATE above so `finish()` can never clear them before they are
+            // noted. In Auto the touch ends the grant; in YOLO the operation
+            // runs on for `HELD_GRACE_MS`.
             if mode == Mode::Yolo {
-                super::real_input::held_user_buttons(kind);
                 if !was_holding {
                     grace_later(id);
                 }
             } else {
-                super::real_input::held_user_event(kind);
+                super::real_input::note_user_touch(kind);
             }
             if verdict == ArmedVerdict::HoldAndEnd {
                 log::warn!("armed hold: full; the operation ends now");
@@ -574,5 +575,80 @@ unsafe extern "C-unwind" fn seen(
             }
             std::ptr::null_mut()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn held_button_accounting_under_state_lock_cannot_outlive_finish_clear() {
+        // Deterministic interleaving: thread A holds STATE while pushing a
+        // swallowed LeftMouseDown and recording `held_user_buttons`, then drops
+        // STATE. Thread B blocks on STATE for `finish()`'s drain/clear, replays
+        // the event, transitions to Idle (clearing held), and simulates the
+        // observer's subsequent physical LeftMouseUp. `user_button_down()` must
+        // end false (no stale held bit surviving past finish).
+        super::super::real_input::clear_held_user_buttons();
+        super::super::real_input::user_buttons(CGEventType::LeftMouseUp);
+
+        let before_lock = Arc::new(Barrier::new(2));
+        let in_lock = Arc::new(Barrier::new(2));
+        let b1 = before_lock.clone();
+        let b2 = in_lock.clone();
+
+        {
+            let mut s = state();
+            *s = State::Draining { held: Vec::new() };
+        }
+
+        let callback = std::thread::spawn(move || {
+            b1.wait();
+            let mut guard = state();
+            b2.wait();
+            if let State::Draining { held } = &mut *guard
+                && let Some(ev) = CGEvent::new(None)
+            {
+                CGEvent::set_type(Some(&ev), CGEventType::LeftMouseDown);
+                held.push((Kind::MouseDown, Held(ev)));
+                super::super::real_input::held_user_buttons(CGEventType::LeftMouseDown);
+            }
+            // Simulate callback yielding right after releasing STATE.
+            drop(guard);
+            std::thread::sleep(Duration::from_millis(20));
+        });
+
+        let finisher = std::thread::spawn(move || {
+            before_lock.wait();
+            in_lock.wait();
+            // Blocks on STATE until callback has pushed AND recorded held bit.
+            let taken = {
+                let mut guard = state();
+                let taken = match &mut *guard {
+                    State::Draining { held } => std::mem::take(held),
+                    _ => Vec::new(),
+                };
+                *guard = State::Idle;
+                super::super::real_input::clear_held_user_buttons();
+                taken
+            };
+            assert_eq!(taken.len(), 1);
+            for (kind, Held(ev)) in &taken {
+                if matches!(kind, Kind::MouseDown | Kind::MouseUp) {
+                    super::super::real_input::replayed_user_buttons(CGEvent::r#type(Some(ev)));
+                }
+            }
+            // User physically lifts the button after finish() completes.
+            super::super::real_input::user_buttons(CGEventType::LeftMouseUp);
+        });
+
+        callback.join().unwrap();
+        finisher.join().unwrap();
+        assert!(
+            !super::super::real_input::user_button_down(),
+            "held mouse-down must not survive finish() + physical mouse-up"
+        );
     }
 }

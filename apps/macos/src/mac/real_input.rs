@@ -227,10 +227,13 @@ pub fn debug_observer_timeout() {
 /// the presses it takes before this observer could see them.
 pub fn user_event(kind: CGEventType) {
     user_buttons(kind);
-    note_touch(kind);
+    note_user_touch(kind);
 }
 
-fn note_touch(kind: CGEventType) {
+/// Note that the user touched input while a grant is armed, ending the grant.
+/// Called outside `armed_hold`'s state lock after `held_user_buttons` already
+/// ran inside it.
+pub fn note_user_touch(kind: CGEventType) {
     if ARMED.load(Ordering::SeqCst) && !TOUCHED.swap(true, Ordering::SeqCst) {
         // Which input it was: a grant that ends "at the user's touch" says
         // what touched it.
@@ -259,18 +262,13 @@ fn button_change(kind: CGEventType) -> Option<(bool, u8)> {
     })
 }
 
-/// Note a button change the armed hold swallowed in YOLO: macOS has not
-/// seen it, so a loan still releases its own button.
+/// Note a button change the armed hold swallowed: macOS has not seen it, so
+/// a loan still releases its own button. Lock-free so callers invoke it inside
+/// `armed_hold`'s `STATE` critical section alongside `held.push`.
 pub fn held_user_buttons(kind: CGEventType) {
     if let Some((down, bit)) = button_change(kind) {
         update_buttons(|b| b.on_held(bit, down));
     }
-}
-
-/// `held_user_buttons`, and the touch that ends an Auto grant.
-pub fn held_user_event(kind: CGEventType) {
-    held_user_buttons(kind);
-    note_touch(kind);
 }
 
 /// The armed hold posted a held button change to macOS.
