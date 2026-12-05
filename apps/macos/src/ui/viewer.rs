@@ -14,7 +14,8 @@ use crate::model::{DisplayId, Fate};
 use crate::phone::stream::{PhoneFrame, PhoneStreams};
 use crate::phone::{DirectInput, window_input::ScrollPhase};
 use agent_screen_model::phone::{
-    PhoneId, PhoneKey, PhonePlatform, ScrollDirection, classify_gesture, map_viewer_point,
+    PhoneId, PhoneKey, PhonePlatform, PointerAction, ScrollDirection, ViewerPointer,
+    classify_gesture, map_viewer_point,
 };
 use gpui::{
     Animation, AnimationExt, App, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler,
@@ -149,8 +150,8 @@ pub struct Viewer {
     /// Connected phone open in the Viewer (mutually exclusive with `display`).
     pub phone: Option<PhoneId>,
     phone_focus: FocusHandle,
-    phone_press: Option<(Instant, (f32, f32))>,
-    phone_dragging: bool,
+    phone_press: Option<(PhoneId, Instant, (f32, f32))>,
+    phone_pointer: ViewerPointer<PhoneId>,
     phone_last_scroll: Option<Instant>,
     phone_rect: PhoneRect,
     /// Why the phone didn't take the user's last input, shown in place of
@@ -236,7 +237,7 @@ impl Viewer {
             phone: None,
             phone_focus: cx.focus_handle(),
             phone_press: None,
-            phone_dragging: false,
+            phone_pointer: ViewerPointer::default(),
             phone_last_scroll: None,
             phone_notice: None,
             phone_notices: 0,
@@ -343,6 +344,30 @@ impl Viewer {
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::theme(window);
+        if let Some(held) = self.phone_pointer.target().cloned() {
+            let live = self.phone.as_ref() == Some(&held)
+                && self
+                    .core
+                    .read(cx)
+                    .phones
+                    .get(&held)
+                    .is_some_and(|p| p.info.available);
+            if !live {
+                self.release_phone_touch(cx);
+            }
+        }
+        if let Some((pressed_id, _, _)) = &self.phone_press {
+            let live = self.phone.as_ref() == Some(pressed_id)
+                && self
+                    .core
+                    .read(cx)
+                    .phones
+                    .get(pressed_id)
+                    .is_some_and(|p| p.info.available);
+            if !live {
+                self.phone_press = None;
+            }
+        }
         if let Some(phone_id) = self.phone.clone() {
             return self.render_phone(&phone_id, &theme, window, cx);
         }
@@ -1737,7 +1762,6 @@ impl Viewer {
         .inset_0();
 
         let pid_down = phone.info.id.clone();
-        let pid_move = phone.info.id.clone();
         let pid_up = phone.info.id.clone();
         let pid_scroll = phone.info.id.clone();
         let pid_key = phone.info.id.clone();
@@ -1767,6 +1791,7 @@ impl Viewer {
                     window.focus(&viewer.phone_focus, cx);
                     let pos = (f32::from(ev.position.x), f32::from(ev.position.y));
                     if is_direct {
+                        viewer.phone_press = None;
                         if let Some((rx, ry, rw, rh)) = viewer.phone_rect.get()
                             && let Some((px_x, px_y)) = map_viewer_point(
                                 (pos.0 as f64, pos.1 as f64),
@@ -1774,123 +1799,54 @@ impl Viewer {
                                 screen_size,
                             )
                         {
-                            viewer.phone_dragging = true;
-                            let pid = pid_down.clone();
                             let click_count = (ev.click_count as i64).max(1);
-                            tell(&viewer.shell, cx, move |shell, cx| {
-                                shell.phone_direct_input(
-                                    pid,
-                                    DirectInput::PointerDown {
-                                        x: px_x,
-                                        y: px_y,
-                                        click_count,
-                                    },
-                                    cx,
-                                );
-                            });
+                            for action in viewer.phone_pointer.down(
+                                pid_down.clone(),
+                                (px_x, px_y),
+                                click_count,
+                            ) {
+                                send_pointer_action(&viewer.shell, action, cx);
+                            }
                         }
                     } else {
-                        viewer.phone_press = Some((Instant::now(), pos));
+                        if let Some(action) = viewer.phone_pointer.cancel() {
+                            send_pointer_action(&viewer.shell, action, cx);
+                        }
+                        viewer.phone_press = Some((pid_down.clone(), Instant::now(), pos));
                     }
                 }),
             )
             .on_mouse_move(cx.listener(move |viewer, ev: &MouseMoveEvent, _, cx| {
-                if !available || !is_direct || !viewer.phone_dragging {
+                if !available {
                     return;
                 }
-                if !ev.dragging() {
-                    viewer.phone_dragging = false;
+                if viewer.phone_press.is_some() && !ev.dragging() {
+                    viewer.phone_press = None;
+                }
+                if viewer.phone_pointer.target().is_none() {
                     return;
                 }
-                if let Some((rx, ry, rw, rh)) = viewer.phone_rect.get() {
-                    let pos = (
-                        f32::from(ev.position.x).clamp(rx, rx + rw),
-                        f32::from(ev.position.y).clamp(ry, ry + rh),
-                    );
-                    if let Some((px_x, px_y)) = map_viewer_point(
-                        (pos.0 as f64, pos.1 as f64),
-                        [rx as f64, ry as f64, rw as f64, rh as f64],
-                        screen_size,
-                    ) {
-                        let pid = pid_move.clone();
-                        tell(&viewer.shell, cx, move |shell, cx| {
-                            shell.phone_direct_input(
-                                pid,
-                                DirectInput::PointerDrag { x: px_x, y: px_y },
-                                cx,
-                            );
-                        });
-                    }
+                let point = viewer.phone_rect.get().and_then(|r| {
+                    let (rect, clamped) = clamp_to_rect(ev.position, r);
+                    map_viewer_point(clamped, rect, screen_size)
+                });
+                if let Some(action) = viewer.phone_pointer.move_to(ev.dragging(), point) {
+                    send_pointer_action(&viewer.shell, action, cx);
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
+                cx.listener({
+                    let pid_up = pid_up.clone();
+                    move |viewer, ev: &MouseUpEvent, _, cx| {
+                        viewer.phone_release(&pid_up, screen_size, ev, cx);
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
                 cx.listener(move |viewer, ev: &MouseUpEvent, _, cx| {
-                    if !available {
-                        return;
-                    }
-                    if is_direct {
-                        if !viewer.phone_dragging {
-                            return;
-                        }
-                        viewer.phone_dragging = false;
-                        if let Some((rx, ry, rw, rh)) = viewer.phone_rect.get() {
-                            let pos = (
-                                f32::from(ev.position.x).clamp(rx, rx + rw),
-                                f32::from(ev.position.y).clamp(ry, ry + rh),
-                            );
-                            if let Some((px_x, px_y)) = map_viewer_point(
-                                (pos.0 as f64, pos.1 as f64),
-                                [rx as f64, ry as f64, rw as f64, rh as f64],
-                                screen_size,
-                            ) {
-                                let pid = pid_up.clone();
-                                let click_count = (ev.click_count as i64).max(1);
-                                tell(&viewer.shell, cx, move |shell, cx| {
-                                    shell.phone_direct_input(
-                                        pid,
-                                        DirectInput::PointerUp {
-                                            x: px_x,
-                                            y: px_y,
-                                            click_count,
-                                        },
-                                        cx,
-                                    );
-                                });
-                            }
-                        }
-                        return;
-                    }
-                    let Some((started, start_win)) = viewer.phone_press.take() else {
-                        return;
-                    };
-                    let Some((rx, ry, rw, rh)) = viewer.phone_rect.get() else {
-                        return;
-                    };
-                    let end_win = (f32::from(ev.position.x), f32::from(ev.position.y));
-                    let rect = [rx as f64, ry as f64, rw as f64, rh as f64];
-                    let Some(start_px) = map_viewer_point(
-                        (start_win.0 as f64, start_win.1 as f64),
-                        rect,
-                        screen_size,
-                    ) else {
-                        return;
-                    };
-                    let end_px = map_viewer_point(
-                        (
-                            (end_win.0).clamp(rx, rx + rw) as f64,
-                            (end_win.1).clamp(ry, ry + rh) as f64,
-                        ),
-                        rect,
-                        screen_size,
-                    )
-                    .unwrap_or(start_px);
-                    let held_ms = started.elapsed().as_millis() as u64;
-                    let gesture = classify_gesture(start_px, end_px, held_ms, screen_size);
-                    let pid = pid_up.clone();
-                    tell(&viewer.shell, cx, move |shell, cx| {
-                        shell.phone_gesture(pid, gesture, cx);
-                    });
+                    viewer.phone_release(&pid_up, screen_size, ev, cx);
                 }),
             )
             .on_scroll_wheel(cx.listener(move |viewer, ev: &ScrollWheelEvent, _, cx| {
@@ -1913,15 +1869,9 @@ impl Viewer {
                     let (px_x, px_y) = viewer
                         .phone_rect
                         .get()
-                        .and_then(|(rx, ry, rw, rh)| {
-                            map_viewer_point(
-                                (
-                                    f32::from(ev.position.x).clamp(rx, rx + rw) as f64,
-                                    f32::from(ev.position.y).clamp(ry, ry + rh) as f64,
-                                ),
-                                [rx as f64, ry as f64, rw as f64, rh as f64],
-                                screen_size,
-                            )
+                        .and_then(|r| {
+                            let (rect, clamped) = clamp_to_rect(ev.position, r);
+                            map_viewer_point(clamped, rect, screen_size)
                         })
                         .unwrap_or((screen_size.0 as f64 * 0.5, screen_size.1 as f64 * 0.5));
                     let pid = pid_scroll.clone();
@@ -2740,6 +2690,162 @@ fn oriented_phone_sizes(
     }
 }
 
+/// Send one pointer step to the phone it names.
+fn send_pointer_action(shell: &WeakEntity<Shell>, action: PointerAction<PhoneId>, cx: &mut App) {
+    let (id, input) = match action {
+        PointerAction::Down {
+            target,
+            point,
+            click_count,
+        } => (
+            target,
+            DirectInput::PointerDown {
+                x: point.0,
+                y: point.1,
+                click_count,
+            },
+        ),
+        PointerAction::Drag { target, point } => (
+            target,
+            DirectInput::PointerDrag {
+                x: point.0,
+                y: point.1,
+            },
+        ),
+        PointerAction::Up {
+            target,
+            point,
+            click_count,
+        } => (
+            target,
+            DirectInput::PointerUp {
+                x: point.0,
+                y: point.1,
+                click_count,
+            },
+        ),
+    };
+    tell(shell, cx, move |shell, cx| {
+        shell.phone_direct_input(id, input, cx);
+    });
+}
+
+/// Promote `rect` to `f64` before clamping `p`, so a right/bottom edge release
+/// never rounds outward past `rx + rw` or `ry + rh` in `f64` and fails
+/// `map_viewer_point`.
+fn clamp_to_rect(
+    p: gpui::Point<Pixels>,
+    (rx, ry, rw, rh): (f32, f32, f32, f32),
+) -> ([f64; 4], (f64, f64)) {
+    let (rx, ry, rw, rh) = (rx as f64, ry as f64, rw as f64, rh as f64);
+    (
+        [rx, ry, rw, rh],
+        (
+            (f32::from(p.x) as f64).clamp(rx, rx + rw),
+            (f32::from(p.y) as f64).clamp(ry, ry + rh),
+        ),
+    )
+}
+
+impl Viewer {
+    /// Take a pending direct-touch lift and drop any half-made gesture, so the
+    /// shell can enqueue the `PointerUp` synchronously before stopping streams.
+    pub fn take_phone_touch_lift(&mut self) -> Option<(PhoneId, DirectInput)> {
+        self.phone_press = None;
+        self.phone_pointer.cancel().map(|action| match action {
+            PointerAction::Up {
+                target,
+                point,
+                click_count,
+            } => (
+                target,
+                DirectInput::PointerUp {
+                    x: point.0,
+                    y: point.1,
+                    click_count,
+                },
+            ),
+            PointerAction::Down {
+                target,
+                point,
+                click_count,
+            } => (
+                target,
+                DirectInput::PointerUp {
+                    x: point.0,
+                    y: point.1,
+                    click_count,
+                },
+            ),
+            PointerAction::Drag { target, point } => (
+                target,
+                DirectInput::PointerUp {
+                    x: point.0,
+                    y: point.1,
+                    click_count: 1,
+                },
+            ),
+        })
+    }
+
+    /// Lift a touch held on a phone and drop a half-made gesture, because the
+    /// Viewer is leaving that phone (switch, close, no longer available).
+    pub fn release_phone_touch(&mut self, cx: &mut App) {
+        self.phone_press = None;
+        if let Some(action) = self.phone_pointer.cancel() {
+            send_pointer_action(&self.shell, action, cx);
+        }
+    }
+
+    /// The left button came up over the picture or outside it. Dispatches by
+    /// the active press state rather than the current render's `is_direct`, so
+    /// scrcpy starting or stopping mid-gesture never strands a press.
+    fn phone_release(
+        &mut self,
+        pid: &PhoneId,
+        screen_size: (u32, u32),
+        ev: &MouseUpEvent,
+        cx: &mut App,
+    ) {
+        let click_count = (ev.click_count as i64).max(1);
+        let Some((rx, ry, rw, rh)) = self.phone_rect.get() else {
+            // No picture to map onto: still lift a held touch where it was.
+            if let Some(action) = self.phone_pointer.up(None, click_count) {
+                send_pointer_action(&self.shell, action, cx);
+            }
+            self.phone_press = None;
+            return;
+        };
+        let (rect, clamped) = clamp_to_rect(ev.position, (rx, ry, rw, rh));
+        if self.phone_pointer.target().is_some() {
+            let point = map_viewer_point(clamped, rect, screen_size);
+            if let Some(action) = self.phone_pointer.up(point, click_count) {
+                send_pointer_action(&self.shell, action, cx);
+            }
+            self.phone_press = None;
+            return;
+        }
+        let Some((press_pid, started, start_win)) = self.phone_press.take() else {
+            return;
+        };
+        if &press_pid != pid {
+            return;
+        }
+        let Some(start_px) =
+            map_viewer_point((start_win.0 as f64, start_win.1 as f64), rect, screen_size)
+        else {
+            return;
+        };
+        let end_px = map_viewer_point(clamped, rect, screen_size).unwrap_or(start_px);
+        let held_ms = started.elapsed().as_millis() as u64;
+        let gesture = classify_gesture(start_px, end_px, held_ms, screen_size);
+        let pid = pid.clone();
+        tell(&self.shell, cx, move |shell, cx| {
+            shell.phone_gesture(pid, gesture, cx);
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2833,5 +2939,29 @@ mod tests {
         assert_eq!(fit.size.height, px(100.));
         assert_eq!(fit.size.width, px(160.));
         assert_eq!(fit.origin.x, px(20.));
+    }
+
+    #[test]
+    fn right_and_bottom_edge_clamp_never_rounds_out_of_phone_rect() {
+        // Choose f32 values where `(rx + rw) as f64 > (rx as f64) + (rw as f64)`.
+        let rx: f32 = 10.1;
+        let rw: f32 = 300.2;
+        let ry: f32 = 10.1;
+        let rh: f32 = 300.2;
+        assert!((rx + rw) as f64 > (rx as f64) + (rw as f64));
+        // The old f32 clamp failed `map_viewer_point` on the right/bottom edge.
+        assert_eq!(
+            map_viewer_point(
+                ((rx + rw) as f64, (ry + rh) as f64),
+                [rx as f64, ry as f64, rw as f64, rh as f64],
+                (1080, 2400)
+            ),
+            None
+        );
+        let (rect, clamped) = clamp_to_rect(point(px(999.0), px(999.0)), (rx, ry, rw, rh));
+        assert_eq!(
+            map_viewer_point(clamped, rect, (1080, 2400)),
+            Some((1079.0, 2399.0))
+        );
     }
 }

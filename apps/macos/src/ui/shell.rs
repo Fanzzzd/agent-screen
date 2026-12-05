@@ -4409,6 +4409,13 @@ impl Shell {
             }
         });
         let forwarder = self.core.update(cx, |core, _| core.forwarder(id));
+        let lift = viewer
+            .update(cx, |viewer, _, _| viewer.take_phone_touch_lift())
+            .ok()
+            .flatten();
+        if let Some((phone_id, input)) = lift {
+            self.phone_direct_input(phone_id, input, cx);
+        }
         if self.viewer_phone.take().is_some() {
             self.stop_phone_subscriber("viewer", cx);
         }
@@ -4693,6 +4700,19 @@ impl Shell {
                 self.viewer_left(old_display, By::User, true, cx);
             }
         }
+        let lift = viewer
+            .update(cx, |viewer, _, _| {
+                if viewer.phone.as_ref() != Some(&id) {
+                    viewer.take_phone_touch_lift()
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten();
+        if let Some((phone_id, input)) = lift {
+            self.phone_direct_input(phone_id, input, cx);
+        }
         self.stop_phone_subscriber("viewer", cx);
         viewer_input::show(None);
         self.viewer_phone = Some(id.clone());
@@ -4909,13 +4929,25 @@ impl Shell {
         input: phone::DirectInput,
         cx: &mut Context<Self>,
     ) {
+        let is_up = matches!(input, phone::DirectInput::PointerUp { .. });
         let Some(info) = self.core.update(cx, |core, cx| {
-            core.take_over_phone(&id, cx);
-            core.phones.get(&id).map(|p| p.info.clone())
+            let info = core.phones.get(&id).map(|p| p.info.clone());
+            if info.as_ref().is_some_and(|i| i.available) {
+                core.take_over_phone(&id, cx);
+            }
+            info
         }) else {
             return;
         };
         if !info.available {
+            if is_up {
+                // Best-effort lift when the phone just went unavailable, without
+                // starting a new Takeover or flashing an error notice.
+                phone::enqueue_viewer_job(&id, move || {
+                    let _ = phone::dispatch_direct(&info, input);
+                });
+                return;
+            }
             // Once per press, not for each move of a drag.
             if matches!(input, phone::DirectInput::PointerDown { .. }) {
                 self.phone_unavailable(&info, cx);
@@ -5200,11 +5232,19 @@ impl Shell {
                 .update(cx, |s, cx| s.want(id, "viewer", 0, (0, 0), cx));
         }
         if self.viewer_phone.take().is_some() {
+            let lift = viewer
+                .update(cx, |viewer, _, cx| {
+                    let lift = viewer.take_phone_touch_lift();
+                    viewer.phone = None;
+                    cx.notify();
+                    lift
+                })
+                .ok()
+                .flatten();
+            if let Some((phone_id, input)) = lift {
+                self.phone_direct_input(phone_id, input, cx);
+            }
             self.stop_phone_subscriber("viewer", cx);
-            let _ = viewer.update(cx, |viewer, _, cx| {
-                viewer.phone = None;
-                cx.notify();
-            });
         }
         self.viewer_generation += 1;
         let generation = self.viewer_generation;
