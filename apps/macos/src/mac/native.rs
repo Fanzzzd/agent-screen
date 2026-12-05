@@ -1034,14 +1034,26 @@ fn same_frame(a: NSRect, b: NSRect) -> bool {
         && a.size.height == b.size.height
 }
 
+/// Result of syncing the Red Glow windows on the user's screens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlowShown {
+    /// Whether every user screen currently has a visible glow window.
+    pub covered: bool,
+    /// Whether the glow windows were rebuilt or any window newly appeared.
+    pub fresh: bool,
+}
+
 /// Show the Red Glow in `state` on every user screen at once, or none for
 /// Off, at once. Clicks pass through; it never shows on an Agent Display,
 /// a Spare or the closet. The windows are kept and reused, and built anew
-/// when the screens change. Returns whether every user screen has a
-/// visible glow window, as real input may run only while it does.
-pub fn show_glow(state: Glow) -> bool {
+/// when the screens change. Reports whether every user screen has a visible
+/// glow window, and whether any glow window was rebuilt or newly appeared.
+pub fn show_glow(state: Glow) -> GlowShown {
     let Some(mtm) = MainThreadMarker::new() else {
-        return false;
+        return GlowShown {
+            covered: false,
+            fresh: false,
+        };
     };
     GLOW.with(|g| {
         let mut g = g.borrow_mut();
@@ -1053,7 +1065,10 @@ pub fn show_glow(state: Glow) -> bool {
                 screen.rims.removeAllAnimations();
             }
             g.shown = None;
-            return false;
+            return GlowShown {
+                covered: false,
+                fresh: false,
+            };
         };
         let now = glow_screens();
         let built = g.screens.len() == now.len()
@@ -1061,7 +1076,8 @@ pub fn show_glow(state: Glow) -> bool {
                 .iter()
                 .zip(&now)
                 .all(|(s, &(id, frame))| s.display == id && same_frame(s.frame, frame));
-        if g.stale || !built {
+        let mut fresh = g.stale || !built;
+        if fresh {
             for screen in g.screens.drain(..) {
                 screen.window.orderOut(None);
             }
@@ -1079,6 +1095,9 @@ pub fn show_glow(state: Glow) -> bool {
         let changed = g.shown != Some(state);
         for screen in &g.screens {
             let appearing = !screen.window.isVisible();
+            if appearing {
+                fresh = true;
+            }
             if appearing || changed {
                 set_look(screen, state, look, appearing, calm);
             }
@@ -1091,7 +1110,16 @@ pub fn show_glow(state: Glow) -> bool {
             }
         }
         g.shown = Some(state);
-        !g.screens.is_empty() && g.screens.iter().all(|s| s.window.isVisible())
+        let expected: Vec<u32> = now.iter().map(|(id, _)| *id).collect();
+        let shown: Vec<(u32, bool)> = g
+            .screens
+            .iter()
+            .map(|s| (s.display, s.window.isVisible()))
+            .collect();
+        GlowShown {
+            covered: glow::covers_all(&expected, &shown),
+            fresh,
+        }
     })
 }
 
