@@ -9672,7 +9672,7 @@ async fn settle(
     id: DisplayId,
     cx: &mut AsyncApp,
 ) -> Result<windows::Window, ControlError> {
-    settle_following(core, target, id, Follow::App, None, cx).await
+    settle_following(core, target, id, Follow::App, None, Origin::Launched, cx).await
 }
 
 /// `settle` for this window only, adopted after the action that started
@@ -9686,7 +9686,8 @@ async fn settle_exact(
     acted: Instant,
     cx: &mut AsyncApp,
 ) -> Result<windows::Window, ControlError> {
-    settle_following(core, target, id, Follow::Exact, Some(acted), cx).await
+    let origin = core.read_with(cx, |c, _| c.displays.adopted_origin(id, target.pid));
+    settle_following(core, target, id, Follow::Exact, Some(acted), origin, cx).await
 }
 
 async fn settle_following(
@@ -9695,6 +9696,7 @@ async fn settle_following(
     id: DisplayId,
     follow: Follow,
     action: Option<Instant>,
+    origin: Origin,
     cx: &mut AsyncApp,
 ) -> Result<windows::Window, ControlError> {
     if !takes_windows(core, id, cx) {
@@ -9709,7 +9711,7 @@ async fn settle_following(
     if !current(action) {
         return Err(superseded(target.window_id));
     }
-    claim(core, id, target, Origin::Launched, cx);
+    claim(core, id, target, origin, cx);
     // AeroSpace may take a placed window back to its own layout a moment
     // later; then look again a while after, and `guard_placed` keeps
     // looking for 3 s past the answer. Even one that ignores Agent Displays
@@ -9739,7 +9741,7 @@ async fn settle_following(
                     other.window_id
                 );
                 target = other;
-                claim(core, id, target, Origin::Launched, cx);
+                claim(core, id, target, origin, cx);
             }
             Next::Stop => {
                 return Err(ControlError::failed(format!(

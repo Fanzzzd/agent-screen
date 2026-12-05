@@ -893,6 +893,24 @@ impl<H> Displays<H> {
         }
     }
 
+    /// The origin for a window of app `pid` that the agent's action opened
+    /// and Agent Screen adopts onto `id`. A further window of an app the
+    /// user handed over belongs to the user too, so it goes back instead of
+    /// closing; an app the agent launched keeps `Launched`.
+    pub fn adopted_origin(&self, id: DisplayId, pid: i32) -> Origin {
+        let Some(d) = self.get(id) else {
+            return Origin::Launched;
+        };
+        let of_app = || d.records.values().filter(|r| r.target.pid == pid);
+        if of_app().any(|r| r.origin == Origin::HandedOver)
+            && of_app().all(|r| r.origin != Origin::Launched)
+        {
+            Origin::HandedOver
+        } else {
+            Origin::Launched
+        }
+    }
+
     /// A regather saw `window`, recorded on `id`, leave on its own (`left`)
     /// or come home again.
     pub fn mark_left_on(&mut self, id: DisplayId, window: WindowId, left: bool) {
@@ -2280,6 +2298,27 @@ mod tests {
         assert!(!d.transit.holds(70));
         assert!(!d.get(9).unwrap().records.contains_key(&70));
         assert!(d.transit.closes());
+    }
+
+    #[test]
+    fn adopted_windows_follow_the_origin_of_their_app_on_that_display() {
+        let at = |pid, window_id| WindowTarget { pid, window_id };
+        let mut d = displays();
+        d.add(9, "Agent Screen 2".into(), DEFAULT_SIZE, None, ());
+        d.add(8, "Agent Screen 3".into(), DEFAULT_SIZE, None, ());
+        d.claim_on(9, at(1, 10), Origin::HandedOver, None);
+        d.claim_on(9, at(2, 20), Origin::Launched, None);
+        d.claim_on(9, at(3, 30), Origin::HandedOver, None);
+        d.claim_on(9, at(3, 31), Origin::Launched, None);
+        d.claim_on(8, at(5, 50), Origin::HandedOver, None);
+        assert_eq!(d.adopted_origin(9, 1), Origin::HandedOver);
+        assert_eq!(d.adopted_origin(9, 2), Origin::Launched);
+        assert_eq!(d.adopted_origin(9, 3), Origin::Launched);
+        assert_eq!(d.adopted_origin(9, 4), Origin::Launched);
+        assert_eq!(d.adopted_origin(9, 5), Origin::Launched);
+        assert_eq!(d.adopted_origin(8, 5), Origin::HandedOver);
+        d.remove(9);
+        d.remove(8);
     }
 
     /// ADR 0031: Take Back from the Transit Display leaves it, and a
