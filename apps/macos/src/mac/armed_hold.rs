@@ -488,7 +488,7 @@ unsafe extern "C-unwind" fn seen(
         return event.as_ptr();
     }
     let cg = unsafe { event.as_ref() };
-    if handle_seen_with(kind, cg, || {}) {
+    if handle_seen_with(kind, cg, super::real_input::held_user_buttons) {
         std::ptr::null_mut()
     } else {
         event.as_ptr()
@@ -496,10 +496,14 @@ unsafe extern "C-unwind" fn seen(
 }
 
 /// Process one tap event; returns `true` when swallowed, `false` to pass on.
-/// `after_unlock` runs immediately after releasing `STATE` on the hold paths
-/// so tests can deterministically interleave `finish_with` at the exact
-/// unlock boundary.
-fn handle_seen_with(kind: CGEventType, cg: &CGEvent, after_unlock: impl FnOnce()) -> bool {
+/// `account_held` records a swallowed button change (in production
+/// `real_input::held_user_buttons`) and MUST run while `STATE` is still locked
+/// alongside `held.push`.
+fn handle_seen_with(
+    kind: CGEventType,
+    cg: &CGEvent,
+    mut account_held: impl FnMut(CGEventType),
+) -> bool {
     let mark = CGEvent::integer_value_field(Some(cg), CGEventField::EventSourceUserData);
     let ours = mark == super::real_input::TAG || mark == KEY_HOLD_TAG || mark == TAG;
     let chord = kind == CGEventType::KeyDown
@@ -527,9 +531,8 @@ fn handle_seen_with(kind: CGEventType, cg: &CGEvent, after_unlock: impl FnOnce()
             && let Some(copy) = CGEvent::new_copy(Some(cg))
         {
             held.push((input, Held(copy)));
-            super::real_input::held_user_buttons(kind);
+            account_held(kind);
             drop(guard);
-            after_unlock();
             return true;
         }
         return false;
@@ -575,10 +578,9 @@ fn handle_seen_with(kind: CGEventType, cg: &CGEvent, after_unlock: impl FnOnce()
                 return false;
             };
             held.push((input, Held(copy)));
-            super::real_input::held_user_buttons(kind);
+            account_held(kind);
             let id = *id;
             drop(guard);
-            after_unlock();
             if !was_holding {
                 limit_later(id);
             }
@@ -606,7 +608,7 @@ fn handle_seen_with(kind: CGEventType, cg: &CGEvent, after_unlock: impl FnOnce()
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Barrier};
+    use std::sync::TryLockError;
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -629,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn armed_held_button_accounting_runs_before_state_unlock() {
+    fn armed_held_button_accounting_runs_under_state_lock() {
         let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_test_state();
 
@@ -642,31 +644,24 @@ mod tests {
             held: Vec::new(),
         };
 
-        let unlocked = Arc::new(Barrier::new(2));
-        let finished = Arc::new(Barrier::new(2));
-        let u_cb = unlocked.clone();
-        let f_cb = finished.clone();
-
-        let callback = std::thread::spawn(move || {
-            let ev = synthetic_event(CGEventType::LeftMouseDown);
-            let swallowed = handle_seen_with(CGEventType::LeftMouseDown, &ev, || {
-                assert!(
-                    super::super::real_input::user_button_down(),
-                    "held button must already be accounted before releasing STATE"
-                );
-                u_cb.wait();
-                f_cb.wait();
-            });
-            assert!(swallowed);
+        let ev = synthetic_event(CGEventType::LeftMouseDown);
+        let mut called_under_lock = false;
+        let swallowed = handle_seen_with(CGEventType::LeftMouseDown, &ev, |k| {
+            // `STATE` is non-reentrant: `WouldBlock` proves `account_held`
+            // ran strictly inside the `STATE` critical section.
+            called_under_lock = matches!(STATE.try_lock(), Err(TryLockError::WouldBlock));
+            super::super::real_input::held_user_buttons(k);
         });
+        assert!(swallowed);
+        assert!(
+            called_under_lock,
+            "held_user_buttons must run while STATE is still locked in State::Armed"
+        );
+        assert!(super::super::real_input::user_button_down());
 
-        unlocked.wait();
         let mut replayed = Vec::new();
         finish_with(None, true, |ev| replayed.push(CGEvent::r#type(Some(ev))));
         super::super::real_input::user_buttons(CGEventType::LeftMouseUp);
-        finished.wait();
-
-        callback.join().unwrap();
         assert_eq!(replayed, vec![CGEventType::LeftMouseDown]);
         assert!(
             !super::super::real_input::user_button_down(),
@@ -675,7 +670,7 @@ mod tests {
     }
 
     #[test]
-    fn draining_held_button_accounting_runs_before_state_unlock() {
+    fn draining_held_button_accounting_runs_under_state_lock() {
         let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_test_state();
 
@@ -693,44 +688,30 @@ mod tests {
             held: vec![(Kind::KeyDown, Held(synthetic_event(CGEventType::KeyDown)))],
         };
 
-        let draining = Arc::new(Barrier::new(2));
-        let unlocked = Arc::new(Barrier::new(2));
-        let finished = Arc::new(Barrier::new(2));
-        let d_cb = draining.clone();
-        let u_cb = unlocked.clone();
-        let f_cb = finished.clone();
-
-        let callback = std::thread::spawn(move || {
-            d_cb.wait();
-            let ev = synthetic_event(CGEventType::LeftMouseDown);
-            let swallowed = handle_seen_with(CGEventType::LeftMouseDown, &ev, || {
-                assert!(
-                    super::super::real_input::user_button_down(),
-                    "held button must already be accounted before releasing STATE in Draining"
-                );
-                u_cb.wait();
-                f_cb.wait();
-            });
-            assert!(swallowed);
-        });
-
         let mut replayed = Vec::new();
         let mut triggered = false;
+        let mut swallowed = false;
+        let mut called_under_lock = false;
         finish_with(None, true, |ev| {
             let kind = CGEvent::r#type(Some(ev));
             replayed.push(kind);
             if !triggered && kind == CGEventType::KeyDown {
                 triggered = true;
-                // STATE is now State::Draining; queue a user LeftMouseDown into it
-                // and wait until the callback drops STATE before continuing drain.
-                draining.wait();
-                unlocked.wait();
+                // STATE is now State::Draining; queue a user LeftMouseDown into it.
+                let mouse_ev = synthetic_event(CGEventType::LeftMouseDown);
+                swallowed = handle_seen_with(CGEventType::LeftMouseDown, &mouse_ev, |k| {
+                    called_under_lock = matches!(STATE.try_lock(), Err(TryLockError::WouldBlock));
+                    super::super::real_input::held_user_buttons(k);
+                });
             }
         });
         super::super::real_input::user_buttons(CGEventType::LeftMouseUp);
-        finished.wait();
 
-        callback.join().unwrap();
+        assert!(swallowed);
+        assert!(
+            called_under_lock,
+            "held_user_buttons must run while STATE is still locked in State::Draining"
+        );
         assert_eq!(
             replayed,
             vec![CGEventType::KeyDown, CGEventType::LeftMouseDown]
