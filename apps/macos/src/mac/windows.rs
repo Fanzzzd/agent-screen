@@ -323,30 +323,37 @@ pub fn put_away(mut keep: impl FnMut(&Window) -> bool) -> Vec<(Window, PutAway)>
         .collect::<Vec<_>>();
     away_by_app(
         candidates,
-        |pid| (ax::windows_minimized(pid), super::app::is_hidden(pid)),
+        |pid, wanted| {
+            (
+                ax::windows_minimized_for(pid, wanted),
+                super::app::is_hidden(pid),
+            )
+        },
         |w| cg::spaces(w.target.window_id),
     )
 }
 
 /// Each window's `PutAway`, reading its app's Accessibility windows and
-/// hidden state once per pid, not once per window.
+/// hidden state once per pid, only for the candidate window ids requested.
 fn away_by_app(
     candidates: Vec<Window>,
-    mut read_app: impl FnMut(i32) -> (Vec<(u32, bool)>, bool),
+    mut read_app: impl FnMut(i32, &HashSet<u32>) -> (HashMap<u32, bool>, bool),
     mut spaces: impl FnMut(&Window) -> (i32, i32),
 ) -> Vec<(Window, PutAway)> {
+    let mut wanted_by_pid: HashMap<i32, HashSet<u32>> = HashMap::new();
+    for w in &candidates {
+        wanted_by_pid
+            .entry(w.target.pid)
+            .or_default()
+            .insert(w.target.window_id);
+    }
     let mut apps: HashMap<i32, (HashMap<u32, bool>, bool)> = HashMap::new();
     candidates
         .into_iter()
         .map(|w| {
             let (listed, hidden) = apps.entry(w.target.pid).or_insert_with(|| {
-                let (windows, hidden) = read_app(w.target.pid);
-                let mut by_id = HashMap::new();
-                for (id, minimized) in windows {
-                    // The first window with an id wins, as a scan would.
-                    by_id.entry(id).or_insert(minimized);
-                }
-                (by_id, hidden)
+                let wanted = &wanted_by_pid[&w.target.pid];
+                read_app(w.target.pid, wanted)
             });
             let minimized = listed.get(&w.target.window_id).copied();
             let hidden = *hidden;
@@ -1400,19 +1407,41 @@ mod tests {
     fn an_app_is_read_once_for_all_its_windows() {
         let mut reads = Vec::new();
         let away = away_by_app(
-            vec![window(1, 10), window(1, 11), window(1, 12), window(2, 20)],
-            |pid| {
-                reads.push(pid);
-                (vec![(10, true), (11, false), (10, false)], pid == 2)
+            vec![
+                window(1, 10),
+                window(1, 11),
+                window(1, 12),
+                window(2, 20),
+                window(2, 21),
+            ],
+            |pid, wanted| {
+                let mut ids: Vec<u32> = wanted.iter().copied().collect();
+                ids.sort_unstable();
+                reads.push((pid, ids));
+                let mut map = HashMap::new();
+                if pid == 1 {
+                    map.insert(10, true);
+                    map.insert(11, false);
+                } else {
+                    map.insert(20, false);
+                }
+                (map, pid == 2)
             },
-            |_| (1, 1),
+            |w| {
+                if w.target.window_id == 12 {
+                    (1, 0)
+                } else {
+                    (1, 1)
+                }
+            },
         );
-        assert_eq!(reads, vec![1, 2]);
+        assert_eq!(reads, vec![(1, vec![10, 11, 12]), (2, vec![20, 21])]);
         let whys: Vec<_> = away.into_iter().map(|(_, why)| why).collect();
-        assert_eq!(whys[0], PutAway::of(true, true, false, 1));
-        assert_eq!(whys[1], PutAway::of(true, false, false, 1));
-        assert_eq!(whys[2], PutAway::of(false, false, false, 1));
-        assert_eq!(whys[3], PutAway::of(false, false, true, 1));
+        assert_eq!(whys[0], PutAway::Minimized);
+        assert_eq!(whys[1], PutAway::OtherSpace);
+        assert_eq!(whys[2], PutAway::Closed);
+        assert_eq!(whys[3], PutAway::Hidden);
+        assert_eq!(whys[4], PutAway::OtherSpace);
     }
 
     /// Runs `f` on a thread; whether it finished within 300 ms.
