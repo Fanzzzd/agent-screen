@@ -1091,7 +1091,13 @@ pub fn show_glow(state: Glow) -> bool {
             }
         }
         g.shown = Some(state);
-        !g.screens.is_empty() && g.screens.iter().all(|s| s.window.isVisible())
+        let expected: Vec<u32> = now.iter().map(|(id, _)| *id).collect();
+        let shown: Vec<(u32, bool)> = g
+            .screens
+            .iter()
+            .map(|s| (s.display, s.window.isVisible()))
+            .collect();
+        glow::covers_all(&expected, &shown)
     })
 }
 

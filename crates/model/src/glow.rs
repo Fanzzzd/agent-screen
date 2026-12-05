@@ -234,9 +234,33 @@ pub fn meets(row: (f64, f64, f64), alpha: f64, glow: Glow) -> bool {
 /// glass there.
 pub const FOLLOW: f64 = 0.12;
 
+/// Whether real input may run: every expected user display has a visible
+/// glow window. Duplicates and windows for other displays do not count
+/// for a display that has none; no expected display means no coverage.
+pub fn covers_all(expected: &[u32], windows: &[(u32, bool)]) -> bool {
+    !expected.is_empty()
+        && expected
+            .iter()
+            .all(|id| windows.iter().any(|&(w, visible)| w == *id && visible))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_needs_every_expected_display_visible() {
+        assert!(!covers_all(&[], &[]));
+        assert!(!covers_all(&[], &[(1, true)]));
+        assert!(covers_all(&[1], &[(1, true)]));
+        assert!(!covers_all(&[1], &[(1, false)]));
+        assert!(!covers_all(&[1], &[]));
+        assert!(!covers_all(&[1, 2], &[(1, true)]));
+        assert!(!covers_all(&[1, 2], &[(1, true), (2, false)]));
+        assert!(covers_all(&[1, 2], &[(2, true), (1, true)]));
+        assert!(!covers_all(&[1, 2], &[(1, true), (3, true)]));
+        assert!(covers_all(&[1], &[(1, true), (3, false)]));
+    }
 
     fn facts() -> Facts {
         Facts::default()
