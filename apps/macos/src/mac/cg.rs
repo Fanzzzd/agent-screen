@@ -260,6 +260,62 @@ pub fn spaces(window: u32) -> (i32, i32) {
     (held, unshown)
 }
 
+unsafe extern "C" {
+    fn SSDisplaySpaces(out: *mut std::ffi::c_char, size: i32) -> i32;
+    fn SSWindowSpaceIDs(window: u32, out: *mut u64, capacity: i32) -> i32;
+    fn SSMoveWindowToSpace(window: u32, space: u64) -> bool;
+}
+
+/// The display's UUID, as the window server's Spaces list names it.
+pub fn display_uuid(id: DisplayId) -> Option<String> {
+    super::colorsync::uuid_of(id)
+}
+
+/// Each display's Spaces, as the window server lists them; empty when
+/// SkyLight can't say. Reads only, about 0.1 ms.
+pub fn display_spaces() -> Vec<agent_screen_model::spaces::DisplaySpaces> {
+    let mut buffer = vec![0 as std::ffi::c_char; 16 * 1024];
+    let count = unsafe { SSDisplaySpaces(buffer.as_mut_ptr(), buffer.len() as i32) };
+    if count <= 0 {
+        return Vec::new();
+    }
+    let text = unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }.to_string_lossy();
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let uuid = fields.next()?.to_string();
+            let current = fields.next()?.parse().ok()?;
+            let user_spaces = fields
+                .next()
+                .unwrap_or("")
+                .split(',')
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            Some(agent_screen_model::spaces::DisplaySpaces {
+                uuid,
+                current,
+                user_spaces,
+            })
+        })
+        .collect()
+}
+
+/// The Spaces that hold a window, None when SkyLight can't say. Empty for
+/// one its app ordered out.
+pub fn window_spaces(window: u32) -> Option<Vec<u64>> {
+    let mut spaces = [0u64; 32];
+    let count = unsafe { SSWindowSpaceIDs(window, spaces.as_mut_ptr(), spaces.len() as i32) };
+    (count >= 0).then(|| spaces[..(count as usize).min(spaces.len())].to_vec())
+}
+
+/// Ask the window server to move another app's window to a Space, never
+/// focusing, raising or switching anything. Asynchronous: the window is
+/// there by a later look, if macOS lets it move. False when this macOS
+/// lacks the operation.
+pub fn move_window_to_space(window: u32, space: u64) -> bool {
+    unsafe { SSMoveWindowToSpace(window, space) }
+}
+
 /// Ids of the on-screen windows, without their descriptions: a fraction of
 /// the cost of `on_screen_windows`, for telling new windows from old.
 pub fn on_screen_ids() -> std::collections::HashSet<u32> {

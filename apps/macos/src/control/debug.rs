@@ -247,6 +247,48 @@ pub(super) async fn handle(
             let (generation, running) = status.unwrap_or((0, false));
             Ok(json!({ "generation": generation, "running": running }))
         }
+        // What a Space switch does (Native::SpaceChanged): move windows of
+        // live Agent Displays off Spaces their display doesn't show.
+        "debugSpaceChanged" => {
+            let ran = cx.update(|cx| {
+                crate::ui::shell::current()
+                    .and_then(|shell| shell.upgrade())
+                    .map(|shell| shell.update(cx, |shell, cx| shell.gather_stray_spaces(cx)))
+                    .is_some()
+            });
+            Ok(json!({ "ran": ran }))
+        }
+        // Move any window to a Space by id, as the Space gather does, so a
+        // test can strand a window on a Space no display shows.
+        "debugMoveToSpace" => {
+            let window = p.int("windowId").unwrap_or(0) as u32;
+            let space = p.int("space").unwrap_or(0) as u64;
+            let moved = off(cx, move || {
+                crate::mac::cg::move_window_to_space(window, space)
+            })
+            .await;
+            Ok(json!({ "moved": moved }))
+        }
+        // Each display's Spaces, as the Space gather reads them.
+        "debugSpaces" => {
+            let displays = off(cx, crate::mac::cg::display_spaces).await;
+            Ok(json!({
+                "displays": displays
+                    .iter()
+                    .map(|d| json!({
+                        "uuid": d.uuid,
+                        "current": d.current,
+                        "userSpaces": d.user_spaces,
+                    }))
+                    .collect::<Vec<_>>()
+            }))
+        }
+        // The Spaces holding a window, as the Space gather reads them.
+        "debugWindowSpaces" => {
+            let window = p.int("windowId").unwrap_or(0) as u32;
+            let spaces = off(cx, move || crate::mac::cg::window_spaces(window)).await;
+            Ok(json!({ "spaces": spaces }))
+        }
         "debugViewerInput" => debug_viewer_input(p, cx).await,
         // Test hook: the front app's focused window reads as unknown, as
         // when the app doesn't answer accessibility in time.

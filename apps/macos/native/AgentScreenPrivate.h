@@ -87,5 +87,16 @@ int SSSpaceManagementMode(void);
 int SSManagedDisplayIdentifiers(char *out, int size);
 /// com.apple.spaces spans-displays: 1, 0, or -1 when unset.
 int SSSpansDisplaysSetting(void);
+/// SLSCopyManagedDisplaySpaces: one line per display into `out`, its
+/// identifier, a tab, its current Space, a tab, and its type-0 Spaces
+/// comma-separated; the number of lines, -1 if unknown.
+int SSDisplaySpaces(char *out, int size);
+/// SLSCopySpacesForWindows: the ids of the Spaces that hold a window, up to
+/// `capacity`, into `out`; how many hold it, -1 if unknown.
+int SSWindowSpaceIDs(CGWindowID windowID, uint64_t *out, int capacity);
+/// Ask the window server to move another app's window to a Space, as
+/// yabai does since macOS 14.5: asynchronous, never focusing, raising or
+/// switching a Space. False when this macOS lacks the operation.
+bool SSMoveWindowToSpace(CGWindowID windowID, uint64_t spaceID);
 
 NS_ASSUME_NONNULL_END

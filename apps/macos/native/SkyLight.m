@@ -1,6 +1,9 @@
 #import "AgentScreenPrivate.h"
 
 #import <dlfcn.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <mach-o/nlist.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -21,6 +24,7 @@ typedef int32_t (*GetFrontProcessFn)(SSProcessSerialNumber *);
 typedef int32_t (*GetProcessForPIDFn)(pid_t, SSProcessSerialNumber *);
 typedef id (*AuthFactoryFn)(Class, SEL, void *, int32_t, uint32_t);
 typedef AXError (*AXGetWindowFn)(AXUIElementRef, CGWindowID *);
+typedef void (*PerformBridgedFn)(id);
 
 static struct {
     PostToPidFn postToPid;
@@ -34,7 +38,10 @@ static struct {
     GetFrontProcessFn getFrontProcess;
     GetProcessForPIDFn getProcessForPID;
     AXGetWindowFn axGetWindow;
+    PerformBridgedFn performBridged;
 } SS;
+
+static void *SSFindLocalSymbol(const void *inImage, const char *symbol);
 
 static void SSResolve(void) {
     static dispatch_once_t once;
@@ -51,6 +58,15 @@ static void SSResolve(void) {
         SS.getFrontProcess = (GetFrontProcessFn)dlsym(RTLD_DEFAULT, "_SLPSGetFrontProcess");
         SS.getProcessForPID = (GetProcessForPIDFn)dlsym(RTLD_DEFAULT, "GetProcessForPID");
         SS.axGetWindow = (AXGetWindowFn)dlsym(RTLD_DEFAULT, "_AXUIElementGetWindow");
+        // Moving another app's window between Spaces: macOS 14.5 made
+        // SLSMoveWindowsToManagedSpace do nothing for those, and yabai
+        // queues this operation instead, through a function SkyLight
+        // doesn't export.
+        if (objc_getClass("SLSBridgedMoveWindowsToManagedSpaceOperation") != Nil) {
+            SS.performBridged = (PerformBridgedFn)SSFindLocalSymbol(
+                dlsym(RTLD_DEFAULT, "SLSMainConnectionID"),
+                "__ZL54SLSPerformAsynchronousBridgedWindowManagementOperationP47SLSAsynchronousBridgedWindowManagementOperation");
+        }
     });
 }
 
@@ -294,4 +310,129 @@ int SSWindowSpaces(CGWindowID windowID, int *unshown) {
         }
     }
     return (int)held.count;
+}
+
+// The address of a symbol the image holding `inImage` has in its symbol
+// table but doesn't export, as yabai finds it; NULL when absent.
+static void *SSFindLocalSymbol(const void *inImage, const char *symbol) {
+    Dl_info info;
+    if (inImage == NULL || dladdr(inImage, &info) == 0 || info.dli_fbase == NULL) return NULL;
+    const struct mach_header_64 *header = (const struct mach_header_64 *)info.dli_fbase;
+    if (header->magic != MH_MAGIC_64) return NULL;
+    const struct segment_command_64 *text = NULL, *linkedit = NULL;
+    const struct symtab_command *symtab = NULL;
+    const uint8_t *command = (const uint8_t *)(header + 1);
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        const struct load_command *load = (const struct load_command *)command;
+        if (load->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *segment = (const struct segment_command_64 *)command;
+            if (strncmp(segment->segname, SEG_TEXT, sizeof(segment->segname)) == 0) text = segment;
+            if (strncmp(segment->segname, SEG_LINKEDIT, sizeof(segment->segname)) == 0) linkedit = segment;
+        } else if (load->cmd == LC_SYMTAB) {
+            symtab = (const struct symtab_command *)command;
+        }
+        command += load->cmdsize;
+    }
+    if (text == NULL || linkedit == NULL || symtab == NULL) return NULL;
+    intptr_t slide = (intptr_t)header - (intptr_t)text->vmaddr;
+    intptr_t base = (intptr_t)linkedit->vmaddr - (intptr_t)linkedit->fileoff + slide;
+    const struct nlist_64 *symbols = (const struct nlist_64 *)(base + symtab->symoff);
+    const char *strings = (const char *)(base + symtab->stroff);
+    for (uint32_t i = 0; i < symtab->nsyms; i++) {
+        uint32_t index = symbols[i].n_un.n_strx;
+        if (index == 0 || index >= symtab->strsize) continue;
+        if (strcmp(strings + index, symbol) == 0 && symbols[i].n_value != 0) {
+            return (void *)((intptr_t)symbols[i].n_value + slide);
+        }
+    }
+    return NULL;
+}
+
+// SLSBridgedMoveWindowsToManagedSpaceOperation's initializer.
+@protocol SSBridgedMove
+- (instancetype)initWithWindows:(NSArray *)windows spaceID:(uint64_t)spaceID;
+@end
+
+// A Space id from a Spaces-list dictionary: ManagedSpaceID, else id64.
+static uint64_t SSSpaceID(id space) {
+    if (![space isKindOfClass:[NSDictionary class]]) return 0;
+    id value = ((NSDictionary *)space)[@"ManagedSpaceID"];
+    if (![value isKindOfClass:[NSNumber class]]) value = ((NSDictionary *)space)[@"id64"];
+    return [value isKindOfClass:[NSNumber class]] ? [(NSNumber *)value unsignedLongLongValue] : 0;
+}
+
+// Each display of the window server's managed Spaces list, one per line
+// into `out` of `size` bytes: its identifier, the Space it shows, and its
+// desktops the user can switch to (type 0, without fullscreen Spaces or
+// ones an app made), tab-separated, the desktops comma-separated. The
+// number of lines, or -1 if SkyLight can't say. Reads only.
+int SSDisplaySpaces(char *out, int size) {
+    SSResolve();
+    typedef CFArrayRef (*CopyFn)(uint32_t);
+    CopyFn copy = (CopyFn)dlsym(RTLD_DEFAULT, "SLSCopyManagedDisplaySpaces");
+    if (copy == NULL || SS.mainConnectionID == NULL || out == NULL || size < 1) return -1;
+    CFArrayRef list = copy(SS.mainConnectionID());
+    if (list == NULL) return -1;
+    NSArray *displays = (__bridge_transfer NSArray *)list;
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    for (id entry in displays) {
+        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+        id name = ((NSDictionary *)entry)[@"Display Identifier"];
+        uint64_t current = SSSpaceID(((NSDictionary *)entry)[@"Current Space"]);
+        if (![name isKindOfClass:[NSString class]] || current == 0) continue;
+        NSMutableArray<NSString *> *user = [NSMutableArray array];
+        id spaces = ((NSDictionary *)entry)[@"Spaces"];
+        if ([spaces isKindOfClass:[NSArray class]]) {
+            for (id space in (NSArray *)spaces) {
+                if (![space isKindOfClass:[NSDictionary class]]) continue;
+                id type = ((NSDictionary *)space)[@"type"];
+                uint64_t spaceID = SSSpaceID(space);
+                if ([type isKindOfClass:[NSNumber class]] && [(NSNumber *)type intValue] == 0 && spaceID != 0) {
+                    [user addObject:[NSString stringWithFormat:@"%llu", spaceID]];
+                }
+            }
+        }
+        [lines addObject:[NSString stringWithFormat:@"%@\t%llu\t%@", name, current,
+                                                    [user componentsJoinedByString:@","]]];
+    }
+    const char *joined = [[lines componentsJoinedByString:@"\n"] UTF8String];
+    strlcpy(out, joined ? joined : "", (size_t)size);
+    return (int)lines.count;
+}
+
+// The ids of the Spaces that hold `windowID`, up to `capacity` into `out`;
+// how many hold it, or -1 if SkyLight can't say. Reads only.
+int SSWindowSpaceIDs(CGWindowID windowID, uint64_t *out, int capacity) {
+    SSResolve();
+    typedef CFArrayRef (*CopySpacesFn)(uint32_t, int32_t, CFArrayRef);
+    CopySpacesFn copySpaces = (CopySpacesFn)dlsym(RTLD_DEFAULT, "SLSCopySpacesForWindows");
+    if (copySpaces == NULL || SS.mainConnectionID == NULL) return -1;
+    NSArray *windows = @[@(windowID)];
+    // 0x7: the current Spaces, the others, and the user's.
+    CFArrayRef spaces = copySpaces(SS.mainConnectionID(), 0x7, (__bridge CFArrayRef)windows);
+    if (spaces == NULL) return -1;
+    NSArray *held = (__bridge_transfer NSArray *)spaces;
+    int count = 0;
+    for (id space in held) {
+        if (![space isKindOfClass:[NSNumber class]]) continue;
+        if (out != NULL && count < capacity) out[count] = [(NSNumber *)space unsignedLongLongValue];
+        count++;
+    }
+    return count;
+}
+
+// Ask the window server to move `windowID`, another app's window, to
+// `spaceID`. Asynchronous: the window is there by a later look, if macOS
+// lets it move. Nothing is focused, raised or switched. False when this
+// macOS lacks the operation.
+bool SSMoveWindowToSpace(CGWindowID windowID, uint64_t spaceID) {
+    SSResolve();
+    if (SS.performBridged == NULL) return false;
+    Class cls = objc_getClass("SLSBridgedMoveWindowsToManagedSpaceOperation");
+    if (cls == Nil || !class_respondsToSelector(cls, @selector(initWithWindows:spaceID:))) return false;
+    // Declared as an init method, so ARC owns what alloc and init return.
+    id<SSBridgedMove> operation = [(id<SSBridgedMove>)[cls alloc] initWithWindows:@[@(windowID)] spaceID:spaceID];
+    if (operation == nil) return false;
+    SS.performBridged(operation);
+    return true;
 }

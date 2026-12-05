@@ -439,6 +439,12 @@ pub struct Shell {
     regather_generation: u64,
     /// The regather that runs, if one does.
     regather_running: Option<u64>,
+    /// Moves of stray windows to their display's Space asked so far.
+    space_moves: agent_screen_model::spaces::MoveTracker,
+    /// A look for windows on hidden Spaces runs, and whether another
+    /// should follow it.
+    space_gathering: bool,
+    space_gather_again: bool,
     asking_count: usize,
     /// Screen Recording and Accessibility, as last checked.
     permissions: permissions::Status,
@@ -1139,6 +1145,9 @@ impl Shell {
             guard_generation: 0,
             regather_generation: 0,
             regather_running: None,
+            space_moves: Default::default(),
+            space_gathering: false,
+            space_gather_again: false,
             asking_count: 0,
             permissions: permissions::status(),
             notifications: notify::Auth::Unknown,
@@ -1368,6 +1377,7 @@ impl Shell {
                 self.schedule_regather(cx);
                 self.check_spaces(cx);
             }
+            Native::SpaceChanged => self.gather_stray_spaces(cx),
             Native::ColorsChanged => {
                 super::theme::set_accent(native::accent());
                 self.repaint(cx);
@@ -9144,6 +9154,7 @@ open -a AeroSpace";
         self.regather_generation += 1;
         let generation = self.regather_generation;
         self.regather_running = Some(generation);
+        self.gather_stray_spaces(cx);
         cx.spawn(async move |this, cx| {
             let mut state = Regather::new();
             let mut pass = 0;
@@ -9153,7 +9164,13 @@ open -a AeroSpace";
                     .await;
                 pass += 1;
                 let Ok(Some(windows)) = this.update(cx, |shell, cx| {
-                    (shell.regather_generation == generation).then(|| shell.recorded_live(cx))
+                    let latest = shell.regather_generation == generation;
+                    if latest {
+                        // A window on a Space its display doesn't show is in
+                        // no list of what shows: move it back first.
+                        shell.gather_stray_spaces(cx);
+                    }
+                    latest.then(|| shell.recorded_live(cx))
                 }) else {
                     return;
                 };
@@ -9379,6 +9396,134 @@ open -a AeroSpace";
             }
         })
         .detach();
+    }
+
+    /// Move each window of a live Agent Display that sits on a Space its
+    /// display doesn't show to the Space it shows, as a Space switch
+    /// leaves them while the displays share one Space, or a display change
+    /// when macOS moves a gone display's Spaces (`spaces::stray_moves`).
+    /// Never a window on a Space any display shows, nor one that left on
+    /// its own, nor onto a fullscreen Space; no Space switches and nothing
+    /// is focused or raised (ADR 0001). Each move is asked once per target
+    /// Space, after the window is seen still recorded there: a Take Back
+    /// or the display ending meanwhile wins. One look at a time; a request
+    /// meanwhile runs one more after it.
+    pub fn gather_stray_spaces(&mut self, cx: &mut Context<Self>) {
+        use agent_screen_model::spaces::{self, Candidate};
+        if self.space_gathering {
+            self.space_gather_again = true;
+            return;
+        }
+        self.space_gathering = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(windows) = this.update(cx, |shell, cx| {
+                    shell.space_gather_again = false;
+                    shell.recorded_on_spaces(cx)
+                }) else {
+                    return;
+                };
+                let (windows, moves) = if windows.is_empty() {
+                    (windows, Vec::new())
+                } else {
+                    cx.background_executor()
+                        .spawn(async move {
+                            let displays = cg::display_spaces();
+                            let mut uuids = HashMap::new();
+                            let candidates: Vec<Candidate> = windows
+                                .iter()
+                                .filter_map(|&(id, target)| {
+                                    let uuid = uuids
+                                        .entry(id)
+                                        .or_insert_with(|| cg::display_uuid(id))
+                                        .clone()?;
+                                    Some(Candidate {
+                                        window: target.window_id,
+                                        display_uuid: uuid,
+                                        window_spaces: cg::window_spaces(target.window_id)?,
+                                    })
+                                })
+                                .collect();
+                            let moves = spaces::stray_moves(&displays, &candidates);
+                            (windows, moves)
+                        })
+                        .await
+                };
+                let Ok(wanted) = this.update(cx, |shell, _| shell.space_moves.wanted(&moves)) else {
+                    return;
+                };
+                for (window, space) in wanted {
+                    let Some(&(id, target)) =
+                        windows.iter().find(|(_, t)| t.window_id == window)
+                    else {
+                        continue;
+                    };
+                    let owns = this
+                        .update(cx, |shell, cx| shell.owns_on_spaces(id, target, cx))
+                        .unwrap_or(false);
+                    if !owns {
+                        continue;
+                    }
+                    let moved = cx
+                        .background_executor()
+                        .spawn(async move { cg::move_window_to_space(window, space) })
+                        .await;
+                    if moved {
+                        log::info!("spaces: moved window {window} of display {id} to Space {space}");
+                    } else {
+                        static SAID: std::sync::Once = std::sync::Once::new();
+                        SAID.call_once(|| {
+                            log::warn!(
+                                "spaces: this macOS can't move window {window} of display {id} to Space {space}: SkyLight lacks the bridged Space move"
+                            )
+                        });
+                    }
+                }
+                let again = this
+                    .update(cx, |shell, _| {
+                        let again = shell.space_gather_again;
+                        if !again {
+                            shell.space_gathering = false;
+                        }
+                        again
+                    })
+                    .unwrap_or(false);
+                if !again {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The windows recorded on live Agent Displays the user hasn't taken
+    /// over, without ones that left on their own: those a Space move may
+    /// bring back.
+    fn recorded_on_spaces(&self, cx: &App) -> Vec<(DisplayId, WindowTarget)> {
+        self.core
+            .read(cx)
+            .displays
+            .virtual_displays()
+            .filter(|d| !d.is_ended() && !d.takeover)
+            .flat_map(|d| {
+                d.records
+                    .values()
+                    .filter(|r| !r.left)
+                    .map(move |r| (d.id, r.target))
+            })
+            .collect()
+    }
+
+    /// Whether `target` is still recorded on live display `id`, not taken
+    /// over and not left on its own.
+    fn owns_on_spaces(&self, id: DisplayId, target: WindowTarget, cx: &App) -> bool {
+        self.core
+            .read(cx)
+            .displays
+            .get(id)
+            .filter(|d| !d.is_ended() && !d.takeover)
+            .and_then(|d| d.records.get(&target.window_id))
+            .is_some_and(|r| r.target == target && !r.left)
     }
 
     /// The windows recorded on live Agent Displays.

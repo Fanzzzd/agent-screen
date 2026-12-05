@@ -1,10 +1,11 @@
 //! Whether every display shares one macOS Space: "Displays have separate
 //! Spaces" off in System Settings > Desktop & Dock > Mission Control, as
 //! many AeroSpace users run it. Then a desktop switch on the user's screen
-//! switches every Agent Display too, and the agents' windows leave their
-//! displays until the user switches back. Agent Screen only says so: to
-//! the agent at create_display, and to the user once, on a card. It never
-//! changes the setting, which takes a logout.
+//! switches every Agent Display too, and the agents' windows would leave
+//! their displays. Agent Screen says so, to the agent at create_display
+//! and to the user once, on a card, and moves the windows to the desktop
+//! now shown (`stray_moves`). It never changes the setting, which takes a
+//! logout, and never switches a Space.
 
 /// What macOS says of its Spaces, read without changing anything: the
 /// window server's Space management mode (1 with separate Spaces, 0
@@ -37,7 +38,82 @@ impl Facts {
 }
 
 /// create_display's `spaces` note when the displays share one Space.
-pub const SHARED_NOTE: &str = "\"Displays have separate Spaces\" is off on this Mac, so this display shares one macOS Space with the user's screens. When the user switches desktops, your windows leave the display until they switch back: tools then report a window as on another Space, not closed. Agent Screen doesn't switch Spaces. If that happens, ask the user to switch back. The user can turn the setting on in System Settings > Desktop & Dock > Mission Control, then log out and back in";
+pub const SHARED_NOTE: &str = "\"Displays have separate Spaces\" is off on this Mac, so this display shares one macOS Space with the user's screens. When the user switches desktops, Agent Screen moves your windows to the desktop the display then shows. One it can't move, as while the user is on a fullscreen Space, leaves the display until they switch back: tools then report it as on another Space, not closed. Agent Screen doesn't switch Spaces. If that happens, ask the user to switch back. The user can turn the setting on in System Settings > Desktop & Dock > Mission Control, then log out and back in";
+
+/// One display's Spaces as the window server lists them: its identifier
+/// (a display UUID, or "Main" for every display while they share one
+/// Space), the Space it shows, and its desktops the user can switch to
+/// (type 0), without fullscreen Spaces or ones an app made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplaySpaces {
+    pub uuid: String,
+    pub current: u64,
+    pub user_spaces: Vec<u64>,
+}
+
+/// A window recorded on a live Agent Display: the display's UUID and the
+/// Spaces that hold the window now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub window: u32,
+    pub display_uuid: String,
+    pub window_spaces: Vec<u64>,
+}
+
+/// Which recorded windows sit on a Space their Agent Display doesn't show,
+/// and the Space to move each to: the one that display shows. A Space
+/// switch strands them so while the displays share one Space, and a
+/// display change can when macOS moves a gone display's Spaces onto an
+/// Agent Display. Matched by UUID, or to the one "Main" entry while the
+/// displays share one Space. A window on no Space, its app
+/// ordered it out; one on a Space some display shows, the user or the
+/// agent can see it: neither moves. Nor does a window whose display shows
+/// a fullscreen Space or one an app made, where it would be lost.
+pub fn stray_moves(displays: &[DisplaySpaces], candidates: &[Candidate]) -> Vec<(u32, u64)> {
+    let shown: std::collections::HashSet<u64> = displays.iter().map(|d| d.current).collect();
+    let main = match displays {
+        [only] if only.uuid.eq_ignore_ascii_case("main") => Some(only),
+        _ => None,
+    };
+    candidates
+        .iter()
+        .filter(|c| !c.window_spaces.is_empty())
+        .filter(|c| !c.window_spaces.iter().any(|s| shown.contains(s)))
+        .filter_map(|c| {
+            let target = displays
+                .iter()
+                .find(|d| d.uuid.eq_ignore_ascii_case(&c.display_uuid))
+                .or(main)?;
+            target
+                .user_spaces
+                .contains(&target.current)
+                .then_some((c.window, target.current))
+        })
+        .collect()
+}
+
+/// The moves asked of the window server, so that a window macOS won't
+/// move is asked once per target Space, not at every look.
+#[derive(Clone, Debug, Default)]
+pub struct MoveTracker {
+    asked: std::collections::HashMap<u32, u64>,
+}
+
+impl MoveTracker {
+    /// Of `moves`, this look's `stray_moves`, the ones not asked yet,
+    /// which now count as asked. A window missing from `moves`, back on
+    /// a shown Space or no longer recorded, is forgotten, so it moves
+    /// again when it strays again; a new target Space asks again.
+    pub fn wanted(&mut self, moves: &[(u32, u64)]) -> Vec<(u32, u64)> {
+        self.asked
+            .retain(|window, space| moves.contains(&(*window, *space)));
+        moves
+            .iter()
+            .copied()
+            .filter(|&(window, space)| self.asked.insert(window, space) != Some(space))
+            .collect()
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -49,6 +125,97 @@ mod tests {
             entries: entries.map(|e| e.iter().map(|s| s.to_string()).collect()),
             spans_displays: spans,
         }
+    }
+
+    fn display(uuid: &str, current: u64, user: &[u64]) -> DisplaySpaces {
+        DisplaySpaces {
+            uuid: uuid.into(),
+            current,
+            user_spaces: user.to_vec(),
+        }
+    }
+
+    fn candidate(window: u32, uuid: &str, spaces: &[u64]) -> Candidate {
+        Candidate {
+            window,
+            display_uuid: uuid.into(),
+            window_spaces: spaces.to_vec(),
+        }
+    }
+
+    fn separate() -> Vec<DisplaySpaces> {
+        vec![
+            display("BUILTIN-UUID", 1, &[1, 2]),
+            display("AGENT-UUID", 10, &[10, 11]),
+        ]
+    }
+
+    #[test]
+    fn a_window_on_a_hidden_space_moves_to_its_displays_current_space() {
+        let moves = stray_moves(&separate(), &[candidate(7, "agent-uuid", &[11])]);
+        assert_eq!(moves, vec![(7, 10)]);
+    }
+
+    #[test]
+    fn with_one_shared_space_a_window_moves_to_mains_current_space() {
+        let displays = vec![display("Main", 3, &[3, 4])];
+        let moves = stray_moves(&displays, &[candidate(7, "AGENT-UUID", &[4])]);
+        assert_eq!(moves, vec![(7, 3)]);
+    }
+
+    #[test]
+    fn a_window_on_any_shown_space_stays() {
+        let displays = separate();
+        // On its own display's Space, and on the user's.
+        assert!(stray_moves(&displays, &[candidate(7, "AGENT-UUID", &[10])]).is_empty());
+        assert!(stray_moves(&displays, &[candidate(7, "AGENT-UUID", &[1])]).is_empty());
+        // On every Space, the shown ones too.
+        assert!(stray_moves(&displays, &[candidate(7, "AGENT-UUID", &[2, 1, 11])]).is_empty());
+    }
+
+    #[test]
+    fn a_window_on_no_space_stays() {
+        assert!(stray_moves(&separate(), &[candidate(7, "AGENT-UUID", &[])]).is_empty());
+    }
+
+    #[test]
+    fn a_display_showing_a_fullscreen_or_app_made_space_takes_no_window() {
+        // Space 12 is the Agent Display's current, but no user desktop.
+        let displays = vec![
+            display("BUILTIN-UUID", 1, &[1]),
+            display("AGENT-UUID", 12, &[10, 11]),
+        ];
+        assert!(stray_moves(&displays, &[candidate(7, "AGENT-UUID", &[11])]).is_empty());
+        let shared = vec![display("Main", 5, &[3, 4])];
+        assert!(stray_moves(&shared, &[candidate(7, "AGENT-UUID", &[4])]).is_empty());
+    }
+
+    #[test]
+    fn a_display_the_window_server_doesnt_list_takes_no_window() {
+        assert!(stray_moves(&separate(), &[candidate(7, "OTHER-UUID", &[11])]).is_empty());
+        // "Main" stands for every display only when it is the one entry.
+        let displays = vec![display("Main", 3, &[3, 4]), display("B-UUID", 8, &[8])];
+        assert!(stray_moves(&displays, &[candidate(7, "AGENT-UUID", &[4])]).is_empty());
+    }
+
+    #[test]
+    fn the_tracker_asks_each_move_once() {
+        let mut tracker = MoveTracker::default();
+        assert_eq!(tracker.wanted(&[(7, 10), (8, 10)]), vec![(7, 10), (8, 10)]);
+        // macOS didn't move them: not asked again.
+        assert!(tracker.wanted(&[(7, 10), (8, 10)]).is_empty());
+        // The display shows another Space: asked for that one.
+        assert_eq!(tracker.wanted(&[(7, 20), (8, 10)]), vec![(7, 20)]);
+    }
+
+    #[test]
+    fn the_tracker_forgets_a_window_that_came_back() {
+        let mut tracker = MoveTracker::default();
+        assert_eq!(tracker.wanted(&[(7, 10)]), vec![(7, 10)]);
+        // Back on a shown Space, or no longer recorded.
+        assert!(tracker.wanted(&[]).is_empty());
+        // It strays again to the same Space: asked again.
+        assert_eq!(tracker.wanted(&[(7, 10)]), vec![(7, 10)]);
     }
 
     #[test]
