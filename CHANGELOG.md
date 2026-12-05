@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.1.50 (2026-12-05)
+
+### Features
+
+- Android phones and emulators now stream live at up to 60 fps in Peek and the Viewer, instead of a new screenshot about every half second. Agent Screen bundles the scrcpy server, decodes the stream on your Mac's GPU, and sends taps, drags, scrolls, keys and plain text straight to the phone, so dragging and scrolling in the Viewer follow your pointer as you move. When the stream can't start, the picture falls back to screenshots and input to `adb`.
+- The Displays window now arranges your screens. With two or more, drag a screen and it snaps flush against another, catching aligned edges; drag the menu bar or click Set as Main to change the main display. Apply Arrangement moves your screens in one display change and parks Agent Displays off the new arrangement in the same change, so none ever touches a moved screen; Reset goes back, and an arrangement macOS refuses is reported in the window. Side of Your Screens gains Auto, now the default: Agent Displays park on the side away from a Mac linked by Universal Control, and the setting file names that side so AeroSpace's hidden display can follow. Left and Right stay as you pick them, with a note when a linked Mac is on that side. While you use Agent Displays, idle spares no longer expire and get remade every few minutes, so the display changes that disturbed a linked Mac stop.
+- When Agent Screen quits unexpectedly, the next launch tells you once, in a card under the menu bar icon. Report… puts the crash, with the version and where it happened, redacted, on the bug report card for you to review before anything is sent; Dismiss drops it. A normal quit, an update or a reinstall never shows it.
+- Settings has a new Updates row with two channels. **Stable**, the default, installs releases as before. **Nightly** installs daily builds of `main`, so you get fixes before the next release, and moves to that release when it ships. Settings now shows the running version, and bug and crash reports name the channel.
+- Agent Screen now tells you when an update is ready. It checks for a new version at launch and every 4 hours instead of once a day. Once the update is downloaded, a card drops from the menu bar icon, once per version, with Restart to Update and Later, and the icon's tooltip names the version until it installs. Restart to Update installs at once, or first says in one line how many displays agents are using that restarting ends. Otherwise the update installs by itself as soon as no agent is using a display, a phone included, and no display waits for your review.
+
+### Fixes
+
+- A new window opened by an app you handed over and moved onto that Agent Display now goes back to you when the display ends, instead of defaulting to Close.
+- A click you make while Auto or YOLO lends your mouse no longer leaves the agent's own mouse button held down when the loan ends.
+- Agent Screen writes its display log on a background thread, so logging a display change no longer waits on the disk.
+- Real input now waits until the Red Glow shows on every one of your screens, and Auto mode's short warning before it starts counts from the moment the glow is visible.
+- Ending a display while an agent starts a click or drag on it no longer leaves a stale window grab or held drag that a later session's pointer move could pick up.
+- A window brought out of the Dock now always records its Dock origin and minimizes before restoring its old frame when it goes back, so a slow Accessibility read or a failed hide does not drop it un-minimized onto your screen. If it cannot minimize back into the Dock during dismissal, the Agent Display stays open so you can take it back safely.
+- Fixing a stale Agent Screen command in a standard Goose or Codex config entry now keeps comments in that entry.
+- When an action has already run and the read that follows it fails, such as the screenshot after a click or the window state after pressing an element, the tool now says the action ran instead of returning an error, so agents stop repeating it. A bad `screenshot` argument now fails before the click or keystroke happens. A request that arrives while the Agent Screen app is reconnecting and closes again now gets an answer instead of waiting for the client's timeout.
+- Every floating window, the Viewer, Peek, the Help Card, the update, crash, Spaces and bug report cards, the Give menu and the Input Bar, now draws one clean outline and one soft shadow on macOS 26. macOS had drawn its own outline and shadow around the whole window, so cards showed a second rim, and the phone Viewer's rim stood off its card. The phone Viewer's Home, Switcher, Spotlight, screen clicks and side keys now work while iPhone Mirroring is the app in front, and when the phone refuses your input, the Viewer's header says why. A phone shows only the side keys its connection can press, so iPhone Mirroring shows none.
+- The iPhone USB stream now sharpens to full size when you open the Viewer and shrinks back for Peek, recovers on its own after the USB stream drops, and no longer stalls the app while a stream stops.
+- Releasing the mouse outside a phone's picture in the Viewer, or switching away mid-drag, now lifts the touch on the phone instead of leaving it held down.
+- Finding which windows are minimized or hidden is faster for apps with many windows, so placing a window and opening the Give menu wait less.
+- An agent's window that ends up on a desktop its Agent Display doesn't show now moves back to the desktop the display shows, so the agent keeps seeing and using it. This happens after a desktop switch while "Displays have separate Spaces" is off, and after a display change that leaves a window on a hidden desktop. Agent Screen never switches a desktop on your screen, never moves a window onto a fullscreen desktop, and leaves windows you or their app moved to your screen where they are.
+
 ## 0.1.49 (2026-12-04)
 
 ### Features
