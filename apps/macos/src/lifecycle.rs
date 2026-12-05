@@ -194,6 +194,7 @@ const FLUSH_WAIT: Duration = Duration::from_secs(2);
 
 thread_local! {
     static IN_WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static IN_WRITER_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 struct QueueState {
@@ -201,11 +202,18 @@ struct QueueState {
     dropped: usize,
     next_seq: u64,
     processed_seq: u64,
-    /// Highest sequence number whose write failed, so `flush` does not
-    /// acknowledge a barrier when opening or writing the log failed.
-    failed_seq: u64,
+    /// Earliest sequence number whose write failed, so each flush barrier
+    /// succeeds iff `processed_seq >= target` and no sequence `<= target`
+    /// ever failed.
+    first_failed_seq: Option<u64>,
     alive: bool,
     shutdown: bool,
+}
+
+impl QueueState {
+    fn barrier_ok(&self, target: u64) -> bool {
+        self.processed_seq >= target && self.first_failed_seq.is_none_or(|f| f > target)
+    }
 }
 
 /// Appends lines to one file on its own thread, in the order they arrive.
@@ -231,7 +239,7 @@ impl Writer {
                 dropped: 0,
                 next_seq: 0,
                 processed_seq: 0,
-                failed_seq: 0,
+                first_failed_seq: None,
                 alive: true,
                 shutdown: false,
             }),
@@ -263,14 +271,23 @@ impl Writer {
 
     fn enqueue(&self, line: String, critical: bool) {
         if IN_WRITER.with(std::cell::Cell::get) {
-            let _ = write_lines(&self.path, &[line]);
+            if !write_lines(&self.path, &[line]) {
+                IN_WRITER_FAILED.with(|f| f.set(true));
+            }
             return;
         }
         let (lock, work_cv, _) = &*self.state;
         let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !s.alive {
+            let seq = s.next_seq + 1;
+            s.next_seq = seq;
             drop(s);
-            let _ = write_lines(&self.path, &[line]);
+            let ok = write_lines(&self.path, &[line]);
+            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+            s.processed_seq = s.processed_seq.max(seq);
+            if !ok {
+                s.first_failed_seq.get_or_insert(seq);
+            }
             return;
         }
         if !critical && s.pending.len() >= QUEUE {
@@ -288,22 +305,21 @@ impl Writer {
     /// immediately without touching or rotating the file.
     fn flush(&self) -> bool {
         if IN_WRITER.with(std::cell::Cell::get) {
-            return true;
+            return !IN_WRITER_FAILED.with(|f| f.replace(false));
         }
         let (lock, work_cv, done_cv) = &*self.state;
         let deadline = Instant::now() + FLUSH_WAIT;
         let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if !s.alive {
-            return false;
-        }
         let target = s.next_seq;
         if target == 0 {
             return true;
         }
         if s.processed_seq >= target {
-            return s.failed_seq < target;
+            return s.barrier_ok(target);
         }
-        let start_seq = s.processed_seq;
+        if !s.alive {
+            return false;
+        }
         work_cv.notify_one();
         while s.alive && s.processed_seq < target {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -318,7 +334,7 @@ impl Writer {
                 return false;
             }
         }
-        s.processed_seq >= target && s.failed_seq <= start_seq
+        s.barrier_ok(target)
     }
 }
 
@@ -337,7 +353,7 @@ fn run(state: Arc<(Mutex<QueueState>, Condvar, Condvar)>, path: PathBuf) {
     let _guard = AliveGuard(state.clone());
     let (lock, work_cv, done_cv) = &*state;
     loop {
-        let (mut batch, batch_end_seq, lost) = {
+        let (mut batch, batch_start_seq, batch_end_seq, lost) = {
             let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
             while s.pending.is_empty() && s.dropped == 0 {
                 if s.shutdown {
@@ -352,9 +368,10 @@ fn run(state: Arc<(Mutex<QueueState>, Condvar, Condvar)>, path: PathBuf) {
                 };
                 batch.push(line);
             }
+            let batch_start_seq = s.processed_seq + 1;
             let batch_end_seq = s.processed_seq + batch.len() as u64;
             let lost = std::mem::take(&mut s.dropped);
-            (batch, batch_end_seq, lost)
+            (batch, batch_start_seq, batch_end_seq, lost)
         };
         if lost > 0 {
             batch.push(format!("{} log queue full, dropped {lost} lines\n", now()));
@@ -363,7 +380,7 @@ fn run(state: Arc<(Mutex<QueueState>, Condvar, Condvar)>, path: PathBuf) {
         let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
         s.processed_seq = batch_end_seq;
         if !ok {
-            s.failed_seq = batch_end_seq.max(1);
+            s.first_failed_seq.get_or_insert(batch_start_seq);
         }
         done_cv.notify_all();
     }
@@ -518,6 +535,44 @@ mod tests {
         let writer = Writer::new(dir.clone());
         writer.append("cannot write\n".into());
         assert!(!writer.flush());
+        // Even if the path later becomes writable and a second batch succeeds,
+        // flush still reports false because an earlier queued write failed.
+        let _ = std::fs::remove_dir_all(&dir);
+        writer.append("later succeeds\n".into());
+        assert!(!writer.flush());
+    }
+
+    #[test]
+    fn barrier_ok_uses_earliest_failed_sequence() {
+        let state = QueueState {
+            pending: VecDeque::new(),
+            dropped: 0,
+            next_seq: 10,
+            processed_seq: 10,
+            first_failed_seq: Some(6),
+            alive: true,
+            shutdown: false,
+        };
+        assert!(state.barrier_ok(5), "batch 1 succeeded before seq 6 failed");
+        assert!(!state.barrier_ok(6), "batch 2 failed at seq 6");
+        assert!(!state.barrier_ok(10), "later flush sees earlier failure");
+    }
+
+    #[test]
+    fn writer_thread_direct_write_failure_surfaces_in_flush() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-screen-lifecycle-{}-in-writer-fail",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let writer = Writer::new(dir);
+        IN_WRITER.with(|f| f.set(true));
+        IN_WRITER_FAILED.with(|f| f.set(false));
+        writer.append_critical("panic on writer thread\n".into());
+        let ok = writer.flush();
+        IN_WRITER.with(|f| f.set(false));
+        assert!(!ok);
     }
 
     #[test]
