@@ -308,7 +308,7 @@ use objc2_application_services::AXUIElement;
 pub fn put_away(mut keep: impl FnMut(&Window) -> bool) -> Vec<(Window, PutAway)> {
     let own = std::process::id() as i32;
     let on = cg::on_screen_ids();
-    cg::all_windows()
+    let candidates = cg::all_windows()
         .into_iter()
         .filter(|w| w.target.pid != own && !on.contains(&w.target.window_id))
         .map(|w| Window {
@@ -320,32 +320,76 @@ pub fn put_away(mut keep: impl FnMut(&Window) -> bool) -> Vec<(Window, PutAway)>
             off_display: false,
         })
         .filter(|w| keep(w))
+        .collect::<Vec<_>>();
+    away_by_app(
+        candidates,
+        |pid| (ax::windows_minimized(pid), super::app::is_hidden(pid)),
+        |w| cg::spaces(w.target.window_id),
+    )
+}
+
+/// Each window's `PutAway`, reading its app's Accessibility windows and
+/// hidden state once per pid, not once per window.
+fn away_by_app(
+    candidates: Vec<Window>,
+    mut read_app: impl FnMut(i32) -> (Vec<(u32, bool)>, bool),
+    mut spaces: impl FnMut(&Window) -> (i32, i32),
+) -> Vec<(Window, PutAway)> {
+    let mut apps: HashMap<i32, (HashMap<u32, bool>, bool)> = HashMap::new();
+    candidates
+        .into_iter()
         .map(|w| {
-            let why = why_away(w.target);
+            let (listed, hidden) = apps.entry(w.target.pid).or_insert_with(|| {
+                let (windows, hidden) = read_app(w.target.pid);
+                let mut by_id = HashMap::new();
+                for (id, minimized) in windows {
+                    // The first window with an id wins, as a scan would.
+                    by_id.entry(id).or_insert(minimized);
+                }
+                (by_id, hidden)
+            });
+            let minimized = listed.get(&w.target.window_id).copied();
+            let hidden = *hidden;
+            let (held, unshown) = spaces(&w);
+            let why = away_why(w.target.window_id, minimized, hidden, (held, unshown));
             (w, why)
         })
         .collect()
 }
 
-/// Why a window that exists isn't on screen. Blocking.
+/// Why a window that exists isn't on screen. Blocking. Only the bench
+/// and single-window checks read one window; `put_away` reads per app.
+#[cfg(test)]
 pub fn why_away(target: WindowTarget) -> PutAway {
     why_away_on(target, cg::spaces(target.window_id))
 }
 
-/// As `why_away`, with `cg::spaces` already read. Only Spaces no display
-/// shows count as another Space: a window its app closed but keeps stays
-/// on a Space a display shows. When SkyLight can't say which Spaces show,
-/// every Space holding it counts, as before.
-fn why_away_on(target: WindowTarget, (held, unshown): (i32, i32)) -> PutAway {
-    let spaces = if unshown >= 0 { unshown } else { held };
+/// As `why_away`, with `cg::spaces` already read.
+fn why_away_on(target: WindowTarget, spaces: (i32, i32)) -> PutAway {
     let element = ax::window_element(target);
-    let minimized = element.as_ref().is_some_and(|w| ax::is_minimized(w));
+    let minimized = element.as_ref().map(|w| ax::is_minimized(w));
     let hidden = super::app::is_hidden(target.pid);
-    let why = PutAway::of(element.is_some(), minimized, hidden, spaces);
+    away_why(target.window_id, minimized, hidden, spaces)
+}
+
+/// Why a window that exists isn't on screen, from whether Accessibility
+/// lists it and minimized, whether its app is hidden, and `cg::spaces`.
+/// Only Spaces no display shows count as another Space: a window its app
+/// closed but keeps stays on a Space a display shows. When SkyLight can't
+/// say which Spaces show, every Space holding it counts, as before.
+/// `minimized` is None when Accessibility doesn't list the window.
+fn away_why(
+    window_id: u32,
+    minimized: Option<bool>,
+    hidden: bool,
+    (held, unshown): (i32, i32),
+) -> PutAway {
+    let spaces = if unshown >= 0 { unshown } else { held };
+    let listed = minimized.is_some();
+    let minimized = minimized.unwrap_or(false);
+    let why = PutAway::of(listed, minimized, hidden, spaces);
     log::debug!(
-        "window {} off screen: {why:?} (listed {}, minimized {minimized}, app hidden {hidden}, on {held} Spaces, {unshown} unshown)",
-        target.window_id,
-        element.is_some()
+        "window {window_id} off screen: {why:?} (listed {listed}, minimized {minimized}, app hidden {hidden}, on {held} Spaces, {unshown} unshown)"
     );
     why
 }
@@ -1340,6 +1384,36 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    fn window(pid: i32, window_id: u32) -> Window {
+        Window {
+            target: WindowTarget { pid, window_id },
+            app: String::new(),
+            title: String::new(),
+            bounds: Rect::default(),
+            layer: 0,
+            off_display: false,
+        }
+    }
+
+    #[test]
+    fn an_app_is_read_once_for_all_its_windows() {
+        let mut reads = Vec::new();
+        let away = away_by_app(
+            vec![window(1, 10), window(1, 11), window(1, 12), window(2, 20)],
+            |pid| {
+                reads.push(pid);
+                (vec![(10, true), (11, false), (10, false)], pid == 2)
+            },
+            |_| (1, 1),
+        );
+        assert_eq!(reads, vec![1, 2]);
+        let whys: Vec<_> = away.into_iter().map(|(_, why)| why).collect();
+        assert_eq!(whys[0], PutAway::of(true, true, false, 1));
+        assert_eq!(whys[1], PutAway::of(true, false, false, 1));
+        assert_eq!(whys[2], PutAway::of(false, false, false, 1));
+        assert_eq!(whys[3], PutAway::of(false, false, true, 1));
+    }
 
     /// Runs `f` on a thread; whether it finished within 300 ms.
     fn finishes(f: impl FnOnce() + Send + 'static) -> bool {
