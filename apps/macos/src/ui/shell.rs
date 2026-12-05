@@ -445,6 +445,9 @@ pub struct Shell {
     /// should follow it.
     space_gathering: bool,
     space_gather_again: bool,
+    /// Bumped on every Space or screen change so in-flight Space moves
+    /// abort instead of submitting against a stale Space snapshot.
+    space_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     asking_count: usize,
     /// Screen Recording and Accessibility, as last checked.
     permissions: permissions::Status,
@@ -1148,6 +1151,7 @@ impl Shell {
             space_moves: Default::default(),
             space_gathering: false,
             space_gather_again: false,
+            space_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             asking_count: 0,
             permissions: permissions::status(),
             notifications: notify::Auth::Unknown,
@@ -1365,6 +1369,8 @@ impl Shell {
                 self.close_picker(true, cx);
             }
             Native::ScreensChanged => {
+                self.space_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 self.sync_glow(cx);
                 self.core.update(cx, |core, cx| {
                     core.repark(cx);
@@ -1377,7 +1383,11 @@ impl Shell {
                 self.schedule_regather(cx);
                 self.check_spaces(cx);
             }
-            Native::SpaceChanged => self.gather_stray_spaces(cx),
+            Native::SpaceChanged => {
+                self.space_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.gather_stray_spaces(cx);
+            }
             Native::ColorsChanged => {
                 super::theme::set_accent(native::accent());
                 self.repaint(cx);
@@ -9189,18 +9199,31 @@ open -a AeroSpace";
                         Some(false) => continue,
                         Some(true) => {}
                     }
-                    let (own, users, frame) = cx
+                    let (own, users, frame, on_hidden_space) = cx
                         .background_executor()
                         .spawn(async move {
                             // By owner too: a remote panel may miss a
                             // targeted lookup while the full list has it.
-                            (
-                                cg::display_bounds(id),
-                                user_screens(),
-                                cg::routing_window_bounds(target),
-                            )
+                            let own = cg::display_bounds(id);
+                            let users = user_screens();
+                            let frame = cg::routing_window_bounds(target);
+                            // A window on a hidden Space can be absent from
+                            // the frame lookup while still alive in SkyLight;
+                            // never let regather count it as vanished.
+                            let on_hidden_space = frame.is_none() && {
+                                let (held, unshown) = cg::spaces(target.window_id);
+                                held > 0 && unshown > 0
+                            };
+                            (own, users, frame, on_hidden_space)
                         })
                         .await;
+                    if on_hidden_space {
+                        log::debug!(
+                            "regather: window {window} of display {id} is still on a hidden Space; keeping record"
+                        );
+                        let _ = this.update(cx, |shell, cx| shell.gather_stray_spaces(cx));
+                        continue;
+                    }
                     // The mark as the step is decided, with no wait between
                     // this and marking: a placement may have dropped it
                     // during the look.
@@ -9410,78 +9433,135 @@ open -a AeroSpace";
     /// meanwhile runs one more after it.
     pub fn gather_stray_spaces(&mut self, cx: &mut Context<Self>) {
         use agent_screen_model::spaces::{self, Candidate};
+        use std::sync::atomic::Ordering;
         if self.space_gathering {
             self.space_gather_again = true;
             return;
         }
         self.space_gathering = true;
+        let space_epoch = self.space_epoch.clone();
         cx.spawn(async move |this, cx| {
             loop {
-                let Ok(windows) = this.update(cx, |shell, cx| {
+                let Ok((epoch, windows)) = this.update(cx, |shell, cx| {
                     shell.space_gather_again = false;
-                    shell.recorded_on_spaces(cx)
+                    (
+                        shell.space_epoch.load(Ordering::SeqCst),
+                        shell.recorded_on_spaces(cx),
+                    )
                 }) else {
                     return;
                 };
-                let (windows, moves) = if windows.is_empty() {
-                    (windows, Vec::new())
+                let (uuids, moves) = if windows.is_empty() {
+                    (HashMap::new(), Some(Vec::new()))
                 } else {
                     cx.background_executor()
                         .spawn(async move {
-                            let displays = cg::display_spaces();
-                            let mut uuids = HashMap::new();
+                            let Some(displays) = cg::display_spaces() else {
+                                return (HashMap::new(), None);
+                            };
+                            let mut uuids: HashMap<DisplayId, Option<String>> = HashMap::new();
                             let candidates: Vec<Candidate> = windows
                                 .iter()
-                                .filter_map(|&(id, target)| {
+                                .filter_map(|(&window, &(id, _pid))| {
                                     let uuid = uuids
                                         .entry(id)
                                         .or_insert_with(|| cg::display_uuid(id))
                                         .clone()?;
                                     Some(Candidate {
-                                        window: target.window_id,
+                                        window,
                                         display_uuid: uuid,
-                                        window_spaces: cg::window_spaces(target.window_id)?,
+                                        window_spaces: cg::window_spaces(window)?,
                                     })
                                 })
                                 .collect();
                             let moves = spaces::stray_moves(&displays, &candidates);
-                            (windows, moves)
+                            let resolved: HashMap<DisplayId, String> = uuids
+                                .into_iter()
+                                .filter_map(|(id, u)| u.map(|u| (id, u)))
+                                .collect();
+                            (resolved, Some(moves))
                         })
                         .await
                 };
-                let Ok(wanted) = this.update(cx, |shell, _| shell.space_moves.wanted(&moves)) else {
-                    return;
-                };
-                for (window, space) in wanted {
-                    let Some(&(id, target)) =
-                        windows.iter().find(|(_, t)| t.window_id == window)
+                if let Some(moves) = moves {
+                    let Ok(wanted) = this.update(cx, |shell, _| shell.space_moves.wanted(&moves))
                     else {
-                        continue;
+                        return;
                     };
-                    let owns = this
-                        .update(cx, |shell, cx| shell.owns_on_spaces(id, target, cx))
-                        .unwrap_or(false);
-                    if !owns {
-                        continue;
-                    }
-                    let moved = cx
-                        .background_executor()
-                        .spawn(async move { cg::move_window_to_space(window, space) })
-                        .await;
-                    if moved {
-                        log::info!("spaces: moved window {window} of display {id} to Space {space}");
-                    } else {
-                        static SAID: std::sync::Once = std::sync::Once::new();
-                        SAID.call_once(|| {
-                            log::warn!(
-                                "spaces: this macOS can't move window {window} of display {id} to Space {space}: SkyLight lacks the bridged Space move"
-                            )
-                        });
+                    for (idx, &(window, space)) in wanted.iter().enumerate() {
+                        let check = this
+                            .update(cx, |shell, cx| {
+                                if shell.space_gather_again
+                                    || shell.space_epoch.load(Ordering::SeqCst) != epoch
+                                {
+                                    for &(w, s) in &wanted[idx..] {
+                                        shell.space_moves.forget(w, s);
+                                    }
+                                    return None;
+                                }
+                                let owner = shell
+                                    .core
+                                    .read(cx)
+                                    .displays
+                                    .space_eligible()
+                                    .get(&window)
+                                    .copied();
+                                let Some((id, pid)) = owner else {
+                                    shell.space_moves.forget(window, space);
+                                    return Some(None);
+                                };
+                                let Some(uuid) = uuids.get(&id).cloned() else {
+                                    shell.space_moves.forget(window, space);
+                                    return Some(None);
+                                };
+                                Some(Some((id, pid, uuid, windows::times_returned(window))))
+                            })
+                            .ok();
+                        let Some(step) = check else {
+                            return;
+                        };
+                        let Some(entry) = step else {
+                            // A newer Space/screen change arrived: abandon stale moves and rescan.
+                            break;
+                        };
+                        let Some((id, pid, uuid, seen)) = entry else {
+                            continue;
+                        };
+                        let epoch_ref = space_epoch.clone();
+                        let outcome = cx
+                            .background_executor()
+                            .spawn(async move {
+                                windows::move_to_space_unless_returned(
+                                    window, id, pid, &uuid, space, seen, &epoch_ref, epoch,
+                                )
+                            })
+                            .await;
+                        match outcome {
+                            windows::SpaceMove::Moved => {
+                                log::info!(
+                                    "spaces: moved window {window} of display {id} to Space {space}"
+                                );
+                            }
+                            windows::SpaceMove::Skipped => {
+                                let _ = this.update(cx, |shell, _| {
+                                    shell.space_moves.forget(window, space);
+                                });
+                            }
+                            windows::SpaceMove::Unavailable => {
+                                static SAID: std::sync::Once = std::sync::Once::new();
+                                SAID.call_once(|| {
+                                    log::warn!(
+                                        "spaces: this macOS can't move window {window} of display {id} to Space {space}: SkyLight lacks the bridged Space move"
+                                    )
+                                });
+                            }
+                        }
                     }
                 }
                 let again = this
                     .update(cx, |shell, _| {
-                        let again = shell.space_gather_again;
+                        let again = shell.space_gather_again
+                            || shell.space_epoch.load(Ordering::SeqCst) != epoch;
                         if !again {
                             shell.space_gathering = false;
                         }
@@ -9496,34 +9576,13 @@ open -a AeroSpace";
         .detach();
     }
 
-    /// The windows recorded on live Agent Displays the user hasn't taken
-    /// over, without ones that left on their own: those a Space move may
-    /// bring back.
-    fn recorded_on_spaces(&self, cx: &App) -> Vec<(DisplayId, WindowTarget)> {
-        self.core
-            .read(cx)
-            .displays
-            .virtual_displays()
-            .filter(|d| !d.is_ended() && !d.takeover)
-            .flat_map(|d| {
-                d.records
-                    .values()
-                    .filter(|r| !r.left)
-                    .map(move |r| (d.id, r.target))
-            })
-            .collect()
-    }
-
-    /// Whether `target` is still recorded on live display `id`, not taken
-    /// over and not left on its own.
-    fn owns_on_spaces(&self, id: DisplayId, target: WindowTarget, cx: &App) -> bool {
-        self.core
-            .read(cx)
-            .displays
-            .get(id)
-            .filter(|d| !d.is_ended() && !d.takeover)
-            .and_then(|d| d.records.get(&target.window_id))
-            .is_some_and(|r| r.target == target && !r.left)
+    /// Canonical owners of windows on live, session-owned Agent Displays not
+    /// in Takeover and not marked as having left on their own.
+    fn recorded_on_spaces(
+        &self,
+        cx: &App,
+    ) -> std::collections::BTreeMap<agent_screen_model::model::WindowId, (DisplayId, i32)> {
+        self.core.read(cx).displays.space_eligible()
     }
 
     /// The windows recorded on live Agent Displays.

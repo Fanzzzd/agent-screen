@@ -1,6 +1,7 @@
 #import "AgentScreenPrivate.h"
 
 #import <dlfcn.h>
+#import <limits.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
@@ -46,7 +47,7 @@ static void *SSFindLocalSymbol(const void *inImage, const char *symbol);
 static void SSResolve(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_GLOBAL);
+        void *skylight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_GLOBAL);
         SS.postToPid = (PostToPidFn)dlsym(RTLD_DEFAULT, "SLEventPostToPid");
         SS.setAuthMessage = (SetAuthMessageFn)dlsym(RTLD_DEFAULT, "SLEventSetAuthenticationMessage");
         SS.setWindowLocation = (SetWindowLocationFn)dlsym(RTLD_DEFAULT, "CGEventSetWindowLocation");
@@ -61,11 +62,14 @@ static void SSResolve(void) {
         // Moving another app's window between Spaces: macOS 14.5 made
         // SLSMoveWindowsToManagedSpace do nothing for those, and yabai
         // queues this operation instead, through a function SkyLight
-        // doesn't export.
-        if (objc_getClass("SLSBridgedMoveWindowsToManagedSpaceOperation") != Nil) {
-            SS.performBridged = (PerformBridgedFn)SSFindLocalSymbol(
-                dlsym(RTLD_DEFAULT, "SLSMainConnectionID"),
-                "__ZL54SLSPerformAsynchronousBridgedWindowManagementOperationP47SLSAsynchronousBridgedWindowManagementOperation");
+        // doesn't export. Pin the anchor specifically to the SkyLight image.
+        if (skylight != NULL && objc_getClass("SLSBridgedMoveWindowsToManagedSpaceOperation") != Nil) {
+            void *anchor = dlsym(skylight, "SLSMainConnectionID");
+            if (anchor != NULL) {
+                SS.performBridged = (PerformBridgedFn)SSFindLocalSymbol(
+                    anchor,
+                    "__ZL54SLSPerformAsynchronousBridgedWindowManagementOperationP47SLSAsynchronousBridgedWindowManagementOperation");
+            }
         }
     });
 }
@@ -272,6 +276,14 @@ int SSSpansDisplaysSetting(void) {
     return result;
 }
 
+// A Space id from a Spaces-list dictionary: ManagedSpaceID, else id64.
+static uint64_t SSSpaceID(id space) {
+    if (![space isKindOfClass:[NSDictionary class]]) return 0;
+    id value = ((NSDictionary *)space)[@"ManagedSpaceID"];
+    if (![value isKindOfClass:[NSNumber class]]) value = ((NSDictionary *)space)[@"id64"];
+    return [value isKindOfClass:[NSNumber class]] ? [(NSNumber *)value unsignedLongLongValue] : 0;
+}
+
 // How many Spaces hold `windowID`, as SSWindowSpaceCount, -1 if SkyLight
 // can't say; and into `unshown`, how many of them no display shows now,
 // -1 if SkyLight can't say. A window its app closed but keeps stays on
@@ -296,10 +308,8 @@ int SSWindowSpaces(CGWindowID windowID, int *unshown) {
             NSMutableSet *shown = [NSMutableSet set];
             for (id entry in (__bridge NSArray *)managed) {
                 if (![entry isKindOfClass:[NSDictionary class]]) continue;
-                id current = ((NSDictionary *)entry)[@"Current Space"];
-                if (![current isKindOfClass:[NSDictionary class]]) continue;
-                id space = ((NSDictionary *)current)[@"id64"];
-                if ([space isKindOfClass:[NSNumber class]]) [shown addObject:space];
+                uint64_t spaceID = SSSpaceID(((NSDictionary *)entry)[@"Current Space"]);
+                if (spaceID != 0) [shown addObject:@(spaceID)];
             }
             CFRelease(managed);
             int count = 0;
@@ -313,36 +323,64 @@ int SSWindowSpaces(CGWindowID windowID, int *unshown) {
 }
 
 // The address of a symbol the image holding `inImage` has in its symbol
-// table but doesn't export, as yabai finds it; NULL when absent.
+// table but doesn't export, as yabai finds it; NULL when absent or if any
+// Mach-O table bound is invalid.
 static void *SSFindLocalSymbol(const void *inImage, const char *symbol) {
+    if (inImage == NULL || symbol == NULL) return NULL;
+    size_t symlen = strlen(symbol);
+    if (symlen == 0) return NULL;
     Dl_info info;
-    if (inImage == NULL || dladdr(inImage, &info) == 0 || info.dli_fbase == NULL) return NULL;
+    if (dladdr(inImage, &info) == 0 || info.dli_fbase == NULL) return NULL;
     const struct mach_header_64 *header = (const struct mach_header_64 *)info.dli_fbase;
     if (header->magic != MH_MAGIC_64) return NULL;
     const struct segment_command_64 *text = NULL, *linkedit = NULL;
     const struct symtab_command *symtab = NULL;
-    const uint8_t *command = (const uint8_t *)(header + 1);
+    const uint8_t *cmdsStart = (const uint8_t *)(header + 1);
+    const uint8_t *cmdsEnd = cmdsStart + header->sizeofcmds;
+    if (cmdsEnd < cmdsStart) return NULL;
+    const uint8_t *command = cmdsStart;
     for (uint32_t i = 0; i < header->ncmds; i++) {
+        if ((size_t)(cmdsEnd - command) < sizeof(struct load_command)) return NULL;
         const struct load_command *load = (const struct load_command *)command;
+        if (load->cmdsize < sizeof(struct load_command) ||
+            (size_t)(cmdsEnd - command) < load->cmdsize) {
+            return NULL;
+        }
         if (load->cmd == LC_SEGMENT_64) {
+            if (load->cmdsize < sizeof(struct segment_command_64)) return NULL;
             const struct segment_command_64 *segment = (const struct segment_command_64 *)command;
             if (strncmp(segment->segname, SEG_TEXT, sizeof(segment->segname)) == 0) text = segment;
             if (strncmp(segment->segname, SEG_LINKEDIT, sizeof(segment->segname)) == 0) linkedit = segment;
         } else if (load->cmd == LC_SYMTAB) {
+            if (load->cmdsize < sizeof(struct symtab_command)) return NULL;
             symtab = (const struct symtab_command *)command;
         }
         command += load->cmdsize;
     }
     if (text == NULL || linkedit == NULL || symtab == NULL) return NULL;
+    if (text->vmsize == 0 || linkedit->filesize == 0 || linkedit->vmsize < linkedit->filesize) return NULL;
+    uint64_t leStart = linkedit->fileoff;
+    uint64_t leEnd = leStart + linkedit->filesize;
+    if (leEnd < leStart) return NULL;
+    uint64_t symBytes = (uint64_t)symtab->nsyms * sizeof(struct nlist_64);
+    if (symtab->symoff < leStart || symtab->symoff > leEnd || symBytes > leEnd - symtab->symoff) return NULL;
+    if (symtab->stroff < leStart || symtab->stroff > leEnd || (uint64_t)symtab->strsize > leEnd - symtab->stroff) return NULL;
+
     intptr_t slide = (intptr_t)header - (intptr_t)text->vmaddr;
-    intptr_t base = (intptr_t)linkedit->vmaddr - (intptr_t)linkedit->fileoff + slide;
-    const struct nlist_64 *symbols = (const struct nlist_64 *)(base + symtab->symoff);
-    const char *strings = (const char *)(base + symtab->stroff);
+    uintptr_t base = (uintptr_t)((intptr_t)linkedit->vmaddr - (intptr_t)linkedit->fileoff + slide);
+    const struct nlist_64 *symbols = (const struct nlist_64 *)(base + (uintptr_t)symtab->symoff);
+    const char *strings = (const char *)(base + (uintptr_t)symtab->stroff);
     for (uint32_t i = 0; i < symtab->nsyms; i++) {
+        uint8_t nType = symbols[i].n_type;
+        if ((nType & N_STAB) != 0 || (nType & N_TYPE) != N_SECT) continue;
+        uint64_t addr = symbols[i].n_value;
+        if (addr < text->vmaddr || addr - text->vmaddr >= text->vmsize) continue;
         uint32_t index = symbols[i].n_un.n_strx;
         if (index == 0 || index >= symtab->strsize) continue;
-        if (strcmp(strings + index, symbol) == 0 && symbols[i].n_value != 0) {
-            return (void *)((intptr_t)symbols[i].n_value + slide);
+        size_t avail = (size_t)(symtab->strsize - index);
+        if (symlen >= avail) continue;
+        if (memcmp(strings + index, symbol, symlen + 1) == 0) {
+            return (void *)((intptr_t)addr + slide);
         }
     }
     return NULL;
@@ -353,24 +391,17 @@ static void *SSFindLocalSymbol(const void *inImage, const char *symbol) {
 - (instancetype)initWithWindows:(NSArray *)windows spaceID:(uint64_t)spaceID;
 @end
 
-// A Space id from a Spaces-list dictionary: ManagedSpaceID, else id64.
-static uint64_t SSSpaceID(id space) {
-    if (![space isKindOfClass:[NSDictionary class]]) return 0;
-    id value = ((NSDictionary *)space)[@"ManagedSpaceID"];
-    if (![value isKindOfClass:[NSNumber class]]) value = ((NSDictionary *)space)[@"id64"];
-    return [value isKindOfClass:[NSNumber class]] ? [(NSNumber *)value unsignedLongLongValue] : 0;
-}
-
 // Each display of the window server's managed Spaces list, one per line
 // into `out` of `size` bytes: its identifier, the Space it shows, and its
 // desktops the user can switch to (type 0, without fullscreen Spaces or
-// ones an app made), tab-separated, the desktops comma-separated. The
-// number of lines, or -1 if SkyLight can't say. Reads only.
+// ones an app made), tab-separated, the desktops comma-separated. Returns
+// the required buffer size including the NUL terminator, or -1 if SkyLight
+// can't say or `size < 0`. Reads only.
 int SSDisplaySpaces(char *out, int size) {
     SSResolve();
     typedef CFArrayRef (*CopyFn)(uint32_t);
     CopyFn copy = (CopyFn)dlsym(RTLD_DEFAULT, "SLSCopyManagedDisplaySpaces");
-    if (copy == NULL || SS.mainConnectionID == NULL || out == NULL || size < 1) return -1;
+    if (copy == NULL || SS.mainConnectionID == NULL || size < 0) return -1;
     CFArrayRef list = copy(SS.mainConnectionID());
     if (list == NULL) return -1;
     NSArray *displays = (__bridge_transfer NSArray *)list;
@@ -396,8 +427,13 @@ int SSDisplaySpaces(char *out, int size) {
                                                     [user componentsJoinedByString:@","]]];
     }
     const char *joined = [[lines componentsJoinedByString:@"\n"] UTF8String];
-    strlcpy(out, joined ? joined : "", (size_t)size);
-    return (int)lines.count;
+    const char *utf8 = joined ? joined : "";
+    size_t len = strlen(utf8);
+    if (len >= (size_t)INT_MAX) return -1;
+    if (out != NULL && size > 0) {
+        strlcpy(out, utf8, (size_t)size);
+    }
+    return (int)(len + 1);
 }
 
 // The ids of the Spaces that hold `windowID`, up to `capacity` into `out`;

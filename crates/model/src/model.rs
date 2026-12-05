@@ -611,6 +611,9 @@ impl<H> Display<H> {
     }
 }
 
+/// Canonical owners of windows eligible for Space regather (`window_id -> (display_id, pid)`).
+pub type SpaceEligibleMap = BTreeMap<WindowId, (DisplayId, i32)>;
+
 pub struct Displays<H> {
     pub list: Vec<Display<H>>,
     next_lifetime: u64,
@@ -624,6 +627,10 @@ pub struct Displays<H> {
     /// Optional shared snapshot updated automatically whenever window records
     /// or display states change (L3).
     owners_sink: Option<std::sync::Arc<std::sync::RwLock<BTreeMap<WindowId, DisplayId>>>>,
+    /// Optional shared snapshot of windows eligible for Space regather:
+    /// canonical owner is a live virtual display not in Takeover, record not
+    /// returned/given/left (`window_id -> (display_id, pid)`).
+    space_eligible_sink: Option<std::sync::Arc<std::sync::RwLock<SpaceEligibleMap>>>,
     /// Every window's Window Turn: its holder's state, the session it goes
     /// back to and the sessions in line for it (ADR 0030).
     pub turns: crate::window_turn::Turns,
@@ -639,6 +646,7 @@ impl<H> Default for Displays<H> {
             sessions: Sessions::default(),
             endings: Endings::new(),
             owners_sink: None,
+            space_eligible_sink: None,
             turns: Default::default(),
             transit: Default::default(),
         }
@@ -872,11 +880,26 @@ impl<H> Displays<H> {
         self.publish_recorded_owners();
     }
 
+    /// Bind a shared map of windows eligible for Space regather, updated
+    /// synchronously on every record, leave, Takeover, or lifecycle mutation.
+    pub fn bind_space_eligible(
+        &mut self,
+        sink: std::sync::Arc<std::sync::RwLock<SpaceEligibleMap>>,
+    ) {
+        self.space_eligible_sink = Some(sink);
+        self.publish_recorded_owners();
+    }
+
     pub(crate) fn publish_recorded_owners(&self) {
         if let Some(sink) = &self.owners_sink
             && let Ok(mut guard) = sink.write()
         {
             *guard = self.recorded_owners();
+        }
+        if let Some(sink) = &self.space_eligible_sink
+            && let Ok(mut guard) = sink.write()
+        {
+            *guard = self.space_eligible();
         }
     }
 
@@ -898,6 +921,7 @@ impl<H> Displays<H> {
     pub fn mark_left_on(&mut self, id: DisplayId, window: WindowId, left: bool) {
         if let Some(record) = self.get_mut(id).and_then(|d| d.records.get_mut(&window)) {
             record.left = left;
+            self.publish_recorded_owners();
         }
     }
 
@@ -1253,6 +1277,28 @@ impl<H> Displays<H> {
                 if !d.returned.contains(&w) && !d.given.contains(&w) {
                     out.entry(w).or_insert(d.id);
                 }
+            }
+        }
+        out
+    }
+
+    /// Canonical owners for windows eligible to be moved back to their Agent
+    /// Display's Space: resolves duplicate records via [`recorded_owners`],
+    /// keeps only live session-owned virtual displays not in Takeover, and
+    /// skips records marked as having left on their own.
+    pub fn space_eligible(&self) -> SpaceEligibleMap {
+        let mut out = BTreeMap::new();
+        for (window, id) in self.recorded_owners() {
+            let Some(d) = self.get(id) else {
+                continue;
+            };
+            if !d.is_virtual() || !d.is_live() || d.takeover {
+                continue;
+            }
+            if let Some(record) = d.records.get(&window)
+                && !record.left
+            {
+                out.insert(window, (id, record.target.pid));
             }
         }
         out
@@ -3675,6 +3721,46 @@ mod tests {
         assert_eq!(owners.get(&41), Some(&10));
         assert_eq!(owners.get(&42), Some(&8));
         assert_eq!(owners.get(&43), Some(&7));
+    }
+
+    #[test]
+    fn space_eligible_resolves_canonical_owner_and_tracks_takeover_and_left() {
+        let mut d = two_of_one_session();
+        let sink = std::sync::Arc::new(std::sync::RwLock::new(BTreeMap::new()));
+        d.bind_space_eligible(sink.clone());
+        // Ownerless Peek display (id 10): never eligible for Space regather.
+        d.add(10, "Agent Screen 4".into(), DEFAULT_SIZE, None, ());
+        d.claim_on(10, launched(41), Origin::Placed, None);
+        // Duplicate record on both Peek (10) and live display (7): canonical owner is 7.
+        d.claim_on(10, launched(42), Origin::Placed, None);
+        d.claim_on(7, launched(42), Origin::Placed, None);
+        // Duplicate record on two live displays (7 and 8): canonical owner is first live (7).
+        d.claim_on(7, launched(43), Origin::Placed, None);
+        d.claim_on(8, launched(43), Origin::Placed, None);
+        // Review/ended display (9): excluded.
+        d.claim_on(9, launched(44), Origin::Placed, None);
+        assert!(d.end(9, EndReason::Finished));
+
+        let snap = || sink.read().unwrap().clone();
+        assert_eq!(snap().get(&41), None);
+        assert_eq!(snap().get(&42), Some(&(7, launched(42).pid)));
+        assert_eq!(snap().get(&43), Some(&(7, launched(43).pid)));
+        assert_eq!(snap().get(&44), None);
+
+        // Marking `left` removes window from the eligible sink immediately.
+        d.mark_left_on(7, 42, true);
+        assert_eq!(snap().get(&42), None);
+        assert_eq!(snap().get(&43), Some(&(7, launched(43).pid)));
+        d.mark_left_on(7, 42, false);
+        assert_eq!(snap().get(&42), Some(&(7, launched(42).pid)));
+
+        // Takeover on display 7 excludes its windows immediately, and hand-back restores them.
+        assert!(!d.begin_takeover(7).is_empty());
+        assert_eq!(snap().get(&42), None);
+        assert_eq!(snap().get(&43), None);
+        assert!(!d.end_takeover(7).is_empty());
+        assert_eq!(snap().get(&42), Some(&(7, launched(42).pid)));
+        assert_eq!(snap().get(&43), Some(&(7, launched(43).pid)));
     }
 
     /// A failed Handover puts the window's record back as it was; the

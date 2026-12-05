@@ -89,7 +89,7 @@ int SSManagedDisplayIdentifiers(char *out, int size);
 int SSSpansDisplaysSetting(void);
 /// SLSCopyManagedDisplaySpaces: one line per display into `out`, its
 /// identifier, a tab, its current Space, a tab, and its type-0 Spaces
-/// comma-separated; the number of lines, -1 if unknown.
+/// comma-separated; returns required buffer size including NUL, or -1 if unknown.
 int SSDisplaySpaces(char *out, int size);
 /// SLSCopySpacesForWindows: the ids of the Spaces that hold a window, up to
 /// `capacity`, into `out`; how many hold it, -1 if unknown.

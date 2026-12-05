@@ -113,6 +113,15 @@ impl MoveTracker {
             .filter(|&(window, space)| self.asked.insert(window, space) != Some(space))
             .collect()
     }
+
+    /// Clear a pending entry when a move was skipped before submission
+    /// (for example due to a concurrent Space switch or Takeover), so a
+    /// later pass can retry if the window still needs it.
+    pub fn forget(&mut self, window: u32, space: u64) {
+        if self.asked.get(&window) == Some(&space) {
+            self.asked.remove(&window);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -215,6 +224,18 @@ mod tests {
         // Back on a shown Space, or no longer recorded.
         assert!(tracker.wanted(&[]).is_empty());
         // It strays again to the same Space: asked again.
+        assert_eq!(tracker.wanted(&[(7, 10)]), vec![(7, 10)]);
+    }
+
+    #[test]
+    fn the_tracker_retries_a_move_that_was_skipped_before_submission() {
+        let mut tracker = MoveTracker::default();
+        assert_eq!(tracker.wanted(&[(7, 10)]), vec![(7, 10)]);
+        // A different target Space doesn't clear the newer entry.
+        tracker.forget(7, 99);
+        assert!(tracker.wanted(&[(7, 10)]).is_empty());
+        // Matching (window, space) clears so the next pass asks again.
+        tracker.forget(7, 10);
         assert_eq!(tracker.wanted(&[(7, 10)]), vec![(7, 10)]);
     }
 

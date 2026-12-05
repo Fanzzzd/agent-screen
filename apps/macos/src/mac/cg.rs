@@ -271,41 +271,78 @@ pub fn display_uuid(id: DisplayId) -> Option<String> {
     super::colorsync::uuid_of(id)
 }
 
-/// Each display's Spaces, as the window server lists them; empty when
-/// SkyLight can't say. Reads only, about 0.1 ms.
-pub fn display_spaces() -> Vec<agent_screen_model::spaces::DisplaySpaces> {
-    let mut buffer = vec![0 as std::ffi::c_char; 16 * 1024];
-    let count = unsafe { SSDisplaySpaces(buffer.as_mut_ptr(), buffer.len() as i32) };
-    if count <= 0 {
-        return Vec::new();
+/// Each display's Spaces, as the window server lists them; None when
+/// SkyLight can't say or a complete list couldn't be read without
+/// truncation. Reads only, about 0.1 ms.
+pub fn display_spaces() -> Option<Vec<agent_screen_model::spaces::DisplaySpaces>> {
+    const INITIAL: usize = 16 * 1024;
+    const MAX: usize = 2 * 1024 * 1024;
+    let mut buffer = vec![0 as std::ffi::c_char; INITIAL];
+    let mut needed = unsafe { SSDisplaySpaces(buffer.as_mut_ptr(), buffer.len() as i32) };
+    if needed <= 0 {
+        return None;
+    }
+    if (needed as usize) > buffer.len() {
+        if (needed as usize) > MAX {
+            return None;
+        }
+        buffer.resize(needed as usize, 0);
+        needed = unsafe { SSDisplaySpaces(buffer.as_mut_ptr(), buffer.len() as i32) };
+        if needed <= 0 || (needed as usize) > buffer.len() {
+            return None;
+        }
     }
     let text = unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }.to_string_lossy();
-    text.lines()
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
-            let uuid = fields.next()?.to_string();
-            let current = fields.next()?.parse().ok()?;
-            let user_spaces = fields
-                .next()
-                .unwrap_or("")
-                .split(',')
-                .filter_map(|s| s.parse().ok())
-                .collect();
-            Some(agent_screen_model::spaces::DisplaySpaces {
-                uuid,
-                current,
-                user_spaces,
-            })
-        })
-        .collect()
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split('\t');
+        let uuid = fields.next()?.to_string();
+        let current = fields.next()?.parse().ok()?;
+        let user_field = fields.next()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        let mut user_spaces = Vec::new();
+        if !user_field.is_empty() {
+            for part in user_field.split(',') {
+                user_spaces.push(part.parse().ok()?);
+            }
+        }
+        out.push(agent_screen_model::spaces::DisplaySpaces {
+            uuid,
+            current,
+            user_spaces,
+        });
+    }
+    Some(out)
 }
 
-/// The Spaces that hold a window, None when SkyLight can't say. Empty for
-/// one its app ordered out.
+/// The Spaces that hold a window, None when SkyLight can't say or a
+/// complete list couldn't be read without truncation. Empty for one its
+/// app ordered out.
 pub fn window_spaces(window: u32) -> Option<Vec<u64>> {
-    let mut spaces = [0u64; 32];
-    let count = unsafe { SSWindowSpaceIDs(window, spaces.as_mut_ptr(), spaces.len() as i32) };
-    (count >= 0).then(|| spaces[..(count as usize).min(spaces.len())].to_vec())
+    const INITIAL: usize = 32;
+    const MAX: usize = 4096;
+    let mut spaces = vec![0u64; INITIAL];
+    let mut count = unsafe { SSWindowSpaceIDs(window, spaces.as_mut_ptr(), spaces.len() as i32) };
+    if count < 0 {
+        return None;
+    }
+    if (count as usize) > spaces.len() {
+        if (count as usize) > MAX {
+            return None;
+        }
+        spaces.resize(count as usize, 0);
+        count = unsafe { SSWindowSpaceIDs(window, spaces.as_mut_ptr(), spaces.len() as i32) };
+        if count < 0 || (count as usize) > spaces.len() {
+            return None;
+        }
+    }
+    spaces.truncate(count as usize);
+    Some(spaces)
 }
 
 /// Ask the window server to move another app's window to a Space, never

@@ -271,7 +271,9 @@ pub(super) async fn handle(
         }
         // Each display's Spaces, as the Space gather reads them.
         "debugSpaces" => {
-            let displays = off(cx, crate::mac::cg::display_spaces).await;
+            let displays = off(cx, crate::mac::cg::display_spaces)
+                .await
+                .unwrap_or_default();
             Ok(json!({
                 "displays": displays
                     .iter()
