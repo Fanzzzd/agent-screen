@@ -1071,6 +1071,20 @@ impl<H> Displays<H> {
             .is_some_and(|d| !d.is_ended() && d.session() == session)
     }
 
+    /// The generation of live display `id`: its `lifetime`, which every new
+    /// display and every Spare reclaim takes fresh from a counter that never
+    /// repeats. `None` once it ended or is gone.
+    pub fn live_generation(&self, id: DisplayId) -> Option<u64> {
+        self.get(id).filter(|d| !d.is_ended()).map(|d| d.lifetime)
+    }
+
+    /// Whether display `id` is still the live display a call saw with
+    /// `generation`. A same-session Spare reclaim keeps the id and the
+    /// session, so only the generation tells it from the display that ended.
+    pub fn is_same_live_display(&self, id: DisplayId, generation: u64) -> bool {
+        self.live_generation(id) == Some(generation)
+    }
+
     /// Why display `id` ended: a listed one's own reason, or the one kept
     /// after it was removed. `None` while it is live, or for an id this
     /// app never ended.
@@ -2148,6 +2162,49 @@ mod tests {
         let mut d = Displays::default();
         d.add(7, "Agent Screen 1".into(), DEFAULT_SIZE, owner(1), ());
         d
+    }
+
+    #[test]
+    fn a_same_session_spare_reclaim_takes_a_new_generation() {
+        let mut d = displays();
+        let old = d.live_generation(7).unwrap();
+        assert!(d.is_same_live_display(7, old));
+        d.end(7, EndReason::Finished);
+        d.remove(7);
+        d.add(7, "Agent Screen 1".into(), DEFAULT_SIZE, owner(1), ());
+        let new = d.live_generation(7).unwrap();
+        assert!(new > old);
+        assert!(d.in_use_by(7, Some("s")));
+        assert!(!d.is_same_live_display(7, old));
+        assert!(d.is_same_live_display(7, new));
+    }
+
+    #[test]
+    fn another_sessions_spare_reclaim_takes_a_new_generation() {
+        let mut d = displays();
+        let old = d.live_generation(7).unwrap();
+        d.end(7, EndReason::Finished);
+        d.remove(7);
+        let other = Some(Owner {
+            session_key: "t".into(),
+            ..owner(2).unwrap()
+        });
+        d.add(7, "Agent Screen 1".into(), DEFAULT_SIZE, other, ());
+        assert!(!d.is_same_live_display(7, old));
+        assert_ne!(d.live_generation(7), Some(old));
+    }
+
+    #[test]
+    fn an_ended_or_closed_display_has_no_live_generation() {
+        for reason in [EndReason::Finished, EndReason::ClosedByUser] {
+            let mut d = displays();
+            let gen_ = d.live_generation(7).unwrap();
+            d.end(7, reason);
+            assert_eq!(d.live_generation(7), None);
+            assert!(!d.is_same_live_display(7, gen_));
+            d.remove(7);
+            assert_eq!(d.live_generation(7), None);
+        }
     }
 
     /// ADR 0031: a window on the Transit Display is the user's for

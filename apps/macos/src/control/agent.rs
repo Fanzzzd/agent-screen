@@ -1123,6 +1123,7 @@ async fn handle_one(
             }
             match HOLDS.with(|h| h.borrow_mut().remove(&id)) {
                 Some(Hold::Pipe(drag)) => {
+                    let generation = live_generation(&core, id, cx);
                     if forwarder_stopped(&core, id, cx) {
                         off(cx, move || drag.cancel()).await;
                         return Err(ControlError::takeover(format!(
@@ -1141,6 +1142,16 @@ async fn handle_one(
                         return Err(ControlError::failed(format!(
                             "the move didn't reach the page, so the button was let go: {e}"
                         )));
+                    }
+                    if let Err(err) = ensure_still_acting(
+                        &core,
+                        id,
+                        generation,
+                        "during the move; the button was let go",
+                        cx,
+                    ) {
+                        off(cx, move || drag.cancel()).await;
+                        return Err(err);
                     }
                     HOLDS.with(|h| h.borrow_mut().insert(id, Hold::Pipe(drag)));
                     return reply(json!({}));
@@ -2478,6 +2489,7 @@ async fn mouse_button_action(
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
     let id = input_display(core, p, cx).await?;
+    let generation = live_generation(core, id, cx);
     // The pop-up the agent's screenshot showed where the press goes, if it
     // is aimed at one: no route presses anything else (#348).
     let aim = aimed_popup(p).filter(|_| down);
@@ -2493,10 +2505,12 @@ async fn mouse_button_action(
     if down {
         outside_menu_bar(id, point)?;
         guard_agent_point(core, id, point, cx).await?;
+        ensure_still_acting(core, id, generation, "before the press started", cx)?;
     }
     let grabbed = GRAB.with(|g| g.borrow_mut().remove(&id));
     if down && let Some(grab) = title_bar_for(id, point, aim, cx).await {
         aimed_at(id, p, aim, point, cx).await?;
+        ensure_still_acting(core, id, generation, "while the press started", cx)?;
         show_pointer(core, id, point, true, cx);
         let window = grab.target.window_id;
         GRAB.with(|g| g.borrow_mut().insert(id, grab));
@@ -2510,6 +2524,9 @@ async fn mouse_button_action(
         )));
     }
     let modifiers = modifiers(p)?;
+    if down {
+        ensure_still_acting(core, id, generation, "before the press started", cx)?;
+    }
     // A press in a web page goes through the app's DevTools pipe,
     // and so do the moves and the release after it (#37, ADR 0010).
     let held = HOLDS.with(|h| h.borrow_mut().remove(&id));
@@ -2541,17 +2558,15 @@ async fn mouse_button_action(
         ));
     }
     if down {
-        match web_route(point, cx).await {
+        let route = web_route(point, cx).await;
+        ensure_still_acting(core, id, generation, "before the press was sent", cx)?;
+        match route {
             Route::Pipe(page) => {
-                if forwarder_stopped(core, id, cx) {
-                    return Err(ControlError::takeover(format!(
-                        "the user took over display {id}, so the press was not sent. Call wait_for_control to wait until they hand it back."
-                    )));
-                }
                 aimed_at(id, p, aim, point, cx).await?;
                 // Keys go to the window pressed, as after a click.
                 let window = page.window();
                 show_pointer(core, id, point, true, cx).focus(window).await;
+                ensure_still_acting(core, id, generation, "before the press was sent", cx)?;
                 let window = window.window_id;
                 let bits = modifier_bits(modifiers);
                 let drag = off(cx, move || devtools::Drag::press(page, point, bits))
@@ -2559,6 +2574,16 @@ async fn mouse_button_action(
                     .map_err(|e| {
                         ControlError::failed(format!("the press didn't reach the page: {e}"))
                     })?;
+                if let Err(err) = ensure_still_acting(
+                    core,
+                    id,
+                    generation,
+                    "while the press started; the button was let go",
+                    cx,
+                ) {
+                    off(cx, move || drag.cancel()).await;
+                    return Err(err);
+                }
                 HOLDS.with(|h| h.borrow_mut().insert(id, Hold::Pipe(drag)));
                 return Ok(Arm::Early(reply(json!({ "windowId": window }))));
             }
@@ -2581,6 +2606,7 @@ async fn mouse_button_action(
             Route::Posted => {}
         }
         shared_app::posted_press_allowed(point, "press", cx).await?;
+        ensure_still_acting(core, id, generation, "before the press was sent", cx)?;
     }
     let forwarder = show_pointer(core, id, point, down, cx);
     let Ok(hit) = forwarder
@@ -11527,6 +11553,7 @@ async fn input_display(
             .get(id)
             .and_then(|d| d.session().map(str::to_owned))
     });
+    let generation = live_generation(core, id, cx);
     // Remember the windows before the action, so the settle after it can
     // tell which windows the action opened.
     let before = cx
@@ -11542,6 +11569,15 @@ async fn input_display(
             "display {id} belongs to another session; call create_display to get yours"
         )));
     }
+    // The same session may have ended the display and taken its Spare back
+    // under the same id: the baseline is of the display that ended.
+    ensure_still_acting(
+        core,
+        id,
+        generation,
+        "while the action started; call create_display to get a display",
+        cx,
+    )?;
     // The action starts here, and so do the readings of what it opens:
     // the settle after it may wait out its whole 3 s (`LateScan`).
     let acted = Instant::now();
@@ -11558,6 +11594,42 @@ async fn input_display(
         )
     });
     Ok(id)
+}
+
+/// The generation of live display `id`, to check with `still_acting` after
+/// an await.
+fn live_generation(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) -> Option<u64> {
+    core.read_with(cx, |c, _| c.displays.live_generation(id))
+}
+
+/// Ensure display `id` is still the live display `generation` named and
+/// the user has not taken it over. Distinguishes active Takeover on the
+/// same generation (`takeover`) from teardown or Spare reclaim (`not_found`).
+fn ensure_still_acting(
+    core: &Entity<Core>,
+    id: DisplayId,
+    generation: Option<u64>,
+    context: &str,
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
+    core.read_with(cx, |c, _| {
+        let Some(g) = generation else {
+            return Err(ControlError::not_found(format!(
+                "display {id} ended {context}"
+            )));
+        };
+        if !c.displays.is_same_live_display(id, g) {
+            return Err(ControlError::not_found(format!(
+                "display {id} ended {context}"
+            )));
+        }
+        if c.displays.get(id).is_some_and(|d| d.takeover) {
+            return Err(ControlError::takeover(format!(
+                "the user took over display {id} {context}. Call wait_for_control to wait until they hand it back."
+            )));
+        }
+        Ok(())
+    })
 }
 
 /// The window on display `id` whose title bar is at a global point, held
@@ -11606,9 +11678,10 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// The user took the display over: an agent's drag held through a pipe
-/// lets go where it is, as a posted one does.
+/// The user took the display over: any title-bar grab ends, and an agent's
+/// drag held through a pipe lets go where it is, as a posted one does.
 pub fn release_hold(id: DisplayId) {
+    GRAB.with(|g| g.borrow_mut().remove(&id));
     if let Some(Hold::Pipe(drag)) = HOLDS.with(|h| h.borrow_mut().remove(&id)) {
         std::thread::spawn(move || drag.cancel());
     }
