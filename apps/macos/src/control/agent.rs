@@ -9709,7 +9709,8 @@ async fn settle_following(
     if !current(action) {
         return Err(superseded(target.window_id));
     }
-    claim(core, id, target, Origin::Launched, cx);
+    let origin = core.read_with(cx, |c, _| c.displays.adopted_origin(id, target.pid));
+    claim(core, id, target, origin, cx);
     // AeroSpace may take a placed window back to its own layout a moment
     // later; then look again a while after, and `guard_placed` keeps
     // looking for 3 s past the answer. Even one that ignores Agent Displays
@@ -9739,7 +9740,7 @@ async fn settle_following(
                     other.window_id
                 );
                 target = other;
-                claim(core, id, target, Origin::Launched, cx);
+                claim(core, id, target, origin, cx);
             }
             Next::Stop => {
                 return Err(ControlError::failed(format!(
