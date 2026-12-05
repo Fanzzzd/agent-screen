@@ -1654,6 +1654,44 @@ pub fn windows_minimized(pid: i32) -> Vec<(u32, bool)> {
         .collect()
 }
 
+/// Minimized state for each window id in `wanted` that Accessibility lists
+/// for `pid`, reading `AXWindows` once and querying `AXMinimized` only for
+/// the first matching element of each requested id.
+pub fn windows_minimized_for(
+    pid: i32,
+    wanted: &std::collections::HashSet<u32>,
+) -> std::collections::HashMap<u32, bool> {
+    if wanted.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let windows = elements_attribute(&application(pid), "AXWindows");
+    collect_minimized_for(&windows, wanted, |w| window_id(w), |w| is_minimized(w))
+}
+
+fn collect_minimized_for<T>(
+    windows: &[T],
+    wanted: &std::collections::HashSet<u32>,
+    mut get_id: impl FnMut(&T) -> Option<u32>,
+    mut read_minimized: impl FnMut(&T) -> bool,
+) -> std::collections::HashMap<u32, bool> {
+    let mut out = std::collections::HashMap::with_capacity(wanted.len());
+    if wanted.is_empty() {
+        return out;
+    }
+    for w in windows {
+        if let Some(id) = get_id(w)
+            && wanted.contains(&id)
+            && !out.contains_key(&id)
+        {
+            out.insert(id, read_minimized(w));
+            if out.len() == wanted.len() {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Minimize a window element, or bring it back from the Dock.
 pub fn set_minimized(window: &AXUIElement, minimized: bool) -> bool {
     set_attribute(window, "AXMinimized", CFBoolean::new(minimized))
@@ -2798,5 +2836,40 @@ mod batch_tests {
         let (actual, _) = collect_new_window_entries(&menus);
         assert_eq!(actual, expected);
         assert_eq!(pick_new_window(&actual), pick_new_window(&expected));
+    }
+
+    #[test]
+    fn collect_minimized_for_skips_unrelated_and_duplicate_windows_and_stops_early() {
+        let windows = [
+            (Some(100), true),  // unrelated
+            (Some(10), true),   // first match for 10
+            (Some(10), false),  // duplicate for 10 (ignored)
+            (None, true),       // unnumbered
+            (Some(20), false),  // first match for 20 (all wanted found -> stops)
+            (Some(200), false), // trailing unrelated (never even inspected for id)
+        ];
+        let wanted: std::collections::HashSet<u32> = [10, 20].into_iter().collect();
+        let mut id_reads = Vec::new();
+        let mut minimized_reads = Vec::new();
+        let got = collect_minimized_for(
+            &windows,
+            &wanted,
+            |(id, _)| {
+                id_reads.push(*id);
+                *id
+            },
+            |(id, minimized)| {
+                minimized_reads.push(*id);
+                *minimized
+            },
+        );
+        assert_eq!(got.get(&10), Some(&true));
+        assert_eq!(got.get(&20), Some(&false));
+        assert_eq!(got.len(), 2);
+        assert_eq!(minimized_reads, vec![Some(10), Some(20)]);
+        assert_eq!(
+            id_reads,
+            vec![Some(100), Some(10), Some(10), None, Some(20)]
+        );
     }
 }
