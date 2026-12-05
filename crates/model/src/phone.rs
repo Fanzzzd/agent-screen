@@ -1065,6 +1065,109 @@ pub fn map_viewer_point(
     ))
 }
 
+/// What the Viewer should send to a phone with direct input. `T` names the
+/// phone, so a lift always goes to the phone that got the matching down.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PointerAction<T> {
+    Down {
+        target: T,
+        point: (f64, f64),
+        click_count: i64,
+    },
+    Drag {
+        target: T,
+        point: (f64, f64),
+    },
+    Up {
+        target: T,
+        point: (f64, f64),
+        click_count: i64,
+    },
+}
+
+/// The user's left button on a direct phone in the Viewer. It makes sure a
+/// touch that went down is lifted exactly once, wherever the button comes up:
+/// inside the picture, outside it, outside the window, or never seen at all.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewerPointer<T> {
+    active: Option<(T, (f64, f64), i64)>,
+}
+
+impl<T> Default for ViewerPointer<T> {
+    fn default() -> Self {
+        Self { active: None }
+    }
+}
+
+impl<T: Clone> ViewerPointer<T> {
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// The phone holding a touch, if any.
+    pub fn target(&self) -> Option<&T> {
+        self.active.as_ref().map(|(t, _, _)| t)
+    }
+
+    /// Button went down on `target`. A touch still held from before is lifted first.
+    pub fn down(
+        &mut self,
+        target: T,
+        point: (f64, f64),
+        click_count: i64,
+    ) -> Vec<PointerAction<T>> {
+        let mut out: Vec<_> = self.cancel().into_iter().collect();
+        self.active = Some((target.clone(), point, click_count));
+        out.push(PointerAction::Down {
+            target,
+            point,
+            click_count,
+        });
+        out
+    }
+
+    /// Pointer moved. `dragging` is whether the button is still held. A move
+    /// without the button means the release was missed: lift now.
+    pub fn move_to(
+        &mut self,
+        dragging: bool,
+        point: Option<(f64, f64)>,
+    ) -> Option<PointerAction<T>> {
+        let (target, last, click_count) = self.active.as_mut()?;
+        if dragging {
+            let point = point?;
+            *last = point;
+            return Some(PointerAction::Drag {
+                target: target.clone(),
+                point,
+            });
+        }
+        let click_count = *click_count;
+        self.up(point, click_count)
+    }
+
+    /// Button came up (inside or outside the picture). `None` for a point
+    /// lifts where the finger last was. No-op when nothing is held.
+    pub fn up(&mut self, point: Option<(f64, f64)>, click_count: i64) -> Option<PointerAction<T>> {
+        let (target, last, _) = self.active.take()?;
+        Some(PointerAction::Up {
+            target,
+            point: point.unwrap_or(last),
+            click_count,
+        })
+    }
+
+    /// The phone went away (switch, unavailable, Viewer closed): lift where it was.
+    pub fn cancel(&mut self) -> Option<PointerAction<T>> {
+        let (target, last, click_count) = self.active.take()?;
+        Some(PointerAction::Up {
+            target,
+            point: last,
+            click_count,
+        })
+    }
+}
+
 /// Touch gesture synthesized from a user mouse press + drag + release in the Viewer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ViewerGesture {
@@ -1400,6 +1503,107 @@ pub fn is_leftover_tunnel(record: &TunnelRecord, ps_out: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn up_at(t: &'static str, p: (f64, f64), c: i64) -> PointerAction<&'static str> {
+        PointerAction::Up {
+            target: t,
+            point: p,
+            click_count: c,
+        }
+    }
+
+    #[test]
+    fn pointer_down_move_up_inside() {
+        let mut p = ViewerPointer::default();
+        assert_eq!(
+            p.down("a", (1.0, 2.0), 1),
+            vec![PointerAction::Down {
+                target: "a",
+                point: (1.0, 2.0),
+                click_count: 1
+            }]
+        );
+        assert_eq!(
+            p.move_to(true, Some((3.0, 4.0))),
+            Some(PointerAction::Drag {
+                target: "a",
+                point: (3.0, 4.0)
+            })
+        );
+        assert_eq!(p.up(Some((5.0, 6.0)), 1), Some(up_at("a", (5.0, 6.0), 1)));
+        assert!(!p.is_active());
+    }
+
+    #[test]
+    fn pointer_up_out_uses_clamped_point_or_last() {
+        let mut p = ViewerPointer::default();
+        p.down("a", (1.0, 1.0), 1);
+        p.move_to(true, Some((9.0, 9.0)));
+        assert_eq!(
+            p.up(Some((10.0, 10.0)), 1),
+            Some(up_at("a", (10.0, 10.0), 1))
+        );
+        p.down("a", (1.0, 1.0), 2);
+        p.move_to(true, Some((9.0, 8.0)));
+        assert_eq!(p.up(None, 2), Some(up_at("a", (9.0, 8.0), 2)));
+    }
+
+    #[test]
+    fn missed_release_is_caught_by_move_once() {
+        let mut p = ViewerPointer::default();
+        p.down("a", (1.0, 1.0), 1);
+        p.move_to(true, Some((2.0, 2.0)));
+        assert_eq!(p.move_to(false, None), Some(up_at("a", (2.0, 2.0), 1)));
+        assert_eq!(p.move_to(false, Some((3.0, 3.0))), None);
+        assert_eq!(p.up(None, 1), None);
+    }
+
+    #[test]
+    fn move_without_button_lifts_at_given_point() {
+        let mut p = ViewerPointer::default();
+        p.down("a", (1.0, 1.0), 1);
+        assert_eq!(
+            p.move_to(false, Some((7.0, 7.0))),
+            Some(up_at("a", (7.0, 7.0), 1))
+        );
+    }
+
+    #[test]
+    fn no_duplicate_up_after_up_out() {
+        let mut p = ViewerPointer::default();
+        p.down("a", (1.0, 1.0), 1);
+        assert!(p.up(Some((2.0, 2.0)), 1).is_some());
+        assert_eq!(p.move_to(false, Some((3.0, 3.0))), None);
+        assert_eq!(p.cancel(), None);
+    }
+
+    #[test]
+    fn idle_pointer_ignores_everything() {
+        let mut p: ViewerPointer<&str> = ViewerPointer::default();
+        assert_eq!(p.move_to(true, Some((1.0, 1.0))), None);
+        assert_eq!(p.up(Some((1.0, 1.0)), 1), None);
+        assert_eq!(p.cancel(), None);
+    }
+
+    #[test]
+    fn cancel_lifts_on_the_original_phone() {
+        let mut p = ViewerPointer::default();
+        p.down("a", (1.0, 1.0), 1);
+        p.move_to(true, Some((4.0, 5.0)));
+        assert_eq!(p.target(), Some(&"a"));
+        assert_eq!(p.cancel(), Some(up_at("a", (4.0, 5.0), 1)));
+        assert_eq!(p.target(), None);
+    }
+
+    #[test]
+    fn down_while_held_lifts_the_old_touch_first() {
+        let mut p = ViewerPointer::default();
+        p.down("a", (1.0, 1.0), 1);
+        let out = p.down("b", (2.0, 2.0), 1);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0], up_at("a", (1.0, 1.0), 1));
+        assert_eq!(p.target(), Some(&"b"));
+    }
 
     #[test]
     fn side_keys_are_only_those_the_phone_can_press() {

@@ -293,6 +293,8 @@ struct ActiveTransport {
     window_capture: Option<Arc<Mutex<WindowCapture>>>,
     /// Live scrcpy session when streaming an Android phone.
     scrcpy: Option<scrcpy::Session>,
+    /// Phone id owning `scrcpy`, so teardown drains queued Viewer lifts first.
+    scrcpy_phone: Option<PhoneId>,
 }
 
 impl ActiveTransport {
@@ -304,8 +306,16 @@ impl ActiveTransport {
             std::thread::spawn(move || drop(cap));
         }
         if let Some(session) = self.scrcpy.take() {
-            // Teardown waits on adb: never on the main thread.
-            std::thread::spawn(move || drop(session));
+            // Teardown waits on adb: never on the main thread. Hand off via the
+            // phone's FIFO input queue so any already-queued Viewer PointerUp
+            // writes to scrcpy before the session closes.
+            if let Some(phone_id) = self.scrcpy_phone.take() {
+                super::enqueue_viewer_job(&phone_id, move || {
+                    std::thread::spawn(move || drop(session));
+                });
+            } else {
+                std::thread::spawn(move || drop(session));
+            }
         }
     }
 }
@@ -734,6 +744,7 @@ impl PhoneStreams {
                                         push_active: Arc::new(AtomicBool::new(true)),
                                         window_capture: Some(Arc::new(Mutex::new(cap))),
                                         scrcpy: None,
+                                        scrcpy_phone: None,
                                     });
                                     true
                                 })
@@ -784,6 +795,7 @@ impl PhoneStreams {
                                 push_active,
                                 window_capture: None,
                                 scrcpy: None,
+                                scrcpy_phone: None,
                             });
                             true
                         })
@@ -976,6 +988,7 @@ async fn start_scrcpy(
                 push_active: push_active.clone(),
                 window_capture: None,
                 scrcpy: Some(session),
+                scrcpy_phone: Some(id.to_string()),
             });
             Ok(())
         })
