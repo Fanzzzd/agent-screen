@@ -265,28 +265,56 @@ fn checked(text: String, expected: &Yaml) -> Result<String, String> {
     }
 }
 
-/// The trailing `# ...` comment of a value, with the spaces before it. A
-/// `#` inside quotes isn't one.
+/// The trailing `# ...` comment of a value, with the spaces before it.
+/// Quotes only start at the beginning of a scalar (or flow-collection item),
+/// so an apostrophe inside a plain scalar like `/tmp/O'Brien` does not hide a
+/// real trailing comment.
 fn trailing_comment(region: &str) -> &str {
     let mut quote: Option<char> = None;
     let mut escaped = false;
     let mut prev_space = true;
-    for (i, c) in region.char_indices() {
+    let mut can_quote = true;
+    let mut flow_depth: usize = 0;
+    let mut chars = region.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
         match quote {
-            Some(q) => {
+            Some('"') => {
                 if escaped {
                     escaped = false;
-                } else if c == '\\' && q == '"' {
+                } else if c == '\\' {
                     escaped = true;
-                } else if c == q {
+                } else if c == '"' {
                     quote = None;
                 }
             }
-            None if c == '"' || c == '\'' => quote = Some(c),
-            None if c == '#' && prev_space => {
-                return &region[region[..i].trim_end().len()..];
+            Some('\'') => {
+                if c == '\'' {
+                    if chars.peek().is_some_and(|&(_, next)| next == '\'') {
+                        chars.next();
+                    } else {
+                        quote = None;
+                    }
+                }
             }
-            None => {}
+            Some(_) => unreachable!(),
+            None => {
+                if c == '#' && prev_space {
+                    return &region[region[..i].trim_end().len()..];
+                } else if c.is_whitespace() {
+                    // Leading whitespace before a scalar keeps `can_quote` as-is.
+                } else if can_quote && (c == '"' || c == '\'') {
+                    quote = Some(c);
+                    can_quote = false;
+                } else if c == '[' || c == '{' {
+                    flow_depth += 1;
+                    can_quote = true;
+                } else if c == ']' || c == '}' {
+                    flow_depth = flow_depth.saturating_sub(1);
+                    can_quote = false;
+                } else {
+                    can_quote = flow_depth > 0 && (c == ',' || c == ':');
+                }
+            }
         }
         prev_space = c.is_whitespace();
     }
@@ -354,7 +382,13 @@ fn edit_in_place(
         } else {
             body.find(':')?
         };
-        let comment = trailing_comment(&body[colon + 1..]);
+        let value_region = &body[colon + 1..];
+        // Block scalars (`|` / `>`) span indented lines below whose contents
+        // may start with `#`, so fall back instead of stranding their body.
+        if value_region.trim_start().starts_with(['|', '>']) {
+            return None;
+        }
+        let comment = trailing_comment(value_region);
         replaced.push((
             i,
             format!("{pad}{}: {new}{comment}{}", &body[..colon], eol_of(i)),
@@ -611,6 +645,40 @@ mod tests {
             load(&text).unwrap()["extensions"]["agent-screen"]["args"][0].as_str(),
             Some("mcp")
         );
+    }
+
+    #[test]
+    fn plain_scalar_with_apostrophe_keeps_comment_and_block_scalar_does_not_strand_body() {
+        // An apostrophe inside a plain scalar must not hide the trailing comment.
+        let plain = "extensions:\n  agent-screen:\n    type: stdio\n    name: agent-screen\n    cmd: /tmp/O'Brien#old # keep me\n    args: [mcp]\n    enabled: true\n    envs: {}\n    env_keys: []\n    timeout: 700\n";
+        let repaired = with_entry(plain, EXE).unwrap();
+        assert!(
+            repaired.contains(&format!("    cmd: {EXE:?} # keep me\n")),
+            "{repaired}"
+        );
+        assert_eq!(state(&repaired, EXE), State::Connected);
+
+        // Single-quoted scalar with doubled apostrophe and '#' keeps trailing comment.
+        let single = "extensions:\n  agent-screen:\n    type: stdio\n    name: agent-screen\n    cmd: 'it''s # not a comment' # keep single\n    args: [mcp]\n    enabled: true\n    envs: {}\n    env_keys: []\n    timeout: 700\n";
+        let repaired_single = with_entry(single, EXE).unwrap();
+        assert!(
+            repaired_single.contains(&format!("    cmd: {EXE:?} # keep single\n")),
+            "{repaired_single}"
+        );
+
+        // Block scalar (`|` and `>`) whose body starts with `#` must not leave its
+        // body stranded as a YAML comment after repair.
+        for indicator in ["|", ">"] {
+            let block = format!(
+                "extensions:\n  agent-screen:\n    type: stdio\n    name: agent-screen\n    cmd: {indicator}\n      # old command\n    args: [mcp]\n    enabled: true\n    envs: {{}}\n    env_keys: []\n    timeout: 700\n"
+            );
+            let repaired_block = with_entry(&block, EXE).unwrap();
+            assert_eq!(state(&repaired_block, EXE), State::Connected);
+            assert!(
+                !repaired_block.contains("# old command"),
+                "block scalar body stranded as comment:\n{repaired_block}"
+            );
+        }
     }
 
     #[test]
