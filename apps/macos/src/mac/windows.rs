@@ -557,14 +557,19 @@ fn run_undo(
     let mut plan = undo.to_vec();
     let mut at = 0;
     let mut frame_restored = !plan.contains(&Undo::RestoreFrame);
+    let mut hide_timed_out = false;
     while let Some(step) = plan.get(at).copied() {
         let done = match step {
             Undo::HideApp => {
                 super::app::hide(pid);
-                wait_for(|| super::app::is_hidden(pid))
+                let ok = wait_for(|| super::app::is_hidden(pid));
+                if !ok {
+                    hide_timed_out = true;
+                }
+                ok
             }
             Undo::RestoreFrame => {
-                let ok = ax::set_frame(target, home).is_ok() || ax::set_frame(target, home).is_ok();
+                let ok = ax::restore_frame(window, home) || ax::restore_frame(window, home);
                 if ok {
                     frame_restored = true;
                 }
@@ -575,11 +580,22 @@ fn run_undo(
                     || (ax::set_minimized(window, true) && wait_for(|| ax::is_minimized(window)))
             }
             Undo::ShowApp => {
-                super::app::unhide(pid);
-                wait_for(|| !super::app::is_hidden(pid)) || {
-                    super::app::unhide(pid);
-                    wait_for(|| !super::app::is_hidden(pid))
+                let mut ok = ensure_unhidden(pid);
+                if ok && hide_timed_out {
+                    // A hide that timed out earlier can still land right after
+                    // the first visible read; settle briefly and unhide again
+                    // if the app flips hidden.
+                    for _ in 0..4 {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        if super::app::is_hidden(pid) {
+                            ok = ensure_unhidden(pid);
+                            if !ok {
+                                break;
+                            }
+                        }
+                    }
                 }
+                ok
             }
         };
         if done {
@@ -601,6 +617,15 @@ fn run_undo(
     UndoOutcome {
         minimized,
         frame_restored,
+    }
+}
+
+/// Ask `pid` to unhide and wait until it reads visible, retrying once.
+fn ensure_unhidden(pid: i32) -> bool {
+    super::app::unhide(pid);
+    wait_for(|| !super::app::is_hidden(pid)) || {
+        super::app::unhide(pid);
+        wait_for(|| !super::app::is_hidden(pid))
     }
 }
 

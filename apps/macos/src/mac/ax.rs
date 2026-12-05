@@ -1742,6 +1742,21 @@ pub fn set_frame(target: WindowTarget, frame: Rect) -> Result<(), MoveError> {
     })
 }
 
+/// Restore a window's exact origin and size, returning true only when
+/// Accessibility accepts both `AXPosition` and `AXSize`.
+pub fn restore_frame(window: &AXUIElement, frame: Rect) -> bool {
+    with_moves_direct(window, None, || {
+        let pos_ok = set_position(window, frame.x, frame.y);
+        let size_ok = set_size(window, frame.width, frame.height);
+        if pos_ok && size_ok {
+            Ok(())
+        } else {
+            Err(MoveError::Rejected)
+        }
+    })
+    .is_ok()
+}
+
 /// Put a window back at an exact frame for a caller that holds its
 /// process's input gate itself, as a real-input loan does.
 pub fn set_frame_holding_gate(window: &AXUIElement, frame: Rect) -> bool {
