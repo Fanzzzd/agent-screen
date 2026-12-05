@@ -31,6 +31,22 @@ pub fn state(text: &str, exe: &str) -> State {
     }
 }
 
+/// Sets `key` to `new`. An existing key stays in place with its leading
+/// comment lines, and the value keeps its spacing and trailing `# ...` comment.
+fn set_keeping_decor(entry: &mut dyn toml_edit::TableLike, key: &str, mut new: Item) {
+    match entry.get_mut(key) {
+        Some(old) => {
+            if let (Item::Value(old), Item::Value(new)) = (&*old, &mut new) {
+                *new.decor_mut() = old.decor().clone();
+            }
+            *old = new;
+        }
+        None => {
+            entry.insert(key, new);
+        }
+    }
+}
+
 /// The config with Agent Screen's entry running `exe`. Sets only command
 /// and args, and each timeout the entry lacks: the user's own keys and
 /// subtables in it (env, approvals, enabled, a timeout they chose), other
@@ -63,11 +79,11 @@ pub fn with_entry(text: &str, exe: &str) -> Result<String, String> {
         .and_then(Item::as_table_like_mut)
         .ok_or_else(|| format!("mcp_servers.{name} isn't a table"))?;
     if entry.get("command").and_then(Item::as_str) != Some(exe) {
-        entry.insert("command", value(exe));
+        set_keeping_decor(entry, "command", value(exe));
     }
     let args = entry.get("args").and_then(Item::as_array);
     if args.is_none_or(|a| a.len() != 1 || a.get(0).and_then(|v| v.as_str()) != Some("mcp")) {
-        entry.insert("args", value(Array::from_iter(["mcp"])));
+        set_keeping_decor(entry, "args", value(Array::from_iter(["mcp"])));
     }
     if !entry.contains_key("tool_timeout_sec") {
         entry.insert("tool_timeout_sec", value(TOOL_TIMEOUT));
@@ -173,6 +189,35 @@ mod tests {
         }
         assert!(!text.contains("tool_timeout_sec = 700"));
         assert!(text.contains("startup_timeout_sec = 30"));
+    }
+
+    #[test]
+    fn repairing_a_stale_command_and_args_keeps_their_comments() {
+        let before = "[mcp_servers.agent-screen]\n# which app\ncommand = \"/old # not a comment\" # keep me\n# how to start\nargs = [\"mcp\", \"--old\"] # and me\nenabled = false # mine\n";
+        let text = with_entry(before, EXE).unwrap();
+        assert!(runs(&text, EXE), "{text}");
+        for kept in [
+            "# which app\ncommand = ",
+            "\" # keep me\n",
+            "# how to start\nargs = [\"mcp\"] # and me\n",
+            "enabled = false # mine\n",
+        ] {
+            assert!(text.contains(kept), "lost {kept:?} from:\n{text}");
+        }
+        assert!(!text.contains("/old") && !text.contains("--old"), "{text}");
+        let doc: DocumentMut = text.parse().unwrap();
+        let entry = &doc["mcp_servers"]["agent-screen"];
+        assert_eq!(entry["args"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn repairing_an_inline_entry_keeps_its_spacing_and_comment() {
+        let before =
+            "[mcp_servers]\nagent-screen = { command = \"/old\", args = [\"x\"] } # mine\n";
+        let text = with_entry(before, EXE).unwrap();
+        assert!(runs(&text, EXE), "{text}");
+        assert!(text.contains("} # mine\n"), "{text}");
+        assert!(text.contains("args = [\"mcp\"]"), "{text}");
     }
 
     #[test]
