@@ -219,6 +219,9 @@ impl QueueState {
 /// Appends lines to one file on its own thread, in the order they arrive.
 struct Writer {
     state: Arc<(Mutex<QueueState>, Condvar, Condvar)>,
+    /// Serializes direct fallback writes when the writer thread is not alive
+    /// so sequence numbers complete strictly in order.
+    fallback_lock: Mutex<()>,
     path: PathBuf,
 }
 
@@ -258,7 +261,11 @@ impl Writer {
             let mut s = state.0.lock().unwrap_or_else(|e| e.into_inner());
             s.alive = false;
         }
-        Writer { state, path }
+        Writer {
+            state,
+            fallback_lock: Mutex::new(()),
+            path,
+        }
     }
 
     fn append(&self, line: String) {
@@ -277,26 +284,34 @@ impl Writer {
             return;
         }
         let (lock, work_cv, _) = &*self.state;
-        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if !s.alive {
+        let alive = {
+            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if s.alive {
+                if !critical && s.pending.len() >= QUEUE {
+                    s.dropped += 1;
+                    return;
+                }
+                s.pending.push_back(line);
+                s.next_seq += 1;
+                work_cv.notify_one();
+                return;
+            }
+            false
+        };
+        debug_assert!(!alive);
+        let _fallback = self.fallback_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = {
+            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
             let seq = s.next_seq + 1;
             s.next_seq = seq;
-            drop(s);
-            let ok = write_lines(&self.path, &[line]);
-            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
-            s.processed_seq = s.processed_seq.max(seq);
-            if !ok {
-                s.first_failed_seq.get_or_insert(seq);
-            }
-            return;
+            seq
+        };
+        let ok = write_lines(&self.path, &[line]);
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        s.processed_seq = seq;
+        if !ok {
+            s.first_failed_seq = Some(s.first_failed_seq.map_or(seq, |f| f.min(seq)));
         }
-        if !critical && s.pending.len() >= QUEUE {
-            s.dropped += 1;
-            return;
-        }
-        s.pending.push_back(line);
-        s.next_seq += 1;
-        work_cv.notify_one();
     }
 
     /// Waits (at most `FLUSH_WAIT`) until every line queued before the call is
@@ -345,6 +360,10 @@ impl Drop for AliveGuard {
         let (lock, _, done_cv) = &*self.0;
         let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
         s.alive = false;
+        if s.processed_seq < s.next_seq {
+            let abandoned = s.processed_seq + 1;
+            s.first_failed_seq = Some(s.first_failed_seq.map_or(abandoned, |f| f.min(abandoned)));
+        }
         done_cv.notify_all();
     }
 }
@@ -540,6 +559,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         writer.append("later succeeds\n".into());
         assert!(!writer.flush());
+        assert_eq!(std::fs::read_to_string(&dir).unwrap(), "later succeeds\n");
     }
 
     #[test]
