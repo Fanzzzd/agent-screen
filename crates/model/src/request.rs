@@ -619,16 +619,22 @@ impl<H> Displays<H> {
     /// The user takes the display over. Only a live Agent Display has an
     /// Agent Session to refuse. Empty when nothing changed.
     pub fn begin_takeover(&mut self, id: DisplayId) -> Vec<Effect> {
-        match self.live_mut(id) {
+        let changed = match self.live_mut(id) {
             Some(d) if !d.takeover && d.kind.capabilities().allows_takeover => {
                 d.takeover = true;
                 d.takeover_watch.reset();
-                vec![Effect::Takeover {
-                    display: id,
-                    on: true,
-                }]
+                true
             }
-            _ => Vec::new(),
+            _ => false,
+        };
+        if changed {
+            self.publish_recorded_owners();
+            vec![Effect::Takeover {
+                display: id,
+                on: true,
+            }]
+        } else {
+            Vec::new()
         }
     }
 
@@ -663,6 +669,7 @@ impl<H> Displays<H> {
             Woken::of(control.then_some(Kind::Control), Resolution::HandedBack)
         };
         d.requests.wake(woken);
+        self.publish_recorded_owners();
         vec![Effect::Takeover {
             display: id,
             on: false,

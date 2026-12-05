@@ -213,6 +213,7 @@ impl Core {
         display::set_side(park.side);
         let mut displays = Displays::default();
         displays.bind_recorded_owners(windows::recorded_owners_handle());
+        displays.bind_space_eligible(windows::space_eligible_handle());
         displays.transit = agent_screen_model::transit::Transit::new(crate::transit::load());
         Core {
             displays,

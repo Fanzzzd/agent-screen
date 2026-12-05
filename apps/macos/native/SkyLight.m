@@ -1,6 +1,12 @@
 #import "AgentScreenPrivate.h"
 
 #import <dlfcn.h>
+#import <limits.h>
+#import <mach-o/dyld.h>
+#import <mach-o/getsect.h>
+#import <mach-o/loader.h>
+#import <mach-o/nlist.h>
+#import <mach/vm_prot.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -21,6 +27,7 @@ typedef int32_t (*GetFrontProcessFn)(SSProcessSerialNumber *);
 typedef int32_t (*GetProcessForPIDFn)(pid_t, SSProcessSerialNumber *);
 typedef id (*AuthFactoryFn)(Class, SEL, void *, int32_t, uint32_t);
 typedef AXError (*AXGetWindowFn)(AXUIElementRef, CGWindowID *);
+typedef void (*PerformBridgedFn)(id);
 
 static struct {
     PostToPidFn postToPid;
@@ -34,12 +41,15 @@ static struct {
     GetFrontProcessFn getFrontProcess;
     GetProcessForPIDFn getProcessForPID;
     AXGetWindowFn axGetWindow;
+    PerformBridgedFn performBridged;
 } SS;
+
+static void *SSFindLocalSymbol(const void *inImage, const char *symbol);
 
 static void SSResolve(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_GLOBAL);
+        void *skylight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_GLOBAL);
         SS.postToPid = (PostToPidFn)dlsym(RTLD_DEFAULT, "SLEventPostToPid");
         SS.setAuthMessage = (SetAuthMessageFn)dlsym(RTLD_DEFAULT, "SLEventSetAuthenticationMessage");
         SS.setWindowLocation = (SetWindowLocationFn)dlsym(RTLD_DEFAULT, "CGEventSetWindowLocation");
@@ -51,6 +61,18 @@ static void SSResolve(void) {
         SS.getFrontProcess = (GetFrontProcessFn)dlsym(RTLD_DEFAULT, "_SLPSGetFrontProcess");
         SS.getProcessForPID = (GetProcessForPIDFn)dlsym(RTLD_DEFAULT, "GetProcessForPID");
         SS.axGetWindow = (AXGetWindowFn)dlsym(RTLD_DEFAULT, "_AXUIElementGetWindow");
+        // Moving another app's window between Spaces: macOS 14.5 made
+        // SLSMoveWindowsToManagedSpace do nothing for those, and yabai
+        // queues this operation instead, through a function SkyLight
+        // doesn't export. Pin the anchor specifically to the SkyLight image.
+        if (skylight != NULL && objc_getClass("SLSBridgedMoveWindowsToManagedSpaceOperation") != Nil) {
+            void *anchor = dlsym(skylight, "SLSMainConnectionID");
+            if (anchor != NULL) {
+                SS.performBridged = (PerformBridgedFn)SSFindLocalSymbol(
+                    anchor,
+                    "__ZL54SLSPerformAsynchronousBridgedWindowManagementOperationP47SLSAsynchronousBridgedWindowManagementOperation");
+            }
+        }
     });
 }
 
@@ -256,6 +278,14 @@ int SSSpansDisplaysSetting(void) {
     return result;
 }
 
+// A Space id from a Spaces-list dictionary: ManagedSpaceID, else id64.
+static uint64_t SSSpaceID(id space) {
+    if (![space isKindOfClass:[NSDictionary class]]) return 0;
+    id value = ((NSDictionary *)space)[@"ManagedSpaceID"];
+    if (![value isKindOfClass:[NSNumber class]]) value = ((NSDictionary *)space)[@"id64"];
+    return [value isKindOfClass:[NSNumber class]] ? [(NSNumber *)value unsignedLongLongValue] : 0;
+}
+
 // How many Spaces hold `windowID`, as SSWindowSpaceCount, -1 if SkyLight
 // can't say; and into `unshown`, how many of them no display shows now,
 // -1 if SkyLight can't say. A window its app closed but keeps stays on
@@ -280,10 +310,8 @@ int SSWindowSpaces(CGWindowID windowID, int *unshown) {
             NSMutableSet *shown = [NSMutableSet set];
             for (id entry in (__bridge NSArray *)managed) {
                 if (![entry isKindOfClass:[NSDictionary class]]) continue;
-                id current = ((NSDictionary *)entry)[@"Current Space"];
-                if (![current isKindOfClass:[NSDictionary class]]) continue;
-                id space = ((NSDictionary *)current)[@"id64"];
-                if ([space isKindOfClass:[NSNumber class]]) [shown addObject:space];
+                uint64_t spaceID = SSSpaceID(((NSDictionary *)entry)[@"Current Space"]);
+                if (spaceID != 0) [shown addObject:@(spaceID)];
             }
             CFRelease(managed);
             int count = 0;
@@ -294,4 +322,204 @@ int SSWindowSpaces(CGWindowID windowID, int *unshown) {
         }
     }
     return (int)held.count;
+}
+
+// The address of a symbol the image holding `inImage` has in its symbol
+// table but doesn't export, as yabai finds it; NULL when absent or if any
+// Mach-O table bound, runtime range, or executable section check fails.
+static void *SSFindLocalSymbol(const void *inImage, const char *symbol) {
+    if (inImage == NULL || symbol == NULL) return NULL;
+    size_t symlen = strlen(symbol);
+    if (symlen == 0) return NULL;
+    Dl_info info;
+    if (dladdr(inImage, &info) == 0 || info.dli_fbase == NULL) return NULL;
+    const struct mach_header_64 *header = (const struct mach_header_64 *)info.dli_fbase;
+    if (header->magic != MH_MAGIC_64) return NULL;
+    // Establish the mapped __TEXT bound via libmacho before dereferencing any
+    // load command, so malformed sizeofcmds can never read past __TEXT.
+    unsigned long mappedTextSize = 0;
+    const uint8_t *mappedText = getsegmentdata(header, SEG_TEXT, &mappedTextSize);
+    if (mappedText != (const uint8_t *)header ||
+        mappedTextSize < sizeof(struct mach_header_64) ||
+        (uint64_t)header->sizeofcmds > (uint64_t)mappedTextSize - sizeof(struct mach_header_64)) {
+        return NULL;
+    }
+    const struct segment_command_64 *text = NULL, *linkedit = NULL;
+    const struct symtab_command *symtab = NULL;
+    uintptr_t textStart = (uintptr_t)header;
+    uintptr_t cmdsStartAddr = 0, cmdsEndAddr = 0;
+    if (__builtin_add_overflow(textStart, sizeof(struct mach_header_64), &cmdsStartAddr)) return NULL;
+    if (__builtin_add_overflow(cmdsStartAddr, (uintptr_t)header->sizeofcmds, &cmdsEndAddr)) return NULL;
+    const uint8_t *command = (const uint8_t *)cmdsStartAddr;
+    const uint8_t *cmdsEnd = (const uint8_t *)cmdsEndAddr;
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        if ((size_t)(cmdsEnd - command) < sizeof(struct load_command)) return NULL;
+        const struct load_command *load = (const struct load_command *)command;
+        if (load->cmdsize < sizeof(struct load_command) ||
+            (size_t)(cmdsEnd - command) < load->cmdsize) {
+            return NULL;
+        }
+        if (load->cmd == LC_SEGMENT_64) {
+            if (load->cmdsize < sizeof(struct segment_command_64)) return NULL;
+            const struct segment_command_64 *segment = (const struct segment_command_64 *)command;
+            uint64_t sectBytes = (uint64_t)segment->nsects * sizeof(struct section_64);
+            if (sectBytes > load->cmdsize - sizeof(struct segment_command_64)) return NULL;
+            if (strncmp(segment->segname, SEG_TEXT, sizeof(segment->segname)) == 0) text = segment;
+            if (strncmp(segment->segname, SEG_LINKEDIT, sizeof(segment->segname)) == 0) linkedit = segment;
+        } else if (load->cmd == LC_SYMTAB) {
+            if (load->cmdsize < sizeof(struct symtab_command)) return NULL;
+            symtab = (const struct symtab_command *)command;
+        }
+        command += load->cmdsize;
+    }
+    if (text == NULL || linkedit == NULL || symtab == NULL) return NULL;
+    if ((text->initprot & VM_PROT_EXECUTE) == 0) return NULL;
+    if (text->vmsize < sizeof(struct mach_header_64) ||
+        (uint64_t)header->sizeofcmds > text->vmsize - sizeof(struct mach_header_64)) {
+        return NULL;
+    }
+    uintptr_t textEnd = 0;
+    if (__builtin_add_overflow(textStart, (uintptr_t)text->vmsize, &textEnd)) return NULL;
+    if (linkedit->filesize == 0 || linkedit->vmsize < linkedit->filesize) return NULL;
+    if (linkedit->vmaddr < text->vmaddr) return NULL;
+    uint64_t leDelta = linkedit->vmaddr - text->vmaddr;
+    uintptr_t leAddr = 0, leEndAddr = 0;
+    if (__builtin_add_overflow(textStart, (uintptr_t)leDelta, &leAddr)) return NULL;
+    if (__builtin_add_overflow(leAddr, (uintptr_t)linkedit->vmsize, &leEndAddr)) return NULL;
+
+    uint64_t leFileStart = linkedit->fileoff;
+    uint64_t leFileEnd = 0;
+    if (__builtin_add_overflow(leFileStart, linkedit->filesize, &leFileEnd)) return NULL;
+    uint64_t symBytes = (uint64_t)symtab->nsyms * sizeof(struct nlist_64);
+    if (symtab->symoff < leFileStart || symtab->symoff > leFileEnd ||
+        symBytes > leFileEnd - symtab->symoff) {
+        return NULL;
+    }
+    if (symtab->stroff < leFileStart || symtab->stroff > leFileEnd ||
+        (uint64_t)symtab->strsize > leFileEnd - symtab->stroff) {
+        return NULL;
+    }
+    uintptr_t symRel = (uintptr_t)(symtab->symoff - leFileStart);
+    uintptr_t strRel = (uintptr_t)(symtab->stroff - leFileStart);
+    uintptr_t symAddr = 0, strAddr = 0;
+    if (__builtin_add_overflow(leAddr, symRel, &symAddr)) return NULL;
+    if (__builtin_add_overflow(leAddr, strRel, &strAddr)) return NULL;
+    const struct nlist_64 *symbols = (const struct nlist_64 *)symAddr;
+    const char *strings = (const char *)strAddr;
+    const struct section_64 *textSects = (const struct section_64 *)(text + 1);
+    for (uint32_t i = 0; i < symtab->nsyms; i++) {
+        uint8_t nType = symbols[i].n_type;
+        if ((nType & N_STAB) != 0 || (nType & N_TYPE) != N_SECT) continue;
+        uint64_t addr = symbols[i].n_value;
+        if (addr < text->vmaddr || addr - text->vmaddr >= text->vmsize) continue;
+        uint32_t index = symbols[i].n_un.n_strx;
+        if (index == 0 || index >= symtab->strsize) continue;
+        size_t avail = (size_t)(symtab->strsize - index);
+        if (symlen >= avail) continue;
+        if (memcmp(strings + index, symbol, symlen + 1) != 0) continue;
+        bool inCodeSection = false;
+        for (uint32_t s = 0; s < text->nsects; s++) {
+            uint32_t flags = textSects[s].flags;
+            if ((flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) == 0) continue;
+            if (addr >= textSects[s].addr && addr - textSects[s].addr < textSects[s].size) {
+                inCodeSection = true;
+                break;
+            }
+        }
+        if (!inCodeSection) continue;
+        uintptr_t resolved = 0;
+        if (__builtin_add_overflow(textStart, (uintptr_t)(addr - text->vmaddr), &resolved) ||
+            resolved >= textEnd) {
+            return NULL;
+        }
+        return (void *)resolved;
+    }
+    return NULL;
+}
+
+// SLSBridgedMoveWindowsToManagedSpaceOperation's initializer.
+@protocol SSBridgedMove
+- (instancetype)initWithWindows:(NSArray *)windows spaceID:(uint64_t)spaceID;
+@end
+
+// Each display of the window server's managed Spaces list, one per line
+// into `out` of `size` bytes: its identifier, the Space it shows, and its
+// desktops the user can switch to (type 0, without fullscreen Spaces or
+// ones an app made), tab-separated, the desktops comma-separated. Returns
+// the required buffer size including the NUL terminator, or -1 if SkyLight
+// can't say or `size < 0`. Reads only.
+int SSDisplaySpaces(char *out, int size) {
+    SSResolve();
+    typedef CFArrayRef (*CopyFn)(uint32_t);
+    CopyFn copy = (CopyFn)dlsym(RTLD_DEFAULT, "SLSCopyManagedDisplaySpaces");
+    if (copy == NULL || SS.mainConnectionID == NULL || size < 0) return -1;
+    CFArrayRef list = copy(SS.mainConnectionID());
+    if (list == NULL) return -1;
+    NSArray *displays = (__bridge_transfer NSArray *)list;
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    for (id entry in displays) {
+        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+        id name = ((NSDictionary *)entry)[@"Display Identifier"];
+        uint64_t current = SSSpaceID(((NSDictionary *)entry)[@"Current Space"]);
+        if (![name isKindOfClass:[NSString class]] || current == 0) continue;
+        NSMutableArray<NSString *> *user = [NSMutableArray array];
+        id spaces = ((NSDictionary *)entry)[@"Spaces"];
+        if ([spaces isKindOfClass:[NSArray class]]) {
+            for (id space in (NSArray *)spaces) {
+                if (![space isKindOfClass:[NSDictionary class]]) continue;
+                id type = ((NSDictionary *)space)[@"type"];
+                uint64_t spaceID = SSSpaceID(space);
+                if ([type isKindOfClass:[NSNumber class]] && [(NSNumber *)type intValue] == 0 && spaceID != 0) {
+                    [user addObject:[NSString stringWithFormat:@"%llu", spaceID]];
+                }
+            }
+        }
+        [lines addObject:[NSString stringWithFormat:@"%@\t%llu\t%@", name, current,
+                                                    [user componentsJoinedByString:@","]]];
+    }
+    const char *joined = [[lines componentsJoinedByString:@"\n"] UTF8String];
+    const char *utf8 = joined ? joined : "";
+    size_t len = strlen(utf8);
+    if (len >= (size_t)INT_MAX) return -1;
+    if (out != NULL && size > 0) {
+        strlcpy(out, utf8, (size_t)size);
+    }
+    return (int)(len + 1);
+}
+
+// The ids of the Spaces that hold `windowID`, up to `capacity` into `out`;
+// how many hold it, or -1 if SkyLight can't say. Reads only.
+int SSWindowSpaceIDs(CGWindowID windowID, uint64_t *out, int capacity) {
+    SSResolve();
+    typedef CFArrayRef (*CopySpacesFn)(uint32_t, int32_t, CFArrayRef);
+    CopySpacesFn copySpaces = (CopySpacesFn)dlsym(RTLD_DEFAULT, "SLSCopySpacesForWindows");
+    if (copySpaces == NULL || SS.mainConnectionID == NULL) return -1;
+    NSArray *windows = @[@(windowID)];
+    // 0x7: the current Spaces, the others, and the user's.
+    CFArrayRef spaces = copySpaces(SS.mainConnectionID(), 0x7, (__bridge CFArrayRef)windows);
+    if (spaces == NULL) return -1;
+    NSArray *held = (__bridge_transfer NSArray *)spaces;
+    int count = 0;
+    for (id space in held) {
+        if (![space isKindOfClass:[NSNumber class]]) continue;
+        if (out != NULL && count < capacity) out[count] = [(NSNumber *)space unsignedLongLongValue];
+        count++;
+    }
+    return count;
+}
+
+// Ask the window server to move `windowID`, another app's window, to
+// `spaceID`. Asynchronous: the window is there by a later look, if macOS
+// lets it move. Nothing is focused, raised or switched. False when this
+// macOS lacks the operation.
+bool SSMoveWindowToSpace(CGWindowID windowID, uint64_t spaceID) {
+    SSResolve();
+    if (SS.performBridged == NULL) return false;
+    Class cls = objc_getClass("SLSBridgedMoveWindowsToManagedSpaceOperation");
+    if (cls == Nil || !class_respondsToSelector(cls, @selector(initWithWindows:spaceID:))) return false;
+    // Declared as an init method, so ARC owns what alloc and init return.
+    id<SSBridgedMove> operation = [(id<SSBridgedMove>)[cls alloc] initWithWindows:@[@(windowID)] spaceID:spaceID];
+    if (operation == nil) return false;
+    SS.performBridged(operation);
+    return true;
 }

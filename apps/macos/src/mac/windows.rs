@@ -704,8 +704,22 @@ fn wait_for_ms(ms: u64, mut done: impl FnMut() -> bool) -> bool {
 static RECORDED_OWNERS: LazyLock<Arc<RwLock<BTreeMap<u32, DisplayId>>>> =
     LazyLock::new(|| Arc::new(RwLock::new(BTreeMap::new())));
 
+static SPACE_ELIGIBLE: LazyLock<Arc<RwLock<agent_screen_model::model::SpaceEligibleMap>>> =
+    LazyLock::new(|| Arc::new(RwLock::new(BTreeMap::new())));
+
 pub fn recorded_owners_handle() -> Arc<RwLock<BTreeMap<u32, DisplayId>>> {
     RECORDED_OWNERS.clone()
+}
+
+pub fn space_eligible_handle() -> Arc<RwLock<agent_screen_model::model::SpaceEligibleMap>> {
+    SPACE_ELIGIBLE.clone()
+}
+
+pub fn space_eligible_owner(window_id: u32) -> Option<(DisplayId, i32)> {
+    SPACE_ELIGIBLE
+        .read()
+        .ok()
+        .and_then(|g| g.get(&window_id).copied())
 }
 
 pub fn recorded_owners_snapshot() -> BTreeMap<u32, DisplayId> {
@@ -1335,6 +1349,77 @@ pub fn put_back_unless_returned(
     LANES.unless_returned_since(target.window_id, seen, false, || {
         ax::move_into(target, bounds).map_err(|e| format!("{e:?}"))
     })
+}
+
+/// Outcome of attempting to move a stray window back to its display's Space
+/// inside the per-window move lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpaceMove {
+    /// Submitted to SkyLight.
+    Moved,
+    /// Skipped because Take Back, Takeover, display end, or a Space switch
+    /// made the move stale before submission.
+    Skipped,
+    /// This macOS lacks the bridged Space move operation.
+    Unavailable,
+}
+
+/// Move a recorded window back to its Agent Display's Space inside the
+/// per-window move lane: serialized with Take Back (`seen`), and re-validated
+/// against canonical live/non-takeover ownership, the Space-change epoch, and
+/// a fresh SkyLight Space snapshot immediately before submission. Blocking.
+#[allow(clippy::too_many_arguments)]
+pub fn move_to_space_unless_returned(
+    window: u32,
+    expected_display: DisplayId,
+    expected_pid: i32,
+    display_uuid: &str,
+    expected_space: u64,
+    seen: u64,
+    epoch: &std::sync::atomic::AtomicU64,
+    expected_epoch: u64,
+) -> SpaceMove {
+    use agent_screen_model::spaces::{self, Candidate};
+    use std::sync::atomic::Ordering;
+
+    match LANES.unless_returned_since(window, seen, false, || {
+        if space_eligible_owner(window) != Some((expected_display, expected_pid)) {
+            return Ok(SpaceMove::Skipped);
+        }
+        if epoch.load(Ordering::SeqCst) != expected_epoch {
+            return Ok(SpaceMove::Skipped);
+        }
+        let Some(displays) = cg::display_spaces() else {
+            return Ok(SpaceMove::Skipped);
+        };
+        let Some(window_spaces) = cg::window_spaces(window) else {
+            return Ok(SpaceMove::Skipped);
+        };
+        let still_needed = spaces::stray_moves(
+            &displays,
+            &[Candidate {
+                window,
+                display_uuid: display_uuid.to_string(),
+                window_spaces,
+            }],
+        ) == [(window, expected_space)];
+        if !still_needed {
+            return Ok(SpaceMove::Skipped);
+        }
+        if space_eligible_owner(window) != Some((expected_display, expected_pid))
+            || epoch.load(Ordering::SeqCst) != expected_epoch
+        {
+            return Ok(SpaceMove::Skipped);
+        }
+        if cg::move_window_to_space(window, expected_space) {
+            Ok(SpaceMove::Moved)
+        } else {
+            Ok(SpaceMove::Unavailable)
+        }
+    }) {
+        Ok(outcome) => outcome,
+        Err(_) => SpaceMove::Skipped,
+    }
 }
 
 /// Mark a window as the user's, after any move for the agent in flight,

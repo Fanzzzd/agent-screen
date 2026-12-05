@@ -112,6 +112,9 @@ pub enum Native {
     NotificationAuth(super::notify::Auth),
     /// Screens were added, removed or rearranged.
     ScreensChanged,
+    /// A display shows another Space now. Streams and parking stay as
+    /// they are: only windows stranded on a hidden Space move.
+    SpaceChanged,
     /// The accent color or another system color changed.
     ColorsChanged,
 }
@@ -2335,6 +2338,18 @@ pub fn watch_screens() {
             None,
             Some(&objc2_foundation::NSOperationQueue::mainQueue()),
             &again,
+        )
+    };
+    let observer: Retained<AnyObject> = observer.into();
+    keep(observer);
+    let space =
+        RcBlock::new(|_: NonNull<objc2_foundation::NSNotification>| send(Native::SpaceChanged));
+    let observer = unsafe {
+        workspace.addObserverForName_object_queue_usingBlock(
+            Some(objc2_app_kit::NSWorkspaceActiveSpaceDidChangeNotification),
+            None,
+            Some(&objc2_foundation::NSOperationQueue::mainQueue()),
+            &space,
         )
     };
     let observer: Retained<AnyObject> = observer.into();
