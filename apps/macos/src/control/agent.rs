@@ -2558,9 +2558,10 @@ async fn mouse_button_action(
         ));
     }
     if down {
-        match web_route(point, cx).await {
+        let route = web_route(point, cx).await;
+        ensure_still_acting(core, id, generation, "before the press was sent", cx)?;
+        match route {
             Route::Pipe(page) => {
-                ensure_still_acting(core, id, generation, "before the press was sent", cx)?;
                 aimed_at(id, p, aim, point, cx).await?;
                 // Keys go to the window pressed, as after a click.
                 let window = page.window();
