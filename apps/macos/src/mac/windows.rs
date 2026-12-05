@@ -510,11 +510,15 @@ pub fn put_back(target: WindowTarget, home: Rect) -> Result<(), String> {
     Ok(())
 }
 
-/// Do each of `undo` in turn, on through any that fails: each leaves the
-/// window nearer where the user left it. Blocking.
+/// Do each of `undo` in turn. A step that fails doesn't send the rest on
+/// blindly: `bring_out::after_failed` says what still runs, so the window
+/// is never drawn on the user's screen and the app is never left hidden.
+/// Blocking.
 fn run_undo(target: WindowTarget, window: &AXUIElement, home: Rect, undo: &[Undo]) {
     let pid = target.pid;
-    for step in undo {
+    let mut plan = undo.to_vec();
+    let mut at = 0;
+    while let Some(step) = plan.get(at).copied() {
         let done = match step {
             Undo::HideApp => {
                 super::app::hide(pid);
@@ -529,9 +533,13 @@ fn run_undo(target: WindowTarget, window: &AXUIElement, home: Rect, undo: &[Undo
                 true
             }
         };
-        if !done {
-            log::warn!("window {}: {step:?} didn't take", target.window_id);
+        if done {
+            at += 1;
+            continue;
         }
+        log::warn!("window {}: {step:?} didn't take", target.window_id);
+        plan = bring_out::after_failed(&plan, at);
+        at = 0;
     }
     // In the Dock it is on no display, and the window list gives a
     // minimized window no frame to see it leave by: its claim goes now.
@@ -1212,13 +1220,14 @@ pub fn times_returned(window: u32) -> u64 {
 
 /// Move a window handed over onto a display, unless it went home again
 /// since the hand-over was decided (`seen` from `times_returned`). It is
-/// the agent's to keep there from now on. Blocking.
+/// the agent's to keep there from now on. The frame it had in the Dock, when
+/// it came out of there: the one place that is decided. Blocking.
 pub fn place_handed_over(
     target: WindowTarget,
     display: DisplayId,
     screen_name: Option<&str>,
     seen: u64,
-) -> Result<(), String> {
+) -> Result<Option<Rect>, String> {
     LANES.unless_returned_since(target.window_id, seen, true, || {
         // Minimized: it comes out onto the display, and goes back to the
         // Dock if it can't be placed there.
@@ -1237,7 +1246,7 @@ pub fn place_handed_over(
                 log::warn!("window {}: {e}", target.window_id);
             }
         }
-        placed
+        placed.map(|()| docked)
     })
 }
 

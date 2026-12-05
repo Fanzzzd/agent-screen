@@ -8766,6 +8766,7 @@ impl Shell {
                     async move { windows::place_handed_over(target, id, screen.as_deref(), seen) },
                 )
                 .await;
+            let docked = placed.as_ref().ok().copied().flatten();
             let _ = this.update(cx, |shell, cx| {
                 let landed = shell.core.update(cx, |core, cx| {
                     cx.notify();
@@ -8774,6 +8775,9 @@ impl Shell {
                         // Back came since.
                         core.displays.abandon_hand_over(id, &ticket);
                         return false;
+                    }
+                    if let Some(frame) = docked {
+                        core.displays.note_docked(id, &ticket, frame);
                     }
                     let landed = core.displays.commit_hand_over(id, &ticket, named);
                     if landed {
@@ -8791,8 +8795,8 @@ impl Shell {
                     landed
                 });
                 match placed {
-                    Ok(()) if landed => shell.flash(cx),
-                    Ok(()) => {}
+                    Ok(_) if landed => shell.flash(cx),
+                    Ok(_) => {}
                     Err(error) => {
                         log::warn!("handover of window {} failed: {error}", target.window_id);
                         beep();

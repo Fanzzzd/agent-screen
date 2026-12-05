@@ -211,6 +211,18 @@ pub struct Home {
     pub minimized: bool,
 }
 
+impl Home {
+    /// The home of a window brought out of the Dock, at `frame`, its frame
+    /// there: back in the Dock, whatever Accessibility said of it before.
+    pub fn from_dock(frame: Rect) -> Home {
+        Home {
+            frame,
+            workspace: None,
+            minimized: true,
+        }
+    }
+}
+
 /// What a take-back changed on a display, for [`Display::give_back_failed`]
 /// when the window couldn't leave it.
 #[derive(Clone, PartialEq, Debug)]
@@ -1706,6 +1718,21 @@ impl<H> Displays<H> {
         true
     }
 
+    /// The window left the Dock for the display: its home is the Dock at
+    /// `frame`, whatever was read of it when it was claimed. Accessibility
+    /// may have timed out then, and the way back must not follow that.
+    pub fn note_docked(&mut self, id: DisplayId, ticket: &Ticket, frame: Rect) {
+        if !self.still_ours(id, ticket) {
+            return;
+        }
+        if let Some(r) = self
+            .get_mut(id)
+            .and_then(|d| d.records.get_mut(&ticket.target.window_id))
+        {
+            r.home = Some(Home::from_dock(frame));
+        }
+    }
+
     /// The window didn't move: put back what the claim changed, unless a
     /// Take Back or another hand-over has replaced it since.
     pub fn abandon_hand_over(&mut self, id: DisplayId, ticket: &Ticket) {
@@ -2947,6 +2974,29 @@ mod tests {
         assert!(d.confirm_hand_over(7, users(1), &ticket).is_ok());
         assert!(d.commit_hand_over(7, &ticket, None));
         assert!(!d.access(7).unwrap().excluded.contains(&1));
+    }
+
+    #[test]
+    fn a_window_brought_out_of_the_dock_goes_back_to_it_whatever_was_read() {
+        let frame = Rect::new(40.0, 50.0, 600.0, 400.0);
+        let dock = Home::from_dock(frame);
+        assert!(dock.minimized);
+        assert_eq!(dock.frame, frame);
+        assert_eq!(dock.workspace, None);
+        let mut d = displays();
+        // Accessibility timed out: the claim recorded it as not minimized.
+        let read = Home {
+            frame: Rect::new(1.0, 2.0, 3.0, 4.0),
+            workspace: Some("1".into()),
+            minimized: false,
+        };
+        let ticket = d
+            .hand_over(7, users(1), &Authority::Once, Some(read))
+            .unwrap();
+        d.note_docked(7, &ticket, frame);
+        assert!(d.commit_hand_over(7, &ticket, None));
+        let home = d.get(7).unwrap().records[&1].home.clone();
+        assert_eq!(home, Some(dock));
     }
 
     #[test]

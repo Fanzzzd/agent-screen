@@ -218,6 +218,9 @@ pub fn give_back(target: WindowTarget, home: Option<&Home>, main_name: Option<&s
                 log::warn!("could not put window {window} back in the Dock: {error}")
             }
         }
+        // Never on to the user's screen: un-minimized, it would draw
+        // there. It stays on the Agent Display, claimed, to try again.
+        return false;
     }
     if let Some(home) = home {
         if let Some(workspace) = &home.workspace
