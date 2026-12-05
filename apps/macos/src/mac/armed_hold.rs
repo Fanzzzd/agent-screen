@@ -231,6 +231,7 @@ pub fn disarm_if_empty() -> bool {
             if let Some(tap) = TAP.get() {
                 CGEvent::tap_enable(&tap.0, false);
             }
+            super::real_input::clear_held_user_buttons();
             log::info!("armed hold: off, nothing held");
             true
         }
@@ -283,6 +284,7 @@ pub fn finish(pointer: Option<(f64, f64)>, confirmed: bool) {
                     if let Some(tap) = TAP.get() {
                         CGEvent::tap_enable(&tap.0, false);
                     }
+                    super::real_input::clear_held_user_buttons();
                     break;
                 }
             }
@@ -325,6 +327,9 @@ fn send(held: &[(Kind, Held)], pointer: Option<(f64, f64)>, confirmed: bool) {
             CGEvent::set_location(Some(event), CGPoint::new(x, y));
         }
         CGEvent::set_integer_value_field(Some(event), CGEventField::EventSourceUserData, TAG);
+        if matches!(kind, Kind::MouseDown | Kind::MouseUp) {
+            super::real_input::replayed_user_buttons(CGEvent::r#type(Some(event)));
+        }
         // Past this hold's own tap, which stays on while it drains: sent
         // back through it at the HID level, they came in out of order.
         CGEvent::post(CGEventTapLocation::SessionEventTap, Some(event));
@@ -499,6 +504,8 @@ unsafe extern "C-unwind" fn seen(
             && let Some(copy) = CGEvent::new_copy(Some(cg))
         {
             held.push((input, Held(copy)));
+            drop(guard);
+            super::real_input::held_user_buttons(kind);
             return std::ptr::null_mut();
         }
         return event.as_ptr();
@@ -553,12 +560,12 @@ unsafe extern "C-unwind" fn seen(
             // user holds here, and in Auto their touch, which ends the
             // grant. In YOLO the operation runs on for `HELD_GRACE_MS`.
             if mode == Mode::Yolo {
-                super::real_input::user_buttons(kind);
+                super::real_input::held_user_buttons(kind);
                 if !was_holding {
                     grace_later(id);
                 }
             } else {
-                super::real_input::user_event(kind);
+                super::real_input::held_user_event(kind);
             }
             if verdict == ArmedVerdict::HoldAndEnd {
                 log::warn!("armed hold: full; the operation ends now");

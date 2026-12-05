@@ -8,6 +8,7 @@
 use super::native::{self, Native};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
+use agent_screen_model::key_hold::UserButtons;
 use agent_screen_model::menu_press;
 use agent_screen_model::real_click::{self, Event};
 use objc2_app_kit::NSEvent;
@@ -18,7 +19,7 @@ use objc2_core_graphics::{
     CGScrollEventUnit,
 };
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -36,20 +37,31 @@ static ARMED: AtomicBool = AtomicBool::new(false);
 static TOUCHED: AtomicBool = AtomicBool::new(false);
 /// A missing or disabled observer prevents real input.
 static WATCHING: AtomicBool = AtomicBool::new(false);
-/// A physical press of the user's takes precedence over releasing our
-/// synthetic button. Never synthesize an up over a physical down. One bit
-/// per button: left, right, other.
-static USER_DOWN: AtomicU8 = AtomicU8::new(0);
-const LEFT: u8 = 1;
-const RIGHT: u8 = 2;
-const OTHER: u8 = 4;
+/// The user's mouse buttons as `UserButtons` packs them: a press macOS has
+/// takes precedence over releasing our synthetic button, and one the armed
+/// hold swallowed does not. Lock-free, as the observer tap's callback
+/// updates it.
+static USER_DOWN: AtomicU16 = AtomicU16::new(0);
+const LEFT: u8 = UserButtons::LEFT;
+const RIGHT: u8 = UserButtons::RIGHT;
+const OTHER: u8 = UserButtons::OTHER;
 
-fn user_holds(bits: u8) -> bool {
-    USER_DOWN.load(Ordering::SeqCst) & bits != 0
+fn update_buttons(change: impl Fn(&mut UserButtons)) {
+    let _ = USER_DOWN.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |bits| {
+        let mut buttons = UserButtons::from_bits(bits);
+        change(&mut buttons);
+        Some(buttons.to_bits())
+    });
 }
-/// The user holds a mouse button, as the observer saw it.
+
+fn buttons() -> UserButtons {
+    UserButtons::from_bits(USER_DOWN.load(Ordering::SeqCst))
+}
+
+/// The user holds a mouse button, as the observer saw it or the armed hold
+/// swallowed it.
 pub fn user_button_down() -> bool {
-    user_holds(LEFT | RIGHT | OTHER)
+    buttons().any_down()
 }
 
 /// The app a loan is pressing in, 0 for none. The guard that gives the
@@ -215,6 +227,10 @@ pub fn debug_observer_timeout() {
 /// the presses it takes before this observer could see them.
 pub fn user_event(kind: CGEventType) {
     user_buttons(kind);
+    note_touch(kind);
+}
+
+fn note_touch(kind: CGEventType) {
     if ARMED.load(Ordering::SeqCst) && !TOUCHED.swap(true, Ordering::SeqCst) {
         // Which input it was: a grant that ends "at the user's touch" says
         // what touched it.
@@ -226,24 +242,47 @@ pub fn user_event(kind: CGEventType) {
 /// Note the buttons the user holds, from one event of theirs, and nothing
 /// else: in YOLO a held press doesn't end the grant at once.
 pub fn user_buttons(kind: CGEventType) {
-    let (down, bit) = match kind {
-        CGEventType::LeftMouseDown => (Some(true), LEFT),
-        CGEventType::LeftMouseUp => (Some(false), LEFT),
-        CGEventType::RightMouseDown => (Some(true), RIGHT),
-        CGEventType::RightMouseUp => (Some(false), RIGHT),
-        CGEventType::OtherMouseDown => (Some(true), OTHER),
-        CGEventType::OtherMouseUp => (Some(false), OTHER),
-        _ => (None, 0),
-    };
-    match down {
-        Some(true) => {
-            USER_DOWN.fetch_or(bit, Ordering::SeqCst);
-        }
-        Some(false) => {
-            USER_DOWN.fetch_and(!bit, Ordering::SeqCst);
-        }
-        None => {}
+    if let Some((down, bit)) = button_change(kind) {
+        update_buttons(|b| b.on_delivered(bit, down));
     }
+}
+
+fn button_change(kind: CGEventType) -> Option<(bool, u8)> {
+    Some(match kind {
+        CGEventType::LeftMouseDown => (true, LEFT),
+        CGEventType::LeftMouseUp => (false, LEFT),
+        CGEventType::RightMouseDown => (true, RIGHT),
+        CGEventType::RightMouseUp => (false, RIGHT),
+        CGEventType::OtherMouseDown => (true, OTHER),
+        CGEventType::OtherMouseUp => (false, OTHER),
+        _ => return None,
+    })
+}
+
+/// Note a button change the armed hold swallowed in YOLO: macOS has not
+/// seen it, so a loan still releases its own button.
+pub fn held_user_buttons(kind: CGEventType) {
+    if let Some((down, bit)) = button_change(kind) {
+        update_buttons(|b| b.on_held(bit, down));
+    }
+}
+
+/// `held_user_buttons`, and the touch that ends an Auto grant.
+pub fn held_user_event(kind: CGEventType) {
+    held_user_buttons(kind);
+    note_touch(kind);
+}
+
+/// The armed hold posted a held button change to macOS.
+pub fn replayed_user_buttons(kind: CGEventType) {
+    if let Some((down, bit)) = button_change(kind) {
+        update_buttons(|b| b.on_replayed(bit, down));
+    }
+}
+
+/// The armed hold is over: presses it never replayed are gone.
+pub fn clear_held_user_buttons() {
+    update_buttons(|b| b.clear_held());
 }
 
 /// Detach the mouse from the cursor for a YOLO loan, so the user's hand
@@ -798,7 +837,7 @@ struct Release {
 
 impl Drop for Release {
     fn drop(&mut self) {
-        if self.pressed && !user_holds(self.button) {
+        if self.pressed && buttons().should_release_synthetic(self.button) {
             let at = if touched() {
                 CGEvent::new(None)
                     .map(|e| CGEvent::location(Some(&e)))
@@ -840,7 +879,7 @@ fn inputs_busy() -> Option<&'static str> {
     if secure_blocked() {
         return Some("secure input is on, as for a password field");
     }
-    let held = user_holds(LEFT | RIGHT | OTHER)
+    let held = user_button_down()
         || (0..3).any(|button| unsafe {
             CGEventSourceButtonState(CGEventSourceStateID::CombinedSessionState, button)
         })
