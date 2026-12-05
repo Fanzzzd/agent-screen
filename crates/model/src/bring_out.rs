@@ -188,14 +188,35 @@ pub enum Undo {
 pub fn undo(reached: Option<Step>, app: &AppState) -> Vec<Undo> {
     match reached {
         None => vec![],
-        Some(Step::Shown) => put_back(app),
-        // Each step's inverse, the last first.
-        Some(last) => Step::ORDER
-            .iter()
-            .filter(|s| **s <= last)
-            .rev()
-            .filter_map(|s| s.inverse())
-            .collect(),
+        Some(Step::Shown) => {
+            let mut plan = put_back(app);
+            // `bring_out` hid the app at `HidApp` and called `unhide` right
+            // before `Shown`: if macOS still reads it as hidden, make sure we
+            // unhide it again instead of leaving it stuck hidden.
+            if app.hidden && !plan.contains(&Undo::ShowApp) {
+                plan.push(Undo::ShowApp);
+            }
+            plan
+        }
+        // Each step's inverse, the last first, but the window minimizes
+        // before its frame goes back, so a failed minimize leaves it on the
+        // Agent Display, not on the user's screen.
+        Some(last) => {
+            let mut steps: Vec<Undo> = Step::ORDER
+                .iter()
+                .filter(|s| **s <= last)
+                .rev()
+                .filter_map(|s| s.inverse())
+                .collect();
+            if let (Some(r), Some(m)) = (
+                steps.iter().position(|u| *u == Undo::RestoreFrame),
+                steps.iter().position(|u| *u == Undo::Minimize),
+            ) && r < m
+            {
+                steps.swap(r, m);
+            }
+            steps
+        }
     }
 }
 
@@ -209,12 +230,45 @@ pub fn put_back(app: &AppState) -> Vec<Undo> {
     if !app.hidden && app.may_hide() {
         vec![
             Undo::HideApp,
-            Undo::RestoreFrame,
             Undo::Minimize,
+            Undo::RestoreFrame,
             Undo::ShowApp,
         ]
     } else {
         vec![Undo::Minimize, Undo::RestoreFrame]
+    }
+}
+
+/// What still runs of `plan` after the step at `failed` didn't take.
+/// `on_agent_display` is true when the window is confirmed on the Agent
+/// Display (not at its original frame on the user's screen).
+/// - `HideApp` timed out: the hide may still land late, so minimize where
+///   the window stands, restore its frame, and still `ShowApp` at the end so
+///   a late hide cannot leave the app hidden.
+/// - `Minimize` failed: never `RestoreFrame`. If the window is safely on the
+///   Agent Display, still `ShowApp` so the app isn't stuck hidden; if the
+///   window may still sit at its user-screen frame (e.g. a `LeftDock` or
+///   rejected `Moved` rollback), stop without `ShowApp` so the un-minimized
+///   window is not exposed on the user's screen.
+/// - Any other step failed: the rest of the plan runs.
+pub fn after_failed(plan: &[Undo], failed: usize, on_agent_display: bool) -> Vec<Undo> {
+    let Some(step) = plan.get(failed) else {
+        return vec![];
+    };
+    let rest = &plan[failed + 1..];
+    match step {
+        Undo::HideApp => vec![Undo::Minimize, Undo::RestoreFrame, Undo::ShowApp],
+        Undo::Minimize => {
+            if on_agent_display {
+                rest.iter()
+                    .copied()
+                    .filter(|u| *u == Undo::ShowApp)
+                    .collect()
+            } else {
+                vec![]
+            }
+        }
+        Undo::RestoreFrame | Undo::ShowApp => rest.to_vec(),
     }
 }
 
@@ -378,7 +432,7 @@ mod tests {
         );
         assert_eq!(
             undo(Some(Step::Moved), &background),
-            vec![Undo::RestoreFrame, Undo::Minimize, Undo::ShowApp]
+            vec![Undo::Minimize, Undo::RestoreFrame, Undo::ShowApp]
         );
         // Once out, it goes back as at the end.
         assert_eq!(undo(Some(Step::Shown), &background), put_back(&background));
@@ -413,8 +467,8 @@ mod tests {
             put_back(&app(false, false, vec![other(false, false, false, 0)])),
             vec![
                 Undo::HideApp,
-                Undo::RestoreFrame,
                 Undo::Minimize,
+                Undo::RestoreFrame,
                 Undo::ShowApp
             ]
         );
@@ -463,5 +517,90 @@ mod tests {
         assert_eq!(ids, vec![70, 90]);
         // A hidden app's window doesn't come out, nor does a closed one.
         assert!(preference(&[(1, PutAway::Hidden), (2, PutAway::Closed)]).is_empty());
+    }
+
+    #[test]
+    fn a_failed_hide_minimizes_before_frame_and_keeps_show_for_late_hide() {
+        let plan = put_back(&app(false, false, vec![]));
+        assert_eq!(
+            after_failed(&plan, 0, true),
+            vec![Undo::Minimize, Undo::RestoreFrame, Undo::ShowApp]
+        );
+    }
+
+    #[test]
+    fn a_shown_rollback_still_unhides_if_the_app_still_reads_hidden() {
+        assert_eq!(
+            undo(Some(Step::Shown), &app(true, false, vec![])),
+            vec![Undo::Minimize, Undo::RestoreFrame, Undo::ShowApp]
+        );
+    }
+
+    #[test]
+    fn a_failed_minimize_leaves_the_window_on_the_agent_display_or_hidden() {
+        let plan = put_back(&app(false, false, vec![]));
+        // Hidden and safely on the Agent Display: the app shows again, frame stays.
+        assert_eq!(after_failed(&plan, 1, true), vec![Undo::ShowApp]);
+        // Hidden, but window may still sit at its user-screen frame (e.g.
+        // LeftDock or rejected Moved rollback): do not show it there.
+        assert_eq!(
+            after_failed(
+                &undo(Some(Step::LeftDock), &app(true, false, vec![])),
+                0,
+                false
+            ),
+            vec![]
+        );
+        assert_eq!(
+            after_failed(
+                &undo(Some(Step::Moved), &app(true, false, vec![])),
+                0,
+                false
+            ),
+            vec![]
+        );
+        // Confirmed on Agent Display during Moved rollback: show again, no RestoreFrame.
+        assert_eq!(
+            after_failed(
+                &undo(Some(Step::Moved), &app(false, false, vec![])),
+                0,
+                true
+            ),
+            vec![Undo::ShowApp]
+        );
+        // In view: nothing more runs.
+        let in_view = put_back(&app(false, true, vec![]));
+        assert_eq!(after_failed(&in_view, 0, true), vec![]);
+    }
+
+    #[test]
+    fn a_failed_frame_or_show_still_finishes_the_cleanup() {
+        let plan = put_back(&app(false, false, vec![]));
+        assert_eq!(after_failed(&plan, 2, true), vec![Undo::ShowApp]);
+        assert_eq!(after_failed(&plan, 3, true), vec![]);
+        assert_eq!(after_failed(&plan, 9, true), vec![]);
+        let in_view = put_back(&app(false, true, vec![]));
+        assert_eq!(after_failed(&in_view, 1, true), vec![]);
+    }
+
+    #[test]
+    fn no_failure_puts_the_frame_back_before_the_window_is_minimized() {
+        let plans = [
+            put_back(&app(false, false, vec![])),
+            put_back(&app(false, true, vec![])),
+            put_back(&app(true, false, vec![])),
+        ];
+        for plan in plans {
+            for on_agent in [false, true] {
+                for failed in 0..plan.len() {
+                    let rest = after_failed(&plan, failed, on_agent);
+                    let r = rest.iter().position(|u| *u == Undo::RestoreFrame);
+                    let m = rest.iter().position(|u| *u == Undo::Minimize);
+                    if let (Some(r), Some(m)) = (r, m) {
+                        assert!(m < r, "{plan:?} failed at {failed}: {rest:?}");
+                    }
+                }
+            }
+        }
     }
 }

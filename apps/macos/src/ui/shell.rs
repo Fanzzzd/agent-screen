@@ -6403,10 +6403,12 @@ impl Shell {
         });
         let main_name = main_screen_name();
         cx.spawn(async move |this, cx| {
-            let asking = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move { dismissal::execute(&items, main_name.as_deref()) })
                 .await;
+            let asking = outcome.asking;
+            let stayed = outcome.stayed;
             // A window asking whether to save keeps the display: the
             // question stays on it, in the Viewer, instead of landing on the
             // user's screen once the display goes. The display goes once
@@ -6442,6 +6444,14 @@ impl Shell {
                         return;
                     }
                 }
+            }
+            if !stayed.is_empty() {
+                log::warn!(
+                    "display {id}: {} window(s) couldn't leave; keeping the display",
+                    stayed.len()
+                );
+                let _ = this.update(cx, |shell, cx| shell.open_viewer(id, By::App, cx));
+                return;
             }
             let Ok((mut probe_ids, scope)) = this.update(cx, |shell, cx| {
                 let mut ids = shell.core.read(cx).spare_ids();
@@ -8766,6 +8776,7 @@ impl Shell {
                     async move { windows::place_handed_over(target, id, screen.as_deref(), seen) },
                 )
                 .await;
+            let docked = placed.as_ref().ok().copied().flatten();
             let _ = this.update(cx, |shell, cx| {
                 let landed = shell.core.update(cx, |core, cx| {
                     cx.notify();
@@ -8774,6 +8785,9 @@ impl Shell {
                         // Back came since.
                         core.displays.abandon_hand_over(id, &ticket);
                         return false;
+                    }
+                    if let Some(frame) = docked {
+                        core.displays.note_docked(id, &ticket, frame);
                     }
                     let landed = core.displays.commit_hand_over(id, &ticket, named);
                     if landed {
@@ -8791,8 +8805,8 @@ impl Shell {
                     landed
                 });
                 match placed {
-                    Ok(()) if landed => shell.flash(cx),
-                    Ok(()) => {}
+                    Ok(_) if landed => shell.flash(cx),
+                    Ok(_) => {}
                     Err(error) => {
                         log::warn!("handover of window {} failed: {error}", target.window_id);
                         beep();

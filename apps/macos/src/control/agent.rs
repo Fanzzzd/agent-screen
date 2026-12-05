@@ -6154,6 +6154,7 @@ async fn hand_over(
         windows::place_handed_over(target, id, screen.as_deref(), seen)
     })
     .await;
+    let docked = placed.as_ref().ok().copied().flatten();
     if let Err(e) = placed {
         core.update(cx, |c, cx| {
             c.displays.abandon_hand_over(id, &ticket);
@@ -6163,7 +6164,11 @@ async fn hand_over(
             "could not move the {app_name} window: {e}"
         )));
     }
+    let from_dock = from_dock || docked.is_some();
     let landed = core.update(cx, |c, cx| {
+        if let Some(frame) = docked {
+            c.displays.note_docked(id, &ticket, frame);
+        }
         let landed = c.displays.commit_hand_over(id, &ticket, None);
         if landed && matches!(authority, Authority::User | Authority::Once) {
             // The user's own word for it: no longer a Kept Window.

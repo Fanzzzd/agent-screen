@@ -100,13 +100,22 @@ pub fn needs_confirmation<H>(items: &[Item], display: &Display<H>) -> bool {
     !items.is_empty() || display.is_live()
 }
 
-/// Close and return windows. Blocking. Returns the windows still open a
-/// moment after their close button was pressed: an app asking whether to
-/// save shows a sheet on the window and waits. Removing the display then
-/// would make macOS move the question onto the user's screen.
+/// Windows still on the Agent Display after `execute` ran.
+#[derive(Clone, Debug, Default)]
+pub struct ExecuteOutcome {
+    /// Closed windows still open a moment later (e.g. asking whether to save).
+    pub asking: Vec<WindowTarget>,
+    /// GiveBack windows that couldn't leave the display and stayed claimed.
+    pub stayed: Vec<WindowTarget>,
+}
+
+/// Close and return windows. Blocking. Returns windows that stayed on the
+/// display (either still open after closing, or unable to return to the
+/// Dock / user screen): removing the display while they are still there
+/// would make macOS move them onto the user's screen.
 ///
 /// `main_name` is the main screen's name, read on the main thread.
-pub fn execute(items: &[Item], main_name: Option<&str>) -> Vec<WindowTarget> {
+pub fn execute(items: &[Item], main_name: Option<&str>) -> ExecuteOutcome {
     let closing: Vec<WindowTarget> = items
         .iter()
         .filter(|i| i.fate == Fate::Close)
@@ -154,8 +163,11 @@ pub fn execute(items: &[Item], main_name: Option<&str>) -> Vec<WindowTarget> {
             crate::mac::devtools::quit_agents(pid);
         }
     }
+    let mut stayed = Vec::new();
     for item in items.iter().filter(|i| i.fate == Fate::GiveBack) {
-        give_back(item.target, item.home.as_ref(), main_name);
+        if !give_back(item.target, item.home.as_ref(), main_name) {
+            stayed.push(item.target);
+        }
     }
     // Most windows go within a few hundred milliseconds.
     let mut open = closing;
@@ -172,7 +184,16 @@ pub fn execute(items: &[Item], main_name: Option<&str>) -> Vec<WindowTarget> {
             open.len()
         );
     }
-    open
+    if !stayed.is_empty() {
+        log::warn!(
+            "{} window(s) couldn't leave the display during dismissal",
+            stayed.len()
+        );
+    }
+    ExecuteOutcome {
+        asking: open,
+        stayed,
+    }
 }
 
 /// A window returns to where it came from when we know that, otherwise to
@@ -214,10 +235,21 @@ pub fn give_back(target: WindowTarget, home: Option<&Home>, main_name: Option<&s
                 return true;
             }
             Ok(()) => log::warn!("window {window} went back to the Dock but stays claimed"),
+            Err(windows::PutBackError::FrameNotRestored) => {
+                log::warn!(
+                    "window {window} went back to the Dock, but its old frame couldn't be restored"
+                );
+                if claims::display_of(window).is_none() || claims::release_once_off(window, true) {
+                    return true;
+                }
+            }
             Err(error) => {
                 log::warn!("could not put window {window} back in the Dock: {error}")
             }
         }
+        // Never on to the user's screen: un-minimized, it would draw
+        // there. It stays on the Agent Display, claimed, to try again.
+        return false;
     }
     if let Some(home) = home {
         if let Some(workspace) = &home.workspace
