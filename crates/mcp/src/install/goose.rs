@@ -305,11 +305,11 @@ fn trailing_comment(region: &str) -> &str {
                 } else if can_quote && (c == '"' || c == '\'') {
                     quote = Some(c);
                     can_quote = false;
-                } else if c == '[' || c == '{' {
+                } else if can_quote && (c == '[' || c == '{') {
                     flow_depth += 1;
                     can_quote = true;
-                } else if c == ']' || c == '}' {
-                    flow_depth = flow_depth.saturating_sub(1);
+                } else if flow_depth > 0 && (c == ']' || c == '}') {
+                    flow_depth -= 1;
                     can_quote = false;
                 } else {
                     can_quote = flow_depth > 0 && (c == ',' || c == ':');
@@ -649,7 +649,7 @@ mod tests {
 
     #[test]
     fn plain_scalar_with_apostrophe_keeps_comment_and_block_scalar_does_not_strand_body() {
-        // An apostrophe inside a plain scalar must not hide the trailing comment.
+        // An apostrophe or '[' inside a plain scalar must not hide the trailing comment.
         let plain = "extensions:\n  agent-screen:\n    type: stdio\n    name: agent-screen\n    cmd: /tmp/O'Brien#old # keep me\n    args: [mcp]\n    enabled: true\n    envs: {}\n    env_keys: []\n    timeout: 700\n";
         let repaired = with_entry(plain, EXE).unwrap();
         assert!(
@@ -657,6 +657,14 @@ mod tests {
             "{repaired}"
         );
         assert_eq!(state(&repaired, EXE), State::Connected);
+
+        let bracket = "extensions:\n  agent-screen:\n    type: stdio\n    name: agent-screen\n    cmd: /tmp/['old # keep bracket\n    args: [mcp]\n    enabled: true\n    envs: {}\n    env_keys: []\n    timeout: 700\n";
+        let repaired_bracket = with_entry(bracket, EXE).unwrap();
+        assert!(
+            repaired_bracket.contains(&format!("    cmd: {EXE:?} # keep bracket\n")),
+            "{repaired_bracket}"
+        );
+        assert_eq!(state(&repaired_bracket, EXE), State::Connected);
 
         // Single-quoted scalar with doubled apostrophe and '#' keeps trailing comment.
         let single = "extensions:\n  agent-screen:\n    type: stdio\n    name: agent-screen\n    cmd: 'it''s # not a comment' # keep single\n    args: [mcp]\n    enabled: true\n    envs: {}\n    env_keys: []\n    timeout: 700\n";
