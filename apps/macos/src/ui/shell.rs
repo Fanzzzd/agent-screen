@@ -6403,10 +6403,12 @@ impl Shell {
         });
         let main_name = main_screen_name();
         cx.spawn(async move |this, cx| {
-            let asking = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move { dismissal::execute(&items, main_name.as_deref()) })
                 .await;
+            let asking = outcome.asking;
+            let stayed = outcome.stayed;
             // A window asking whether to save keeps the display: the
             // question stays on it, in the Viewer, instead of landing on the
             // user's screen once the display goes. The display goes once
@@ -6442,6 +6444,14 @@ impl Shell {
                         return;
                     }
                 }
+            }
+            if !stayed.is_empty() {
+                log::warn!(
+                    "display {id}: {} window(s) couldn't leave; keeping the display",
+                    stayed.len()
+                );
+                let _ = this.update(cx, |shell, cx| shell.open_viewer(id, By::App, cx));
+                return;
             }
             let Ok((mut probe_ids, scope)) = this.update(cx, |shell, cx| {
                 let mut ids = shell.core.read(cx).spare_ids();
