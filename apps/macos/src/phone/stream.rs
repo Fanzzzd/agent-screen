@@ -631,10 +631,18 @@ impl PhoneStreams {
                         let is_viewer = entry.wants.contains_key("viewer");
                         let min_ms = entry.wants.values().copied().min().unwrap_or(500);
                         let has_transport = entry.transport.is_some();
-                        let window_cap = entry
-                            .transport
-                            .as_ref()
-                            .and_then(|t| t.window_capture.clone());
+                        let window_cap = (entry.info.available
+                            && matches!(
+                                entry.info.platform,
+                                PhonePlatform::IphoneMirroring | PhonePlatform::IosSimulator
+                            ))
+                        .then(|| {
+                            entry
+                                .transport
+                                .as_ref()
+                                .and_then(|t| t.window_capture.clone())
+                        })
+                        .flatten();
                         let push_active = entry
                             .transport
                             .as_ref()
@@ -1061,13 +1069,14 @@ async fn start_scrcpy(
             return ScrcpyStart::Failed;
         }
     };
+    let mut session_slot = Some(session);
     let installed = this
         .update(cx, |streams, _| {
             let Some(entry) = streams.entries.get_mut(id) else {
-                return Err(session);
+                return false;
             };
             if entry.generation != generation || entry.wants.is_empty() {
-                return Err(session);
+                return false;
             }
             if let Some(mut old) = entry.transport.take() {
                 old.stop_now();
@@ -1076,14 +1085,16 @@ async fn start_scrcpy(
                 stop: Arc::new(AtomicBool::new(false)),
                 push_active: push_active.clone(),
                 window_capture: None,
-                scrcpy: Some(session),
+                scrcpy: session_slot.take(),
                 mjpeg: None,
             });
-            Ok(())
+            true
         })
-        .unwrap_or_else(|_| Ok(()));
-    if let Err(session) = installed {
+        .unwrap_or(false);
+    if let Some(session) = session_slot.take() {
         std::thread::spawn(move || drop(session));
+    }
+    if !installed {
         return ScrcpyStart::Gone;
     }
     // The encoder sends its first frame right away; give it 3 s.
