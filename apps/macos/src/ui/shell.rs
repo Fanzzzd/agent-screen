@@ -958,9 +958,10 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
             // Every display goes with the process: the log says so, as
             // each is a display change all apps handle.
             for id in core.read(cx).virtual_ids() {
-                crate::lifecycle::note("released", id, "quit");
+                crate::lifecycle::critical_note("released", id, "quit");
             }
-            crate::lifecycle::line(&format!("app quit pid={}", std::process::id()));
+            crate::lifecycle::critical_line(&format!("app quit pid={}", std::process::id()));
+            let _ = crate::lifecycle::flush();
             async {}
         })
         .detach();
