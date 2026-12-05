@@ -10,8 +10,7 @@ use agent_screen_model::ended::{self, Ending};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, mpsc};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// The file moves to `.old` past this size.
@@ -160,114 +159,241 @@ pub fn line(text: &str) {
     append(&format!("{} {text}\n", now()));
 }
 
-/// Lines waiting for the writer thread. Past this the newest are dropped
-/// and counted: a main-thread caller never waits on the disk.
+/// Like [`line`], for lifecycle events that must not be dropped even if the
+/// log queue is saturated (`ended`, `app quit`, `panic`).
+pub fn critical_line(text: &str) {
+    append_critical(&format!("{} {text}\n", now()));
+}
+
+/// Like [`note`], guaranteed not to be dropped if the queue is saturated.
+pub fn critical_note(event: &str, id: DisplayId, detail: &str) {
+    let bounds = crate::mac::cg::display_bounds(id);
+    let line = format!(
+        "{} {event} display={id} unit={} at={},{} size={}x{} {detail}\n",
+        now(),
+        crate::mac::cg::unit_number(id),
+        bounds.x,
+        bounds.y,
+        bounds.width,
+        bounds.height,
+    );
+    append_critical(&line);
+}
+
+/// Normal lines waiting for the writer thread. Past this, non-critical lines
+/// are dropped and counted so a main-thread caller never waits on the disk;
+/// critical lifecycle lines (`ended`, `app quit`, `panic`) still enqueue.
 const QUEUE: usize = 4096;
+
+/// Maximum lines written in one batch so continuous producers cannot starve
+/// disk writes or overshoot rotation bounds indefinitely.
+const MAX_BATCH: usize = 512;
 
 /// How long `flush` waits for the writer, so a stuck disk can't hang quit.
 const FLUSH_WAIT: Duration = Duration::from_secs(2);
 
-enum Cmd {
-    Line(String),
-    Flush(mpsc::Sender<()>),
+thread_local! {
+    static IN_WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct QueueState {
+    pending: VecDeque<String>,
+    dropped: usize,
+    next_seq: u64,
+    processed_seq: u64,
+    /// Highest sequence number whose write failed, so `flush` does not
+    /// acknowledge a barrier when opening or writing the log failed.
+    failed_seq: u64,
+    alive: bool,
+    shutdown: bool,
 }
 
 /// Appends lines to one file on its own thread, in the order they arrive.
 struct Writer {
-    tx: Option<mpsc::SyncSender<Cmd>>,
+    state: Arc<(Mutex<QueueState>, Condvar, Condvar)>,
     path: PathBuf,
-    dropped: Arc<AtomicUsize>,
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let (lock, work_cv, _) = &*self.state;
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        s.shutdown = true;
+        work_cv.notify_one();
+    }
 }
 
 impl Writer {
     fn new(path: PathBuf) -> Writer {
-        let (tx, rx) = mpsc::sync_channel(QUEUE);
-        let dropped = Arc::new(AtomicUsize::new(0));
+        let state = Arc::new((
+            Mutex::new(QueueState {
+                pending: VecDeque::new(),
+                dropped: 0,
+                next_seq: 0,
+                processed_seq: 0,
+                failed_seq: 0,
+                alive: true,
+                shutdown: false,
+            }),
+            Condvar::new(),
+            Condvar::new(),
+        ));
+        let thread_state = state.clone();
         let thread_path = path.clone();
-        let thread_dropped = dropped.clone();
         let spawned = std::thread::Builder::new()
             .name("displays-log".into())
-            .spawn(move || run(rx, thread_path, thread_dropped));
-        Writer {
-            tx: spawned.ok().map(|_| tx),
-            path,
-            dropped,
+            .spawn(move || {
+                IN_WRITER.with(|f| f.set(true));
+                run(thread_state, thread_path);
+            });
+        if spawned.is_err() {
+            let mut s = state.0.lock().unwrap_or_else(|e| e.into_inner());
+            s.alive = false;
         }
+        Writer { state, path }
     }
 
     fn append(&self, line: String) {
-        match &self.tx {
-            Some(tx) => {
-                if tx.try_send(Cmd::Line(line)).is_err() {
-                    self.dropped.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            None => write_lines(&self.path, std::iter::once(line.as_str())),
-        }
+        self.enqueue(line, false);
     }
 
-    /// Returns once every line queued before the call is in the file, or
-    /// after `FLUSH_WAIT`.
-    fn flush(&self) {
-        let Some(tx) = &self.tx else { return };
+    fn append_critical(&self, line: String) {
+        self.enqueue(line, true);
+    }
+
+    fn enqueue(&self, line: String, critical: bool) {
+        if IN_WRITER.with(std::cell::Cell::get) {
+            let _ = write_lines(&self.path, &[line]);
+            return;
+        }
+        let (lock, work_cv, _) = &*self.state;
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.alive {
+            drop(s);
+            let _ = write_lines(&self.path, &[line]);
+            return;
+        }
+        if !critical && s.pending.len() >= QUEUE {
+            s.dropped += 1;
+            return;
+        }
+        s.pending.push_back(line);
+        s.next_seq += 1;
+        work_cv.notify_one();
+    }
+
+    /// Waits (at most `FLUSH_WAIT`) until every line queued before the call is
+    /// written to the file. Returns `true` only when all lines up to the
+    /// barrier were written without I/O error; an empty flush returns `true`
+    /// immediately without touching or rotating the file.
+    fn flush(&self) -> bool {
+        if IN_WRITER.with(std::cell::Cell::get) {
+            return true;
+        }
+        let (lock, work_cv, done_cv) = &*self.state;
         let deadline = Instant::now() + FLUSH_WAIT;
-        let (ack, done) = mpsc::channel();
-        let mut cmd = Cmd::Flush(ack);
-        loop {
-            match tx.try_send(cmd) {
-                Ok(()) => break,
-                Err(mpsc::TrySendError::Full(back)) if Instant::now() < deadline => {
-                    cmd = back;
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(_) => return,
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.alive {
+            return false;
+        }
+        let target = s.next_seq;
+        if target == 0 {
+            return true;
+        }
+        if s.processed_seq >= target {
+            return s.failed_seq < target;
+        }
+        let start_seq = s.processed_seq;
+        work_cv.notify_one();
+        while s.alive && s.processed_seq < target {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, timeout) = done_cv
+                .wait_timeout(s, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            s = guard;
+            if timeout.timed_out() && s.processed_seq < target {
+                return false;
             }
         }
-        let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        s.processed_seq >= target && s.failed_seq <= start_seq
     }
 }
 
-fn run(rx: mpsc::Receiver<Cmd>, path: PathBuf, dropped: Arc<AtomicUsize>) {
-    while let Ok(first) = rx.recv() {
-        let mut lines = Vec::new();
-        let mut acks = Vec::new();
-        let mut next = Some(first);
-        while let Some(cmd) = next.take().or_else(|| rx.try_recv().ok()) {
-            match cmd {
-                Cmd::Line(line) => lines.push(line),
-                Cmd::Flush(ack) => {
-                    acks.push(ack);
+struct AliveGuard(Arc<(Mutex<QueueState>, Condvar, Condvar)>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        let (lock, _, done_cv) = &*self.0;
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        s.alive = false;
+        done_cv.notify_all();
+    }
+}
+
+fn run(state: Arc<(Mutex<QueueState>, Condvar, Condvar)>, path: PathBuf) {
+    let _guard = AliveGuard(state.clone());
+    let (lock, work_cv, done_cv) = &*state;
+    loop {
+        let (mut batch, batch_end_seq, lost) = {
+            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while s.pending.is_empty() && s.dropped == 0 {
+                if s.shutdown {
+                    return;
+                }
+                s = work_cv.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+            let mut batch = Vec::with_capacity(s.pending.len().min(MAX_BATCH));
+            while batch.len() < MAX_BATCH {
+                let Some(line) = s.pending.pop_front() else {
                     break;
-                }
+                };
+                batch.push(line);
             }
-        }
-        let lost = dropped.swap(0, Ordering::Relaxed);
+            let batch_end_seq = s.processed_seq + batch.len() as u64;
+            let lost = std::mem::take(&mut s.dropped);
+            (batch, batch_end_seq, lost)
+        };
         if lost > 0 {
-            lines.push(format!("{} log queue full, dropped {lost} lines\n", now()));
+            batch.push(format!("{} log queue full, dropped {lost} lines\n", now()));
         }
-        write_lines(&path, lines.iter().map(String::as_str));
-        for ack in acks {
-            let _ = ack.send(());
+        let ok = write_lines(&path, &batch);
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        s.processed_seq = batch_end_seq;
+        if !ok {
+            s.failed_seq = batch_end_seq.max(1);
         }
+        done_cv.notify_all();
     }
 }
 
-fn write_lines<'a>(path: &std::path::Path, lines: impl Iterator<Item = &'a str>) {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+fn write_lines(path: &std::path::Path, lines: &[String]) -> bool {
+    if lines.is_empty() {
+        return true;
+    }
+    if let Some(dir) = path.parent()
+        && std::fs::create_dir_all(dir).is_err()
+    {
+        return false;
     }
     if std::fs::metadata(path).is_ok_and(|m| m.len() > LIMIT) {
         let _ = std::fs::rename(path, path.with_extension("old"));
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
+    let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
-    {
-        for line in lines {
-            let _ = file.write_all(line.as_bytes());
+    else {
+        return false;
+    };
+    for line in lines {
+        if file.write_all(line.as_bytes()).is_err() {
+            return false;
         }
     }
+    file.flush().is_ok()
 }
 
 static WRITER: LazyLock<Option<Writer>> = LazyLock::new(|| path().map(Writer::new));
@@ -279,12 +405,17 @@ fn append(line: &str) {
     }
 }
 
-/// Waits (at most 2 s) until every line logged so far is in the file. Call
-/// it before the process ends and before reading the file.
-pub fn flush() {
+fn append_critical(line: &str) {
     if let Some(writer) = &*WRITER {
-        writer.flush();
+        writer.append_critical(line.to_string());
     }
+}
+
+/// Waits (at most 2 s) until every line logged so far is in the file. Call
+/// it before the process ends and before reading the file. Returns `true`
+/// when all queued lines were written without I/O error.
+pub fn flush() -> bool {
+    WRITER.as_ref().is_none_or(Writer::flush)
 }
 
 /// Local date and time to the millisecond, as the unified log shows it.
@@ -327,7 +458,7 @@ mod tests {
         for i in 0..500 {
             writer.append(format!("line {i}\n"));
         }
-        writer.flush();
+        assert!(writer.flush());
         let text = std::fs::read_to_string(&path).unwrap();
         let want: String = (0..500).map(|i| format!("line {i}\n")).collect();
         assert_eq!(text, want);
@@ -338,12 +469,55 @@ mod tests {
         let path = temp("rotate");
         let writer = Writer::new(path.clone());
         writer.append("x".repeat(LIMIT as usize + 1) + "\n");
-        writer.flush();
+        assert!(writer.flush());
+        // An empty flush must NOT rotate the file before a reader inspects it.
+        assert!(writer.flush());
+        assert!(
+            std::fs::metadata(path.with_extension("old")).is_err(),
+            "empty flush rotated active log"
+        );
         writer.append("fresh\n".into());
-        writer.flush();
+        assert!(writer.flush());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh\n");
         let old = std::fs::metadata(path.with_extension("old")).unwrap();
         assert!(old.len() > LIMIT);
+    }
+
+    #[test]
+    fn critical_lines_are_not_dropped_under_queue_saturation() {
+        let path = temp("critical");
+        let writer = Writer::new(path.clone());
+        // Fill pending directly past QUEUE while holding the lock so we
+        // deterministically saturate without racing the writer thread.
+        {
+            let mut s = writer.state.0.lock().unwrap();
+            for i in 0..QUEUE {
+                s.pending.push_back(format!("fill {i}\n"));
+                s.next_seq += 1;
+            }
+        }
+        // Normal append drops while full; critical append still enqueues.
+        writer.append("dropped-normal\n".into());
+        writer.append_critical("panic: keep me\n".into());
+        assert!(writer.flush());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("dropped-normal\n"));
+        assert!(text.contains("panic: keep me\n"));
+        assert!(text.contains("dropped 1 lines"));
+    }
+
+    #[test]
+    fn flush_reports_false_when_log_cannot_be_opened() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-screen-lifecycle-{}-unwritable",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Passing a directory as the log file makes OpenOptions::open fail.
+        let writer = Writer::new(dir.clone());
+        writer.append("cannot write\n".into());
+        assert!(!writer.flush());
     }
 
     #[test]

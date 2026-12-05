@@ -244,7 +244,7 @@ impl log::Log for Logger {
             let line = format!("Agent Screen {}: {}\n", record.level(), record.args());
             log_writer().write_line(line);
             if record.target() == lifecycle::TARGET {
-                lifecycle::line(&record.args().to_string());
+                lifecycle::critical_line(&record.args().to_string());
             }
         }
     }
@@ -551,8 +551,8 @@ fn main() {
         if let Some(writer) = LOG_WRITER.get() {
             writer.enter_direct_mode();
         }
-        lifecycle::line(&format!("panic: {info}\n{backtrace}"));
-        lifecycle::flush();
+        lifecycle::critical_line(&format!("panic: {info}\n{backtrace}"));
+        let _ = lifecycle::flush();
         report(info);
         mac::display::restore_connect_policy_after_panic();
         mac::claims::delete();
