@@ -4427,6 +4427,7 @@ impl Shell {
                 viewer.switches += 1;
                 viewer.menu_bar = None;
             }
+            viewer.release_phone_touch(cx);
             viewer.phone = None;
             viewer.display = Some(id);
             viewer.count = count;
@@ -4699,6 +4700,9 @@ impl Shell {
 
         let _ = viewer.update(cx, |viewer, _, cx| {
             viewer.sheet = None;
+            if viewer.phone.as_ref() != Some(&id) {
+                viewer.release_phone_touch(cx);
+            }
             viewer.display = None;
             viewer.menu_bar = None;
             if viewer.phone.as_ref() != Some(&id) {
@@ -5202,6 +5206,7 @@ impl Shell {
         if self.viewer_phone.take().is_some() {
             self.stop_phone_subscriber("viewer", cx);
             let _ = viewer.update(cx, |viewer, _, cx| {
+                viewer.release_phone_touch(cx);
                 viewer.phone = None;
                 cx.notify();
             });
