@@ -331,9 +331,151 @@ impl Armed {
     }
 }
 
+/// The mouse buttons the user holds, kept apart by who has seen the press:
+/// a loan posts its synthetic release unless the user's press reached
+/// macOS, and a press the armed hold swallowed never did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UserButtons {
+    /// Presses macOS has: seen passing the observer, or posted by a replay.
+    pub delivered: u8,
+    /// Presses the hold swallowed and has not yet replayed or discarded.
+    pub held: u8,
+}
+
+impl UserButtons {
+    pub const LEFT: u8 = 1;
+    pub const RIGHT: u8 = 2;
+    pub const OTHER: u8 = 4;
+
+    /// Packed for an atomic: delivered in the low byte, held in the high.
+    pub const fn to_bits(self) -> u16 {
+        (self.delivered as u16) | ((self.held as u16) << 8)
+    }
+
+    pub const fn from_bits(bits: u16) -> Self {
+        Self {
+            delivered: (bits & 0xff) as u8,
+            held: (bits >> 8) as u8,
+        }
+    }
+
+    /// The observer saw the button change.
+    pub fn on_delivered(&mut self, bit: u8, down: bool) {
+        if down {
+            self.delivered |= bit;
+        } else {
+            self.delivered &= !bit;
+            self.held &= !bit;
+        }
+    }
+
+    /// The hold swallowed the button change. It leaves `delivered` alone.
+    pub fn on_held(&mut self, bit: u8, down: bool) {
+        if down {
+            self.held |= bit;
+        } else {
+            self.held &= !bit;
+        }
+    }
+
+    /// The hold posted the button change to macOS.
+    pub fn on_replayed(&mut self, bit: u8, down: bool) {
+        self.held &= !bit;
+        if down {
+            self.delivered |= bit;
+        } else {
+            self.delivered &= !bit;
+        }
+    }
+
+    /// The hold ended: what it never replayed is gone.
+    pub fn clear_held(&mut self) {
+        self.held = 0;
+    }
+
+    /// A loan's synthetic release is due: macOS has no user press of it.
+    pub fn should_release_synthetic(&self, bit: u8) -> bool {
+        self.delivered & bit == 0
+    }
+
+    /// The user holds some button, delivered or not.
+    pub fn any_down(&self) -> bool {
+        (self.delivered | self.held) != 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_press_still_releases_the_loan_button() {
+        let mut b = UserButtons::default();
+        b.on_held(UserButtons::LEFT, true);
+        assert!(b.any_down());
+        assert!(b.should_release_synthetic(UserButtons::LEFT));
+    }
+
+    #[test]
+    fn delivered_press_is_the_users_to_release() {
+        let mut b = UserButtons::default();
+        b.on_delivered(UserButtons::LEFT, true);
+        assert!(b.any_down());
+        assert!(!b.should_release_synthetic(UserButtons::LEFT));
+    }
+
+    #[test]
+    fn held_then_replayed_becomes_delivered() {
+        let mut b = UserButtons::default();
+        b.on_held(UserButtons::LEFT, true);
+        b.on_replayed(UserButtons::LEFT, true);
+        assert_eq!(b.held, 0);
+        assert!(!b.should_release_synthetic(UserButtons::LEFT));
+        b.on_delivered(UserButtons::LEFT, false);
+        assert!(!b.any_down());
+    }
+
+    #[test]
+    fn held_down_and_up_replayed_ends_clear() {
+        let mut b = UserButtons::default();
+        b.on_held(UserButtons::LEFT, true);
+        b.on_held(UserButtons::LEFT, false);
+        b.on_replayed(UserButtons::LEFT, true);
+        b.on_replayed(UserButtons::LEFT, false);
+        assert_eq!(b, UserButtons::default());
+        assert!(!b.any_down());
+    }
+
+    #[test]
+    fn discarded_held_press_clears() {
+        let mut b = UserButtons::default();
+        b.on_held(UserButtons::RIGHT, true);
+        b.clear_held();
+        assert!(!b.any_down());
+        assert_eq!(b.delivered, 0);
+    }
+
+    #[test]
+    fn delivered_down_with_held_up_waits_for_replay() {
+        let mut b = UserButtons::default();
+        b.on_delivered(UserButtons::LEFT, true);
+        b.on_held(UserButtons::LEFT, false);
+        assert!(!b.should_release_synthetic(UserButtons::LEFT));
+        b.on_replayed(UserButtons::LEFT, false);
+        assert!(b.should_release_synthetic(UserButtons::LEFT));
+    }
+
+    #[test]
+    fn buttons_are_independent_and_pack() {
+        let mut b = UserButtons::default();
+        b.on_held(UserButtons::LEFT, true);
+        b.on_delivered(UserButtons::OTHER, true);
+        assert!(b.should_release_synthetic(UserButtons::RIGHT));
+        assert!(b.should_release_synthetic(UserButtons::LEFT));
+        assert!(!b.should_release_synthetic(UserButtons::OTHER));
+        assert_eq!(UserButtons::from_bits(b.to_bits()), b);
+    }
+
     use crate::autonomy::Mode;
 
     #[test]
