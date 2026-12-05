@@ -275,6 +275,7 @@ where
         // app's reader takes when the connection closes, so a request is
         // either answered by the app or failed here, never lost.
         let mut registered = false;
+        let mut replied = false;
         for _ in 0..2 {
             if app.is_none() {
                 // A client that starts over with initialize needs no replay.
@@ -296,6 +297,7 @@ where
                         if let Some((id, method)) = &request {
                             let _ = to_client.send(failure(id, method, &message));
                         }
+                        replied = true;
                         break;
                     }
                 }
@@ -328,6 +330,14 @@ where
                 app = None;
             }
             break;
+        }
+        // Closed again before the retry registered: the request was never
+        // written, so say so rather than leave the client waiting.
+        if !registered
+            && !replied
+            && let Some((id, method)) = &request
+        {
+            let _ = to_client.send(failure(id, method, CLOSED));
         }
     }
 
@@ -750,6 +760,35 @@ mod tests {
         app.send(json!({ "jsonrpc": "2.0", "id": 3, "result": { "tools": [] } }))
             .await;
         assert_eq!(client.next().await["id"], 3);
+    }
+
+    /// as-9uf: the first connection is closed and the reopened one closes
+    /// right after its hello. The request is never written, and the client
+    /// still gets an answer instead of waiting out its own timeout.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_whose_retry_connection_also_closes_is_still_answered() {
+        let (mut client, mut accepted, _task) = start(Arc::default());
+        client.send(initialize()).await;
+        let mut app = FakeApp::accept(&mut accepted).await;
+        app.hello().await;
+        app.next().await;
+        app.send(json!({ "jsonrpc": "2.0", "id": 1, "result": {} }))
+            .await;
+        client.next().await;
+        drop(app);
+        // Let the pipe's reader see the first connection close.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        client
+            .send(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "list_windows" } }))
+            .await;
+        let mut again = FakeApp::accept(&mut accepted).await;
+        again.hello().await;
+        drop(again);
+        let reply = client.next().await;
+        assert_eq!(reply["id"], 2);
+        assert_eq!(reply["result"]["isError"], true);
+        let said = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(said.contains("closed the connection"), "{said}");
     }
 
     #[tokio::test]
