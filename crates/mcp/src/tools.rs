@@ -1803,17 +1803,33 @@ async fn act_on_element(a: &Args<'_>, control: &Control) -> Result<Output, Contr
                 if error.code == "not_found"
                     && !error.message.contains("to another agent session") =>
             {
-                let list = control
+                match control
                     .call("listWindows", json!({ "displayId": display }))
-                    .await?;
-                let shot = control
-                    .call("screenshot", json!({ "displayId": display }))
-                    .await?;
-                let get = |key: &str| shot.get(key).cloned().unwrap_or(Value::Null);
-                Ok(Output::Content(vec![
-                    text(closed_window_text(window, &list, &shot)),
-                    image(&get("data"), &get("mimeType")),
-                ]))
+                    .await
+                {
+                    Ok(list) => match control
+                        .call("screenshot", json!({ "displayId": display }))
+                        .await
+                    {
+                        Ok(shot) => {
+                            let get = |key: &str| shot.get(key).cloned().unwrap_or(Value::Null);
+                            Ok(Output::Content(vec![
+                                text(closed_window_text(window, &list, &shot)),
+                                image(&get("data"), &get("mimeType")),
+                            ]))
+                        }
+                        Err(err) => Ok(Output::Content(vec![text(format!(
+                            "Done; the action closed window {window}. Windows on the display now: {}{} Taking a follow-up screenshot failed: {}. Do not repeat the action; check with computer(screenshot).",
+                            list.get("windows").cloned().unwrap_or(Value::Null),
+                            strayed_note(&list),
+                            err.message
+                        ))])),
+                    },
+                    Err(err) => Ok(Output::Content(vec![text(format!(
+                        "Done; the action closed window {window}, but listing the remaining windows failed: {}. Do not repeat the action; check with list_windows.",
+                        err.message
+                    ))])),
+                }
             }
             // Any other failed read: the action ran, so do not report it
             // as a failure the agent would retry.
@@ -4178,6 +4194,51 @@ mod tests {
         let said = content_text(out);
         assert!(said.contains("action ran"), "{said}");
         assert!(said.contains("capture failed"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_closed_window_action_keeps_its_note_when_list_windows_fails() {
+        let (control, _) = scripted(vec![
+            ("elementAction", Ok(json!({ "note": "closed dialog" }))),
+            ("settle", Ok(json!({}))),
+            ("windowState", Err("not_found|window 3 is gone")),
+            ("listWindows", Err("display 7 ended")),
+        ]);
+        let out = act_on_element(&Args(&press_args()), &control)
+            .await
+            .unwrap();
+        let said = content_text(out);
+        assert!(said.contains("closed dialog"), "{said}");
+        assert!(said.contains("closed window 3"), "{said}");
+        assert!(said.contains("display 7 ended"), "{said}");
+        assert!(said.contains("Do not repeat"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_closed_window_action_keeps_list_and_note_when_screenshot_fails() {
+        let (control, _) = scripted(vec![
+            ("elementAction", Ok(json!({ "note": "saved and closed" }))),
+            ("settle", Ok(json!({}))),
+            ("windowState", Err("not_found|window 3 is gone")),
+            (
+                "listWindows",
+                Ok(json!({
+                    "windows": [{ "windowId": 9, "app": "Safari" }],
+                    "strayed": [{ "windowId": 12, "app": "Safari", "placeable": true }]
+                })),
+            ),
+            ("screenshot", Err("capture timed out")),
+        ]);
+        let out = act_on_element(&Args(&press_args()), &control)
+            .await
+            .unwrap();
+        let said = content_text(out);
+        assert!(said.contains("saved and closed"), "{said}");
+        assert!(said.contains("closed window 3"), "{said}");
+        assert!(said.contains("Safari"), "{said}");
+        assert!(said.contains("12"), "{said}");
+        assert!(said.contains("capture timed out"), "{said}");
+        assert!(said.contains("Do not repeat"), "{said}");
     }
 
     /// as-ee5: a malformed window_id on a tool that ignores it must not
