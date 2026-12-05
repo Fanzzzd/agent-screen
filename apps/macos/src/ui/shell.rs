@@ -961,6 +961,7 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
                 crate::lifecycle::note("released", id, "quit");
             }
             crate::lifecycle::line(&format!("app quit pid={}", std::process::id()));
+            crate::lifecycle::flush();
             async {}
         })
         .detach();

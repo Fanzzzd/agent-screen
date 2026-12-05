@@ -552,6 +552,7 @@ fn main() {
             writer.enter_direct_mode();
         }
         lifecycle::line(&format!("panic: {info}\n{backtrace}"));
+        lifecycle::flush();
         report(info);
         mac::display::restore_connect_policy_after_panic();
         mac::claims::delete();
