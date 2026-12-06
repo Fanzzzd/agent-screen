@@ -152,7 +152,7 @@ impl Control {
     }
 
     pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Relaxed)
+        self.alive.load(Ordering::Acquire)
     }
 
     /// Ask for a fresh config packet and key frame.
@@ -163,14 +163,18 @@ impl Control {
 
 impl Wire for Control {
     /// Every failure leaves the session ended: it had ended already, or the
-    /// write failed and ends it here.
+    /// write failed and ends it here. Checking `alive` and shutting down the
+    /// socket under the same lock guarantees no queued writer can append bytes
+    /// onto a truncated frame after a partial write, and tells the server to
+    /// exit rather than keeping a dead control channel open.
     fn send(&self, msg: &[u8]) -> Result<(), String> {
+        let mut socket = self.socket.lock().unwrap_or_else(|e| e.into_inner());
         if !self.is_alive() {
             return Err("the scrcpy session ended".into());
         }
-        let mut socket = self.socket.lock().unwrap_or_else(|e| e.into_inner());
         socket.write_all(msg).map_err(|e| {
-            self.alive.store(false, Ordering::Relaxed);
+            self.alive.store(false, Ordering::Release);
+            let _ = socket.shutdown(Shutdown::Both);
             format!("scrcpy control socket of {}: {e}", self.serial)
         })
     }
@@ -640,8 +644,8 @@ impl Session {
                     if !stop.load(Ordering::Relaxed) {
                         log::warn!("scrcpy stream of {name} ({}) ended: {why}", control.serial);
                     }
-                    control.alive.store(false, Ordering::Relaxed);
-                    ended.store(true, Ordering::Relaxed);
+                    control.alive.store(false, Ordering::Release);
+                    ended.store(true, Ordering::Release);
                 })
                 .map_err(|e| e.to_string())?
         };
@@ -666,9 +670,10 @@ impl Session {
         })
     }
 
-    /// Whether the stream stopped by itself (the phone went away, the server died).
+    /// Whether the stream stopped by itself (the phone went away, the server
+    /// died, or the control socket failed and shut down).
     pub fn ended(&self) -> bool {
-        self.ended.load(Ordering::Relaxed)
+        session_ended(&self.ended, &self.control)
     }
 
     #[cfg(test)]
@@ -687,7 +692,7 @@ impl Drop for Session {
     /// Blocking for up to about a second: drop off the main thread.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        self.control.alive.store(false, Ordering::Relaxed);
+        self.control.alive.store(false, Ordering::Release);
         unregister(&self.control);
         // Closing both sockets ends the server (it stops when the control
         // socket closes) and unblocks the reader and any in-flight write without
@@ -709,6 +714,10 @@ impl Drop for Session {
             self.frames.load(Ordering::Relaxed)
         );
     }
+}
+
+fn session_ended(video_ended: &AtomicBool, control: &Control) -> bool {
+    video_ended.load(Ordering::Acquire) || !control.is_alive()
 }
 
 /// What a session holds before it is complete, so an early return still
@@ -1284,6 +1293,68 @@ mod tests {
             PerformOutcome::PartialFailure(_)
         ));
         assert_eq!(wire.sent(), 2);
+    }
+
+    #[test]
+    fn a_failed_control_write_shuts_down_the_socket_and_blocks_queued_writers() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).expect("connect loopback");
+        let (mut peer, _) = listener.accept().expect("accept loopback");
+        client
+            .set_write_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+        let control = Arc::new(Control {
+            serial: "test-serial".into(),
+            socket: Mutex::new(client),
+            video_size: Mutex::new((1080, 2400)),
+            alive: AtomicBool::new(true),
+        });
+        let video_ended = AtomicBool::new(false);
+        assert!(!session_ended(&video_ended, &control));
+
+        // 4 MiB overflows the loopback send+recv buffers when `peer` isn't
+        // reading, so `write_all` writes a partial prefix and times out.
+        let big = vec![b'A'; 4 * 1024 * 1024];
+        let c1 = control.clone();
+        let t1 = std::thread::spawn(move || c1.send(&big));
+
+        // Wait until t1 holds `control.socket` inside `write_all`, then queue
+        // a second writer behind the same lock while `alive` is still true.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while control.socket.try_lock().is_ok() {
+            assert!(Instant::now() < deadline, "t1 never acquired socket lock");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let c2 = control.clone();
+        let t2 = std::thread::spawn(move || c2.send(b"TAIL"));
+
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        assert!(r1.is_err(), "partial write should fail on timeout");
+        assert_eq!(r2, Err("the scrcpy session ended".into()));
+        assert!(!control.is_alive());
+        assert!(
+            session_ended(&video_ended, &control),
+            "control failure must mark the session ended so the supervisor restarts it"
+        );
+
+        // `peer` must hit EOF (proving `Control::send` shut down the socket
+        // while `control` is still alive) with no bytes from the queued writer.
+        let mut received = Vec::new();
+        let n = peer
+            .read_to_end(&mut received)
+            .expect("peer should see EOF from socket shutdown");
+        assert!(
+            n > 0 && n < 4 * 1024 * 1024,
+            "expected partial prefix, got {n}"
+        );
+        assert!(
+            received.iter().all(|&b| b == b'A'),
+            "queued writer bytes leaked onto truncated control frame"
+        );
     }
 
     /// Streams each phone in `AGENTSCREEN_SCRCPY_SERIALS` (comma-separated),
