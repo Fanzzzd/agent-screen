@@ -208,16 +208,17 @@ End-to-end scripts drive the real app. Each is one file in `tests/e2e/src/bin`, 
 
 ```sh
 AGENTSCREEN_INSTANCE=e2e cargo suite --changed            # the scripts that cover what differs from origin/main; --base REF names another commit
+AGENTSCREEN_INSTANCE=e2e cargo suite --changed --while-you-work # run only quiet scripts that leave your pointer, keyboard and screen alone
 AGENTSCREEN_INSTANCE=e2e cargo suite --area viewer-input  # one area's scripts, or several: --area peek,takeover
-AGENTSCREEN_INSTANCE=e2e cargo suite --tier core          # 17 scripts that reach every area
+AGENTSCREEN_INSTANCE=e2e cargo suite --tier core          # core scripts that reach every area
 AGENTSCREEN_INSTANCE=e2e cargo suite --tier full          # every script the suite runs
 cargo suite --list [--area A] [--tier T]                  # the scripts with their tier, drive, displays and last run; runs nothing
 cargo suite --changed --dry-run                           # the plan and its estimated time; runs nothing
 ```
 
-`suite` maps the changed files to areas (`PATHS` in `tests/e2e/src/select.rs`) and runs the scripts the manifest lists under those areas. A file that cuts across areas, such as `ui/shell.rs` or `control/agent.rs`, or one the map doesn't list, adds the core tier, and `suite` says so. A change outside the app and the test code runs nothing, and `suite` says that too. `--changed`, `--area` and `--tier` narrow each other: `--changed --tier core` runs the core scripts of the changed areas.
+`suite` maps the changed files to areas (`PATHS` in `tests/e2e/src/select.rs`) and runs the scripts the manifest lists under those areas. A file that cuts across areas, such as `ui/shell.rs` or `control/agent.rs`, or one the map doesn't list, adds the core tier, and `suite` says so. A change outside the app and the test code runs nothing, and `suite` says that too. `--changed`, `--area`, `--tier` and `--while-you-work` narrow each other: `--changed --while-you-work` skips hands-off scripts and lists what it left out.
 
-`suite` prints the plan and an estimate, then runs the scripts one at a time: the ones that leave you alone first, then the hands-off ones together, so you step away once. A failing script doesn't stop the rest. The run ends with a table of each script's result (pass, fail, skip or not run) and seconds, and exits non-zero when a script failed or was left out. Each script's output goes to `target/e2e/suite/NAME.log`. `target/e2e/suite/durations.json` keeps how long each script took, for the next estimate; a script never timed counts as 60 s.
+`suite` prints the plan and an estimate, builds `Agent Screen Dev.app`, stale Swift helpers and the selected script binaries once upfront, then runs the scripts one at a time: the ones that leave you alone first, then the hands-off ones together, so you step away once (and zero-display scripts first within each group). A failing script doesn't stop the rest. The run ends with a table of each script's result (pass, fail, skip or not run) and seconds, and exits non-zero when a script failed or was left out. Each script's output goes to `target/e2e/suite/NAME.log`. `target/e2e/suite/durations.json` keeps how long each script took, for the next estimate; a script never timed counts as 60 s.
 
 A script has one of three tiers. `core` scripts are the small set that reaches every area. `full` is every script `suite` runs, the core ones included. `manual` scripts are never run by `suite`: tools, measurements that check nothing, and scripts with needs of their own, such as `run`, which quits the installed Agent Screen and moves your pointer. `suite` names the manual scripts that cover the chosen areas, and `--list` says why each is manual.
 
