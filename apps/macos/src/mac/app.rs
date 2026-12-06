@@ -2,6 +2,7 @@
 
 use crate::i18n::t;
 use crate::model::DisplayId;
+use agent_screen_model::wallpaper::Choice;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSRunningApplication, NSScreen, NSWorkspace};
 use objc2_foundation::{NSNumber, NSObjectProtocol, NSString};
@@ -802,17 +803,14 @@ pub fn custom_wallpaper() -> Option<std::path::PathBuf> {
         })
 }
 
-/// Keep a copy of `picture` as Agent Displays' desktop picture, or go back
-/// to Agent Screen's own with None. Each copy gets a new name: macOS skips
-/// setting a picture whose URL it already shows.
-pub fn set_wallpaper(picture: Option<&Path>) -> Result<(), String> {
+/// Keep a copy of `picture` as the user's picture for Agent Displays and
+/// choose it. Each copy gets a new name: macOS skips setting a picture
+/// whose URL it already shows.
+pub fn set_custom_wallpaper(picture: &Path) -> Result<(), String> {
     let folder = support_folder().ok_or("no home folder")?;
     if let Some(old) = custom_wallpaper() {
         std::fs::remove_file(&old).map_err(|e| format!("{}: {e}", old.display()))?;
     }
-    let Some(picture) = picture else {
-        return Ok(());
-    };
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let extension = picture
         .extension()
@@ -825,7 +823,112 @@ pub fn set_wallpaper(picture: Option<&Path>) -> Result<(), String> {
         .unwrap_or(0);
     let copy = folder.join(format!("wallpaper-{stamp}.{extension}"));
     std::fs::copy(picture, &copy).map_err(|e| format!("{}: {e}", picture.display()))?;
-    Ok(())
+    choose_wallpaper(Choice::Custom)
+}
+
+/// The built-in pictures, `wallpaper::BUILT_IN`'s ids with each picture and
+/// its Settings thumbnail. Inside the binary, so they work wherever the app
+/// runs from, as `own_picture` does.
+pub const BUILT_IN_PICTURES: [(&str, &[u8], &[u8]); 5] = [
+    (
+        "indigo",
+        include_bytes!("../../assets/wallpapers/indigo.png"),
+        include_bytes!("../../assets/wallpapers/thumbs/indigo.png"),
+    ),
+    (
+        "paper",
+        include_bytes!("../../assets/wallpapers/paper.png"),
+        include_bytes!("../../assets/wallpapers/thumbs/paper.png"),
+    ),
+    (
+        "mist",
+        include_bytes!("../../assets/wallpapers/mist.png"),
+        include_bytes!("../../assets/wallpapers/thumbs/mist.png"),
+    ),
+    (
+        "amber",
+        include_bytes!("../../assets/wallpapers/amber.png"),
+        include_bytes!("../../assets/wallpapers/thumbs/amber.png"),
+    ),
+    (
+        "sky",
+        include_bytes!("../../assets/wallpapers/sky.png"),
+        include_bytes!("../../assets/wallpapers/thumbs/sky.png"),
+    ),
+];
+
+/// Where this instance keeps its wallpaper choice. The e2e instance has
+/// its own, so a test never changes the user's.
+fn choice_file() -> Option<std::path::PathBuf> {
+    let instance = agent_screen_mcp::endpoint::instance().unwrap_or_else(|| "default".into());
+    Some(support_folder()?.join(format!("desktop-picture-{instance}.txt")))
+}
+
+/// The picture Agent Displays wear (`wallpaper::Choice::load`).
+pub fn wallpaper_choice() -> Choice {
+    let stored = choice_file().and_then(|file| std::fs::read_to_string(file).ok());
+    Choice::load(stored.as_deref(), custom_wallpaper().is_some())
+}
+
+/// Keep `choice` for Agent Displays. Showing it is `label_display`'s job.
+pub fn choose_wallpaper(choice: Choice) -> Result<(), String> {
+    let file = choice_file().ok_or("no home folder")?;
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&file, choice.as_str()).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+/// The copy of built-in picture `id` that `setDesktopImageURL` takes, in
+/// this instance's folder, named by its content (`wallpaper::file_name`).
+/// Written the first time, when older copies of it go. Each instance has
+/// its own folder, so a build with other artwork, or a test, never removes
+/// the copy another instance's displays show.
+fn built_in_picture(id: &str) -> Option<std::path::PathBuf> {
+    use agent_screen_model::wallpaper;
+    static NAMES: std::sync::OnceLock<Vec<(&'static str, String)>> = std::sync::OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        BUILT_IN_PICTURES
+            .iter()
+            .map(|(id, bytes, _)| (*id, wallpaper::file_name(id, bytes)))
+            .collect()
+    });
+    let (_, name) = names.iter().find(|(i, _)| *i == id)?;
+    let folder = support_folder()?.join(match agent_screen_mcp::endpoint::instance() {
+        Some(instance) => format!("Wallpapers {instance}"),
+        None => "Wallpapers".into(),
+    });
+    let path = folder.join(name);
+    if path.exists() {
+        return Some(path);
+    }
+    let (_, bytes, _) = BUILT_IN_PICTURES.iter().find(|(i, _, _)| *i == id)?;
+    std::fs::create_dir_all(&folder).ok()?;
+    for old in std::fs::read_dir(&folder).ok()?.flatten() {
+        let stale = old
+            .file_name()
+            .to_str()
+            .is_some_and(|n| wallpaper::is_copy_of(n, id));
+        if stale {
+            let _ = std::fs::remove_file(old.path());
+        }
+    }
+    if let Err(error) = std::fs::write(&path, bytes) {
+        log::warn!("wallpaper: {}: {error}", path.display());
+        return None;
+    }
+    Some(path)
+}
+
+/// The file the chosen picture is in, for a screen. Agent Screen's own
+/// when the choice's picture can't be had.
+fn chosen_picture(screen: &NSScreen) -> Option<std::path::PathBuf> {
+    match wallpaper_choice() {
+        Choice::Default => None,
+        Choice::BuiltIn(id) => built_in_picture(id),
+        Choice::Custom => custom_wallpaper(),
+    }
+    .or_else(|| own_picture(screen))
 }
 
 /// Agent Screen's own picture for `screen`: drawn at the screen's size
@@ -979,7 +1082,7 @@ pub fn label_display(display: DisplayId, mtm: MainThreadMarker) -> bool {
     }) else {
         return false;
     };
-    let Some(picture) = custom_wallpaper().or_else(|| own_picture(&screen)) else {
+    let Some(picture) = chosen_picture(&screen) else {
         return false;
     };
     let url =
@@ -1140,6 +1243,21 @@ pub fn pids_named(name: &str) -> Vec<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Settings shows `wallpaper::BUILT_IN`; each needs its picture here.
+    #[test]
+    fn every_built_in_wallpaper_has_its_picture() {
+        let ids: Vec<&str> = BUILT_IN_PICTURES.iter().map(|(id, _, _)| *id).collect();
+        let listed: Vec<&str> = agent_screen_model::wallpaper::BUILT_IN
+            .iter()
+            .map(|b| b.id)
+            .collect();
+        assert_eq!(ids, listed);
+        for (id, picture, thumb) in BUILT_IN_PICTURES {
+            assert!(picture.starts_with(b"\x89PNG"), "{id}");
+            assert!(thumb.starts_with(b"\x89PNG"), "{id}");
+        }
+    }
 
     /// Finder lives in /System/Library/CoreServices (#168).
     #[test]

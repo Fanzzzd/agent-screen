@@ -16,6 +16,7 @@ use agent_screen_model::arrangement::{ParkChoice, ParkMode, ParkSetting, Side};
 use agent_screen_model::autonomy::{Mode, YoloEnd};
 use agent_screen_model::location::Temporary;
 use agent_screen_model::update::Channel;
+use agent_screen_model::wallpaper::{self, Choice};
 use gpui::{
     AnyElement, App, Context, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, ObjectFit, ParentElement, Render, Role, SharedString,
@@ -70,8 +71,10 @@ pub struct Setup {
     /// The user's workspaces AeroSpace pins to a monitor number an Agent
     /// Display took.
     pub pinned: Vec<String>,
-    /// The picture the user chose for Agent Displays.
+    /// The picture the user chose for Agent Displays with Choose….
     pub wallpaper: Option<PathBuf>,
+    /// The picture Agent Displays wear.
+    pub wallpaper_choice: Choice,
     /// The side of the user's screens Agent Displays park on, and whether
     /// it follows Universal Control (ADR 0026).
     pub park: ParkSetting,
@@ -105,6 +108,10 @@ pub struct Setup {
     pub unrestricted: bool,
     pub unrestricted_confirm: bool,
     icon: Arc<gpui::Image>,
+    /// The built-in wallpapers' thumbnails, by id.
+    thumbs: Vec<(&'static str, Arc<gpui::Image>)>,
+    /// The content's scroll, for `debugShow setup-scroll-end`.
+    pub scroll: gpui::ScrollHandle,
 }
 
 /// Reset Permissions: asked inline in the Permissions section first.
@@ -242,6 +249,13 @@ impl Setup {
             gpui::ImageFormat::Png,
             ICON.to_vec(),
         ));
+        let thumbs = crate::mac::app::BUILT_IN_PICTURES
+            .iter()
+            .map(|(id, _, thumb)| {
+                let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, thumb.to_vec());
+                (*id, Arc::new(image))
+            })
+            .collect();
         Setup {
             shell,
             focus: cx.focus_handle(),
@@ -263,6 +277,7 @@ impl Setup {
             aerospace: None,
             pinned: Vec::new(),
             wallpaper: None,
+            wallpaper_choice: Choice::Default,
             park: ParkSetting {
                 side: crate::mac::display::side(),
                 ..ParkSetting::default()
@@ -283,6 +298,8 @@ impl Setup {
             unrestricted: crate::autonomy::unrestricted(),
             unrestricted_confirm: false,
             icon,
+            thumbs,
+            scroll: gpui::ScrollHandle::new(),
         }
     }
 
@@ -530,6 +547,7 @@ impl Render for Setup {
                         }
                     })
                     .id("setup-scroll")
+                    .track_scroll(&self.scroll)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -1168,28 +1186,19 @@ impl Setup {
         )
     }
 
-    /// The picture Agent Displays show, the user's or Agent Screen's own.
+    /// The picture Agent Displays show: Agent Screen's own, a built-in
+    /// one, or the user's, each a thumbnail under the row.
     fn wallpaper_row(&self, theme: &Theme) -> impl IntoElement {
-        let lead = match self.wallpaper.clone() {
-            Some(path) => div()
-                .flex_none()
-                .size(px(34.))
-                .rounded(px(9.))
-                .overflow_hidden()
-                .child(img(path).size(px(34.)).object_fit(ObjectFit::Cover))
-                .into_any_element(),
-            None => badge("icons/image.svg", theme.accent, false).into_any_element(),
-        };
-        let detail = if self.wallpaper.is_some() {
-            t(
-                "Your picture. Not in agents' screenshots",
-                "你选的图片，agent 截图中不含",
-            )
-        } else {
-            t(
+        let detail = match self.wallpaper_choice {
+            Choice::Default => t(
                 "Names each display. Not in screenshots",
                 "标出每块显示器，截图中不含",
-            )
+            ),
+            Choice::BuiltIn(_) => t(
+                "Built-in picture. Not in screenshots",
+                "内置图片，截图中不含",
+            ),
+            Choice::Custom => t("Your picture. Not in screenshots", "你选的图片，截图中不含"),
         };
         let choose = key_button(
             "setup-wallpaper",
@@ -1197,29 +1206,129 @@ impl Setup {
             None,
             theme,
             |_| native::send(Native::Menu(MenuAction::ChooseWallpaper)),
-        );
-        let action = div()
-            .flex()
-            .gap(px(8.))
-            .when(self.wallpaper.is_some(), |d| {
-                d.child(key_button(
-                    "setup-wallpaper-default",
-                    t("Use Default", "改回默认").into(),
-                    None,
-                    theme,
-                    |_| native::send(Native::Menu(MenuAction::DefaultWallpaper)),
-                ))
-            })
-            .child(choose)
-            .into_any_element();
-        item(
-            lead,
-            t("Wallpaper", "壁纸").into(),
-            detail.into(),
-            None,
-            action,
-            theme,
         )
+        .into_any_element();
+        let tiles = Choice::all(self.wallpaper.is_some())
+            .into_iter()
+            .map(|choice| self.wallpaper_tile(choice, theme).into_any_element());
+        div()
+            .flex()
+            .flex_col()
+            .child(item(
+                badge("icons/image.svg", theme.accent, false),
+                t("Wallpaper", "壁纸").into(),
+                detail.into(),
+                None,
+                choose,
+                theme,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .px(px(14.))
+                    .pb(px(12.))
+                    .children(tiles),
+            )
+    }
+
+    /// One wallpaper thumbnail with its name; a click picks it.
+    fn wallpaper_tile(&self, choice: Choice, theme: &Theme) -> impl IntoElement {
+        let label = match choice {
+            Choice::Default => t("Default", "默认"),
+            Choice::Custom => t("Yours", "自选"),
+            Choice::BuiltIn(id) => wallpaper::BUILT_IN
+                .iter()
+                .find(|b| b.id == id)
+                .map_or(id, |b| t(b.en, b.zh)),
+        };
+        let picture = match choice {
+            // Agent Screen's own in small: its color, a name over a line.
+            Choice::Default => {
+                let (r, g, b) = agent_screen_model::display_picture::BACKGROUND;
+                let rgb = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+                let bar = |w: f32, h: f32, alpha: f32| {
+                    div()
+                        .w(px(w))
+                        .h(px(h))
+                        .rounded(px(1.))
+                        .bg(gpui::white().opacity(alpha))
+                };
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(3.))
+                    .bg(gpui::rgb(rgb))
+                    .child(bar(24., 4., 0.95))
+                    .child(bar(32., 2., 0.6))
+                    .into_any_element()
+            }
+            Choice::BuiltIn(id) => match self.thumbs.iter().find(|(i, _)| *i == id) {
+                Some((_, image)) => img(image.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
+            Choice::Custom => match self.wallpaper.clone() {
+                Some(path) => img(path)
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
+        };
+        let chosen = self.wallpaper_choice == choice;
+        let shell = self.shell.clone();
+        div()
+            .id(gpui::ElementId::Name(
+                format!("setup-wallpaper-{}", choice.as_str()).into(),
+            ))
+            .role(Role::Button)
+            .aria_label(label)
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .rounded(px(7.))
+            .child(
+                div()
+                    .h(px(36.))
+                    .rounded(px(6.))
+                    .overflow_hidden()
+                    .border_2()
+                    .border_color(if chosen {
+                        theme.accent
+                    } else {
+                        theme.card_border
+                    })
+                    .child(picture),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_center()
+                    .truncate()
+                    .when(chosen, |d| {
+                        d.text_color(theme.label).font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!chosen, |d| d.text_color(theme.secondary))
+                    .child(label),
+            )
+            .active(|s| s.opacity(0.7))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .keyboard(
+                move |cx| {
+                    tell(&shell, cx, move |shell, cx| {
+                        shell.pick_wallpaper(choice, cx)
+                    })
+                },
+                theme,
+            )
     }
 
     /// Which side of the user's screens Agent Displays park on (ADR 0026):

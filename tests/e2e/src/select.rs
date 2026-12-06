@@ -106,7 +106,9 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/tests/**", &[Recording]),
     ("apps/macos/assets/**", &[]),
     ("apps/macos/assets/status/**", &[Peek]),
+    ("apps/macos/assets/wallpapers/**", &[Settings]),
     ("apps/macos/scripts/**", &[Release]),
+    ("apps/macos/scripts/wallpapers.swift", &[Settings]),
     // The domain rules.
     ("crates/model/Cargo.toml", &[]),
     ("crates/model/examples/**", &[InputQueue]),
@@ -170,6 +172,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
         "crates/model/src/viewer_keys.rs",
         &[ViewerInput, InputMethod],
     ),
+    ("crates/model/src/wallpaper.rs", &[Settings]),
     ("crates/model/src/watch.rs", &[Elements]),
     ("crates/model/src/window_turn.rs", &[WindowAccess]),
     ("crates/model/src/transit.rs", &[WindowAccess, Windows]),

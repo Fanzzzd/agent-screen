@@ -73,6 +73,7 @@ pub mod update;
 pub mod user_activity;
 pub mod viewer_keys;
 pub mod viewer_press;
+pub mod wallpaper;
 pub mod watch;
 pub mod window_turn;
 
