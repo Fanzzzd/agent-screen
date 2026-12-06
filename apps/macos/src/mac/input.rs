@@ -460,6 +460,8 @@ impl Forwarder {
 
     fn spawn(display: Option<crate::model::DisplayId>) -> Self {
         let (jobs, rx) = mpsc::channel::<Job>();
+        let stopped: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
+        let worker_stopped = stopped.clone();
         let busy: std::sync::Arc<std::sync::Mutex<Option<super::app_turn::Busy>>> =
             Default::default();
         thread::Builder::new()
@@ -477,7 +479,7 @@ impl Forwarder {
                             match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
                                 Ok(job) => job,
                                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                                    worker.restore_focus();
+                                    worker.restore_focus(&worker_stopped);
                                     super::app_turn::job_done();
                                     continue;
                                 }
@@ -505,7 +507,7 @@ impl Forwarder {
             .expect("focus thread");
         Forwarder {
             jobs,
-            stopped: Default::default(),
+            stopped,
             probe,
             busy,
         }
@@ -1075,9 +1077,13 @@ impl Forwarder {
     pub async fn type_text(&self, text: String, within: Rect) -> Sent {
         let stopped = self.stopped.clone();
         self.run(move |w| {
-            let Some(()) = w.focus_something(within) else {
+            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            let Some(()) = w.focus_something_waking_checked(within, true, &is_stopped) else {
                 return Sent::Nowhere;
             };
+            if is_stopped() {
+                return Sent::Nowhere;
+            }
             let Some(target) = w.focused else {
                 return Sent::Nowhere;
             };
@@ -1194,16 +1200,23 @@ impl Forwarder {
                 return PopupTyped::Gone;
             }
             w.refused = None;
-            w.focus_waking(target, false);
+            w.focus_waking_checked(target, false, &is_stopped);
             if is_stopped() {
                 return PopupTyped::Stopped(0);
             }
-            if !w.keys_reach(target) {
-                return PopupTyped::Refused;
+            if !w.keys_reach_checked(target, &is_stopped) {
+                return if is_stopped() {
+                    PopupTyped::Stopped(0)
+                } else {
+                    PopupTyped::Refused
+                };
             }
             if !super::ax::is_window_or_sheet_focused(target) && !is_front(target.pid) {
-                let _ = super::ax::make_main(target);
-                w.send_focus(target);
+                if is_stopped() {
+                    return PopupTyped::Stopped(0);
+                }
+                let _ = super::ax::make_main_if(target, || !is_stopped());
+                w.send_focus_checked(target, &is_stopped);
             }
             if is_stopped() {
                 return PopupTyped::Stopped(0);
@@ -1222,12 +1235,15 @@ impl Forwarder {
                     || (element_pid != target.pid
                         && super::ax::is_focused_element(element_pid, element.get()))
             };
-            if !super::ax::set_attribute(
+            match super::ax::set_attribute_result_if(
                 element.get(),
                 "AXFocused",
                 objc2_core_foundation::CFBoolean::new(true),
+                || !is_stopped(),
             ) {
-                return PopupTyped::Unfocused;
+                None if is_stopped() => return PopupTyped::Stopped(0),
+                Some(super::ax::Action::Done) => {}
+                _ => return PopupTyped::Unfocused,
             }
             // Chromium moves focus a moment after it answers: look for up
             // to 300 ms, and send nothing if it never arrives.
@@ -1388,27 +1404,42 @@ impl Forwarder {
     /// an empty spot asks the app, which takes a while just after it
     /// starts. Input sent after it on this display waits its turn.
     pub fn wake(&self, target: WindowTarget, bounds: Rect) {
+        let stopped = self.stopped.clone();
         self.send(move |w| {
-            if super::app_turn::take(target.pid, What::Pointer) {
-                w.wake(target, bounds);
+            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            if is_stopped() {
+                return;
+            }
+            if super::app_turn::take(target.pid, What::Pointer) && !is_stopped() {
+                w.wake_checked(target, bounds, &is_stopped);
             }
         });
     }
 
     /// `wake`, waiting for it, for input that doesn't pass through here.
     pub async fn wake_now(&self, target: WindowTarget, bounds: Rect) {
+        let stopped = self.stopped.clone();
         self.run(move |w| {
-            if super::app_turn::take(target.pid, What::Pointer) {
-                w.wake(target, bounds);
+            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            if is_stopped() {
+                return;
+            }
+            if super::app_turn::take(target.pid, What::Pointer) && !is_stopped() {
+                w.wake_checked(target, bounds, &is_stopped);
             }
         })
         .await;
     }
 
     pub async fn focus(&self, target: WindowTarget) {
+        let stopped = self.stopped.clone();
         self.run(move |w| {
-            if super::app_turn::take(target.pid, What::Pointer) {
-                w.focus(target)
+            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            if is_stopped() {
+                return;
+            }
+            if super::app_turn::take(target.pid, What::Pointer) && !is_stopped() {
+                w.focus_waking_checked(target, true, &is_stopped);
             }
         })
         .await;
@@ -1422,10 +1453,14 @@ impl Forwarder {
         self.run(move |w| {
             // A takeover since the agent asked: no key goes down. The caller
             // reads `agent_stopped`.
-            if down && stopped.load(std::sync::atomic::Ordering::Relaxed) {
+            let is_stopped = || down && stopped.load(std::sync::atomic::Ordering::Relaxed);
+            if is_stopped() {
                 return None;
             }
-            w.focus_something(within)?;
+            w.focus_something_waking_checked(within, true, &is_stopped)?;
+            if is_stopped() {
+                return None;
+            }
             let target = w.focused?;
             w.key(chord.code, down, flags(chord.modifiers), true);
             Some(target)
@@ -1444,13 +1479,15 @@ impl Forwarder {
     /// The user left the Viewer: hand focus back to their window in a
     /// shared app, if keys typed there took it.
     pub fn hand_back(&self) {
-        self.send(|w| w.restore_focus());
+        let stopped = self.stopped.clone();
+        self.send(move |w| w.restore_focus(&stopped));
     }
 
     /// Done with keys for now: hand focus back to the user's window in a
     /// shared app, if the agent's keys took it.
     pub async fn keys_done(&self) {
-        self.run(|w| w.restore_focus()).await;
+        let stopped = self.stopped.clone();
+        self.run(move |w| w.restore_focus(&stopped)).await;
     }
 
     /// Forget the keyboard target if it is `target`, as when the user takes
@@ -1487,10 +1524,18 @@ impl Forwarder {
 
     /// The window keys would go to now, if any.
     pub async fn keys_target(&self, within: Rect) -> Option<WindowTarget> {
+        let stopped = self.stopped.clone();
         self.run(move |w| {
+            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            if is_stopped() {
+                return None;
+            }
             // No wake: its click would count as the user's input and stop
             // the borrow, which brings the app to the front itself.
-            w.focus_something_waking(within, false)?;
+            w.focus_something_waking_checked(within, false, &is_stopped)?;
+            if is_stopped() {
+                return None;
+            }
             w.focused
         })
         .await
@@ -1504,7 +1549,11 @@ impl Forwarder {
     pub async fn press(&self, chord: KeyChord, count: i64, within: Rect) -> Option<i64> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
-            w.focus_something(within)?;
+            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            w.focus_something_waking_checked(within, true, &is_stopped)?;
+            if is_stopped() {
+                return None;
+            }
             let pid = w.focused?.pid;
             let front_at_start = is_front(pid);
             for pressed in 0..count.max(1) {
@@ -1544,14 +1593,27 @@ pub fn on_agent_display_at(bounds: Rect) -> bool {
 
 /// Where keys posted to `target`'s app go, asked up to `tries` times 40 ms
 /// apart until they stay on the Agent Displays, with the app's windows as
-/// last listed.
-fn key_window_now(target: WindowTarget, tries: usize) -> (KeyWindow, Vec<super::windows::Window>) {
+/// last listed. Stops early if `stopped()` turns true (Takeover).
+fn key_window_now_checked(
+    target: WindowTarget,
+    tries: usize,
+    stopped: &dyn Fn() -> bool,
+) -> (KeyWindow, Vec<super::windows::Window>) {
     let mut last = (KeyWindow::Elsewhere(None), Vec::new());
     for attempt in 0..tries {
+        if stopped() {
+            return (KeyWindow::Elsewhere(None), Vec::new());
+        }
         if attempt > 0 {
             thread::sleep(Duration::from_millis(40));
+            if stopped() {
+                return (KeyWindow::Elsewhere(None), Vec::new());
+            }
         }
         let focused = super::ax::focused_window_id(target.pid);
+        if stopped() {
+            return (KeyWindow::Elsewhere(None), Vec::new());
+        }
         if focused == Some(target.window_id) {
             return (KeyWindow::Target, Vec::new());
         }
@@ -1897,7 +1959,22 @@ impl Worker {
     /// `focus`, with `wake` false where a click there would get in the way,
     /// as in a drag by the title bar.
     fn focus_waking(&mut self, target: WindowTarget, wake: bool) {
+        self.focus_waking_checked(target, wake, &|| false);
+    }
+
+    fn focus_waking_checked(
+        &mut self,
+        target: WindowTarget,
+        wake: bool,
+        stopped: &dyn Fn() -> bool,
+    ) {
+        if stopped() {
+            return;
+        }
         let before = super::ax::focused_window_id(target.pid);
+        if stopped() {
+            return;
+        }
         diagnostics::emit(|| ClickEvent::Focus {
             target,
             ax_focused_window: before,
@@ -1933,31 +2010,49 @@ impl Worker {
             let at = bounds.and_then(|bounds| {
                 title_bar_point(target, bounds).or_else(|| beside(target, bounds))
             });
+            if stopped() {
+                return;
+            }
             if let Some(at) = at {
                 log::debug!(
                     "input: waking {target:?} at {at:?}, key window {before:?}, focus record {record}"
                 );
-                self.wake_at(target, at, record);
+                self.wake_at_checked(target, at, record, stopped);
                 return;
             }
             log::debug!("input: no empty title bar to wake {target:?}");
         }
+        if stopped() {
+            return;
+        }
         if record {
-            self.send_focus(target);
+            self.send_focus_checked(target, stopped);
         } else {
             self.mark_focused(target);
         }
     }
 
-    fn send_focus(&mut self, target: WindowTarget) {
+    fn send_focus_checked(&mut self, target: WindowTarget, stopped: &dyn Fn() -> bool) -> bool {
+        if stopped() {
+            return false;
+        }
         // Let AppKit in the target update its key-window routing before
         // events arrive (cua uses the same 50 ms settle).
         let accepted = unsafe { SSFocusWithoutRaise(target.pid, target.window_id) };
         diagnostics::emit(|| ClickEvent::FocusRecord { target, accepted });
         if accepted {
-            thread::sleep(Duration::from_millis(50));
+            for _ in 0..5 {
+                if stopped() {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            if stopped() {
+                return false;
+            }
         }
         self.mark_focused(target);
+        !stopped()
     }
 
     /// `target` is the window keys go to from now on.
@@ -1975,17 +2070,34 @@ impl Worker {
 
     /// Hand key focus back to the user's window the agent's keys took it
     /// from. The agent's window is focused again on its next keys.
-    fn restore_focus(&mut self) {
+    fn restore_focus(&mut self, stopped: &std::sync::atomic::AtomicBool) {
         use agent_screen_model::shared_app::{
             HAND_BACK_RETRY_MS, HandBack, after_hand_back, hand_back,
         };
+        use std::sync::atomic::Ordering;
         self.retry_at = None;
+        if stopped.load(Ordering::Acquire) {
+            return;
+        }
         for (window, failures) in std::mem::take(&mut self.restore) {
+            if stopped.load(Ordering::Acquire) {
+                self.restore.push((window, failures));
+                self.retry_at = None;
+                continue;
+            }
             // Not in the middle of another display's input to the app:
             // after its turn, or on the next hand-back.
             if !super::app_turn::take(window.pid, What::Keys) {
                 self.restore.push((window, failures));
-                self.retry_at = Some(Instant::now() + Duration::from_millis(HAND_BACK_RETRY_MS));
+                if !stopped.load(Ordering::Acquire) {
+                    self.retry_at =
+                        Some(Instant::now() + Duration::from_millis(HAND_BACK_RETRY_MS));
+                }
+                continue;
+            }
+            if stopped.load(Ordering::Acquire) {
+                self.restore.push((window, failures));
+                self.retry_at = None;
                 continue;
             }
             let now = super::ax::focused_window_id(window.pid);
@@ -2017,14 +2129,22 @@ impl Worker {
             // Make the user's window main through accessibility, as their
             // click would, so switching back to the app lands in it.
             let written = step == HandBack::Restore
+                && !stopped.load(Ordering::Acquire)
                 && {
-                    let main = super::ax::make_main(window);
+                    let main = super::ax::make_main_if(window, || !stopped.load(Ordering::Acquire));
                     log::debug!(
                         "input: focus back to {window:?} from {now:?}: made main through accessibility {main}, focused now {:?}",
                         super::ax::focused_window_id(window.pid)
                     );
                     main
                 };
+            if stopped.load(Ordering::Acquire) {
+                if !written {
+                    self.restore.push((window, failures));
+                }
+                self.retry_at = None;
+                continue;
+            }
             match after_hand_back(step, written, failures) {
                 Some(failures) => {
                     if failures > 0 {
@@ -2502,44 +2622,94 @@ impl Worker {
     /// A file panel takes keys only once clicked: no focus record makes
     /// it key. Click the strip along its top edge, above its controls,
     /// before its first keys.
-    fn wake_panel(&mut self, panel: Hit) {
+    fn wake_panel_checked(&mut self, panel: Hit, stopped: &dyn Fn() -> bool) {
+        if stopped() {
+            return;
+        }
         let id = panel.target.window_id;
         if !panel.needs_wake(&self.pressed_panels) {
             return;
         }
         log::debug!("input: waking file panel {:?}", panel.target);
-        self.wake(panel.target, panel.bounds);
-        self.pressed_panels.push(id);
+        if self.wake_checked(panel.target, panel.bounds, stopped) {
+            self.pressed_panels.push(id);
+        }
     }
 
     /// Click the strip along a window's top edge, above its controls. A
     /// window that no focus record makes key, such as a file panel or the
     /// first window of an app just started in the background, becomes key
     /// on a click, and drops that click.
-    fn wake(&mut self, target: WindowTarget, bounds: Rect) {
+    fn wake_checked(
+        &mut self,
+        target: WindowTarget,
+        bounds: Rect,
+        stopped: &dyn Fn() -> bool,
+    ) -> bool {
+        if stopped() {
+            return false;
+        }
         let middle = (bounds.x + bounds.width / 2.0, bounds.y + 6.0);
-        self.wake_at(
-            target,
-            title_bar_point(target, bounds).unwrap_or(middle),
-            true,
-        );
+        let at = title_bar_point(target, bounds).unwrap_or(middle);
+        if stopped() {
+            return false;
+        }
+        self.wake_at_checked(target, at, true, stopped)
     }
 
     /// The click, after a focus record when `record`.
-    fn wake_at(&mut self, target: WindowTarget, at: (f64, f64), record: bool) {
+    fn wake_at_checked(
+        &mut self,
+        target: WindowTarget,
+        at: (f64, f64),
+        record: bool,
+        stopped: &dyn Fn() -> bool,
+    ) -> bool {
+        if stopped() {
+            return false;
+        }
         if record {
-            self.send_focus(target);
+            if !self.send_focus_checked(target, stopped) {
+                return false;
+            }
         } else {
             self.mark_focused(target);
         }
-        self.woken = Some((target.window_id, activations()));
+        if stopped() {
+            return false;
+        }
         let group = self.next_group();
         let none = CGEventFlags::empty();
         let left = Button::Left;
-        self.post(CGEventType::MouseMoved, at, target, left, 0, group, none);
-        self.post(left.down(), at, target, left, 1, group, none);
-        self.post(left.up(), at, target, left, 1, group, none);
-        thread::sleep(Duration::from_millis(50));
+        // Build and route all three mouse events BEFORE checking `stopped()`
+        // so WindowServer routing queries cannot race Takeover ahead of
+        // mouse-down delivery, and once down is delivered it is always paired
+        // with its up.
+        let moved = self.mouse_event(CGEventType::MouseMoved, at, target, left, 0, group, none);
+        let down = self.mouse_event(left.down(), at, target, left, 1, group, none);
+        let up = self.mouse_event(left.up(), at, target, left, 1, group, none);
+        let (Some(down), Some(up)) = (down, up) else {
+            return false;
+        };
+        if stopped() {
+            return false;
+        }
+        self.woken = Some((target.window_id, activations()));
+        if let Some(ev) = moved {
+            deliver(&ev, target.pid, false);
+        }
+        if stopped() {
+            return false;
+        }
+        deliver(&down, target.pid, false);
+        deliver(&up, target.pid, false);
+        for _ in 0..5 {
+            if stopped() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        true
     }
 
     fn focus_something(&mut self, within: Rect) -> Option<()> {
@@ -2547,6 +2717,18 @@ impl Worker {
     }
 
     fn focus_something_waking(&mut self, within: Rect, wake: bool) -> Option<()> {
+        self.focus_something_waking_checked(within, wake, &|| false)
+    }
+
+    fn focus_something_waking_checked(
+        &mut self,
+        within: Rect,
+        wake: bool,
+        stopped: &dyn Fn() -> bool,
+    ) -> Option<()> {
+        if stopped() {
+            return None;
+        }
         self.refused = None;
         // Keys from here to the end of the job are this display's turn at
         // the app: another session's keys or click can't make its own
@@ -2557,6 +2739,9 @@ impl Worker {
         if let Some(p) = peeked
             && !super::app_turn::take(p.host.pid, What::Keys)
         {
+            return None;
+        }
+        if stopped() {
             return None;
         }
         let Some(target) = self.pick_for_keys(within) else {
@@ -2570,15 +2755,24 @@ impl Worker {
         {
             return None;
         }
+        if stopped() {
+            return None;
+        }
         log::debug!(
             "input: keys go to {:?} (app window {:?})",
             target.target,
             target.host
         );
-        self.wake_panel(target);
-        self.focus_waking(target.target, wake);
+        self.wake_panel_checked(target, stopped);
+        if stopped() {
+            return None;
+        }
+        self.focus_waking_checked(target.target, wake, stopped);
+        if stopped() {
+            return None;
+        }
         // Without the wake, as for `keys_target`, nothing goes out yet.
-        if wake && !self.keys_reach(target.target) {
+        if wake && !self.keys_reach_checked(target.target, stopped) {
             return None;
         }
         Some(())
@@ -2590,15 +2784,31 @@ impl Worker {
     /// take key focus from another window of an app in the background, and
     /// the wake click may not have found a spot (#120). AppKit may take a
     /// moment to report the click's change. Notes why when they don't.
-    fn keys_reach(&mut self, target: WindowTarget) -> bool {
-        let (mut reach, mut windows) = key_window_now(target, 5);
+    fn keys_reach_checked(&mut self, target: WindowTarget, stopped: &dyn Fn() -> bool) -> bool {
+        if stopped() {
+            return false;
+        }
+        let (mut reach, mut windows) = key_window_now_checked(target, 5, stopped);
+        if stopped() {
+            return false;
+        }
         // In the background the app makes a window its key window through
         // accessibility, as for its own main window, without coming to the
         // front; the window is on an Agent Display. Never in the user's
-        // front app, where it would take their keys.
-        if !reach.safe() && !is_front(target.pid) && super::ax::make_main(target) {
+        // front app, where it would take their keys, and never after Takeover.
+        if !reach.safe()
+            && !is_front(target.pid)
+            && !stopped()
+            && super::ax::make_main_if(target, || !stopped())
+        {
             log::debug!("input: made {target:?} main through accessibility");
-            (reach, windows) = key_window_now(target, 3);
+            if stopped() {
+                return false;
+            }
+            (reach, windows) = key_window_now_checked(target, 3, stopped);
+            if stopped() {
+                return false;
+            }
         }
         // Still another session's window, as behind its dialog: the keys
         // would reach it (ADR 0030, App Turn).
