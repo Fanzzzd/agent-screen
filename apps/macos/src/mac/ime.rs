@@ -554,13 +554,57 @@ fn restore_saved_windows(front: i32, saved: SavedFront, target: WindowTarget) {
     }
 }
 
+/// Verify target window focus without allowing a slow per-app window IPC
+/// to mask a global focus switch to another app or non-activating panel.
+///
+/// Fast-fails if the global focused app is not `target_pid`; otherwise
+/// queries `target_pid`'s focused window and re-reads the global focused
+/// app AFTER the per-app query completes.
+fn target_focused_with(
+    mut read_focused_app: impl FnMut() -> Option<i32>,
+    read_focused_window: impl FnOnce() -> Option<u32>,
+    target_pid: i32,
+    target_window_id: u32,
+) -> bool {
+    if read_focused_app() != Some(target_pid) {
+        return false;
+    }
+    let window = read_focused_window();
+    let app_after = read_focused_app();
+    target_focused(app_after, window, target_pid, target_window_id)
+}
+
+/// Sample focus state for hand-back confirmation so a slow per-app window
+/// query cannot mask another app or non-activating panel taking global
+/// keyboard focus during the query: checks global focus before the window
+/// read, reads the window, then reads frontmost and global focus AFTER the
+/// window read completes.
+fn read_handback_focus_with(
+    saved_pid: Option<i32>,
+    our_pid: i32,
+    read_window: impl FnOnce(i32) -> Option<u32>,
+    mut read_front: impl FnMut() -> Option<i32>,
+    mut read_focused_app: impl FnMut() -> Option<i32>,
+) -> (Option<i32>, Option<i32>, Option<u32>) {
+    let focused_before = read_focused_app();
+    if saved_pid.is_none() || focused_before != saved_pid {
+        return (read_front(), focused_before, None);
+    }
+    let focused_window_now = saved_pid.filter(|&p| p != our_pid).and_then(read_window);
+    let front_now = read_front();
+    let focused_app_now = read_focused_app();
+    (front_now, focused_app_now, focused_window_now)
+}
+
 fn handback_confirmed_now(saved: SavedFront, target: WindowTarget) -> bool {
-    let front_now = app::frontmost_pid();
-    let focused_app_now = ax::focused_app_pid();
-    let focused_window_now = saved
-        .pid
-        .filter(|&p| p != std::process::id() as i32)
-        .and_then(ax::focused_window_id);
+    let our_pid = std::process::id() as i32;
+    let (front_now, focused_app_now, focused_window_now) = read_handback_focus_with(
+        saved.pid,
+        our_pid,
+        ax::focused_window_id,
+        app::frontmost_pid,
+        ax::focused_app_pid,
+    );
     let confirmed = handback_confirmed(
         saved.pid,
         saved.window,
@@ -648,6 +692,46 @@ fn wait_for_focus_with(
         return FocusWait::Stopped(why);
     }
     FocusWait::Focused
+}
+
+/// Acquire keyboard focus on the target window in two phases so windows
+/// that require a wake click to become key (file panels, newly-launched
+/// background windows, or windows returning from a prior hand-back) receive
+/// `wake()` once their app owns global focus, and exact target window focus
+/// is still verified before any key is posted.
+#[allow(clippy::too_many_arguments)]
+fn acquire_target_focus_with(
+    mut app_focused: impl FnMut() -> bool,
+    wake: impl FnOnce(),
+    mut window_focused: impl FnMut() -> bool,
+    mut retry_window: impl FnMut(),
+    mut stop_check: impl FnMut() -> Option<BorrowStop>,
+    mut sleep: impl FnMut(Duration),
+    mut now: impl FnMut() -> Duration,
+) -> FocusWait {
+    let phase1 = now();
+    match wait_for_focus_with(
+        &mut app_focused,
+        || {},
+        &mut stop_check,
+        &mut sleep,
+        || now().saturating_sub(phase1),
+    ) {
+        FocusWait::Focused => {}
+        other => return other,
+    }
+    wake();
+    if let Some(why) = stop_check() {
+        return FocusWait::Stopped(why);
+    }
+    let phase2 = now();
+    wait_for_focus_with(
+        &mut window_focused,
+        &mut retry_window,
+        &mut stop_check,
+        &mut sleep,
+        || now().saturating_sub(phase2),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -803,14 +887,20 @@ pub fn type_keys(
     super::catch::note_ours(target.pid);
     ax::set_attribute(&application, "AXFrontmost", CFBoolean::new(true));
     ax::make_main(target);
-    // Keys go to whichever app and window have keyboard focus. Unless it is
-    // `target` itself (both PID and window), send none.
+    // Keys go to whichever app and window have keyboard focus. Wait for the
+    // app to take global focus first, run `wake()` so windows that need a
+    // titlebar click to become key (file panels, background windows, windows
+    // returning from a prior hand-back) can become key, then require the
+    // exact target window (both PID and window) to own focus before sending
+    // any key.
     let asked = Instant::now();
-    match wait_for_focus_with(
+    match acquire_target_focus_with(
+        || ax::focused_app_pid() == Some(target.pid),
+        wake,
         || {
-            target_focused(
-                ax::focused_app_pid(),
-                ax::focused_window_id(target.pid),
+            target_focused_with(
+                ax::focused_app_pid,
+                || ax::focused_window_id(target.pid),
                 target.pid,
                 target.window_id,
             )
@@ -851,9 +941,6 @@ pub fn type_keys(
             ));
         }
     }
-    // The window lost key status when the user's app came back after an
-    // earlier call, and keys reach it again only after a click.
-    wake();
     // A source just selected takes the app's keys only once the input
     // method has set up there: until then, a first letter goes in raw.
     if let Some(wanted) = &wanted {
@@ -1094,9 +1181,9 @@ impl Desk for Mac {
     }
 
     fn focused(&mut self) -> bool {
-        target_focused(
-            ax::focused_app_pid(),
-            ax::focused_window_id(self.target.pid),
+        target_focused_with(
+            ax::focused_app_pid,
+            || ax::focused_window_id(self.target.pid),
             self.target.pid,
             self.target.window_id,
         )
@@ -1162,12 +1249,16 @@ fn give_back(
             let start = Instant::now();
             let mut retried = false;
             while start.elapsed() < Duration::from_millis(500) {
-                let app_focused = ax::focused_app_pid() == Some(front);
-                let win_focused = match want {
-                    Some(w) if front != our_pid => ax::focused_window_id(front) == Some(w),
-                    _ => true,
+                let ready = match want {
+                    Some(w) if front != our_pid => target_focused_with(
+                        ax::focused_app_pid,
+                        || ax::focused_window_id(front),
+                        front,
+                        w,
+                    ),
+                    _ => ax::focused_app_pid() == Some(front),
                 };
-                if app_focused && win_focused {
+                if ready {
                     break;
                 }
                 if !retried && start.elapsed() >= Duration::from_millis(200) {
@@ -1195,12 +1286,13 @@ fn give_back(
                     thread::sleep(left);
                 }
             }
-            let front_now = app::frontmost_pid();
-            let focused_app_now = ax::focused_app_pid();
-            let focused_window_now = pid
-                .filter(|&p| p != our_pid)
-                .and_then(ax::focused_window_id);
-            (front_now, focused_app_now, focused_window_now)
+            read_handback_focus_with(
+                pid,
+                our_pid,
+                ax::focused_window_id,
+                app::frontmost_pid,
+                ax::focused_app_pid,
+            )
         },
         |confirmed| {
             if let Some(id) = hold_id {
@@ -2011,6 +2103,147 @@ mod tests {
         assert_eq!(got, FocusWait::TimedOut);
         assert_eq!(unconfirmed_handback_suffix(true), "");
         assert!(unconfirmed_handback_suffix(false).contains("couldn't be confirmed"));
+    }
+
+    #[test]
+    fn focus_switch_during_window_ipc_fails_target_and_handback_checks() {
+        // Target check: global app matches before per-app window IPC, then
+        // another app/panel steals global focus during the window query.
+        let global_owner = std::cell::Cell::new(Some(500));
+        let ok = target_focused_with(
+            || global_owner.get(),
+            || {
+                global_owner.set(Some(999)); // Spotlight/other app steals focus during IPC
+                Some(20) // stale per-app AXFocusedWindow still reports target window
+            },
+            500,
+            20,
+        );
+        assert!(
+            !ok,
+            "target_focused_with must re-check global focus after per-app window IPC"
+        );
+
+        // Fast-fail when global focus is already elsewhere: window IPC is not called.
+        let mut window_queried = false;
+        let ok = target_focused_with(
+            || Some(999),
+            || {
+                window_queried = true;
+                Some(20)
+            },
+            500,
+            20,
+        );
+        assert!(!ok);
+        assert!(!window_queried);
+
+        // Hand-back confirmation: saved app owns focus before window IPC, then
+        // a non-activating panel takes global focus during the window query
+        // while saved app stays frontmost. Held keys must be dropped (confirmed=false).
+        let focused_app = std::cell::Cell::new(Some(100));
+        let (front_now, focused_app_now, focused_window_now) = read_handback_focus_with(
+            Some(100),
+            9999,
+            |_| {
+                focused_app.set(Some(777)); // Spotlight takes keyboard focus mid-query
+                Some(10)
+            },
+            || Some(100), // saved app still reads frontmost
+            || focused_app.get(),
+        );
+        assert!(!handback_confirmed(
+            Some(100),
+            Some(10),
+            500,
+            20,
+            front_now,
+            focused_app_now,
+            focused_window_now,
+        ));
+
+        // Stable saved app + window confirms hand-back.
+        let (front_now, focused_app_now, focused_window_now) =
+            read_handback_focus_with(Some(100), 9999, |_| Some(10), || Some(100), || Some(100));
+        assert!(handback_confirmed(
+            Some(100),
+            Some(10),
+            500,
+            20,
+            front_now,
+            focused_app_now,
+            focused_window_now,
+        ));
+    }
+
+    #[test]
+    fn acquire_target_focus_runs_wake_before_exact_window_wait() {
+        // Window is not key until `wake()` clicks its titlebar strip, even
+        // though the app already took global focus.
+        let woken = std::cell::Cell::new(false);
+        let now = std::cell::Cell::new(Duration::ZERO);
+        let got = acquire_target_focus_with(
+            || true,
+            || woken.set(true),
+            || woken.get(),
+            || {},
+            || None,
+            |d| now.set(now.get() + d),
+            || now.get(),
+        );
+        assert_eq!(got, FocusWait::Focused);
+        assert!(woken.get(), "wake must run once app owns focus");
+
+        // If another window of the same app still holds focus after wake,
+        // Phase 2 retries `make_main` and times out instead of sending keys.
+        let woken = std::cell::Cell::new(false);
+        let retries = std::cell::Cell::new(0u32);
+        let now = std::cell::Cell::new(Duration::ZERO);
+        let got = acquire_target_focus_with(
+            || true,
+            || woken.set(true),
+            || false,
+            || retries.set(retries.get() + 1),
+            || None,
+            |_| now.set(now.get() + Duration::from_millis(250)),
+            || now.get(),
+        );
+        assert_eq!(got, FocusWait::TimedOut);
+        assert!(woken.get());
+        assert!(retries.get() > 0);
+
+        // If the app never takes global focus, Phase 1 times out without calling wake.
+        let woken = std::cell::Cell::new(false);
+        let now = std::cell::Cell::new(Duration::ZERO);
+        let got = acquire_target_focus_with(
+            || false,
+            || woken.set(true),
+            || true,
+            || {},
+            || None,
+            |_| now.set(now.get() + Duration::from_millis(250)),
+            || now.get(),
+        );
+        assert_eq!(got, FocusWait::TimedOut);
+        assert!(!woken.get());
+
+        // Stop during wake ends immediately before Phase 2.
+        let stopped = std::cell::Cell::new(false);
+        let mut phase2_checked = false;
+        let got = acquire_target_focus_with(
+            || true,
+            || stopped.set(true),
+            || {
+                phase2_checked = true;
+                true
+            },
+            || {},
+            || stopped.get().then_some(BorrowStop::UserTouched),
+            |_| {},
+            || Duration::ZERO,
+        );
+        assert_eq!(got, FocusWait::Stopped(BorrowStop::UserTouched));
+        assert!(!phase2_checked);
     }
 
     #[test]

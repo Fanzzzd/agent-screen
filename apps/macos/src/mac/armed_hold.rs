@@ -158,7 +158,8 @@ pub fn start_id(mode: Mode) -> Option<u64> {
     }
     let tap = TAP.get_or_try(install)?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    *state() = State::Armed {
+    let mut s = state();
+    *s = State::Armed {
         id,
         mode,
         armed: Armed::new(),
@@ -169,16 +170,16 @@ pub fn start_id(mode: Mode) -> Option<u64> {
     CGEvent::tap_enable(&tap.0, true);
     // A tap macOS disabled, as after a timeout, may not come back on: then
     // nothing holds the user's keys, and the mode opens no grant (#342).
+    // Checking under `STATE` keeps `hold_active` and `seen` from observing a
+    // half-armed hold or racing with tap enable/disable.
     if !CGEvent::tap_is_enabled(&tap.0) {
-        let mut s = state();
-        if matches!(*s, State::Armed { id: armed, .. } if armed == id) {
-            *s = State::Idle;
-        }
-        drop(s);
+        *s = State::Idle;
         CGEvent::tap_enable(&tap.0, false);
+        drop(s);
         log::warn!("armed hold: the tap didn't turn on; no grant");
         return None;
     }
+    drop(s);
     log::info!("armed hold: on ({})", mode.as_str());
     Some(id)
 }
@@ -193,15 +194,18 @@ pub fn hold_active(id: u64) -> bool {
 }
 
 fn hold_active_with(id: u64, tap_enabled: impl FnOnce() -> bool) -> bool {
-    let active = matches!(
-        &*state(),
+    // Keep `STATE` locked across the tap health check so `finish_id` cannot
+    // transition the hold into `State::Draining` (where the tap stays enabled)
+    // between checking `State::Armed` and reading `tap_enabled()`.
+    let s = state();
+    matches!(
+        &*s,
         State::Armed {
             id: current,
             tap_failed: false,
             ..
         } if *current == id
-    );
-    active && tap_enabled()
+    ) && tap_enabled()
 }
 
 /// Whether a hold is armed.
@@ -519,23 +523,25 @@ fn kind_of(kind: CGEventType) -> Option<ArmedEvent> {
 }
 
 /// Handle a `TapDisabledByTimeout` or `TapDisabledByUserInput` event while
-/// armed: attempt to re-enable the tap; if it stays disabled, immediately
-/// mark `tap_failed = true` so `hold_active` returns false right away, and
-/// return the affected hold id so the caller can release held events off
-/// the tap thread.
+/// armed: under `STATE`, attempt to re-enable the tap; if it stays disabled,
+/// immediately mark `tap_failed = true` on that same hold so `hold_active`
+/// returns false right away, and return its id so the caller can release held
+/// events off the tap thread. Holding `STATE` across re-enable prevents a
+/// delayed callback from acting on a replacement hold or re-enabling the tap
+/// after `finish_id` transitions to `State::Idle`.
 fn handle_tap_disabled_with(reenable_and_check: impl FnOnce() -> bool) -> Option<u64> {
-    if !armed() {
+    let mut s = state();
+    let State::Armed { id, tap_failed, .. } = &mut *s else {
+        return None;
+    };
+    if *tap_failed {
         return None;
     }
     if reenable_and_check() {
         return None;
     }
-    let mut s = state();
-    if let State::Armed { id, tap_failed, .. } = &mut *s {
-        *tap_failed = true;
-        return Some(*id);
-    }
-    None
+    *tap_failed = true;
+    Some(*id)
 }
 
 /// Runs on the tap's thread.
@@ -911,15 +917,75 @@ mod tests {
         let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_test_state();
         let id = arm(Mode::Yolo, Armed::new(), Vec::new());
+        let mut active_checked_under_lock = false;
+        assert!(hold_active_with(id, || {
+            active_checked_under_lock = matches!(STATE.try_lock(), Err(TryLockError::WouldBlock));
+            true
+        }));
+        assert!(
+            active_checked_under_lock,
+            "hold_active_with must hold STATE across tap_enabled() so draining cannot interleave"
+        );
+
+        // Successful re-enable runs under STATE lock and keeps the hold active.
+        let mut reenable_under_lock = false;
+        assert_eq!(
+            handle_tap_disabled_with(|| {
+                reenable_under_lock = matches!(STATE.try_lock(), Err(TryLockError::WouldBlock));
+                true
+            }),
+            None
+        );
+        assert!(
+            reenable_under_lock,
+            "handle_tap_disabled_with must hold STATE across re-enable so a replacement hold cannot be marked failed"
+        );
         assert!(hold_active_with(id, || true));
 
-        // Successful re-enable keeps the hold active.
-        assert_eq!(handle_tap_disabled_with(|| true), None);
-        assert!(hold_active_with(id, || true));
-
-        // Failed re-enable marks `tap_failed` immediately and returns the hold id.
+        // Failed re-enable marks `tap_failed` immediately and returns the hold id;
+        // a duplicate disable callback for the same already-failed hold is ignored.
         assert_eq!(handle_tap_disabled_with(|| false), Some(id));
         assert!(!hold_active_with(id, || true));
+        let mut duplicate_called = false;
+        assert_eq!(
+            handle_tap_disabled_with(|| {
+                duplicate_called = true;
+                false
+            }),
+            None
+        );
+        assert!(!duplicate_called);
+        reset_test_state();
+    }
+
+    #[test]
+    fn hold_active_and_tap_disabled_reject_draining_hold() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_test_state();
+        let id = arm(
+            Mode::Yolo,
+            Armed::new(),
+            vec![(Kind::KeyDown, Held(synthetic_event(CGEventType::KeyDown)))],
+        );
+
+        let mut active_while_draining = true;
+        let mut tap_polled_while_draining = false;
+        let mut disable_while_draining = Some(999);
+        let mut callback_ran = false;
+        finish_matching(Some(id), None, true, |_| {
+            callback_ran = true;
+            // Inside `finish_matching`'s post callback, `STATE` is `State::Draining`
+            // and the tap would still report enabled.
+            active_while_draining = hold_active_with(id, || {
+                tap_polled_while_draining = true;
+                true
+            });
+            disable_while_draining = handle_tap_disabled_with(|| false);
+        });
+        assert!(callback_ran);
+        assert!(!active_while_draining);
+        assert!(!tap_polled_while_draining);
+        assert_eq!(disable_while_draining, None);
         reset_test_state();
     }
 
