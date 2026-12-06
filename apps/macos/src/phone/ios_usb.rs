@@ -494,8 +494,8 @@ fn existing_wda_port(udid: &str) -> Option<ResolvedPort> {
     let env_port = std::env::var("AGENTSCREEN_WDA_URL")
         .ok()
         .and_then(|url| parse_local_port(&url));
-    resolve_existing_port(state(), udid, false, env_port, |port| {
-        wda_get_json(port, "/status", PROBE_TIMEOUT).is_ok()
+    resolve_existing_port(state(), udid, false, env_port, |route| {
+        wda_get_for(udid, route, "/status", PROBE_TIMEOUT).is_ok()
     })
 }
 
@@ -504,7 +504,7 @@ fn resolve_existing_port(
     udid: &str,
     is_mjpeg: bool,
     env_port: Option<u16>,
-    probe_default: impl FnOnce(u16) -> bool,
+    probe_default: impl FnOnce(ResolvedPort) -> bool,
 ) -> Option<ResolvedPort> {
     let (allow_shared, epoch) = {
         let mut st = state_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -525,7 +525,12 @@ fn resolve_existing_port(
     } else {
         DEFAULT_WDA_PORT
     };
-    let candidate = env_port.or_else(|| probe_default(default_port).then_some(default_port))?;
+    let tentative = ResolvedPort {
+        port: default_port,
+        epoch,
+        shared: true,
+    };
+    let candidate = env_port.or_else(|| probe_default(tentative).then_some(default_port))?;
     let mut st = state_mutex.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(port) = st.live_tunnel_port(udid, is_mjpeg) {
         return Some(ResolvedPort {
@@ -667,24 +672,67 @@ fn install_tunnel(
     Some((port, st.topology_epoch))
 }
 
-/// Resolve a localhost port reaching WDA for `udid` while a session uses the
-/// phone, starting a verified per-UDID `iproxy` tunnel that lasts until
-/// [`stop_tunnels`].
-fn resolve_wda_port(udid: &str) -> Option<ResolvedPort> {
-    if let Some(route) = existing_wda_port(udid) {
-        return Some(route);
-    }
-    let spawn_token = state()
+/// Resolve an existing route or spawn and install a verified per-UDID tunnel.
+/// Captures `stop_token` BEFORE the shared-port probe so a `stop_tunnels` or
+/// `shutdown_tunnels` call during a failed probe prevents spawning or installing
+/// a new tunnel for a released phone.
+fn resolve_or_spawn_tunnel(
+    state_mutex: &Mutex<WdaState>,
+    udid: &str,
+    is_mjpeg: bool,
+    env_port: Option<u16>,
+    persist_ledger: bool,
+    probe_default: impl FnOnce(ResolvedPort) -> bool,
+    spawn_tunnel: impl FnOnce() -> Option<Tunnel>,
+) -> Option<ResolvedPort> {
+    let spawn_token = state_mutex
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .stop_token(udid);
-    let tunnel = spawn_verified_tunnel(state(), udid, false)?;
-    let (port, epoch) = install_tunnel(state(), udid, false, spawn_token, tunnel, true)?;
+    if let Some(route) = resolve_existing_port(state_mutex, udid, is_mjpeg, env_port, probe_default)
+    {
+        return Some(route);
+    }
+    if state_mutex
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stop_token(udid)
+        != spawn_token
+    {
+        return None;
+    }
+    let tunnel = spawn_tunnel()?;
+    let (port, epoch) = install_tunnel(
+        state_mutex,
+        udid,
+        is_mjpeg,
+        spawn_token,
+        tunnel,
+        persist_ledger,
+    )?;
     Some(ResolvedPort {
         port,
         epoch,
         shared: false,
     })
+}
+
+/// Resolve a localhost port reaching WDA for `udid` while a session uses the
+/// phone, starting a verified per-UDID `iproxy` tunnel that lasts until
+/// [`stop_tunnels`].
+fn resolve_wda_port(udid: &str) -> Option<ResolvedPort> {
+    let env_port = std::env::var("AGENTSCREEN_WDA_URL")
+        .ok()
+        .and_then(|url| parse_local_port(&url));
+    resolve_or_spawn_tunnel(
+        state(),
+        udid,
+        false,
+        env_port,
+        true,
+        |route| wda_get_for(udid, route, "/status", PROBE_TIMEOUT).is_ok(),
+        || spawn_verified_tunnel(state(), udid, false),
+    )
 }
 
 /// How long discovery trusts a probe made through a tunnel of its own.
@@ -767,8 +815,7 @@ fn wda_get_for(
     path: &str,
     timeout: Duration,
 ) -> Result<Value, String> {
-    ensure_route_valid_in(state(), udid, route)?;
-    wda_get_json(route.port, path, timeout)
+    http_request_for(state(), udid, route, "GET", path, None, timeout)
 }
 
 fn wda_post_for(
@@ -778,8 +825,16 @@ fn wda_post_for(
     body: &Value,
     timeout: Duration,
 ) -> Result<Value, String> {
-    ensure_route_valid_in(state(), udid, route)?;
-    wda_post_json(route.port, path, body, timeout)
+    let payload = serde_json::to_string(body).map_err(|e| e.to_string())?;
+    http_request_for(
+        state(),
+        udid,
+        route,
+        "POST",
+        path,
+        Some(payload.as_bytes()),
+        timeout,
+    )
 }
 
 fn probe_wda(route: ResolvedPort, udid: &str) -> Option<(u32, u32)> {
@@ -1370,19 +1425,23 @@ pub fn resolve_mjpeg_port(udid: &str) -> Option<u16> {
     let env_port = std::env::var("AGENTSCREEN_WDA_MJPEG_URL")
         .ok()
         .and_then(|url| parse_local_port(&url));
-    if let Some(route) = resolve_existing_port(state(), udid, true, env_port, |port| {
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
-    }) {
-        return Some(route.port);
-    }
-    let spawn_token = state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .stop_token(udid);
-    let tunnel = spawn_verified_tunnel(state(), udid, true)?;
-    let (port, _) = install_tunnel(state(), udid, true, spawn_token, tunnel, true)?;
-    Some(port)
+    resolve_or_spawn_tunnel(
+        state(),
+        udid,
+        true,
+        env_port,
+        true,
+        |route| {
+            if ensure_route_valid_in(state(), udid, route).is_err() {
+                return false;
+            }
+            let addr = SocketAddr::from(([127, 0, 0, 1], route.port));
+            TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+                && ensure_route_valid_in(state(), udid, route).is_ok()
+        },
+        || spawn_verified_tunnel(state(), udid, true),
+    )
+    .map(|r| r.port)
 }
 
 /// Extract the next complete JPEG frame (`0xFF 0xD8` .. `0xFF 0xD9`) from an
@@ -1401,22 +1460,17 @@ pub fn extract_mjpeg_frame(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
 
 // MARK: Minimal local HTTP/1.1 client for WebDriverAgent (loopback only)
 
-fn wda_get_json(port: u16, path: &str, timeout: Duration) -> Result<Value, String> {
-    http_request(port, "GET", path, None, timeout)
-}
-
-fn wda_post_json(port: u16, path: &str, body: &Value, timeout: Duration) -> Result<Value, String> {
-    let payload = serde_json::to_string(body).map_err(|e| e.to_string())?;
-    http_request(port, "POST", path, Some(payload.as_bytes()), timeout)
-}
-
-fn http_request(
-    port: u16,
+fn http_request_for(
+    state_mutex: &Mutex<WdaState>,
+    udid: &str,
+    route: ResolvedPort,
     method: &str,
     path: &str,
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<Value, String> {
+    ensure_route_valid_in(state_mutex, udid, route)?;
+    let port = route.port;
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| format!("connect 127.0.0.1:{port}: {e}"))?;
@@ -1431,6 +1485,9 @@ fn http_request(
     let mut wire = Vec::with_capacity(header.len() + body_bytes.len());
     wire.extend_from_slice(header.as_bytes());
     wire.extend_from_slice(body_bytes);
+    // Re-check right before writing any request bytes so a shared route that
+    // expired during TCP connect never sends an action to another phone.
+    ensure_route_valid_in(state_mutex, udid, route)?;
     stream
         .write_all(&wire)
         .map_err(|e| format!("WDA write error: {e}"))?;
@@ -1452,6 +1509,7 @@ fn http_request(
             Err(e) => return Err(format!("WDA read error: {e}")),
         }
     }
+    ensure_route_valid_in(state_mutex, udid, route)?;
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -1659,13 +1717,66 @@ mod tests {
             "shared port must be rejected when a second phone connects during probe"
         );
 
-        // Expired shared route is rejected before any follow-up HTTP request.
-        assert!(ensure_route_valid_in(&st_mutex, "A", sole).is_err());
+        // Expired shared route is rejected before any follow-up HTTP request
+        // opens a connection to the loopback port.
+        let dummy_server = TcpListener::bind(("127.0.0.1", 0)).expect("bind dummy");
+        let dummy_port = dummy_server.local_addr().unwrap().port();
+        dummy_server.set_nonblocking(true).unwrap();
+        let expired_shared = ResolvedPort {
+            port: dummy_port,
+            epoch: sole.epoch,
+            shared: true,
+        };
+        assert!(
+            http_request_for(
+                &st_mutex,
+                "A",
+                expired_shared,
+                "POST",
+                "/session/x/wda/tap",
+                Some(b"{}"),
+                Duration::from_secs(1),
+            )
+            .is_err()
+        );
+        assert!(
+            dummy_server.accept().is_err(),
+            "expired shared route must never open a TCP connection"
+        );
+        drop(dummy_server);
 
-        // 2 -> 1 -> 0: verify genuine 1 -> 0 transition disables shared ports.
+        // Release (`stop_tunnels`) during a failed shared-port probe must
+        // prevent `resolve_or_spawn_tunnel` from spawning or installing a tunnel.
         {
             let mut st = st_mutex.lock().unwrap();
-            assert!(st.publish_connected_udids(4, udids(&["A"])));
+            st.publish_connected_udids(4, udids(&["A"]));
+        }
+        let mut spawned_after_release = false;
+        let released_mid_probe = resolve_or_spawn_tunnel(
+            &st_mutex,
+            "A",
+            false,
+            None,
+            false,
+            |_tentative| {
+                st_mutex.lock().unwrap().bump_stop_gen("A");
+                false
+            },
+            || {
+                spawned_after_release = true;
+                Some(dummy_tunnel(8151))
+            },
+        );
+        assert_eq!(released_mid_probe, None);
+        assert!(
+            !spawned_after_release,
+            "release during shared-port probe must suppress tunnel spawn"
+        );
+        assert!(!st_mutex.lock().unwrap().tunnels.contains_key("A"));
+
+        // 1 -> 0: verify genuine 1 -> 0 transition disables shared ports.
+        {
+            let mut st = st_mutex.lock().unwrap();
             assert!(st.allows_shared_port_for("A"));
             assert!(st.publish_connected_udids(5, udids(&[])));
             assert!(!st.allows_shared_port_for("A"));
