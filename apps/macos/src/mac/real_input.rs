@@ -861,14 +861,12 @@ impl Poster {
 }
 
 /// Allocate the release before pressing, and keep it armed through unwinds.
-/// A physical button the user just pressed is theirs to release.
+/// A physical button the user just pressed is theirs to release. Always posts
+/// at the last verified `self.at` (never at an unverified live cursor that
+/// may have moved over a Protected App).
 struct Release {
     event: CFRetained<CGEvent>,
     at: (f64, f64),
-    /// When true, always release at `self.at` even if `touched()` is set
-    /// (used when aborting a drag over a Protected App so the synthetic
-    /// mouse-up never drops at a live cursor over the Protected App).
-    use_at: bool,
     pressed: bool,
     /// The button's bit in USER_DOWN.
     button: u8,
@@ -877,14 +875,7 @@ struct Release {
 impl Drop for Release {
     fn drop(&mut self) {
         if self.pressed && buttons().should_release_synthetic(self.button) {
-            let at = if !self.use_at && touched() {
-                CGEvent::new(None)
-                    .map(|e| CGEvent::location(Some(&e)))
-                    .map_or(self.at, |p| (p.x, p.y))
-            } else {
-                self.at
-            };
-            CGEvent::set_location(Some(&self.event), CGPoint::new(at.0, at.1));
+            CGEvent::set_location(Some(&self.event), CGPoint::new(self.at.0, self.at.1));
             super::ime::note_posted();
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&self.event));
         }
@@ -1031,7 +1022,6 @@ pub fn drag(
     let mut release = Release {
         event: up,
         at: from,
-        use_at: false,
         pressed: false,
         button: LEFT,
     };
@@ -1153,7 +1143,6 @@ pub fn drag(
                     let _ = poster.post(CGEventType::LeftMouseDragged, safe_at);
                 }
                 release.at = safe_at;
-                release.use_at = true;
             }
             None => {
                 if !secure_blocked() && can_escape() {
@@ -1172,11 +1161,6 @@ pub fn drag(
                 );
             }
         }
-    } else {
-        // The final hit-test just verified `release.at`; keep the mouse-up
-        // pinned there even if `touched()` fires right before `drop(release)`
-        // so it never posts at an unverified live cursor over a Protected App.
-        release.use_at = true;
     }
     std::mem::drop(release);
     let released = began.elapsed();
@@ -1309,7 +1293,6 @@ pub fn click_at(
                 let held = release.insert(Release {
                     event,
                     at,
-                    use_at: false,
                     pressed: false,
                     button: bit,
                 });
@@ -1325,9 +1308,6 @@ pub fn click_at(
                 thread::sleep(Duration::from_millis(real_click::HOLD_MS));
             }
             Event::Up(_) => {
-                if let Some(r) = release.as_mut() {
-                    r.use_at = true;
-                }
                 drop(release.take());
                 thread::sleep(Duration::from_millis(real_click::GAP_MS));
             }
@@ -1579,7 +1559,6 @@ fn click(
     let mut release = Release {
         event: up,
         at,
-        use_at: false,
         pressed: false,
         button: LEFT,
     };
@@ -1724,7 +1703,6 @@ pub fn direct_click(
                 let held = release.insert(Release {
                     event,
                     at,
-                    use_at: false,
                     pressed: false,
                     button: bit,
                 });
@@ -1740,9 +1718,6 @@ pub fn direct_click(
                 thread::sleep(Duration::from_millis(real_click::HOLD_MS));
             }
             Event::Up(_) => {
-                if let Some(r) = release.as_mut() {
-                    r.use_at = true;
-                }
                 drop(release.take());
                 thread::sleep(Duration::from_millis(real_click::GAP_MS));
             }
@@ -1798,6 +1773,7 @@ pub fn direct_drag(
     go_at: impl Fn((f64, f64), DragPhase) -> bool,
     can_escape: impl Fn() -> bool,
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
+    verify_safe_release: impl Fn((f64, f64)) -> bool,
 ) -> Outcome {
     let Ok(_session) = SESSION_INPUT.try_lock() else {
         return Outcome::Refused("another operation holds the session's keyboard or pointer");
@@ -1831,7 +1807,6 @@ pub fn direct_drag(
     let mut release = Release {
         event: up_event,
         at: from,
-        use_at: false,
         pressed: false,
         button: bit,
     };
@@ -1911,8 +1886,14 @@ pub fn direct_drag(
                 if !touched() && safe_at != release.at {
                     let _ = poster.send(poster.mouse(dragged, safe_at, cg_button, 1));
                 }
-                release.at = safe_at;
-                release.use_at = true;
+                if verify_safe_release(safe_at) {
+                    release.at = safe_at;
+                } else {
+                    release.pressed = false;
+                    log::warn!(
+                        "input queue: direct drag abort target became unsafe before release; suppressing mouse-up"
+                    );
+                }
             }
             None => {
                 release.pressed = false;
@@ -1921,11 +1902,6 @@ pub fn direct_drag(
                 );
             }
         }
-    } else {
-        // The final `DragPhase::Release` check just verified `release.at`;
-        // pin mouse-up there so late user cursor movement before `drop`
-        // cannot post it over an unverified Protected App.
-        release.use_at = true;
     }
     drop(release);
     thread::sleep(AFTER_RELEASE);

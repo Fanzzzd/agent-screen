@@ -433,6 +433,31 @@ fn execute_direct(
                 .map(|h| h.target.window_id);
             let initial_to_desktop = initial_to_hit.is_none();
             let source_pids = direct.target_pids.or(live.hit_pids);
+            let is_safe_abort_point = move |p: (f64, f64)| -> bool {
+                // Re-sample the live destination window on every check so a
+                // window moving onto `p` during the scan can never pass.
+                let live_to_hit = cg::user_display_hit_at(to);
+                let live_to_wid = live_to_hit
+                    .as_ref()
+                    .filter(|h| h.owner_known && !h.is_self_ui)
+                    .map(|h| h.target.window_id);
+                let to_desktop = initial_to_desktop || live_to_hit.is_none();
+                let is_destination_window =
+                    |wid: u32| initial_to_wid == Some(wid) || live_to_wid == Some(wid);
+                match cg::user_display_hit_at(p) {
+                    Some(hit) => {
+                        if hit.is_self_ui
+                            || !hit.owner_known
+                            || is_destination_window(hit.target.window_id)
+                        {
+                            return false;
+                        }
+                        let (_, protected) = resolve_user_display_target(p, hit.target);
+                        !protected
+                    }
+                    None => !to_desktop,
+                }
+            };
             real_input::direct_drag(
                 from,
                 to,
@@ -522,67 +547,55 @@ fn execute_direct(
                     approved_src || !src_protected
                 },
                 |current_at| {
-                    // Reject any point over the destination window (captured at
-                    // start OR live under `to`), self UI, unknown owner, or any
-                    // Protected App so aborting a drag never commits a drop.
-                    let live_to_hit = cg::user_display_hit_at(to);
-                    let live_to_wid = live_to_hit
-                        .as_ref()
-                        .filter(|h| h.owner_known && !h.is_self_ui)
-                        .map(|h| h.target.window_id);
-                    let to_desktop = initial_to_desktop || live_to_hit.is_none();
-                    let is_destination_window =
-                        |wid: u32| initial_to_wid == Some(wid) || live_to_wid == Some(wid);
-                    let safe_point = |p: (f64, f64)| -> bool {
-                        match cg::user_display_hit_at(p) {
-                            Some(hit) => {
-                                if hit.is_self_ui
-                                    || !hit.owner_known
-                                    || is_destination_window(hit.target.window_id)
-                                {
-                                    return false;
-                                }
-                                let (_, protected) = resolve_user_display_target(p, hit.target);
-                                !protected
-                            }
-                            None => !to_desktop,
-                        }
-                    };
                     let live_area = cg::display_bounds(display);
                     let search_area = if live_area.width > 0.0 && live_area.height > 0.0 {
                         live_area
                     } else {
                         area
                     };
-                    if search_area.contains(from) && safe_point(from) {
+                    if search_area.contains(from) && is_safe_abort_point(from) {
                         return Some(from);
                     }
                     if current_at != to
                         && search_area.contains(current_at)
-                        && safe_point(current_at)
+                        && is_safe_abort_point(current_at)
                     {
                         return Some(current_at);
                     }
+                    // Two-pass scan: first look for an empty desktop point (fast
+                    // CG-only check), then fall back to the first verified
+                    // non-destination unprotected point immediately without
+                    // caching a stale candidate across subsequent hit tests.
                     let scan_rect = |rect: Rect| -> Option<(f64, f64)> {
                         if rect.width <= 0.0 || rect.height <= 0.0 {
                             return None;
                         }
-                        let mut fallback = None;
+                        if !initial_to_desktop && cg::user_display_hit_at(to).is_some() {
+                            for row in 0..5 {
+                                for col in 0..5 {
+                                    let fx = (col as f64 + 0.5) / 5.0;
+                                    let fy = (row as f64 + 0.5) / 5.0;
+                                    let p = (rect.x + rect.width * fx, rect.y + rect.height * fy);
+                                    if p != to
+                                        && cg::user_display_hit_at(p).is_none()
+                                        && is_safe_abort_point(p)
+                                    {
+                                        return Some(p);
+                                    }
+                                }
+                            }
+                        }
                         for row in 0..5 {
                             for col in 0..5 {
                                 let fx = (col as f64 + 0.5) / 5.0;
                                 let fy = (row as f64 + 0.5) / 5.0;
                                 let p = (rect.x + rect.width * fx, rect.y + rect.height * fy);
-                                if p == to || !safe_point(p) {
-                                    continue;
-                                }
-                                if cg::user_display_hit_at(p).is_none() {
+                                if p != to && is_safe_abort_point(p) {
                                     return Some(p);
                                 }
-                                fallback.get_or_insert(p);
                             }
                         }
-                        fallback
+                        None
                     };
                     if let Some(p) = scan_rect(search_area) {
                         return Some(p);
@@ -594,6 +607,7 @@ fn execute_direct(
                     }
                     None
                 },
+                is_safe_abort_point,
             )
         }
         DirectAction::Scroll { at, delta, flags } => {
