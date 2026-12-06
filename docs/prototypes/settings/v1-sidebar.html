@@ -1,0 +1,838 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<title>Agent Screen Settings: v1 sidebar</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!--
+  Direction v1 "侧边栏分区": a 760 x 660 System Settings style window.
+  Tokens, fonts, icons and the control strip come from current.html.
+  New UI copy is marked NEW in comments; everything else is verbatim from setup.rs.
+-->
+<style>
+  @font-face { font-family: "AS CJK"; src: local("PingFangSC-Regular"); font-weight: 100 400; size-adjust: 98.8%; unicode-range: U+2E80-2FFF, U+3000-303F, U+3040-9FFF, U+F900-FAFF, U+FF00-FFEF; }
+  @font-face { font-family: "AS CJK"; src: local("PingFangSC-Medium"); font-weight: 500; size-adjust: 98.8%; unicode-range: U+2E80-2FFF, U+3000-303F, U+3040-9FFF, U+F900-FAFF, U+FF00-FFEF; }
+  @font-face { font-family: "AS CJK"; src: local("PingFangSC-Semibold"); font-weight: 600 900; size-adjust: 98.8%; unicode-range: U+2E80-2FFF, U+3000-303F, U+3040-9FFF, U+F900-FAFF, U+FF00-FFEF; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    font-family: "AS CJK", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    background: radial-gradient(120% 90% at 30% 10%, #6f7d8f 0%, #4b5563 45%, #2c323b 100%);
+    min-height: 100vh; display: flex; flex-direction: column; align-items: center;
+  }
+  body.light-desk { background: radial-gradient(120% 90% at 30% 10%, #dfe6ee 0%, #b9c4d0 50%, #8e9aa8 100%); }
+
+  /* ---------- prototype control strip (not part of the app) ---------- */
+  #strip {
+    margin: 12px 12px 0; padding: 8px 12px; max-width: 1240px;
+    display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center;
+    font: 11px/1.3 ui-monospace, "SF Mono", Menlo, monospace; color: #222;
+    background: repeating-linear-gradient(45deg, #fff8d6, #fff8d6 10px, #fff3bf 10px, #fff3bf 20px);
+    border: 1px dashed #b59b2a; border-radius: 6px;
+  }
+  #strip .tag { font-weight: 700; color: #7a5d00; text-transform: uppercase; letter-spacing: .04em; }
+  #strip .grp { display: flex; align-items: center; gap: 4px; }
+  #strip .grp > span { color: #555; }
+  #strip button { font: inherit; border: 1px solid #c9b46a; background: #fffdf2; color: #222; padding: 2px 6px; border-radius: 4px; cursor: pointer; }
+  #strip button.on { background: #3b3200; color: #fff8d6; border-color: #3b3200; }
+  #strip select { font: inherit; padding: 1px 2px; border: 1px solid #c9b46a; background: #fffdf2; border-radius: 4px; }
+  #stage { flex: 1; display: flex; align-items: flex-start; justify-content: center; gap: 28px; padding: 24px 16px 40px; }
+  #notes {
+    width: 300px; flex: none; padding: 12px 14px; border-radius: 6px;
+    background: #fffdf2; border: 1px dashed #b59b2a; color: #2a2a2a;
+    font: 12.5px/1.6 "AS CJK", -apple-system, "PingFang SC", sans-serif;
+  }
+  #notes .tag { font: 700 11px/1.3 ui-monospace, Menlo, monospace; color: #7a5d00; text-transform: uppercase; letter-spacing: .04em; margin-bottom: 6px; }
+  #notes p + p { margin-top: 8px; }
+
+  /* ---------- the window ---------- */
+  .win {
+    --card: #1e1e20; --card-border: rgba(255,255,255,.15); --label: #f5f5f7; --secondary: #98989d;
+    --control: rgba(255,255,255,.12); --control-hover: rgba(255,255,255,.2);
+    --accent: #0a84ff; --accent-90: rgba(10,132,255,.9); --orange: #ff9f0a; --red: #ff453a; --green: #30d158;
+    --side: rgba(255,255,255,.035); --sel: rgba(255,255,255,.12);
+    --tl-off: #4a4a4d; --sbtn-bg: rgba(255,255,255,.12);
+    width: 760px; height: 660px; display: flex; flex: none;
+    background: var(--card); color: var(--label);
+    border-radius: 16px; position: relative; overflow: hidden;
+    box-shadow: 0 0 0 .5px rgba(0,0,0,.85), inset 0 0 0 .5px rgba(255,255,255,.2),
+                0 24px 70px rgba(0,0,0,.55), 0 6px 18px rgba(0,0,0,.3);
+    cursor: default; user-select: none;
+  }
+  .win.light {
+    --card: #f6f6f8; --card-border: rgba(0,0,0,.12); --label: #1d1d1f; --secondary: #6e6e73;
+    --control: rgba(0,0,0,.06); --control-hover: rgba(0,0,0,.12);
+    --accent: #007aff; --accent-90: rgba(0,122,255,.9); --orange: #ff9500; --red: #ff3b30;
+    --side: rgba(0,0,0,.03); --sel: rgba(0,0,0,.08);
+    --tl-off: #d0d0d3; --sbtn-bg: rgba(0,0,0,.072);
+    box-shadow: 0 0 0 .5px rgba(0,0,0,.25), 0 24px 70px rgba(0,0,0,.3), 0 6px 18px rgba(0,0,0,.15);
+  }
+  .traffic { position: absolute; top: 14px; left: 13.5px; display: flex; gap: 9.3px; z-index: 5; }
+  .traffic i { width: 14px; height: 14px; border-radius: 50%; background: var(--tl-off); display: block; }
+  .traffic i:first-child { background: #ff5f57; box-shadow: inset 0 0 0 .5px rgba(0,0,0,.15); }
+
+  .t { line-height: 1.618; }
+  .ititle { font-size: 13px; font-weight: 600; line-height: 21px; }
+  .idetail { font-size: 11.5px; color: var(--secondary); line-height: 18.5px; }
+  .inote { font-size: 11px; line-height: 18px; }
+
+  /* sidebar */
+  .side { width: 200px; flex: none; background: var(--side); border-right: 1px solid var(--card-border);
+          display: flex; flex-direction: column; padding: 48px 10px 14px; }
+  .nav { display: flex; flex-direction: column; gap: 2px; }
+  .nav-i { height: 30px; padding: 0 8px; border-radius: 7px; display: flex; align-items: center; gap: 9px;
+           font-size: 13px; font-weight: 500; }
+  .nav-i:hover:not(.on) { background: var(--control); }
+  .nav-i.on { background: var(--sel); }
+  .nav-i .ic { width: 15px; height: 15px; color: var(--secondary); }
+  .nav-i.on .ic { color: var(--label); }
+  .nav-i .lbl { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 21px; }
+  .nav-i .trail { flex: none; font-size: 11px; line-height: 18px; color: var(--secondary); }
+  .mark { flex: none; width: 7px; height: 7px; border-radius: 50%; }
+  .count { flex: none; min-width: 17px; height: 17px; padding: 0 5px; border-radius: 999px; font-size: 10.5px; font-weight: 600;
+           color: #fff; display: flex; align-items: center; justify-content: center; line-height: 17px; }
+  .side-foot { margin-top: auto; padding: 0 8px; font-size: 11px; line-height: 18px; color: var(--secondary); }
+  /* setup steps */
+  .step { padding: 7px 8px; border-radius: 8px; display: flex; gap: 10px; align-items: flex-start; }
+  .step.on { background: var(--sel); }
+  .step.locked { opacity: .45; }
+  .step .num { flex: none; width: 20px; height: 20px; margin-top: 1px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+               font-size: 11px; font-weight: 600; border: 1.5px solid var(--card-border); color: var(--secondary); }
+  .step.on .num { border-color: var(--accent); color: var(--accent); }
+  .step.fin .num { border: none; background: rgba(48,209,88,.18); color: var(--green); }
+  .step.fin .num .ic { width: 12px; height: 12px; }
+  .step .col { display: flex; flex-direction: column; min-width: 0; }
+  .step .s1 { font-size: 13px; font-weight: 600; line-height: 21px; white-space: nowrap; }
+  .step .s2 { font-size: 11px; line-height: 18px; color: var(--secondary); white-space: nowrap; }
+
+  /* pane */
+  .pane { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .pane-scroll { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: none; }
+  .pane-scroll::-webkit-scrollbar { display: none; }
+  .pane-c { padding: 7px 28px 24px; display: flex; flex-direction: column; }
+  .ph { display: flex; align-items: center; gap: 12px; min-height: 28px; }
+  .ph .name { flex: 1; font-size: 17px; font-weight: 700; line-height: 27.5px; }
+  .pstatus { margin-top: 2px; font-size: 12px; line-height: 19.5px; color: var(--secondary); }
+
+  .sec { margin-top: 18px; display: flex; flex-direction: column; }
+  .sec-h { padding: 0 4px 5px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .sec-h .title { font-size: 11.5px; font-weight: 600; color: var(--secondary); line-height: 18.5px; }
+  .rows { border-radius: 12px; background: var(--control); display: flex; flex-direction: column; }
+  .rows > .sep { border-top: 1px solid var(--card-border); }
+  .sec-foot { padding: 6px 4px 0; font-size: 11px; line-height: 18px; color: var(--secondary); }
+
+  .item { display: flex; align-items: center; gap: 12px; padding: 10px 14px; }
+  .item.top { align-items: flex-start; }
+  .item .col { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .item.nav-row:hover { background: rgba(255,255,255,.03); }
+  .win.light .item.nav-row:hover { background: rgba(0,0,0,.025); }
+  .chev { width: 11px; height: 11px; color: var(--secondary); transform: rotate(90deg); flex: none; }
+  .lead-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; margin-top: 7px; }
+  .acts { margin-top: 6px; display: flex; justify-content: flex-end; gap: 8px; }
+  .trail-g { display: flex; align-items: center; gap: 10px; flex: none; }
+
+  .ic { display: inline-block; flex: none; background: currentColor;
+        -webkit-mask: var(--i) center / contain no-repeat; mask: var(--i) center / contain no-repeat; }
+  .done { display: flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; color: var(--green); white-space: nowrap; }
+  .done .ic { width: 14px; height: 14px; }
+  .busy { font-size: 12px; color: var(--secondary); line-height: 19.5px; white-space: nowrap; }
+  .state-t { font-size: 12px; font-weight: 600; line-height: 19.5px; white-space: nowrap; }
+
+  .btn { flex: none; height: 28px; padding: 0 14px; display: flex; align-items: center; border-radius: 999px;
+         background: var(--control); color: var(--label); font-size: 12px; font-weight: 600; white-space: nowrap; }
+  .btn:hover { background: var(--control-hover); }
+  .btn:active, .sbtn:active, .seg:active, .tile:active, .nav-i:active { opacity: .7; }
+  .btn.pro, .sbtn.pro { color: #fff; }
+  .btn.dis { opacity: .4; pointer-events: none; }
+  .sbtn { flex: none; height: 24px; padding: 0 11px; display: flex; align-items: center; border-radius: 999px;
+          background: var(--sbtn-bg); color: var(--label); font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+  .sbtn:hover { background: var(--control-hover); }
+  .link { font-size: 11.5px; font-weight: 500; color: var(--accent); white-space: nowrap; line-height: 18.5px; }
+  .link:hover { opacity: .75; } .link:active { opacity: .6; }
+  .copyrow { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; align-items: center; }
+
+  .segs { flex: none; display: flex; padding: 2px; gap: 2px; border-radius: 999px; background: var(--card); }
+  .seg { height: 24px; padding: 0 14px; display: flex; align-items: center; border-radius: 999px;
+         font-size: 11.5px; font-weight: 600; color: var(--label); white-space: nowrap; }
+  .segs.park .seg { padding: 0 12px; }
+  .seg:not(.on):hover { background: var(--control-hover); }
+  .seg.on { background: var(--accent-90); color: #fff; }
+  .seg.on.red { background: rgba(255,69,58,.9); }
+  .win.light .seg.on.red { background: rgba(255,59,48,.9); }
+
+  .auto { padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; }
+  .auto .top { display: flex; align-items: center; justify-content: space-between; }
+  .confirm { margin-top: 4px; padding: 12px; border-radius: 10px; display: flex; flex-direction: column; gap: 4px; }
+  .confirm .acts { margin-top: 6px; }
+
+  .tiles { display: flex; gap: 6px; padding: 0 14px 12px; }
+  .tile { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; border-radius: 7px; }
+  .tile .pic { height: 36px; border-radius: 6px; overflow: hidden; border: 2px solid var(--card-border); }
+  .tile.on .pic { border-color: var(--accent); }
+  .tile .pic img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .tile .def { width: 100%; height: 100%; background: rgb(69,61,111); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; }
+  .tile .def b { display: block; border-radius: 1px; background: #fff; }
+  .tile .lbl { font-size: 10.5px; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--secondary); line-height: 17px; }
+  .tile.on .lbl { color: var(--label); font-weight: 600; }
+
+  .client { display: flex; align-items: center; gap: 10px; padding: 7px 14px; }
+  .client .col { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+  .client .line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .client .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; }
+  .client .cname { font-size: 12.5px; font-weight: 600; white-space: nowrap; line-height: 20px; }
+  .client .pill { font-size: 11px; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .client .err { padding-left: 13px; font-size: 11px; color: var(--orange); line-height: 18px; }
+  .sub { padding-left: 0; }
+  .sub .client { padding: 1px 0; }
+  .nav-i img { width: 16px; height: 16px; flex: none; }
+
+  .banner { border-radius: 12px; }
+
+  .setup-hdr { display: flex; flex-direction: column; align-items: center; gap: 6px; padding-top: 22px; }
+  .setup-hdr img { width: 64px; height: 64px; margin-bottom: 6px; }
+  .setup-hdr .name { font-size: 19px; font-weight: 700; line-height: 30.5px; text-align: center; }
+  .setup-hdr .status { font-size: 12.5px; color: var(--secondary); text-align: center; max-width: 400px; line-height: 20px; }
+
+  .footer { flex: none; padding: 12px 28px 18px; display: flex; align-items: center; gap: 10px; border-top: 1px solid transparent; }
+  .footer .note { flex: 1; min-width: 0; font-size: 11px; color: var(--secondary); line-height: 18px; }
+  [data-a] { cursor: default; }
+</style>
+</head>
+<body>
+<div id="strip"></div>
+<div id="stage"><div class="win" id="win"></div><div id="notes"></div></div>
+
+<script>
+const ASSETS = '../../../apps/macos/assets/';
+const VERSION = '0.1.49';
+
+// ---------------------------------------------------------------- state
+const S = {
+  lang: 'zh', dark: true,
+  setup: false, step: 1,           // setup view: shown while permissions are missing, then steps 2-3 until Finish/Skip (this run only)
+  pane: 'overview',                // overview|perm|autonomy|agents|displays|updates
+  screen: 'on', ax: 'on', notif: 'on',
+  agent: 'loaded',                 // none|registered|loaded
+  rows: 'mixed',                   // mixed|healthy|empty|probing
+  prompt: 'hidden',                // hidden|waiting|copied|done
+  autonomy: 'ask', yoloConfirm: false, yoloEnded: 'none', glow: false,
+  userDisplays: false, unrestricted: false, unrestrictedConfirm: false,
+  reportsOn: true, reset: 'idle',
+  colorsync: 'on', wallpaper: 'default', hasCustom: false,
+  parkMode: 'auto', parkSide: 'right', ucRecommended: 'none',
+  channel: 'stable', aerospace: 'on', spacesShared: false, transitOn: false,
+  temp: 'none', moving: 'idle',
+  live: 'mixed',                   // none|mixed|takeover : Agent Displays the shell knows (status.rs)
+  busy: null, copied: null, clientRows: null,
+};
+
+function t(en, zh) { return S.lang === 'en' ? en : zh; }
+const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+const ic = (name, cls='') => `<span class="ic ${cls}" style="--i:url(${ASSETS}icons/${name}.svg)"></span>`;
+function rgb(name) {
+  const d = S.dark;
+  return { accent: d ? [10,132,255] : [0,122,255], orange: d ? [255,159,10] : [255,149,0], red: d ? [255,69,58] : [255,59,48],
+           green: [48,209,88], secondary: d ? [152,152,157] : [110,110,115], label: d ? [245,245,247] : [29,29,31] }[name];
+}
+const css = (name, a=1) => { const [r,g,b] = rgb(name); return a === 1 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${a})`; };
+
+// ---------------------------------------------------------------- clients (crates/mcp/src/install/mod.rs)
+const CLIENTS = { 'claude-code': ['Claude Code', false], 'codex': ['Codex', false], 'cursor': ['Cursor', false],
+  'claude-desktop': ['Claude Desktop', true], 'gemini-cli': ['Gemini CLI', false], 'opencode': ['OpenCode', false], 'zed': ['Zed', false] };
+function loadRows() {
+  const row = (id, pill, error=null) => ({ id, name: CLIENTS[id][0], restart: CLIENTS[id][1], pill, error });
+  if (S.rows === 'mixed') S.clientRows = [
+    row('claude-code','live'), row('codex','configured'), row('claude-desktop','configured'), row('cursor','stale'),
+    row('zed','invalid','settings.json was left as it is: expected a value at line 4'),
+    row('gemini-cli','notconnected'), row('opencode','notconnected')];
+  else if (S.rows === 'healthy') S.clientRows = [row('claude-code','live'), row('codex','configured'), row('gemini-cli','notconnected')];
+  else if (S.rows === 'fresh') S.clientRows = [row('claude-code','notconnected'), row('codex','notconnected'), row('cursor','stale'),
+    row('zed','invalid','settings.json was left as it is: expected a value at line 4')];
+  else S.clientRows = S.rows === 'empty' ? [] : null;
+}
+const ORDER = { invalid: 0, stale: 1, live: 2, configured: 3, notconnected: 4 };
+const rowsAll = () => (S.clientRows || []).slice().sort((a, b) => ORDER[a.pill] - ORDER[b.pill]);
+const broken = () => rowsAll().filter(r => r.pill === 'invalid' || r.pill === 'stale');
+const connected = () => rowsAll().filter(r => r.pill === 'live' || r.pill === 'configured');
+const notConnected = () => rowsAll().filter(r => r.pill === 'notconnected');
+const pendingCount = () => rowsAll().filter(r => r.pill === 'notconnected' || r.pill === 'stale').length;
+
+// ---------------------------------------------------------------- derived
+const granted = p => S[p] === 'on' || (p === 'screen' && S.screen === 'restart');
+const complete = () => granted('screen') && granted('ax');
+const ready = () => complete() && S.screen !== 'restart';
+const setupView = () => !ready() || S.setup;
+const curStep = () => !ready() ? 1 : Math.max(2, S.step);
+const next = () => !granted('screen') ? 'screen' : !granted('ax') ? 'ax' : null;
+const agentName = () => S.agent === 'loaded' ? 'Claude Code' : null;
+
+// ---------------------------------------------------------------- primitives
+function btn(id, title, prominent, extra='') {
+  const st = prominent ? ` pro" style="background:${css(prominent,.9)}` : '';
+  return `<div class="btn${extra ? ' ' + extra : ''}${st}" role="button" data-a="${id}">${esc(title)}</div>`;
+}
+function sbtn(id, title, prominent) {
+  const st = prominent ? ` pro" style="background:${css(prominent,.9)}` : '';
+  return `<div class="sbtn${st}" role="button" data-a="${id}">${esc(title)}</div>`;
+}
+const link = (id, label) => `<div class="link" role="button" data-a="${id}">${esc(label)}</div>`;
+const done = label => `<div class="done">${ic('check')}<span class="t">${esc(label)}</span></div>`;
+const busy = label => `<div class="busy">${esc(label)}</div>`;
+const chev = () => ic('chevron-up', 'chev');
+// a row: no badge; state lives on the right once
+function item({ title, detail, note, extra, action = '', lead = '', top = false, nav = null }) {
+  const notes = (Array.isArray(note) && Array.isArray(note[0]) ? note : note ? [note] : [])
+    .map(n => `<div class="inote" style="color:${n[1] === 'label' ? 'var(--label)' : css(n[1])}">${esc(n[0])}</div>`).join('');
+  return `<div class="item${top ? ' top' : ''}${nav ? ' nav-row' : ''}"${nav ? ` data-a="go:${nav}"` : ''}>${lead}<div class="col">
+    ${title ? `<div class="ititle">${title}</div>` : ''}
+    ${detail ? `<div class="idetail">${detail}</div>` : ''}${notes}${extra || ''}</div>${action}${nav ? chev() : ''}</div>`;
+}
+function section(title, rows, { trailing = '', foot = '', style = '', titleColor = '' } = {}) {
+  rows = rows.filter(Boolean);
+  if (!rows.length) return '';
+  return `<div class="sec"><div class="sec-h"><div class="title"${titleColor ? ` style="color:${titleColor}"` : ''}>${esc(title)}</div>${trailing}</div>
+    <div class="rows" style="${style}">${rows.map((r,i) => `<div class="${i ? 'sep' : ''}">${r}</div>`).join('')}</div>
+    ${foot ? `<div class="sec-foot">${foot}</div>` : ''}</div>`;
+}
+function segmented(prefix, options, chosen, cls='') {
+  return `<div class="segs ${cls}">${options.map(([v, label, red]) =>
+    `<div class="seg${chosen === v ? ' on' : ''}${red ? ' red' : ''}" role="button" data-a="${prefix}:${v}">${esc(label)}</div>`).join('')}</div>`;
+}
+const pair = (...b) => `<div class="trail-g">${b.join('')}</div>`;
+
+// ---------------------------------------------------------------- permissions
+function permRow(p) {
+  const g = granted(p);
+  const name = p === 'screen' ? t('Screen & System Audio Recording', '录屏与系统录音') : t('Accessibility', '辅助功能');
+  const detail = p === 'screen' ? t('Show agent displays and take screenshots', '显示 Agent 显示器的画面并截图')
+                                : t('Click, type and place windows for agents', '代 agent 点击、输入和摆放窗口');
+  const restartHere = p === 'screen' && S.screen === 'restart';
+  const waiting = (S[p] === 'waiting' || S[p] === 'stuck') && !g;
+  const stuck = S[p] === 'stuck' && !g;
+  let action;
+  if (stuck) action = btn('ask-reset', t('Reset & Reopen…', '重置并重启…'), 'accent');
+  else if (restartHere) action = btn('relaunch', t('Reopen Agent Screen', '重新打开 Agent Screen'), 'accent');
+  else if (g) action = done(t('On', '已开启'));
+  else action = btn('grant:' + p, waiting ? t('Open Settings Again', '重新打开设置') : t('Turn On…', '开启…'), next() === p && !waiting ? 'accent' : null);
+  let note = null;
+  if (restartHere) note = [t('Takes effect once Agent Screen reopens', '重新打开 Agent Screen 后生效'), 'orange'];
+  else if (stuck) note = [t('Already on? Reset clears the old entry', '已开启仍无效？重置可清除旧条目'), 'orange'];
+  else if (waiting) note = [t('Turn on Agent Screen in System Settings. This row updates by itself.', '在系统设置中打开 Agent Screen 的开关，此处会自动更新'), 'secondary'];
+  const extra = stuck ? `<div style="display:flex">${link('grant:' + p, t('Open Settings Again', '重新打开设置'))}</div>` : '';
+  return item({ title: esc(name), detail: esc(detail), note, extra, action });
+}
+function notifRow() {
+  const on = S.notif === 'on';
+  let action = '';
+  if (on) action = done(t('On', '已开启'));
+  else if (S.notif !== 'unknown') action = btn('notif', S.notif === 'denied' ? t('Open Settings…', '打开设置…') : t('Allow…', '允许…'), complete() && S.notif === 'notasked' ? 'accent' : null);
+  const detail = S.notif === 'denied' ? t('Off in System Settings. Turn on Allow Notifications for Agent Screen.', '已在系统设置中关闭。请开启 Agent Screen 的“允许通知”。')
+    : t('When an agent needs your help or is done', 'Agent 需要协助或结束使用显示器时提醒你');
+  return item({ title: esc(t('Notifications', '通知')), detail: esc(detail), action });
+}
+function resetRow() {
+  const note = S.reset === 'failed' ? [S.lang === 'en' ? "Didn't work: this copy has no bundle id; nothing was reset" : '未成功：this copy has no bundle id; nothing was reset', 'orange'] : null;
+  return `<div style="background:${css('orange', .08)};border-radius:12px 12px 0 0">${item({ top: true,
+    title: esc(t("Reset Agent Screen's Permissions?", '重置 Agent Screen 的权限？')),
+    detail: esc(t('Clears only its Screen Recording, Accessibility and Input Monitoring entries, ends open Agent Displays, then reopens Settings', '仅清除它的录屏、辅助功能和输入监控条目，结束已打开的 Agent 显示器，然后重新打开设置')),
+    note, extra: `<div class="acts">${btn('reset-cancel', t('Cancel', '取消'))}${btn('reset-go', t('Reset & Reopen', '重置并重启'), 'orange')}</div>` })}</div>`;
+}
+const permRows = () => [...(S.reset !== 'idle' ? [resetRow()] : []), permRow('screen'), permRow('ax'), notifRow()];
+const PERM_NOTE = () => t('Used only on this Mac. Turn off anytime in System Settings.', '权限仅在本机使用，可随时在系统设置中关闭。');
+
+// ---------------------------------------------------------------- autonomy
+const MODE_NAME = { ask: () => t('Ask', '询问'), auto: () => t('Auto', '自动'), yolo: () => 'YOLO' };
+const MODE_LINE = {
+  ask: () => t('Agents ask before they take a window, your mouse or your keyboard.', 'agent 取用窗口、鼠标或键盘前先询问'),
+  auto: () => t('Agents take windows you aren’t using and use your mouse and keyboard while they rest. Touch either to stop.', 'agent 取用你没在用的窗口，在鼠标和键盘空闲时使用，一碰即停'),
+  yolo: () => t('Agents take windows, your mouse and your keyboard at once, even while you use them. ⌃⌥⌘. stops them.', 'agent 立即占用窗口、鼠标和键盘，你正在用也不等；按 ⌃⌥⌘. 停止'),
+};
+const YOLO_ENDED = {
+  locked: () => t('YOLO turned off when your Mac locked.', 'Mac 锁定后 YOLO 已关闭'), slept: () => t('YOLO turned off when your Mac slept.', 'Mac 睡眠后 YOLO 已关闭'),
+  switched: () => t('YOLO turned off when you switched users.', '切换用户后 YOLO 已关闭'), restarted: () => t('YOLO turned off when Agent Screen restarted.', 'Agent Screen 重启后 YOLO 已关闭'),
+};
+function autonomyRow() {
+  const control = segmented('autonomy', [['ask', t('Ask', '询问')], ['auto', t('Auto', '自动')], ['yolo', 'YOLO', true]], S.autonomy);
+  const ended = S.autonomy !== 'yolo' && S.yoloEnded !== 'none' ? YOLO_ENDED[S.yoloEnded]() : null;
+  const confirm = S.yoloConfirm ? `<div class="confirm" style="background:${css('red', .08)}">
+      <div class="ititle">${t('Turn on YOLO?', '开启 YOLO？')}</div>
+      <div class="idetail">${t('Agents won’t wait for you. Password fields, system prompts and protected apps stay out. YOLO turns off when your Mac locks or sleeps.', 'agent 不再等你。密码框、系统提示和受保护的 app 除外。Mac 锁定或睡眠后 YOLO 自动关闭')}</div>
+      <div class="acts">${btn('yolo-cancel', t('Cancel', '取消'))}${btn('yolo-confirm', t('Turn On YOLO', '开启 YOLO'), 'red')}</div></div>` : '';
+  return `<div class="auto"><div class="top">${control}${link('glow', t('Show the Red Glow', '预览红光'))}</div>
+    <div class="idetail">${esc(MODE_LINE[S.autonomy]())}</div>
+    ${ended ? `<div class="inote" style="color:var(--secondary)">${esc(ended)}</div>` : ''}
+    ${S.glow ? `<div class="inote" style="color:var(--red)">${t('This glow means an agent has your mouse or keyboard.', '出现红光表示 agent 正在用你的鼠标或键盘')}</div>` : ''}
+    ${confirm}</div>`;
+}
+function userDisplaysRow() {
+  const on = S.userDisplays;
+  return item({ title: esc(t('Allow agents on your screens', '允许 agent 使用你的屏幕')),
+    detail: esc(on ? t('Agents can use your main and external displays via use_display under Autonomy Mode', 'Agent 可在自主模式约束下通过 use_display 使用你的主屏与副屏')
+                   : t('Off. Agents only operate on private virtual Agent Displays', '已关闭。Agent 仅使用独立的虚拟 Agent 显示器')),
+    action: btn('user-displays', on ? t('Turn Off', '关闭') : t('Turn On', '开启')) });
+}
+function unrestrictedRow() {
+  const on = S.unrestricted;
+  const confirm = S.unrestrictedConfirm && !on ? `<div class="confirm" style="margin:0 14px 12px;background:${css('orange', .1)}">
+      <div class="ititle">${t('Turn on No restrictions?', '开启「不拦截任何弹窗与 app」？')}</div>
+      <div class="idetail">${t('Agents may then use System Settings, password managers and other protected apps, click macOS prompts, type into password fields and Secure Input, and take kept windows. Ask mode and a locked screen still stop them. This is dangerous, and it stays on until you turn it off.', 'agent 将可以使用系统设置、密码管理器等受保护的 app，点击系统弹窗，在密码框和安全输入中输入，并取用保留窗口。询问模式和锁屏仍会拦住它们。此项有风险，开启后一直有效，直到你关闭')}</div>
+      <div class="acts">${btn('unr-cancel', t('Cancel', '取消'))}${btn('unr-confirm', t('Turn On', '开启'), 'orange')}</div></div>` : '';
+  return `<div>${item({ title: esc(t('No restrictions', '不拦截任何弹窗与 app')) + (on ? ` <span style="color:var(--red);font-weight:600"> · ${t('On', '已开启')}</span>` : ''),
+    detail: esc(on ? t('On. Agent Screen doesn’t stop agents at protected apps, macOS prompts, password fields or kept windows. Stays on until you turn it off', '已开启。Agent Screen 不再拦截受保护的 app、系统弹窗、密码框和保留窗口。你关闭前一直开启')
+                   : t('Off. Protected apps, macOS prompts, password fields and kept windows stay with you', '已关闭。受保护的 app、系统弹窗、密码框和保留窗口仍归你')),
+    action: btn('unrestricted', on ? t('Turn Off', '关闭') : t('Turn On…', '开启…'), on ? 'red' : null) })}${confirm}</div>`;
+}
+
+// ---------------------------------------------------------------- agents
+function pillOf(row) {
+  return {
+    live: [t('Live now', '已实时连入'), 'green'],
+    configured: row.restart ? [t('Configured · restart the app', '已配置，重启后生效'), 'green'] : [t('Configured · new sessions pick it up', '已配置，新开会话生效'), 'green'],
+    stale: [t('Old path', '路径已过期'), 'orange'], notconnected: [t('Not connected', '未接入'), 'secondary'], invalid: [t("Config can't be read", '配置格式有误'), 'red'],
+  }[row.pill];
+}
+function clientAction(row) {
+  if (S.busy === row.id || (S.busy === 'all' && (row.pill === 'notconnected' || row.pill === 'stale'))) return busy(t('Working…', '正在处理…'));
+  const [key, l, pro] = { notconnected: ['connect', t('Connect', '接入'), false], stale: ['fix', t('Fix Path', '修复路径'), true],
+    live: ['disconnect', t('Disconnect', '断开'), false], configured: ['disconnect', t('Disconnect', '断开'), false], invalid: ['show', t('Show File', '显示文件'), false] }[row.pill];
+  return sbtn(`client-${key}:${row.id}`, l, pro ? 'orange' : null);
+}
+function clientRow(row, withAction = true) {
+  const [label, color] = pillOf(row);
+  return `<div class="client"><div class="col"><div class="line">
+      <div class="dot" style="background:${css(color)}"></div><div class="cname">${esc(row.name)}</div>
+      <div class="pill" style="color:${css(color)}">${esc(label)}</div></div>
+      ${row.error ? `<div class="err">${esc(row.error)}</div>` : ''}</div>${withAction ? clientAction(row) : ''}</div>`;
+}
+function connectAllBtn(prominent) {
+  const n = pendingCount();
+  if (S.busy === 'all') return busy(t('Connecting…', '正在接入…'));
+  if (!n) return '';
+  return btn('connect-all', S.lang === 'en' ? `Connect All Detected (${n})` : `一键接入全部 (${n})`, prominent ? 'accent' : null);
+}
+function clientsDetail() {
+  const rows = S.clientRows || [];
+  if (agentName()) return S.lang === 'en' ? `${agentName()} loaded the tools` : `${agentName()} 已加载工具`;
+  if (S.clientRows === null) return t('Looking for agent clients…', '正在查找 agent 客户端…');
+  if (!rows.length) return t('No agent client found. Use Other MCP Clients below', '未找到 agent 客户端，请使用下方的其他客户端');
+  return S.lang === 'en' ? `${rows.length} found on this Mac` : `在这台 Mac 上找到 ${rows.length} 个`;
+}
+// The client list split by state: broken ones lead, each group with its own heading.
+function clientGroups() {
+  if (S.clientRows === null) return section(t('MCP Clients', 'MCP 客户端'), [item({ detail: esc(t('Looking for agent clients…', '正在查找 agent 客户端…')) })]);
+  if (!S.clientRows.length) return section(t('MCP Clients', 'MCP 客户端'), [item({ detail: esc(t('No agent client found. Use Other MCP Clients below', '未找到 agent 客户端，请使用下方的其他客户端')) })]);
+  const g = (title, rows, opts) => rows.length ? section(title, rows.map(r => clientRow(r)), opts) : '';
+  return g(t('Needs Fixing', '需要修复'), broken(), { titleColor: css('orange') })        // NEW group title
+    + g(t('Connected', '已接入'), connected())
+    + g(t('Not Connected', '未接入'), notConnected());
+}
+function otherClientsRow() {
+  const copy = (kind, label) => sbtn('copy:' + kind, S.copied === kind ? t('Copied', '已复制') : label);
+  return item({ detail: esc(t("Copy the server's config in the format your client takes", '按客户端的格式复制服务器配置')),
+    extra: `<div class="copyrow">${copy('json', 'JSON')}${copy('opencode', 'OpenCode')}${copy('toml', 'TOML')}${copy('command', t('Command', '命令'))}<span style="width:6px"></span>${link('guide', t('Client Guide', '客户端说明'))}</div>` });
+}
+function promptRow(force) {
+  if (S.prompt === 'hidden' && !force) return null;
+  const st = S.prompt === 'hidden' ? 'waiting' : S.prompt;
+  let detail, action;
+  if (st === 'done') { detail = S.lang === 'en' ? 'Claude Code is using Agent Screen' : 'Claude Code 已在使用 Agent Screen'; action = done(t('Working', '已生效')); }
+  else { detail = t('Paste it into a new agent session', '粘贴到新的 agent 会话中'); action = btn('copy-prompt', st === 'copied' ? t('Copied', '已复制') : t('Copy', '复制'), st === 'copied' ? null : 'accent'); }
+  return item({ title: esc(t('Use Agent Screen to open Calculator and compute 12 × 34', '用 Agent Screen 打开计算器算 12 × 34')), detail: esc(detail), action });
+}
+function reportsRow() {
+  const on = S.reportsOn;
+  return item({ title: esc(t('Bug Reports', '问题报告')),
+    detail: esc(on ? t("Agents' reports wait on a card for your review", 'Agent 的报告先显示在卡片上供你审阅') : t('Off. Agents only show you their report', '已关闭。Agent 仅向你展示报告')),
+    action: btn('reports', on ? t('Turn Off', '关闭') : t('Turn On', '开启')) });
+}
+
+// ---------------------------------------------------------------- displays
+function colorsyncRow() {
+  const on = S.colorsync === 'on';
+  let action;
+  if (on) action = done(t('On', '已开启'));
+  else if (S.colorsync === 'busy') action = busy(t('Waiting for your password…', '等待输入密码…'));
+  else action = btn('colorsync', S.colorsync === 'outdated' ? t('Update…', '更新…') : t('Install…', '安装…'));
+  const detail = S.colorsync === 'error' ? (S.lang === 'en' ? "Didn't work: the helper didn't start" : '未成功：the helper didn\'t start')
+    : on ? t('Keeps many displays from making your Mac stutter', '多块显示器时保持系统流畅') : t('Prevents stutter. Needs admin password once', '防止卡顿。需输入一次管理员密码');
+  return item({ title: esc(t('Smooth Display Changes', '流畅切换显示器')), detail: esc(detail), action });
+}
+const BUILT_IN = [['indigo','Indigo','靛蓝'],['paper','Paper','素纸'],['mist','Mist','雾蓝'],['amber','Amber','暖杏'],['sky','Sky','彩霞']];
+function wallpaperRow() {
+  const detail = S.wallpaper === 'default' ? t('Names each display. Not in screenshots', '标出每块显示器，截图中不含')
+    : S.wallpaper === 'custom' ? t('Your picture. Not in screenshots', '你选的图片，截图中不含') : t('Built-in picture. Not in screenshots', '内置图片，截图中不含');
+  const choices = ['default', ...BUILT_IN.map(b => b[0]), ...(S.hasCustom ? ['custom'] : [])];
+  const tile = c => {
+    const b = BUILT_IN.find(x => x[0] === c);
+    const label = c === 'default' ? t('Default', '默认') : c === 'custom' ? t('Yours', '自选') : t(b[1], b[2]);
+    const pic = c === 'default' ? `<div class="def"><b style="width:24px;height:4px;opacity:.95"></b><b style="width:32px;height:2px;opacity:.6"></b></div>`
+      : c === 'custom' ? `<img src="${ASSETS}wallpapers/thumbs/amber.png" alt="" style="filter:hue-rotate(140deg)">` : `<img src="${ASSETS}wallpapers/thumbs/${c}.png" alt="">`;
+    return `<div class="tile${S.wallpaper === c ? ' on' : ''}" role="button" data-a="wallpaper:${c}"><div class="pic">${pic}</div><div class="lbl">${esc(label)}</div></div>`;
+  };
+  return `<div>${item({ title: esc(t('Wallpaper', '壁纸')), detail: esc(detail), action: btn('choose-wallpaper', t('Choose…', '选择…')) })}<div class="tiles">${choices.map(tile).join('')}</div></div>`;
+}
+const sideName = s => s === 'left' ? t('left', '左侧') : t('right', '右侧');
+function parkDetail() {
+  const side = sideName(S.parkSide), rec = S.ucRecommended;
+  if (S.parkMode === 'auto' && rec !== 'none') { const peer = sideName(S.parkSide === 'left' ? 'right' : 'left');
+    return [S.lang === 'en' ? `Auto: ${side}, away from the Mac linked on the ${peer}` : `自动：${side}，避开${peer}链接的 Mac`, false]; }
+  if (S.parkMode === 'auto') return [S.lang === 'en' ? `Auto: ${side}, until a Mac is linked on one side` : `自动：${side}，有 Mac 链接在某一侧时自动避开`, false];
+  if (rec !== 'none' && rec !== S.parkSide) { const peer = sideName(S.parkSide);
+    return [S.lang === 'en' ? `A Mac is linked on the ${peer}. Choose Auto to keep that edge free` : `${peer}链接了一台 Mac。选“自动”可空出这条边`, true]; }
+  return [t('Displays in use move when they end', '使用中的显示器结束后再移过去'), false];
+}
+function sideRow() {
+  const [detail, warn] = parkDetail();
+  const control = segmented('park', [['auto', t('Auto', '自动')], ['left', t('Left', '左侧')], ['right', t('Right', '右侧')]], S.parkMode === 'auto' ? 'auto' : S.parkSide, 'park');
+  return item({ title: esc(t('Side of Your Screens', '放在屏幕哪一侧')), detail: warn ? '' : esc(detail), note: warn ? [detail, 'orange'] : null, action: control });
+}
+const screensRow = () => item({ title: esc(t('Your Screens', '你的屏幕')), detail: esc(t('Where Universal Control links another Mac', '通用控制把另一台 Mac 链接在哪里')), action: btn('screens', t('Show…', '查看…')) });
+function aerospaceRow() {
+  const pinned = S.aerospace === 'pinned', ignoring = S.aerospace === 'on';
+  const action = pinned ? btn('aero-config', t('Open Config…', '打开配置…')) : ignoring ? done(t('On', '已开启')) : btn('aero-setup', t('Set Up…', '配置…'));
+  const detail = ignoring ? t("Leaves Agent Screen's displays alone", '忽略 Agent Screen 的显示器') : t("Otherwise it puts your workspaces on agents' displays", '否则会把你的工作区放到 agent 的显示器上');
+  const note = pinned ? [S.lang === 'en' ? 'Workspace 3 is pinned to a monitor number an agent uses' : '工作区 3 固定的显示器编号已被 agent 占用', 'orange'] : null;
+  return item({ title: esc(t('Keep AeroSpace Off Agent Displays', '让 AeroSpace 忽略 Agent 显示器')), detail: esc(detail), note, action });
+}
+const spacesRow = () => item({ title: esc(t('Displays Have Separate Spaces', '显示器具有单独的空间')), detail: esc(t("Off: switching desktops moves agents' windows away", '已关闭：切换桌面会移走 agent 的窗口')),
+  note: [t('Turn it on in Desktop & Dock > Mission Control, then log out', '请在“桌面与程序坞 > 调度中心”中打开，然后注销'), 'orange'], action: btn('spaces', t('Open Settings…', '打开设置…')) });
+const transitRow = () => item({ title: esc(t('Returned Windows Wait in Transit', '归还的窗口先放中转区')), detail: esc(t('Click the app in the Dock to get its window.', '点 Dock 里的 app 即可取回窗口。')),
+  action: btn('transit', S.transitOn ? t('Turn Off', '关闭') : t('Turn On', '开启')) });
+
+// Agent Displays the shell already tracks (status.rs Kind + Display Label), shown read-only on Overview.
+function liveDisplays() {
+  if (S.live === 'none') return [];
+  if (S.live === 'takeover') return [{ label: 'Claude Code · 订机票', label_en: 'Claude Code · Book flights', status: [t('You’re in control', '你在操作'), 'accent'] }];
+  return [
+    { label: 'Claude Code · 订机票', label_en: 'Claude Code · Book flights', status: [S.lang === 'en' ? 'Controlled by Claude Code' : '由 Claude Code 控制', 'green'] },
+    { label: 'Codex · 整理发票', label_en: 'Codex · Sort invoices', status: [S.lang === 'en' ? 'Needs Review · 2 windows' : '待查看 · 2 个窗口', 'orange'] },
+  ];
+}
+
+// ---------------------------------------------------------------- attention (Overview leads with these)
+function locationItem() {
+  const detail = { dmg: t('Running from the disk image: permissions and agents set up here break once it moves', '当前从磁盘映像运行，移动后此处设置的权限和 agent 会失效'),
+    downloads: t('Running from Downloads: permissions and agents set up here break once it moves', '当前从“下载”运行，移动后此处设置的权限和 agent 会失效'),
+    translocated: t("macOS runs a temporary copy: permissions and agents set up here won't last", 'macOS 正在运行临时副本，此处设置的权限和 agent 不会保留') }[S.temp];
+  let note = null;
+  if (S.moving === 'replace') note = [t('Replace the Agent Screen in Applications?', '替换“应用程序”中的 Agent Screen？'), 'label'];
+  if (S.moving === 'failed') note = [S.lang === 'en' ? "Didn't work: You can't write to Applications. Drag it to Applications in Finder instead." : '未成功：你无权写入“应用程序”。请在访达中将它拖到“应用程序”。', 'orange'];
+  let action;
+  if (S.moving === 'copying') action = busy(t('Copying…', '正在拷贝…'));
+  else if (S.moving === 'replace') action = btn('move-cancel', t('Cancel', '取消')) + btn('move-replace', t('Replace', '替换'), 'orange');
+  else action = btn('move', S.moving === 'failed' ? t('Try Again', '重试') : t('Move to Applications…', '移至应用程序…'), 'orange');
+  return item({ top: true, lead: `<div class="lead-dot" style="background:${css('orange')}"></div>`, title: esc(t('Move to Applications First', '请先移至“应用程序”')), detail: esc(detail), note,
+    extra: `<div class="acts">${action}</div>` });
+}
+function attention() {
+  const out = [];
+  const dot = c => `<div class="lead-dot" style="background:${css(c)}"></div>`;
+  const row = (c, title, detail, action, note) => item({ lead: dot(c), title, detail, action, note, top: true });
+  if (S.temp !== 'none') out.push({ pane: 'overview', html: locationItem() });
+  if (S.notif === 'denied' || S.notif === 'notasked') out.push({ pane: 'perm', html: notifRow().replace('class="item"', 'class="item top"').replace('<div class="col">', dot('orange') + '<div class="col">') });
+  for (const r of broken()) {
+    const [label, color] = pillOf(r);
+    // NEW: stale detail
+    const detail = r.pill === 'stale' ? esc(t('Its config points to an old copy of Agent Screen', '配置指向旧位置的 Agent Screen')) : `<span style="color:var(--orange)">${esc(r.error)}</span>`;
+    out.push({ pane: 'agents', html: row(color, `${esc(r.name)} <span style="color:${css(color)};font-weight:600">${esc(label)}</span>`, detail, clientAction(r)) });
+  }
+  if (S.aerospace === 'pinned' || S.aerospace === 'setup') out.push({ pane: 'displays', html: aerospaceRow().replace('class="item"', 'class="item top"').replace('<div class="col">', dot(S.aerospace === 'pinned' ? 'orange' : 'secondary') + '<div class="col">') });
+  if (S.spacesShared) out.push({ pane: 'displays', html: spacesRow().replace('class="item"', 'class="item top"').replace('<div class="col">', dot('orange') + '<div class="col">') });
+  if (S.colorsync !== 'on') out.push({ pane: 'displays', html: colorsyncRow().replace('class="item"', 'class="item top"').replace('<div class="col">', dot(S.colorsync === 'error' ? 'orange' : 'secondary') + '<div class="col">') });
+  if (parkDetail()[1]) out.push({ pane: 'displays', html: sideRow().replace('class="item"', 'class="item top"').replace('<div class="col">', dot('orange') + '<div class="col">') });
+  return out;
+}
+
+// ---------------------------------------------------------------- panes
+function headerStatus() {
+  if (agentName()) return S.lang === 'en' ? `${agentName()} loaded Agent Screen's tools. Ask your agent to create a display: its apps run there, off your screen.`
+    : `${agentName()} 已加载 Agent Screen 的工具。让 agent 创建显示器，它的 app 将在其中运行，不占用你的屏幕。`;
+  if (S.agent === 'registered' || connected().length) return t('Start a new agent session and ask it to create a display. Its apps run there, off your screen.', '新建一个 agent 会话，让它创建显示器。它的 app 将在其中运行，不占用你的屏幕。');
+  return t('Connect your agent below, then ask it to create a display.', '先在下方接入 agent，再让它创建显示器。');
+}
+function paneOverview() {
+  const att = attention();
+  const conn = connected();
+  const others = notConnected().length;
+  // Permissions: one line
+  const permDetail = S.notif === 'on' ? t('Screen Recording, Accessibility and Notifications are on', '录屏、辅助功能和通知已开启')   // NEW
+                                      : t('Screen Recording and Accessibility are on', '录屏和辅助功能已开启');                       // NEW
+  const permRow1 = item({ title: esc(t('Permissions', '权限')), detail: esc(permDetail), action: done(t('On', '已开启')), nav: 'perm' });
+  // Agents: connected clients with live state
+  const clientsList = conn.length ? `<div class="sub" style="padding-left:0">${conn.map(r => clientRow(r, false)).join('')}</div>` : '';
+  const agentsRow = `<div>${item({ title: esc(t('MCP Clients', 'MCP 客户端')), detail: esc(clientsDetail()),
+      action: conn.length ? (others ? `<div class="busy">${S.lang === 'en' ? `${others} not connected` : `另有 ${others} 个未接入`}</div>` : '') : btn('go:agents', t('Connect', '接入'), 'accent'), nav: 'agents' })}
+      ${clientsList ? `<div style="padding:0 14px 10px 14px;margin-top:-4px">${clientsList}</div>` : ''}</div>`;
+  // Autonomy
+  const risk = [];
+  if (S.unrestricted) risk.push([t('No restrictions is on', '「不拦截任何弹窗与 app」已开启'), 'red']);            // NEW
+  if (S.userDisplays) risk.push([t('Agents may use your screens', 'Agent 可使用你的屏幕'), 'orange']);             // NEW
+  const modeColor = S.autonomy === 'yolo' ? 'var(--red)' : 'var(--label)';
+  const autoRow = item({ title: esc(t('Autonomy', '自主模式')), detail: esc(MODE_LINE[S.autonomy]()), note: risk.length ? risk : null,
+    action: `<div class="state-t" style="color:${modeColor}">${esc(MODE_NAME[S.autonomy]())}</div>`, nav: 'autonomy' });
+  // Agent Displays in use (shell state, read-only)
+  const ld = liveDisplays();
+  const dispDetail = ld.length ? '' : esc(t('None open. An agent creates one when it needs a screen.', '暂无。agent 需要屏幕时会自己创建。'));   // NEW
+  const dispList = ld.map(d => `<div class="client"><div class="col"><div class="line"><div class="dot" style="background:${css(d.status[1])}"></div>
+      <div class="cname">${esc(S.lang === 'en' ? d.label_en : d.label)}</div><div class="pill" style="color:${css(d.status[1])}">${esc(d.status[0])}</div></div></div></div>`).join('');
+  const dispRow = `<div>${item({ title: esc(t('Agent Displays', 'Agent 显示器')), detail: dispDetail, action: ld.length ? `<div class="busy">${S.lang === 'en' ? `${ld.length} open` : `${ld.length} 块`}</div>` : '', nav: 'displays' })}
+      ${ld.length ? `<div class="sub" style="padding:0 14px 10px 14px;margin-top:-4px">${dispList}</div>` : ''}</div>`;
+
+  return `<div class="ph"><div class="name">${t('Overview', '概览')}</div></div>
+    <div class="pstatus">${esc(headerStatus())}</div>
+    ${att.length ? section(S.lang === 'en' ? `Needs You · ${att.length}` : `需要处理 · ${att.length}`, att.map(a => a.html), { titleColor: css('orange') }) : ''}
+    ${section(t('Status', '状态'), [permRow1, agentsRow, autoRow, dispRow])}
+    ${S.prompt !== 'hidden' ? section(t('Try It', '试一试'), [promptRow()]) : ''}`;
+}
+function panePerm() {
+  return `<div class="ph"><div class="name">${t('Permissions', '权限')}</div>${link('ask-reset', t('Reset Permissions…', '重置权限…'))}</div>
+    ${section(t('Required', '必需'), [...(S.reset !== 'idle' ? [resetRow()] : []), permRow('screen'), permRow('ax')], { foot: esc(PERM_NOTE()) })}
+    ${section(t('Optional', '可选'), [notifRow()])}`;
+}
+function paneAutonomy() {
+  const danger = S.unrestricted;
+  const frame = danger ? `background:${css('red', .07)};box-shadow:inset 0 0 0 1px ${css('red', .45)}` : `background:${css('orange', .06)};box-shadow:inset 0 0 0 1px ${css('orange', .35)}`;
+  return `<div class="ph"><div class="name">${t('Autonomy', '自主模式')}</div></div>
+    ${section(t('Mode', '模式'), [autonomyRow()], { foot: esc(t('One mode covers every agent session. You can also change it from the menu bar.', '一个模式适用于所有 agent 会话，也可在菜单栏中切换。')) })}
+    ${section(t('Advanced · Risky', '高级 · 有风险'), [userDisplaysRow(), unrestrictedRow()], { style: frame, titleColor: danger ? css('red') : css('orange') })}`;
+}
+function paneAgents() {
+  return `<div class="ph"><div class="name">Agent</div>${connectAllBtn(false)}</div>
+    <div class="pstatus">${esc(clientsDetail())}</div>
+    ${clientGroups()}
+    ${section(t('Other MCP Clients', '其他客户端'), [otherClientsRow()])}
+    ${S.prompt !== 'hidden' ? section(t('Try It', '试一试'), [promptRow()]) : ''}
+    ${section(t('Bug Reports', '问题报告'), [reportsRow()])}`;
+}
+function paneDisplays() {
+  return `<div class="ph"><div class="name">${t('Agent Displays', 'Agent 显示器')}</div></div>
+    ${section(t('Arrangement', '排布'), [sideRow(), screensRow()])}
+    ${section(t('Appearance', '外观'), [wallpaperRow()])}
+    ${section(t('System', '系统集成'), [colorsyncRow(), S.aerospace !== 'absent' ? aerospaceRow() : null, S.spacesShared ? spacesRow() : null])}
+    ${section(t('Experimental', '实验性'), [transitRow()])}`;
+}
+function paneUpdates() {
+  const control = segmented('channel', [['stable', t('Stable', '稳定版')], ['nightly', t('Nightly', '每日构建')]], S.channel);
+  const detail = S.channel === 'stable' ? t('Releases only.', '仅正式发布的版本。') : t('Daily builds from main before the next release.', '来自 main 的每日构建，提前体验新修复。');
+  return `<div class="ph"><div class="name">${t('Updates', '更新')}</div></div>
+    ${section(t('Channel', '渠道'), [item({ title: esc(t('Update Channel', '更新渠道')), detail: esc(detail), note: [S.lang === 'en' ? `Version ${VERSION}` : `版本 ${VERSION}`, 'secondary'], action: control })])}`;
+}
+
+// ---------------------------------------------------------------- sidebar
+function sidebar() {
+  const permAttn = S.notif === 'denied' || S.notif === 'notasked';
+  const dispAttn = S.aerospace === 'pinned' || S.spacesShared || S.colorsync === 'error' || parkDetail()[1];
+  const nBroken = broken().length;
+  const items = [
+    ['overview', 'APP', t('Overview', '概览'), S.temp !== 'none' ? `<div class="mark" style="background:${css('orange')}"></div>` : ''],
+    ['perm', 'lock', t('Permissions', '权限'), permAttn ? `<div class="mark" style="background:${css('orange')}"></div>` : ''],
+    ['autonomy', 'hand', t('Autonomy', '自主模式'), (S.unrestricted ? `<div class="mark" style="background:${css('red')}"></div>` : '')
+      + `<div class="trail" style="${S.autonomy === 'yolo' ? 'color:var(--red);font-weight:600' : ''}">${esc(MODE_NAME[S.autonomy]())}</div>`],
+    ['agents', 'plus', 'Agent', nBroken ? `<div class="count" style="background:${css('orange', .9)}">${nBroken}</div>` : ''],
+    ['displays', 'display', t('Agent Displays', 'Agent 显示器'), dispAttn ? `<div class="mark" style="background:${css('orange')}"></div>` : ''],
+    ['updates', 'check', t('Updates', '更新'), ''],
+  ];
+  return `<div class="side"><div class="nav">${items.map(([id, icon, label, trail]) =>
+    `<div class="nav-i${S.pane === id ? ' on' : ''}" role="button" data-a="go:${id}">${icon === 'APP' ? `<img src="${ASSETS}app-icon.png" alt="">` : ic(icon)}<div class="lbl">${esc(label)}</div>${trail}</div>`).join('')}</div>
+    <div class="side-foot">${S.lang === 'en' ? `Version ${VERSION}` : `版本 ${VERSION}`}</div></div>`;
+}
+
+// ---------------------------------------------------------------- setup flow (replaces the sidebar)
+function setupSidebar() {
+  const st = curStep();
+  const anyConnected = connected().length > 0;
+  const steps = [
+    [1, t('Turn On Permissions', '开启权限'), ready() ? t('Done', '已完成') : t('2 required', '2 项必需')],
+    [2, t('Connect an Agent', '接入 agent'), anyConnected ? (S.lang === 'en' ? `${connected().length} connected` : `已接入 ${connected().length} 个`) : t('Pick a client', '选择客户端')],
+    [3, t('Try It', '试一试'), S.prompt === 'done' ? t('Done', '已完成') : t('One test prompt', '一条测试指令')],
+  ];
+  const locked = n => (n >= 2 && !ready()) || (n === 3 && !anyConnected);
+  const isDone = n => (n === 1 && ready()) || (n === 2 && anyConnected && st > 2) || (n === 3 && S.prompt === 'done');
+  return `<div class="side"><div class="nav" style="gap:4px">${steps.map(([n, title, sub]) =>
+    `<div class="step${st === n ? ' on' : ''}${isDone(n) && st !== n ? ' fin' : ''}${locked(n) ? ' locked' : ''}" role="button" data-a="${locked(n) ? '' : 'step:' + n}">
+      <div class="num">${isDone(n) && st !== n ? ic('check') : n}</div><div class="col"><div class="s1">${esc(title)}</div><div class="s2">${esc(sub)}</div></div></div>`).join('')}</div>
+    <div class="side-foot">${t('All settings appear after setup.', '完成后显示全部设置。')}</div></div>`;
+}
+function setupPane() {
+  const st = curStep();
+  const banner = S.temp !== 'none' ? `<div class="rows banner" style="margin-top:14px;background:${css('orange', .12)};box-shadow:inset 0 0 0 1px ${css('orange', .35)}">${locationItem()}</div>` : '';
+  if (st === 1) {
+    return { body: `${banner}<div class="setup-hdr"><img src="${ASSETS}app-icon.png" alt="">
+        <div class="name">${t('Get Agent Screen working', '让 Agent Screen 开始工作')}</div>
+        <div class="status">${t('Agents use apps on a display beside yours. Agent Screen needs to see that display and to click and type for the agent.', 'Agent 在独立的显示器上操作 app。Agent Screen 需要读取该显示器的画面，并代 agent 点击和输入。')}</div></div>
+        ${section(t('Permissions', '权限'), permRows(), { trailing: link('ask-reset', t('Reset Permissions…', '重置权限…')) })}`,
+      foot: `<div class="note">${esc(PERM_NOTE())}</div>${btn('close', t('Later', '稍后'))}${btn('step:2', t('Continue', '继续'), ready() ? 'accent' : null, ready() ? '' : 'dis')}` };
+  }
+  if (st === 2) {
+    const anyConnected = connected().length > 0;
+    return { body: `${banner}<div class="ph" style="margin-top:4px"><div class="name">${t('Connect an Agent', '接入 agent')}</div>${connectAllBtn(!broken().length && !anyConnected)}</div>
+        <div class="pstatus">${esc(clientsDetail())}</div>
+        ${clientGroups()}
+        ${section(t('Other MCP Clients', '其他客户端'), [otherClientsRow()])}`,
+      foot: `<div class="note"></div>${btn('finish', t('Skip', '跳过'))}${btn('step:3', t('Continue', '继续'), anyConnected ? 'accent' : null, anyConnected ? '' : 'dis')}` };
+  }
+  const isDone = S.prompt === 'done';
+  return { body: `${banner}<div class="ph" style="margin-top:4px"><div class="name">${t('Try It', '试一试')}</div></div>
+      <div class="pstatus">${esc(t('Start a new agent session and ask it to create a display. Its apps run there, off your screen.', '新建一个 agent 会话，让它创建显示器。它的 app 将在其中运行，不占用你的屏幕。'))}</div>
+      ${section(t('Test Prompt', '测试指令'), [promptRow(true)])}`,
+    foot: `<div class="note"></div>${btn('finish', t('Done', '完成'), isDone ? 'accent' : null)}` };
+}
+
+// ---------------------------------------------------------------- render
+const PANES = { overview: paneOverview, perm: panePerm, autonomy: paneAutonomy, agents: paneAgents, displays: paneDisplays, updates: paneUpdates };
+function render() {
+  const win = document.getElementById('win');
+  const scrollTop = win.querySelector('.pane-scroll')?.scrollTop || 0;
+  win.className = 'win' + (S.dark ? '' : ' light');
+  document.body.className = S.dark ? '' : 'light-desk';
+  document.documentElement.lang = S.lang === 'en' ? 'en' : 'zh-Hans';
+  if (setupView()) {
+    const p = setupPane();
+    win.innerHTML = `<div class="traffic"><i></i><i></i><i></i></div>${setupSidebar()}
+      <div class="pane"><div class="pane-scroll"><div class="pane-c">${p.body}</div></div><div class="footer">${p.foot}</div></div>`;
+  } else {
+    win.innerHTML = `<div class="traffic"><i></i><i></i><i></i></div>${sidebar()}
+      <div class="pane"><div class="pane-scroll"><div class="pane-c">${PANES[S.pane]()}</div></div></div>`;
+  }
+  win.querySelector('.pane-scroll').scrollTop = scrollTop;
+  renderStrip(); renderNotes();
+}
+
+// ---------------------------------------------------------------- in-window behavior
+function later(ms, fn) { setTimeout(() => { fn(); render(); }, ms); }
+document.getElementById('win').addEventListener('click', e => {
+  const el = e.target.closest('[data-a]');
+  if (!el || !el.dataset.a) return;
+  const [a, arg] = el.dataset.a.split(':');
+  const row = arg && S.clientRows ? S.clientRows.find(x => x.id === arg) : null;
+  switch (a) {
+    case 'go': S.pane = arg; document.querySelector('.pane-scroll').scrollTop = 0; break;
+    case 'step': S.step = +arg; break;
+    case 'finish': S.setup = false; S.pane = 'overview'; break;
+    case 'close': break;
+    case 'grant': S[arg] = 'on'; break;
+    case 'relaunch': S.screen = 'on'; break;
+    case 'notif': S.notif = 'on'; break;
+    case 'ask-reset': S.reset = 'confirm'; if (!setupView()) S.pane = 'perm'; break;
+    case 'reset-cancel': S.reset = 'idle'; break;
+    case 'reset-go': Object.assign(S, { reset: 'idle', screen: 'off', ax: 'off', notif: 'notasked', setup: true, step: 1 }); break;
+    case 'autonomy':
+      if (arg === 'yolo' && S.autonomy !== 'yolo') S.yoloConfirm = true;
+      else { S.autonomy = arg; S.yoloConfirm = false; S.yoloEnded = 'none'; }
+      break;
+    case 'yolo-cancel': S.yoloConfirm = false; break;
+    case 'yolo-confirm': S.autonomy = 'yolo'; S.yoloConfirm = false; break;
+    case 'glow': S.glow = true; later(4000, () => { S.glow = false; }); break;
+    case 'user-displays': S.userDisplays = !S.userDisplays; break;
+    case 'unrestricted': if (S.unrestricted) S.unrestricted = false; else S.unrestrictedConfirm = true; break;
+    case 'unr-cancel': S.unrestrictedConfirm = false; break;
+    case 'unr-confirm': S.unrestricted = true; S.unrestrictedConfirm = false; break;
+    case 'connect-all':
+      S.busy = 'all';
+      later(900, () => { S.busy = null; S.clientRows.forEach(r => { if (r.pill === 'notconnected' || r.pill === 'stale') r.pill = 'configured'; }); if (S.prompt === 'hidden' && !agentName()) S.prompt = 'waiting'; });
+      break;
+    case 'client-connect': case 'client-fix': case 'client-disconnect':
+      S.busy = arg;
+      later(700, () => { S.busy = null; row.pill = a === 'client-disconnect' ? 'notconnected' : 'configured'; row.error = null; });
+      break;
+    case 'client-show': break;   // reveals settings.json in Finder
+    case 'copy': S.copied = arg; break;
+    case 'copy-prompt': S.prompt = 'copied'; later(1500, () => { S.prompt = 'done'; }); break;
+    case 'reports': S.reportsOn = !S.reportsOn; break;
+    case 'colorsync': S.colorsync = 'busy'; later(1200, () => { S.colorsync = 'on'; }); break;
+    case 'wallpaper': S.wallpaper = arg; break;
+    case 'park': if (arg === 'auto') S.parkMode = 'auto'; else { S.parkMode = 'manual'; S.parkSide = arg; } break;
+    case 'channel': S.channel = arg; break;
+    case 'aero-setup': S.aerospace = 'on'; break;
+    case 'transit': S.transitOn = !S.transitOn; break;
+    case 'move': S.moving = 'copying'; later(1000, () => { S.moving = 'replace'; }); break;
+    case 'move-cancel': S.moving = 'idle'; break;
+    case 'move-replace': S.moving = 'copying'; break;
+    default: return;
+  }
+  render();
+});
+
+// ---------------------------------------------------------------- notes beside the window
+function renderNotes() {
+  document.getElementById('notes').innerHTML = `<div class="tag">v1 侧边栏分区 · 改了什么</div>
+    <p>窗口加宽到 760 × 660，左侧边栏按状态做标记：橙点表示要你处理，Agent 上的数字是出错的客户端数，自主模式后写着当前模式（YOLO 为红色）。</p>
+    <p>打开设置先到“概览”：出错项排在最前，修复按钮就在行内；下面一组回答“现在 agent 能不能用”：权限一行、已接入客户端的实时状态、当前模式、在用的 Agent 显示器。显示器状态来自 shell 已有的 status.rs（由…控制 / 待查看 / 你在操作），与 Peek 相同，此处只读。</p>
+    <p>首次启动不出现侧边栏，换成三步向导：开启权限、接入 agent、试一试。权限未开启时后两步锁住；完成或跳过后才进入设置。自主模式在向导中不出现，默认询问；流畅切换显示器、问题报告也移到完成后。向导状态只存在本次运行，不新增持久设置。</p>
+    <p>去掉每行 34 pt 图标，状态只在右侧说一次。“允许 agent 使用你的屏幕”和“不拦截任何弹窗与 app”移到自主模式页的“高级 · 有风险”橙框组，开启仍走确认；后者开启时框变红，概览和侧边栏同时提示。</p>
+    <p>Agent 页按状态分组：需要修复、已接入、未接入；“其他客户端”的链接改成复制按钮。显示器拆成排布、外观、系统集成、实验性四组。</p>
+    <p>“完成/稍后”和权限说明只留在向导底部与权限页；已就绪时用关闭按钮关窗。合并的行：“MCP 客户端”行并入 Agent 页标题和状态行；“移至应用程序”横幅在就绪后成为概览的第一条待处理项；没有删除任何行。</p>`;
+}
+
+// ---------------------------------------------------------------- control strip
+function preset(v) {
+  if (v === 'ready') Object.assign(S, { setup: false, screen: 'on', ax: 'on', notif: 'on', reset: 'idle', agent: 'loaded', rows: 'mixed', prompt: 'hidden', pane: 'overview' });
+  if (v === 'healthy') Object.assign(S, { setup: false, screen: 'on', ax: 'on', notif: 'on', agent: 'loaded', rows: 'healthy', prompt: 'hidden', temp: 'none', aerospace: 'on', colorsync: 'on', spacesShared: false, pane: 'overview' });
+  if (v === 'first') Object.assign(S, { setup: true, step: 1, screen: 'off', ax: 'off', notif: 'notasked', reset: 'idle', agent: 'none', rows: 'fresh', prompt: 'hidden', live: 'none' });
+  if (v === 'step2') Object.assign(S, { setup: true, step: 2, screen: 'on', ax: 'on', notif: 'on', agent: 'none', rows: 'fresh', prompt: 'hidden', live: 'none' });
+  if (v === 'step3') Object.assign(S, { setup: true, step: 3, screen: 'on', ax: 'on', notif: 'on', agent: 'registered', rows: 'healthy', prompt: 'waiting', live: 'none' });
+  loadRows();
+}
+const GROUPS = [
+  ['lang', 'Language', [['zh', '中文'], ['en', 'English']]],
+  ['dark', 'Appearance', [[true, 'Dark'], [false, 'Light']]],
+  ['state', 'State', [['ready', 'Ready (mixed)'], ['healthy', 'Ready (all good)'], ['first', 'First launch'], ['step2', 'Setup: connect'], ['step3', 'Setup: try it']]],
+  ['pane', 'Pane', [['overview', 'Overview'], ['perm', 'Perm'], ['autonomy', 'Autonomy'], ['agents', 'Agent'], ['displays', 'Displays'], ['updates', 'Updates']]],
+  ['mode', 'Autonomy', [['ask', 'Ask'], ['auto', 'Auto'], ['yolo', 'YOLO'], ['confirm', 'YOLO confirm']]],
+  ['risk', 'Risky', [['off', 'both off'], ['screens', 'screens on'], ['unr', 'no-restr. on'], ['unrc', 'no-restr. confirm']]],
+];
+const SELECTS = [
+  ['agent', 'Agent', [['none', 'not connected'], ['registered', 'configured'], ['loaded', 'loaded']]],
+  ['rows', 'Clients', [['mixed', 'mixed'], ['healthy', 'healthy'], ['fresh', 'fresh'], ['empty', 'none found'], ['probing', 'probing']]],
+  ['prompt', 'Test prompt', [['hidden', 'hidden'], ['waiting', 'waiting'], ['done', 'done']]],
+  ['live', 'Live displays', [['none', 'none'], ['mixed', 'live + review'], ['takeover', 'takeover']]],
+  ['screen', 'Screen Rec.', [['off', 'off'], ['waiting', 'waiting'], ['stuck', 'still off'], ['on', 'on'], ['restart', 'needs reopen']]],
+  ['ax', 'Accessibility', [['off', 'off'], ['waiting', 'waiting'], ['stuck', 'still off'], ['on', 'on']]],
+  ['notif', 'Notifications', [['on', 'on'], ['notasked', 'not asked'], ['denied', 'denied'], ['unknown', 'unknown']]],
+  ['reset', 'Reset', [['idle', 'idle'], ['confirm', 'confirm'], ['failed', 'failed']]],
+  ['yoloEnded', 'YOLO ended', [['none', 'none'], ['locked', 'locked'], ['slept', 'slept'], ['switched', 'switched'], ['restarted', 'restarted']]],
+  ['colorsync', 'Smooth', [['missing', 'missing'], ['outdated', 'outdated'], ['busy', 'busy'], ['on', 'on'], ['error', 'error']]],
+  ['aerospace', 'AeroSpace', [['absent', 'absent'], ['on', 'on'], ['setup', 'not set up'], ['pinned', 'pinned']]],
+  ['parkMode', 'Side', [['auto', 'auto'], ['manual', 'manual']]],
+  ['ucRecommended', 'UC link', [['none', 'none'], ['left', 'left'], ['right', 'right']]],
+  ['spacesShared', 'Shared Spaces', [[false, 'no'], [true, 'yes']]],
+  ['hasCustom', 'Own picture', [[false, 'no'], [true, 'yes']]],
+  ['temp', 'Location', [['none', 'Applications'], ['dmg', 'disk image'], ['downloads', 'Downloads'], ['translocated', 'translocated']]],
+  ['moving', 'Move step', [['idle', 'idle'], ['replace', 'ask replace'], ['copying', 'copying'], ['failed', 'failed']]],
+];
+let lastState = 'ready';
+function stripValue(key) {
+  if (key === 'state') return lastState;
+  if (key === 'mode') return S.yoloConfirm ? 'confirm' : S.autonomy;
+  if (key === 'risk') return S.unrestrictedConfirm ? 'unrc' : S.unrestricted ? 'unr' : S.userDisplays ? 'screens' : 'off';
+  return S[key];
+}
+function renderStrip() {
+  document.getElementById('strip').innerHTML = `<span class="tag">Prototype controls</span>` +
+    GROUPS.map(([key, label, opts]) => `<span class="grp"><span>${label}</span>${opts.map(([v, l]) =>
+      `<button data-k="${key}" data-v="${v}" class="${String(stripValue(key)) === String(v) ? 'on' : ''}">${l}</button>`).join('')}</span>`).join('') +
+    SELECTS.map(([key, label, opts]) => `<span class="grp"><span>${label}</span><select data-k="${key}">${opts.map(([v, l]) =>
+      `<option value="${v}"${String(S[key]) === String(v) ? ' selected' : ''}>${l}</option>`).join('')}</select></span>`).join('');
+}
+function setKey(key, raw) {
+  const v = raw === 'true' ? true : raw === 'false' ? false : raw;
+  if (key === 'state') { lastState = v; preset(v); }
+  else if (key === 'pane') { S.pane = v; if (setupView()) preset('ready'), lastState = 'ready', S.pane = v; }
+  else if (key === 'mode') { if (v === 'confirm') { if (S.autonomy === 'yolo') S.autonomy = 'ask'; S.yoloConfirm = true; S.pane = 'autonomy'; } else { S.autonomy = v; S.yoloConfirm = false; } }
+  else if (key === 'risk') { Object.assign(S, { userDisplays: v === 'screens' || v === 'unr', unrestricted: v === 'unr', unrestrictedConfirm: v === 'unrc' }); }
+  else { S[key] = v; if (key === 'rows') loadRows(); }
+  render();
+}
+document.getElementById('strip').addEventListener('click', e => { const b = e.target.closest('button[data-k]'); if (b) setKey(b.dataset.k, b.dataset.v); });
+document.getElementById('strip').addEventListener('change', e => { const s = e.target.closest('select[data-k]'); if (s) setKey(s.dataset.k, s.value); });
+
+// URL hash presets for scripted screenshots: #lang=en&state=first&pane=agents
+loadRows();
+for (const [k, v] of new URLSearchParams(location.hash.slice(1))) if (k !== 'scroll') setKey(k, v);
+render();
+const sc = new URLSearchParams(location.hash.slice(1)).get('scroll');
+if (sc) { const s = document.querySelector('.pane-scroll'); s.scrollTop = sc === 'end' ? s.scrollHeight : +sc; }
+</script>
+</body>
+</html>
