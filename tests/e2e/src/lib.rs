@@ -309,7 +309,7 @@ pub fn tool(name: &str) -> Result<PathBuf> {
 /// Build every Swift helper whose source is newer than its binary, before
 /// the countdown, while the sign says the user can keep working. A helper
 /// that fails to build fails later, where the script uses it.
-fn prebuild_tools() {
+pub fn prebuild_tools() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
@@ -524,28 +524,65 @@ fn swift_app(tool_name: &str, name: &str) -> Result<PathBuf> {
 }
 
 /// A tool as an app named `name` with the bundle id ending in `id`.
+/// Reuses an existing signed bundle when the helper binary and Info.plist
+/// have not changed, avoiding redundant copy and codesign work per script.
 fn swift_app_as(tool_name: &str, name: &str, id: &str) -> Result<PathBuf> {
+    let src = tool(tool_name)?;
     let app = out().join(format!("{name}.app"));
     let macos = app.join("Contents/MacOS");
-    std::fs::create_dir_all(&macos)?;
-    std::fs::copy(tool(tool_name)?, macos.join(name))?;
-    std::fs::write(
-        app.join("Contents/Info.plist"),
-        format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
+    let dst = macos.join(name);
+    let plist_path = app.join("Contents/Info.plist");
+    let code_resources = app.join("Contents/_CodeSignature/CodeResources");
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>app.agentscreen.e2e.{id}</string>
 <key>CFBundleExecutable</key><string>{name}</string>
 <key>CFBundleName</key><string>{name}</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 </dict></plist>"#
-        ),
-    )?;
-    sh(
+    );
+    // `codesign` mutates the copied executable to embed its signature, so size
+    // differs from `src`; freshness checks timestamps on both the copied binary
+    // and the sealed signature manifest against the compiled helper.
+    let up_to_date = swift_app_up_to_date(
+        modified(&src),
+        modified(&dst),
+        modified(&code_resources),
+        std::fs::read_to_string(&plist_path).ok().as_deref(),
+        &plist,
+    );
+    if up_to_date {
+        return Ok(app);
+    }
+    let sig_dir = app.join("Contents/_CodeSignature");
+    if sig_dir.exists() {
+        std::fs::remove_dir_all(&sig_dir)?;
+    }
+    std::fs::create_dir_all(&macos)?;
+    std::fs::copy(&src, &dst)?;
+    std::fs::write(&plist_path, plist)?;
+    if let Err(err) = sh(
         "/usr/bin/codesign",
         &["--force", "--sign", "-", app.to_str().unwrap()],
-    )?;
+    ) {
+        let _ = std::fs::remove_dir_all(&sig_dir);
+        return Err(err);
+    }
     Ok(app)
+}
+
+fn swift_app_up_to_date(
+    src_mtime: Option<std::time::SystemTime>,
+    dst_mtime: Option<std::time::SystemTime>,
+    signature_mtime: Option<std::time::SystemTime>,
+    existing_plist: Option<&str>,
+    expected_plist: &str,
+) -> bool {
+    let (Some(src), Some(dst), Some(sig)) = (src_mtime, dst_mtime, signature_mtime) else {
+        return false;
+    };
+    dst >= src && sig >= src && existing_plist == Some(expected_plist)
 }
 
 pub fn probe(args: &[&str]) -> Result<String> {
@@ -1623,9 +1660,10 @@ fn wait_listening_at(socket: &Path) -> bool {
     false
 }
 
-/// Build the debug bundle, once per script: `run` builds it before the
-/// countdown, and starting the app later reuses that build.
-fn bundle_debug() -> Result<()> {
+/// Build the debug bundle unconditionally, once per process. `suite` calls
+/// this directly so an inherited `AGENTSCREEN_E2E_PREBUILT=1` in the caller's
+/// shell never skips building fresh sources.
+pub fn build_debug_bundle() -> Result<()> {
     static BUILT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
     BUILT
         .get_or_init(|| {
@@ -1638,6 +1676,17 @@ fn bundle_debug() -> Result<()> {
         })
         .clone()
         .map_err(|e| anyhow::anyhow!(e))
+}
+
+/// Build the debug bundle, once per process: `run` builds it before the
+/// countdown, and starting the app later reuses that build. When `suite`
+/// already built the bundle for the whole run (`AGENTSCREEN_E2E_PREBUILT=1`)
+/// and the binary is present, child scripts skip rebuilding it.
+pub fn bundle_debug() -> Result<()> {
+    if env_is("AGENTSCREEN_E2E_PREBUILT", "1") && Path::new(&binary_of(&debug_app())).is_file() {
+        return Ok(());
+    }
+    build_debug_bundle()
 }
 
 /// Start the debug app's binary. Started from here, it borrows this
@@ -2445,5 +2494,40 @@ mod tests {
         // any load.
         assert_eq!(ms(&offenders), [300, 40]);
         assert_eq!(ms(&unjudged), [187]);
+    }
+
+    #[test]
+    fn swift_app_up_to_date_requires_fresh_binary_signature_and_matching_plist() {
+        let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let t1 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(101);
+        let t2 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(102);
+        assert!(super::swift_app_up_to_date(
+            Some(t0),
+            Some(t1),
+            Some(t1),
+            Some("<plist/>"),
+            "<plist/>"
+        ));
+        assert!(!super::swift_app_up_to_date(
+            Some(t2),
+            Some(t1),
+            Some(t1),
+            Some("<plist/>"),
+            "<plist/>"
+        ));
+        assert!(!super::swift_app_up_to_date(
+            Some(t0),
+            Some(t1),
+            None,
+            Some("<plist/>"),
+            "<plist/>"
+        ));
+        assert!(!super::swift_app_up_to_date(
+            Some(t0),
+            Some(t1),
+            Some(t1),
+            Some("<old/>"),
+            "<plist/>"
+        ));
     }
 }

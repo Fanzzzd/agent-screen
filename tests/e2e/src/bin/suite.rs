@@ -27,7 +27,9 @@ use agent_screen_tests::budget::{self, Limits, Verdict};
 use agent_screen_tests::manifest::{Area, SCRIPTS, Script, Tier};
 use agent_screen_tests::plan::{self, Options, Outcome, Row};
 use agent_screen_tests::select::{self, Selection, Wanted};
-use agent_screen_tests::{field_app, instance, out, root, sh, sleep_ms};
+use agent_screen_tests::{
+    build_debug_bundle, command, field_app, instance, out, prebuild_tools, root, sh, sleep_ms,
+};
 use anyhow::{Context, Result, bail};
 
 fn main() -> ExitCode {
@@ -59,6 +61,7 @@ fn suite(options: &Options) -> Result<bool> {
         changed,
         areas: options.areas.clone(),
         tier: options.tier,
+        while_you_work: options.while_you_work,
     });
     for note in &picked.notes {
         println!("{note}");
@@ -77,11 +80,34 @@ fn suite(options: &Options) -> Result<bool> {
             "run with AGENTSCREEN_INSTANCE=e2e: without it the scripts use your own Agent Screen"
         );
     }
+    let mut prebuilt_app = order.iter().any(|s| s.app);
+    if prebuilt_app {
+        println!("\nBuilding Agent Screen Dev.app once for this suite run...");
+        if let Err(e) = build_debug_bundle() {
+            println!("note: upfront Dev.app build failed ({e:#}); scripts will build individually");
+            prebuilt_app = false;
+        }
+    }
+    prebuild_tools();
     // Several scripts start Field.app and fail without it.
     if let Err(e) = field_app() {
         println!("note: Field.app didn't build, so scripts that need it will fail: {e:#}");
     }
-    let rows = run_all(&order, options.limits, took)?;
+    if options.while_you_work && std::env::var_os("AGENTSCREEN_KEEP_CONNECT_POLICY").is_some() {
+        println!(
+            "note: ignoring AGENTSCREEN_KEEP_CONNECT_POLICY under --while-you-work so virtual displays do not mirror onto your screen"
+        );
+    }
+    println!("Building {} script binary(ies) once...", order.len());
+    let executables = prebuild_scripts(&order);
+    let rows = run_all(
+        &order,
+        options.limits,
+        took,
+        &executables,
+        prebuilt_app,
+        options.while_you_work,
+    )?;
     println!("\n{}", plan::table(&rows));
     println!("Each script's output is in {}.", logs().display());
     Ok(plan::passed(&rows))
@@ -232,7 +258,7 @@ fn describe(order: &[&Script], picked: &Selection, took: &BTreeMap<String, u64>,
     }
     if displays > limits.cap {
         println!(
-            "This plan can pass the cap, and the scripts past it won't run. Narrow the choice, or raise --display-cap."
+            "This plan can pass the cap, and the scripts past it won't run. Narrow the choice, or run the rest later."
         );
     }
     // A tool covers nothing, so nobody needs to run it for a change.
@@ -283,10 +309,57 @@ fn now() -> Result<i64> {
     budget::stamp(&text).with_context(|| format!("date said {text}"))
 }
 
+/// Build all selected script binaries in one Cargo invocation before running
+/// any script so compile work stays outside the hands-off phase and each
+/// script launches directly without repeated Cargo startup overhead.
+///
+/// Uses `--keep-going` and falls back per-script when any binary fails to
+/// compile so one broken script never prevents the rest of the suite from
+/// running and reporting its full result table.
+fn prebuild_scripts(order: &[&'static Script]) -> BTreeMap<String, PathBuf> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut cmd = Command::new(cargo);
+    cmd.args([
+        "build",
+        "--keep-going",
+        "--package",
+        "agent-screen-tests",
+        "--message-format=json-render-diagnostics",
+    ]);
+    for script in order {
+        cmd.args(["--bin", script.name]);
+    }
+    let output = match cmd
+        .current_dir(root())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .output()
+    {
+        Ok(output) => output,
+        Err(e) => {
+            println!("note: batch prebuild could not start ({e}); compiling scripts individually");
+            return BTreeMap::new();
+        }
+    };
+    let built = plan::built_executables(&String::from_utf8_lossy(&output.stdout));
+    if !output.status.success() {
+        println!(
+            "note: batch prebuild finished with errors ({}/{} built); unbuilt scripts will compile individually",
+            built.len(),
+            order.len()
+        );
+    }
+    built
+}
+
 fn run_all(
     order: &[&'static Script],
     limits: Limits,
     mut took: BTreeMap<String, u64>,
+    executables: &BTreeMap<String, PathBuf>,
+    prebuilt_app: bool,
+    while_you_work: bool,
 ) -> Result<Vec<Row>> {
     std::fs::create_dir_all(logs())?;
     let began = now()?;
@@ -313,7 +386,7 @@ fn run_all(
             }
             Verdict::Capped { made } => {
                 println!(
-                    "\nStopping: this run made {made} displays, and {} would take it past its cap of {}. Wait a while, then run the rest, or raise --display-cap.",
+                    "\nStopping: this run made {made} displays, and {} would take it past its cap of {}. Wait a while, then run the rest.",
                     script.name, limits.cap
                 );
                 rows.extend(order[i..].iter().map(|s| {
@@ -336,7 +409,7 @@ fn run_all(
             );
         }
         println!("[{}/{}] {}", i + 1, order.len(), script.name);
-        let row = run(script)?;
+        let row = run(script, executables, prebuilt_app, while_you_work)?;
         println!(
             "        {} in {}{}",
             row.outcome.name(),
@@ -391,22 +464,42 @@ fn wait_for_room(script: &Script, began: i64, limits: Limits) -> Result<Verdict>
     }
 }
 
-/// Run one script as `cargo e2e NAME` does, its output in a file.
-fn run(script: &Script) -> Result<Row> {
+/// Run one script directly from its prebuilt binary (falling back to
+/// `cargo run` if absent), its output in a file.
+fn run(
+    script: &Script,
+    executables: &BTreeMap<String, PathBuf>,
+    prebuilt_app: bool,
+    while_you_work: bool,
+) -> Result<Row> {
     let log = logs().join(format!("{}.log", script.name));
     let file = std::fs::File::create(&log)?;
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let started = Instant::now();
-    let status = Command::new(cargo)
-        .args(["run", "--quiet", "--package", "agent-screen-tests", "--bin"])
-        .arg(script.name)
-        .current_dir(root())
-        .envs(script.env.iter().copied())
+    let mut cmd = if let Some(exe) = executables.get(script.name) {
+        command(exe)
+    } else {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let mut fallback = Command::new(cargo);
+        fallback
+            .args(["run", "--quiet", "--package", "agent-screen-tests", "--bin"])
+            .arg(script.name);
+        fallback
+    };
+    if prebuilt_app {
+        cmd.env("AGENTSCREEN_E2E_PREBUILT", "1");
+    } else {
+        cmd.env_remove("AGENTSCREEN_E2E_PREBUILT");
+    }
+    cmd.current_dir(root()).envs(script.env.iter().copied());
+    if while_you_work {
+        cmd.env_remove("AGENTSCREEN_KEEP_CONNECT_POLICY");
+    }
+    let status = cmd
         .stdin(Stdio::null())
         .stdout(file.try_clone()?)
         .stderr(file)
         .status()
-        .with_context(|| format!("cargo can't start {}", script.name))?;
+        .with_context(|| format!("can't start {}", script.name))?;
     let secs = started.elapsed().as_secs();
     let output = String::from_utf8_lossy(&std::fs::read(&log)?).into_owned();
     let (outcome, detail) = plan::outcome(status.success(), &output);

@@ -27,18 +27,29 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/input_queue.rs", &[InputQueue]),
     ("apps/macos/src/loan.rs", &[InputQueue]),
     ("apps/macos/src/reports.rs", &[Settings]),
+    ("apps/macos/src/try_once.rs", &[]),
     ("apps/macos/src/control/agent.rs", &[]),
     ("apps/macos/src/control/debug.rs", &[]),
+    (
+        "apps/macos/src/control/front_hold.rs",
+        &[InputQueue, AgentInput],
+    ),
+    (
+        "apps/macos/src/control/front_queue.rs",
+        &[InputQueue, AgentInput],
+    ),
     ("apps/macos/src/control/phone.rs", &[Phones]),
     ("apps/macos/src/control/mod.rs", &[]),
     ("apps/macos/src/control/server.rs", &[]),
     ("apps/macos/src/control/shared_app.rs", &[AgentInput]),
+    ("apps/macos/src/control/turn.rs", &[WindowAccess, Windows]),
     ("apps/macos/src/control/values.rs", &[Elements]),
     ("apps/macos/src/mac/mod.rs", &[]),
     ("apps/macos/src/mac/activity.rs", &[Autonomy]),
     ("apps/macos/src/mac/aerospace.rs", &[Windows]),
     ("apps/macos/src/mac/alerts.rs", &[Windows]),
     ("apps/macos/src/mac/app.rs", &[Windows]),
+    ("apps/macos/src/mac/app_turn.rs", &[AgentInput, Windows]),
     ("apps/macos/src/mac/armed_hold.rs", &[Autonomy, InputQueue]),
     ("apps/macos/src/mac/assist.rs", &[Settings]),
     ("apps/macos/src/mac/ax.rs", &[Elements]),
@@ -48,6 +59,10 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/mac/claims.rs", &[Windows]),
     ("apps/macos/src/mac/click_diagnostics.rs", &[ViewerInput]),
     ("apps/macos/src/mac/colorsync.rs", &[Displays]),
+    (
+        "apps/macos/src/mac/cursor_guard.rs",
+        &[Displays, InputQueue],
+    ),
     ("apps/macos/src/mac/devtools.rs", &[Browser]),
     ("apps/macos/src/mac/display.rs", &[Displays]),
     ("apps/macos/src/park_side.rs", &[Displays, Settings]),
@@ -56,6 +71,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/mac/hotkey.rs", &[Autonomy]),
     ("apps/macos/src/mac/ime.rs", &[InputMethod]),
     ("apps/macos/src/mac/input.rs", &[AgentInput, ViewerInput]),
+    ("apps/macos/src/mac/key_hold.rs", &[AgentInput, Windows]),
     ("apps/macos/src/mac/menubar.rs", &[Peek]),
     ("apps/macos/src/mac/mux.rs", &[Recording]),
     ("apps/macos/src/mac/native.rs", &[Peek, InputQueue]),
@@ -65,8 +81,14 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/mac/popups.rs", &[InputQueue, AgentInput]),
     ("apps/macos/src/mac/real_input.rs", &[InputQueue]),
     ("apps/macos/src/mac/recording.rs", &[Recording]),
+    ("apps/macos/src/mac/relocate.rs", &[Settings, Release]),
+    ("apps/macos/src/mac/scan_bench.rs", &[Performance]),
     ("apps/macos/src/mac/screenshot.rs", &[Screenshots]),
     ("apps/macos/src/mac/shared_app.rs", &[AgentInput]),
+    (
+        "apps/macos/src/mac/spaces.rs",
+        &[Displays, Windows, Settings],
+    ),
     ("apps/macos/src/mac/uc.rs", &[Settings]),
     ("apps/macos/src/mac/update.rs", &[Release]),
     (
@@ -92,6 +114,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/ui/crash_card.rs", &[Settings]),
     ("apps/macos/src/ui/report_card.rs", &[Settings]),
     ("apps/macos/src/ui/resumed_card.rs", &[Takeover]),
+    ("apps/macos/src/ui/spaces_card.rs", &[Settings, Displays]),
     ("apps/macos/src/ui/update_card.rs", &[Displays]),
     ("apps/macos/src/ui/setup/**", &[Settings]),
     ("apps/macos/src/ui/status.rs", &[Peek, Viewer]),
@@ -101,6 +124,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/web/**", &[Viewer, Screenshots, Displays]),
     ("apps/macos/native/SkyLight.m", &[AgentInput, ViewerInput]),
     ("apps/macos/native/Playback.m", &[Recording]),
+    ("apps/macos/native/ProcSocket.m", &[Phones]),
     ("apps/macos/native/VideoDecoder.m", &[Phones]),
     ("apps/macos/native/AgentScreenPrivate.h", &[]),
     ("apps/macos/tests/**", &[Recording]),
@@ -116,35 +140,56 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/model.rs", &[]),
     ("crates/model/src/diagnostics.rs", &[]),
     ("crates/model/src/access.rs", &[WindowAccess]),
+    ("crates/model/src/agent_browser.rs", &[Browser, AgentInput]),
     ("crates/model/src/alerts.rs", &[Windows]),
+    ("crates/model/src/app_turn.rs", &[AgentInput, Windows]),
     ("crates/model/src/arrangement.rs", &[Displays]),
     (
         "crates/model/src/autonomy.rs",
         &[Autonomy, WindowAccess, InputQueue],
     ),
+    ("crates/model/src/bring_out.rs", &[WindowAccess, Windows]),
     ("crates/model/src/budget.rs", &[Displays]),
     (
         "crates/model/src/card.rs",
         &[Takeover, WindowAccess, InputQueue],
     ),
     ("crates/model/src/claims.rs", &[Windows]),
+    ("crates/model/src/connect_policy.rs", &[Displays]),
+    ("crates/model/src/cursor_guard.rs", &[Displays, InputQueue]),
     ("crates/model/src/devtools.rs", &[Browser]),
+    ("crates/model/src/direct_input.rs", &[InputQueue, Autonomy]),
     ("crates/model/src/display_drag.rs", &[Settings]),
+    ("crates/model/src/display_picture.rs", &[Displays]),
+    ("crates/model/src/display_policy.rs", &[Displays, Phones]),
+    ("crates/model/src/ended.rs", &[Displays]),
+    ("crates/model/src/front_hold.rs", &[InputQueue, AgentInput]),
     ("crates/model/src/give_list.rs", &[Viewer, Windows]),
     ("crates/model/src/glow.rs", &[InputQueue, InputMethod]),
+    ("crates/model/src/held.rs", &[WindowAccess, Windows]),
+    ("crates/model/src/ime.rs", &[InputMethod]),
     ("crates/model/src/inventory.rs", &[Settings]),
     ("crates/model/src/input_queue.rs", &[InputQueue]),
+    ("crates/model/src/key_hold.rs", &[AgentInput, Windows]),
     ("crates/model/src/key_window.rs", &[AgentInput]),
     ("crates/model/src/keychord.rs", &[AgentInput]),
+    ("crates/model/src/landing.rs", &[Displays]),
     ("crates/model/src/launch.rs", &[Windows]),
+    ("crates/model/src/location.rs", &[Settings, Release]),
     ("crates/model/src/mcp_process.rs", &[Displays]),
     ("crates/model/src/menu_press.rs", &[Elements, InputQueue]),
     ("crates/model/src/new_window.rs", &[Windows]),
     ("crates/model/src/numbers.rs", &[Elements]),
     ("crates/model/src/open_menu.rs", &[Elements, AgentInput]),
+    ("crates/model/src/passthrough.rs", &[ViewerInput, Viewer]),
     ("crates/model/src/peek.rs", &[Peek]),
     ("crates/model/src/phone.rs", &[Phones]),
     ("crates/model/src/phone_tree.rs", &[Phones]),
+    (
+        "crates/model/src/physical_display.rs",
+        &[Displays, InputQueue],
+    ),
+    ("crates/model/src/presence.rs", &[Windows, Displays]),
     ("crates/model/src/scrcpy.rs", &[Phones]),
     ("crates/model/src/settings.rs", &[Settings]),
     ("crates/model/src/placement.rs", &[Windows]),
@@ -154,16 +199,27 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/real_drag.rs", &[InputQueue]),
     ("crates/model/src/regather.rs", &[Displays, Windows]),
     ("crates/model/src/recording_playback.rs", &[Recording]),
+    (
+        "crates/model/src/remote_view.rs",
+        &[AgentInput, ViewerInput, Windows],
+    ),
     ("crates/model/src/crash.rs", &[Settings]),
     ("crates/model/src/report.rs", &[Settings]),
+    ("crates/model/src/request.rs", &[Takeover, WindowAccess]),
+    ("crates/model/src/retry.rs", &[Displays]),
     ("crates/model/src/returns.rs", &[WindowAccess]),
     ("crates/model/src/screen_edge.rs", &[InputQueue]),
     ("crates/model/src/scroll.rs", &[AgentInput]),
     ("crates/model/src/selection.rs", &[Elements]),
+    ("crates/model/src/session.rs", &[Displays, WindowAccess]),
     ("crates/model/src/shared_app.rs", &[AgentInput]),
+    ("crates/model/src/spaces.rs", &[Displays, Windows, Settings]),
+    ("crates/model/src/spares.rs", &[Displays]),
     ("crates/model/src/substitute.rs", &[Elements, Browser]),
     ("crates/model/src/takeover_end.rs", &[Takeover]),
+    ("crates/model/src/tcc_reset.rs", &[Settings]),
     ("crates/model/src/tree.rs", &[Elements]),
+    ("crates/model/src/type_ahead.rs", &[Elements, AgentInput]),
     ("crates/model/src/typing.rs", &[AgentInput]),
     ("crates/model/src/uc.rs", &[Settings]),
     ("crates/model/src/update.rs", &[Displays]),
@@ -182,6 +238,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
         &[Viewer, Screenshots, Displays],
     ),
     ("crates/model/testdata/**", &[InputQueue]),
+    ("crates/model/tests/**", &[]),
     // The MCP server carries every tool, and the helper keeps ColorSync's
     // registry short for new displays.
     ("crates/mcp/**", &[]),
@@ -278,11 +335,13 @@ pub fn place(path: &str) -> Place {
 }
 
 /// What to run: the scripts `suite` runs, the manual ones the same choice
-/// takes in, and what the user should know about the choice.
+/// takes in, any hands-off scripts omitted by `--while-you-work`, and what
+/// the user should know about the choice.
 #[derive(Debug, Default)]
 pub struct Selection {
     pub scripts: Vec<&'static Script>,
     pub by_hand: Vec<&'static Script>,
+    pub skipped_hands_off: Vec<&'static Script>,
     pub notes: Vec<String>,
 }
 
@@ -294,6 +353,8 @@ pub struct Wanted {
     pub changed: Option<Vec<String>>,
     pub areas: Vec<Area>,
     pub tier: Option<Tier>,
+    /// Keep only scripts that leave the user's pointer, keyboard and screen alone.
+    pub while_you_work: bool,
 }
 
 fn list(names: &[String]) -> String {
@@ -387,20 +448,45 @@ pub fn select(wanted: &Wanted) -> Selection {
         .filter(|s| wanted.areas.is_empty() || wanted.areas.iter().any(|&a| s.covers(a)))
         .filter(|s| wanted.tier != Some(Tier::Core) || s.tier == Tier::Core)
         .collect();
-    let (by_hand, scripts): (Vec<_>, Vec<_>) =
+    let (by_hand, mut scripts): (Vec<&'static Script>, Vec<&'static Script>) =
         picked.into_iter().partition(|s| s.tier == Tier::Manual);
+    let mut skipped_hands_off = Vec::new();
+    if wanted.while_you_work {
+        let (hands_off, quiet): (Vec<&'static Script>, Vec<&'static Script>) =
+            scripts.into_iter().partition(|s| s.hands_off);
+        scripts = quiet;
+        skipped_hands_off = hands_off;
+        if !skipped_hands_off.is_empty() {
+            let names: Vec<String> = skipped_hands_off
+                .iter()
+                .map(|s| s.name.to_string())
+                .collect();
+            notes.push(format!(
+                "Left out {} hands-off {} for --while-you-work: {}.",
+                skipped_hands_off.len(),
+                if skipped_hands_off.len() == 1 {
+                    "script"
+                } else {
+                    "scripts"
+                },
+                list(&names)
+            ));
+        }
+    }
     Selection {
         scripts,
         by_hand,
+        skipped_hands_off,
         notes,
     }
 }
 
 /// The order to run in: the scripts that leave the user alone first, then
-/// the hands-off ones together, so the user steps away once.
+/// the hands-off ones together, so the user steps away once. Within each
+/// group, scripts that create no displays run first for faster feedback.
 pub fn ordered(scripts: &[&'static Script]) -> Vec<&'static Script> {
     let mut order = scripts.to_vec();
-    order.sort_by_key(|s| s.hands_off);
+    order.sort_by_key(|s| (s.hands_off, s.displays > 0));
     order
 }
 
@@ -503,6 +589,60 @@ mod tests {
                 "{glob} in select.rs matches no file"
             );
         }
+    }
+
+    /// Every Rust and Objective-C source file in the app and workspace crates
+    /// must map in `PATHS` so `--changed` picks the right areas instead of
+    /// silently falling back to the full core tier.
+    #[test]
+    fn every_source_file_is_mapped() {
+        fn walk_sources(dir: &std::path::Path, root: &std::path::Path, files: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with('.'))
+                {
+                    continue;
+                }
+                if path.is_dir() {
+                    walk_sources(&path, root, files);
+                } else if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| matches!(ext, "rs" | "m" | "h"))
+                    && let Ok(rel) = path.strip_prefix(root)
+                {
+                    files.push(rel.to_string_lossy().into_owned());
+                }
+            }
+        }
+        let root = crate::root();
+        let mut files = Vec::new();
+        for dir in [
+            "apps/macos/src",
+            "apps/macos/native",
+            "apps/macos/tests",
+            "crates/model/src",
+            "crates/model/tests",
+            "crates/mcp/src",
+            "crates/colorsync/src",
+        ] {
+            let path = root.join(dir);
+            if path.is_dir() {
+                walk_sources(&path, root, &mut files);
+            }
+        }
+        files.sort();
+        let unmapped: Vec<String> = files
+            .into_iter()
+            .filter(|f| place(f) == Place::Unmapped)
+            .collect();
+        assert!(
+            unmapped.is_empty(),
+            "unmapped source files in select.rs (add them to PATHS): {unmapped:?}"
+        );
     }
 
     #[test]
@@ -652,6 +792,61 @@ mod tests {
         let first_hands_off = order.iter().position(|s| s.hands_off).unwrap();
         assert!(order[..first_hands_off].iter().all(|s| !s.hands_off));
         assert!(order[first_hands_off..].iter().all(|s| s.hands_off));
+        // Within each group, 0-display scripts precede display-making scripts.
+        let first_quiet_display = order[..first_hands_off]
+            .iter()
+            .position(|s| s.displays > 0)
+            .unwrap();
+        assert!(order[..first_quiet_display].iter().all(|s| s.displays == 0));
+        assert!(
+            order[first_quiet_display..first_hands_off]
+                .iter()
+                .all(|s| s.displays > 0)
+        );
+        let first_ho_display = order[first_hands_off..]
+            .iter()
+            .position(|s| s.displays > 0)
+            .unwrap();
+        assert!(
+            order[first_hands_off..first_hands_off + first_ho_display]
+                .iter()
+                .all(|s| s.displays == 0)
+        );
+        assert!(
+            order[first_hands_off + first_ho_display..]
+                .iter()
+                .all(|s| s.displays > 0)
+        );
         assert_eq!(order.len(), all.scripts.len());
+    }
+
+    #[test]
+    fn while_you_work_keeps_only_quiet_scripts_and_reports_omitted_hands_off() {
+        let picked = select(&Wanted {
+            changed: Some(vec!["apps/macos/src/mac/viewer_input.rs".into()]),
+            while_you_work: true,
+            ..Wanted::default()
+        });
+        assert!(picked.scripts.iter().all(|s| !s.hands_off));
+        assert!(!picked.skipped_hands_off.is_empty());
+        assert!(picked.skipped_hands_off.iter().all(|s| s.hands_off));
+        assert!(
+            picked
+                .notes
+                .iter()
+                .any(|n| n.contains("--while-you-work") && n.contains("hands-off"))
+        );
+
+        // An area with only hands-off scripts reports them and leaves 0 to run.
+        let ime_only = select(&Wanted {
+            changed: Some(vec!["crates/model/src/ime.rs".into()]),
+            while_you_work: true,
+            ..Wanted::default()
+        });
+        assert!(ime_only.scripts.is_empty());
+        assert_eq!(
+            names(&ime_only.skipped_hands_off),
+            ["glow", "ime", "viewerime", "viewerwetype"]
+        );
     }
 }

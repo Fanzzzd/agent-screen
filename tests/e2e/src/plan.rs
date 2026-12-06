@@ -3,6 +3,7 @@
 //! table at the end.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use crate::budget::{BUDGET, CAP, Limits};
 use crate::manifest::{Area, Script, Tier};
@@ -18,6 +19,7 @@ what, one or more; together they narrow the choice:
 options:
   --list               print the chosen scripts, or all of them, and run nothing
   --dry-run            print the plan and run nothing
+  --while-you-work     run only scripts that leave your pointer, keyboard and screen alone
   --base REF           what --changed compares with (origin/main)
   --display-budget N   new displays the last 10 minutes may hold (12, or fewer)
   --display-cap N      new displays one run may make (60, or fewer)";
@@ -26,6 +28,7 @@ options:
 pub struct Options {
     pub list: bool,
     pub dry_run: bool,
+    pub while_you_work: bool,
     pub changed: bool,
     pub base: String,
     pub areas: Vec<Area>,
@@ -38,6 +41,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
         list: false,
         dry_run: false,
+        while_you_work: false,
         changed: false,
         base: "origin/main".into(),
         areas: Vec::new(),
@@ -59,6 +63,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         match arg.as_str() {
             "--list" => options.list = true,
             "--dry-run" => options.dry_run = true,
+            "--while-you-work" => options.while_you_work = true,
             "--changed" => options.changed = true,
             "--base" => {
                 options.base = value()?.to_string();
@@ -214,6 +219,37 @@ pub fn passed(rows: &[Row]) -> bool {
         .all(|r| matches!(r.outcome, Outcome::Pass | Outcome::Skip))
 }
 
+/// Parse `cargo build --message-format=json-render-diagnostics` stdout into a
+/// map from binary target name to compiled executable path.
+pub fn built_executables(stdout: &str) -> BTreeMap<String, PathBuf> {
+    let mut bins = BTreeMap::new();
+    for line in stdout.lines() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if value["reason"].as_str() != Some("compiler-artifact") {
+            continue;
+        }
+        if value["profile"]["test"].as_bool() == Some(true) {
+            continue;
+        }
+        let is_bin = value["target"]["kind"]
+            .as_array()
+            .is_some_and(|kinds| kinds.iter().any(|k| k.as_str() == Some("bin")));
+        if !is_bin {
+            continue;
+        }
+        let Some(name) = value["target"]["name"].as_str() else {
+            continue;
+        };
+        let Some(exe) = value["executable"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        bins.insert(name.to_string(), PathBuf::from(exe));
+    }
+    bins
+}
+
 /// A display limit may only go down: too many displays at once once froze
 /// the Mac.
 fn lower(n: usize, most: usize, flag: &str) -> Result<usize, String> {
@@ -236,8 +272,8 @@ mod tests {
 
     #[test]
     fn arguments() {
-        let options = parse(&args("--changed --base main --dry-run")).unwrap();
-        assert!(options.changed && options.dry_run && !options.list);
+        let options = parse(&args("--changed --base main --dry-run --while-you-work")).unwrap();
+        assert!(options.changed && options.dry_run && options.while_you_work && !options.list);
         assert_eq!(options.base, "main");
         assert_eq!(options.limits, Limits::default());
 
@@ -257,6 +293,7 @@ mod tests {
         let refused = |line: &str| parse(&args(line)).unwrap_err();
         assert!(refused("").contains("say what to run"));
         assert!(refused("--dry-run").contains("say what to run"));
+        assert!(refused("--while-you-work").contains("say what to run"));
         assert!(refused("--area menus").contains("no area menus; the areas are viewer-input"));
         assert!(refused("--tier manual").contains("no tier manual"));
         assert!(refused("--area").contains("needs a value"));
@@ -341,5 +378,26 @@ serials       not run        -  the run's display cap
         assert!(!passed(&rows));
         assert!(!passed(&rows[3..]));
         assert!(passed(&[rows[0].clone(), rows[2].clone()]));
+    }
+
+    #[test]
+    fn built_executables_parses_cargo_json_bin_artifacts() {
+        let stdout = r#"not json
+{"reason":"compiler-artifact","target":{"kind":["lib"],"name":"agent-screen-tests"},"executable":null}
+{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"compactstate"},"executable":"/tmp/target/debug/compactstate"}
+{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"placesize"},"executable":""}
+{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"agentshots"},"executable":"/tmp/target/debug/agentshots"}
+{"reason":"build-finished","success":true}
+"#;
+        let bins = built_executables(stdout);
+        assert_eq!(bins.len(), 2);
+        assert_eq!(
+            bins.get("compactstate"),
+            Some(&PathBuf::from("/tmp/target/debug/compactstate"))
+        );
+        assert_eq!(
+            bins.get("agentshots"),
+            Some(&PathBuf::from("/tmp/target/debug/agentshots"))
+        );
     }
 }
