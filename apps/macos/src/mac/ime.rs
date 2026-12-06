@@ -599,10 +599,10 @@ fn read_handback_focus_with(
 }
 
 /// Runs synchronous hand-back focus checks on a lazy helper thread bounded
-/// strictly by each caller-supplied `budget` (`recv_timeout`), so a hung 1 s
-/// system-wide AX query can never hold the draining armed-hold tap past
-/// `MAX_HOLD_MS`. Once a check times out, the checker closes its channel and
-/// never returns `true` again.
+/// strictly by an absolute `Instant` deadline (`deadline.checked_duration_since`),
+/// so thread/channel setup plus a hung 1 s system-wide AX query can never hold
+/// the draining armed-hold tap past `MAX_HOLD_MS`. Once a check times out, the
+/// checker closes its channel and never returns `true` again.
 struct BoundedCheck<F> {
     check: Option<F>,
     worker: Option<(
@@ -621,8 +621,8 @@ impl<F: FnMut() -> bool + Send + 'static> BoundedCheck<F> {
         }
     }
 
-    fn run_within(&mut self, budget: Duration) -> bool {
-        if self.timed_out || budget.is_zero() {
+    fn run_until(&mut self, deadline: Instant) -> bool {
+        if self.timed_out || Instant::now() >= deadline {
             return false;
         }
         if self.worker.is_none() {
@@ -655,7 +655,14 @@ impl<F: FnMut() -> bool + Send + 'static> BoundedCheck<F> {
             self.worker = None;
             return false;
         }
-        match resp_rx.recv_timeout(budget) {
+        // Compute remaining wait AFTER worker setup and dispatch so setup time
+        // cannot push `recv_timeout` past the absolute `deadline`.
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            self.timed_out = true;
+            self.worker = None;
+            return false;
+        };
+        match resp_rx.recv_timeout(remaining) {
             Ok(ok) => ok,
             Err(_) => {
                 self.timed_out = true;
@@ -668,7 +675,9 @@ impl<F: FnMut() -> bool + Send + 'static> BoundedCheck<F> {
 
 fn finish_borrow_hold(id: u64, confirmed: bool, saved: SavedFront, target: WindowTarget) -> bool {
     let mut checker = BoundedCheck::new(move || handback_confirmed_now(saved, target));
-    super::armed_hold::finish_id_checked(id, None, confirmed, |budget| checker.run_within(budget))
+    super::armed_hold::finish_id_checked(id, None, confirmed, |deadline| {
+        checker.run_until(deadline)
+    })
 }
 
 fn handback_confirmed_now(saved: SavedFront, target: WindowTarget) -> bool {
@@ -2438,25 +2447,28 @@ mod tests {
 
     #[test]
     fn bounded_handback_check_cuts_off_hung_ax_query_at_remaining_budget() {
-        // Fast check returns its result cleanly.
+        // Fast check returns its result cleanly; past deadline fails immediately.
         let mut fast = BoundedCheck::new(|| true);
-        assert!(fast.run_within(Duration::from_millis(200)));
+        assert!(fast.run_until(Instant::now() + Duration::from_millis(200)));
+        assert!(!fast.run_until(Instant::now()));
 
-        // Hung 500 ms AX check returns false within the 40 ms remaining budget
-        // instead of holding the draining tap past MAX_HOLD_MS.
+        // Hung 500 ms AX check returns false within the 40 ms absolute deadline
+        // (including worker thread setup) instead of holding the tap past MAX_HOLD_MS.
         let mut hung = BoundedCheck::new(|| {
             thread::sleep(Duration::from_millis(500));
             true
         });
         let started = Instant::now();
-        assert!(!hung.run_within(Duration::from_millis(40)));
+        assert!(!hung.run_until(started + Duration::from_millis(40)));
         assert!(
             started.elapsed() < Duration::from_millis(250),
             "bounded check waited {:?}",
             started.elapsed()
         );
-        // Once timed out, subsequent calls fail closed immediately.
-        assert!(!hung.run_within(Duration::from_millis(200)));
+        // Once timed out, subsequent calls fail closed immediately without blocking.
+        let t2 = Instant::now();
+        assert!(!hung.run_until(t2 + Duration::from_millis(200)));
+        assert!(t2.elapsed() < Duration::from_millis(20));
     }
 
     #[test]
