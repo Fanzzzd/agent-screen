@@ -1500,11 +1500,16 @@ pub fn is_leftover_tunnel(record: &TunnelRecord, ps_out: &str) -> bool {
     exe == "iproxy" || exe.ends_with("/iproxy")
 }
 
-/// Whether anonymous shared localhost WDA ports (8100, 9100 or a single-device
-/// env override) may be used without a per-UDID tunnel: only with at most one
-/// USB iOS device connected, since the port could belong to any other phone.
-pub fn allow_shared_wda_port(connected_usb_devices: usize) -> bool {
-    connected_usb_devices <= 1
+/// Whether `udid` may use an anonymous shared localhost WDA port (8100, 9100
+/// or a single-device env override) without a per-UDID tunnel: only when
+/// `connected_udids` contains that exact single USB iOS device. Zero devices,
+/// multiple devices, or a departing UDID not in `connected_udids` must not
+/// use a shared port.
+pub fn allow_shared_wda_port(
+    connected_udids: &std::collections::BTreeSet<String>,
+    udid: &str,
+) -> bool {
+    connected_udids.len() == 1 && connected_udids.contains(udid)
 }
 
 /// Client timeout for one `/wda/keys` POST: 10 s plus 1 s per 10 characters,
@@ -1569,11 +1574,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shared_wda_port_only_with_at_most_one_usb_device() {
-        assert!(allow_shared_wda_port(0));
-        assert!(allow_shared_wda_port(1));
-        assert!(!allow_shared_wda_port(2));
-        assert!(!allow_shared_wda_port(3));
+    fn shared_wda_port_only_for_sole_connected_udid() {
+        use std::collections::BTreeSet;
+        let none: BTreeSet<String> = BTreeSet::new();
+        let one: BTreeSet<String> = ["A".to_string()].into_iter().collect();
+        let two: BTreeSet<String> = ["A".to_string(), "B".to_string()].into_iter().collect();
+
+        assert!(!allow_shared_wda_port(&none, "A"));
+        assert!(allow_shared_wda_port(&one, "A"));
+        assert!(!allow_shared_wda_port(&one, "B"));
+        assert!(!allow_shared_wda_port(&two, "A"));
+        assert!(!allow_shared_wda_port(&two, "B"));
     }
 
     #[test]
