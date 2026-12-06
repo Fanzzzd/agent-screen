@@ -3,6 +3,7 @@
 //! executor, and reports back how it ended.
 
 use crate::model::{DisplayId, Displays, Owner as DisplayOwner, Rect, WindowTarget};
+use agent_screen_model::direct_input::EndpointPids;
 use agent_screen_model::front_hold;
 use agent_screen_model::input_queue::{EnqueueError, GrantEnd, Owner, Queue, RequestId, Status};
 use agent_screen_model::popup_hold::{self, Transient};
@@ -151,11 +152,12 @@ pub enum Plan {
 pub struct Direct {
     pub area: Rect,
     pub display_name: String,
-    pub target_pid: Option<i32>,
-    /// For `DirectAction::Drag`, the destination app PID observed when the
-    /// drag was submitted so explicit `Allow` covers only that PID, never a
-    /// replacement Protected App appearing at `to`.
-    pub to_pid: Option<i32>,
+    pub target_pids: Option<EndpointPids>,
+    /// For `DirectAction::Drag`, the destination host + hosted process IDs
+    /// observed when the drag was submitted so explicit `Allow` covers only
+    /// that exact endpoint pair, never a replacement host or hosted Protected
+    /// App appearing at `to`.
+    pub to_pids: Option<EndpointPids>,
     pub action: DirectAction,
     /// Its target is a Protected App (for a drag, at either end) or a
     /// macOS prompt is on screen: only the user's Allow on its card runs
@@ -298,7 +300,10 @@ impl Plan {
                     || c.menu.is_some_and(|(m, _)| f(m.pid))
                     || (c.ax_pid > 0 && f(c.ax_pid))
             }
-            Plan::Direct(d) => d.target_pid.is_some_and(f),
+            Plan::Direct(d) => {
+                d.target_pids.is_some_and(|p| p.involves(&mut f))
+                    || d.to_pids.is_some_and(|p| p.involves(&mut f))
+            }
         }
     }
 
@@ -2010,8 +2015,8 @@ mod tests {
             Plan::Direct(Direct {
                 area: Rect::new(0.0, 0.0, 1280.0, 800.0),
                 display_name: "Built-in".into(),
-                target_pid: Some(pid),
-                to_pid: None,
+                target_pids: Some(EndpointPids::host_only(pid)),
+                to_pids: None,
                 action: DirectAction::Click {
                     at: (x, 100.0),
                     click: agent_screen_model::real_click::Click::new(

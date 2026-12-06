@@ -962,8 +962,8 @@ fn direct_user_display_plan_tracks_ended_only_direct() {
         let direct = Plan::Direct(Direct {
             area,
             display_name: "Built-in Retina Display".into(),
-            target_pid: None,
-            to_pid: None,
+            target_pids: None,
+            to_pids: None,
             action,
             needs_allow: false,
         });
@@ -1005,8 +1005,10 @@ fn a_direct_plan_that_needs_allow_runs_only_on_the_users_allow() {
     let prompt = Plan::Direct(Direct {
         area,
         display_name: "Built-in Retina Display".into(),
-        target_pid: Some(77),
-        to_pid: None,
+        target_pids: Some(agent_screen_model::direct_input::EndpointPids::host_only(
+            77,
+        )),
+        to_pids: None,
         action: DirectAction::Click {
             at: (700.0, 400.0),
             click: agent_screen_model::real_click::Click::new(
@@ -1061,8 +1063,10 @@ fn rebind_owner_migrates_same_session_and_retires_element_tokens() {
         Plan::Direct(Direct {
             area,
             display_name: "Built-in Retina Display".into(),
-            target_pid: Some(42),
-            to_pid: None,
+            target_pids: Some(agent_screen_model::direct_input::EndpointPids::host_only(
+                42,
+            )),
+            to_pids: None,
             action: DirectAction::Element {
                 token,
                 window: model::WindowTarget {

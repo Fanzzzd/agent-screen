@@ -1172,6 +1172,11 @@ pub fn drag(
                 );
             }
         }
+    } else {
+        // The final hit-test just verified `release.at`; keep the mouse-up
+        // pinned there even if `touched()` fires right before `drop(release)`
+        // so it never posts at an unverified live cursor over a Protected App.
+        release.use_at = true;
     }
     std::mem::drop(release);
     let released = began.elapsed();
@@ -1320,6 +1325,9 @@ pub fn click_at(
                 thread::sleep(Duration::from_millis(real_click::HOLD_MS));
             }
             Event::Up(_) => {
+                if let Some(r) = release.as_mut() {
+                    r.use_at = true;
+                }
                 drop(release.take());
                 thread::sleep(Duration::from_millis(real_click::GAP_MS));
             }
@@ -1732,6 +1740,9 @@ pub fn direct_click(
                 thread::sleep(Duration::from_millis(real_click::HOLD_MS));
             }
             Event::Up(_) => {
+                if let Some(r) = release.as_mut() {
+                    r.use_at = true;
+                }
                 drop(release.take());
                 thread::sleep(Duration::from_millis(real_click::GAP_MS));
             }
@@ -1777,12 +1788,15 @@ pub enum DragPhase {
 /// moving/pressing at `from` (`DragPhase::Start`), before intermediate drag
 /// steps (`DragPhase::Step`), and at the destination both before the final
 /// drag step and right after its sleep before releasing (`DragPhase::Release`).
+#[allow(clippy::too_many_arguments)]
 pub fn direct_drag(
     from: (f64, f64),
     to: (f64, f64),
     button: real_click::Button,
     flags: CGEventFlags,
+    source_pid: Option<i32>,
     go_at: impl Fn((f64, f64), DragPhase) -> bool,
+    can_escape: impl Fn() -> bool,
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
 ) -> Outcome {
     let Ok(_session) = SESSION_INPUT.try_lock() else {
@@ -1860,6 +1874,33 @@ pub fn direct_drag(
         });
     }
     if stopped.is_some() {
+        if let Some(src_pid) = source_pid
+            && !touched()
+            && !secure_blocked()
+            && can_escape()
+            && super::app::frontmost_pid() == Some(src_pid)
+            && super::input::server_front() == src_pid
+        {
+            let esc_down = CGEvent::new_keyboard_event(poster.source.as_deref(), 53, true);
+            let esc_up = CGEvent::new_keyboard_event(poster.source.as_deref(), 53, false);
+            if let (Some(esc_down), Some(esc_up)) = (esc_down, esc_up)
+                && !touched()
+                && !secure_blocked()
+                && can_escape()
+                && super::app::frontmost_pid() == Some(src_pid)
+                && super::input::server_front() == src_pid
+            {
+                for esc in [&esc_down, &esc_up] {
+                    CGEvent::set_integer_value_field(
+                        Some(esc),
+                        CGEventField::EventSourceUserData,
+                        TAG,
+                    );
+                    super::ime::note_posted();
+                    CGEvent::post_to_pid(src_pid, Some(esc));
+                }
+            }
+        }
         let live_at = if touched() {
             cursor_location().unwrap_or(release.at)
         } else {
@@ -1876,10 +1917,15 @@ pub fn direct_drag(
             None => {
                 release.pressed = false;
                 log::warn!(
-                    "input queue: direct drag abort found no unprotected release point on any display; suppressing mouse-up over protected destination"
+                    "input queue: direct drag abort found no unprotected off-destination release point on any display; suppressing mouse-up"
                 );
             }
         }
+    } else {
+        // The final `DragPhase::Release` check just verified `release.at`;
+        // pin mouse-up there so late user cursor movement before `drop`
+        // cannot post it over an unverified Protected App.
+        release.use_at = true;
     }
     drop(release);
     thread::sleep(AFTER_RELEASE);

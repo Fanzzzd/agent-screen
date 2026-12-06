@@ -404,13 +404,14 @@ impl Queue {
         }
         match r.status {
             Status::Queued => {
+                let was_ask_only = r.ask_only;
                 r.status = Status::Stopped(Stop::Withdrawn);
                 r.times.ended = Some(now);
                 if r.front {
                     return true;
                 }
                 self.waiting.retain(|queued| *queued != id);
-                if self.grant.is_none() {
+                if self.grant.is_none() || (self.mode_grant().is_some() && was_ask_only) {
                     self.approval = self.approval.saturating_add(1);
                 }
             }
@@ -657,18 +658,29 @@ impl Queue {
     /// Allow while a grant the mode opened is open makes it the user's,
     /// and admits every waiting owner.
     pub fn allow(&mut self, approval: u64, now: u64) -> bool {
-        self.allow_matching(approval, now, |_| true)
+        self.allow_inner(approval, now, |_| true, false)
     }
 
     /// Like [`Queue::allow`], restricting mode-grant `ask_only` admission to
-    /// requests passing `visible` so requests hidden from the approval card
-    /// (such as lapsed Protected App requests retained in `InputQueue.approved`)
-    /// are never silently admitted when approving another request.
+    /// requests passing `visible` and requiring at least one matching visible
+    /// request beside a mode grant so a delayed Allow whose visible requests
+    /// were withdrawn, hidden, or entered Takeover never silently converts the
+    /// mode grant to `Opened::User` or drops its pop-up hold.
     pub fn allow_matching(
         &mut self,
         approval: u64,
         now: u64,
         visible: impl Fn(RequestId) -> bool,
+    ) -> bool {
+        self.allow_inner(approval, now, visible, true)
+    }
+
+    fn allow_inner(
+        &mut self,
+        approval: u64,
+        now: u64,
+        visible: impl Fn(RequestId) -> bool,
+        require_mode_match: bool,
     ) -> bool {
         if approval == self.approval
             && self.approval != u64::MAX
@@ -687,6 +699,15 @@ impl Queue {
                 })
                 .map(|r| (r.id, r.owner.clone()))
                 .collect();
+            if waiting.is_empty()
+                && (require_mode_match
+                    || self.waiting().any(|r| r.ask_only)
+                    || !self
+                        .waiting()
+                        .any(|r| !self.takeovers.contains(&r.owner.display)))
+            {
+                return false;
+            }
             for (id, _) in &waiting {
                 if let Some(r) = self.requests.get_mut(id) {
                     r.times.allowed.get_or_insert(now);
@@ -1207,7 +1228,14 @@ impl Queue {
 
     pub fn takeover(&mut self, display: DisplayId, user: bool, now: u64) {
         if user {
+            let had_visible = self.waiting().any(|r| {
+                r.owner.display == display
+                    && (self.grant.is_none() || (self.mode_grant().is_some() && r.ask_only))
+            });
             self.takeovers.insert(display);
+            if had_visible {
+                self.approval = self.approval.saturating_add(1);
+            }
             if self.active().is_some_and(|r| r.owner.display == display) {
                 self.stop_active(Stop::Takeover);
             }
@@ -1408,11 +1436,13 @@ impl Queue {
             self.stop_active(why);
         }
         let waiting = self.waiting.len();
+        let mut removed_ask_only = false;
         self.waiting.retain(|id| {
             let Some(r) = self.requests.get_mut(id) else {
                 return false;
             };
             if matches(&r.owner) {
+                removed_ask_only |= r.ask_only;
                 r.status = Status::Stopped(why);
                 r.times.ended = Some(now);
                 false
@@ -1420,7 +1450,9 @@ impl Queue {
                 true
             }
         });
-        if self.grant.is_none() && self.waiting.len() != waiting {
+        if (self.grant.is_none() && self.waiting.len() != waiting)
+            || (self.mode_grant().is_some() && removed_ask_only)
+        {
             self.approval = self.approval.saturating_add(1);
         }
         for r in self.requests.values_mut() {
@@ -3466,5 +3498,39 @@ mod tests {
         assert!(!q.request(hidden).unwrap().approved);
         assert_eq!(q.request(hidden).unwrap().times.allowed, None);
         assert_eq!(q.start(2), Some(drag));
+    }
+
+    #[test]
+    fn withdrawing_last_protected_request_during_mode_grant_invalidates_delayed_allow() {
+        let (mut q, click) = held();
+        let bank = protected(&mut q, "b", 2, 200);
+        let card = q.approval();
+        // Withdrawing the last visible protected request beside a mode grant
+        // must advance the approval revision so a delayed Allow cannot convert
+        // the grant to `Opened::User` or drop its pop-up hold.
+        assert!(q.withdraw(bank, &owner("b", 2), 250));
+        assert_ne!(q.approval(), card);
+        assert!(!q.allow(card, 300));
+        assert!(!q.allow_matching(card, 300, |_| true));
+        // Even with the current revision, `allow_matching` with zero matching
+        // visible `ask_only` requests leaves the mode grant and pop-up hold intact.
+        assert!(!q.allow_matching(q.approval(), 300, |_| true));
+        assert_eq!(q.mode_grant(), Some(Mode::Auto));
+        assert_eq!(q.popup_hold().map(|h| h.request), Some(click));
+
+        // Same invariant when a protected request is hidden by `visible` (lapsed)
+        // or its display enters Takeover.
+        let bank2 = protected(&mut q, "b", 2, 310);
+        let card2 = q.approval();
+        assert!(!q.allow_matching(card2, 320, |id| id != bank2));
+        assert_eq!(q.mode_grant(), Some(Mode::Auto));
+        assert_eq!(q.popup_hold().map(|h| h.request), Some(click));
+
+        q.takeover(2, true, 330);
+        assert_ne!(q.approval(), card2);
+        assert!(!q.allow(card2, 340));
+        assert!(!q.allow_matching(q.approval(), 340, |_| true));
+        assert_eq!(q.mode_grant(), Some(Mode::Auto));
+        assert_eq!(q.popup_hold().map(|h| h.request), Some(click));
     }
 }
