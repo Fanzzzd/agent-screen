@@ -1409,6 +1409,17 @@ pub fn capture(name: &str, [x, y, w, h]: Rect) -> Result<PathBuf> {
     Ok(file)
 }
 
+/// A capture of one window alone, written under target/e2e: other windows
+/// over it, such as the user's while they keep working, stay out of it.
+pub fn capture_window(name: &str, id: u64) -> Result<PathBuf> {
+    let file = out().join(format!("{name}.png"));
+    sh(
+        "/usr/sbin/screencapture",
+        &["-x", "-o", "-l", &id.to_string(), file.to_str().unwrap()],
+    )?;
+    Ok(file)
+}
+
 pub fn digest(file: &Path) -> String {
     let bytes = std::fs::read(file).unwrap_or_default();
     Md5::digest(bytes)
