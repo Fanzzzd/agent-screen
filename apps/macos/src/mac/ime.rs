@@ -403,15 +403,18 @@ enum SourceSwitch {
 }
 
 fn switch_source_with<S>(
-    wanted_id: String,
+    wanted_id: Option<String>,
     read_current: impl FnOnce() -> Option<(S, String)>,
     allowed: impl FnOnce() -> bool,
     select_wanted: impl FnOnce() -> i32,
 ) -> Result<Option<(S, String)>, Result<(), String>> {
     // Snapshot current source FIRST, then check `allowed()` immediately before
-    // mutating TIS state, and propagate non-zero TIS selection status as an
-    // explicit failure (never as a no-op `Unchanged`).
-    let Some((before, current_id)) = read_current() else {
+    // mutating TIS state, and propagate missing/empty TIS source IDs or
+    // non-zero TIS selection status as explicit failures (never `Unchanged`).
+    let Some(wanted_id) = wanted_id.filter(|id| !id.is_empty()) else {
+        return Err(Err("couldn't read the target macOS input source id".into()));
+    };
+    let Some((before, current_id)) = read_current().filter(|(_, id)| !id.is_empty()) else {
         return Err(Err("couldn't read the current macOS input source".into()));
     };
     if !allowed() {
@@ -434,7 +437,7 @@ fn restore_source_with(
     read_current_id: impl FnOnce() -> Option<String>,
     select_before: impl FnOnce() -> i32,
 ) -> Result<(), String> {
-    let Some(current_id) = read_current_id() else {
+    let Some(current_id) = read_current_id().filter(|id| !id.is_empty()) else {
         return Err("couldn't read the active macOS input source during restore".into());
     };
     if current_id == wanted_id {
@@ -455,7 +458,7 @@ fn restore_source_with(
 /// silently typing under the wrong source.
 fn switch_source_if(wanted: &Source, allowed: &(impl Fn() -> bool + Sync)) -> SourceSwitch {
     on_main(|| {
-        let wanted_id = source_id(wanted.0);
+        let wanted_id = try_source_id(wanted.0);
         match switch_source_with(
             wanted_id,
             || {
@@ -464,7 +467,7 @@ fn switch_source_if(wanted: &Source, allowed: &(impl Fn() -> bool + Sync)) -> So
                     return None;
                 }
                 let before = Source(now);
-                let id = source_id(before.0);
+                let id = try_source_id(before.0)?;
                 Some((before, id))
             },
             allowed,
@@ -480,7 +483,8 @@ fn switch_source_if(wanted: &Source, allowed: &(impl Fn() -> bool + Sync)) -> So
 
 /// Restore `before` on the main queue ONLY if our temporary `wanted_id` is
 /// still the active input source, logging any TIS read/selection failure so
-/// non-zero `TISSelectInputSource` results are never silently ignored.
+/// non-zero `TISSelectInputSource` results or unreadable source IDs are never
+/// silently ignored.
 fn restore_source_if_still(before: &Source, wanted_id: &str) -> bool {
     let result = on_main(|| {
         restore_source_with(
@@ -491,7 +495,7 @@ fn restore_source_if_still(before: &Source, wanted_id: &str) -> bool {
                     return None;
                 }
                 let now = Source(now);
-                Some(source_id(now.0))
+                try_source_id(now.0)
             },
             || unsafe { TISSelectInputSource(before.0) },
         )
@@ -503,7 +507,7 @@ fn restore_source_if_still(before: &Source, wanted_id: &str) -> bool {
 }
 
 fn id_of(source: &Source) -> String {
-    on_main(|| source_id(source.0))
+    on_main(|| try_source_id(source.0).unwrap_or_default())
 }
 impl Drop for Source {
     fn drop(&mut self) {
@@ -511,12 +515,13 @@ impl Drop for Source {
     }
 }
 
-fn source_id(source: *mut std::ffi::c_void) -> String {
+fn try_source_id(source: *mut std::ffi::c_void) -> Option<String> {
     let id = unsafe { TISGetInputSourceProperty(source, kTISPropertyInputSourceID) };
     if id.is_null() {
-        return String::new();
+        return None;
     }
-    unsafe { &*(id as *const CFString) }.to_string()
+    let s = unsafe { &*(id as *const CFString) }.to_string();
+    (!s.is_empty()).then_some(s)
 }
 
 /// The input source with this id, if it is enabled.
@@ -528,7 +533,7 @@ fn find_source(id: &str) -> Option<Source> {
     let array = unsafe { &*list };
     let found = (0..unsafe { CFArrayGetCount(array) })
         .map(|i| unsafe { CFArrayGetValueAtIndex(array, i) } as *mut std::ffi::c_void)
-        .find(|&s| source_id(s) == id)
+        .find(|&s| try_source_id(s).as_deref() == Some(id))
         .map(|s| Source(unsafe { CFRetain(s) } as *mut _));
     unsafe { CFRelease(list as *const _) };
     found
@@ -1533,7 +1538,7 @@ fn check_setup_stop(desk: &mut impl Desk, watch: Watch) -> Option<BorrowStop> {
         hold_lost,
         focused: true,
         secure_input,
-        elapsed: Duration::ZERO,
+        elapsed: desk.now(),
     }
     .stop()
 }
@@ -3601,7 +3606,7 @@ mod tests {
     fn source_switch_checks_permission_after_snapshot_and_reports_tis_failures() {
         let order = std::cell::RefCell::new(Vec::new());
         let cancelled = switch_source_with(
-            "com.apple.inputmethod.SCIM.ITABC".into(),
+            Some("com.apple.inputmethod.SCIM.ITABC".into()),
             || {
                 order.borrow_mut().push("read");
                 Some(("prev", "com.apple.keylayout.ABC".to_string()))
@@ -3619,7 +3624,7 @@ mod tests {
         assert_eq!(cancelled, Err(Ok(())));
 
         let failed = switch_source_with(
-            "com.apple.inputmethod.SCIM.ITABC".into(),
+            Some("com.apple.inputmethod.SCIM.ITABC".into()),
             || Some(("prev", "com.apple.keylayout.ABC".to_string())),
             || true,
             || -50,
@@ -3630,12 +3635,43 @@ mod tests {
         );
 
         let missing = switch_source_with::<&str>(
-            "com.apple.inputmethod.SCIM.ITABC".into(),
+            Some("com.apple.inputmethod.SCIM.ITABC".into()),
             || None,
             || true,
             || 0,
         );
         assert!(matches!(missing, Err(Err(_))));
+
+        // Unreadable / empty TIS source IDs (e.g. null kTISPropertyInputSourceID)
+        // must fail explicitly rather than switching with an incomplete snapshot
+        // or silently skipping restoration.
+        let empty_current = switch_source_with(
+            Some("com.apple.inputmethod.SCIM.ITABC".into()),
+            || Some(("prev", String::new())),
+            || true,
+            || panic!("must not select when current source id is unreadable"),
+        );
+        assert!(matches!(empty_current, Err(Err(_))));
+        let missing_wanted = switch_source_with(
+            None,
+            || Some(("prev", "com.apple.keylayout.ABC".to_string())),
+            || true,
+            || panic!("must not select when wanted source id is unreadable"),
+        );
+        assert!(matches!(missing_wanted, Err(Err(_))));
+        assert!(
+            restore_source_with(
+                "com.apple.inputmethod.SCIM.ITABC",
+                || Some(String::new()),
+                || 0,
+            )
+            .is_err(),
+            "restore_source_with must report unreadable/empty current source id"
+        );
+        assert!(
+            restore_source_with("com.apple.inputmethod.SCIM.ITABC", || None, || 0).is_err(),
+            "restore_source_with must report null current source"
+        );
 
         assert!(
             restore_source_with(
@@ -3653,6 +3689,24 @@ mod tests {
                 || panic!("must not overwrite user-selected input source"),
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn setup_and_wake_stop_check_enforces_borrow_time_limit() {
+        let mut desk = Script {
+            watching: true,
+            ..Script::default()
+        };
+        let watch = desk.watch(Mode::Ask);
+        assert_eq!(check_setup_stop(&mut desk, watch), None);
+        desk.clock = BORROW_DEADLINE;
+        assert_eq!(check_setup_stop(&mut desk, watch), None);
+        desk.clock = BORROW_DEADLINE + Duration::from_millis(1);
+        assert_eq!(
+            check_setup_stop(&mut desk, watch),
+            Some(BorrowStop::TimeLimit),
+            "delayed setup/wake past borrow deadline must stop"
         );
     }
 }
