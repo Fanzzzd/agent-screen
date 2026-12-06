@@ -1548,8 +1548,10 @@ impl Viewer {
         };
         let pid_primary = phone.info.id.clone();
         let pid_disconnect = phone.info.id.clone();
+        let pid_remove = phone.info.id.clone();
         let shell_primary = self.shell.clone();
         let shell_disconnect = self.shell.clone();
+        let shell_remove = self.shell.clone();
         let shell_close = self.shell.clone();
 
         // A compact title bar: the name and status on the left, controls on
@@ -1644,7 +1646,7 @@ impl Viewer {
             header_row = header_row.child(
                 icon_button(
                     "phone-disconnect",
-                    "icons/close.svg",
+                    "icons/stop.svg",
                     t("Disconnect Agent", "断开 agent 控制"),
                     theme,
                     move |cx| {
@@ -1657,6 +1659,21 @@ impl Viewer {
                 .child(measure("phone-disconnect")),
             );
         }
+        header_row = header_row.child(
+            icon_button(
+                "phone-remove",
+                "icons/close.svg",
+                t("Remove Device", "移除设备"),
+                theme,
+                move |cx| {
+                    let pid = pid_remove.clone();
+                    tell(&shell_remove, cx, move |shell, cx| {
+                        shell.remove_phone(pid, cx);
+                    });
+                },
+            )
+            .child(measure("phone-remove")),
+        );
         header_row = header_row.child(
             icon_button(
                 "phone-collapse",

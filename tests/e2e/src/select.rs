@@ -104,6 +104,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
         &[Takeover, WindowAccess, InputQueue],
     ),
     ("apps/macos/src/ui/displays.rs", &[Settings]),
+    ("apps/macos/src/ui/device_card.rs", &[Peek, Phones]),
     ("apps/macos/src/ui/input_bar.rs", &[InputQueue]),
     ("apps/macos/src/ui/peek.rs", &[Peek]),
     ("apps/macos/src/phone/**", &[Phones]),

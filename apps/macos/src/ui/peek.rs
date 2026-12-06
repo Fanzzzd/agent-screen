@@ -30,8 +30,12 @@ pub fn thumb_height(tile: f32) -> f32 {
 pub const LABEL_HEIGHT: f32 = 38.;
 pub const PADDING: f32 = 10.;
 pub const SPACING: f32 = 10.;
-/// With displays around, adding one is a narrow "+" at the end.
+/// With displays or phones around, New Display and Add Device stack in a
+/// narrow column at the end.
 pub const NARROW: f32 = 44.;
+/// With no displays or phones yet, New Display and Add Device sit side by side.
+pub const EMPTY_ADD_TILE: f32 = 156.;
+pub const WIDE_ADD: f32 = EMPTY_ADD_TILE * 2. + SPACING;
 /// The narrowest a phone's tile gets: room for its name and status.
 pub const MIN_PHONE: f32 = 104.;
 /// Peek's row: display tiles, phone tiles as wide as their picture, the "+".
@@ -42,7 +46,7 @@ pub const ROW: agent_screen_model::peek::Row = agent_screen_model::peek::Row {
     min_phone: MIN_PHONE,
     padding: PADDING,
     spacing: SPACING,
-    wide_add: TILE_WIDTH,
+    wide_add: WIDE_ADD,
     narrow_add: NARROW,
 };
 pub const RADIUS: f32 = 18.;
@@ -201,7 +205,7 @@ impl Peek {
             .map(|p| p.info.id.clone())
             .collect();
         let displays_and_phones = ids.len() + phone_ids.len();
-        let count = displays_and_phones + 1;
+        let count = displays_and_phones + 2;
         // A display may have gone since the arrows moved.
         let current = self
             .focused
@@ -222,8 +226,10 @@ impl Peek {
                 tell(&shell, cx, move |shell, cx| shell.select(id, cx));
             } else if let Some(pid) = phone_ids.get(index.saturating_sub(ids.len())).cloned() {
                 tell(&shell, cx, move |shell, cx| shell.select_phone(pid, cx));
-            } else {
+            } else if index == displays_and_phones {
                 tell(&shell, cx, |shell, cx| shell.create_display(cx));
+            } else {
+                tell(&shell, cx, |shell, cx| shell.open_device_card(cx));
             }
         };
         let displays = displays_and_phones;
@@ -466,7 +472,8 @@ impl Render for Peek {
         }
         let narrow = !ids.is_empty() || !phones.is_empty() || self.pending > 0;
         let shell = self.shell.clone();
-        let add_focused = self.focused == Some(ids.len() + phones.len());
+        let add_display_focused = self.focused == Some(ids.len() + phones.len());
+        let add_device_focused = self.focused == Some(ids.len() + phones.len() + 1);
         let [top, left, bottom, right] = MARGIN.map(|m| m as f32);
         let card = div()
             .id("card")
@@ -491,10 +498,11 @@ impl Render for Peek {
                     .relative()
                     .flex()
                     .flex_col()
-                    .child(add_tile(
+                    .child(add_tiles(
                         narrow,
                         self.tile,
-                        add_focused,
+                        add_display_focused,
+                        add_device_focused,
                         &theme,
                         &self.shell,
                     ))
@@ -919,6 +927,8 @@ fn phone_tile(
     };
     let select = shell.clone();
     let select_id = phone_id.clone();
+    let remove = shell.clone();
+    let remove_id = phone_id.clone();
     div()
         .id(gpui::ElementId::Name(format!("phone-{phone_id}").into()))
         .group(group.clone())
@@ -963,6 +973,53 @@ fn phone_tile(
                                         s.border(px(1.5)).border_color(theme.label.opacity(0.55))
                                     })
                                 }),
+                        )
+                        .child(
+                            div()
+                                .id(gpui::ElementId::Name(
+                                    format!("remove-phone-{phone_id}").into(),
+                                ))
+                                .role(Role::Button)
+                                .aria_label(t("Remove Device", "移除设备"))
+                                .tooltip(|_, cx| {
+                                    super::shell::hint(t("Remove Device", "移除设备"), cx)
+                                })
+                                .tooltip_show_delay(super::shell::HINT_DELAY)
+                                // A 17 pt disc in a 22 pt hit area, matching display tiles.
+                                .absolute()
+                                .top(px(4.))
+                                .right(px(4.))
+                                .size(px(22.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(0.)
+                                .group_hover(group.clone(), |s| s.opacity(1.))
+                                .group(format!("remove-phone-{phone_id}"))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let pid = remove_id.clone();
+                                    tell(&remove, cx, move |shell, cx| shell.remove_phone(pid, cx));
+                                })
+                                .child(
+                                    div()
+                                        .size(px(17.))
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(gpui::black().opacity(0.55))
+                                        .group_hover(format!("remove-phone-{phone_id}"), |s| {
+                                            s.bg(gpui::black().opacity(0.75))
+                                        })
+                                        .child(
+                                            svg()
+                                                .path("icons/close.svg")
+                                                .size(px(9.))
+                                                .text_color(gpui::white()),
+                                        ),
+                                ),
                         ),
                 ),
         )
@@ -1266,79 +1323,196 @@ fn reminder(
         )
 }
 
-fn add_tile(
+fn add_tiles(
     narrow: bool,
     tile: f32,
-    focused: bool,
+    display_focused: bool,
+    device_focused: bool,
     theme: &Theme,
     shell: &WeakEntity<Shell>,
 ) -> impl IntoElement {
-    let shell = shell.clone();
-    let width = if narrow { NARROW } else { tile };
-    div()
-        .id("add")
-        .group("add")
-        .role(Role::Button)
-        .aria_label(t("New Display", "新建显示器"))
-        .when(narrow, |d| {
-            d.tooltip(|_, cx| super::shell::hint(t("New Display", "新建显示器"), cx))
-                .tooltip_show_delay(super::shell::HINT_DELAY)
-        })
-        .w(px(width))
-        .flex()
-        .flex_col()
-        .active(|s| s.opacity(0.7))
-        .on_click(move |_, _, cx| tell(&shell, cx, |shell, cx| shell.create_display(cx)))
-        .child(
-            div()
-                .w_full()
-                .h(px(thumb_height(tile)))
-                .rounded(px(9.))
-                .bg(theme.label.opacity(0.06))
-                .border(px(if focused { 2. } else { 0. }))
-                .border_color(theme.accent.opacity(0.6))
-                .group_hover("add", |s| {
-                    s.border(px(1.5)).border_color(theme.label.opacity(0.55))
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_col()
-                .gap(px(8.))
-                .child(
-                    svg()
-                        .path("icons/plus.svg")
-                        .size(px(20.))
-                        .text_color(theme.secondary),
-                )
-                // With no displays yet: agents make their own, and the menu
-                // is a right-click away.
-                .when(!narrow, |d| {
-                    d.child(
+    let display_shell = shell.clone();
+    let device_shell = shell.clone();
+    let thumb = thumb_height(tile);
+    if narrow {
+        let narrow_btn =
+            |id: &'static str,
+             group: &'static str,
+             label: &'static str,
+             icon: &'static str,
+             focused: bool,
+             on_press: Box<dyn Fn(&mut gpui::App) + 'static>| {
+                div()
+                    .id(id)
+                    .group(group)
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .tooltip(move |_, cx| super::shell::hint(label, cx))
+                    .tooltip_show_delay(super::shell::HINT_DELAY)
+                    .w_full()
+                    .flex_1()
+                    .rounded(px(9.))
+                    .bg(theme.label.opacity(0.06))
+                    .border(px(if focused { 2. } else { 0. }))
+                    .border_color(theme.accent.opacity(0.6))
+                    .group_hover(group, |s| {
+                        s.border(px(1.5)).border_color(theme.label.opacity(0.55))
+                    })
+                    .active(|s| s.opacity(0.7))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(2.))
+                    .on_click(move |_, _, cx| on_press(cx))
+                    .child(
+                        svg()
+                            .path("icons/plus.svg")
+                            .size(px(10.))
+                            .text_color(theme.secondary)
+                            .group_hover(group, |s| s.text_color(theme.label)),
+                    )
+                    .child(
+                        svg()
+                            .path(icon)
+                            .size(px(13.))
+                            .text_color(theme.secondary)
+                            .group_hover(group, |s| s.text_color(theme.label)),
+                    )
+            };
+        return div()
+            .w(px(NARROW))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .w_full()
+                    .h(px(thumb))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(narrow_btn(
+                        "add",
+                        "add",
+                        t("New Display", "新建显示器"),
+                        "icons/display.svg",
+                        display_focused,
+                        Box::new(move |cx| {
+                            tell(&display_shell, cx, |shell, cx| shell.create_display(cx))
+                        }),
+                    ))
+                    .child(narrow_btn(
+                        "add-device",
+                        "add-device",
+                        t("Add Device", "添加设备"),
+                        "icons/phone.svg",
+                        device_focused,
+                        Box::new(move |cx| {
+                            tell(&device_shell, cx, |shell, cx| shell.open_device_card(cx))
+                        }),
+                    )),
+            )
+            .child(div().h(px(LABEL_HEIGHT)));
+    }
+    let wide_card = |id: &'static str,
+                     group: &'static str,
+                     label: &'static str,
+                     hint: &'static str,
+                     icon: &'static str,
+                     focused: bool,
+                     on_press: Box<dyn Fn(&mut gpui::App) + 'static>| {
+        div()
+            .id(id)
+            .group(group)
+            .role(Role::Button)
+            .aria_label(label)
+            .w(px(EMPTY_ADD_TILE))
+            .flex()
+            .flex_col()
+            .active(|s| s.opacity(0.7))
+            .on_click(move |_, _, cx| on_press(cx))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(thumb))
+                    .rounded(px(9.))
+                    .bg(theme.label.opacity(0.06))
+                    .border(px(if focused { 2. } else { 0. }))
+                    .border_color(theme.accent.opacity(0.6))
+                    .group_hover(group, |s| {
+                        s.border(px(1.5)).border_color(theme.label.opacity(0.55))
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                svg()
+                                    .path("icons/plus.svg")
+                                    .size(px(14.))
+                                    .text_color(theme.secondary)
+                                    .group_hover(group, |s| s.text_color(theme.label)),
+                            )
+                            .child(
+                                svg()
+                                    .path(icon)
+                                    .size(px(18.))
+                                    .text_color(theme.secondary)
+                                    .group_hover(group, |s| s.text_color(theme.label)),
+                            ),
+                    )
+                    .child(
                         div()
                             .px(px(10.))
                             .text_center()
                             .text_size(px(10.5))
                             .text_color(theme.secondary)
-                            .child(t(
-                                "Agents create their own displays. Right-click the icon for the menu.",
-                                "Agent 会自己创建显示器。右键点图标打开菜单。",
-                            )),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .h(px(LABEL_HEIGHT))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(11.))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme.secondary)
-                .group_hover("add", |s| s.text_color(theme.label))
-                .when(!narrow, |d| d.child(t("New Display", "新建显示器"))),
-        )
+                            .child(hint),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(LABEL_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.secondary)
+                    .group_hover(group, |s| s.text_color(theme.label))
+                    .child(label),
+            )
+    };
+    div()
+        .w(px(WIDE_ADD))
+        .flex()
+        .gap(px(SPACING))
+        .child(wide_card(
+            "add",
+            "add",
+            t("New Display", "新建显示器"),
+            t("Agents create their own too.", "Agent 也会自己创建显示器。"),
+            "icons/display.svg",
+            display_focused,
+            Box::new(move |cx| tell(&display_shell, cx, |shell, cx| shell.create_display(cx))),
+        ))
+        .child(wide_card(
+            "add-device",
+            "add-device",
+            t("Add Device", "添加设备"),
+            t(
+                "iPhone, Android, or Simulator.",
+                "iPhone、Android 或模拟器。",
+            ),
+            "icons/phone.svg",
+            device_focused,
+            Box::new(move |cx| tell(&device_shell, cx, |shell, cx| shell.open_device_card(cx))),
+        ))
 }
 
 /// The Autonomy Mode under "+": nothing in Ask, a neutral Auto, a red
@@ -1422,6 +1596,13 @@ pub fn waiting(id: DisplayId, size: f32) -> gpui::Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_peek_gives_room_for_both_add_tiles() {
+        let (width, _, tile) = Peek::size(0, &[], 1424.0);
+        assert_eq!(tile, TILE_WIDTH);
+        assert_eq!(width, (PADDING * 2. + WIDE_ADD) as f64);
+    }
 
     #[test]
     fn a_few_displays_get_full_size_tiles() {

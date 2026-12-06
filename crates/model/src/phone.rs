@@ -485,12 +485,15 @@ pub enum PhoneCard {
 }
 
 /// Pure state registry for discovered phones, claims, Takeover, Kept phones,
-/// and pending access requests.
+/// dismissed phones, and pending access requests.
 #[derive(Default, Debug)]
 pub struct Phones {
     pub devices: BTreeMap<PhoneId, PhoneSession>,
     /// Phones the user declined or explicitly disconnected from an agent.
     pub kept: BTreeSet<PhoneId>,
+    /// Phones the user removed from Peek/Agent Screen until explicitly added
+    /// back through Add Device.
+    pub dismissed: BTreeSet<PhoneId>,
     pub requests: VecDeque<PhoneAccessRequest>,
     next_request_id: u64,
     next_attachment_id: u64,
@@ -566,9 +569,67 @@ impl Phones {
         self.devices.get_mut(id)
     }
 
-    /// Ordered for Peek and listings: live agent-owned phones first, then
-    /// available idle phones, then unavailable ones, sorted by name/id.
-    pub fn ordered(&self) -> Vec<&PhoneSession> {
+    /// Load persisted dismissed phone IDs (e.g. from `dismissed-phones-<instance>.json`).
+    pub fn load_dismissed(&mut self, ids: impl IntoIterator<Item = PhoneId>) {
+        self.dismissed = ids.into_iter().filter(|id| !id.is_empty()).collect();
+    }
+
+    /// Serialize dismissed phone IDs as a JSON array for persistence.
+    pub fn dismissed_to_json(&self) -> serde_json::Value {
+        serde_json::json!(self.dismissed.iter().collect::<Vec<_>>())
+    }
+
+    /// Parse persisted dismissed phone IDs from JSON, ignoring malformed input.
+    pub fn dismissed_from_json(text: &str) -> BTreeSet<PhoneId> {
+        serde_json::from_str::<Vec<String>>(text)
+            .map(|list| list.into_iter().filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn is_dismissed(&self, id: &str) -> bool {
+        self.dismissed.contains(id)
+    }
+
+    /// Remove `id` (and its mirrored/USB twin for the same physical phone, if
+    /// present) from Peek and agent discovery until the user adds it back.
+    /// Detaches any live agent session and drops pending access requests for
+    /// affected entries. Returns every affected `PhoneId`.
+    pub fn dismiss(&mut self, id: &str) -> Vec<PhoneId> {
+        let mut affected = vec![id.to_string()];
+        if let Some(twin) = self.same_phone(id).cloned()
+            && !affected.contains(&twin)
+        {
+            affected.push(twin);
+        }
+        for pid in &affected {
+            self.dismissed.insert(pid.clone());
+            self.detach(pid, true);
+            self.requests.retain(|r| r.phone_id != *pid);
+        }
+        affected
+    }
+
+    /// Restore a previously removed phone (and its mirrored/USB twin, if
+    /// present) so it shows in Peek and is available to agents again.
+    pub fn restore(&mut self, id: &str) -> bool {
+        let twin = self.same_phone(id).cloned();
+        let mut restored = self.dismissed.remove(id);
+        if let Some(twin) = twin {
+            restored |= self.dismissed.remove(&twin);
+        }
+        restored
+    }
+
+    /// Restore every removed phone ID. Returns the number restored.
+    pub fn restore_all(&mut self) -> usize {
+        let count = self.dismissed.len();
+        self.dismissed.clear();
+        count
+    }
+
+    /// All discovered phones sorted by live/available/name/id, including
+    /// dismissed ones.
+    fn ordered_all(&self) -> Vec<&PhoneSession> {
         let mut list: Vec<&PhoneSession> = self.devices.values().collect();
         list.sort_by(|a, b| {
             let rank = |p: &PhoneSession| -> u8 {
@@ -588,6 +649,16 @@ impl Phones {
         list
     }
 
+    /// Ordered active (non-dismissed) phones for Peek and agent listings: live
+    /// agent-owned phones first, then available idle phones, then unavailable
+    /// ones, sorted by name/id.
+    pub fn ordered(&self) -> Vec<&PhoneSession> {
+        self.ordered_all()
+            .into_iter()
+            .filter(|p| !self.dismissed.contains(&p.info.id))
+            .collect()
+    }
+
     /// The phones the user sees, one per physical phone (#378): as
     /// [`Phones::ordered`], without the entry [`hidden_duplicates`] hides
     /// when iPhone Mirroring shows an iPhone that is also on USB.
@@ -600,10 +671,35 @@ impl Phones {
             .collect()
     }
 
+    /// Currently discovered phones the user previously removed, deduplicated
+    /// to one entry per physical phone, so Add Device can re-add them with one
+    /// click.
+    pub fn dismissed_shown(&self) -> Vec<&PhoneSession> {
+        let dismissed: Vec<&PhoneSession> = self
+            .ordered_all()
+            .into_iter()
+            .filter(|p| self.dismissed.contains(&p.info.id))
+            .collect();
+        let hidden = hidden_duplicates(&dismissed);
+        dismissed
+            .into_iter()
+            .filter(|p| !hidden.contains(&p.info.id))
+            .collect()
+    }
+
+    /// Number of dismissed phone IDs that are not currently connected (offline),
+    /// so Add Device can offer a way to clear stale removals.
+    pub fn dismissed_offline_count(&self) -> usize {
+        self.dismissed
+            .iter()
+            .filter(|id| !self.devices.contains_key(*id))
+            .count()
+    }
+
     /// The other entry for the same physical phone as `phone_id`, when
     /// [`mirrored_usb`] pairs them.
     pub fn same_phone(&self, phone_id: &str) -> Option<&PhoneId> {
-        let ordered = self.ordered();
+        let ordered = self.ordered_all();
         let (mirroring, usb) = mirrored_usb(&ordered)?;
         if mirroring.info.id == phone_id {
             Some(&usb.info.id)
@@ -2499,5 +2595,108 @@ mod tests {
         assert_eq!(phones.get(&id).unwrap().attachment_id, 0);
         let second = phones.attach(&id, owner_t, None).unwrap();
         assert!(second > first);
+    }
+
+    #[test]
+    fn dismiss_hides_phone_across_sync_detaches_agent_and_restores_cleanly() {
+        let mut phones = Phones::default();
+        let p1 = android_phone("p1", true);
+        let p2 = android_phone("p2", true);
+        let id1 = p1.id.clone();
+        let id2 = p2.id.clone();
+        phones.sync(vec![p1.clone(), p2.clone()]);
+        let owner = Owner {
+            session_key: "s1".into(),
+            client: "Codex".into(),
+            title: "T".into(),
+            connection: 1,
+        };
+        phones.attach(&id1, owner.clone(), None).unwrap();
+        phones.enqueue_request(
+            id1.clone(),
+            p1.name.clone(),
+            p1.platform,
+            true,
+            owner,
+            None,
+            false,
+            None,
+        );
+
+        let affected = phones.dismiss(&id1);
+        assert_eq!(affected, vec![id1.clone()]);
+        assert!(phones.is_dismissed(&id1));
+        assert!(phones.get(&id1).unwrap().owner.is_none());
+        assert!(phones.requests.is_empty());
+        assert_eq!(phones.shown().len(), 1);
+        assert_eq!(phones.shown()[0].info.id, id2);
+        assert_eq!(phones.ordered().len(), 1);
+        assert_eq!(phones.dismissed_shown().len(), 1);
+        assert_eq!(phones.dismissed_shown()[0].info.id, id1);
+
+        // Discovery sync does not re-show a dismissed phone.
+        phones.sync(vec![p1.clone(), p2.clone()]);
+        assert_eq!(phones.shown().len(), 1);
+        assert_eq!(phones.dismissed_shown().len(), 1);
+
+        // Unplugging keeps the dismissal persisted and counts as offline.
+        phones.sync(vec![p2.clone()]);
+        assert_eq!(phones.dismissed_shown().len(), 0);
+        assert_eq!(phones.dismissed_offline_count(), 1);
+
+        // JSON round-trip preserves dismissed IDs.
+        let json = phones.dismissed_to_json().to_string();
+        let loaded = Phones::dismissed_from_json(&json);
+        assert_eq!(loaded, phones.dismissed);
+
+        // Replugging and restoring brings it back immediately.
+        phones.sync(vec![p1, p2]);
+        assert!(phones.restore(&id1));
+        assert!(!phones.is_dismissed(&id1));
+        assert_eq!(phones.shown().len(), 2);
+        assert_eq!(phones.dismissed_shown().len(), 0);
+    }
+
+    #[test]
+    fn dismiss_and_restore_cover_mirrored_and_usb_pair_together() {
+        let mut phones = Phones::default();
+        let usb = PhoneInfo {
+            id: "ios-usb:udid-1".into(),
+            platform: PhonePlatform::IosUsb,
+            name: "My iPhone".into(),
+            serial: "udid-1".into(),
+            os_version: Some("18.0".into()),
+            screen_size: (1179, 2556),
+            available: true,
+            status_note: None,
+            is_physical: true,
+        };
+        let mirroring = PhoneInfo {
+            id: "ios-mirroring:1".into(),
+            platform: PhonePlatform::IphoneMirroring,
+            name: "My iPhone".into(),
+            serial: "1".into(),
+            os_version: Some("18.0".into()),
+            screen_size: (1179, 2556),
+            available: true,
+            status_note: None,
+            is_physical: true,
+        };
+        phones.sync(vec![usb.clone(), mirroring.clone()]);
+        assert_eq!(phones.shown().len(), 1);
+
+        let affected = phones.dismiss(&usb.id);
+        assert_eq!(affected.len(), 2);
+        assert!(phones.is_dismissed(&usb.id));
+        assert!(phones.is_dismissed(&mirroring.id));
+        // Neither entry leaks back into Peek after dismissing one of the pair.
+        assert!(phones.shown().is_empty());
+        assert_eq!(phones.dismissed_shown().len(), 1);
+
+        // Restoring either restores the pair together.
+        assert!(phones.restore(&mirroring.id));
+        assert!(!phones.is_dismissed(&usb.id));
+        assert!(!phones.is_dismissed(&mirroring.id));
+        assert_eq!(phones.shown().len(), 1);
     }
 }
