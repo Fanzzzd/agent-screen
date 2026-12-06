@@ -3588,13 +3588,13 @@ async fn element_action(
     // to that window, as it would after a click there.
     if matches!(action.as_str(), "focus" | "set_value" | "press") && !forwarder.agent_stopped() {
         forwarder.focus(window.target).await;
-        if forwarder.agent_stopped() {
-            return Err(ControlError::takeover(format!(
-                "the user took over display {id} during {action}, and nothing more was sent; the action may already have taken effect. Call wait_for_control to wait until they hand it back."
-            )));
-        }
     }
     drop(menu_turn);
+    if forwarder.agent_stopped() {
+        return Err(ControlError::takeover(format!(
+            "the user took over display {id} during {action}, and nothing more was sent; the action may already have taken effect. Call wait_for_control to wait until they hand it back."
+        )));
+    }
     if let Some(note) = menu_note.map(String::from).or(action_note) {
         return Ok(Arm::Early(reply(json!({ "note": note }))));
     }
@@ -7157,11 +7157,13 @@ async fn act(
                         return Err(stopped_after());
                     }
                 }
-                Some(ax::Action::Unsure(_)) => {
+                Some(ax::Action::Unsure(err)) => {
                     if forwarder.agent_stopped() {
                         return Err(stopped_after());
                     }
-                    return Err(ControlError::failed("the element cannot take focus"));
+                    return Err(ControlError::failed(format!(
+                        "the focus write may have taken effect, but macOS could not confirm it ({err:?}); take a screenshot before retrying"
+                    )));
                 }
             }
         }
@@ -10898,7 +10900,9 @@ async fn through_input_method(
         drop(borrow);
         give_back(core, cx);
         sync_glow(cx);
-        forwarder.keys_done().await;
+        if !forwarder.agent_stopped() {
+            forwarder.keys_done().await;
+        }
         return Err(ControlError::failed(
             "Agent Screen couldn't show the red glow on the user's screens, which must show while their keyboard is borrowed, so nothing was typed",
         ));
@@ -10909,7 +10913,6 @@ async fn through_input_method(
         drop(turn);
         give_back(core, cx);
         sync_glow(cx);
-        forwarder.keys_done().await;
         return Err(stopped_input(id, "the keys", false));
     }
     let waker = forwarder.clone();
@@ -10944,7 +10947,15 @@ async fn through_input_method(
         forwarder.keys_done().await;
     }
     match typed {
-        Ok(crate::mac::ime::Typed::All) => Ok(Params::new()),
+        Ok(crate::mac::ime::Typed::All) => {
+            if forwarder.agent_stopped() {
+                Err(ControlError::takeover(format!(
+                    "the user took over display {id} as the {total} keys finished, so the input method stopped and their app is in front again. Call wait_for_control, then take a screenshot before continuing."
+                )))
+            } else {
+                Ok(Params::new())
+            }
+        }
         Ok(crate::mac::ime::Typed::Cancelled(0)) => Err(stopped_input(id, "the keys", false)),
         Ok(crate::mac::ime::Typed::Cancelled(sent)) => Err(ControlError::takeover(format!(
             "the user took over display {id} after {sent} of {total} keys, so the input method stopped and their app is in front again. Call wait_for_control, then take a screenshot before you type the rest."

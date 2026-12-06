@@ -2767,28 +2767,31 @@ pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
     if stopped() || !settable(&focused, "AXSelectedTextRange") {
         return false;
     }
-    // Acquire App Turn FIRST, verify live focus identity/eligibility, and THEN
-    // read live `AXValue` length immediately before writing `AXSelectedTextRange`
-    // (with one final `AXFocusedUIElement` check when focused) so text appended
-    // during validation is included and a newly focused list keeps native Cmd+A.
+    // Acquire App Turn FIRST, verify live focus identity/eligibility BEFORE
+    // reading `AXValue`, read live `AXValue`, and re-verify live focus AFTER
+    // the blocking `AXValue` read so text appended during validation is
+    // included and focus moving to a list or another field during the read
+    // falls back to native Cmd+A instead of writing the old field's selection.
     set_computed_attribute_if(&focused, "AXSelectedTextRange", || {
-        if stopped() {
-            return None;
-        }
-        let (now_focused, now_state) = select_all_focus_state(target);
-        if stopped() {
-            return None;
-        }
-        let focus_ok = match select_all_target(now_state) {
-            SelectAllTarget::Focused => now_focused.as_ref().is_some_and(|el| **el == *focused),
-            SelectAllTarget::FirstText => from_first_text,
-            SelectAllTarget::Key => false,
+        let focus_matches = || {
+            if stopped() {
+                return false;
+            }
+            let (now_focused, now_state) = select_all_focus_state(target);
+            if stopped() {
+                return false;
+            }
+            match select_all_target(now_state) {
+                SelectAllTarget::Focused => now_focused.as_ref().is_some_and(|el| **el == *focused),
+                SelectAllTarget::FirstText => from_first_text,
+                SelectAllTarget::Key => false,
+            }
         };
-        if !focus_ok {
+        if !focus_matches() {
             return None;
         }
         let live_text = string_attribute(&focused, "AXValue")?;
-        if stopped() {
+        if !focus_matches() {
             return None;
         }
         let range =
