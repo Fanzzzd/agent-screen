@@ -7088,19 +7088,28 @@ async fn act(
                 if stopped.agent_stopped() {
                     return InsertAttempt::StoppedBeforeWrite;
                 }
-                if !ax::set_attribute(
+                // Use `set_attribute_if` so Takeover beginning during the App
+                // Turn wait aborts before touching Accessibility.
+                match ax::set_attribute_if(
                     e,
                     "AXSelectedText",
                     &objc2_core_foundation::CFString::from_str(&value),
+                    || !stopped.agent_stopped(),
                 ) {
-                    return InsertAttempt::Refused;
+                    None if stopped.agent_stopped() => return InsertAttempt::StoppedBeforeWrite,
+                    None => return InsertAttempt::Refused,
+                    Some(false) if stopped.agent_stopped() => {
+                        return InsertAttempt::Polled(super::values::InsertOutcome::Stopped);
+                    }
+                    Some(false) => return InsertAttempt::Refused,
+                    Some(true) => {}
                 }
                 let started = Instant::now();
                 InsertAttempt::Polled(super::values::inserted(
                     before.as_deref(),
                     &value,
                     secure,
-                    || ax::string_attribute(e, "AXValue"),
+                    |budget| ax::string_attribute_with_timeout(e, "AXValue", budget),
                     std::thread::sleep,
                     || started.elapsed(),
                     || stopped.agent_stopped(),
@@ -7360,7 +7369,7 @@ impl super::values::ValueAccess for AxValues<'_> {
     }
 
     async fn set(&mut self, value: &str) -> super::values::Set {
-        use super::values::{Set, unless_stopped};
+        use super::values::Set;
         let item = ax::Sendable(self.element.clone());
         let value = value.to_owned();
         let forwarder = self.forwarder.clone();
@@ -7372,16 +7381,16 @@ impl super::values::ValueAccess for AxValues<'_> {
             if !ax::settable(item.get(), "AXValue") {
                 return Set::NotSettable;
             }
-            match unless_stopped(stopped, || {
-                ax::set_attribute(
-                    item.get(),
-                    "AXValue",
-                    &objc2_core_foundation::CFString::from_str(&value),
-                )
-            }) {
+            match ax::set_attribute_if(
+                item.get(),
+                "AXValue",
+                &objc2_core_foundation::CFString::from_str(&value),
+                || !stopped(),
+            ) {
                 Some(true) => Set::Sent,
                 Some(false) => Set::Refused,
-                None => Set::Stopped,
+                None if stopped() => Set::Stopped,
+                None => Set::Refused,
             }
         })
         .await
@@ -7390,6 +7399,14 @@ impl super::values::ValueAccess for AxValues<'_> {
     async fn read(&mut self) -> Option<String> {
         let item = ax::Sendable(self.element.clone());
         off(self.cx, move || ax::string_attribute(item.get(), "AXValue")).await
+    }
+
+    async fn read_within(&mut self, budget: Duration) -> Option<String> {
+        let item = ax::Sendable(self.element.clone());
+        off(self.cx, move || {
+            ax::string_attribute_with_timeout(item.get(), "AXValue", budget)
+        })
+        .await
     }
 
     async fn confirm(&mut self) -> super::values::Confirm {

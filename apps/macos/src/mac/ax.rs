@@ -85,6 +85,31 @@ pub fn element_attribute(element: &AXUIElement, name: &str) -> Option<Element> {
     attribute(element, name)?.downcast::<AXUIElement>().ok()
 }
 
+/// Read an element attribute, distinguishing genuine absence (`Ok(None)` for
+/// `AXError::NoValue` / `AXError::AttributeUnsupported`) from AX read errors
+/// such as timeouts or `CannotComplete` (`Err(error)`).
+pub fn try_element_attribute(
+    element: &AXUIElement,
+    name: &str,
+) -> Result<Option<Element>, AXError> {
+    let name = CFString::from_str(name);
+    let mut value: *const CFType = std::ptr::null();
+    let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
+    if matches!(error, AXError::NoValue | AXError::AttributeUnsupported)
+        || (error == AXError::Success && value.is_null())
+    {
+        return Ok(None);
+    }
+    if error != AXError::Success {
+        return Err(error);
+    }
+    let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value as *mut CFType)) };
+    value
+        .downcast::<AXUIElement>()
+        .map(Some)
+        .map_err(|_| AXError::Failure)
+}
+
 pub fn elements_attribute(element: &AXUIElement, name: &str) -> Vec<Element> {
     attribute(element, name)
         .map(|v| elements(&v))
@@ -126,6 +151,23 @@ pub fn string_attribute(element: &AXUIElement, name: &str) -> Option<String> {
             .downcast_ref::<CFString>()?
             .to_string(),
     )
+}
+
+/// Read a string attribute with a per-call messaging timeout capped to
+/// `timeout`, always restoring the element's default messaging timeout (`0.0`)
+/// before returning. Clamps to at least 10 ms so `0.0` never silently resets to
+/// the system-wide 1 s timeout.
+pub fn string_attribute_with_timeout(
+    element: &AXUIElement,
+    name: &str,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    let secs = timeout.as_secs_f32().max(0.01);
+    unsafe { element.set_messaging_timeout(secs) };
+    let _reset = ResetOnDrop(|| {
+        unsafe { element.set_messaging_timeout(0.0) };
+    });
+    string_attribute(element, name)
 }
 
 /// Whether the app lets clients change the attribute.
@@ -394,6 +436,53 @@ fn enclosing_window_id_with_timeout(element: &AXUIElement, timeout: f32) -> Opti
         return window_id(&w);
     }
     None
+}
+
+/// Strict enclosing-window walk without `AXWindow` fallback: walks `AXParent`
+/// up to 64 hops, stops immediately if it reaches an `AXSheet` whose window ID
+/// is unreadable (never climbing past a sheet into its host window), and
+/// returns `None` on any AX error or unresolved chain.
+fn strict_enclosing_window_id_walk<T>(
+    start: T,
+    mut read_window_id: impl FnMut(&T) -> Option<u32>,
+    mut read_role: impl FnMut(&T) -> Option<String>,
+    mut read_parent: impl FnMut(&T) -> Result<Option<T>, AXError>,
+) -> Option<u32> {
+    let mut current = start;
+    for _ in 0..=64 {
+        if let Some(id) = read_window_id(&current) {
+            return Some(id);
+        }
+        if read_role(&current).as_deref() == Some("AXSheet") {
+            return None;
+        }
+        match read_parent(&current) {
+            Ok(Some(parent)) => current = parent,
+            Ok(None) | Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn strict_enclosing_window_id(element: &Element) -> Option<u32> {
+    const TIMEOUT: f32 = 0.1;
+    unsafe { element.set_messaging_timeout(TIMEOUT) };
+    let _reset = ResetOnDrop(|| {
+        unsafe { element.set_messaging_timeout(0.0) };
+    });
+    let mut is_root = true;
+    strict_enclosing_window_id_walk(
+        element.clone(),
+        |el| {
+            if !is_root {
+                unsafe { el.set_messaging_timeout(TIMEOUT) };
+            }
+            is_root = false;
+            window_id(el)
+        },
+        |el| string_attribute(el, "AXRole"),
+        |el| try_element_attribute(el, "AXParent"),
+    )
 }
 
 /// The window an app sends keys to: its focused window. Asked before input,
@@ -2346,14 +2435,22 @@ fn select_all_target(state: FocusedState) -> SelectAllTarget {
 }
 
 fn classify_select_all_focus(
-    has_focused_element: bool,
+    focused_lookup: Result<bool, ()>,
     owner_window_id: Option<u32>,
     target_window_id: u32,
     app_is_frontmost: bool,
     has_text: bool,
 ) -> FocusedState {
-    if !has_focused_element {
-        return FocusedState::None;
+    match focused_lookup {
+        Err(()) => return FocusedState::OwnerUnknown,
+        Ok(false) => {
+            return if app_is_frontmost {
+                FocusedState::OtherFrontWindow
+            } else {
+                FocusedState::None
+            };
+        }
+        Ok(true) => {}
     }
     match owner_window_id {
         Some(id) if id == target_window_id => FocusedState::InTarget { has_text },
@@ -2368,20 +2465,34 @@ fn classify_select_all_focus(
 /// background doesn't have, so neither its menu item nor a posted cmd+a
 /// selects anything there.
 pub fn select_all(target: WindowTarget) -> bool {
-    // Check `enclosing_window_id` first so elements inside a modal sheet
-    // match the sheet's own window ID instead of the host window's `AXWindow`.
-    let focused_el = element_attribute(&application(target.pid), "AXFocusedUIElement");
-    let state = match &focused_el {
-        None => FocusedState::None,
-        Some(el) => {
-            let owner = enclosing_window_id(el)
-                .or_else(|| element_attribute(el, "AXWindow").and_then(|w| window_id(&w)));
-            let is_front = super::input::front() == Some(target.pid);
-            let has_text =
-                owner == Some(target.window_id) && string_attribute(el, "AXValue").is_some();
-            classify_select_all_focus(true, owner, target.window_id, is_front, has_text)
-        }
-    };
+    let is_front = super::input::front() == Some(target.pid);
+    // Distinguish genuine absence of a focused element from AX read failure,
+    // and resolve window ownership strictly via `AXParent` (no `AXWindow`
+    // fallback, which would misattribute a sheet's element to its host).
+    let (focused_el, state) =
+        match try_element_attribute(&application(target.pid), "AXFocusedUIElement") {
+            Err(_) => (
+                None,
+                classify_select_all_focus(Err(()), None, target.window_id, is_front, false),
+            ),
+            Ok(None) => (
+                None,
+                classify_select_all_focus(Ok(false), None, target.window_id, is_front, false),
+            ),
+            Ok(Some(el)) => {
+                let owner = strict_enclosing_window_id(&el);
+                let has_text =
+                    owner == Some(target.window_id) && string_attribute(&el, "AXValue").is_some();
+                let state = classify_select_all_focus(
+                    Ok(true),
+                    owner,
+                    target.window_id,
+                    is_front,
+                    has_text,
+                );
+                (Some(el), state)
+            }
+        };
     let focused = match select_all_target(state) {
         SelectAllTarget::Focused => focused_el,
         // A non-text element has focus, ownership is unreadable, or another
@@ -2966,36 +3077,122 @@ mod focus_tests {
     use std::cell::Cell;
 
     #[test]
-    fn select_all_preserves_focus_on_non_text_unknown_owner_and_front_other_window() {
-        // Text field in target window (or sheet whose enclosing_window_id matches target).
+    fn select_all_preserves_focus_on_non_text_unknown_owner_errors_and_front_other_window() {
+        // Text field in target window (or sheet whose strict parent walk matches target).
         assert_eq!(
-            select_all_target(classify_select_all_focus(true, Some(20), 20, false, true)),
+            select_all_target(classify_select_all_focus(
+                Ok(true),
+                Some(20),
+                20,
+                false,
+                true
+            )),
             SelectAllTarget::Focused
         );
         // Non-text element (list, table, button, canvas) in target window -> Key.
         assert_eq!(
-            select_all_target(classify_select_all_focus(true, Some(20), 20, false, false)),
+            select_all_target(classify_select_all_focus(
+                Ok(true),
+                Some(20),
+                20,
+                false,
+                false
+            )),
+            SelectAllTarget::Key
+        );
+        // Failed AXFocusedUIElement read (timeout / CannotComplete) -> Key (no hijack).
+        assert_eq!(
+            select_all_target(classify_select_all_focus(Err(()), None, 20, false, false)),
             SelectAllTarget::Key
         );
         // Focused element exists, but its owning window is unreadable -> Key (no hijack).
         assert_eq!(
-            select_all_target(classify_select_all_focus(true, None, 20, false, false)),
+            select_all_target(classify_select_all_focus(Ok(true), None, 20, false, false)),
             SelectAllTarget::Key
         );
-        // Another window of a frontmost app holds focus -> Key (no hijack).
+        // Another window or no focused element in a frontmost app -> Key (no hijack).
         assert_eq!(
-            select_all_target(classify_select_all_focus(true, Some(10), 20, true, true)),
+            select_all_target(classify_select_all_focus(
+                Ok(true),
+                Some(10),
+                20,
+                true,
+                true
+            )),
             SelectAllTarget::Key
         );
-        // Background app with no focused element, or focused in another background window -> FirstText.
         assert_eq!(
-            select_all_target(classify_select_all_focus(false, None, 20, false, false)),
+            select_all_target(classify_select_all_focus(Ok(false), None, 20, true, false)),
+            SelectAllTarget::Key
+        );
+        // Background app with confirmed no focused element, or focused in another background window -> FirstText.
+        assert_eq!(
+            select_all_target(classify_select_all_focus(Ok(false), None, 20, false, false)),
             SelectAllTarget::FirstText
         );
         assert_eq!(
-            select_all_target(classify_select_all_focus(true, Some(10), 20, false, true)),
+            select_all_target(classify_select_all_focus(
+                Ok(true),
+                Some(10),
+                20,
+                false,
+                true
+            )),
             SelectAllTarget::FirstText
         );
+    }
+
+    #[test]
+    fn strict_enclosing_window_never_falls_back_past_sheet_or_ax_error() {
+        // Element inside a sheet with its own CGWindowID returns the sheet ID, not host.
+        // Nodes: 0 (text field) -> 1 (AXSheet, id 99) -> 2 (AXWindow host, id 20).
+        let got = strict_enclosing_window_id_walk(
+            0usize,
+            |&n| match n {
+                1 => Some(99),
+                2 => Some(20),
+                _ => None,
+            },
+            |&n| match n {
+                1 => Some("AXSheet".into()),
+                2 => Some("AXWindow".into()),
+                _ => Some("AXTextField".into()),
+            },
+            |&n| Ok((n < 2).then_some(n + 1)),
+        );
+        assert_eq!(got, Some(99));
+
+        // Element inside a sheet whose CGWindowID is unreadable stops at the sheet
+        // and returns None instead of walking up to the host window (20).
+        let got = strict_enclosing_window_id_walk(
+            0usize,
+            |&n| (n == 2).then_some(20),
+            |&n| match n {
+                1 => Some("AXSheet".into()),
+                2 => Some("AXWindow".into()),
+                _ => Some("AXTextField".into()),
+            },
+            |&n| Ok((n < 2).then_some(n + 1)),
+        );
+        assert_eq!(got, None);
+
+        // Parent walk AX error returns None instead of falling back to AXWindow.
+        let got = strict_enclosing_window_id_walk(
+            0usize,
+            |_| None,
+            |_| Some("AXGroup".into()),
+            |_| Err(AXError::CannotComplete),
+        );
+        assert_eq!(got, None);
+
+        // Deep hierarchy (> 16 levels, e.g. 24) still resolves its window.
+        let got = strict_enclosing_window_id_walk(
+            0usize,
+            |&n| (n == 24).then_some(77),
+            |&n| Some(if n == 24 { "AXWindow" } else { "AXGroup" }.into()),
+            |&n| Ok((n < 24).then_some(n + 1)),
+        );
+        assert_eq!(got, Some(77));
     }
 
     fn early(resets: &Cell<u32>, bail: bool) -> Option<u32> {
