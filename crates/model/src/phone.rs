@@ -505,6 +505,10 @@ pub struct Phones {
     /// this app run, preserved across detach/unplug so an ended-display reply
     /// knows whether the calling session owned it in the current run.
     last_owner: BTreeMap<PhoneId, (String, u64)>,
+    /// Whether at least one discovery `sync` has run in this process, so cold
+    /// startup never mistakes an already-restored USB phone for a newly plugged
+    /// twin when both transports appear together on the first scan.
+    has_synced: bool,
 }
 
 impl Phones {
@@ -557,26 +561,27 @@ impl Phones {
             let u_dismissed = self.dismissed.contains(&usb_id);
             match (m_dismissed, u_dismissed) {
                 (true, false) => {
-                    if !prev_present.contains(&usb_id) {
+                    if self.has_synced && !prev_present.contains(&usb_id) {
                         self.dismissed.insert(usb_id.clone());
                         self.detach(&usb_id, true);
                         self.requests.retain(|r| r.phone_id != usb_id);
-                    } else if !prev_available.contains(&mirroring_id) {
+                    } else if !self.has_synced || !prev_available.contains(&mirroring_id) {
                         self.dismissed.remove(&mirroring_id);
                     }
                 }
                 (false, true) => {
-                    if !prev_available.contains(&mirroring_id) {
+                    if self.has_synced && !prev_available.contains(&mirroring_id) {
                         self.dismissed.insert(mirroring_id.clone());
                         self.detach(&mirroring_id, true);
                         self.requests.retain(|r| r.phone_id != mirroring_id);
-                    } else if !prev_present.contains(&usb_id) {
+                    } else if !self.has_synced || !prev_present.contains(&usb_id) {
                         self.dismissed.remove(&usb_id);
                     }
                 }
                 _ => {}
             }
         }
+        self.has_synced = true;
         gone
     }
 
@@ -649,6 +654,11 @@ impl Phones {
         };
         let mut matches = ordered.iter().copied().filter(|p| {
             p.info.platform == PhonePlatform::IosUsb
+                && !p
+                    .info
+                    .os_version
+                    .as_deref()
+                    .is_some_and(|v| v.starts_with("iPadOS"))
                 && p.info.name.trim().eq_ignore_ascii_case(device_name)
         });
         let usb = matches.next()?;
@@ -2949,5 +2959,36 @@ mod tests {
         assert!(!phones.is_dismissed(&usb.id));
         assert!(!phones.is_dismissed(&mirroring_open.id));
         assert_eq!(phones.shown().len(), 1);
+
+        // Restarting Agent Screen after restoring USB while Mirroring was
+        // closed (persisted dismissed contains only Mirroring) must also keep
+        // USB visible when the first scan sees both transports together.
+        let mut restarted = Phones::default();
+        restarted.load_dismissed([mirroring_open.id.clone()]);
+        restarted.sync(vec![mirroring_open.clone(), usb.clone()]);
+        assert!(!restarted.is_dismissed(&usb.id));
+        assert!(!restarted.is_dismissed(&mirroring_open.id));
+        assert_eq!(restarted.shown().len(), 1);
+
+        // A same-named USB iPad (`iPadOS`) must never be paired or hidden with
+        // an iPhone Mirroring dismissal.
+        let mut with_ipad = Phones::default();
+        let ipad = PhoneInfo {
+            id: "ios-usb:ipad-1".into(),
+            platform: PhonePlatform::IosUsb,
+            name: "My iPhone".into(),
+            serial: "ipad-1".into(),
+            os_version: Some("iPadOS 18.0".into()),
+            screen_size: (1668, 2388),
+            available: true,
+            status_note: None,
+            is_physical: true,
+        };
+        with_ipad.sync(vec![mirroring_open.clone()]);
+        with_ipad.dismiss(&mirroring_open.id);
+        with_ipad.sync(vec![mirroring_open, ipad.clone()]);
+        assert!(!with_ipad.is_dismissed(&ipad.id));
+        assert_eq!(with_ipad.shown().len(), 1);
+        assert_eq!(with_ipad.shown()[0].info.id, ipad.id);
     }
 }
