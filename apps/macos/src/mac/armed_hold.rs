@@ -295,59 +295,59 @@ pub fn disarm_if_empty() -> bool {
 /// kept, in order, and let go. `pointer` is where a held press goes out;
 /// `confirmed`, whether the user's window is key again, without which the
 /// key downs are dropped. Blocks only to post.
+/// Margin reserved before `MAX_HOLD_MS` when `finish_id_checked` runs a
+/// per-key AX focus check (`ax::focused_window_id` uses a 100 ms timeout), so
+/// starting an AX check cannot push the draining tap past the 3 s hold limit.
+const CHECKED_DRAIN_AX_MARGIN_MS: u64 = 100;
+
 pub fn finish(pointer: Option<(f64, f64)>, confirmed: bool) {
-    finish_matching(
-        None,
-        pointer,
-        confirmed,
-        || true,
-        |event| {
-            CGEvent::post(CGEventTapLocation::SessionEventTap, Some(event));
-        },
-    );
+    finish_matching(None, pointer, confirmed, None, |event| {
+        CGEvent::post(CGEventTapLocation::SessionEventTap, Some(event));
+    });
 }
 
 /// As `finish`, but only ends hold `id` (a no-op if `id` was already
 /// released by its hard timeout or tap failure).
 pub fn finish_id(id: u64, pointer: Option<(f64, f64)>, confirmed: bool) {
-    finish_matching(
-        Some(id),
-        pointer,
-        confirmed,
-        || true,
-        |event| {
-            CGEvent::post(CGEventTapLocation::SessionEventTap, Some(event));
-        },
-    );
+    finish_matching(Some(id), pointer, confirmed, None, |event| {
+        CGEvent::post(CGEventTapLocation::SessionEventTap, Some(event));
+    });
 }
 
-/// As `finish_id`, re-running `allow_key_down` right before every replayed
-/// `KeyDown` (including events queued while draining), dropping any `KeyDown`
-/// after a replayed `MouseDown` (whose async click routing could change focus
-/// before the key lands), and bounding checked replay to `MAX_HOLD_MS` from
-/// the first held event so per-key AX reads cannot extend the drain past the
-/// 3 s hold limit. Returns whether every key down stayed confirmed.
+/// As `finish_id` for Keyboard Borrow hand-back: re-runs `allow_key_down`
+/// right before every replayed `KeyDown` (including events queued while
+/// draining), drops any `KeyDown` after a replayed `MouseDown` (whose async
+/// click routing could change focus before the key lands), and stops AX checks
+/// with `CHECKED_DRAIN_AX_MARGIN_MS` remaining before `MAX_HOLD_MS` (and
+/// re-checks after `allow_key_down`) so draining never exceeds the 3 s hold
+/// limit. Ordinary Input Grants call `finish` and retain full in-order replay.
 pub fn finish_id_checked(
     id: u64,
     pointer: Option<(f64, f64)>,
     confirmed: bool,
-    allow_key_down: impl FnMut() -> bool,
+    mut allow_key_down: impl FnMut() -> bool,
 ) -> bool {
-    finish_matching(Some(id), pointer, confirmed, allow_key_down, |event| {
-        CGEvent::post(CGEventTapLocation::SessionEventTap, Some(event));
-    })
+    finish_matching(
+        Some(id),
+        pointer,
+        confirmed,
+        Some(&mut allow_key_down),
+        |event| {
+            CGEvent::post(CGEventTapLocation::SessionEventTap, Some(event));
+        },
+    )
 }
 
 #[cfg(test)]
 fn finish_with(pointer: Option<(f64, f64)>, confirmed: bool, post: impl FnMut(&CGEvent)) {
-    finish_matching(None, pointer, confirmed, || true, post);
+    finish_matching(None, pointer, confirmed, None, post);
 }
 
 fn finish_matching(
     only_id: Option<u64>,
     pointer: Option<(f64, f64)>,
     confirmed: bool,
-    allow_key_down: impl FnMut() -> bool,
+    allow_key_down: Option<&mut dyn FnMut() -> bool>,
     post: impl FnMut(&CGEvent),
 ) -> bool {
     finish_matching_with_clock(only_id, pointer, confirmed, allow_key_down, millis, post)
@@ -357,7 +357,7 @@ fn finish_matching_with_clock(
     only_id: Option<u64>,
     pointer: Option<(f64, f64)>,
     confirmed: bool,
-    mut allow_key_down: impl FnMut() -> bool,
+    mut allow_key_down: Option<&mut dyn FnMut() -> bool>,
     mut elapsed_ms: impl FnMut(Instant) -> u64,
     mut post: impl FnMut(&CGEvent),
 ) -> bool {
@@ -403,13 +403,13 @@ fn finish_matching_with_clock(
         .first()
         .unwrap_or(now)
         .saturating_add(agent_screen_model::key_hold::MAX_HOLD_MS);
-    let mut expired = || elapsed_ms(started) >= deadline_ms;
+    let mut remaining_ms = || deadline_ms.saturating_sub(elapsed_ms(started));
     let mut discarded = send_with(
         &held,
         pointer,
         &mut still_confirmed,
         &mut saw_mouse_down,
-        &mut expired,
+        &mut remaining_ms,
         &mut allow_key_down,
         &mut post,
     );
@@ -441,7 +441,7 @@ fn finish_matching_with_clock(
             pointer,
             &mut still_confirmed,
             &mut saw_mouse_down,
-            &mut expired,
+            &mut remaining_ms,
             &mut allow_key_down,
             &mut post,
         );
@@ -466,28 +466,42 @@ fn finish_matching_with_clock(
     still_confirmed
 }
 
-/// Send on `held` in order, tagged so the tap lets it pass; re-verifies
-/// `allow_key_down` before every `KeyDown`, drops any `KeyDown` after a
-/// replayed `MouseDown` (since `CGEvent::post` routes clicks asynchronously
-/// and could focus another window before the key arrives), and drops remaining
-/// key downs without running AX checks once `expired()` hits `MAX_HOLD_MS`.
+/// Send on `held` in order, tagged so the tap lets it pass.
+///
+/// When `allow_key_down` is `Some` (Keyboard Borrow hand-back), re-verifies
+/// focus before every `KeyDown`, drops any `KeyDown` after a replayed
+/// `MouseDown`, skips starting an AX check when fewer than
+/// `CHECKED_DRAIN_AX_MARGIN_MS` remain before `MAX_HOLD_MS`, and re-checks the
+/// deadline after `allow_key_down` so a slow check that crosses `MAX_HOLD_MS`
+/// never posts a key after the 3 s limit. When `allow_key_down` is `None`
+/// (ordinary Auto/YOLO Input Grants), preserves ADR 0025 in-order replay.
 fn send_with(
     held: &[(Kind, Held)],
     pointer: Option<(f64, f64)>,
     still_confirmed: &mut bool,
     saw_mouse_down: &mut bool,
-    expired: &mut impl FnMut() -> bool,
-    allow_key_down: &mut impl FnMut() -> bool,
+    remaining_ms: &mut impl FnMut() -> u64,
+    allow_key_down: &mut Option<&mut dyn FnMut() -> bool>,
     post: &mut impl FnMut(&CGEvent),
 ) -> usize {
     let mut discarded = 0;
     for (kind, Held(event)) in held {
-        if !sent_on_discard(*kind)
-            && (!*still_confirmed || *saw_mouse_down || expired() || !allow_key_down())
-        {
-            *still_confirmed = false;
-            discarded += 1;
-            continue;
+        if !sent_on_discard(*kind) {
+            let ok = if !*still_confirmed {
+                false
+            } else if let Some(check) = allow_key_down.as_deref_mut() {
+                !*saw_mouse_down
+                    && remaining_ms() > CHECKED_DRAIN_AX_MARGIN_MS
+                    && check()
+                    && remaining_ms() > 0
+            } else {
+                true
+            };
+            if !ok {
+                *still_confirmed = false;
+                discarded += 1;
+                continue;
+            }
         }
         if *kind == Kind::MouseDown {
             *saw_mouse_down = true;
@@ -1080,22 +1094,16 @@ mod tests {
         let mut tap_polled_while_draining = false;
         let mut disable_while_draining = Some(999);
         let mut callback_ran = false;
-        finish_matching(
-            Some(id),
-            None,
-            true,
-            || true,
-            |_| {
-                callback_ran = true;
-                // Inside `finish_matching`'s post callback, `STATE` is `State::Draining`
-                // and the tap would still report enabled.
-                active_while_draining = hold_active_with(id, || {
-                    tap_polled_while_draining = true;
-                    true
-                });
-                disable_while_draining = handle_tap_disabled_with(|| false);
-            },
-        );
+        finish_matching(Some(id), None, true, None, |_| {
+            callback_ran = true;
+            // Inside `finish_matching`'s post callback, `STATE` is `State::Draining`
+            // and the tap would still report enabled.
+            active_while_draining = hold_active_with(id, || {
+                tap_polled_while_draining = true;
+                true
+            });
+            disable_while_draining = handle_tap_disabled_with(|| false);
+        });
         assert!(callback_ran);
         assert!(!active_while_draining);
         assert!(!tap_polled_while_draining);
@@ -1117,22 +1125,16 @@ mod tests {
         // instead of overwriting `State::Draining`.
         let mut start_during_drain = Some(999);
         let mut enable_called = false;
-        finish_matching(
-            Some(id1),
-            None,
-            true,
-            || true,
-            |_| {
-                start_during_drain = start_id_with(
-                    Mode::Auto,
-                    || {
-                        enable_called = true;
-                        true
-                    },
-                    || {},
-                );
-            },
-        );
+        finish_matching(Some(id1), None, true, None, |_| {
+            start_during_drain = start_id_with(
+                Mode::Auto,
+                || {
+                    enable_called = true;
+                    true
+                },
+                || {},
+            );
+        });
         assert_eq!(start_during_drain, None);
         assert!(!enable_called);
 
@@ -1148,15 +1150,9 @@ mod tests {
             vec![(Kind::KeyDown, Held(synthetic_event(CGEventType::KeyDown)))],
         );
         let mut replacement_id = 0;
-        finish_matching(
-            Some(id_old),
-            None,
-            true,
-            || true,
-            |_| {
-                replacement_id = arm(Mode::Auto, Armed::new(), Vec::new());
-            },
-        );
+        finish_matching(Some(id_old), None, true, None, |_| {
+            replacement_id = arm(Mode::Auto, Armed::new(), Vec::new());
+        });
         assert!(
             hold_active_with(replacement_id, || true),
             "old drain must never clear a replacement hold"
@@ -1172,7 +1168,7 @@ mod tests {
         assert!(hold_active_with(id1, || true));
 
         // Simulate `limit_later` releasing hold id1 after MAX_HOLD_MS.
-        finish_matching(Some(id1), None, false, || true, |_| {});
+        finish_matching(Some(id1), None, false, None, |_| {});
         assert!(!hold_active_with(id1, || true));
         assert!(!grace_over());
 
@@ -1181,13 +1177,13 @@ mod tests {
         let id2 = arm(Mode::Yolo, Armed::new(), Vec::new());
         assert!(!hold_active_with(id1, || true));
         assert!(hold_active_with(id2, || true));
-        finish_matching(Some(id1), None, false, || true, |_| {});
+        finish_matching(Some(id1), None, false, None, |_| {});
         assert!(hold_active_with(id2, || true));
         reset_test_state();
     }
 
     #[test]
-    fn replayed_click_drops_subsequent_and_draining_key_downs_even_while_focus_still_reads_ok() {
+    fn replayed_click_drops_subsequent_key_downs_only_for_checked_borrow_not_ordinary_grants() {
         let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_test_state();
         let id = arm(
@@ -1203,36 +1199,58 @@ mod tests {
             ],
         );
 
-        // Even though `allow_key_down` STILL returns `true` synchronously
-        // (because `CGEvent::post` routes clicks asynchronously!), any KeyDown
-        // after a replayed MouseDown — in the initial batch or queued while
-        // draining — MUST be dropped, while KeyUp still drains cleanly.
+        // Checked borrow hand-back (`Some(&mut check)`): even though `check`
+        // still returns `true` synchronously, any KeyDown after a replayed
+        // MouseDown — in the initial batch or queued while draining — is dropped.
         let queued_late = std::cell::Cell::new(false);
         let mut posted = Vec::new();
-        let stayed_confirmed = finish_matching(
-            Some(id),
-            None,
-            true,
-            || true,
-            |ev| {
-                let kind = CGEvent::r#type(Some(ev));
-                posted.push(kind);
-                if kind == CGEventType::LeftMouseDown && !queued_late.replace(true) {
-                    let late = synthetic_event(CGEventType::KeyDown);
-                    assert!(handle_seen_with(CGEventType::KeyDown, &late, |_| {}));
-                }
-            },
-        );
+        let mut always_ok = || true;
+        let stayed_confirmed = finish_matching(Some(id), None, true, Some(&mut always_ok), |ev| {
+            let kind = CGEvent::r#type(Some(ev));
+            posted.push(kind);
+            if kind == CGEventType::LeftMouseDown && !queued_late.replace(true) {
+                let late = synthetic_event(CGEventType::KeyDown);
+                assert!(handle_seen_with(CGEventType::KeyDown, &late, |_| {}));
+            }
+        });
         assert!(!stayed_confirmed);
         assert_eq!(posted, vec![CGEventType::LeftMouseDown, CGEventType::KeyUp]);
         let stats = last().expect("stats recorded");
         assert!(!stats.sent);
         assert_eq!(stats.discarded, 2);
+
+        // Ordinary Auto/YOLO Input Grant (`None`): preserves ADR 0025 in-order
+        // replay of click followed by typing when `confirmed` is true.
+        let id2 = arm(
+            Mode::Auto,
+            Armed::new(),
+            vec![
+                (
+                    Kind::MouseDown,
+                    Held(synthetic_event(CGEventType::LeftMouseDown)),
+                ),
+                (Kind::KeyDown, Held(synthetic_event(CGEventType::KeyDown))),
+                (Kind::KeyUp, Held(synthetic_event(CGEventType::KeyUp))),
+            ],
+        );
+        let mut grant_posted = Vec::new();
+        let grant_ok = finish_matching(Some(id2), None, true, None, |ev| {
+            grant_posted.push(CGEvent::r#type(Some(ev)));
+        });
+        assert!(grant_ok);
+        assert_eq!(
+            grant_posted,
+            vec![
+                CGEventType::LeftMouseDown,
+                CGEventType::KeyDown,
+                CGEventType::KeyUp
+            ]
+        );
         reset_test_state();
     }
 
     #[test]
-    fn drain_stops_ax_checks_and_drops_key_downs_once_max_hold_ms_elapses() {
+    fn checked_drain_never_posts_a_key_whose_ax_check_crosses_max_hold_ms() {
         let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_test_state();
         let mut armed = Armed::new();
@@ -1250,29 +1268,62 @@ mod tests {
             ],
         );
 
-        // Simulate `allow_key_down` advancing clock past `first + MAX_HOLD_MS`
-        // (100 + 3000 = 3100 ms) during key 1's AX check: key 2 MUST be dropped
-        // immediately without invoking `allow_key_down` again.
+        // Deadline is `100 + 3000 = 3100 ms`. Key 1 starts at 2950 ms (150 ms
+        // left > 100 ms AX margin), and its AX check crosses to 3150 ms:
+        // post-check rejects key 1 AND skips key 2 without calling AX again.
         let now_ms = std::cell::Cell::new(2950u64);
         let ax_calls = std::cell::Cell::new(0usize);
         let mut posted = Vec::new();
+        let mut slow_check = || {
+            ax_calls.set(ax_calls.get() + 1);
+            now_ms.set(3150);
+            true
+        };
         let stayed_confirmed = finish_matching_with_clock(
             Some(id),
             None,
             true,
-            || {
-                ax_calls.set(ax_calls.get() + 1);
-                now_ms.set(3200);
-                true
-            },
+            Some(&mut slow_check),
             |_| now_ms.get(),
             |ev| posted.push(CGEvent::r#type(Some(ev))),
         );
         assert!(!stayed_confirmed);
         assert_eq!(ax_calls.get(), 1);
-        assert_eq!(posted, vec![CGEventType::KeyDown, CGEventType::KeyUp]);
+        assert_eq!(posted, vec![CGEventType::KeyUp]);
         let stats = last().expect("stats recorded");
-        assert_eq!(stats.discarded, 1);
+        assert_eq!(stats.discarded, 2);
+
+        // Starting with <= 100 ms remaining skips AX completely and drops key 1.
+        let mut armed2 = Armed::new();
+        assert_eq!(
+            armed2.see(ArmedEvent::Input(Kind::KeyDown), Mode::Auto, 100),
+            ArmedVerdict::Hold
+        );
+        let id2 = arm(
+            Mode::Auto,
+            armed2,
+            vec![
+                (Kind::KeyDown, Held(synthetic_event(CGEventType::KeyDown))),
+                (Kind::KeyUp, Held(synthetic_event(CGEventType::KeyUp))),
+            ],
+        );
+        let ax_calls2 = std::cell::Cell::new(0usize);
+        let mut posted2 = Vec::new();
+        let mut check2 = || {
+            ax_calls2.set(ax_calls2.get() + 1);
+            true
+        };
+        let ok2 = finish_matching_with_clock(
+            Some(id2),
+            None,
+            true,
+            Some(&mut check2),
+            |_| 3010, // only 90 ms left <= 100 ms AX margin
+            |ev| posted2.push(CGEvent::r#type(Some(ev))),
+        );
+        assert!(!ok2);
+        assert_eq!(ax_calls2.get(), 0);
+        assert_eq!(posted2, vec![CGEventType::KeyUp]);
         reset_test_state();
     }
 }
