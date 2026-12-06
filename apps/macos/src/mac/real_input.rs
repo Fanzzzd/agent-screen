@@ -274,10 +274,28 @@ pub fn user_input_seq() -> u64 {
 }
 
 /// The observer's current continuous-watching token, or None when it is not
-/// watching. Two equal tokens prove no disable or recovery occurred between
-/// the two reads.
+/// watching or its CGEventTap is currently disabled in WindowServer (even if
+/// a stalled tap thread has not yet processed `TapDisabledByTimeout`).
+/// Two equal tokens prove no disable or recovery occurred between the two reads.
 pub fn observer_token() -> Option<ObserverToken> {
-    OBSERVER.token()
+    observer_token_with(&OBSERVER, || {
+        TAP.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|tap| CGEvent::tap_is_enabled(&tap.0))
+    })
+}
+
+fn observer_token_with(
+    state: &ObserverState,
+    tap_enabled: impl FnOnce() -> bool,
+) -> Option<ObserverToken> {
+    let before = state.token()?;
+    if !tap_enabled() {
+        return None;
+    }
+    let after = state.token()?;
+    (after == before).then_some(after)
 }
 
 /// Seconds since the user's last noted event. None while the observer
@@ -287,9 +305,11 @@ pub fn observer_user_idle() -> Option<f64> {
     OBSERVER.idle_at(now_us())
 }
 
-/// Idle seconds for all tapped input types while the observer is watching,
-/// unaffected by Agent Screen posts; None when the observer is not watching.
+/// Idle seconds for all tapped input types while the observer is watching and
+/// its tap is live in WindowServer, unaffected by Agent Screen posts; None
+/// when the observer is not watching or disabled.
 pub fn observer_tapped_idle(raw_hid_secs: f64) -> Option<f64> {
+    observer_token()?;
     OBSERVER.tapped_idle_at(raw_hid_secs, now_us())
 }
 
@@ -2310,6 +2330,21 @@ mod tests {
         assert_eq!(obs.tapped_idle_at(0.0, 3_600_000), Some(0.5));
         let tok5 = obs.token().expect("live after debug_down clears");
         assert_ne!(tok4, tok5);
+
+        // Live tap health check catches a tap macOS disabled even before a
+        // stalled tap thread processes `TapDisabledByTimeout`.
+        assert_eq!(observer_token_with(&obs, || true), Some(tok5));
+        assert_eq!(observer_token_with(&obs, || false), None);
+
+        // Disable + recovery occurring during `tap_enabled()` changes the
+        // epoch and must return None rather than a stale token.
+        let tok_raced = observer_token_with(&obs, || {
+            obs.disable();
+            let prep = obs.begin_enable();
+            assert!(obs.publish_enabled(prep, true, 4_000_000));
+            true
+        });
+        assert_eq!(tok_raced, None);
     }
 
     #[test]

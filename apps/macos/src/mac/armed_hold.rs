@@ -35,8 +35,10 @@ enum State {
     Idle,
     /// `finish` is sending on what was held: the user's new input queues
     /// behind it, so nothing overtakes a held event and no release passes
-    /// before its press.
+    /// before its press. Carries its own `id` so a draining hold can never
+    /// clear or disable a replacement hold.
     Draining {
+        id: u64,
         held: Vec<(Kind, Held)>,
     },
     Armed {
@@ -150,15 +152,36 @@ pub fn start(mode: Mode) -> bool {
 }
 
 /// Arm the hold and return its unique id, or None when the tap can't be
-/// installed or enabled. Callers that keep checking hold liveness (such as
-/// Keyboard Borrow) pass this id to `hold_active` and `finish_id`.
+/// installed or enabled, or while a previous hold is still armed or draining.
+/// Callers that keep checking hold liveness (such as Keyboard Borrow) pass
+/// this id to `hold_active` and `finish_id`.
 pub fn start_id(mode: Mode) -> Option<u64> {
     if DEBUG_FAIL.load(Ordering::Relaxed) {
         return None;
     }
     let tap = TAP.get_or_try(install)?;
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    start_id_with(
+        mode,
+        || {
+            CGEvent::tap_enable(&tap.0, true);
+            CGEvent::tap_is_enabled(&tap.0)
+        },
+        || CGEvent::tap_enable(&tap.0, false),
+    )
+}
+
+fn start_id_with(
+    mode: Mode,
+    enable_and_check: impl FnOnce() -> bool,
+    disable: impl FnOnce(),
+) -> Option<u64> {
     let mut s = state();
+    if !matches!(*s, State::Idle) {
+        drop(s);
+        log::warn!("armed hold: previous hold is still armed or draining; refusing new grant");
+        return None;
+    }
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
     *s = State::Armed {
         id,
         mode,
@@ -167,14 +190,13 @@ pub fn start_id(mode: Mode) -> Option<u64> {
         held: Vec::new(),
         tap_failed: false,
     };
-    CGEvent::tap_enable(&tap.0, true);
     // A tap macOS disabled, as after a timeout, may not come back on: then
     // nothing holds the user's keys, and the mode opens no grant (#342).
     // Checking under `STATE` keeps `hold_active` and `seen` from observing a
     // half-armed hold or racing with tap enable/disable.
-    if !CGEvent::tap_is_enabled(&tap.0) {
+    if !enable_and_check() {
         *s = State::Idle;
-        CGEvent::tap_enable(&tap.0, false);
+        disable();
         drop(s);
         log::warn!("armed hold: the tap didn't turn on; no grant");
         return None;
@@ -301,9 +323,13 @@ fn finish_matching(
     let taken = {
         let mut s = state();
         match *s {
-            State::Armed { id, .. } if only_id.is_none_or(|want| id == want) => {
-                std::mem::replace(&mut *s, State::Draining { held: Vec::new() })
-            }
+            State::Armed { id, .. } if only_id.is_none_or(|want| id == want) => std::mem::replace(
+                &mut *s,
+                State::Draining {
+                    id,
+                    held: Vec::new(),
+                },
+            ),
             State::Armed { .. } => return,
             // Another finish is draining: it lets go.
             State::Draining { .. } => return,
@@ -318,6 +344,7 @@ fn finish_matching(
         }
     };
     let State::Armed {
+        id: drain_id,
         armed,
         started,
         held,
@@ -332,13 +359,16 @@ fn finish_matching(
     let now = millis(started);
     send_with(&held, pointer, confirmed, &mut post);
     // What the user did meanwhile goes out after, in order. The tap goes
-    // off under the same lock that finds the queue empty.
+    // off under the same lock that finds OUR drain's queue empty; never clear
+    // or disable a different hold's state.
     loop {
         let more = {
             let mut s = state();
             match &mut *s {
-                State::Draining { held } if !held.is_empty() => std::mem::take(held),
-                _ => {
+                State::Draining { id, held } if *id == drain_id && !held.is_empty() => {
+                    std::mem::take(held)
+                }
+                State::Draining { id, .. } if *id == drain_id => {
                     *s = State::Idle;
                     if let Some(tap) = TAP.get() {
                         CGEvent::tap_enable(&tap.0, false);
@@ -346,6 +376,7 @@ fn finish_matching(
                     super::real_input::clear_held_user_buttons();
                     break;
                 }
+                _ => break,
             }
         };
         events += more.len();
@@ -606,7 +637,7 @@ fn handle_seen_with(
         return false;
     };
     let mut guard = state();
-    if let State::Draining { held } = &mut *guard {
+    if let State::Draining { held, .. } = &mut *guard {
         // Behind what `finish` is sending on.
         // A release or modifier change always queues, so it can't pass a
         // held press.
@@ -986,6 +1017,55 @@ mod tests {
         assert!(!active_while_draining);
         assert!(!tap_polled_while_draining);
         assert_eq!(disable_while_draining, None);
+        reset_test_state();
+    }
+
+    #[test]
+    fn start_refuses_while_draining_and_drain_never_clobbers_replacement_hold() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_test_state();
+        let id1 = arm(
+            Mode::Yolo,
+            Armed::new(),
+            vec![(Kind::KeyDown, Held(synthetic_event(CGEventType::KeyDown)))],
+        );
+
+        // Starting a new hold while `id1` is still draining must be refused
+        // instead of overwriting `State::Draining`.
+        let mut start_during_drain = Some(999);
+        let mut enable_called = false;
+        finish_matching(Some(id1), None, true, |_| {
+            start_during_drain = start_id_with(
+                Mode::Auto,
+                || {
+                    enable_called = true;
+                    true
+                },
+                || {},
+            );
+        });
+        assert_eq!(start_during_drain, None);
+        assert!(!enable_called);
+
+        // Once draining finished and returned to `Idle`, a new hold starts cleanly.
+        let id2 = start_id_with(Mode::Auto, || true, || {}).expect("idle accepts new hold");
+        assert!(hold_active_with(id2, || true));
+
+        // Defensive check: even if state is replaced mid-drain, the old drain
+        // loop only transitions its own `drain_id` and never clears `id3`.
+        let id_old = arm(
+            Mode::Yolo,
+            Armed::new(),
+            vec![(Kind::KeyDown, Held(synthetic_event(CGEventType::KeyDown)))],
+        );
+        let mut replacement_id = 0;
+        finish_matching(Some(id_old), None, true, |_| {
+            replacement_id = arm(Mode::Auto, Armed::new(), Vec::new());
+        });
+        assert!(
+            hold_active_with(replacement_id, || true),
+            "old drain must never clear a replacement hold"
+        );
         reset_test_state();
     }
 

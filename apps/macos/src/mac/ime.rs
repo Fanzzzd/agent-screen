@@ -1215,6 +1215,45 @@ impl Desk for Mac {
     }
 }
 
+/// Wait up to 500 ms for hand-back to complete, requiring BOTH `frontmost_pid`
+/// and AX focus (plus the saved window when known) so the wait never exits
+/// early while `frontmost_pid` is still catching up to AX focus.
+fn wait_for_handback_with(
+    saved: SavedFront,
+    target: WindowTarget,
+    mut read_focus: impl FnMut() -> (Option<i32>, Option<i32>, Option<u32>),
+    mut retry_windows: impl FnMut(),
+    mut sleep: impl FnMut(Duration),
+    mut elapsed: impl FnMut() -> Duration,
+) -> bool {
+    let mut retried = false;
+    while elapsed() < Duration::from_millis(500) {
+        let (front_now, focused_app_now, focused_window_now) = read_focus();
+        let ready = if saved.window.is_some() {
+            handback_confirmed(
+                saved.pid,
+                saved.window,
+                target.pid,
+                target.window_id,
+                front_now,
+                focused_app_now,
+                focused_window_now,
+            )
+        } else {
+            front_now == saved.pid && focused_app_now == saved.pid
+        };
+        if ready {
+            return true;
+        }
+        if !retried && elapsed() >= Duration::from_millis(200) {
+            retried = true;
+            retry_windows();
+        }
+        sleep(Duration::from_millis(20));
+    }
+    false
+}
+
 /// Put the user's front app and window back, restore their input source if
 /// the call changed it, and release any armed hold only once global keyboard
 /// focus and window ownership are confirmed. Returns whether hand-back was
@@ -1245,30 +1284,28 @@ fn give_back(
                 }
             }
         },
-        |front, want| {
+        |front, _want| {
             let start = Instant::now();
-            let mut retried = false;
-            while start.elapsed() < Duration::from_millis(500) {
-                let ready = match want {
-                    Some(w) if front != our_pid => target_focused_with(
+            wait_for_handback_with(
+                saved,
+                target,
+                || {
+                    read_handback_focus_with(
+                        Some(front),
+                        our_pid,
+                        ax::focused_window_id,
+                        app::frontmost_pid,
                         ax::focused_app_pid,
-                        || ax::focused_window_id(front),
-                        front,
-                        w,
-                    ),
-                    _ => ax::focused_app_pid() == Some(front),
-                };
-                if ready {
-                    break;
-                }
-                if !retried && start.elapsed() >= Duration::from_millis(200) {
-                    retried = true;
+                    )
+                },
+                || {
                     if front != our_pid {
                         restore_saved_windows(front, saved, target);
                     }
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
+                },
+                thread::sleep,
+                || start.elapsed(),
+            );
         },
         || HOLDING.store(0, Ordering::Relaxed),
         || {
@@ -2174,6 +2211,40 @@ mod tests {
             focused_app_now,
             focused_window_now,
         ));
+    }
+
+    #[test]
+    fn handback_wait_keeps_waiting_until_frontmost_pid_catches_up_to_ax_focus() {
+        let saved = SavedFront {
+            pid: Some(100),
+            window: Some(10),
+            main: Some(10),
+        };
+        let target = WindowTarget {
+            pid: 500,
+            window_id: 20,
+        };
+        let polls = std::cell::Cell::new(0u64);
+        let ready = wait_for_handback_with(
+            saved,
+            target,
+            || {
+                let n = polls.get();
+                polls.set(n + 1);
+                if n < 3 {
+                    // AX focus (100, window 10) already returned, but frontmost_pid
+                    // still reports target (500): wait must NOT exit early!
+                    (Some(500), Some(100), Some(10))
+                } else {
+                    (Some(100), Some(100), Some(10))
+                }
+            },
+            || {},
+            |_| {},
+            || Duration::from_millis(polls.get() * 20),
+        );
+        assert!(ready);
+        assert_eq!(polls.get(), 4);
     }
 
     #[test]

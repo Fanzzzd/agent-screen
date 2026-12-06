@@ -212,17 +212,19 @@ pub fn target_focused(
     focused_app_pid == Some(target_pid) && focused_window_id == Some(target_window_id)
 }
 
-/// Whether the user's saved front app and window are confirmed back in front
-/// and owning global keyboard focus after hand-back, so held keys may replay
-/// instead of dropping and replies may state that their app is in front again.
+/// Whether the user's saved front app and saved window are confirmed back in
+/// front and owning global keyboard focus after hand-back, so held keys may
+/// replay instead of dropping and replies may state that their app is in front
+/// again.
 ///
 /// Checking `focused_app_now` alongside `front_now` ensures held keys never
 /// replay into a non-activating panel (such as Spotlight) that owns keyboard
 /// focus while the saved app still reads as frontmost.
 ///
-/// When the saved front app shares the agent window's PID, the saved window
-/// must be known, distinct from `agent_window`, and confirmed focused again;
-/// otherwise held keys could replay into the agent's window.
+/// Requiring a verified `saved_window` matching `focused_window_now` (and
+/// distinct from `agent_window` when sharing `agent_pid`) ensures held keys
+/// never replay into a different or unverified window when the initial window
+/// lookup failed.
 pub fn handback_confirmed(
     saved_front: Option<i32>,
     saved_window: Option<u32>,
@@ -238,11 +240,13 @@ pub fn handback_confirmed(
     if front_now != Some(front) || focused_app_now != Some(front) {
         return false;
     }
-    if front == agent_pid {
-        saved_window.is_some_and(|w| w != agent_window && focused_window_now == Some(w))
-    } else {
-        saved_window.is_none_or(|w| focused_window_now == Some(w))
+    let Some(saved_win) = saved_window else {
+        return false;
+    };
+    if front == agent_pid && saved_win == agent_window {
+        return false;
     }
+    focused_window_now == Some(saved_win)
 }
 
 #[cfg(test)]
@@ -629,7 +633,9 @@ mod tests {
             Some(100),
             Some(10)
         ));
-        assert!(handback_confirmed(
+        // Different PID, unknown saved window (initial lookup failed): must NOT
+        // confirm replay, whether or not another window is focused now.
+        assert!(!handback_confirmed(
             Some(100),
             None,
             200,
@@ -637,6 +643,15 @@ mod tests {
             Some(100),
             Some(100),
             None
+        ));
+        assert!(!handback_confirmed(
+            Some(100),
+            None,
+            200,
+            20,
+            Some(100),
+            Some(100),
+            Some(99)
         ));
         // Spotlight / non-activating panel owns global keyboard focus while saved
         // app is frontmost: must NOT confirm replay.
