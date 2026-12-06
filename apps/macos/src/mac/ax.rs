@@ -194,26 +194,39 @@ pub enum StringRead {
 /// their deadline.
 pub const MIN_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(10);
 
-/// Read a string attribute with a per-call messaging timeout capped to
-/// `timeout`, always restoring the element's default messaging timeout (`0.0`)
-/// before returning. Returns `StringRead::Unavailable` immediately without
-/// calling Accessibility when `timeout < MIN_READ_TIMEOUT`.
-pub fn try_string_attribute_with_timeout(
+/// Read a string attribute bounded by an absolute `deadline`, computing the
+/// per-call Accessibility messaging timeout AFTER setup and right before the
+/// IPC call, and always restoring the element's default messaging timeout
+/// (`0.0`) before returning. Returns `StringRead::Unavailable` immediately
+/// without calling Accessibility when less than `MIN_READ_TIMEOUT` remains.
+pub fn try_string_attribute_until(
     element: &AXUIElement,
     name: &str,
-    timeout: std::time::Duration,
+    deadline: std::time::Instant,
 ) -> StringRead {
-    if timeout < MIN_READ_TIMEOUT {
+    let name = CFString::from_str(name);
+    let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+        return StringRead::Unavailable;
+    };
+    if remaining < MIN_READ_TIMEOUT {
         return StringRead::Unavailable;
     }
-    let secs = timeout.as_secs_f32();
+    let secs = remaining.as_secs_f32();
     unsafe { element.set_messaging_timeout(secs) };
     let _reset = ResetOnDrop(|| {
         unsafe { element.set_messaging_timeout(0.0) };
     });
-    let name = CFString::from_str(name);
+    if std::time::Instant::now() >= deadline {
+        return StringRead::Unavailable;
+    }
     let mut value: *const CFType = std::ptr::null();
     let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
+    if std::time::Instant::now() >= deadline {
+        if error == AXError::Success && !value.is_null() {
+            let _ = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value as *mut CFType)) };
+        }
+        return StringRead::Unavailable;
+    }
     if matches!(error, AXError::NoValue | AXError::AttributeUnsupported)
         || (error == AXError::Success && value.is_null())
     {
@@ -2614,7 +2627,7 @@ pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
                 }
                 let field = first_text(&window, 0, &mut 0)?;
                 set_attribute_if(&field, "AXFocused", CFBoolean::new(true), || {
-                    !stopped() && !is_app_active(target.pid)
+                    !stopped() && !is_app_active(target.pid) && !stopped()
                 })?;
                 Some(field)
             })

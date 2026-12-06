@@ -2830,24 +2830,27 @@ async fn key_action(
             }
             // Select All needs a first responder, which an app in the
             // background lacks; set the selection through accessibility.
-            if chord == KeyChord::parse("cmd+a").expect("a chord")
-                && let Some(target) = forwarder.keys_target(bounds).await
-            {
+            if chord == KeyChord::parse("cmd+a").expect("a chord") {
                 if forwarder.agent_stopped() {
                     return Err(partial(pressed, stopped_input(id, "the keys", false)));
                 }
-                let stop_check = forwarder.clone();
-                let selected = cx
-                    .background_executor()
-                    .spawn(async move {
-                        ax::select_all(target, move || stop_check.agent_stopped())
-                    })
-                    .await;
-                if forwarder.agent_stopped() {
-                    return Err(partial(pressed, stopped_input(id, "the keys", false)));
-                }
-                if selected {
-                    continue;
+                if let Some(target) = forwarder.keys_target(bounds).await {
+                    if forwarder.agent_stopped() {
+                        return Err(partial(pressed, stopped_input(id, "the keys", false)));
+                    }
+                    let stop_check = forwarder.clone();
+                    let selected = cx
+                        .background_executor()
+                        .spawn(async move {
+                            ax::select_all(target, move || stop_check.agent_stopped())
+                        })
+                        .await;
+                    if forwarder.agent_stopped() {
+                        return Err(partial(pressed, stopped_input(id, "the keys", selected)));
+                    }
+                    if selected {
+                        continue;
+                    }
                 }
             }
             // A posted key may move focus on from what the last
@@ -7146,18 +7149,10 @@ async fn act(
                                 .name("ax-value-read".into())
                                 .spawn(move || {
                                     while let Ok(deadline) = req_rx.recv() {
-                                        let Some(timeout) =
-                                            deadline.checked_duration_since(Instant::now())
-                                        else {
-                                            if resp_tx.send(ax::StringRead::Unavailable).is_err() {
-                                                break;
-                                            }
-                                            continue;
-                                        };
-                                        let val = ax::try_string_attribute_with_timeout(
+                                        let val = ax::try_string_attribute_until(
                                             item.get(),
                                             "AXValue",
-                                            timeout,
+                                            deadline,
                                         );
                                         if resp_tx.send(val).is_err() {
                                             break;
@@ -7191,7 +7186,13 @@ async fn act(
                                 return ax::StringRead::Unavailable;
                             };
                             match resp_rx.recv_timeout(left.min(super::values::READ_SLICE)) {
-                                Ok(val) => return val,
+                                Ok(val) => {
+                                    if stopped() || Instant::now() >= deadline {
+                                        self.poisoned = true;
+                                        return ax::StringRead::Unavailable;
+                                    }
+                                    return val;
+                                }
                                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                                     self.poisoned = true;
@@ -7542,23 +7543,20 @@ impl super::values::ValueAccess for AxValues<'_> {
         if self.stopped() {
             return ax::StringRead::Unavailable;
         }
-        let Some(remaining) = deadline.checked_sub(self.started.elapsed()) else {
+        let read_deadline = self.started + deadline;
+        let Some(remaining) = read_deadline.checked_duration_since(Instant::now()) else {
             return ax::StringRead::Unavailable;
         };
         if remaining < ax::MIN_READ_TIMEOUT {
             return ax::StringRead::Unavailable;
         }
         let item = ax::Sendable(self.element.clone());
-        let started = self.started;
         let forwarder = self.forwarder.clone();
         let mut read = Box::pin(off(self.cx, move || {
             if forwarder.agent_stopped() {
                 return ax::StringRead::Unavailable;
             }
-            let Some(left) = deadline.checked_sub(started.elapsed()) else {
-                return ax::StringRead::Unavailable;
-            };
-            ax::try_string_attribute_with_timeout(item.get(), "AXValue", left)
+            ax::try_string_attribute_until(item.get(), "AXValue", read_deadline)
         }));
         // Keep ONE AX read in flight up to the full remaining settle budget,
         // waking on a high-priority GCD timer every `READ_SLICE` to check
@@ -7567,12 +7565,17 @@ impl super::values::ValueAccess for AxValues<'_> {
             if self.stopped() {
                 return ax::StringRead::Unavailable;
             }
-            let Some(left) = deadline.checked_sub(self.started.elapsed()) else {
+            let Some(left) = read_deadline.checked_duration_since(Instant::now()) else {
                 return ax::StringRead::Unavailable;
             };
             let timer = gcd_timer(left.min(super::values::READ_SLICE));
             match futures::future::select(read.as_mut(), std::pin::pin!(timer)).await {
-                futures::future::Either::Left((value, _)) => return value,
+                futures::future::Either::Left((value, _)) => {
+                    if self.stopped() || Instant::now() >= read_deadline {
+                        return ax::StringRead::Unavailable;
+                    }
+                    return value;
+                }
                 futures::future::Either::Right((_, _)) => continue,
             }
         }

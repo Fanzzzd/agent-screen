@@ -202,27 +202,31 @@ pub(super) fn inserted(
     let before_known = before.is_some();
     let mut saw_readable = before_known;
     let mut saw_confirmed_change = false;
+    let mut ran_read = false;
     let mut last_matched_before = false;
     let mut last_unavailable = false;
+    let needle = if value.trim().is_empty() {
+        value
+    } else {
+        value.trim()
+    };
     let finish_unmatched = |saw_confirmed_change: bool,
-                            saw_readable: bool,
+                            ran_read: bool,
                             last_matched_before: bool,
                             last_unavailable: bool| {
         if saw_confirmed_change {
             InsertOutcome::ChangedOther
         } else if !write_confirmed {
             InsertOutcome::WriteUncertain
-        } else if last_unavailable {
+        } else if !ran_read || last_unavailable {
             InsertOutcome::TimedOut
         } else if before_known && last_matched_before {
             InsertOutcome::Unchanged
-        } else if saw_readable {
+        } else {
             // Either `before` was unreadable while readback returned text, or
             // a previously readable `before` disappeared into `NoValue`: we
             // have no positive proof the field stayed unchanged.
             InsertOutcome::ChangedOther
-        } else {
-            InsertOutcome::Unchanged
         }
     };
     loop {
@@ -233,12 +237,13 @@ pub(super) fn inserted(
         if remaining < MIN_READ_BUDGET {
             return finish_unmatched(
                 saw_confirmed_change,
-                saw_readable,
+                ran_read,
                 last_matched_before,
                 last_unavailable,
             );
         }
         let now = read(remaining);
+        ran_read = true;
         if stopped() {
             return InsertOutcome::Stopped;
         }
@@ -258,7 +263,22 @@ pub(super) fn inserted(
                 if before.is_some_and(|b| b != text.as_str()) {
                     saw_confirmed_change = true;
                 }
-                if !matched_before && text.contains(value.trim()) {
+                let confirmed_present = match before {
+                    Some(b) => {
+                        !matched_before
+                            && if write_confirmed && !value.trim().is_empty() {
+                                text.contains(needle)
+                            } else {
+                                // Whitespace-only input or an uncertain write
+                                // must strictly increase occurrences of the
+                                // raw/trimmed needle so an unrelated edit next
+                                // to already-present text never reports Applied.
+                                text.matches(needle).count() > b.matches(needle).count()
+                            }
+                    }
+                    None => write_confirmed && text.contains(needle),
+                };
+                if confirmed_present {
                     return InsertOutcome::Applied;
                 }
             }
@@ -275,7 +295,7 @@ pub(super) fn inserted(
         if remaining < INSERT_POLL + MIN_READ_BUDGET {
             return finish_unmatched(
                 saw_confirmed_change,
-                saw_readable,
+                ran_read,
                 last_matched_before,
                 last_unavailable,
             );
@@ -1753,6 +1773,64 @@ mod tests {
             .0,
             InsertOutcome::Applied
         );
+        // Uncertain whitespace-only insert must NOT match an unrelated edit.
+        assert_eq!(
+            insert_sim_write(
+                Some("hi"),
+                "   ",
+                false,
+                false,
+                &[Some("hi!")],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::ChangedOther
+        );
+        // Uncertain insert whose text already existed must NOT match an unrelated edit.
+        assert_eq!(
+            insert_sim_write(
+                Some("hello world"),
+                "world",
+                false,
+                false,
+                &[Some("hello world!")],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::ChangedOther
+        );
+        // Uncertain insert with unreadable `before` must NOT report Applied.
+        assert_eq!(
+            insert_sim_write(
+                None,
+                "world",
+                false,
+                false,
+                &[Some("hello world")],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::WriteUncertain
+        );
+        // Budget exhausted before any read runs (even when `before` is None)
+        // must return TimedOut, NEVER Unchanged recommending retyping.
+        let out_no_read = inserted(
+            None,
+            "hello",
+            false,
+            true,
+            |_| panic!("must not read when budget exhausted"),
+            |_| {},
+            || INSERT_BUDGET,
+            || false,
+        );
+        assert_eq!(out_no_read, InsertOutcome::TimedOut);
         // Uncertain password `set_value` fails with inspect guidance, never advising typing again.
         let mut fake = field(&[Some("\u{2022}")]);
         fake.secure = true;
