@@ -391,8 +391,15 @@ pub fn input_method_bundle() -> Option<String> {
     })
 }
 
-fn current_source() -> Source {
-    on_main(|| Source(unsafe { TISCopyCurrentKeyboardInputSource() }))
+fn current_source_id() -> Option<String> {
+    on_main(|| {
+        let now = unsafe { TISCopyCurrentKeyboardInputSource() };
+        if now.is_null() {
+            return None;
+        }
+        let now = Source(now);
+        try_source_id(now.0)
+    })
 }
 
 enum SourceSwitch {
@@ -506,16 +513,18 @@ fn restore_source_if_still(before: &Source, wanted_id: &str) -> bool {
     result.is_ok()
 }
 
-fn id_of(source: &Source) -> String {
-    on_main(|| try_source_id(source.0).unwrap_or_default())
-}
 impl Drop for Source {
     fn drop(&mut self) {
-        unsafe { CFRelease(self.0) };
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) };
+        }
     }
 }
 
 fn try_source_id(source: *mut std::ffi::c_void) -> Option<String> {
+    if source.is_null() {
+        return None;
+    }
     let id = unsafe { TISGetInputSourceProperty(source, kTISPropertyInputSourceID) };
     if id.is_null() {
         return None;
@@ -1336,7 +1345,7 @@ pub fn type_keys(
     if let Some((_, id)) = switched_to.as_ref() {
         let asked = Instant::now();
         match wait_for_source_with(
-            || id_of(&current_source()) == *id,
+            || current_source_id().as_deref() == Some(id.as_str()),
             setup_stop,
             thread::sleep,
             || asked.elapsed(),
