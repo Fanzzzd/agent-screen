@@ -3404,6 +3404,19 @@ pub fn real_drag_window_at(at: (f64, f64)) -> Option<(WindowTarget, Rect, i32)> 
         .map(|h| (h.host, h.bounds, h.target.pid))
 }
 
+/// If a remote view panel owned by another process draws inside `host` at `at`
+/// (e.g. a hosted file panel or popover inside an unprotected host window),
+/// return that remote process's PID using live `cg::remote_panels()`.
+pub fn remote_panel_pid_at(at: (f64, f64), host: WindowTarget) -> Option<i32> {
+    hits_fresh()
+        .into_iter()
+        .find(|h| h.host == host && h.bounds.contains(at))
+        .and_then(|h| {
+            let resolved = h.at(at);
+            (resolved.target.pid != host.pid).then_some(resolved.target.pid)
+        })
+}
+
 /// What a `real_input` click hits on a display: either a display window
 /// directly (levels 0..=8, sheets and hosted panels included) or an open
 /// pop-up menu (level 101) owned by an app on that display (#205).

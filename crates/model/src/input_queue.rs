@@ -657,6 +657,19 @@ impl Queue {
     /// Allow while a grant the mode opened is open makes it the user's,
     /// and admits every waiting owner.
     pub fn allow(&mut self, approval: u64, now: u64) -> bool {
+        self.allow_matching(approval, now, |_| true)
+    }
+
+    /// Like [`Queue::allow`], restricting mode-grant `ask_only` admission to
+    /// requests passing `visible` so requests hidden from the approval card
+    /// (such as lapsed Protected App requests retained in `InputQueue.approved`)
+    /// are never silently admitted when approving another request.
+    pub fn allow_matching(
+        &mut self,
+        approval: u64,
+        now: u64,
+        visible: impl Fn(RequestId) -> bool,
+    ) -> bool {
         if approval == self.approval
             && self.approval != u64::MAX
             && self
@@ -665,13 +678,18 @@ impl Queue {
                 .is_some_and(|g| matches!(g.opened, Opened::Mode(_)))
         {
             // Beside an open mode grant, the approval card only displays
-            // uncovered `ask_only` requests (`outside_grant()`): never mark
-            // hidden non-`ask_only` requests approved.
+            // uncovered visible `ask_only` requests: never mark hidden
+            // non-`ask_only` or hidden lapsed requests approved.
             let waiting: Vec<(RequestId, Owner)> = self
                 .waiting()
-                .filter(|r| r.ask_only && !self.takeovers.contains(&r.owner.display))
+                .filter(|r| {
+                    r.ask_only && visible(r.id) && !self.takeovers.contains(&r.owner.display)
+                })
                 .map(|r| (r.id, r.owner.clone()))
                 .collect();
+            if waiting.is_empty() {
+                return false;
+            }
             for (id, _) in &waiting {
                 if let Some(r) = self.requests.get_mut(id) {
                     r.times.allowed.get_or_insert(now);
@@ -696,21 +714,23 @@ impl Queue {
             || self.grant.is_some()
             || self.pending_end.is_some()
             || self.active.is_some()
-            || !self.has_ready()
         {
             return false;
         }
-        let participants = self
+        let waiting: Vec<(RequestId, Owner)> = self
             .waiting()
-            .filter(|r| !self.takeovers.contains(&r.owner.display))
-            .map(|r| r.owner.clone())
+            .filter(|r| visible(r.id) && !self.takeovers.contains(&r.owner.display))
+            .map(|r| (r.id, r.owner.clone()))
             .collect();
-        for id in &self.waiting {
-            if let Some(r) = self.requests.get_mut(id)
-                && !self.takeovers.contains(&r.owner.display)
-            {
+        if waiting.is_empty() {
+            return false;
+        }
+        let mut participants = BTreeSet::new();
+        for (id, owner) in waiting {
+            if let Some(r) = self.requests.get_mut(&id) {
                 r.times.allowed = Some(now);
                 r.approved = true;
+                participants.insert(owner);
             }
         }
         self.approval += 1;
@@ -1131,16 +1151,27 @@ impl Queue {
 
     /// Not Now declines the waiting batch; it is not a timeout.
     pub fn decline(&mut self, approval: u64, now: u64) {
+        self.decline_matching(approval, now, |_| true);
+    }
+
+    /// Like [`Queue::decline`], restricting mode-grant `ask_only` decline to
+    /// requests visible on the approval card.
+    pub fn decline_matching(
+        &mut self,
+        approval: u64,
+        now: u64,
+        visible: impl Fn(RequestId) -> bool,
+    ) {
         if approval == self.approval && self.mode_grant().is_some() {
             // Beside a grant the mode opened, the card asks only for the
-            // requests it doesn't cover.
+            // visible requests it doesn't cover.
             self.approval = self.approval.saturating_add(1);
             let requests = &mut self.requests;
             self.waiting.retain(|id| {
                 let Some(r) = requests.get_mut(id) else {
                     return false;
                 };
-                if r.ask_only {
+                if r.ask_only && visible(r.id) {
                     r.status = Status::Declined;
                     r.times.ended = Some(now);
                     false
@@ -1154,12 +1185,19 @@ impl Queue {
             return;
         }
         self.approval = self.approval.saturating_add(1);
-        for id in self.waiting.drain(..) {
-            if let Some(r) = self.requests.get_mut(&id) {
+        let requests = &mut self.requests;
+        self.waiting.retain(|id| {
+            let Some(r) = requests.get_mut(id) else {
+                return false;
+            };
+            if visible(r.id) {
                 r.status = Status::Declined;
                 r.times.ended = Some(now);
+                false
+            } else {
+                true
             }
-        }
+        });
     }
 
     /// The session declares itself done, for every display it has: a
@@ -1260,6 +1298,17 @@ impl Queue {
 
     fn end_grant(&mut self, restore: bool) {
         if let Some(grant) = self.grant.take() {
+            // Clear per-grant approval on any still-queued `ask_only` or
+            // `each` requests so a lapsed Protected App approval can never
+            // carry over when a later grant upgrades to `Opened::User`.
+            for id in &self.waiting {
+                if let Some(r) = self.requests.get_mut(id)
+                    && r.status == Status::Queued
+                    && (r.ask_only || r.each)
+                {
+                    r.approved = false;
+                }
+            }
             self.pending_end = Some(GrantEnd {
                 id: grant.id,
                 restore: restore && grant.loaned,
@@ -1268,11 +1317,6 @@ impl Queue {
                 armed: grant.armed,
             });
         }
-    }
-
-    fn has_ready(&self) -> bool {
-        self.waiting()
-            .any(|r| !self.takeovers.contains(&r.owner.display))
     }
 
     /// The call that asked for it is waiting, and its display is not in

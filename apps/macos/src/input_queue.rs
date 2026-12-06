@@ -996,7 +996,10 @@ impl InputQueue {
     }
 
     pub fn approve(&mut self, approval: u64) -> bool {
-        let changed = self.queue.allow(approval, self.now());
+        let approved = &self.approved;
+        let changed = self
+            .queue
+            .allow_matching(approval, self.now(), |id| !approved.contains(&id));
         self.tick();
         changed
     }
@@ -1010,7 +1013,9 @@ impl InputQueue {
     }
 
     pub fn decline(&mut self, approval: u64) {
-        self.queue.decline(approval, self.now());
+        let approved = &self.approved;
+        self.queue
+            .decline_matching(approval, self.now(), |id| !approved.contains(&id));
         self.tick();
     }
 
@@ -1122,7 +1127,7 @@ impl InputQueue {
         self.approved.retain(|id| {
             queue
                 .request(*id)
-                .is_some_and(|r| r.status == Status::Queued && (!r.each || r.approved))
+                .is_some_and(|r| r.status == Status::Queued)
         });
         let requests = &self.queue;
         let retired = &mut self.retired_element_tokens;
@@ -1978,6 +1983,97 @@ mod tests {
         assert_eq!(
             input.status(&a, Some(id), true)["requests"][0]["state"],
             "takeover"
+        );
+    }
+
+    #[test]
+    fn hidden_lapsed_protected_request_is_not_approved_beside_mode_grant() {
+        use agent_screen_model::input_queue::IDLE_MS;
+
+        let mut input = InputQueue::default();
+        input.register(1, &display_owner(1));
+        input.register(2, &display_owner(2));
+        input.register(3, &display_owner(3));
+        let a = input.owner(1, 1).unwrap();
+        let b = input.owner(2, 2).unwrap();
+        let c = input.owner(3, 3).unwrap();
+        let protected_direct = |pid: i32, x: f64| {
+            Plan::Direct(Direct {
+                area: Rect::new(0.0, 0.0, 1280.0, 800.0),
+                display_name: "Built-in".into(),
+                target_pid: Some(pid),
+                to_pid: None,
+                action: DirectAction::Click {
+                    at: (x, 100.0),
+                    click: agent_screen_model::real_click::Click::new(
+                        agent_screen_model::real_click::Button::Left,
+                        1,
+                    )
+                    .unwrap(),
+                    flags: 0,
+                },
+                needs_allow: true,
+            })
+        };
+        // 1. User approves protected request A (without starting it yet), then
+        //    its grant expires on idle while A stays queued (lapsed).
+        let id_a = input
+            .submit(
+                a.clone(),
+                "a".into(),
+                "Protected A".into(),
+                Some(protected_direct(101, 10.0)),
+            )
+            .unwrap();
+        assert!(input.approve(input.queue.approval()));
+        assert!(input.approved.contains(&id_a));
+        // Pause display 1 so A cannot start while the user grant times out on
+        // idle, leaving A queued but lapsed (still present in `self.approved`).
+        input.takeover(1, true);
+        let now = input.now();
+        assert!(!input.queue.tick(now));
+        assert!(input.queue.tick(now + IDLE_MS + 1));
+        if let Some(end) = input.ending() {
+            input.ended(end);
+        }
+        input.takeover(1, false);
+        assert!(input.queue.grant().is_none());
+        assert!(!input.queue.request(id_a).unwrap().approved);
+        assert!(input.approved.contains(&id_a));
+
+        // 2. An unprotected request opens a mode grant (still running), and a
+        //    SECOND protected request B arrives and is shown on the approval
+        //    card (A is hidden from the card because `self.approved` still
+        //    contains A).
+        let unprot = input
+            .submit(
+                c.clone(),
+                "u".into(),
+                "Unprotected".into(),
+                Some(drag(30.0)),
+            )
+            .unwrap();
+        assert!(input.open_by_mode(agent_screen_model::autonomy::Mode::Auto));
+        assert_eq!(input.start_loan().map(|(id, _)| id), Some(unprot));
+        let id_b = input
+            .submit(
+                b.clone(),
+                "b".into(),
+                "Protected B".into(),
+                Some(protected_direct(202, 20.0)),
+            )
+            .unwrap();
+        input.tick();
+        assert!(input.asks(id_b));
+        assert!(!input.asks(id_a));
+
+        // Approving the card must approve B ONLY — never the hidden lapsed A.
+        assert!(input.approve(input.queue.approval()));
+        assert!(input.queue.request(id_b).unwrap().approved);
+        assert!(!input.queue.request(id_a).unwrap().approved);
+        assert_eq!(
+            input.status(&a, Some(id_a), false)["requests"][0]["state"],
+            "approval_lapsed"
         );
     }
 }

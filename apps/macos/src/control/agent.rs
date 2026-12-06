@@ -3959,19 +3959,24 @@ async fn verify_user_display_window_read(
 async fn hit_user_display_at(at: (f64, f64), cx: &AsyncApp) -> Result<Option<i32>, ControlError> {
     let (hit, front_self) = off(cx, move || {
         let me = std::process::id() as i32;
-        (
-            cg::user_display_hit_at(at),
-            app::frontmost_pid() == Some(me),
-        )
+        let hit = cg::user_display_hit_at(at).map(|h| {
+            let pid = if h.owner_known {
+                Some(crate::loan::resolve_user_display_target(at, h.target).0)
+            } else {
+                None
+            };
+            (h, pid)
+        });
+        (hit, app::frontmost_pid() == Some(me))
     })
     .await;
     match hit {
-        Some(h) if h.is_self_ui => Err(ControlError {
+        Some((h, _)) if h.is_self_ui => Err(ControlError {
             blocked: None,
             code: "blocked",
             message: "cannot send direct input to Agent Screen's own window".into(),
         }),
-        Some(h) if h.owner_known => Ok(Some(h.target.pid)),
+        Some((h, Some(pid))) if h.owner_known => Ok(Some(pid)),
         Some(_) => {
             if front_self {
                 return Err(ControlError {
@@ -4188,13 +4193,15 @@ async fn queued_direct_input(
     };
     let (to_pid, needs_allow) = off(cx, move || {
         let protected = |pid: Option<i32>| pid.is_some_and(crate::autonomy::is_protected_pid_raw);
-        let to_pid = drag_to
-            .and_then(cg::user_display_hit_at)
-            .filter(|h| h.owner_known)
-            .map(|h| h.target.pid);
+        let to_resolved = drag_to
+            .and_then(|pt| cg::user_display_hit_at(pt).map(|h| (pt, h)))
+            .filter(|(_, h)| h.owner_known)
+            .map(|(pt, h)| crate::loan::resolve_user_display_target(pt, h.target));
+        let to_pid = to_resolved.map(|(pid, _)| pid);
+        let to_protected = to_resolved.is_some_and(|(_, prot)| prot);
         let (_, prompt, _) = crate::mac::activity::live_guards();
         let needs_allow = agent_screen_model::direct_input::needs_user_allow(
-            protected(target_pid) || protected(to_pid),
+            protected(target_pid) || to_protected,
             prompt,
             crate::autonomy::unrestricted(),
         );

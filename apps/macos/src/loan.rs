@@ -47,6 +47,23 @@ fn take_direct_element(token: u64) -> Option<ax::Sendable> {
         .remove(&token)
 }
 
+/// Resolve the effective receiving PID and raw protection status for an
+/// on-screen `host` window at `at`, accounting for hosted remote view panels
+/// (e.g. a Protected App popover or panel hosted inside an unprotected window).
+pub(crate) fn resolve_user_display_target(at: (f64, f64), host: WindowTarget) -> (i32, bool) {
+    let remote = input::remote_panel_pid_at(at, host);
+    let host_prot = crate::autonomy::is_protected_pid_raw(host.pid);
+    let remote_prot = remote.is_some_and(crate::autonomy::is_protected_pid_raw);
+    let pid = if remote_prot {
+        remote.unwrap_or(host.pid)
+    } else if host_prot {
+        host.pid
+    } else {
+        remote.unwrap_or(host.pid)
+    };
+    (pid, host_prot || remote_prot)
+}
+
 fn observe_direct(
     display: DisplayId,
     area: Rect,
@@ -65,29 +82,36 @@ fn observe_direct(
     }
     let front_self_ui = front_pid == Some(me);
     let front_protected = front_pid.is_some_and(crate::autonomy::is_protected_pid_raw);
-    let (hit_pid, hit_self_ui, hit_unverified) = if let Some(target) = target_window {
+    let (hit_pid, hit_protected, hit_self_ui, hit_unverified) = if let Some(target) = target_window
+    {
         let on_screen = windows::on_user_display(display)
             .iter()
             .any(|w| w.target == target);
-        (on_screen.then_some(target.pid), target.pid == me, false)
+        let pid = on_screen.then_some(target.pid);
+        (
+            pid,
+            pid.is_some_and(crate::autonomy::is_protected_pid_raw),
+            target.pid == me,
+            false,
+        )
     } else if let Some(at) = point {
         match cg::user_display_hit_at(at) {
-            Some(hit) if hit.owner_known => (Some(hit.target.pid), hit.is_self_ui, false),
-            Some(_) => (None, front_self_ui, true),
-            None => (None, false, true),
+            Some(hit) if hit.owner_known => {
+                let (pid, protected) = resolve_user_display_target(at, hit.target);
+                (Some(pid), protected, hit.is_self_ui, false)
+            }
+            Some(_) => (None, front_protected, front_self_ui, true),
+            None => (None, false, false, true),
         }
     } else {
-        (None, false, false)
+        (None, false, false, false)
     };
-    let hit_protected = hit_pid.is_some_and(crate::autonomy::is_protected_pid_raw);
     let (to_hit_pid, to_hit_protected, to_hit_self_ui, to_hit_unverified) = match to_point {
         Some(at) => match cg::user_display_hit_at(at) {
-            Some(hit) if hit.owner_known => (
-                Some(hit.target.pid),
-                crate::autonomy::is_protected_pid_raw(hit.target.pid),
-                hit.is_self_ui,
-                false,
-            ),
+            Some(hit) if hit.owner_known => {
+                let (pid, protected) = resolve_user_display_target(at, hit.target);
+                (Some(pid), protected, hit.is_self_ui, false)
+            }
             Some(_) => (None, front_protected, front_self_ui, true),
             None => (None, false, false, true),
         },
@@ -406,8 +430,8 @@ fn execute_direct(
                 to,
                 button,
                 objc2_core_graphics::CGEventFlags(flags),
-                |pt, pressed| {
-                    if !pressed {
+                |pt, phase| match phase {
+                    real_input::DragPhase::Start => {
                         direct_containment_ok(display, area, user_allowed, ok, || {
                             let live =
                                 observe_direct(display, area, Some(from), Some(to), None, false);
@@ -424,7 +448,8 @@ fn execute_direct(
                             )
                             .err()
                         })
-                    } else {
+                    }
+                    real_input::DragPhase::Step => {
                         direct_containment_ok(display, area, user_allowed, ok, || {
                             let live = observe_direct(display, area, Some(pt), None, None, false);
                             let pid_allowed = live.hit_pid.is_some()
@@ -446,6 +471,87 @@ fn execute_direct(
                             .err()
                         })
                     }
+                    real_input::DragPhase::Release => {
+                        direct_containment_ok(display, area, user_allowed, ok, || {
+                            let live = observe_direct(display, area, Some(pt), None, None, false);
+                            // At the destination release point, require the
+                            // approved destination PID (`direct.to_pid`), never
+                            // accepting a different `direct.target_pid` that
+                            // shifted under `to` during the drag.
+                            let pid_allowed =
+                                direct.to_pid.is_some() && live.hit_pid == direct.to_pid;
+                            let step_lift = Lift {
+                                unrestricted: crate::autonomy::unrestricted(),
+                                user_allowed: user_allowed && pid_allowed,
+                            };
+                            verify_execution(
+                                direct.area,
+                                TargetExpectation::Pointer {
+                                    point: pt,
+                                    expect_pid: direct.to_pid,
+                                },
+                                &live,
+                                step_lift,
+                            )
+                            .err()
+                        })
+                    }
+                },
+                |current_at| {
+                    let safe_point = |p: (f64, f64)| -> bool {
+                        match cg::user_display_hit_at(p) {
+                            Some(hit) => {
+                                if hit.is_self_ui || !hit.owner_known {
+                                    return false;
+                                }
+                                let (_, protected) = resolve_user_display_target(p, hit.target);
+                                !protected
+                            }
+                            None => true,
+                        }
+                    };
+                    let live_area = cg::display_bounds(display);
+                    let search_area = if live_area.width > 0.0 && live_area.height > 0.0 {
+                        live_area
+                    } else {
+                        area
+                    };
+                    if current_at != to
+                        && search_area.contains(current_at)
+                        && safe_point(current_at)
+                    {
+                        return Some(current_at);
+                    }
+                    let scan_rect = |rect: Rect| -> Option<(f64, f64)> {
+                        if rect.width <= 0.0 || rect.height <= 0.0 {
+                            return None;
+                        }
+                        let mut fallback = None;
+                        for row in 0..5 {
+                            for col in 0..5 {
+                                let fx = (col as f64 + 0.5) / 5.0;
+                                let fy = (row as f64 + 0.5) / 5.0;
+                                let p = (rect.x + rect.width * fx, rect.y + rect.height * fy);
+                                if p == to || !safe_point(p) {
+                                    continue;
+                                }
+                                if cg::user_display_hit_at(p).is_none() {
+                                    return Some(p);
+                                }
+                                fallback.get_or_insert(p);
+                            }
+                        }
+                        fallback
+                    };
+                    if let Some(p) = scan_rect(search_area) {
+                        return Some(p);
+                    }
+                    for other in cg::active_displays().into_iter().filter(|&d| d != display) {
+                        if let Some(p) = scan_rect(cg::display_bounds(other)) {
+                            return Some(p);
+                        }
+                    }
+                    None
                 },
             )
         }
@@ -1060,47 +1166,70 @@ fn execute_drag(
                 && (plan.from_pid <= 0 || !unapproved_protected(plan.from_pid))
         },
         |current_at| {
-            // Find an unprotected point on `area` to release the mouse button
-            // on abort (NOT gated on `ok()`, so loan cancellation never forces
-            // a release over a newly protected destination).
-            let scene = sight.look(plan.target, plan.drop, area);
-            let protected_at = |p: (f64, f64)| {
-                scene.raw_hit_pids(p).is_some_and(|(tp, hp)| {
+            // Find an unprotected point on the live display bounds (or another
+            // active display if this one is 100% covered by Protected Apps) to
+            // release the mouse button on abort (NOT gated on `ok()`, so loan
+            // cancellation never forces a release over a protected destination).
+            let live_area = cg::display_bounds(display);
+            let search_area = if live_area.width > 0.0 && live_area.height > 0.0 {
+                live_area
+            } else {
+                area
+            };
+            let scene = sight.look(plan.target, plan.drop, search_area);
+            let protected_in = |sc: &input::DragScene, p: (f64, f64)| {
+                sc.raw_hit_pids(p).is_some_and(|(tp, hp)| {
                     unapproved_protected(tp) || (hp != tp && unapproved_protected(hp))
                 })
             };
-            let safe_non_drop = |p: (f64, f64)| {
-                area.contains(p) && !protected_at(p) && scene.under(p) != Some(plan.drop)
+            let safe_non_drop = |sc: &input::DragScene, rect: Rect, p: (f64, f64)| {
+                rect.contains(p) && !protected_in(sc, p) && sc.under(p) != Some(plan.drop)
             };
-            if area.contains(plan.from)
-                && !protected_at(plan.from)
+            if search_area.contains(plan.from)
+                && !protected_in(&scene, plan.from)
                 && scene.under(plan.from) == Some(plan.target)
             {
                 return Some(plan.from);
             }
-            if current_at != plan.to && safe_non_drop(current_at) {
+            if current_at != plan.to && safe_non_drop(&scene, search_area, current_at) {
                 return Some(current_at);
             }
-            let mut fallback = None;
-            for row in 0..5 {
-                for col in 0..5 {
-                    let fx = (col as f64 + 0.5) / 5.0;
-                    let fy = (row as f64 + 0.5) / 5.0;
-                    let p = (area.x + area.width * fx, area.y + area.height * fy);
-                    if !safe_non_drop(p) {
-                        continue;
-                    }
-                    if scene.raw_hit_pids(p).is_none() {
-                        return Some(p);
-                    }
-                    fallback.get_or_insert(p);
+            let scan_scene = |sc: &input::DragScene, rect: Rect| -> Option<(f64, f64)> {
+                if rect.width <= 0.0 || rect.height <= 0.0 {
+                    return None;
                 }
+                let mut fallback = None;
+                for row in 0..5 {
+                    for col in 0..5 {
+                        let fx = (col as f64 + 0.5) / 5.0;
+                        let fy = (row as f64 + 0.5) / 5.0;
+                        let p = (rect.x + rect.width * fx, rect.y + rect.height * fy);
+                        if !safe_non_drop(sc, rect, p) {
+                            continue;
+                        }
+                        if sc.raw_hit_pids(p).is_none() {
+                            return Some(p);
+                        }
+                        fallback.get_or_insert(p);
+                    }
+                }
+                fallback
+            };
+            if let Some(p) = scan_scene(&scene, search_area) {
+                return Some(p);
             }
-            if fallback.is_some() {
-                return fallback;
-            }
-            if area.contains(plan.from) && !protected_at(plan.from) {
+            if search_area.contains(plan.from) && !protected_in(&scene, plan.from) {
                 return Some(plan.from);
+            }
+            for other in cg::active_displays().into_iter().filter(|&d| d != display) {
+                let other_area = cg::display_bounds(other);
+                if other_area.width <= 0.0 || other_area.height <= 0.0 {
+                    continue;
+                }
+                let other_scene = sight.look(plan.target, plan.drop, other_area);
+                if let Some(p) = scan_scene(&other_scene, other_area) {
+                    return Some(p);
+                }
             }
             None
         },
