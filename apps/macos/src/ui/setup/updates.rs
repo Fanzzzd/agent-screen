@@ -78,7 +78,8 @@ impl Setup {
                 theme.secondary,
             );
         }
-        let confirm = (self.confirm == Some(Confirm::Restart)).then(|| {
+        let asking = self.confirm == Some(Confirm::Restart) && self.update.pending.is_some();
+        let confirm = asking.then(|| {
             let (go, cancel) = (self.shell.clone(), self.shell.clone());
             widgets::confirm_box(
                 "setup-update-restart",

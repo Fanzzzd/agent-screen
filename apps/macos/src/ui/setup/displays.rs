@@ -424,7 +424,7 @@ impl Setup {
             widgets::key_button(
                 "setup-aerospace",
                 t("Set Up…", "配置…"),
-                (self.aerospace == Some(Ignoring::Available)).then_some(theme.orange),
+                super::aerospace_unset(self.aerospace).then_some(theme.orange),
                 theme,
                 |_| native::send(Native::Menu(MenuAction::IgnoreInAeroSpace)),
             )

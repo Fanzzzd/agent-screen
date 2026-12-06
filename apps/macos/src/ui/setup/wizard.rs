@@ -100,13 +100,7 @@ impl Setup {
                 .when(locked, |d| d.opacity(0.45))
                 .when(can_go, |d| {
                     d.hover(|s| s.bg(theme.control)).on_click(move |_, _, cx| {
-                        local(&this, cx, move |setup, cx| {
-                            let (ready, connected) = (setup.ready(), setup.connected());
-                            if let Some(w) = &mut setup.wizard {
-                                w.go(n, ready, connected);
-                            }
-                            cx.notify();
-                        })
+                        local(&this, cx, move |setup, cx| setup.wizard_go(n, cx))
                     })
                 })
                 .child(number)
@@ -172,15 +166,7 @@ impl Setup {
         let this = self.this.clone();
         let to = move |n: u8| {
             let this = this.clone();
-            move |cx: &mut gpui::App| {
-                local(&this, cx, move |setup, cx| {
-                    let (ready, connected) = (setup.ready(), setup.connected());
-                    if let Some(w) = &mut setup.wizard {
-                        w.go(n, ready, connected);
-                    }
-                    cx.notify();
-                })
-            }
+            move |cx: &mut gpui::App| local(&this, cx, move |setup, cx| setup.wizard_go(n, cx))
         };
         let primary = match wizard.primary(ready, connected, prompt_done) {
             Primary::Continue { enabled } => widgets::key_button_if(

@@ -2462,6 +2462,9 @@ impl Shell {
         source: crate::autonomy::Source,
         cx: &mut Context<Self>,
     ) {
+        if self.confirm != Some(agent_screen_model::settings::Confirm::Unrestricted) {
+            return;
+        }
         self.confirm = None;
         self.core
             .update(cx, |core, cx| core.set_unrestricted(true, source, cx));
@@ -2485,6 +2488,9 @@ impl Shell {
         source: crate::autonomy::Source,
         cx: &mut Context<Self>,
     ) {
+        if self.confirm != Some(agent_screen_model::settings::Confirm::UserDisplays) {
+            return;
+        }
         self.confirm = None;
         self.core
             .update(cx, |core, cx| core.set_user_displays(true, source, cx));
@@ -2499,17 +2505,27 @@ impl Shell {
     }
 
     /// Show `confirm` in Settings, at its pane, closing any other: Settings
-    /// shows one question at a time.
+    /// shows one question at a time. While permissions miss, the setup
+    /// shows instead and nothing asks behind it.
     pub fn open_confirm(
         &mut self,
         confirm: agent_screen_model::settings::Confirm,
         cx: &mut Context<Self>,
     ) {
-        self.confirm = Some(confirm);
-        if self.reset == setup::ResetStep::Confirm {
-            self.reset = setup::ResetStep::Idle;
+        if !self.setup_ready() {
+            self.open_setup(cx);
+            self.push_setup(cx);
+            return;
         }
+        self.confirm = Some(confirm);
+        self.reset = setup::ResetStep::Idle;
         self.show_setup_pane(confirm.pane(), cx);
+    }
+
+    /// Permissions on and no restart pending, as Settings shows them: its
+    /// panes rather than the setup.
+    fn setup_ready(&self) -> bool {
+        !self.setup_preview && self.permissions.complete() && !self.restart
     }
 
     /// Cancel on any confirmation, or leaving its pane.
@@ -2576,6 +2592,7 @@ impl Shell {
     /// or a config file show without a click.
     pub fn settings_became_key(&mut self, cx: &mut Context<Self>) {
         notify::check();
+        self.core.update(cx, |core, cx| core.read_uc(cx));
         self.probe_agents(cx);
         self.check_aerospace(cx);
         self.check_spaces(cx);
@@ -2641,6 +2658,9 @@ impl Shell {
 
     /// Turn On YOLO, in the confirmation: the glow previews once for 2 s.
     pub fn confirm_yolo(&mut self, source: crate::autonomy::Source, cx: &mut Context<Self>) {
+        if self.confirm != Some(agent_screen_model::settings::Confirm::Yolo) {
+            return;
+        }
         self.confirm = None;
         let changed = self.core.update(cx, |core, cx| {
             core.choose_autonomy(agent_screen_model::autonomy::Mode::Yolo, source, cx)
@@ -5643,6 +5663,15 @@ impl Shell {
             }
             "setup" | "settings" => self.open_setup(cx),
             "setup-close" => self.close_setup(cx),
+            // The window closed as its red button closes it: only
+            // `window_closed` hears of it.
+            "setup-window-close" => {
+                if let Some(handle) = self.setup {
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    });
+                }
+            }
             // A pane, as a click in the sidebar selects it, even while
             // permissions miss and the wizard would show.
             surface
@@ -5793,10 +5822,7 @@ impl Shell {
                     "setup-agents-prompt" => "setup-agents-prompt",
                     _ => "setup-agents-prompt-done",
                 });
-                if self.setup.is_none() {
-                    self.open_setup(cx);
-                }
-                self.push_setup(cx);
+                self.show_setup_pane(agent_screen_model::settings::Pane::Agents, cx);
             }
             // Connect All Detected, as a click presses it.
             "setup-agents-connect-all" => self.connect_client(None, cx),
@@ -6610,7 +6636,7 @@ impl Shell {
             }
             MenuAction::IgnoreInAeroSpace => self.ignore_in_aerospace(cx),
             MenuAction::ConnectAgents => {
-                self.open_setup(cx);
+                self.show_setup_pane(agent_screen_model::settings::Pane::Agents, cx);
                 if self.agents.is_some() {
                     self.connect_client(None, cx);
                 } else {
@@ -7290,14 +7316,18 @@ impl Shell {
             sub.disabled(line);
         }
         sub.separator();
+        // Off, both open Settings' confirmation, as YOLO… does.
         let screens = sub.action(
-            t("Allow agents on your screens", "允许 agent 使用你的屏幕"),
+            if items.user_displays {
+                t("Allow agents on your screens", "允许 agent 使用你的屏幕")
+            } else {
+                t("Allow agents on your screens…", "允许 agent 使用你的屏幕…")
+            },
             MenuAction::ToggleUserDisplays,
         );
         if items.user_displays {
             native::set_checked(&screens);
         }
-        // Off, it opens Settings' confirmation, as YOLO… does.
         let free = sub.action(
             if items.unrestricted {
                 t("No restrictions", "不拦截任何弹窗与 app")
@@ -7917,6 +7947,12 @@ impl Shell {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             });
         }
+        self.forget_setup(cx);
+    }
+
+    /// What an open Settings window kept, cleared however it closed:
+    /// previews, an open confirmation or reset, a copied snippet.
+    fn forget_setup(&mut self, cx: &mut Context<Self>) {
         self.waiting = None;
         self.setup_preview = false;
         if self.location_preview {
@@ -7930,6 +7966,10 @@ impl Shell {
         self.notifications_preview = false;
         self.confirm = None;
         self.snippet_copied = None;
+        // setup-attention's shared Spaces, unless the card waits for it.
+        if !self.spaces_wanted {
+            self.spaces_preview = false;
+        }
         assist::hide();
         if !self.dock_windows_open() {
             leave_dock(cx);
@@ -7956,11 +7996,7 @@ impl Shell {
         }
         if self.setup.is_some_and(|h| h.window_id() == id) {
             self.setup = None;
-            self.waiting = None;
-            assist::hide();
-            if !self.dock_windows_open() {
-                leave_dock(cx);
-            }
+            self.forget_setup(cx);
         }
         if self.recordings.is_some_and(|h| h.window_id() == id) {
             self.recordings = None;
@@ -8399,12 +8435,14 @@ impl Shell {
                 name: client.name,
                 restart: client.restart,
                 pill: setup::pill_of(state, live.contains(&client.id)),
-                error: self
-                    .agent_errors
-                    .iter()
-                    .rev()
-                    .find(|(id, _)| *id == client.id)
-                    .map(|(_, e)| e.clone()),
+                error: setup::row_error(
+                    state,
+                    self.agent_errors
+                        .iter()
+                        .rev()
+                        .find(|(id, _)| *id == client.id)
+                        .map(|(_, e)| e.clone()),
+                ),
             });
         Some(rows.collect())
     }
@@ -8569,7 +8607,6 @@ impl Shell {
                 a.setting.unrestricted,
             )
         };
-        let confirm = self.confirm;
         let update_state = setup::UpdateState {
             available: update::available() || self.update_preview,
             pending: if self.update_preview {
@@ -8579,6 +8616,12 @@ impl Shell {
             },
             agents_using: agent_screen_model::update::agents_using(&self.display_uses(cx)),
         };
+        if update_state.pending.is_none()
+            && self.confirm == Some(agent_screen_model::settings::Confirm::Restart)
+        {
+            self.confirm = None;
+        }
+        let confirm = self.confirm;
         self.settings_displays = self.settings_displays(cx);
         let displays = self.settings_displays.clone();
         let glow_caption = self.glow_caption && self.glow_preview.is_some();

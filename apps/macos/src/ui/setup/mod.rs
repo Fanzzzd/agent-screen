@@ -196,6 +196,25 @@ pub fn pill_of(state: &agent_screen_mcp::install::State, live: bool) -> Pill {
     }
 }
 
+/// The line under a client: why its last Connect failed, else why its
+/// config can't be read.
+pub fn row_error(
+    state: &agent_screen_mcp::install::State,
+    action: Option<String>,
+) -> Option<String> {
+    use agent_screen_mcp::install::State;
+    action.or_else(|| match state {
+        State::InvalidConfig(e) => Some(e.clone()),
+        _ => None,
+    })
+}
+
+/// AeroSpace leaves Agent Displays to it: not set up, whether its build
+/// has the option or not (Set Up… explains either).
+pub fn aerospace_unset(ignoring: Option<Ignoring>) -> bool {
+    matches!(ignoring, Some(Ignoring::Available | Ignoring::Unsupported))
+}
+
 /// The test prompt, before or after an agent loads the tools.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Prompt {
@@ -442,7 +461,7 @@ impl Setup {
         Facts {
             notifications_denied: self.notifications == notify::Auth::Denied,
             spaces_shared: self.spaces_shared,
-            aerospace_unset: self.aerospace == Some(Ignoring::Available),
+            aerospace_unset: aerospace_unset(self.aerospace),
             aerospace_pinned: !self.pinned.is_empty(),
             park_conflict: self.park_conflict(),
             colorsync_outdated: self.colorsync == Some(Helper::Outdated),
@@ -483,6 +502,9 @@ impl Setup {
             self.scroll.set_offset(gpui::point(px(0.), px(0.)));
             if self.confirm.is_some_and(|c| c.pane() != pane) {
                 tell(&self.shell, cx, |shell, cx| shell.close_confirm(cx));
+            }
+            if pane != Pane::Permissions && self.reset != ResetStep::Idle {
+                tell(&self.shell, cx, |shell, cx| shell.cancel_reset(cx));
             }
         }
         cx.notify();
@@ -530,6 +552,19 @@ impl Setup {
         self.wizard = None;
         self.pane = Pane::Overview;
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    /// A step in the rail or the footer: there, scrolled to the top.
+    pub(super) fn wizard_go(&mut self, n: u8, cx: &mut Context<Self>) {
+        let (ready, connected) = (self.ready(), self.connected());
+        if let Some(w) = &mut self.wizard {
+            let before = w.current(ready);
+            w.go(n, ready, connected);
+            if w.current(ready) != before {
+                self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+            }
+        }
         cx.notify();
     }
 
@@ -914,6 +949,28 @@ mod tests {
     use super::*;
     use agent_screen_mcp::install::State;
     use agent_screen_model::arrangement::ParkMode;
+
+    #[test]
+    fn an_unreadable_config_says_why_unless_a_connect_failed() {
+        let bad = State::InvalidConfig("expected a value at line 4".into());
+        assert_eq!(
+            row_error(&bad, None).as_deref(),
+            Some("expected a value at line 4")
+        );
+        assert_eq!(
+            row_error(&bad, Some("denied".into())).as_deref(),
+            Some("denied")
+        );
+        assert_eq!(row_error(&State::NotConnected, None), None);
+    }
+
+    #[test]
+    fn stock_aerospace_counts_as_not_set_up() {
+        assert!(aerospace_unset(Some(Ignoring::Available)));
+        assert!(aerospace_unset(Some(Ignoring::Unsupported)));
+        assert!(!aerospace_unset(Some(Ignoring::Yes)));
+        assert!(!aerospace_unset(None));
+    }
 
     #[test]
     fn the_side_line_names_the_side_and_warns_only_for_a_manual_conflict() {

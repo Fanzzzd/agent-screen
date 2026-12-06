@@ -219,7 +219,7 @@ impl Setup {
                 ),
                 t(
                     "Agents may then use your main and external displays via use_display, still under Autonomy Mode. Their input waits in the Input Queue. Turning it off stops this at once.",
-                    "agent 将可通过 use_display 使用你的主屏与副屏，仍受自主模式约束，输入经过输入队列。关闭后立即停止。",
+                    "Agent 将可通过 use_display 使用你的主屏与副屏，仍受自主模式约束，输入经过输入队列。关闭后立即停止。",
                 ),
                 t("Turn On", "开启"),
                 true,
@@ -295,10 +295,17 @@ impl Setup {
         });
         let mut row = widgets::row()
             .title(t("No restrictions", "不拦截任何弹窗与 app"))
-            .detail(t(
-                "Agent Screen doesn’t stop agents at protected apps, macOS prompts, password fields or kept windows",
-                "Agent Screen 不再拦截受保护的 app、系统弹窗、密码框和保留窗口",
-            ))
+            .detail(if on {
+                t(
+                    "Agent Screen doesn’t stop agents at protected apps, macOS prompts, password fields or kept windows",
+                    "Agent Screen 不再拦截受保护的 app、系统弹窗、密码框和保留窗口",
+                )
+            } else {
+                t(
+                    "Lets agents past protected apps, macOS prompts, password fields and kept windows",
+                    "允许 agent 越过受保护的 app、系统弹窗、密码框和保留窗口",
+                )
+            })
             .action(toggle);
         if on {
             row = row.note(

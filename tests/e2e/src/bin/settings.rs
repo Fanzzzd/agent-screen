@@ -1,7 +1,8 @@
 //! The Settings window, in English and Chinese: it opens at 760 × 660 and
 //! stays that size on every pane, the wizard and the confirmations; Escape
 //! closes an open confirmation before the window, and setup-close closes
-//! it. Captures every pane (the long ones also scrolled to the end), the
+//! it. A question is gone after the close button, Reset's after its pane
+//! is left, and none opens from the menu while permissions miss. Captures every pane (the long ones also scrolled to the end), the
 //! three wizard steps, Needs You with made-up faults and a jump from it,
 //! and each inline confirmation under target/e2e. It shows on the user's
 //! screen and takes the keyboard for a few seconds.
@@ -131,6 +132,48 @@ fn test(lang: &str) -> Result<()> {
         window().is_none(),
         "",
     );
+    // The red close button forgets the open question: reopened, Escape
+    // closes the window.
+    show("setup-confirm-yolo")?;
+    show("setup-window-close")?;
+    check(
+        &format!("{tag}: the close button closes it"),
+        window().is_none(),
+        "",
+    );
+    show("settings")?;
+    show("setup-escape")?;
+    check(
+        &format!("{tag}: reopened after the close button, no question is left"),
+        window().is_none(),
+        "",
+    );
+    // Reset Permissions' question ends when its pane is left.
+    show("setup-reset-confirm")?;
+    show("setup-pane-overview")?;
+    show("setup-escape")?;
+    check(
+        &format!("{tag}: leaving Permissions ends Reset's question"),
+        window().is_none(),
+        "",
+    );
+    // From the menu while permissions miss: Settings opens at the setup,
+    // with no question hidden behind it.
+    show("setup-wizard-1")?;
+    let r = control.call("debugShow", json!({ "surface": "autonomy-yolo" }))?;
+    sleep_ms(500);
+    check(
+        &format!("{tag}: YOLO asks nothing while permissions miss"),
+        r["confirming"] == false && r["mode"] != "yolo",
+        r.to_string(),
+    );
+    show("setup-escape")?;
+    check(
+        &format!("{tag}: so Escape closes the setup"),
+        window().is_none(),
+        "",
+    );
+
     show("settings")?;
     show("setup-close")?;
     check(

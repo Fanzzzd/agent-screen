@@ -106,9 +106,13 @@ impl Setup {
                             .child(div().text_color(color).child(label))
                             .into_any_element();
                         let row = base.title_el(title).action(self.client_action(client, theme));
-                        let row = match &client.error {
-                            Some(error) => row.note(error.clone(), theme.orange),
-                            None => row.detail(t(
+                        let row = match (&client.error, client.pill) {
+                            (Some(error), _) => row.note(error.clone(), theme.orange),
+                            (None, super::Pill::Invalid) => row.detail(t(
+                                "Agent Screen can't read its config and left it as it is",
+                                "无法读取其配置，Agent Screen 未作改动",
+                            )),
+                            (None, _) => row.detail(t(
                                 "Its config points to an old copy of Agent Screen",
                                 "配置指向旧位置的 Agent Screen",
                             )),
@@ -251,10 +255,13 @@ impl Setup {
             )
             .into_any_element()
         };
-        let list: Vec<AnyElement> = connected
-            .iter()
+        // In the Agent pane's order, so live clients come first.
+        let list: Vec<AnyElement> = rules::groups(&self.pairs(), &self.order)
+            .listed
+            .into_iter()
+            .filter(|&i| rows[i].pill.connected())
             .take(3)
-            .map(|r| self.client_row(r, false, theme))
+            .map(|i| self.client_row(&rows[i], false, theme))
             .collect();
         div()
             .flex()
@@ -304,7 +311,7 @@ impl Setup {
         let row = if n == 0 {
             row.detail(t(
                 "None open. An agent creates one when it needs a screen.",
-                "暂无。agent 需要屏幕时会自己创建。",
+                "暂无。Agent 需要屏幕时会自己创建。",
             ))
         } else {
             row.action(widgets::busy(tf!("{n} open", "{n} 块"), theme))
