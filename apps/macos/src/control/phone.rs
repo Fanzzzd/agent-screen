@@ -66,7 +66,7 @@ pub(super) fn phone_for(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) -
 fn ended(handle: DisplayId, reason: EndReason, own: bool) -> ControlError {
     ControlError::ended_for(
         agent_screen_model::ended::ended_message(handle, DisplayKind::Phone, reason, own),
-        own || reason == EndReason::ClosedByUser,
+        own,
     )
 }
 
@@ -83,8 +83,9 @@ fn owned_phone(
 ) -> Result<PhoneInfo, ControlError> {
     let caller_key = session_key(core, connection, p, cx);
     core.read_with(cx, |c, _| {
+        let own = c.phones.was_owned_by(phone_id, &caller_key, connection);
         let Some(phone) = c.phones.get(phone_id) else {
-            return Err(ended(handle, EndReason::Disconnected, true));
+            return Err(ended(handle, EndReason::Disconnected, own));
         };
         let Some(owner) = &phone.owner else {
             let reason = if c.phones.kept.contains(phone_id) {
@@ -92,7 +93,7 @@ fn owned_phone(
             } else {
                 EndReason::Finished
             };
-            return Err(ended(handle, reason, true));
+            return Err(ended(handle, reason, own));
         };
         if owner.session_key != caller_key && owner.connection != connection {
             return Err(ControlError::invalid(format!(

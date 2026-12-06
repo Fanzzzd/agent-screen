@@ -492,6 +492,10 @@ pub struct Phones {
     /// Display handles by phone, stable for the app's run so a phone
     /// unplugged and plugged back keeps its `display_id`.
     handles: BTreeMap<PhoneId, u32>,
+    /// Last session `(session_key, connection)` that attached each phone in
+    /// this app run, preserved across detach/unplug so an ended-display reply
+    /// knows whether the calling session owned it in the current run.
+    last_owner: BTreeMap<PhoneId, (String, u64)>,
 }
 
 impl Phones {
@@ -604,6 +608,14 @@ impl Phones {
         }
     }
 
+    /// Whether `(session_key, connection)` was the last owner of `phone_id` in
+    /// this app run.
+    pub fn was_owned_by(&self, phone_id: &str, session_key: &str, connection: u64) -> bool {
+        self.last_owner.get(phone_id).is_some_and(|(key, conn)| {
+            (!session_key.is_empty() && key == session_key) || *conn == connection
+        })
+    }
+
     /// Attach `owner` to `phone_id`, clearing any prior Kept mark.
     pub fn attach(
         &mut self,
@@ -618,6 +630,10 @@ impl Phones {
             .owner
             .as_ref()
             .is_some_and(|o| o.session_key == owner.session_key);
+        self.last_owner.insert(
+            phone_id.to_string(),
+            (owner.session_key.clone(), owner.connection),
+        );
         phone.owner = Some(owner);
         if !same_session {
             phone.takeover = false;
