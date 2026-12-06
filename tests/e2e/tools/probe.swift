@@ -25,6 +25,7 @@
 //   probe tap SECONDS OUT     record scroll events at the HID level, listen only
 //   probe bounds ID           a display's frame in global points, "x y w h"
 //   probe units               every online display's unit number, "id unit" per line
+//   probe picture ID          the file display ID shows as its desktop picture, as macOS keeps it, or nothing
 //   probe reconfigurations S  how many display reconfigurations begin within S seconds
 //   probe differ PNG PNG      mean RGB difference of two images, 0-255, below the menu bar
 //   probe video FILE          a video's duration in seconds and its frame size, "s w h"
@@ -147,6 +148,15 @@ case "reconfigurations":
     exit(0)
   }
   NSApplication.shared.run()
+case "picture":
+  // What NSWorkspace says display ID wears, read in this process: macOS
+  // keeps the setting, not the app that set it.
+  let id = UInt32(args[2])!
+  let key = NSDeviceDescriptionKey("NSScreenNumber")
+  if let screen = NSScreen.screens.first(where: { ($0.deviceDescription[key] as? NSNumber)?.uint32Value == id }),
+     let url = NSWorkspace.shared.desktopImageURL(for: screen) {
+    print(url.path)
+  }
 case "units":
   // Every online display, the closet included: "id unit" per line.
   var ids = [CGDirectDisplayID](repeating: 0, count: 32)

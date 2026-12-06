@@ -85,6 +85,31 @@ pub fn element_attribute(element: &AXUIElement, name: &str) -> Option<Element> {
     attribute(element, name)?.downcast::<AXUIElement>().ok()
 }
 
+/// Read an element attribute, distinguishing genuine absence (`Ok(None)` for
+/// `AXError::NoValue` / `AXError::AttributeUnsupported`) from AX read errors
+/// such as timeouts or `CannotComplete` (`Err(error)`).
+pub fn try_element_attribute(
+    element: &AXUIElement,
+    name: &str,
+) -> Result<Option<Element>, AXError> {
+    let name = CFString::from_str(name);
+    let mut value: *const CFType = std::ptr::null();
+    let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
+    if matches!(error, AXError::NoValue | AXError::AttributeUnsupported)
+        || (error == AXError::Success && value.is_null())
+    {
+        return Ok(None);
+    }
+    if error != AXError::Success {
+        return Err(error);
+    }
+    let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value as *mut CFType)) };
+    value
+        .downcast::<AXUIElement>()
+        .map(Some)
+        .map_err(|_| AXError::Failure)
+}
+
 pub fn elements_attribute(element: &AXUIElement, name: &str) -> Vec<Element> {
     attribute(element, name)
         .map(|v| elements(&v))
@@ -128,6 +153,91 @@ pub fn string_attribute(element: &AXUIElement, name: &str) -> Option<String> {
     )
 }
 
+fn try_string_attribute(element: &AXUIElement, name: &str) -> Result<Option<String>, AXError> {
+    let name = CFString::from_str(name);
+    let mut value: *const CFType = std::ptr::null();
+    let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
+    if matches!(error, AXError::NoValue | AXError::AttributeUnsupported)
+        || (error == AXError::Success && value.is_null())
+    {
+        return Ok(None);
+    }
+    if error != AXError::Success {
+        return Err(error);
+    }
+    let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value as *mut CFType)) };
+    value
+        .downcast_ref::<CFString>()
+        .map(|s| Some(s.to_string()))
+        .ok_or(AXError::Failure)
+}
+
+/// Outcome of reading a string Accessibility attribute with a bounded timeout.
+/// Distinguishes a confirmed absence (`NoValue`) from a timeout, AX error, or
+/// deadline cutoff (`Unavailable`) so a failed/timed-out first read can never
+/// be mistaken for an unreadable element and turn an unverified write into
+/// success.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StringRead {
+    Text(String),
+    /// Confirmed no string value (`AXError::NoValue`, `AttributeUnsupported`,
+    /// null, or non-string attribute).
+    NoValue,
+    /// Timeout, AX error (e.g. `CannotComplete`), or remaining budget below
+    /// `MIN_READ_TIMEOUT`.
+    Unavailable,
+}
+
+/// Shortest messaging timeout we ever pass to `AXUIElementSetMessagingTimeout`
+/// (since `0.0` resets to the 1 s global default). Callers check remaining
+/// budget against this floor and skip the read instead of rounding up past
+/// their deadline.
+pub const MIN_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Read a string attribute bounded by an absolute `deadline` without mutating
+/// the messaging timeout on `element` (which may be shared across overlapping
+/// calls via the numbered-element cache). Callers bound wall-clock latency
+/// off-thread via `deadline` while the global 1 s AX timeout caps any hung IPC.
+/// Returns `StringRead::Unavailable` immediately without calling Accessibility
+/// when less than `MIN_READ_TIMEOUT` remains.
+pub fn try_string_attribute_until(
+    element: &AXUIElement,
+    name: &str,
+    deadline: std::time::Instant,
+) -> StringRead {
+    let name = CFString::from_str(name);
+    let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+        return StringRead::Unavailable;
+    };
+    if remaining < MIN_READ_TIMEOUT {
+        return StringRead::Unavailable;
+    }
+    if std::time::Instant::now() >= deadline {
+        return StringRead::Unavailable;
+    }
+    let mut value: *const CFType = std::ptr::null();
+    let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
+    if std::time::Instant::now() >= deadline {
+        if error == AXError::Success && !value.is_null() {
+            let _ = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value as *mut CFType)) };
+        }
+        return StringRead::Unavailable;
+    }
+    if matches!(error, AXError::NoValue | AXError::AttributeUnsupported)
+        || (error == AXError::Success && value.is_null())
+    {
+        return StringRead::NoValue;
+    }
+    if error != AXError::Success {
+        return StringRead::Unavailable;
+    }
+    let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value as *mut CFType)) };
+    match value.downcast_ref::<CFString>() {
+        Some(s) => StringRead::Text(s.to_string()),
+        None => StringRead::NoValue,
+    }
+}
+
 /// Whether the app lets clients change the attribute.
 pub fn settable(element: &AXUIElement, name: &str) -> bool {
     let name = CFString::from_str(name);
@@ -166,6 +276,50 @@ pub fn set_attribute_if(
     }
     let name = CFString::from_str(name);
     Some(unsafe { element.set_attribute_value(&name, value) } == AXError::Success)
+}
+
+/// Take the process's App Turn, then compute the attribute value (or abort by
+/// returning `None`) after App Turn admission so both the guard check and the
+/// value itself reflect post-App-Turn state immediately before writing.
+fn set_computed_attribute_if<T: AsRef<CFType>>(
+    element: &AXUIElement,
+    name: &str,
+    compute: impl FnOnce() -> Option<T>,
+) -> Option<bool> {
+    if !input_turn(element) {
+        return None;
+    }
+    let value = compute()?;
+    let name = CFString::from_str(name);
+    Some(unsafe { element.set_attribute_value(&name, value.as_ref()) } == AXError::Success)
+}
+
+/// Take the process's App Turn, re-check `allowed`, and set the attribute
+/// only if `allowed` still returns `true`, preserving the distinction between
+/// a definite refusal (`Action::NotTaken`) and an uncertain error or timeout
+/// (`Action::Unsure`) where the write may still have applied.
+pub fn set_attribute_result_if(
+    element: &AXUIElement,
+    name: &str,
+    value: &CFType,
+    allowed: impl FnOnce() -> bool,
+) -> Option<Action> {
+    if !input_turn(element) {
+        return None;
+    }
+    if !allowed() {
+        return None;
+    }
+    let name = CFString::from_str(name);
+    Some(match unsafe { element.set_attribute_value(&name, value) } {
+        AXError::Success => Action::Done,
+        AXError::ActionUnsupported
+        | AXError::AttributeUnsupported
+        | AXError::IllegalArgument
+        | AXError::InvalidUIElement
+        | AXError::NoValue => Action::NotTaken,
+        error => Action::Unsure(error),
+    })
 }
 
 /// Set an attribute and return the app's answer.
@@ -265,6 +419,31 @@ pub fn action_result(element: &AXUIElement, action: &str) -> Action {
     }
 }
 
+/// Take the process's App Turn, re-check `allowed`, and perform `action` only
+/// if `allowed` still returns `true`. Returns `None` when aborted.
+pub fn action_result_if(
+    element: &AXUIElement,
+    action: &str,
+    allowed: impl FnOnce() -> bool,
+) -> Option<Action> {
+    if !input_turn(element) {
+        return None;
+    }
+    if !allowed() {
+        return None;
+    }
+    let action = CFString::from_str(action);
+    Some(match unsafe { element.perform_action(&action) } {
+        AXError::Success => Action::Done,
+        AXError::ActionUnsupported
+        | AXError::AttributeUnsupported
+        | AXError::IllegalArgument
+        | AXError::InvalidUIElement
+        | AXError::NoValue => Action::NotTaken,
+        error => Action::Unsure(error),
+    })
+}
+
 /// Make `target` its app's main window, as a click on it would, without
 /// the focus event that would end the front app's text input session.
 /// Open a URL in this browser window through its address field. Safari
@@ -357,20 +536,34 @@ pub fn make_main(target: WindowTarget) -> bool {
     host_window_element(target).is_some_and(|w| set_attribute(&w, "AXMain", CFBoolean::new(true)))
 }
 
-/// Like `make_main`, but re-checks `allowed` after taking App Turn and skips
-/// the `AXMain` write when `allowed` returns `false`.
+/// As `make_main`, but re-checks `allowed()` after host window resolution and
+/// App Turn acquisition immediately before writing `AXMain`.
 pub fn make_main_if(target: WindowTarget, allowed: impl FnOnce() -> bool) -> bool {
-    host_window_element(target)
-        .and_then(|w| set_attribute_if(&w, "AXMain", CFBoolean::new(true), allowed))
-        .unwrap_or(false)
+    host_window_element(target).is_some_and(|w| {
+        set_attribute_result_if(&w, "AXMain", CFBoolean::new(true), allowed) == Some(Action::Done)
+    })
 }
 
 pub fn enclosing_window_id(element: &AXUIElement) -> Option<u32> {
     enclosing_window_id_with_timeout(element, 0.1)
 }
 
+/// Runs `reset` when dropped, so every return path of a function runs it.
+struct ResetOnDrop<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for ResetOnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 fn enclosing_window_id_with_timeout(element: &AXUIElement, timeout: f32) -> Option<u32> {
     unsafe { element.set_messaging_timeout(timeout) };
+    // `element` may be one the caller stores (a numbered element): put its
+    // timeout back to the system default (0.0) on every way out.
+    let _reset = ResetOnDrop(|| {
+        unsafe { element.set_messaging_timeout(0.0) };
+    });
     if let Some(id) = window_id(element) {
         return Some(id);
     }
@@ -388,6 +581,55 @@ fn enclosing_window_id_with_timeout(element: &AXUIElement, timeout: f32) -> Opti
         return window_id(&w);
     }
     None
+}
+
+/// Strict enclosing-window walk without `AXWindow` fallback: walks `AXParent`
+/// up to 64 hops, stops immediately if it reaches an `AXSheet` whose window ID
+/// is unreadable or any ancestor whose `AXRole` cannot be read (never climbing
+/// past an unverified sheet into its host window), and returns `None` on any
+/// AX error or unresolved chain.
+fn strict_enclosing_window_id_walk<T>(
+    start: T,
+    mut read_window_id: impl FnMut(&T) -> Option<u32>,
+    mut read_role: impl FnMut(&T) -> Result<Option<String>, AXError>,
+    mut read_parent: impl FnMut(&T) -> Result<Option<T>, AXError>,
+) -> Option<u32> {
+    let mut current = start;
+    for _ in 0..=64 {
+        if let Some(id) = read_window_id(&current) {
+            return Some(id);
+        }
+        match read_role(&current) {
+            Ok(Some(role)) if role != "AXSheet" => {}
+            _ => return None,
+        }
+        match read_parent(&current) {
+            Ok(Some(parent)) => current = parent,
+            Ok(None) | Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn strict_enclosing_window_id(element: &Element) -> Option<u32> {
+    const TIMEOUT: f32 = 0.1;
+    unsafe { element.set_messaging_timeout(TIMEOUT) };
+    let _reset = ResetOnDrop(|| {
+        unsafe { element.set_messaging_timeout(0.0) };
+    });
+    let mut is_root = true;
+    strict_enclosing_window_id_walk(
+        element.clone(),
+        |el| {
+            if !is_root {
+                unsafe { el.set_messaging_timeout(TIMEOUT) };
+            }
+            is_root = false;
+            window_id(el)
+        },
+        |el| try_string_attribute(el, "AXRole"),
+        |el| try_element_attribute(el, "AXParent"),
+    )
 }
 
 /// The window an app sends keys to: its focused window. Asked before input,
@@ -1482,10 +1724,23 @@ fn bounds_for_range(element: &AXUIElement, location: usize, length: usize) -> Op
     })
 }
 
-pub fn set_selected_range(element: &AXUIElement, (start, length): (usize, usize)) -> bool {
+pub fn selected_range(element: &AXUIElement) -> Option<(usize, usize)> {
+    let range = attribute(element, "AXSelectedTextRange").and_then(|v| range_value(&v))?;
+    let start = usize::try_from(range.location).ok()?;
+    let length = usize::try_from(range.length).ok()?;
+    Some((start, length))
+}
+
+/// Take the process's App Turn, re-check `allowed`, and update
+/// `AXSelectedTextRange` only if `allowed` still returns `true`.
+pub fn set_selected_range_if(
+    element: &AXUIElement,
+    (start, length): (usize, usize),
+    allowed: impl FnOnce() -> bool,
+) -> Option<bool> {
     let range = objc2_core_foundation::CFRange::new(start as isize, length as isize);
-    ax_value(AXValueType::CFRange, &range)
-        .is_some_and(|value| set_attribute(element, "AXSelectedTextRange", &value))
+    let value = ax_value(AXValueType::CFRange, &range)?;
+    set_attribute_if(element, "AXSelectedTextRange", &value, allowed)
 }
 
 use agent_screen_model::menu_press::{MenuWalkStep, menu_item_walk_step};
@@ -2298,31 +2553,215 @@ pub fn focused_text(target: WindowTarget) -> Option<Element> {
         })
 }
 
-/// Select all the text in `pid`'s focused text element. Select All in a
-/// menu acts on the key window's first responder, which an app in the
-/// background doesn't have, so neither its menu item nor a posted cmd+a
+/// What `AXFocusedUIElement` tells `select_all` about the target window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusedState {
+    /// No `AXFocusedUIElement` exists in the app.
+    None,
+    /// Focused element is confirmed in another window while this app is in
+    /// the background.
+    OtherBackgroundWindow,
+    /// Focused element is in another window while this app is frontmost
+    /// (the user's window): never write `AXFocused` on `first_text`.
+    OtherFrontWindow,
+    /// Focused element exists, and its owning window could not be read:
+    /// leave focus alone rather than moving it to `first_text`.
+    OwnerUnknown,
+    /// Focused element is in `target.window_id` (directly or via its
+    /// enclosing sheet), and whether it holds a string `AXValue`.
+    InTarget { has_text: bool },
+}
+
+/// Where `select_all` looks for the text to select.
+#[derive(Debug, PartialEq, Eq)]
+enum SelectAllTarget {
+    /// The focused element of the window, which holds text.
+    Focused,
+    /// Leave focus where it is and let the caller post cmd+a (or run its
+    /// reachability check).
+    Key,
+    /// Nothing in the window has focus: take its first text field.
+    FirstText,
+}
+
+fn select_all_target(state: FocusedState) -> SelectAllTarget {
+    match state {
+        FocusedState::InTarget { has_text: true } => SelectAllTarget::Focused,
+        FocusedState::InTarget { has_text: false }
+        | FocusedState::OwnerUnknown
+        | FocusedState::OtherFrontWindow => SelectAllTarget::Key,
+        FocusedState::None | FocusedState::OtherBackgroundWindow => SelectAllTarget::FirstText,
+    }
+}
+
+fn classify_select_all_focus(
+    focused_lookup: Result<bool, ()>,
+    owner_window_id: Option<u32>,
+    target_window_id: u32,
+    app_is_frontmost: bool,
+    has_text: bool,
+) -> FocusedState {
+    match focused_lookup {
+        Err(()) => return FocusedState::OwnerUnknown,
+        Ok(false) => {
+            return if app_is_frontmost {
+                FocusedState::OtherFrontWindow
+            } else {
+                FocusedState::None
+            };
+        }
+        Ok(true) => {}
+    }
+    match owner_window_id {
+        Some(id) if id == target_window_id => FocusedState::InTarget { has_text },
+        Some(_) if app_is_frontmost => FocusedState::OtherFrontWindow,
+        Some(_) => FocusedState::OtherBackgroundWindow,
+        None => FocusedState::OwnerUnknown,
+    }
+}
+
+/// Whether `pid` currently owns frontmost activation or global keyboard focus,
+/// queried live (not from cached NSWorkspace activation notifications).
+/// Queries AX global focus FIRST (failing closed if AX returns `None`), then
+/// checks fast NSWorkspace `frontmost_pid()` AFTER the AX query so an
+/// activation occurring during the AX query is never missed.
+fn is_app_active(pid: i32) -> bool {
+    focused_app_pid().is_none_or(|p| p == pid) || super::app::frontmost_pid() == Some(pid)
+}
+
+fn same_optional_element(a: &Option<Element>, b: &Option<Element>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => **x == **y,
+        _ => false,
+    }
+}
+
+fn select_all_focus_state(target: WindowTarget) -> (Option<Element>, Option<String>, FocusedState) {
+    // Sample app activation BOTH before and after the blocking AX lookup so
+    // an app coming forward during `AXFocusedUIElement` or parent traversal
+    // never slips through as a background app eligible for `FirstText`.
+    let front_before = is_app_active(target.pid);
+    // Distinguish genuine absence of a focused element from AX read failure,
+    // and resolve window ownership strictly via `AXParent` (no `AXWindow`
+    // fallback, which would misattribute a sheet's element to its host).
+    match try_element_attribute(&application(target.pid), "AXFocusedUIElement") {
+        Err(_) => {
+            let is_front = front_before || is_app_active(target.pid);
+            (
+                None,
+                None,
+                classify_select_all_focus(Err(()), None, target.window_id, is_front, false),
+            )
+        }
+        Ok(None) => {
+            let is_front = front_before || is_app_active(target.pid);
+            // Re-check `AXFocusedUIElement` AFTER `is_app_active` so a list or
+            // control that gained focus during the activation lookup cannot be
+            // displaced by `FirstText`.
+            let still_none = matches!(
+                try_element_attribute(&application(target.pid), "AXFocusedUIElement"),
+                Ok(None)
+            );
+            if !still_none {
+                return (
+                    None,
+                    None,
+                    classify_select_all_focus(Err(()), None, target.window_id, is_front, false),
+                );
+            }
+            (
+                None,
+                None,
+                classify_select_all_focus(Ok(false), None, target.window_id, is_front, false),
+            )
+        }
+        Ok(Some(el)) => {
+            let owner = strict_enclosing_window_id(&el);
+            let live_text = if owner == Some(target.window_id) {
+                string_attribute(&el, "AXValue")
+            } else {
+                None
+            };
+            let has_text = live_text.is_some();
+            // When the focused element is already in `target`, `classify_select_all_focus`
+            // ignores `app_is_frontmost` — skip the extra blocking `is_app_active`
+            // IPC so `still_same` runs immediately after reading `AXValue`.
+            let is_front = if owner == Some(target.window_id) {
+                front_before
+            } else {
+                front_before || is_app_active(target.pid)
+            };
+            // Re-read `AXFocusedUIElement` AFTER the blocking owner/value reads
+            // so a same-app focus change (e.g. text field -> list) during those
+            // reads cannot pass as the old field.
+            let still_same = try_element_attribute(&application(target.pid), "AXFocusedUIElement")
+                .ok()
+                .flatten()
+                .is_some_and(|now| *now == *el);
+            if !still_same {
+                return (
+                    None,
+                    None,
+                    classify_select_all_focus(Err(()), None, target.window_id, is_front, false),
+                );
+            }
+            let state =
+                classify_select_all_focus(Ok(true), owner, target.window_id, is_front, has_text);
+            (Some(el), live_text, state)
+        }
+    }
+}
+
 /// selects anything there.
-pub fn select_all(target: WindowTarget) -> bool {
-    // An app that hasn't had a click yet may have no focused element: take
-    // the window's first text field and focus it.
-    // The app's focused element may be in another of its windows, the
-    // user's: use it only when it is in this one.
-    let focused = element_attribute(&application(target.pid), "AXFocusedUIElement")
-        .filter(|e| string_attribute(e, "AXValue").is_some())
-        .filter(|e| {
-            element_attribute(e, "AXWindow")
-                .and_then(|w| window_id(&w))
-                .is_some_and(|id| id == target.window_id)
-        })
-        .or_else(|| {
-            let window = window_or_sheet(target)?;
-            let field = first_text(&window, 0, &mut 0)?;
-            set_attribute(&field, "AXFocused", CFBoolean::new(true));
-            Some(field)
-        });
+pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
+    if stopped() {
+        return false;
+    }
+    let (initial_focused_el, _initial_text, state) = select_all_focus_state(target);
+    if stopped() {
+        return false;
+    }
+    let mut from_first_text = false;
+    let focused = match select_all_target(state) {
+        SelectAllTarget::Focused => initial_focused_el.clone(),
+        // A non-text element has focus, ownership is unreadable, or another
+        // window of a frontmost app holds focus: leave focus untouched.
+        SelectAllTarget::Key => return false,
+        // A background app with no focused element in this window: take the
+        // window's first text field and focus it ONLY if Takeover has not
+        // started, the app is still in the background, and focus has not moved
+        // to another element (including in another background window) during
+        // the tree walk or App Turn wait. Require `Some(true)` so a refused
+        // focus write never suppresses the native Cmd+A chord.
+        SelectAllTarget::FirstText => {
+            from_first_text = true;
+            let window = window_or_sheet(target);
+            window.and_then(|window| {
+                if stopped() {
+                    return None;
+                }
+                let field = first_text(&window, 0, &mut 0)?;
+                set_attribute_if(&field, "AXFocused", CFBoolean::new(true), || {
+                    if stopped() {
+                        return false;
+                    }
+                    let (now_focused, _, now_state) = select_all_focus_state(target);
+                    !stopped()
+                        && matches!(select_all_target(now_state), SelectAllTarget::FirstText)
+                        && same_optional_element(&initial_focused_el, &now_focused)
+                })
+                .filter(|&ok| ok)?;
+                Some(field)
+            })
+        }
+    };
     let Some(focused) = focused else {
         return false;
     };
+    if stopped() {
+        return false;
+    }
     let Some(mut text) = string_attribute(&focused, "AXValue") else {
         return false;
     };
@@ -2331,7 +2770,13 @@ pub fn select_all(target: WindowTarget) -> bool {
     // caret: wait until the text holds still for 100 ms, at most 600 ms.
     let mut still = 0;
     for _ in 0..12 {
+        if stopped() {
+            return false;
+        }
         std::thread::sleep(std::time::Duration::from_millis(50));
+        if stopped() {
+            return false;
+        }
         let now = string_attribute(&focused, "AXValue").unwrap_or_default();
         if now == text {
             still += 1;
@@ -2343,16 +2788,64 @@ pub fn select_all(target: WindowTarget) -> bool {
             text = now;
         }
     }
-    if !settable(&focused, "AXSelectedTextRange") {
+    if stopped() || !settable(&focused, "AXSelectedTextRange") {
         return false;
     }
-    let range = objc2_core_foundation::CFRange::new(0, text.encode_utf16().count() as isize);
-    let Some(value) =
-        (unsafe { AXValue::new(AXValueType::CFRange, NonNull::from(&range).cast::<c_void>()) })
-    else {
-        return false;
-    };
-    set_attribute(&focused, "AXSelectedTextRange", &value)
+    // Acquire App Turn FIRST, then verify live focus and obtain the matching
+    // live `AXValue` in one `select_all_focus_state` pass (for focused fields,
+    // using the exact string read right before its `AXFocusedUIElement`
+    // re-check so neither stale text nor post-read focus changes slip through).
+    // For the background `FirstText` fallback, require `now_focused` to still
+    // match the initial background focus element both before and after reading
+    // `AXValue`.
+    set_computed_attribute_if(&focused, "AXSelectedTextRange", || {
+        if stopped() {
+            return None;
+        }
+        let (now_focused, now_value, now_state) = select_all_focus_state(target);
+        if stopped() {
+            return None;
+        }
+        let live_text = match select_all_target(now_state) {
+            SelectAllTarget::Focused => {
+                if !now_focused.as_ref().is_some_and(|el| **el == *focused) {
+                    return None;
+                }
+                now_value?
+            }
+            SelectAllTarget::FirstText => {
+                if !from_first_text || !same_optional_element(&initial_focused_el, &now_focused) {
+                    return None;
+                }
+                let text = string_attribute(&focused, "AXValue")?;
+                if stopped() {
+                    return None;
+                }
+                let (after_focused, after_value, after_state) = select_all_focus_state(target);
+                if stopped() {
+                    return None;
+                }
+                match select_all_target(after_state) {
+                    SelectAllTarget::Focused
+                        if after_focused.as_ref().is_some_and(|el| **el == *focused) =>
+                    {
+                        after_value?
+                    }
+                    SelectAllTarget::FirstText
+                        if same_optional_element(&initial_focused_el, &after_focused) =>
+                    {
+                        text
+                    }
+                    _ => return None,
+                }
+            }
+            SelectAllTarget::Key => return None,
+        };
+        let range =
+            objc2_core_foundation::CFRange::new(0, live_text.encode_utf16().count() as isize);
+        unsafe { AXValue::new(AXValueType::CFRange, NonNull::from(&range).cast::<c_void>()) }
+    })
+    .unwrap_or(false)
 }
 
 /// The first text area or field under `element`, depth first.
@@ -2879,5 +3372,182 @@ mod batch_tests {
             id_reads,
             vec![Some(100), Some(10), Some(10), None, Some(20)]
         );
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn select_all_preserves_focus_on_non_text_unknown_owner_errors_and_front_other_window() {
+        // Text field in target window (or sheet whose strict parent walk matches target).
+        assert_eq!(
+            select_all_target(classify_select_all_focus(
+                Ok(true),
+                Some(20),
+                20,
+                false,
+                true
+            )),
+            SelectAllTarget::Focused
+        );
+        // Non-text element (list, table, button, canvas) in target window -> Key.
+        assert_eq!(
+            select_all_target(classify_select_all_focus(
+                Ok(true),
+                Some(20),
+                20,
+                false,
+                false
+            )),
+            SelectAllTarget::Key
+        );
+        // Failed AXFocusedUIElement read (timeout / CannotComplete) -> Key (no hijack).
+        assert_eq!(
+            select_all_target(classify_select_all_focus(Err(()), None, 20, false, false)),
+            SelectAllTarget::Key
+        );
+        // Focused element exists, but its owning window is unreadable -> Key (no hijack).
+        assert_eq!(
+            select_all_target(classify_select_all_focus(Ok(true), None, 20, false, false)),
+            SelectAllTarget::Key
+        );
+        // Another window or no focused element in a frontmost app -> Key (no hijack).
+        assert_eq!(
+            select_all_target(classify_select_all_focus(
+                Ok(true),
+                Some(10),
+                20,
+                true,
+                true
+            )),
+            SelectAllTarget::Key
+        );
+        assert_eq!(
+            select_all_target(classify_select_all_focus(Ok(false), None, 20, true, false)),
+            SelectAllTarget::Key
+        );
+        // Background app with confirmed no focused element, or focused in another background window -> FirstText.
+        assert_eq!(
+            select_all_target(classify_select_all_focus(Ok(false), None, 20, false, false)),
+            SelectAllTarget::FirstText
+        );
+        assert_eq!(
+            select_all_target(classify_select_all_focus(
+                Ok(true),
+                Some(10),
+                20,
+                false,
+                true
+            )),
+            SelectAllTarget::FirstText
+        );
+    }
+
+    #[test]
+    fn strict_enclosing_window_never_falls_back_past_sheet_or_ax_error() {
+        // Element inside a sheet with its own CGWindowID returns the sheet ID, not host.
+        // Nodes: 0 (text field) -> 1 (AXSheet, id 99) -> 2 (AXWindow host, id 20).
+        let got = strict_enclosing_window_id_walk(
+            0usize,
+            |&n| match n {
+                1 => Some(99),
+                2 => Some(20),
+                _ => None,
+            },
+            |&n| {
+                Ok(Some(
+                    match n {
+                        1 => "AXSheet",
+                        2 => "AXWindow",
+                        _ => "AXTextField",
+                    }
+                    .into(),
+                ))
+            },
+            |&n| Ok((n < 2).then_some(n + 1)),
+        );
+        assert_eq!(got, Some(99));
+
+        // Element inside a sheet whose CGWindowID is unreadable stops at the sheet
+        // and returns None instead of walking up to the host window (20).
+        let got = strict_enclosing_window_id_walk(
+            0usize,
+            |&n| (n == 2).then_some(20),
+            |&n| {
+                Ok(Some(
+                    match n {
+                        1 => "AXSheet",
+                        2 => "AXWindow",
+                        _ => "AXTextField",
+                    }
+                    .into(),
+                ))
+            },
+            |&n| Ok((n < 2).then_some(n + 1)),
+        );
+        assert_eq!(got, None);
+
+        // Sheet whose AXRole read fails while AXParent succeeds stops instead
+        // of climbing to the host window (20).
+        let got = strict_enclosing_window_id_walk(
+            0usize,
+            |&n| (n == 2).then_some(20),
+            |&n| match n {
+                1 => Err(AXError::CannotComplete),
+                2 => Ok(Some("AXWindow".into())),
+                _ => Ok(Some("AXTextField".into())),
+            },
+            |&n| Ok((n < 2).then_some(n + 1)),
+        );
+        assert_eq!(got, None);
+
+        // Parent walk AX error returns None instead of falling back to AXWindow.
+        let got = strict_enclosing_window_id_walk(
+            0usize,
+            |_| None,
+            |_| Ok(Some("AXGroup".into())),
+            |_| Err(AXError::CannotComplete),
+        );
+        assert_eq!(got, None);
+
+        // Deep hierarchy (> 16 levels, e.g. 24) still resolves its window.
+        let got = strict_enclosing_window_id_walk(
+            0usize,
+            |&n| (n == 24).then_some(77),
+            |&n| Ok(Some(if n == 24 { "AXWindow" } else { "AXGroup" }.into())),
+            |&n| Ok((n < 24).then_some(n + 1)),
+        );
+        assert_eq!(got, Some(77));
+    }
+
+    fn early(resets: &Cell<u32>, bail: bool) -> Option<u32> {
+        let _reset = ResetOnDrop(|| resets.set(resets.get() + 1));
+        if bail {
+            return None;
+        }
+        Some(1)
+    }
+
+    #[test]
+    fn timeout_guard_runs_on_every_return_path() {
+        let resets = Cell::new(0);
+        assert_eq!(early(&resets, true), None);
+        assert_eq!(resets.get(), 1);
+        assert_eq!(early(&resets, false), Some(1));
+        assert_eq!(resets.get(), 2);
+    }
+
+    #[test]
+    fn timeout_guard_runs_on_panic() {
+        let resets = Cell::new(0);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _reset = ResetOnDrop(|| resets.set(resets.get() + 1));
+            panic!("unwinds");
+        }));
+        assert!(caught.is_err());
+        assert_eq!(resets.get(), 1);
     }
 }

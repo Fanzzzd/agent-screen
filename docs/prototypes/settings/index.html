@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>设置窗口重设计</title>
+<style>
+body{margin:0;background:#0a0a0c;color:#f5f5f7;font:14px/1.5 -apple-system,"PingFang SC",sans-serif;-webkit-font-smoothing:antialiased}
+main{max-width:760px;margin:0 auto;padding:48px 28px}
+h1{font-size:22px;margin:0 0 4px}p.l{color:#98989d;margin:0 0 24px}
+a{display:block;color:inherit;text-decoration:none;background:#1c1c1f;border:1px solid rgba(255,255,255,.09);border-radius:12px;padding:14px 18px;margin-bottom:12px}
+a:hover{border-color:rgba(255,255,255,.22)}b{font-size:15px}span{color:#98989d;font:12px ui-monospace,Menlo,monospace;margin-left:8px}
+a p{margin:4px 0 0;color:#c7c7cc}
+</style></head><body><main>
+<h1>Agent Screen 设置窗口重设计</h1>
+<p class="l">现状还原 + 3 个方向。每页顶部的黄色条可切换语言、首次启动/就绪和各种状态，右侧是改动说明。</p>
+<a href="sidebar.html"><b>定稿 · 侧边栏</b><span>sidebar.html</span><p>按 SPEC.md 统一控件、图标和交互：二态用 Toggle，高风险开关先确认，侧栏单色线框图标，“需要处理”可跳转并高亮。</p></a>
+<a href="current.html"><b>现状还原</b><span>current.html</span><p>按 setup.rs 和真机截图 1:1 还原，所有行与状态可切换。清单见 inventory.md。</p></a>
+<a href="v1-sidebar.html"><b>1 · 侧边栏分区</b><span>v1-sidebar.html</span><p>窗口加宽到 760，左侧栏带状态标记，"概览"作为主页：出错项在前，下面一眼看清权限、客户端、模式和在用显示器。</p></a>
+<a href="v2-status.html"><b>2 · 状态优先单栏</b><span>v2-status.html</span><p>保持 520 单栏和现有卡片，改动最小。顶部状态块回答"agent 现在能不能工作"并列出待修复项；权限开启后收成一行。</p></a>
+<a href="v3-guided.html"><b>3 · 引导与主页分离</b><span>v3-guided.html</span><p>首次启动是三步引导（授权、接入、试一试）；完成后进入紧凑主页，待处理项用求助卡片样式，危险开关单独成组。</p></a>
+</main></body></html>

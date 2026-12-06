@@ -22,7 +22,7 @@ use gpui::{
     FocusHandle, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Render, Role, ScrollDelta,
     ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, TouchPhase, UTF16Selection,
-    WeakEntity, Window, canvas, div, point, prelude::FluentBuilder, px, rgb, size, surface, svg,
+    WeakEntity, Window, canvas, div, point, prelude::FluentBuilder, px, size, surface, svg,
 };
 use std::cell::Cell;
 use std::ops::Range;
@@ -1523,7 +1523,7 @@ impl Viewer {
             (
                 tf!("{platform_label} · Live", "{platform_label} · 已连接"),
                 theme.secondary,
-                rgb(0x30d158).into(),
+                theme.green,
             )
         } else {
             (

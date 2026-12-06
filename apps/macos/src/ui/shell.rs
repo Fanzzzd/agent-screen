@@ -38,6 +38,7 @@ use agent_screen_model::request::{
     Answer, Ask, Kind, NamedWindow, REPLY_CHARS, RequestId, Unanswered,
 };
 use agent_screen_model::takeover_end::{Notice, Notices};
+use agent_screen_model::wallpaper::Choice;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
@@ -281,11 +282,10 @@ pub struct Shell {
     tick_driving: bool,
     /// A look at the hands for a front hold the mode may start.
     front_opening: bool,
-    /// Settings shows YOLO's confirmation; the glow preview Settings asked
-    /// for, with its caption; the icon's red as last drawn.
-    yolo_confirm: bool,
-    /// Settings shows No restrictions' confirmation (ADR 0032).
-    unrestricted_confirm: bool,
+    /// The one inline confirmation Settings shows (YOLO, Allow agents on
+    /// your screens, No restrictions, Restart to Update); the glow preview
+    /// Settings asked for, with its caption; the icon's red as last drawn.
+    confirm: Option<agent_screen_model::settings::Confirm>,
     glow_caption: bool,
     icon_yolo: bool,
     autonomy_seen: Option<AutonomySeen>,
@@ -351,6 +351,9 @@ pub struct Shell {
     spaces_wanted: bool,
     /// The card is a preview: Not Now marks nothing as seen.
     spaces_preview: bool,
+    /// Counts wallpaper picks, so a pick made while the displays still get
+    /// the last one stops that (`show_wallpaper`).
+    wallpaper_turn: u64,
     /// The crash card (issue #379), the crash it offers and whether it
     /// shows. A preview's crash is not on disk: Report… and Dismiss leave
     /// the real one alone.
@@ -506,6 +509,14 @@ pub struct Shell {
     connect_after_probe: bool,
     /// `debugShow setup-agents-…`: rows made up for the surface named.
     agents_preview: Option<&'static str>,
+    /// `debugShow setup-update-pending`: an update as if downloaded, which
+    /// Restart never installs; `setup-attention`: notifications as denied.
+    update_preview: bool,
+    notifications_preview: bool,
+    /// The last window counts per display, for Settings' Overview, and the
+    /// Agent Displays it last showed.
+    window_counts: std::collections::HashMap<DisplayId, usize>,
+    settings_displays: Vec<setup::LiveDisplay>,
     snippet_copied: Option<agent_screen_mcp::install::Snippet>,
     prompt_copied: bool,
     /// The test prompt showed in this run: it turns green, not away, once
@@ -639,7 +650,9 @@ fn watch_input() {
     static WATCHING: std::sync::Once = std::sync::Once::new();
     WATCHING.call_once(|| {
         crate::mac::real_input::watch();
-        // After real_input::watch: a tap inserted later runs first.
+        // After real_input::watch, before private_press: a tap inserted later
+        // runs first, so Viewer private presses stay first (ADR 0014).
+        crate::mac::cursor_guard::install_tap();
         viewer_input::install_private_press();
     });
 }
@@ -918,8 +931,11 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
                     .collect()
             });
             TIDIED.with(|t| t.set(true));
+            // A recording in progress is finished and saved first, off the
+            // main thread: writing the video takes a moment.
+            let recording = crate::mac::recording::any_active();
             if plans.is_empty() {
-                if !crate::mac::devtools::any_agents() {
+                if !recording && !crate::mac::devtools::any_agents() {
                     if crate::mac::update::disarming() {
                         crate::mac::update::when_disarmed(native::reply_terminate);
                         return true;
@@ -930,8 +946,9 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
                 // Dock click and links (ADR 0022). Off the main thread: it
                 // may take seconds to quit.
                 std::thread::spawn(|| {
+                    crate::mac::recording::stop_all();
                     crate::mac::devtools::end_agents(true);
-                    native::main_async(|| {
+                    native::main_runloop(|| {
                         crate::mac::update::when_disarmed(native::reply_terminate);
                     });
                 });
@@ -939,9 +956,10 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
             }
             let main = main_screen_name();
             std::thread::spawn(move || {
+                crate::mac::recording::stop_all();
                 dismissal::execute(&plans, main.as_deref());
                 crate::mac::devtools::end_agents(true);
-                native::main_async(|| {
+                native::main_runloop(|| {
                     crate::mac::update::when_disarmed(native::reply_terminate);
                 });
             });
@@ -952,6 +970,9 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
         let core = core.clone();
         // A fallback for a quit that skipped applicationShouldTerminate.
         cx.on_app_quit(move |cx| {
+            // Finishes what the terminate handler hasn't, and does nothing
+            // when it already has.
+            crate::mac::recording::stop_all();
             let plans: Vec<Item> = core
                 .read(cx)
                 .displays
@@ -1169,8 +1190,7 @@ impl Shell {
             mode_retry: Default::default(),
             tick_driving: false,
             front_opening: false,
-            yolo_confirm: false,
-            unrestricted_confirm: false,
+            confirm: None,
             glow_caption: false,
             icon_yolo: false,
             autonomy_seen: None,
@@ -1206,6 +1226,7 @@ impl Shell {
             spaces_shared: false,
             spaces_wanted: false,
             spaces_preview: false,
+            wallpaper_turn: 0,
             crash_card: None,
             crash: crate::crash::pending(),
             crash_card_shown: false,
@@ -1228,6 +1249,10 @@ impl Shell {
             agent_errors: Vec::new(),
             connect_after_probe: false,
             agents_preview: None,
+            update_preview: false,
+            notifications_preview: false,
+            window_counts: Default::default(),
+            settings_displays: Vec::new(),
             snippet_copied: None,
             prompt_copied: false,
             prompt_shown: false,
@@ -1495,7 +1520,9 @@ impl Shell {
             core.autonomy.setting.user_displays,
             core.autonomy.setting.unrestricted,
         );
-        let push_setup = self.setup.is_some() && self.autonomy_seen != Some(seen);
+        let push_setup = self.setup.is_some()
+            && (self.autonomy_seen != Some(seen)
+                || self.settings_displays != self.settings_displays_of(core));
         self.autonomy_seen = Some(seen);
         for display in &core.displays.list {
             let task = display.owner.as_ref().map_or("", |o| o.title.as_str());
@@ -2379,26 +2406,37 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         use agent_screen_model::autonomy::Mode;
+        use agent_screen_model::settings::Confirm;
         if mode == Mode::Yolo && crate::autonomy::mode() != Mode::Yolo {
-            self.yolo_confirm = true;
-            self.open_setup(cx);
-            self.push_setup(cx);
+            self.open_confirm(Confirm::Yolo, cx);
             return;
         }
-        self.yolo_confirm = false;
+        if self.confirm == Some(Confirm::Yolo) {
+            self.confirm = None;
+        }
         self.core
             .update(cx, |core, cx| core.choose_autonomy(mode, source, cx));
         self.push_setup(cx);
         self.drive_queue(cx);
     }
 
-    /// Allow or disallow agents attaching to physical User Displays (ADR 0032).
+    /// Allow or disallow agents attaching to physical User Displays (ADR
+    /// 0032): off applies at once; on opens Settings at the Autonomy pane
+    /// with its confirmation, as No restrictions' does.
     pub fn choose_user_displays(
         &mut self,
         on: bool,
         source: crate::autonomy::Source,
         cx: &mut Context<Self>,
     ) {
+        use agent_screen_model::settings::Confirm;
+        if on && !crate::autonomy::user_displays() {
+            self.open_confirm(Confirm::UserDisplays, cx);
+            return;
+        }
+        if self.confirm == Some(Confirm::UserDisplays) {
+            self.confirm = None;
+        }
         self.core
             .update(cx, |core, cx| core.set_user_displays(on, source, cx));
         self.push_setup(cx);
@@ -2414,13 +2452,14 @@ impl Shell {
         source: crate::autonomy::Source,
         cx: &mut Context<Self>,
     ) {
+        use agent_screen_model::settings::Confirm;
         if on && !crate::autonomy::unrestricted() {
-            self.unrestricted_confirm = true;
-            self.open_setup(cx);
-            self.push_setup(cx);
+            self.open_confirm(Confirm::Unrestricted, cx);
             return;
         }
-        self.unrestricted_confirm = false;
+        if self.confirm == Some(Confirm::Unrestricted) {
+            self.confirm = None;
+        }
         self.core
             .update(cx, |core, cx| core.set_unrestricted(on, source, cx));
         self.push_setup(cx);
@@ -2433,7 +2472,10 @@ impl Shell {
         source: crate::autonomy::Source,
         cx: &mut Context<Self>,
     ) {
-        self.unrestricted_confirm = false;
+        if self.confirm != Some(agent_screen_model::settings::Confirm::Unrestricted) {
+            return;
+        }
+        self.confirm = None;
         self.core
             .update(cx, |core, cx| core.set_unrestricted(true, source, cx));
         self.push_setup(cx);
@@ -2441,14 +2483,129 @@ impl Shell {
     }
 
     pub fn cancel_unrestricted(&mut self, cx: &mut Context<Self>) {
-        self.unrestricted_confirm = false;
-        self.push_setup(cx);
+        self.close_confirm(cx);
     }
 
     /// Whether Settings shows No restrictions' confirmation, for
     /// `debugShow`.
     pub fn unrestricted_confirming(&self) -> bool {
-        self.unrestricted_confirm
+        self.confirm == Some(agent_screen_model::settings::Confirm::Unrestricted)
+    }
+
+    /// Turn On, in Allow agents on your screens' confirmation.
+    pub fn confirm_user_displays(
+        &mut self,
+        source: crate::autonomy::Source,
+        cx: &mut Context<Self>,
+    ) {
+        if self.confirm != Some(agent_screen_model::settings::Confirm::UserDisplays) {
+            return;
+        }
+        self.confirm = None;
+        self.core
+            .update(cx, |core, cx| core.set_user_displays(true, source, cx));
+        self.push_setup(cx);
+        self.drive_queue(cx);
+    }
+
+    /// Whether Settings shows Allow agents on your screens' confirmation,
+    /// for `debugShow`.
+    pub fn user_displays_confirming(&self) -> bool {
+        self.confirm == Some(agent_screen_model::settings::Confirm::UserDisplays)
+    }
+
+    /// Show `confirm` in Settings, at its pane, closing any other: Settings
+    /// shows one question at a time. While permissions miss, the setup
+    /// shows instead and nothing asks behind it.
+    pub fn open_confirm(
+        &mut self,
+        confirm: agent_screen_model::settings::Confirm,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.setup_ready() {
+            self.open_setup(cx);
+            self.push_setup(cx);
+            return;
+        }
+        self.confirm = Some(confirm);
+        self.reset = setup::ResetStep::Idle;
+        self.show_setup_pane(confirm.pane(), cx);
+    }
+
+    /// Permissions on and no restart pending, as Settings shows them: its
+    /// panes rather than the setup.
+    fn setup_ready(&self) -> bool {
+        !self.setup_preview && self.permissions.complete() && !self.restart
+    }
+
+    /// Cancel on any confirmation, or leaving its pane.
+    pub fn close_confirm(&mut self, cx: &mut Context<Self>) {
+        self.confirm = None;
+        self.push_setup(cx);
+    }
+
+    /// Open Settings at `pane`.
+    pub fn show_setup_pane(
+        &mut self,
+        pane: agent_screen_model::settings::Pane,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_setup(cx);
+        self.push_setup(cx);
+        if let Some(handle) = self.setup {
+            let _ = handle.update(cx, |setup, _, cx| setup.show_pane(pane, cx));
+        }
+    }
+
+    /// Escape in Settings: an open question closes first, then the window.
+    pub fn setup_escape(&mut self, cx: &mut Context<Self>) {
+        use agent_screen_model::settings::{Escape, escape};
+        let open = self.confirm.is_some()
+            || self.reset != setup::ResetStep::Idle
+            || self.moving == setup::MoveStep::AskReplace;
+        match escape(open) {
+            Escape::CloseConfirm => {
+                self.confirm = None;
+                if self.reset != setup::ResetStep::Idle {
+                    self.reset = setup::ResetStep::Idle;
+                }
+                if self.moving == setup::MoveStep::AskReplace {
+                    self.moving = setup::MoveStep::Idle;
+                }
+                self.push_setup(cx);
+            }
+            Escape::CloseWindow => self.close_setup(cx),
+        }
+    }
+
+    /// Settings' Restart to Update…: installs at once, or while agents use
+    /// displays asks first in place; `anyway` is that question's Restart
+    /// Anyway. A preview never installs.
+    pub fn settings_restart(&mut self, anyway: bool, cx: &mut Context<Self>) {
+        use agent_screen_model::settings::Confirm;
+        let agents = agent_screen_model::update::agents_using(&self.display_uses(cx));
+        if !anyway && (agents > 0 || self.update_preview) {
+            self.open_confirm(Confirm::Restart, cx);
+            return;
+        }
+        self.confirm = None;
+        if self.update_preview {
+            log::info!("update: preview, nothing installed");
+            self.push_setup(cx);
+            return;
+        }
+        log::info!("update: the user chose Restart to Update in Settings");
+        update::install();
+    }
+
+    /// Settings came to the front: fixes made in System Settings, Finder
+    /// or a config file show without a click.
+    pub fn settings_became_key(&mut self, cx: &mut Context<Self>) {
+        notify::check();
+        self.core.update(cx, |core, cx| core.read_uc(cx));
+        self.probe_agents(cx);
+        self.check_aerospace(cx);
+        self.check_spaces(cx);
     }
 
     /// Auto, Left or Right, as Settings' and the Displays window's
@@ -2511,7 +2668,10 @@ impl Shell {
 
     /// Turn On YOLO, in the confirmation: the glow previews once for 2 s.
     pub fn confirm_yolo(&mut self, source: crate::autonomy::Source, cx: &mut Context<Self>) {
-        self.yolo_confirm = false;
+        if self.confirm != Some(agent_screen_model::settings::Confirm::Yolo) {
+            return;
+        }
+        self.confirm = None;
         let changed = self.core.update(cx, |core, cx| {
             core.choose_autonomy(agent_screen_model::autonomy::Mode::Yolo, source, cx)
         });
@@ -2540,8 +2700,7 @@ impl Shell {
     }
 
     pub fn cancel_yolo(&mut self, cx: &mut Context<Self>) {
-        self.yolo_confirm = false;
-        self.push_setup(cx);
+        self.close_confirm(cx);
     }
 
     /// Settings' "Show the Red Glow": Live for 3 s, with its caption.
@@ -3708,6 +3867,12 @@ impl Shell {
         counts: std::collections::HashMap<DisplayId, usize>,
         cx: &mut Context<Self>,
     ) {
+        if counts != self.window_counts {
+            self.window_counts = counts.clone();
+            if self.setup.is_some() {
+                self.push_setup(cx);
+            }
+        }
         let viewer_count = self
             .viewer_display
             .and_then(|id| counts.get(&id).copied())
@@ -3917,7 +4082,7 @@ impl Shell {
 
     /// Whether Settings shows YOLO's confirmation, for `debugAutonomy`.
     pub fn yolo_confirming(&self) -> bool {
-        self.yolo_confirm
+        self.confirm == Some(agent_screen_model::settings::Confirm::Yolo)
     }
 
     pub fn asking_count(&self) -> usize {
@@ -5390,6 +5555,15 @@ impl Shell {
             }
             return Ok(());
         }
+        // Settings' wallpaper pictures, as a click picks them:
+        // wallpaper-default, wallpaper-<built-in id>, wallpaper-custom.
+        if let Some(choice) = surface.strip_prefix("wallpaper-").and_then(Choice::parse) {
+            if choice == Choice::Custom && crate::mac::app::custom_wallpaper().is_none() {
+                return Err("no picture of the user's: Choose… one first".into());
+            }
+            self.pick_wallpaper(choice, cx);
+            return Ok(());
+        }
         // The Give menu's search, typed as the user would.
         if let Some(query) = surface.strip_prefix("give-search:") {
             let (picker, _) = self.picker.clone().ok_or("no Give menu")?;
@@ -5499,6 +5673,114 @@ impl Shell {
             }
             "setup" | "settings" => self.open_setup(cx),
             "setup-close" => self.close_setup(cx),
+            // The window closed as its red button closes it: only
+            // `window_closed` hears of it.
+            "setup-window-close" => {
+                if let Some(handle) = self.setup {
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    });
+                }
+            }
+            // A pane, as a click in the sidebar selects it, even while
+            // permissions miss and the wizard would show.
+            surface
+                if surface
+                    .strip_prefix("setup-pane-")
+                    .is_some_and(|p| agent_screen_model::settings::Pane::parse(p).is_some()) =>
+            {
+                let pane = agent_screen_model::settings::Pane::parse(&surface[11..])
+                    .expect("checked above");
+                self.open_setup(cx);
+                self.push_setup(cx);
+                if let Some(handle) = self.setup {
+                    let _ = handle.update(cx, |setup, _, cx| {
+                        setup.panes_forced = true;
+                        setup.wizard = None;
+                        setup.go(pane, cx);
+                    });
+                }
+            }
+            // The first-launch wizard at a step: 1 as with both permissions
+            // missing, 2 with made-up clients, 3 with the test prompt.
+            "setup-wizard-1" | "setup-wizard-2" | "setup-wizard-3" => {
+                let step = surface.as_bytes()[13] - b'0';
+                self.setup_preview = step == 1;
+                self.preview_still_off = false;
+                self.agents_preview = match step {
+                    1 => None,
+                    2 => Some("setup-agents-mixed"),
+                    _ => Some("setup-agents-prompt"),
+                };
+                self.open_setup(cx);
+                self.push_setup(cx);
+                if let Some(handle) = self.setup {
+                    let _ = handle.update(cx, |setup, _, cx| setup.show_wizard(step, cx));
+                }
+            }
+            // A confirmation in place, as its switch or button asks; Turn On
+            // or Cancel go through the autonomy-* surfaces. Restart's comes
+            // with an update as if downloaded, which never installs.
+            "setup-confirm-userdisplays"
+            | "setup-confirm-unrestricted"
+            | "setup-confirm-yolo"
+            | "setup-confirm-restart" => {
+                use agent_screen_model::settings::Confirm;
+                let confirm = match surface {
+                    "setup-confirm-userdisplays" => Confirm::UserDisplays,
+                    "setup-confirm-unrestricted" => Confirm::Unrestricted,
+                    "setup-confirm-yolo" => Confirm::Yolo,
+                    _ => {
+                        self.update_preview = true;
+                        Confirm::Restart
+                    }
+                };
+                self.open_confirm(confirm, cx);
+            }
+            // Updates with an update as if downloaded: Restart to Update…
+            // asks first and never installs.
+            "setup-update-pending" => {
+                self.update_preview = true;
+                self.show_setup_pane(agent_screen_model::settings::Pane::Updates, cx);
+            }
+            // Overview's Needs You with made-up faults: broken clients,
+            // notifications denied, shared Spaces. Nothing is fixed.
+            "setup-attention" => {
+                self.agents_preview = Some("setup-agents-mixed");
+                self.notifications_preview = true;
+                self.spaces_preview = true;
+                self.show_setup_pane(agent_screen_model::settings::Pane::Overview, cx);
+            }
+            // A click on a row of Needs You: its pane, the row scrolled to
+            // and highlighted.
+            surface if surface.starts_with("setup-jump:") => {
+                let row = surface["setup-jump:".len()..].to_string();
+                let pane = match row.as_str() {
+                    "notifications" => agent_screen_model::settings::Pane::Permissions,
+                    r if r.starts_with("client-") => agent_screen_model::settings::Pane::Agents,
+                    _ => agent_screen_model::settings::Pane::Displays,
+                };
+                self.open_setup(cx);
+                if let Some(handle) = self.setup {
+                    let _ = handle.update(cx, |setup, _, cx| {
+                        setup.panes_forced = true;
+                        setup.wizard = None;
+                        setup.jump(pane, row, cx);
+                    });
+                }
+            }
+            // Escape in Settings: closes an open question first.
+            "setup-escape" => self.setup_escape(cx),
+            // Settings scrolled to its end, as the user's scroll does: the
+            // rows under the fold, such as the wallpapers, in a capture.
+            "setup-scroll-end" => {
+                if let Some(handle) = self.setup {
+                    let _ = handle.update(cx, |setup, _, cx| {
+                        setup.scroll.scroll_to_bottom();
+                        cx.notify();
+                    });
+                }
+            }
             // Tab in Settings, as the user's key moves the keyboard to the
             // next button and shows its ring.
             "setup-tab" => {
@@ -5538,10 +5820,8 @@ impl Shell {
                 } else {
                     setup::ResetStep::Confirm
                 };
-                if self.setup.is_none() {
-                    self.open_setup(cx);
-                }
-                self.push_setup(cx);
+                self.confirm = None;
+                self.show_setup_pane(agent_screen_model::settings::Pane::Permissions, cx);
             }
             // The Agents section with made-up rows: one of each state
             // (`mixed`), and the test prompt waiting or done. Its buttons
@@ -5552,10 +5832,7 @@ impl Shell {
                     "setup-agents-prompt" => "setup-agents-prompt",
                     _ => "setup-agents-prompt-done",
                 });
-                if self.setup.is_none() {
-                    self.open_setup(cx);
-                }
-                self.push_setup(cx);
+                self.show_setup_pane(agent_screen_model::settings::Pane::Agents, cx);
             }
             // Connect All Detected, as a click presses it.
             "setup-agents-connect-all" => self.connect_client(None, cx),
@@ -6369,7 +6646,7 @@ impl Shell {
             }
             MenuAction::IgnoreInAeroSpace => self.ignore_in_aerospace(cx),
             MenuAction::ConnectAgents => {
-                self.open_setup(cx);
+                self.show_setup_pane(agent_screen_model::settings::Pane::Agents, cx);
                 if self.agents.is_some() {
                     self.connect_client(None, cx);
                 } else {
@@ -6377,7 +6654,6 @@ impl Shell {
                 }
             }
             MenuAction::ChooseWallpaper => self.choose_wallpaper(cx),
-            MenuAction::DefaultWallpaper => self.set_wallpaper(None, cx),
             MenuAction::Quit => self.quit(cx),
             MenuAction::OpenDisplay { display } => self.select(display, cx),
             MenuAction::CopyWebLink { display } => {
@@ -7050,14 +7326,18 @@ impl Shell {
             sub.disabled(line);
         }
         sub.separator();
+        // Off, both open Settings' confirmation, as YOLO… does.
         let screens = sub.action(
-            t("Allow agents on your screens", "允许 agent 使用你的屏幕"),
+            if items.user_displays {
+                t("Allow agents on your screens", "允许 agent 使用你的屏幕")
+            } else {
+                t("Allow agents on your screens…", "允许 agent 使用你的屏幕…")
+            },
             MenuAction::ToggleUserDisplays,
         );
         if items.user_displays {
             native::set_checked(&screens);
         }
-        // Off, it opens Settings' confirmation, as YOLO… does.
         let free = sub.action(
             if items.unrestricted {
                 t("No restrictions", "不拦截任何弹窗与 app")
@@ -7192,6 +7472,7 @@ impl Shell {
         }
         self.sync_card(cx);
         self.watch_updates(cx);
+        self.push_setup(cx);
     }
 
     /// Restart to Update in the menu, or Install and Relaunch in Sparkle's
@@ -7571,7 +7852,9 @@ impl Shell {
             is_minimizable: false,
             ..Default::default()
         };
-        match cx.open_window(options, |_, cx| cx.new(|cx| Setup::new(weak, status, cx))) {
+        match cx.open_window(options, |window, cx| {
+            cx.new(|cx| Setup::new(weak, status, window, cx))
+        }) {
             Ok(handle) => {
                 self.setup = Some(handle);
                 self.push_setup(cx);
@@ -7674,6 +7957,12 @@ impl Shell {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             });
         }
+        self.forget_setup(cx);
+    }
+
+    /// What an open Settings window kept, cleared however it closed:
+    /// previews, an open confirmation or reset, a copied snippet.
+    fn forget_setup(&mut self, cx: &mut Context<Self>) {
         self.waiting = None;
         self.setup_preview = false;
         if self.location_preview {
@@ -7683,7 +7972,14 @@ impl Shell {
         self.reset_preview = false;
         self.reset = setup::ResetStep::Idle;
         self.agents_preview = None;
+        self.update_preview = false;
+        self.notifications_preview = false;
+        self.confirm = None;
         self.snippet_copied = None;
+        // setup-attention's shared Spaces, unless the card waits for it.
+        if !self.spaces_wanted {
+            self.spaces_preview = false;
+        }
         assist::hide();
         if !self.dock_windows_open() {
             leave_dock(cx);
@@ -7710,11 +8006,7 @@ impl Shell {
         }
         if self.setup.is_some_and(|h| h.window_id() == id) {
             self.setup = None;
-            self.waiting = None;
-            assist::hide();
-            if !self.dock_windows_open() {
-                leave_dock(cx);
-            }
+            self.forget_setup(cx);
         }
         if self.recordings.is_some_and(|h| h.window_id() == id) {
             self.recordings = None;
@@ -7775,27 +8067,62 @@ impl Shell {
         let Some(path) = panel.URL().and_then(|url| url.path()) else {
             return;
         };
-        self.set_wallpaper(Some(std::path::PathBuf::from(path.to_string())), cx);
-    }
-
-    /// Keep `picture` for Agent Displays, or Agent Screen's own with None,
-    /// and show it on the displays there are.
-    pub fn set_wallpaper(&mut self, picture: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
-        if let Err(error) = crate::mac::app::set_wallpaper(picture.as_deref()) {
+        let picture = std::path::PathBuf::from(path.to_string());
+        if let Err(error) = crate::mac::app::set_custom_wallpaper(&picture) {
             log::warn!("wallpaper: {error}");
             return;
         }
-        let ids = self.core.read(cx).virtual_ids();
-        if let Some(mtm) = objc2::MainThreadMarker::new() {
-            for id in ids {
-                crate::mac::app::label_display(id, mtm);
-            }
+        log::info!("Agent Display wallpaper: {}", picture.display());
+        self.show_wallpaper(cx);
+    }
+
+    /// Settings' wallpaper pictures: keep `choice` for Agent Displays and
+    /// show it on the displays there are.
+    pub fn pick_wallpaper(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        if let Err(error) = crate::mac::app::choose_wallpaper(choice) {
+            log::warn!("wallpaper: {error}");
+            return;
         }
-        log::info!(
-            "Agent Display wallpaper: {}",
-            picture.map_or("Agent Screen's".into(), |p| p.display().to_string())
-        );
+        log::info!("Agent Display wallpaper: {}", choice.as_str());
+        self.show_wallpaper(cx);
+    }
+
+    /// Settings shows the choice now; the displays get it once the user
+    /// stops clicking through pictures, one display per main-thread turn,
+    /// as macOS can take a while to set each (`label_display`).
+    fn show_wallpaper(&mut self, cx: &mut Context<Self>) {
         self.push_setup(cx);
+        self.wallpaper_turn = self.wallpaper_turn.wrapping_add(1);
+        let turn = self.wallpaper_turn;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let Ok(ids) = this.update(cx, |shell, cx| {
+                (shell.wallpaper_turn == turn).then(|| shell.core.read(cx).virtual_ids())
+            }) else {
+                return;
+            };
+            for id in ids.into_iter().flatten() {
+                let current = this.update(cx, |shell, _| {
+                    if shell.wallpaper_turn != turn {
+                        return false;
+                    }
+                    if let Some(mtm) = objc2::MainThreadMarker::new() {
+                        let shown = crate::mac::app::label_display(id, mtm);
+                        log::debug!("display {id}: desktop picture {shown}");
+                    }
+                    true
+                });
+                if !matches!(current, Ok(true)) {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(16))
+                    .await;
+            }
+        })
+        .detach();
     }
 
     /// The setup window's button for the ColorSync helper: macOS's
@@ -7947,6 +8274,10 @@ impl Shell {
     /// Permissions section.
     pub fn ask_reset(&mut self, cx: &mut Context<Self>) {
         self.reset = setup::ResetStep::Confirm;
+        self.confirm = None;
+        if self.setup.is_some() {
+            self.show_setup_pane(agent_screen_model::settings::Pane::Permissions, cx);
+        }
         self.push_setup(cx);
     }
 
@@ -8113,13 +8444,15 @@ impl Shell {
                 id: client.id,
                 name: client.name,
                 restart: client.restart,
-                pill: setup::Pill::of(state, live.contains(&client.id)),
-                error: self
-                    .agent_errors
-                    .iter()
-                    .rev()
-                    .find(|(id, _)| *id == client.id)
-                    .map(|(_, e)| e.clone()),
+                pill: setup::pill_of(state, live.contains(&client.id)),
+                error: setup::row_error(
+                    state,
+                    self.agent_errors
+                        .iter()
+                        .rev()
+                        .find(|(id, _)| *id == client.id)
+                        .map(|(_, e)| e.clone()),
+                ),
             });
         Some(rows.collect())
     }
@@ -8167,6 +8500,40 @@ impl Shell {
         self.push_setup(cx);
     }
 
+    /// The Agent Displays Settings' Overview lists, in Peek's order and
+    /// words.
+    fn settings_displays(&self, cx: &App) -> Vec<setup::LiveDisplay> {
+        self.settings_displays_of(self.core.read(cx))
+    }
+
+    fn settings_displays_of(&self, core: &crate::core::Core) -> Vec<setup::LiveDisplay> {
+        use super::status::{Kind, Status};
+        // Status picks colors from a palette; Settings picks its own by
+        // the window's appearance, so only which color matters here.
+        let palette = super::theme::palette(true);
+        super::peek::ordered(core)
+            .into_iter()
+            .filter(|id| core.displays.transit.display != Some(*id))
+            .filter_map(|id| {
+                let display = core.displays.get(id)?;
+                let count = self.window_counts.get(&id).copied().unwrap_or(0);
+                let status = Status::of(display, count, &palette);
+                let tone = match status.kind {
+                    Kind::Agent if status.color == palette.orange => setup::Tone::Orange,
+                    Kind::Agent => setup::Tone::Green,
+                    Kind::Help | Kind::Review => setup::Tone::Orange,
+                    Kind::Takeover => setup::Tone::Accent,
+                    Kind::Manual | Kind::Disconnected => setup::Tone::Secondary,
+                };
+                Some(setup::LiveDisplay {
+                    label: super::peek::label(core, id),
+                    status: status.short,
+                    tone,
+                })
+            })
+            .collect()
+    }
+
     fn push_setup(&mut self, cx: &mut Context<Self>) {
         let (status, waiting, restart) = if self.setup_preview {
             let none = permissions::Status {
@@ -8210,9 +8577,14 @@ impl Shell {
             busy: self.agents_busy,
             copied: self.snippet_copied,
             prompt,
+            prompt_copied: self.prompt_copied,
         };
         let registered = self.registered.clone();
-        let notifications = self.notifications;
+        let notifications = if self.notifications_preview {
+            notify::Auth::Denied
+        } else {
+            self.notifications
+        };
         let colorsync = (
             self.colorsync,
             self.colorsync_busy,
@@ -8220,7 +8592,10 @@ impl Shell {
         );
         let aerospace = self.aerospace;
         let pinned: Vec<String> = self.conflicts.iter().map(|(w, _)| w.clone()).collect();
-        let wallpaper = crate::mac::app::custom_wallpaper();
+        let wallpaper = (
+            crate::mac::app::custom_wallpaper(),
+            crate::mac::app::wallpaper_choice(),
+        );
         let park = self.park_state(cx);
         let update_channel = update::channel();
         let reports_on = self.reports.automatic;
@@ -8242,8 +8617,23 @@ impl Shell {
                 a.setting.unrestricted,
             )
         };
-        let yolo_confirm = self.yolo_confirm;
-        let unrestricted_confirm = self.unrestricted_confirm;
+        let update_state = setup::UpdateState {
+            available: update::available() || self.update_preview,
+            pending: if self.update_preview {
+                Some("0.2.0".into())
+            } else {
+                update::pending()
+            },
+            agents_using: agent_screen_model::update::agents_using(&self.display_uses(cx)),
+        };
+        if update_state.pending.is_none()
+            && self.confirm == Some(agent_screen_model::settings::Confirm::Restart)
+        {
+            self.confirm = None;
+        }
+        let confirm = self.confirm;
+        self.settings_displays = self.settings_displays(cx);
+        let displays = self.settings_displays.clone();
         let glow_caption = self.glow_caption && self.glow_preview.is_some();
         if handle
             .update(cx, |setup, _, cx| {
@@ -8253,12 +8643,13 @@ impl Shell {
                     setup.user_displays,
                     setup.unrestricted,
                 ) = autonomy;
-                setup.yolo_confirm = yolo_confirm;
-                setup.unrestricted_confirm = unrestricted_confirm;
+                setup.confirm = confirm;
+                setup.update = update_state;
+                setup.displays = displays;
                 setup.glow_caption = glow_caption;
                 setup.aerospace = aerospace;
                 setup.pinned = pinned;
-                setup.wallpaper = wallpaper;
+                (setup.wallpaper, setup.wallpaper_choice) = wallpaper;
                 (setup.park, setup.uc_recommended) = park;
                 setup.update_channel = update_channel;
                 setup.reports_on = reports_on;
@@ -8277,6 +8668,7 @@ impl Shell {
                 setup.earlier = earlier;
                 setup.agents = agents;
                 setup.registered = registered;
+                setup.settle();
                 cx.notify();
             })
             .is_err()
@@ -8777,7 +9169,7 @@ impl Shell {
                 // it meanwhile. A list of windows takes a few ms, for at
                 // most 10 s after a key typed into a launcher.
                 cx.background_executor()
-                    .timer(Duration::from_millis(16))
+                    .timer(std::time::Duration::from_millis(16))
                     .await;
                 let Ok(Some((d, until))) = this.read_with(cx, |shell, _| shell.launch_here) else {
                     return;
@@ -9969,90 +10361,18 @@ pub fn beep() {
     objc2_app_kit::NSBeep();
 }
 
-/// Keep the user's cursor off Agent Displays. They sit outside anything the
-/// user can see, so a cursor there is lost. A window manager can warp it
-/// there: AeroSpace's `move-mouse monitor-lazy-center` does when focus
-/// moves to a window on an Agent Display.
+/// Keep the user's cursor off Agent Screen Hidden Displays (active Agent
+/// Displays, Spares, retiring displays, fillers, and other instances' virtual
+/// displays). The guard runs on its own thread plus an active HID motion/drag
+/// tap once Accessibility is granted, so main-thread stalls never trap the
+/// pointer.
 fn cursor_guard(core: Entity<Core>, cx: &mut App) {
-    use futures::StreamExt;
-    let (tx, mut rx) = crate::core::wake_channel();
-    cx.observe(&core, move |_, _| {
-        tx.notify();
+    crate::mac::cursor_guard::set_owned_virtual_ids(core.read(cx).virtual_ids());
+    crate::mac::cursor_guard::start();
+    cx.observe(&core, |core, cx| {
+        crate::mac::cursor_guard::set_owned_virtual_ids(core.read(cx).virtual_ids());
     })
     .detach();
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        let mut last_good: Option<(f64, f64)> = None;
-        let mut cached_bounds: (u64, Vec<DisplayId>, Vec<Rect>) = (0, Vec::new(), Vec::new());
-        loop {
-            let ids: Vec<DisplayId> = cx.update(|cx| {
-                core.read(cx)
-                    .displays
-                    .virtual_displays()
-                    .map(|d| d.id)
-                    .collect()
-            });
-            if ids.is_empty() {
-                // Sleep with zero timer wakeups until a display appears.
-                if rx.next().await.is_none() {
-                    break;
-                }
-                while rx.try_recv().is_ok() {}
-                continue;
-            }
-            while rx.try_recv().is_ok() {}
-            cx.background_executor()
-                .timer(Duration::from_millis(33))
-                .await;
-            let stamp = cg::display_change_stamp();
-            let cache_valid = cached_bounds.0 == stamp && cached_bounds.1 == ids;
-            let bounds_in = if cache_valid {
-                Some(cached_bounds.2.clone())
-            } else {
-                None
-            };
-            // Reading the cursor asks WindowServer: off the UI thread.
-            let ids_bg = ids.clone();
-            let (next_good, bounds) = cx
-                .background_spawn(async move {
-                    let bounds = bounds_in.unwrap_or_else(|| {
-                        ids_bg.iter().copied().map(cg::display_bounds).collect()
-                    });
-                    let next = pull_cursor_back(&bounds, last_good);
-                    (next, bounds)
-                })
-                .await;
-            last_good = next_good;
-            if !cache_valid {
-                cached_bounds = (stamp, ids, bounds);
-            }
-        }
-    })
-    .detach();
-}
-
-/// Put the cursor back where it last was off `areas`, if it is on one of
-/// them. Where it is now when that is a good place.
-fn pull_cursor_back(areas: &[Rect], last_good: Option<(f64, f64)>) -> Option<(f64, f64)> {
-    // An approved Input Queue drag holds the pointer there on purpose; the
-    // grant's end puts it back, or the guard does once the user takes it.
-    if crate::mac::real_input::in_use() {
-        return last_good;
-    }
-    let Some(event) = objc2_core_graphics::CGEvent::new(None) else {
-        return last_good;
-    };
-    let at = objc2_core_graphics::CGEvent::location(Some(&event));
-    let at = (at.x, at.y);
-    if !areas.iter().any(|area| area.contains(at)) {
-        return Some(at);
-    }
-    let back = last_good.unwrap_or_else(|| cg::display_bounds(cg::main_display()).mid());
-    log::debug!("cursor pulled back from {at:?} to {back:?}");
-    objc2_core_graphics::CGWarpMouseCursorPosition(objc2_core_foundation::CGPoint::new(
-        back.0, back.1,
-    ));
-    objc2_core_graphics::CGAssociateMouseAndMouseCursorPosition(true);
-    last_good
 }
 
 #[cfg(test)]

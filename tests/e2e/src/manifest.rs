@@ -424,6 +424,7 @@ pub const SCRIPTS: &[Script] = &[
     script("viewerqt", &[ViewerInput], Core, Real, 2).hands_off(),
     script("viewerwetype", &[InputMethod, ViewerInput], Core, Real, 1).hands_off(),
     script("waitchange", &[Elements], Full, Agent, 1),
+    script("wallpapers", &[Settings, Displays], Full, Hook, 1),
     script("warmspare", &[Displays], Full, Agent, 3),
     script("webdrag", &[Browser, AgentInput, InputQueue, Elements], Core, Hook, 1).hands_off(),
     script("webpreview", &[Viewer, Screenshots, Displays], Full, Agent, 1),

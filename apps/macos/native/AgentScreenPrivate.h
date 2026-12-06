@@ -99,4 +99,7 @@ int SSWindowSpaceIDs(CGWindowID windowID, uint64_t *out, int capacity);
 /// switching a Space. False when this macOS lacks the operation.
 bool SSMoveWindowToSpace(CGWindowID windowID, uint64_t spaceID);
 
+/// Whether process `pid` owns a TCP socket in `LISTEN` state on `port`.
+bool SSPidListensOnTcpPort(int32_t pid, uint16_t port);
+
 NS_ASSUME_NONNULL_END

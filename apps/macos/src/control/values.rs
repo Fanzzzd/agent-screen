@@ -22,9 +22,12 @@ use std::time::{Duration, Instant};
 pub(super) enum Set {
     /// The element doesn't let clients change its value: nothing was sent.
     NotSettable,
-    /// Accessibility reported an error, as when the app answered late; the
-    /// value may have changed anyway.
+    /// Accessibility definitely rejected the write before mutating (e.g.
+    /// unsupported/illegal argument); safe to advise typing on a secure field.
     Refused,
+    /// Accessibility reported an uncertain error or timeout (`Action::Unsure`):
+    /// the write may still have landed, so never blindly advise typing again.
+    Uncertain,
     Sent,
     /// The user took over before the write went out.
     Stopped,
@@ -113,11 +116,290 @@ pub(super) trait ValueAccess {
     async fn type_popup(&mut self, keys: &str) -> Typed;
     async fn set(&mut self, value: &str) -> Set;
     async fn read(&mut self) -> Option<String>;
+    /// Read `AXValue` while `self.now() < deadline` by keeping one AX read in
+    /// flight for the full remaining budget while checking Takeover every
+    /// `READ_SLICE`, returning `StringRead::Unavailable` on timeout, deadline,
+    /// Takeover, or error rather than `NoValue`.
+    async fn read_until(&mut self, deadline: Duration) -> crate::mac::ax::StringRead;
     async fn confirm(&mut self) -> Confirm;
     async fn pause(&mut self, duration: Duration);
+    /// Monotonic elapsed clock for settle budgets; fakes advance it
+    /// deterministically in `read` and `pause` without real sleeps.
+    fn now(&self) -> Duration;
+    /// Whether the element is a password field (by role or subrole), whose
+    /// `AXValue` reads back masked, so a read can't confirm a value set.
+    fn is_secure(&self) -> bool {
+        false
+    }
+}
+
+/// How often `insert_text` reads `AXValue` while an app applies the text.
+pub(super) const INSERT_POLL: Duration = Duration::from_millis(30);
+/// Maximum wall-clock budget `insert_text` spends waiting for readback.
+pub(super) const INSERT_BUDGET: Duration = Duration::from_millis(600);
+
+/// Outcome of polling `AXValue` after an `AXSelectedText` write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InsertOutcome {
+    Applied,
+    Stopped,
+    /// Write succeeded and readback positively confirmed `AXValue` stayed equal
+    /// to `before`: safe to suggest typing.
+    Unchanged,
+    /// Readback observed `AXValue` change from `before` (or `before` was
+    /// unreadable while readback returned text, or a readable value disappeared
+    /// into `NoValue`) without containing the exact inserted text: caller must
+    /// inspect before retrying so text isn't typed twice.
+    ChangedOther,
+    /// Write returned an uncertain error/timeout (`Action::Unsure`) and readback
+    /// could not positively verify the text landed (including secure, empty, or
+    /// unreadable fields): caller must inspect before retrying.
+    WriteUncertain,
+    /// Write succeeded, but Accessibility timed out or errored before
+    /// confirming whether the text landed: caller must inspect before retrying
+    /// rather than blindly typing again.
+    TimedOut,
+}
+
+/// Shortest remaining budget worth starting an AX read for (matches
+/// `ax::MIN_READ_TIMEOUT` so a sub-10 ms remainder is never rounded up past
+/// the caller's deadline).
+const MIN_READ_BUDGET: Duration = crate::mac::ax::MIN_READ_TIMEOUT;
+/// How often an in-flight AX readback checks for Takeover so a hung read
+/// interrupts promptly without restarting a slower-than-100 ms AX call.
+pub(super) const READ_SLICE: Duration = Duration::from_millis(100);
+
+/// Whether text inserted through `AXSelectedText` shows in `AXValue`. An
+/// app may show it a moment after the write returns, so poll strictly within
+/// `INSERT_BUDGET`: pass the full remaining budget to `read` (keeping one AX
+/// read in flight while checking Takeover every `READ_SLICE`), never start a
+/// read with less than `MIN_READ_BUDGET` left, and check Takeover before and
+/// after every read. Only a confirmed `StringRead::NoValue` (never
+/// `Unavailable` / timeout, and never after a readable value was seen) counts
+/// as an unreadable element succeeding.
+/// Splice `insert` into `before` over the UTF-16 `(start, len)` selection range.
+fn replace_utf16_range(before: &str, start: usize, len: usize, insert: &str) -> Option<String> {
+    let units: Vec<u16> = before.encode_utf16().collect();
+    let end = start.checked_add(len)?;
+    if end > units.len() {
+        return None;
+    }
+    let prefix = String::from_utf16(&units[..start]).ok()?;
+    let suffix = String::from_utf16(&units[end..]).ok()?;
+    Some(format!("{prefix}{insert}{suffix}"))
+}
+
+fn normalize_newlines(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn inserted_read(
+    before: &crate::mac::ax::StringRead,
+    before_selection: Option<(usize, usize)>,
+    value: &str,
+    secure: bool,
+    write_confirmed: bool,
+    mut read: impl FnMut(Duration) -> crate::mac::ax::StringRead,
+    mut pause: impl FnMut(Duration),
+    elapsed: impl Fn() -> Duration,
+    stopped: impl Fn() -> bool,
+) -> InsertOutcome {
+    use crate::mac::ax::StringRead;
+    if stopped() {
+        return InsertOutcome::Stopped;
+    }
+    if value.is_empty() {
+        return if write_confirmed {
+            InsertOutcome::Applied
+        } else {
+            InsertOutcome::WriteUncertain
+        };
+    }
+    if secure {
+        // Masked password fields expose no readable plaintext baseline; allow
+        // confirmed non-whitespace inserts, but never claim a whitespace-only
+        // insert applied without readback verification.
+        return if write_confirmed && !value.trim().is_empty() {
+            InsertOutcome::Applied
+        } else {
+            InsertOutcome::WriteUncertain
+        };
+    }
+    let (before_text, before_unavailable) = match before {
+        StringRead::Text(s) => (Some(s.as_str()), false),
+        StringRead::NoValue => (None, false),
+        StringRead::Unavailable => (None, true),
+    };
+    let before_known = before_text.is_some();
+    let mut saw_readable = before_known;
+    let mut saw_confirmed_change = false;
+    let mut ran_read = false;
+    let mut last_matched_before = false;
+    let mut last_unavailable = false;
+    let needle = if value.trim().is_empty() {
+        value
+    } else {
+        value.trim()
+    };
+    let expected_replacement = match (before_text, before_selection) {
+        (Some(b), Some((start, len))) => replace_utf16_range(b, start, len, value),
+        _ => None,
+    };
+    let expected_replacement_norm = expected_replacement.as_deref().map(normalize_newlines);
+    let is_identity_replacement = before_selection.is_some_and(|(_, len)| len > 0)
+        && before_text.is_some_and(|b| {
+            expected_replacement.as_deref() == Some(b)
+                || expected_replacement_norm.as_deref() == Some(normalize_newlines(b).as_str())
+        });
+    let finish_unmatched = |saw_confirmed_change: bool,
+                            ran_read: bool,
+                            last_matched_before: bool,
+                            last_unavailable: bool| {
+        if saw_confirmed_change {
+            InsertOutcome::ChangedOther
+        } else if !write_confirmed {
+            InsertOutcome::WriteUncertain
+        } else if !ran_read || last_unavailable {
+            InsertOutcome::TimedOut
+        } else if before_known && last_matched_before {
+            InsertOutcome::Unchanged
+        } else {
+            // Either `before` was unreadable/unavailable while readback
+            // returned text, or a previously readable `before` disappeared
+            // into `NoValue`: we have no positive proof the field stayed
+            // unchanged.
+            InsertOutcome::ChangedOther
+        }
+    };
+    loop {
+        if stopped() {
+            return InsertOutcome::Stopped;
+        }
+        let remaining = INSERT_BUDGET.saturating_sub(elapsed());
+        if remaining < MIN_READ_BUDGET {
+            return finish_unmatched(
+                saw_confirmed_change,
+                ran_read,
+                last_matched_before,
+                last_unavailable,
+            );
+        }
+        let now = read(remaining);
+        ran_read = true;
+        if stopped() {
+            return InsertOutcome::Stopped;
+        }
+        match now {
+            StringRead::NoValue if !saw_readable && !before_unavailable => {
+                if write_confirmed && !value.trim().is_empty() {
+                    return InsertOutcome::Applied;
+                }
+                last_matched_before = false;
+                last_unavailable = false;
+            }
+            StringRead::Text(ref text) => {
+                saw_readable = true;
+                last_unavailable = false;
+                let matched_before = before_text == Some(text.as_str());
+                last_matched_before = matched_before;
+                if before_text.is_some_and(|b| b != text.as_str()) {
+                    saw_confirmed_change = true;
+                }
+                let confirmed_present = match before_text {
+                    Some(b) => {
+                        // When replacing a known non-empty pre-write selection,
+                        // require exact (or newline-normalized) match against
+                        // the expected replacement so an unrelated concurrent
+                        // edit like `"old abc"` -> `"new abc abc"` cannot spoof
+                        // `Applied`. Only fall back to occurrence-count increase
+                        // when no non-empty replacement target is known.
+                        let matches_replacement = expected_replacement
+                            .as_deref()
+                            .is_some_and(|exp| text.as_str() == exp)
+                            || expected_replacement_norm
+                                .as_deref()
+                                .is_some_and(|exp| normalize_newlines(text) == exp);
+                        if expected_replacement.is_some() {
+                            if is_identity_replacement {
+                                // Replacing a non-empty selection with identical
+                                // text leaves `AXValue == before`; accept when
+                                // the write was positively confirmed instead of
+                                // returning `Unchanged` and advising retyping.
+                                write_confirmed && matches_replacement
+                            } else {
+                                !matched_before && matches_replacement
+                            }
+                        } else {
+                            !matched_before
+                                && text.matches(needle).count() > b.matches(needle).count()
+                        }
+                    }
+                    None if before_unavailable => {
+                        // Baseline read timed out or errored: we cannot rule
+                        // out that `needle` was already present before a
+                        // no-op write, so never claim Applied.
+                        false
+                    }
+                    None => write_confirmed && !value.trim().is_empty() && text.contains(needle),
+                };
+                if confirmed_present {
+                    return InsertOutcome::Applied;
+                }
+            }
+            StringRead::NoValue => {
+                last_matched_before = false;
+                last_unavailable = false;
+            }
+            StringRead::Unavailable => {
+                last_matched_before = false;
+                last_unavailable = true;
+            }
+        }
+        let remaining = INSERT_BUDGET.saturating_sub(elapsed());
+        if remaining < INSERT_POLL + MIN_READ_BUDGET {
+            return finish_unmatched(
+                saw_confirmed_change,
+                ran_read,
+                last_matched_before,
+                last_unavailable,
+            );
+        }
+        pause(INSERT_POLL);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn inserted(
+    before: Option<&str>,
+    value: &str,
+    secure: bool,
+    write_confirmed: bool,
+    read: impl FnMut(Duration) -> crate::mac::ax::StringRead,
+    pause: impl FnMut(Duration),
+    elapsed: impl Fn() -> Duration,
+    stopped: impl Fn() -> bool,
+) -> InsertOutcome {
+    let baseline = match before {
+        Some(s) => crate::mac::ax::StringRead::Text(s.to_string()),
+        None => crate::mac::ax::StringRead::NoValue,
+    };
+    inserted_read(
+        &baseline,
+        None,
+        value,
+        secure,
+        write_confirmed,
+        read,
+        pause,
+        elapsed,
+        stopped,
+    )
 }
 
 /// `act`, unless the user took over since the caller looked.
+#[cfg(test)]
 pub(super) fn unless_stopped<T>(stopped: impl Fn() -> bool, act: impl FnOnce() -> T) -> Option<T> {
     (!stopped()).then(act)
 }
@@ -164,6 +446,10 @@ pub(super) async fn set_value(
 
 /// How long a pop-up gets to show its new item, and a combo its value.
 const SETTLE: Duration = Duration::from_secs(3);
+/// How long `attribute` waits for an app to show a value it took: Chromium
+/// applies `AXValue` a turn later.
+const APPLY: Duration = Duration::from_millis(1200);
+const APPLY_POLL: Duration = Duration::from_millis(40);
 
 /// What an agent can do about a pop-up Agent Screen won't type into.
 const INSTEAD: &str = "Call request_help for the user to choose it";
@@ -403,7 +689,7 @@ async fn attribute(
 ) -> Result<(), ControlError> {
     let set = access.set(value).await;
     check(access, display)?;
-    let sent = match set {
+    let (sent, uncertain) = match set {
         Set::Stopped => {
             return Err(ControlError::takeover(format!(
                 "the user took over display {display} during set_value, and nothing was sent. Call wait_for_control to wait until they hand it back."
@@ -414,19 +700,75 @@ async fn attribute(
                 "the element's value cannot be set, and nothing was sent; focus it and type instead",
             ));
         }
-        Set::Refused => false,
-        Set::Sent => true,
+        Set::Refused => (false, false),
+        Set::Uncertain => (false, true),
+        Set::Sent => (true, false),
     };
+    // A password field reads back masked: trust `Set::Sent`, advise typing
+    // only on definite `Set::Refused`, and ask to inspect on `Set::Uncertain`
+    // (where a timed-out write may already have applied).
+    if access.is_secure() {
+        return if sent {
+            Ok(())
+        } else if uncertain {
+            Err(ControlError::failed(
+                "Accessibility reported an error or timeout while setting the password field; the password may already be set. Inspect it before retrying so it isn't typed twice",
+            ))
+        } else {
+            Err(ControlError::failed(format!(
+                "the password field refused the value {value:?}; focus it and type instead"
+            )))
+        };
+    }
     // Some elements, static text among them, report success and keep their
-    // value; others report an error and change: read it back.
-    let shown = access.read().await;
-    check(access, display)?;
-    match shown {
+    // value; others report an error and change: read it back. An app may
+    // apply the value a moment after the call returns, so keep reading strictly
+    // within `APPLY` (keeping one AX read in flight while checking Takeover
+    // every `READ_SLICE`), and only accepting `StringRead::NoValue` (never
+    // `StringRead::Unavailable` from a timeout or deadline) as unreadable.
+    use crate::mac::ax::StringRead;
+    let deadline = access.now() + APPLY;
+    let mut saw_readable = false;
+    let mut shown = StringRead::Unavailable;
+    loop {
+        let remaining = deadline.saturating_sub(access.now());
+        if remaining < MIN_READ_BUDGET {
+            break;
+        }
+        shown = access.read_until(deadline).await;
+        check(access, display)?;
+        match &shown {
+            StringRead::Text(now) => {
+                saw_readable = true;
+                if same(now, value) {
+                    return Ok(());
+                }
+            }
+            // A combo box is confirmed only once it shows the value. For other
+            // elements, accept confirmed `NoValue` only when no prior poll saw
+            // a readable value. `Unavailable` (timeout/deadline) NEVER succeeds.
+            StringRead::NoValue if sent && !combo && !saw_readable => return Ok(()),
+            StringRead::NoValue | StringRead::Unavailable => {}
+        }
+        let remaining = deadline.saturating_sub(access.now());
+        if remaining < APPLY_POLL + MIN_READ_BUDGET {
+            break;
+        }
+        access.pause(APPLY_POLL).await;
+        check(access, display)?;
+    }
+    let last_text = match shown {
+        StringRead::Text(text) => Some(text),
+        StringRead::NoValue | StringRead::Unavailable => None,
+    };
+    match last_text {
         Some(shown) if same(&shown, value) => Ok(()),
-        // A combo box is confirmed only once it shows the value.
-        None if sent && !combo => Ok(()),
         shown if sent => Err(ControlError::failed(format!(
             "set the element's value to {value:?}, but it shows {}; the app may have changed or rejected it. Inspect it before retrying",
+            shown_text(&shown)
+        ))),
+        shown if uncertain => Err(ControlError::failed(format!(
+            "Accessibility reported an error or timeout while setting the element's value to {value:?} and it shows {}; the value may already have changed. Inspect it before retrying so text isn't typed twice",
             shown_text(&shown)
         ))),
         shown => Err(ControlError::failed(format!(
@@ -491,6 +833,12 @@ mod tests {
         reads: VecDeque<Option<&'static str>>,
         stop_at: Option<&'static str>,
         stopped: bool,
+        secure: bool,
+        clock: Duration,
+        read_cost: Duration,
+        hop_delay: Duration,
+        read_budgets: Vec<Duration>,
+        pauses: Vec<Duration>,
         facts: PopupFacts,
         page: PageChoice,
         typed: Option<Typed>,
@@ -507,6 +855,12 @@ mod tests {
                 reads: VecDeque::from([Some("Cherry")]),
                 stop_at: None,
                 stopped: false,
+                secure: false,
+                clock: Duration::ZERO,
+                read_cost: Duration::ZERO,
+                hop_delay: Duration::ZERO,
+                read_budgets: Vec::new(),
+                pauses: Vec::new(),
                 facts: PopupFacts {
                     in_web_page: Some(false),
                     engine: Some(Engine::WebKit),
@@ -561,6 +915,7 @@ mod tests {
         }
         async fn read(&mut self) -> Option<String> {
             self.step("read");
+            self.clock += self.read_cost;
             let next = self.reads.pop_front().flatten();
             // The last answer holds.
             if self.reads.is_empty() {
@@ -568,13 +923,58 @@ mod tests {
             }
             next.map(Into::into)
         }
+        async fn read_until(&mut self, deadline: Duration) -> crate::mac::ax::StringRead {
+            use crate::mac::ax::StringRead;
+            self.step("read");
+            // Simulate scheduling delay BEFORE the worker computes remaining budget.
+            self.clock += self.hop_delay;
+            let remaining = deadline.saturating_sub(self.clock);
+            if remaining < MIN_READ_BUDGET {
+                return StringRead::Unavailable;
+            }
+            // Keep one AX read in flight up to the FULL remaining budget (so a
+            // 150 ms read completes on attempt #1 instead of restarting every
+            // 100 ms), while checking Takeover at `READ_SLICE` (100 ms) steps.
+            self.read_budgets.push(remaining);
+            let target_spent = self.read_cost.min(remaining);
+            let mut waited = Duration::ZERO;
+            while waited < target_spent {
+                let chunk = READ_SLICE.min(target_spent - waited);
+                self.clock += chunk;
+                waited += chunk;
+                if self.stopped && waited < target_spent {
+                    return StringRead::Unavailable;
+                }
+            }
+            let next = self.reads.pop_front().flatten();
+            // The last answer holds.
+            if self.reads.is_empty() {
+                self.reads.push_back(next);
+            }
+            if self.read_cost > remaining {
+                // Simulated AX messaging timeout at the remaining budget.
+                return StringRead::Unavailable;
+            }
+            match next {
+                Some(s) => StringRead::Text(s.into()),
+                None => StringRead::NoValue,
+            }
+        }
         async fn confirm(&mut self) -> Confirm {
             self.step("confirm");
             let confirm = self.confirm;
             unless_stopped(|| self.stopped, || confirm).unwrap_or(Confirm::Stopped)
         }
-        async fn pause(&mut self, _: Duration) {
+        async fn pause(&mut self, duration: Duration) {
             self.step("pause");
+            self.clock += duration;
+            self.pauses.push(duration);
+        }
+        fn now(&self) -> Duration {
+            self.clock
+        }
+        fn is_secure(&self) -> bool {
+            self.secure
         }
     }
 
@@ -1027,5 +1427,736 @@ mod tests {
         stopped.set(true);
         assert!(unless_stopped(|| stopped.get(), || acted.set(true)).is_none());
         assert!(!acted.get());
+    }
+
+    fn field(reads: &[Option<&'static str>]) -> Fake {
+        let mut fake = Fake::new("AXTextField");
+        fake.reads = reads.iter().copied().collect();
+        fake
+    }
+
+    fn reads(fake: &Fake) -> usize {
+        fake.trace.iter().filter(|s| **s == "read").count()
+    }
+
+    #[test]
+    fn a_value_the_app_applies_late_is_waited_for() {
+        let mut fake = field(&[Some("old"), Some("old"), Some("new")]);
+        run(&mut fake, "new").unwrap();
+        assert_eq!(reads(&fake), 3);
+    }
+
+    #[test]
+    fn a_value_shown_at_once_is_read_once() {
+        let mut fake = field(&[Some("new")]);
+        run(&mut fake, "new").unwrap();
+        assert_eq!(fake.trace, ["role", "set", "read"]);
+    }
+
+    #[test]
+    fn a_takeover_during_the_wait_ends_it() {
+        let mut fake = field(&[Some("old")]);
+        fake.stop_at = Some("pause");
+        let error = run(&mut fake, "new").unwrap_err();
+        assert!(error.message.contains("took over"), "{}", error.message);
+        assert_eq!(reads(&fake), 1);
+    }
+
+    #[test]
+    fn a_password_field_trusts_sent_and_fails_on_refused_without_mask_match() {
+        let mut fake = field(&[Some("\u{2022}\u{2022}\u{2022}\u{2022}")]);
+        fake.role = Some("AXTextField"); // e.g. web input with AXSecureTextField subrole
+        fake.secure = true;
+        run(&mut fake, "hunter2").unwrap();
+        assert_eq!(reads(&fake), 0);
+
+        // Even if the requested value equals the old mask, `Set::Refused` must fail.
+        let mut fake = field(&[Some("\u{2022}\u{2022}\u{2022}\u{2022}")]);
+        fake.secure = true;
+        fake.set = Set::Refused;
+        let err = run(&mut fake, "\u{2022}\u{2022}\u{2022}\u{2022}").unwrap_err();
+        assert!(err.message.contains("refused"), "{}", err.message);
+        assert_eq!(reads(&fake), 0);
+    }
+
+    #[test]
+    fn a_takeover_during_a_matching_read_still_reports_takeover() {
+        let mut fake = field(&[Some("new")]);
+        fake.stop_at = Some("read");
+        let err = run(&mut fake, "new").unwrap_err();
+        assert!(err.message.contains("took over"), "{}", err.message);
+    }
+
+    #[test]
+    fn a_timeout_none_after_an_observed_mismatch_never_succeeds() {
+        let mut fake = field(&[Some("old"), None]);
+        let err = run(&mut fake, "new").unwrap_err();
+        assert!(err.message.contains("no readable value"), "{}", err.message);
+    }
+
+    #[test]
+    fn slow_ax_reads_stay_strictly_within_set_value_budget() {
+        // A 150 ms AX read (slower than READ_SLICE 100 ms) stays in flight and
+        // succeeds on attempt #1 instead of timing out every 100 ms!
+        let mut fake = field(&[Some("new")]);
+        fake.read_cost = Duration::from_millis(150);
+        run(&mut fake, "new").unwrap();
+        assert_eq!(reads(&fake), 1);
+        assert_eq!(fake.clock, Duration::from_millis(150));
+        assert_eq!(fake.read_budgets, vec![APPLY]);
+
+        // 550 ms reads that never change stay strictly within APPLY (1200 ms)
+        // and pass the full remaining budget to each in-flight read.
+        let mut fake = field(&[Some("old")]);
+        fake.read_cost = Duration::from_millis(550);
+        let err = run(&mut fake, "new").unwrap_err();
+        assert!(err.message.contains("no readable value"), "{}", err.message);
+        assert_eq!(reads(&fake), 3);
+        assert!(
+            fake.clock <= APPLY,
+            "elapsed {:?} > {:?}",
+            fake.clock,
+            APPLY
+        );
+        assert_eq!(
+            fake.read_budgets,
+            vec![
+                Duration::from_millis(1200),
+                Duration::from_millis(610),
+                Duration::from_millis(20),
+            ]
+        );
+        assert!(fake.read_budgets.iter().all(|&b| b >= MIN_READ_BUDGET));
+
+        // Takeover during a 550 ms hung read STILL interrupts within ONE
+        // READ_SLICE (100 ms), NOT the full 1200 ms settle budget.
+        let mut fake = field(&[Some("old")]);
+        fake.read_cost = Duration::from_millis(550);
+        fake.stop_at = Some("read");
+        let err = run(&mut fake, "new").unwrap_err();
+        assert!(err.message.contains("took over"), "{}", err.message);
+        assert_eq!(reads(&fake), 1);
+        assert_eq!(fake.clock, READ_SLICE);
+
+        // First-read timeout / timer expiry (Unavailable) MUST fail even though
+        // `sent == true` and no readable value was ever seen.
+        let mut fake = field(&[Some("old")]);
+        fake.hop_delay = APPLY;
+        let err = run(&mut fake, "new").unwrap_err();
+        assert!(err.message.contains("no readable value"), "{}", err.message);
+        assert!(fake.read_budgets.is_empty());
+    }
+
+    #[test]
+    fn a_plain_field_that_never_changes_fails_after_the_wait() {
+        let mut fake = field(&[Some("old")]);
+        let error = run(&mut fake, "new").unwrap_err();
+        assert!(error.message.contains("shows \"old\""), "{}", error.message);
+        assert!(reads(&fake) > 2);
+    }
+
+    #[test]
+    fn a_refused_value_that_lands_late_is_accepted() {
+        let mut fake = field(&[Some("old"), Some("new")]);
+        fake.set = Set::Refused;
+        run(&mut fake, "new").unwrap();
+        let mut fake = field(&[Some("old")]);
+        fake.set = Set::Refused;
+        let error = run(&mut fake, "new").unwrap_err();
+        assert!(error.message.contains("refused"), "{}", error.message);
+    }
+
+    /// `inserted` over a field that shows `reads` in turn, the last one for
+    /// good; `stop_on_read` triggers Takeover during that 1-based read.
+    fn insert_sim(
+        before: Option<&str>,
+        value: &str,
+        secure: bool,
+        reads: &[Option<&str>],
+        read_cost: Duration,
+        stop_after_pauses: usize,
+        stop_during_read: Option<usize>,
+    ) -> (InsertOutcome, usize, Duration, Vec<Duration>) {
+        insert_sim_write(
+            before,
+            value,
+            secure,
+            true,
+            reads,
+            read_cost,
+            stop_after_pauses,
+            stop_during_read,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_sim_write(
+        before: Option<&str>,
+        value: &str,
+        secure: bool,
+        write_confirmed: bool,
+        reads: &[Option<&str>],
+        read_cost: Duration,
+        stop_after_pauses: usize,
+        stop_during_read: Option<usize>,
+    ) -> (InsertOutcome, usize, Duration, Vec<Duration>) {
+        use crate::mac::ax::StringRead;
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let pauses = std::cell::Cell::new(0usize);
+        let at = std::cell::Cell::new(0usize);
+        let stopped_flag = std::cell::Cell::new(false);
+        let budgets = std::cell::RefCell::new(Vec::new());
+        let outcome = inserted(
+            before,
+            value,
+            secure,
+            write_confirmed,
+            |budget| {
+                budgets.borrow_mut().push(budget);
+                let i = at.get();
+                at.set(i + 1);
+                let target_spent = read_cost.min(budget);
+                if stop_during_read == Some(i + 1) {
+                    stopped_flag.set(true);
+                    // Takeover interrupts an in-flight read within READ_SLICE.
+                    clock.set(clock.get() + target_spent.min(READ_SLICE));
+                    return StringRead::Unavailable;
+                }
+                clock.set(clock.get() + target_spent);
+                if read_cost > budget {
+                    return StringRead::Unavailable;
+                }
+                match reads.get(i).or(reads.last()).copied().flatten() {
+                    Some(s) => StringRead::Text(s.into()),
+                    None => StringRead::NoValue,
+                }
+            },
+            |wait| {
+                clock.set(clock.get() + wait);
+                pauses.set(pauses.get() + 1);
+                if pauses.get() >= stop_after_pauses {
+                    stopped_flag.set(true);
+                }
+            },
+            || clock.get(),
+            || stopped_flag.get(),
+        );
+        (outcome, at.get(), clock.get(), budgets.into_inner())
+    }
+
+    #[test]
+    fn inserted_text_shown_late_is_confirmed() {
+        let (out, reads, _, _) = insert_sim(
+            Some("a"),
+            "b",
+            false,
+            &[Some("a"), Some("a"), Some("ab")],
+            Duration::ZERO,
+            usize::MAX,
+            None,
+        );
+        assert_eq!(out, InsertOutcome::Applied);
+        assert_eq!(reads, 3);
+    }
+
+    #[test]
+    fn inserted_text_in_a_password_field_is_trusted() {
+        let (out, reads, _, _) = insert_sim(
+            Some(""),
+            "pw",
+            true,
+            &[Some("\u{2022}\u{2022}")],
+            Duration::ZERO,
+            usize::MAX,
+            None,
+        );
+        assert_eq!(out, InsertOutcome::Applied);
+        assert_eq!(reads, 0);
+    }
+
+    #[test]
+    fn inserted_text_that_never_shows_fails_within_budget() {
+        let (out, reads, elapsed, budgets) = insert_sim(
+            Some("a"),
+            "b",
+            false,
+            &[Some("a")],
+            Duration::ZERO,
+            usize::MAX,
+            None,
+        );
+        assert_eq!(out, InsertOutcome::Unchanged);
+        assert!(
+            elapsed <= INSERT_BUDGET,
+            "elapsed {elapsed:?} > {INSERT_BUDGET:?}"
+        );
+        assert_eq!(reads, 20);
+        assert!(budgets.iter().all(|&b| b >= MIN_READ_BUDGET));
+
+        // A 150 ms AX read (slower than READ_SLICE 100 ms) stays in flight and
+        // confirms the write on attempt #1 instead of timing out every 100 ms.
+        let (out, reads, elapsed, budgets) = insert_sim(
+            Some("a"),
+            "b",
+            false,
+            &[Some("ab")],
+            Duration::from_millis(150),
+            usize::MAX,
+            None,
+        );
+        assert_eq!(out, InsertOutcome::Applied);
+        assert_eq!(reads, 1);
+        assert_eq!(elapsed, Duration::from_millis(150));
+        assert_eq!(budgets, vec![INSERT_BUDGET]);
+
+        // Slow AX reads (350 ms each): read 1 uses 350 ms (budget 600 ms),
+        // pause 30 ms (380 ms), read 2 gets remaining budget 220 ms and times
+        // out at 600 ms -> returns TimedOut (NEVER Applied even when before == None,
+        // and NEVER Unchanged telling the agent to type duplicate text).
+        let (out, reads, elapsed, budgets) = insert_sim(
+            None,
+            "b",
+            false,
+            &[Some("a")],
+            Duration::from_millis(350),
+            usize::MAX,
+            None,
+        );
+        assert_eq!(out, InsertOutcome::TimedOut);
+        assert_eq!(elapsed, INSERT_BUDGET);
+        assert_eq!(reads, 2);
+        assert_eq!(
+            budgets,
+            vec![Duration::from_millis(600), Duration::from_millis(220)]
+        );
+
+        // Takeover during a 350 ms hung read stops within one READ_SLICE (100 ms).
+        let (out, reads, elapsed, _) = insert_sim(
+            Some("a"),
+            "b",
+            false,
+            &[Some("a")],
+            Duration::from_millis(350),
+            usize::MAX,
+            Some(1),
+        );
+        assert_eq!(out, InsertOutcome::Stopped);
+        assert_eq!(reads, 1);
+        assert_eq!(elapsed, READ_SLICE);
+
+        // App transforms inserted text (e.g. capitalizing "hello" -> "Hello"):
+        // must return ChangedOther (NOT Unchanged) so caller inspects instead
+        // of typing duplicate text.
+        let (out, _, _, _) = insert_sim(
+            Some(""),
+            "hello",
+            false,
+            &[Some("Hello")],
+            Duration::ZERO,
+            usize::MAX,
+            None,
+        );
+        assert_eq!(out, InsertOutcome::ChangedOther);
+
+        // When `before` was unreadable and readback sees text without an exact
+        // substring match, return ChangedOther (cannot prove unchanged).
+        let (out, _, _, _) = insert_sim(
+            None,
+            "hello",
+            false,
+            &[Some("Hello")],
+            Duration::ZERO,
+            usize::MAX,
+            None,
+        );
+        assert_eq!(out, InsertOutcome::ChangedOther);
+    }
+
+    #[test]
+    fn insert_none_only_succeeds_when_never_readable() {
+        // Truly unreadable element (before = None, read = None) -> Applied.
+        assert_eq!(
+            insert_sim(None, "b", false, &[None], Duration::ZERO, usize::MAX, None).0,
+            InsertOutcome::Applied
+        );
+        // Empty input -> Applied.
+        assert_eq!(
+            insert_sim(
+                None,
+                "",
+                false,
+                &[Some("a")],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::Applied
+        );
+        // Readable before (`Some("a")`), then `NoValue` -> value disappeared so
+        // we cannot prove it stayed unchanged; must NOT return Applied or
+        // Unchanged (do not advise retyping).
+        assert_eq!(
+            insert_sim(
+                Some("a"),
+                "b",
+                false,
+                &[None],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::ChangedOther
+        );
+        // Uncertain write (`write_confirmed = false`): secure, empty, and
+        // unreadable (`None`) MUST NOT return Applied!
+        assert_eq!(
+            insert_sim_write(
+                Some(""),
+                "pw",
+                true,
+                false,
+                &[None],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::WriteUncertain
+        );
+        assert_eq!(
+            insert_sim_write(
+                Some("a"),
+                "",
+                false,
+                false,
+                &[Some("a")],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::WriteUncertain
+        );
+        assert_eq!(
+            insert_sim_write(
+                None,
+                "b",
+                false,
+                false,
+                &[None],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::WriteUncertain
+        );
+        // Uncertain write whose readback positively confirms the inserted text -> Applied!
+        assert_eq!(
+            insert_sim_write(
+                Some("a"),
+                "b",
+                false,
+                false,
+                &[Some("ab")],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::Applied
+        );
+        // Uncertain whitespace-only insert must NOT match an unrelated edit.
+        assert_eq!(
+            insert_sim_write(
+                Some("hi"),
+                "   ",
+                false,
+                false,
+                &[Some("hi!")],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::ChangedOther
+        );
+        // Uncertain insert whose text already existed must NOT match an unrelated edit.
+        assert_eq!(
+            insert_sim_write(
+                Some("hello world"),
+                "world",
+                false,
+                false,
+                &[Some("hello world!")],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::ChangedOther
+        );
+        // Uncertain insert with unreadable `before` must NOT report Applied.
+        assert_eq!(
+            insert_sim_write(
+                None,
+                "world",
+                false,
+                false,
+                &[Some("hello world")],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::WriteUncertain
+        );
+        // Confirmed whitespace-only insert with unreadable `before` cannot prove
+        // an occurrence increase on `NoValue` or arbitrary matching text.
+        assert_eq!(
+            insert_sim(
+                None,
+                "   ",
+                false,
+                &[None],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::ChangedOther
+        );
+        assert_eq!(
+            insert_sim(
+                None,
+                "   ",
+                false,
+                &[Some("hi   ")],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::ChangedOther
+        );
+        // Confirmed whitespace-only insert into a secure field cannot verify
+        // an occurrence increase against masked/absent readback.
+        assert_eq!(
+            insert_sim(
+                Some("\u{2022}"),
+                "   ",
+                true,
+                &[None],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::WriteUncertain
+        );
+        // Confirmed insert whose text already existed must NOT report Applied
+        // on an unrelated edit; it reports Applied only when occurrences increase.
+        assert_eq!(
+            insert_sim(
+                Some("hello world"),
+                "world",
+                false,
+                &[Some("hello world!")],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::ChangedOther
+        );
+        assert_eq!(
+            insert_sim(
+                Some("hello world"),
+                "world",
+                false,
+                &[Some("hello world world")],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::Applied
+        );
+        // Baseline read timeout (`StringRead::Unavailable`) must NEVER treat
+        // preexisting text or `NoValue` on readback as `Applied`.
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let out_unavail_text = inserted_read(
+            &crate::mac::ax::StringRead::Unavailable,
+            None,
+            "world",
+            false,
+            true,
+            |_| crate::mac::ax::StringRead::Text("hello world".into()),
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+            || false,
+        );
+        assert_eq!(out_unavail_text, InsertOutcome::ChangedOther);
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let out_unavail_novalue = inserted_read(
+            &crate::mac::ax::StringRead::Unavailable,
+            None,
+            "world",
+            false,
+            true,
+            |_| crate::mac::ax::StringRead::NoValue,
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+            || false,
+        );
+        assert_eq!(out_unavail_novalue, InsertOutcome::ChangedOther);
+        // Replacing selected `"old abc"` with `"abc"` preserves the occurrence
+        // count (1 -> 1) yet matches the exact selected-range replacement.
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let out_replace_same_count = inserted_read(
+            &crate::mac::ax::StringRead::Text("old abc".into()),
+            Some((0, 7)),
+            "abc",
+            false,
+            true,
+            |_| crate::mac::ax::StringRead::Text("abc".into()),
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+            || false,
+        );
+        assert_eq!(out_replace_same_count, InsertOutcome::Applied);
+        // Unrelated edit `"old abc"` -> `"new abc"` with selection `(0, 7)`
+        // does not match expected `"abc"` and must NOT report Applied.
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let out_unrelated_replace = inserted_read(
+            &crate::mac::ax::StringRead::Text("old abc".into()),
+            Some((0, 7)),
+            "abc",
+            false,
+            true,
+            |_| crate::mac::ax::StringRead::Text("new abc".into()),
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+            || false,
+        );
+        assert_eq!(out_unrelated_replace, InsertOutcome::ChangedOther);
+        // Unrelated edit `"old abc"` -> `"new abc abc"` with all of `"old abc"`
+        // selected increases `abc` count from 1 to 2, yet does NOT match
+        // expected replacement `"abc"` and must NOT report Applied (even after
+        // an uncertain write).
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let out_unrelated_higher_count = inserted_read(
+            &crate::mac::ax::StringRead::Text("old abc".into()),
+            Some((0, 7)),
+            "abc",
+            false,
+            false,
+            |_| crate::mac::ax::StringRead::Text("new abc abc".into()),
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+            || false,
+        );
+        assert_eq!(out_unrelated_higher_count, InsertOutcome::ChangedOther);
+        // Known caret `(0, 0)` in `"old"` inserting `"abc"` expects `"abcold"`,
+        // so unrelated readback `"old abc"` must NOT report Applied.
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let out_caret_mismatch = inserted_read(
+            &crate::mac::ax::StringRead::Text("old".into()),
+            Some((0, 0)),
+            "abc",
+            false,
+            true,
+            |_| crate::mac::ax::StringRead::Text("old abc".into()),
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+            || false,
+        );
+        assert_eq!(out_caret_mismatch, InsertOutcome::ChangedOther);
+        // Known caret `(0, 0)` in `"old"` inserting `"abc"` -> `"abcold"` succeeds.
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let out_caret_match = inserted_read(
+            &crate::mac::ax::StringRead::Text("old".into()),
+            Some((0, 0)),
+            "abc",
+            false,
+            true,
+            |_| crate::mac::ax::StringRead::Text("abcold".into()),
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+            || false,
+        );
+        assert_eq!(out_caret_match, InsertOutcome::Applied);
+        // Replacing selected `"abc"` `(0, 3)` with identical `"abc"`:
+        // confirmed write reports `Applied` (never `Unchanged` advising retype),
+        // uncertain write reports `WriteUncertain` (never `Unchanged` or `Applied`).
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let out_identity_confirmed = inserted_read(
+            &crate::mac::ax::StringRead::Text("abc".into()),
+            Some((0, 3)),
+            "abc",
+            false,
+            true,
+            |_| crate::mac::ax::StringRead::Text("abc".into()),
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+            || false,
+        );
+        assert_eq!(out_identity_confirmed, InsertOutcome::Applied);
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let out_identity_uncertain = inserted_read(
+            &crate::mac::ax::StringRead::Text("abc".into()),
+            Some((0, 3)),
+            "abc",
+            false,
+            false,
+            |_| crate::mac::ax::StringRead::Text("abc".into()),
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+            || false,
+        );
+        assert_eq!(out_identity_uncertain, InsertOutcome::WriteUncertain);
+        // Budget exhausted before any read runs (even when `before` is None)
+        // must return TimedOut, NEVER Unchanged recommending retyping.
+        let out_no_read = inserted(
+            None,
+            "hello",
+            false,
+            true,
+            |_| panic!("must not read when budget exhausted"),
+            |_| {},
+            || INSERT_BUDGET,
+            || false,
+        );
+        assert_eq!(out_no_read, InsertOutcome::TimedOut);
+        // Uncertain password `set_value` fails with inspect guidance, never advising typing again.
+        let mut fake = field(&[Some("\u{2022}")]);
+        fake.secure = true;
+        fake.set = Set::Uncertain;
+        let err = run(&mut fake, "secret").unwrap_err();
+        assert!(err.message.contains("Inspect"), "{}", err.message);
+        assert!(!err.message.contains("type instead"), "{}", err.message);
+    }
+
+    #[test]
+    fn takeover_during_pause_or_matching_read_stops_insert() {
+        let (out, reads, _, _) =
+            insert_sim(Some("a"), "b", false, &[Some("a")], Duration::ZERO, 1, None);
+        assert_eq!(out, InsertOutcome::Stopped);
+        assert_eq!(reads, 1);
+
+        // Takeover occurring during a matching read must report Stopped, not Applied.
+        let (out, reads, _, _) = insert_sim(
+            Some("a"),
+            "b",
+            false,
+            &[Some("ab")],
+            Duration::ZERO,
+            usize::MAX,
+            Some(1),
+        );
+        assert_eq!(out, InsertOutcome::Stopped);
+        assert_eq!(reads, 1);
     }
 }

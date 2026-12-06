@@ -212,6 +212,8 @@ pub enum Typed {
     FocusLost(usize),
     /// Secure input came on after this many keys.
     SecureInput(usize),
+    /// The display entered Takeover or ended after this many keys.
+    Cancelled(usize),
 }
 
 /// The result of one Keyboard Borrow: whether all keys went (or why it
@@ -236,7 +238,8 @@ impl Typed {
             | Self::HoldLost(sent)
             | Self::TimeLimit(sent)
             | Self::FocusLost(sent)
-            | Self::SecureInput(sent) => sent,
+            | Self::SecureInput(sent)
+            | Self::Cancelled(sent) => sent,
         }
     }
 
@@ -384,8 +387,52 @@ fn current_source() -> Source {
     on_main(|| Source(unsafe { TISCopyCurrentKeyboardInputSource() }))
 }
 
-fn select(source: &Source) {
-    on_main(|| unsafe { TISSelectInputSource(source.0) });
+enum SourceSwitch {
+    Cancelled,
+    Unchanged,
+    Switched { before: Source, wanted_id: String },
+}
+
+/// Snapshot the current input source, check `allowed()`, and switch to `wanted`
+/// in ONE main-queue turn so the user selecting `wanted` between snapshot and
+/// switch is treated as a no-op (`Unchanged`) and a non-zero
+/// `TISSelectInputSource` status is never recorded as a switch.
+fn switch_source_if(wanted: &Source, allowed: &(impl Fn() -> bool + Sync)) -> SourceSwitch {
+    on_main(|| {
+        if !allowed() {
+            return SourceSwitch::Cancelled;
+        }
+        let now = unsafe { TISCopyCurrentKeyboardInputSource() };
+        if now.is_null() {
+            return SourceSwitch::Unchanged;
+        }
+        let before = Source(now);
+        let wanted_id = source_id(wanted.0);
+        if source_id(before.0) == wanted_id {
+            return SourceSwitch::Unchanged;
+        }
+        if unsafe { TISSelectInputSource(wanted.0) } != 0 {
+            return SourceSwitch::Unchanged;
+        }
+        SourceSwitch::Switched { before, wanted_id }
+    })
+}
+
+/// Restore `before` on the main queue ONLY if our temporary `wanted_id` is
+/// still the active input source, so Takeover never leaves the agent's
+/// temporary IME active in the user's app AND never overwrites a source the
+/// user chose themselves.
+fn restore_source_if_still(before: &Source, wanted_id: &str) {
+    on_main(|| {
+        let now = unsafe { TISCopyCurrentKeyboardInputSource() };
+        if now.is_null() {
+            return;
+        }
+        let now = Source(now);
+        if source_id(now.0) == wanted_id {
+            unsafe { TISSelectInputSource(before.0) };
+        }
+    });
 }
 
 fn id_of(source: &Source) -> String {
@@ -552,22 +599,24 @@ fn restore_saved_windows(
     target: WindowTarget,
     deadline: Instant,
     hold_id: Option<u64>,
+    cancelled: &dyn Fn() -> bool,
 ) {
     let make = |window_id| WindowTarget {
         pid: front,
         window_id,
     };
-    if !restore_allowed(hold_id, deadline) {
+    let ok = || !cancelled() && restore_allowed(hold_id, deadline);
+    if !ok() {
         return;
     }
     if let Some(main) = saved
         .main
         .filter(|&w| front != target.pid || w != target.window_id)
-        && !ax::make_main_if(make(main), || restore_allowed(hold_id, deadline))
+        && !ax::make_main_if(make(main), ok)
     {
         log::info!("ime: window {main} of pid {front} could not be made main again");
     }
-    if !restore_allowed(hold_id, deadline) {
+    if !ok() {
         return;
     }
     if let Some(focused) = saved
@@ -575,14 +624,8 @@ fn restore_saved_windows(
         .filter(|&w| Some(w) != saved.main && (front != target.pid || w != target.window_id))
     {
         let focused_again = ax::window_element(make(focused)).is_some_and(|w| {
-            ax::set_attribute_if(&w, "AXFocused", CFBoolean::new(true), || {
-                restore_allowed(hold_id, deadline)
-            })
-            .unwrap_or(false)
-                || ax::set_attribute_if(&w, "AXMain", CFBoolean::new(true), || {
-                    restore_allowed(hold_id, deadline)
-                })
-                .unwrap_or(false)
+            ax::set_attribute_if(&w, "AXFocused", CFBoolean::new(true), ok).unwrap_or(false)
+                || ax::set_attribute_if(&w, "AXMain", CFBoolean::new(true), ok).unwrap_or(false)
         });
         if !focused_again {
             log::info!("ime: window {focused} of pid {front} could not be focused again");
@@ -791,9 +834,27 @@ fn complete_handback_with(
     }
 }
 
+/// Why setup stopped before sending keys: either Takeover cancelled the
+/// display or a `BorrowStop` condition triggered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetupStop {
+    Cancelled,
+    Reason(BorrowStop),
+}
+
+impl SetupStop {
+    fn into_typed(self) -> Typed {
+        match self {
+            Self::Cancelled => Typed::Cancelled(0),
+            Self::Reason(why) => Typed::stopped(why, 0),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FocusWait {
     Focused,
+    Cancelled,
     Stopped(BorrowStop),
     TimedOut,
 }
@@ -801,13 +862,15 @@ enum FocusWait {
 fn wait_for_focus_with(
     mut focused: impl FnMut() -> bool,
     mut retry_window: impl FnMut(),
-    mut stop_check: impl FnMut() -> Option<BorrowStop>,
+    mut stop_check: impl FnMut() -> Option<SetupStop>,
     mut sleep: impl FnMut(Duration),
     mut elapsed: impl FnMut() -> Duration,
 ) -> FocusWait {
     while !focused() {
-        if let Some(why) = stop_check() {
-            return FocusWait::Stopped(why);
+        match stop_check() {
+            Some(SetupStop::Cancelled) => return FocusWait::Cancelled,
+            Some(SetupStop::Reason(why)) => return FocusWait::Stopped(why),
+            None => {}
         }
         if elapsed() > Duration::from_secs(1) {
             return FocusWait::TimedOut;
@@ -815,10 +878,11 @@ fn wait_for_focus_with(
         retry_window();
         sleep(Duration::from_millis(20));
     }
-    if let Some(why) = stop_check() {
-        return FocusWait::Stopped(why);
+    match stop_check() {
+        Some(SetupStop::Cancelled) => FocusWait::Cancelled,
+        Some(SetupStop::Reason(why)) => FocusWait::Stopped(why),
+        None => FocusWait::Focused,
     }
-    FocusWait::Focused
 }
 
 /// Acquire keyboard focus on the target window in two phases so windows
@@ -832,7 +896,7 @@ fn acquire_target_focus_with(
     wake: impl FnOnce(),
     mut window_focused: impl FnMut() -> bool,
     mut retry_window: impl FnMut(),
-    mut stop_check: impl FnMut() -> Option<BorrowStop>,
+    mut stop_check: impl FnMut() -> Option<SetupStop>,
     mut sleep: impl FnMut(Duration),
     mut now: impl FnMut() -> Duration,
 ) -> FocusWait {
@@ -848,8 +912,10 @@ fn acquire_target_focus_with(
         other => return other,
     }
     wake();
-    if let Some(why) = stop_check() {
-        return FocusWait::Stopped(why);
+    match stop_check() {
+        Some(SetupStop::Cancelled) => return FocusWait::Cancelled,
+        Some(SetupStop::Reason(why)) => return FocusWait::Stopped(why),
+        None => {}
     }
     let phase2 = now();
     wait_for_focus_with(
@@ -864,29 +930,33 @@ fn acquire_target_focus_with(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SourceWait {
     Ready,
+    Cancelled,
     Stopped(BorrowStop),
     TimedOut,
 }
 
 fn wait_for_source_with(
     mut ready: impl FnMut() -> bool,
-    mut stop_check: impl FnMut() -> Option<BorrowStop>,
+    mut stop_check: impl FnMut() -> Option<SetupStop>,
     mut sleep: impl FnMut(Duration),
     mut elapsed: impl FnMut() -> Duration,
 ) -> SourceWait {
     while !ready() {
-        if let Some(why) = stop_check() {
-            return SourceWait::Stopped(why);
+        match stop_check() {
+            Some(SetupStop::Cancelled) => return SourceWait::Cancelled,
+            Some(SetupStop::Reason(why)) => return SourceWait::Stopped(why),
+            None => {}
         }
         if elapsed() >= Duration::from_secs(1) {
             return SourceWait::TimedOut;
         }
         sleep(Duration::from_millis(20));
     }
-    if let Some(why) = stop_check() {
-        return SourceWait::Stopped(why);
+    match stop_check() {
+        Some(SetupStop::Cancelled) => SourceWait::Cancelled,
+        Some(SetupStop::Reason(why)) => SourceWait::Stopped(why),
+        None => SourceWait::Ready,
     }
-    SourceWait::Ready
 }
 
 fn unconfirmed_handback_suffix(restored: bool) -> &'static str {
@@ -899,8 +969,8 @@ fn unconfirmed_handback_suffix(restored: bool) -> &'static str {
 
 fn sleep_watching(
     duration: Duration,
-    mut stop_check: impl FnMut() -> Option<BorrowStop>,
-) -> Option<BorrowStop> {
+    mut stop_check: impl FnMut() -> Option<SetupStop>,
+) -> Option<SetupStop> {
     let start = Instant::now();
     while start.elapsed() < duration {
         if let Some(why) = stop_check() {
@@ -921,11 +991,25 @@ pub fn type_keys(
     source: Option<&str>,
     wake: impl FnOnce(),
     mode: agent_screen_model::autonomy::Mode,
+    cancelled: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Result<BorrowOutcome, String> {
+    let cancelled: std::sync::Arc<dyn Fn() -> bool + Send + Sync> = std::sync::Arc::new(cancelled);
+    if cancelled() {
+        return Ok(BorrowOutcome {
+            typed: Typed::Cancelled(0),
+            restored: false,
+        });
+    }
     let _session = super::real_input::SESSION_INPUT.try_lock().map_err(|_| {
         "an operation is using the session's keyboard or pointer; try again after it ends"
             .to_string()
     })?;
+    if cancelled() {
+        return Ok(BorrowOutcome {
+            typed: Typed::Cancelled(0),
+            restored: false,
+        });
+    }
     let baseline = capture_baseline_and_admit(
         super::real_input::user_input_seq,
         untapped_hid_counter,
@@ -933,6 +1017,12 @@ pub fn type_keys(
         || may_borrow(keys.len(), mode),
     )?;
     let clock = Instant::now();
+    if cancelled() {
+        return Ok(BorrowOutcome {
+            typed: Typed::Cancelled(0),
+            restored: false,
+        });
+    }
     // Respect Stop / YOLO revocation before touching focus or arming a hold.
     if let Some(why) = stop_signal() {
         return Ok(BorrowOutcome {
@@ -954,6 +1044,12 @@ pub fn type_keys(
         },
         None => None,
     };
+    if cancelled() {
+        return Ok(BorrowOutcome {
+            typed: Typed::Cancelled(0),
+            restored: false,
+        });
+    }
     // Re-check Stop and Autonomy Mode after source lookup (which hopped to
     // the main thread) so a mode downgrade during lookup never arms a hold.
     if let Some(why) = stop_signal() {
@@ -973,7 +1069,6 @@ pub fn type_keys(
     let yolo = hold_id.is_some() && mode == agent_screen_model::autonomy::Mode::Yolo;
     let enforced_mode = mode.acts().then_some(mode);
     let saved = save_front();
-    let before = current_source();
     let watch = Watch {
         yolo,
         hold_id,
@@ -981,48 +1076,70 @@ pub fn type_keys(
         started_seq: baseline.seq,
         started_untapped: baseline.untapped,
     };
-    let setup_stop = || {
+    let setup_stop = || -> Option<SetupStop> {
+        if cancelled() {
+            return Some(SetupStop::Cancelled);
+        }
         let mut mac = Mac {
             clock,
             target,
             hold_id,
             enforced_mode,
+            cancelled: std::sync::Arc::clone(&cancelled),
             source: None,
         };
-        check_setup_stop(&mut mac, watch)
+        check_setup_stop(&mut mac, watch).map(SetupStop::Reason)
     };
-    if let Some(why) = setup_stop() {
+    let release_early = |is_cancelled: bool| -> bool {
+        if is_cancelled {
+            if let Some(id) = hold_id {
+                super::armed_hold::finish_id(id, None, false);
+            }
+            return false;
+        }
         let confirmed = handback_confirmed_now(saved, target);
-        let confirmed = if let Some(id) = hold_id {
+        if let Some(id) = hold_id {
             finish_borrow_hold(id, confirmed, saved, target)
         } else {
             confirmed
-        };
+        }
+    };
+    if let Some(why) = setup_stop() {
+        let confirmed = release_early(matches!(why, SetupStop::Cancelled));
         return Ok(BorrowOutcome {
-            typed: Typed::stopped(why, 0),
+            typed: why.into_typed(),
             restored: confirmed,
         });
     }
 
     // The source first: switching in the agent's app would commit what its
     // input method still holds from the last call.
-    if let Some(wanted) = &wanted {
-        select(wanted);
-        // Re-check Stop/hold expiry AFTER the main-queue source switch so a
-        // Stop or hold expiry during `on_main` never activates the agent app.
-        if let Some(why) = setup_stop() {
-            select(&before);
-            let confirmed = handback_confirmed_now(saved, target);
-            let confirmed = if let Some(id) = hold_id {
-                finish_borrow_hold(id, confirmed, saved, target)
-            } else {
-                confirmed
-            };
-            return Ok(BorrowOutcome {
-                typed: Typed::stopped(why, 0),
-                restored: confirmed,
-            });
+    let switched_to = if let Some(wanted) = &wanted {
+        match switch_source_if(wanted, &|| setup_stop().is_none()) {
+            SourceSwitch::Cancelled => {
+                let why = setup_stop().unwrap_or(SetupStop::Cancelled);
+                let confirmed = release_early(matches!(why, SetupStop::Cancelled));
+                return Ok(BorrowOutcome {
+                    typed: why.into_typed(),
+                    restored: confirmed,
+                });
+            }
+            SourceSwitch::Unchanged => None,
+            SourceSwitch::Switched { before, wanted_id } => Some((before, wanted_id)),
         }
+    } else {
+        None
+    };
+    let source_ref = || switched_to.as_ref().map(|(b, id)| (b, id.as_str()));
+    if let Some(why) = setup_stop() {
+        if let Some((before, wanted_id)) = source_ref() {
+            restore_source_if_still(before, wanted_id);
+        }
+        let confirmed = release_early(matches!(why, SetupStop::Cancelled));
+        return Ok(BorrowOutcome {
+            typed: why.into_typed(),
+            restored: confirmed,
+        });
     }
     // The agent's app comes to the front, its window key, the pointer
     // where it is.
@@ -1036,21 +1153,24 @@ pub fn type_keys(
         && let Some(why) = setup_stop()
     {
         HOLDING.store(0, Ordering::Relaxed);
-        if wanted.is_some() {
-            select(&before);
+        if let Some((before, wanted_id)) = source_ref() {
+            restore_source_if_still(before, wanted_id);
         }
-        let confirmed = handback_confirmed_now(saved, target);
-        let confirmed = if let Some(id) = hold_id {
-            finish_borrow_hold(id, confirmed, saved, target)
-        } else {
-            confirmed
-        };
+        let confirmed = release_early(matches!(why, SetupStop::Cancelled));
         return Ok(BorrowOutcome {
-            typed: Typed::stopped(why, 0),
+            typed: why.into_typed(),
             restored: confirmed,
         });
     }
-    let _ = ax::make_main_if(target, || setup_stop().is_none());
+    if !ax::make_main_if(target, || setup_stop().is_none())
+        && let Some(why) = setup_stop()
+    {
+        let restored = give_back(saved, target, source_ref(), hold_id, &cancelled);
+        return Ok(BorrowOutcome {
+            typed: why.into_typed(),
+            restored,
+        });
+    }
     // Keys go to whichever app and window have keyboard focus. Wait for the
     // app to take global focus first, run `wake()` so windows that need a
     // titlebar click to become key (file panels, background windows, windows
@@ -1079,8 +1199,15 @@ pub fn type_keys(
         || asked.elapsed(),
     ) {
         FocusWait::Focused => {}
+        FocusWait::Cancelled => {
+            let restored = give_back(saved, target, source_ref(), hold_id, &cancelled);
+            return Ok(BorrowOutcome {
+                typed: Typed::Cancelled(0),
+                restored,
+            });
+        }
         FocusWait::Stopped(why) => {
-            let restored = give_back(saved, target, wanted.is_some().then_some(&before), hold_id);
+            let restored = give_back(saved, target, source_ref(), hold_id, &cancelled);
             return Ok(BorrowOutcome {
                 typed: Typed::stopped(why, 0),
                 restored,
@@ -1088,7 +1215,13 @@ pub fn type_keys(
         }
         FocusWait::TimedOut => {
             let holder = ax::focused_app_pid();
-            let restored = give_back(saved, target, wanted.is_some().then_some(&before), hold_id);
+            let restored = give_back(saved, target, source_ref(), hold_id, &cancelled);
+            if cancelled() {
+                return Ok(BorrowOutcome {
+                    typed: Typed::Cancelled(0),
+                    restored,
+                });
+            }
             let suffix = unconfirmed_handback_suffix(restored);
             let why_holder = if holder == Some(target.pid) {
                 "another window of the same app keeps keyboard focus".to_string()
@@ -1107,25 +1240,37 @@ pub fn type_keys(
     }
     // A source just selected takes the app's keys only once the input
     // method has set up there: until then, a first letter goes in raw.
-    if let Some(wanted) = &wanted {
-        let id = id_of(wanted);
+    if let Some((_, id)) = switched_to.as_ref() {
         let asked = Instant::now();
         match wait_for_source_with(
-            || id_of(&current_source()) == id,
+            || id_of(&current_source()) == *id,
             setup_stop,
             thread::sleep,
             || asked.elapsed(),
         ) {
             SourceWait::Ready => {}
+            SourceWait::Cancelled => {
+                let restored = give_back(saved, target, source_ref(), hold_id, &cancelled);
+                return Ok(BorrowOutcome {
+                    typed: Typed::Cancelled(0),
+                    restored,
+                });
+            }
             SourceWait::Stopped(why) => {
-                let restored = give_back(saved, target, Some(&before), hold_id);
+                let restored = give_back(saved, target, source_ref(), hold_id, &cancelled);
                 return Ok(BorrowOutcome {
                     typed: Typed::stopped(why, 0),
                     restored,
                 });
             }
             SourceWait::TimedOut => {
-                let restored = give_back(saved, target, Some(&before), hold_id);
+                let restored = give_back(saved, target, source_ref(), hold_id, &cancelled);
+                if cancelled() {
+                    return Ok(BorrowOutcome {
+                        typed: Typed::Cancelled(0),
+                        restored,
+                    });
+                }
                 let suffix = unconfirmed_handback_suffix(restored);
                 return Err(format!(
                     "macOS didn't switch to input source {id} within 1 s, so nothing was typed{suffix}"
@@ -1133,17 +1278,17 @@ pub fn type_keys(
             }
         }
         if let Some(why) = sleep_watching(Duration::from_millis(250), setup_stop) {
-            let restored = give_back(saved, target, Some(&before), hold_id);
+            let restored = give_back(saved, target, source_ref(), hold_id, &cancelled);
             return Ok(BorrowOutcome {
-                typed: Typed::stopped(why, 0),
+                typed: why.into_typed(),
                 restored,
             });
         }
     }
     if let Some(why) = sleep_watching(Duration::from_millis(100), setup_stop) {
-        let restored = give_back(saved, target, wanted.is_some().then_some(&before), hold_id);
+        let restored = give_back(saved, target, source_ref(), hold_id, &cancelled);
         return Ok(BorrowOutcome {
-            typed: Typed::stopped(why, 0),
+            typed: why.into_typed(),
             restored,
         });
     }
@@ -1153,16 +1298,19 @@ pub fn type_keys(
             target,
             hold_id,
             enforced_mode,
+            cancelled: std::sync::Arc::clone(&cancelled),
             source: CGEventSource::new(CGEventSourceStateID::Private),
         },
         keys,
         watch,
     );
-    if typed == Typed::All {
-        thread::sleep(Duration::from_millis(100));
+    if typed == Typed::All && !cancelled() {
+        let _ = sleep_watching(Duration::from_millis(100), || {
+            cancelled().then_some(SetupStop::Cancelled)
+        });
     }
 
-    let restored = give_back(saved, target, wanted.is_some().then_some(&before), hold_id);
+    let restored = give_back(saved, target, source_ref(), hold_id, &cancelled);
     log::info!(
         "typed {} of {} keys through the input method into pid {} window {} ({typed:?}); front app back to {:?} (confirmed={restored})",
         typed.sent(keys.len()),
@@ -1178,6 +1326,10 @@ pub fn type_keys(
 trait Desk {
     /// On a monotonic clock.
     fn now(&mut self) -> Duration;
+    /// The display entered Takeover or ended.
+    fn cancelled(&mut self) -> bool {
+        false
+    }
     /// The user pressed the Input Bar's Stop, menu Stop, or Stop chord.
     fn stop_pressed(&mut self) -> bool;
     /// YOLO ended on lock, sleep, or session switch.
@@ -1222,6 +1374,23 @@ trait Desk {
     /// Send one key event using the pre-computed `idle` from `prepare_post`.
     fn post_prepared(&mut self, chord: &KeyChord, down: bool, _idle: f64) {
         self.post(chord, down);
+    }
+    /// Atomically inspect hold status and run `authorize` right before posting
+    /// a key-down event (on macOS, holding `armed_hold::STATE` across
+    /// authorization and `CGEvent::post` so hold teardown cannot win the gap).
+    fn try_post_key_down(
+        &mut self,
+        chord: &KeyChord,
+        idle: f64,
+        _sent: usize,
+        mut authorize: impl FnMut(&mut Self, bool, bool, bool) -> Option<Typed>,
+    ) -> Result<(), Typed> {
+        let (hold_active, grace_over, holding) = self.hold_status();
+        if let Some(stop) = authorize(self, hold_active, grace_over, holding) {
+            return Err(stop);
+        }
+        self.post_prepared(chord, true, idle);
+        Ok(())
     }
     fn sleep(&mut self, time: Duration);
 }
@@ -1282,51 +1451,58 @@ fn check_setup_stop(desk: &mut impl Desk, watch: Watch) -> Option<BorrowStop> {
 }
 
 /// Send `keys` one by one, each paced to `BORROW_PER_KEY`, and stop before
-/// the next the moment `BorrowCheck` says why.
+/// the next the moment Takeover or `BorrowCheck` says why.
 fn send_keys(desk: &mut impl Desk, keys: &[KeyChord], watch: Watch) -> Typed {
     let started = desk.now();
     for (sent, chord) in keys.iter().enumerate() {
+        if desk.cancelled() {
+            return Typed::Cancelled(sent);
+        }
         let key_start = desk.now();
         // Run pre-post idle bookkeeping FIRST, then WindowServer IPC checks
-        // (focus, secure input, observer token, untapped HID counter), then
-        // ONE atomic `(hold_active, grace_over, holding)` snapshot, and
-        // FINALLY lock-free atomics (`user_input_seq`, single atomic `STOP`
-        // load, mode, elapsed) right before `post_prepared`.
+        // (focus, secure input, observer token, untapped HID counter), and
+        // FINALLY atomically verify hold status + lock-free atomics
+        // (`cancelled`, `user_input_seq`, single atomic `STOP` load, mode,
+        // elapsed) while holding `armed_hold::STATE` across key-down post.
         let post_idle = desk.prepare_post();
         let focused = desk.focused();
         let secure_input = desk.secure_input();
         let observer_lost = desk.observer_token() != Some(watch.started_token);
         let untapped_now = desk.untapped_hid_counter();
-        let (hold_active, grace_over, holding) = if watch.hold_id.is_some() {
-            desk.hold_status()
-        } else {
-            (true, false, false)
-        };
-        let hold_lost = watch.hold_id.is_some() && !hold_active;
-        let touched = user_touched(TouchSigns {
-            grace_over: watch.yolo.then_some(grace_over),
-            holding: watch.hold_id.is_some() && holding,
-            seq_at_start: watch.started_seq,
-            seq_now: desk.user_input_seq(),
-            untapped_at_start: watch.started_untapped,
-            untapped_now,
-        });
-        let (stop_pressed, revoked) = desk.stop_flags();
-        let check = BorrowCheck {
-            stop_pressed,
-            revoked,
-            mode_changed: desk.mode_changed(),
-            touched,
-            observer_lost,
-            hold_lost,
-            focused,
-            secure_input,
-            elapsed: desk.now().saturating_sub(started),
-        };
-        if let Some(why) = check.stop() {
-            return Typed::stopped(why, sent);
+        if let Err(stop) = desk.try_post_key_down(
+            chord,
+            post_idle,
+            sent,
+            |desk, hold_active, grace_over, holding| {
+                if desk.cancelled() {
+                    return Some(Typed::Cancelled(sent));
+                }
+                let hold_lost = watch.hold_id.is_some() && !hold_active;
+                let touched = user_touched(TouchSigns {
+                    grace_over: watch.yolo.then_some(grace_over),
+                    holding: watch.hold_id.is_some() && holding,
+                    seq_at_start: watch.started_seq,
+                    seq_now: desk.user_input_seq(),
+                    untapped_at_start: watch.started_untapped,
+                    untapped_now,
+                });
+                let (stop_pressed, revoked) = desk.stop_flags();
+                let check = BorrowCheck {
+                    stop_pressed,
+                    revoked,
+                    mode_changed: desk.mode_changed(),
+                    touched,
+                    observer_lost,
+                    hold_lost,
+                    focused,
+                    secure_input,
+                    elapsed: desk.now().saturating_sub(started),
+                };
+                check.stop().map(|why| Typed::stopped(why, sent))
+            },
+        ) {
+            return stop;
         }
-        desk.post_prepared(chord, true, post_idle);
         desk.sleep(KEY_HELD);
         desk.post(chord, false);
         let into_key = desk.now().saturating_sub(key_start);
@@ -1344,12 +1520,32 @@ struct Mac {
     hold_id: Option<u64>,
     /// Autonomy Mode that authorized this borrow (Auto or YOLO); None for Ask.
     enforced_mode: Option<agent_screen_model::autonomy::Mode>,
+    /// True once Takeover cancelled or ended this display.
+    cancelled: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     source: Option<CFRetained<CGEventSource>>,
+}
+
+impl Mac {
+    fn build_event(&self, chord: &KeyChord, down: bool) -> Option<CFRetained<CGEvent>> {
+        let event = CGEvent::new_keyboard_event(self.source.as_deref(), chord.code, down)?;
+        CGEvent::set_flags(Some(&event), super::input::flags(chord.modifiers));
+        // Agent Screen's own: an armed hold lets it pass.
+        CGEvent::set_integer_value_field(
+            Some(&event),
+            objc2_core_graphics::CGEventField::EventSourceUserData,
+            super::real_input::TAG,
+        );
+        Some(event)
+    }
 }
 
 impl Desk for Mac {
     fn now(&mut self) -> Duration {
         self.clock.elapsed()
+    }
+
+    fn cancelled(&mut self) -> bool {
+        (self.cancelled)()
     }
 
     fn stop_pressed(&mut self) -> bool {
@@ -1425,20 +1621,60 @@ impl Desk for Mac {
     }
 
     fn post_prepared(&mut self, chord: &KeyChord, down: bool, idle: f64) {
-        let Some(event): Option<CFRetained<CGEvent>> =
-            CGEvent::new_keyboard_event(self.source.as_deref(), chord.code, down)
-        else {
+        let Some(event) = self.build_event(chord, down) else {
             return;
         };
-        CGEvent::set_flags(Some(&event), super::input::flags(chord.modifiers));
-        // Agent Screen's own: an armed hold lets it pass.
-        CGEvent::set_integer_value_field(
-            Some(&event),
-            objc2_core_graphics::CGEventField::EventSourceUserData,
-            super::real_input::TAG,
-        );
         CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&event));
         commit_posted(idle);
+    }
+
+    fn try_post_key_down(
+        &mut self,
+        chord: &KeyChord,
+        idle: f64,
+        sent: usize,
+        mut authorize: impl FnMut(&mut Self, bool, bool, bool) -> Option<Typed>,
+    ) -> Result<(), Typed> {
+        // Construct the CGEvent BEFORE locking `armed_hold::STATE` so the lock
+        // covers only the lock-free authorization checks and `CGEvent::post`.
+        let event = self.build_event(chord, true);
+        if let Some(hold_id) = self.hold_id {
+            let mut stop_out = None;
+            let posted = super::armed_hold::post_while_armed(
+                hold_id,
+                |hold_active, grace_over, holding| {
+                    if let Some(stop) = authorize(self, hold_active, grace_over, holding) {
+                        stop_out = Some(stop);
+                        false
+                    } else {
+                        true
+                    }
+                },
+                || {
+                    if let Some(ev) = &event {
+                        CGEvent::post(CGEventTapLocation::SessionEventTap, Some(ev));
+                    }
+                },
+            );
+            if let Some(stop) = stop_out {
+                return Err(stop);
+            }
+            if posted.is_err() {
+                return Err(Typed::HoldLost(sent));
+            }
+            if event.is_some() {
+                commit_posted(idle);
+            }
+            return Ok(());
+        }
+        if let Some(stop) = authorize(self, true, false, false) {
+            return Err(stop);
+        }
+        if let Some(ev) = &event {
+            CGEvent::post(CGEventTapLocation::SessionEventTap, Some(ev));
+            commit_posted(idle);
+        }
+        Ok(())
     }
 
     fn sleep(&mut self, time: Duration) {
@@ -1485,15 +1721,73 @@ fn wait_for_handback_with(
     false
 }
 
-/// Put the user's front app and window back, restore their input source if
-/// the call changed it, and release any armed hold only once global keyboard
-/// focus and window ownership are confirmed. Returns whether hand-back was
-/// confirmed.
+/// Emergency non-blocking hand-off when an armed hold expired (either before
+/// entering restoration OR mid-restoration, including when Agent Screen itself
+/// was the saved front app) while the agent's app still owns frontmost focus.
+/// Never runs once Takeover has cancelled the borrow. Rechecks same-PID
+/// focused window INSIDE `give_front_if`'s guard so a user switching windows
+/// in that PID during lock acquisition is never overridden.
+#[allow(clippy::too_many_arguments)]
+fn emergency_handback_with(
+    front: i32,
+    saved: SavedFront,
+    target: WindowTarget,
+    cancelled: &dyn Fn() -> bool,
+    mut frontmost_pid: impl FnMut() -> Option<i32>,
+    mut focused_window_id: impl FnMut(i32) -> Option<u32>,
+    mut give_front_if: impl FnMut(i32, u32, &mut dyn FnMut() -> bool) -> bool,
+    mut activate_if: impl FnMut(i32, &mut dyn FnMut() -> bool) -> bool,
+) {
+    if cancelled() || frontmost_pid() != Some(target.pid) {
+        return;
+    }
+    if let Some(win) = saved
+        .window
+        .filter(|&w| front != target.pid || w != target.window_id)
+    {
+        let mut allowed = || {
+            !cancelled()
+                && frontmost_pid() == Some(target.pid)
+                && (front != target.pid || focused_window_id(target.pid) == Some(target.window_id))
+                && frontmost_pid() == Some(target.pid)
+                && !cancelled()
+        };
+        let _ = give_front_if(front, win, &mut allowed);
+    }
+    if front != target.pid {
+        let mut allowed = || !cancelled() && frontmost_pid() == Some(target.pid);
+        let _ = activate_if(front, &mut allowed);
+    }
+}
+
+fn emergency_handback(
+    front: i32,
+    saved: SavedFront,
+    target: WindowTarget,
+    cancelled: &dyn Fn() -> bool,
+) {
+    emergency_handback_with(
+        front,
+        saved,
+        target,
+        cancelled,
+        app::frontmost_pid,
+        ax::focused_window_id,
+        |pid, win, allowed| super::input::give_front_if(pid, win, allowed),
+        |pid, allowed| app::activate_if(pid, allowed),
+    );
+}
+
+/// Put the user's front app and window back (unless Takeover cancelled this
+/// display), restore their input source if our temporary source is still
+/// active, and release any armed hold only once global keyboard focus and
+/// window ownership are confirmed. Returns whether hand-back was confirmed.
 fn give_back(
     saved: SavedFront,
     target: WindowTarget,
-    source: Option<&Source>,
+    source: Option<(&Source, &str)>,
     hold_id: Option<u64>,
+    cancelled: &std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> bool {
     let our_pid = std::process::id() as i32;
     let before_restore = app::frontmost_pid();
@@ -1529,75 +1823,98 @@ fn give_back(
         target,
         hold_id.is_some(),
         |front, saved, target| {
+            if cancelled() {
+                return;
+            }
             if let Some(ax_deadline) = hold_deadline(300, Duration::from_millis(400))
                 && restore_allowed(hold_id, ax_deadline)
+                && front != our_pid
             {
-                if front == our_pid {
-                    return;
-                }
-                // Non-blocking WindowServer focus restore first when we know
-                // the user's window (or non-blocking NSRunningApplication
-                // activation when the window is unknown or `give_front` didn't
-                // switch apps), registering `catch::note_ours` BEFORE checking
-                // `restore_allowed` inside `give_front_if`/`activate_if`.
+                // Non-blocking WindowServer focus restore first when we
+                // know the user's window (or non-blocking
+                // NSRunningApplication activation when the window is
+                // unknown or `give_front` didn't switch apps), registering
+                // `catch::note_ours` BEFORE checking `restore_allowed`
+                // inside `give_front_if`/`activate_if`.
                 if let Some(win) = saved
                     .window
                     .filter(|&w| front != target.pid || w != target.window_id)
                 {
                     let _ = super::input::give_front_if(front, win, || {
-                        restore_allowed(hold_id, ax_deadline)
+                        !cancelled() && restore_allowed(hold_id, ax_deadline)
                     });
                 }
-                if front != target.pid && app::frontmost_pid() != Some(front) {
-                    let _ = app::activate_if(front, || restore_allowed(hold_id, ax_deadline));
+                if !cancelled() && front != target.pid && app::frontmost_pid() != Some(front) {
+                    let _ = app::activate_if(front, || {
+                        !cancelled() && restore_allowed(hold_id, ax_deadline)
+                    });
                 }
-                if restore_allowed(hold_id, ax_deadline) {
+                if !cancelled() && restore_allowed(hold_id, ax_deadline) {
+                    let cancel_worker = std::sync::Arc::clone(cancelled);
                     let mut restorer = BoundedOp::new(move || {
-                        restore_saved_windows(front, saved, target, ax_deadline, hold_id)
+                        restore_saved_windows(
+                            front,
+                            saved,
+                            target,
+                            ax_deadline,
+                            hold_id,
+                            &*cancel_worker,
+                        )
                     });
                     let _ = restorer.run_until(ax_deadline);
                 }
-            } else if app::frontmost_pid() == Some(target.pid) {
-                // The hold already expired (watchdog or tap failure) while the
-                // agent's app STILL owns frontmost focus: issue one immediate
-                // non-blocking hand-off (including when Agent Screen itself was
-                // the saved front app) so live user keys do not land in the
-                // agent window. When saved and target share a PID, re-verify
-                // `frontmost_pid() == Some(target.pid)` right before
-                // `give_front` after reading AX focus.
-                if let Some(win) = saved
-                    .window
-                    .filter(|&w| front != target.pid || w != target.window_id)
-                {
-                    let target_focused = front != target.pid
-                        || ax::focused_window_id(target.pid) == Some(target.window_id);
-                    if target_focused {
-                        let _ = super::input::give_front_if(front, win, || {
-                            app::frontmost_pid() == Some(target.pid)
-                        });
-                    }
-                }
-                if front != target.pid {
-                    let _ = app::activate_if(front, || app::frontmost_pid() == Some(target.pid));
-                }
+            }
+            // If the hold already expired BEFORE entering OR expired DURING
+            // normal restoration above (including when `front == our_pid`
+            // deferred activation to the next step), run emergency non-blocking
+            // hand-off while the agent app still owns frontmost focus.
+            if !cancelled()
+                && hold_id.is_some()
+                && hold_deadline(300, Duration::from_millis(400))
+                    .is_none_or(|dl| !restore_allowed(hold_id, dl))
+            {
+                emergency_handback(front, saved, target, &**cancelled);
             }
         },
         |front| {
-            if (front != target.pid || app::frontmost_pid() != Some(front))
-                && let Some(dl) = hold_deadline(250, Duration::from_secs(1))
-            {
-                return_front_before(front, dl, hold_id);
-                if app::frontmost_pid() == Some(front) {
-                    returned_at.set(Some(Instant::now()));
+            if cancelled() {
+                return;
+            }
+            if front != target.pid || app::frontmost_pid() != Some(front) {
+                if let Some(dl) = hold_deadline(250, Duration::from_secs(1))
+                    && restore_allowed(hold_id, dl)
+                {
+                    return_front_before(front, dl, hold_id, cancelled);
+                    if app::frontmost_pid() == Some(front) {
+                        returned_at.set(Some(Instant::now()));
+                    }
+                }
+                // If hold expired before or during `return_front_before`
+                // (including when Agent Screen itself was `front`), fall
+                // through to emergency hand-off instead of stranding the agent
+                // app in front.
+                if !cancelled()
+                    && hold_id.is_some()
+                    && app::frontmost_pid() == Some(target.pid)
+                    && hold_deadline(250, Duration::from_secs(1))
+                        .is_none_or(|dl| !restore_allowed(hold_id, dl))
+                {
+                    emergency_handback(front, saved, target, &**cancelled);
                 }
             }
         },
         |_front, _want| {
+            if cancelled() {
+                return;
+            }
             let start = Instant::now();
             wait_for_handback_with(
                 saved,
                 target,
                 || {
+                    if cancelled() {
+                        return (None, None, None);
+                    }
                     let Some(dl) = hold_deadline(200, Duration::from_millis(500)) else {
                         return (None, None, None);
                     };
@@ -1607,7 +1924,8 @@ fn give_back(
                         .unwrap_or((None, None, None))
                 },
                 || {
-                    if let Some(dl) = hold_deadline(200, Duration::from_millis(500))
+                    if !cancelled()
+                        && let Some(dl) = hold_deadline(200, Duration::from_millis(500))
                         && restore_allowed(hold_id, dl)
                         && let Some(front) = saved.pid.filter(|&p| p != our_pid)
                     {
@@ -1616,28 +1934,41 @@ fn give_back(
                             .filter(|&w| front != target.pid || w != target.window_id)
                         {
                             let _ = super::input::give_front_if(front, win, || {
-                                restore_allowed(hold_id, dl)
+                                !cancelled() && restore_allowed(hold_id, dl)
                             });
                         }
-                        if front != target.pid && app::frontmost_pid() != Some(front) {
-                            let _ = app::activate_if(front, || restore_allowed(hold_id, dl));
+                        if !cancelled()
+                            && front != target.pid
+                            && app::frontmost_pid() != Some(front)
+                        {
+                            let _ = app::activate_if(front, || {
+                                !cancelled() && restore_allowed(hold_id, dl)
+                            });
                         }
                     }
                 },
                 thread::sleep,
-                || match hold_deadline(200, Duration::from_millis(500)) {
-                    Some(dl) if Instant::now() < dl => start.elapsed(),
-                    _ => Duration::from_millis(500),
+                || {
+                    if cancelled() {
+                        return Duration::from_millis(500);
+                    }
+                    match hold_deadline(200, Duration::from_millis(500)) {
+                        Some(dl) if Instant::now() < dl => start.elapsed(),
+                        _ => Duration::from_millis(500),
+                    }
                 },
             );
         },
         || HOLDING.store(0, Ordering::Relaxed),
         || {
-            if let Some(source) = source {
-                select(source);
+            if let Some((before, wanted_id)) = source {
+                restore_source_if_still(before, wanted_id);
             }
         },
         |_pid| {
+            if cancelled() {
+                return (None, None, None);
+            }
             if hold_id.is_some()
                 && let Some(at) = returned_at.get()
                 && before_restore != saved.pid
@@ -1647,8 +1978,11 @@ fn give_back(
                     .saturating_sub(at.elapsed())
                     .min(dl.saturating_duration_since(Instant::now()));
                 if !left.is_zero() {
-                    thread::sleep(left);
+                    let _ = sleep_watching(left, || cancelled().then_some(SetupStop::Cancelled));
                 }
+            }
+            if cancelled() {
+                return (None, None, None);
             }
             let Some(dl) = hold_deadline(100, Duration::from_millis(500)) else {
                 return (None, None, None);
@@ -1660,13 +1994,18 @@ fn give_back(
         },
         |confirmed| {
             if let Some(id) = hold_id {
-                finish_borrow_hold(id, confirmed, saved, target)
+                if cancelled() {
+                    super::armed_hold::finish_id(id, None, false);
+                    false
+                } else {
+                    finish_borrow_hold(id, confirmed, saved, target)
+                }
             } else {
                 confirmed
             }
         },
     );
-    if !confirmed {
+    if !confirmed && !cancelled() {
         log::warn!(
             "ime: hand-back couldn't confirm saved front {saved:?} for target {target:?}; held key downs dropped if armed"
         );
@@ -1675,33 +2014,42 @@ fn give_back(
 }
 
 /// Bring the user's app `front` back to the front strictly before `deadline`
-/// (and while `hold_id` has not expired), issuing non-blocking `app::activate`
-/// first and bounding the `AXFrontmost` write through `BoundedOp` +
-/// `ax::set_attribute_if` so neither activation nor a delayed AX IPC can move
-/// focus after the armed hold releases the user's input.
-fn return_front_before(front: i32, deadline: Instant, hold_id: Option<u64>) {
-    // Register `front` BEFORE checking the hold budget inside `activate_if` so
-    // `catch::note_ours` mutex contention cannot push activation past deadline.
-    let _ = app::activate_if(front, || restore_allowed(hold_id, deadline));
-    if app::frontmost_pid() == Some(front) || !restore_allowed(hold_id, deadline) {
+/// (while `hold_id` has not expired and Takeover has not cancelled), issuing
+/// non-blocking `app::activate_if` first and bounding the `AXFrontmost` write
+/// through `BoundedOp` + `ax::set_attribute_if` so neither activation nor a
+/// delayed AX IPC can move focus after the armed hold releases the user's
+/// input or Takeover begins.
+fn return_front_before(
+    front: i32,
+    deadline: Instant,
+    hold_id: Option<u64>,
+    cancelled: &std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+) {
+    if cancelled() {
         return;
     }
+    let _ = app::activate_if(front, || !cancelled() && restore_allowed(hold_id, deadline));
+    if cancelled() || app::frontmost_pid() == Some(front) || !restore_allowed(hold_id, deadline) {
+        return;
+    }
+    let cancel_worker = std::sync::Arc::clone(cancelled);
     let mut setter = BoundedOp::new(move || {
         ax::set_attribute_if(
             &ax::application(front),
             "AXFrontmost",
             CFBoolean::new(true),
-            move || restore_allowed(hold_id, deadline),
+            || !cancel_worker() && restore_allowed(hold_id, deadline),
         )
         .unwrap_or(false)
     });
     let _ = setter.run_until(deadline);
     let asked = Instant::now();
     let mut retried = false;
-    while app::frontmost_pid() != Some(front) && restore_allowed(hold_id, deadline) {
+    while !cancelled() && app::frontmost_pid() != Some(front) && restore_allowed(hold_id, deadline)
+    {
         if !retried && asked.elapsed() > Duration::from_millis(120) {
             retried = true;
-            if !app::activate_if(front, || restore_allowed(hold_id, deadline)) {
+            if !app::activate_if(front, || !cancelled() && restore_allowed(hold_id, deadline)) {
                 break;
             }
         }
@@ -1724,8 +2072,21 @@ pub fn return_front(front: i32) {
 /// Dia, take AXFrontmost and stay behind; NSRunningApplication brings
 /// those.
 pub fn return_front_unless(front: i32, stop: impl Fn() -> bool) {
+    if stop() {
+        return;
+    }
     super::catch::note_ours(front);
-    ax::set_attribute(&ax::application(front), "AXFrontmost", CFBoolean::new(true));
+    if ax::set_attribute_if(
+        &ax::application(front),
+        "AXFrontmost",
+        CFBoolean::new(true),
+        || !stop(),
+    )
+    .is_none()
+        && stop()
+    {
+        return;
+    }
     let asked = Instant::now();
     let mut fallback = false;
     while app::frontmost_pid() != Some(front) && asked.elapsed() < Duration::from_secs(1) {
@@ -1735,7 +2096,7 @@ pub fn return_front_unless(front: i32, stop: impl Fn() -> bool) {
         if !fallback && asked.elapsed() > Duration::from_millis(200) {
             fallback = true;
             log::debug!("front: pid {front} ignored AXFrontmost; activating it");
-            if !app::activate(front) {
+            if stop() || !app::activate(front) {
                 // It quit, or macOS refused: waiting won't change that.
                 break;
             }
@@ -2582,7 +2943,7 @@ mod tests {
             let got = wait_for_focus_with(
                 || false,
                 || {},
-                || (ticks.get() >= 2).then_some(reason),
+                || (ticks.get() >= 2).then_some(SetupStop::Reason(reason)),
                 |_| ticks.set(ticks.get() + 1),
                 || Duration::from_millis(ticks.get() * 20),
             );
@@ -2808,7 +3169,11 @@ mod tests {
                 true
             },
             || {},
-            || stopped.get().then_some(BorrowStop::UserTouched),
+            || {
+                stopped
+                    .get()
+                    .then_some(SetupStop::Reason(BorrowStop::UserTouched))
+            },
             |_| {},
             || Duration::ZERO,
         );
@@ -2830,7 +3195,7 @@ mod tests {
         let ticks = std::cell::Cell::new(0u64);
         let got = wait_for_source_with(
             || false,
-            || (ticks.get() >= 1).then_some(BorrowStop::Halted),
+            || (ticks.get() >= 1).then_some(SetupStop::Reason(BorrowStop::Halted)),
             |_| ticks.set(ticks.get() + 1),
             || Duration::from_millis(ticks.get() * 20),
         );
@@ -2942,5 +3307,177 @@ mod tests {
             desk.posted, 0,
             "Stop during prepare_post must post zero keys"
         );
+    }
+
+    #[test]
+    fn takeover_and_atomic_hold_loss_stop_before_posting_key_down() {
+        struct AtomicHoldDesk {
+            cancelled: bool,
+            hold_status: (bool, bool, bool),
+            posted: usize,
+        }
+        impl Desk for AtomicHoldDesk {
+            fn now(&mut self) -> Duration {
+                Duration::ZERO
+            }
+            fn cancelled(&mut self) -> bool {
+                self.cancelled
+            }
+            fn stop_pressed(&mut self) -> bool {
+                false
+            }
+            fn revoked(&mut self) -> bool {
+                false
+            }
+            fn mode_changed(&mut self) -> bool {
+                false
+            }
+            fn grace_over(&mut self) -> bool {
+                self.hold_status.1
+            }
+            fn holding(&mut self) -> bool {
+                self.hold_status.2
+            }
+            fn hold_active(&mut self) -> bool {
+                self.hold_status.0
+            }
+            fn hold_status(&mut self) -> (bool, bool, bool) {
+                self.hold_status
+            }
+            fn observer_token(&mut self) -> Option<ObserverToken> {
+                Some(ObserverToken::for_test(1))
+            }
+            fn user_input_seq(&mut self) -> u64 {
+                0
+            }
+            fn untapped_hid_counter(&mut self) -> u64 {
+                0
+            }
+            fn focused(&mut self) -> bool {
+                true
+            }
+            fn secure_input(&mut self) -> bool {
+                false
+            }
+            fn post(&mut self, _chord: &KeyChord, _down: bool) {
+                self.posted += 1;
+            }
+            fn sleep(&mut self, _time: Duration) {}
+        }
+        let keys = vec![KeyChord {
+            code: 0,
+            modifiers: Default::default(),
+        }];
+        let yolo_watch = Watch {
+            yolo: true,
+            hold_id: Some(7),
+            started_token: ObserverToken::for_test(1),
+            started_seq: 0,
+            started_untapped: 0,
+        };
+        // Failed tap with zero user events returns `(false, false, false)` ->
+        // YOLO reports HoldLost, NOT UserTouched, and posts zero keys.
+        let mut desk = AtomicHoldDesk {
+            cancelled: false,
+            hold_status: (false, false, false),
+            posted: 0,
+        };
+        assert_eq!(send_keys(&mut desk, &keys, yolo_watch), Typed::HoldLost(0));
+        assert_eq!(desk.posted, 0);
+
+        // Takeover cancellation stops immediately with Typed::Cancelled(0).
+        let mut desk = AtomicHoldDesk {
+            cancelled: true,
+            hold_status: (true, false, false),
+            posted: 0,
+        };
+        assert_eq!(send_keys(&mut desk, &keys, yolo_watch), Typed::Cancelled(0));
+        assert_eq!(desk.posted, 0);
+        assert_eq!(Typed::Cancelled(3).sent(9), 3);
+    }
+
+    #[test]
+    fn emergency_handback_rechecks_same_pid_window_inside_guard_and_respects_takeover() {
+        let saved = SavedFront {
+            pid: Some(500),
+            window: Some(10),
+            main: Some(10),
+        };
+        let target = WindowTarget {
+            pid: 500,
+            window_id: 20,
+        };
+        // Same-PID user switches from agent window (20) to user window (30)
+        // while `give_front_if` acquires its lock -> guard rejects `give_front`.
+        let focused = std::cell::Cell::new(Some(20u32));
+        let mut gave_front = false;
+        emergency_handback_with(
+            500,
+            saved,
+            target,
+            &|| false,
+            || Some(500),
+            |_| focused.get(),
+            |_pid, _win, allowed| {
+                // User switches window during lock wait BEFORE `allowed()` runs!
+                focused.set(Some(30));
+                if allowed() {
+                    gave_front = true;
+                    true
+                } else {
+                    false
+                }
+            },
+            |_, _| panic!("same-PID handback should not call activate_if"),
+        );
+        assert!(
+            !gave_front,
+            "same-PID window switch before give_front_if guard must abort emergency handback"
+        );
+
+        // Different-PID saved app (including Agent Screen) activates when
+        // target is still frontmost, unless Takeover cancelled the borrow.
+        let mut activated = Vec::new();
+        let saved_other = SavedFront {
+            pid: Some(999),
+            window: None,
+            main: None,
+        };
+        emergency_handback_with(
+            999,
+            saved_other,
+            target,
+            &|| false,
+            || Some(500),
+            |_| Some(20),
+            |_, _, _| false,
+            |pid, allowed| {
+                if allowed() {
+                    activated.push(pid);
+                    true
+                } else {
+                    false
+                }
+            },
+        );
+        assert_eq!(activated, vec![999]);
+
+        let mut activated_on_takeover = false;
+        emergency_handback_with(
+            999,
+            saved_other,
+            target,
+            &|| true,
+            || Some(500),
+            |_| Some(20),
+            |_, _, _| false,
+            |_, allowed| {
+                if allowed() {
+                    activated_on_takeover = true;
+                }
+                false
+            },
+        );
+        assert!(!activated_on_takeover);
     }
 }

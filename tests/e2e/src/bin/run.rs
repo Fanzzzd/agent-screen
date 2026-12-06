@@ -323,7 +323,7 @@ fn permissions_of(app: &Path) -> Result<()> {
         sleep_ms(100);
         setup = windows_of(pid)
             .into_iter()
-            .find(|w| w.layer == 0 && (w.width - 480.0).abs() < 2.0);
+            .find(|w| w.layer == 0 && (w.width - 760.0).abs() < 2.0);
     }
     check("the setup window opens at launch", setup.is_some(), "");
     if let Some(s) = &setup {

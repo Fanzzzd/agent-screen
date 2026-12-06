@@ -538,7 +538,7 @@ pub fn when_disarmed(done: impl FnOnce() + 'static) {
     ON_DISARMED.with(|slot| *slot.borrow_mut() = Some(Box::new(done)));
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_secs(3));
-        native::main_async(finish_disarming);
+        native::main_runloop(finish_disarming);
     });
 }
 

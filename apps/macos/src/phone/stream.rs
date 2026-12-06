@@ -1172,7 +1172,9 @@ async fn start_scrcpy(
 }
 
 /// Connect to WDA's built-in MJPEG server (port 9100) and push decoded frames
-/// continuously until `stop` is set or the stream disconnects.
+/// continuously until `stop` is set or the stream disconnects. If a USB
+/// topology change invalidates a shared port (e.g. a second iPhone connects),
+/// reconnect immediately over a dedicated per-UDID tunnel.
 fn run_wda_mjpeg_loop(
     udid: &str,
     max_dim: usize,
@@ -1182,68 +1184,120 @@ fn run_wda_mjpeg_loop(
     wake_tx: &mpsc::UnboundedSender<PhoneId>,
     phone_id: &PhoneId,
 ) {
-    let Some(port) = ios_usb::resolve_mjpeg_port(udid) else {
-        return;
-    };
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(800)) else {
-        return;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-    let req = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n");
-    if stream.write_all(req.as_bytes()).is_err() {
-        return;
-    }
-
-    let mut acc = Vec::with_capacity(256 * 1024);
-    let mut chunk = [0u8; 32 * 1024];
-    let mut consecutive_timeouts = 0u32;
-
+    let mut empty_route_changes = 0u32;
     while !stop.load(Ordering::Relaxed) {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                consecutive_timeouts = 0;
-                acc.extend_from_slice(&chunk[..n]);
-                // Keep buffer bounded if stream sends corrupt non-JPEG bytes.
-                if acc.len() > 8 * 1024 * 1024 {
-                    acc.clear();
-                    continue;
+        let Some(port) = ios_usb::resolve_mjpeg_port(udid) else {
+            return;
+        };
+        if !ios_usb::mjpeg_port_is_valid(udid, port) {
+            empty_route_changes += 1;
+            if empty_route_changes >= 3 {
+                return;
+            }
+            continue;
+        }
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(800)) else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        let req =
+            format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n");
+        if stream.write_all(req.as_bytes()).is_err() {
+            return;
+        }
+
+        let mut acc = Vec::with_capacity(256 * 1024);
+        let mut chunk = [0u8; 32 * 1024];
+        let mut consecutive_timeouts = 0u32;
+        let mut route_changed = false;
+        let mut published_any = false;
+
+        while !stop.load(Ordering::Relaxed) {
+            if !ios_usb::mjpeg_port_is_valid(udid, port) {
+                route_changed = true;
+                break;
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => {
+                    if !ios_usb::mjpeg_port_is_valid(udid, port) {
+                        route_changed = true;
+                    }
+                    break;
                 }
-                // Drain to the newest complete JPEG frame so latency stays low.
-                let mut newest = None;
-                while let Some(jpg) = ios_usb::extract_mjpeg_frame(&mut acc) {
-                    newest = Some(jpg);
-                }
-                if let Some(jpg) = newest
-                    && let Ok((pb, _, _)) = frame::decode_to_pixel_buffer(&jpg, Some(max_dim))
-                {
-                    push_active.store(true, Ordering::Relaxed);
-                    latest.store(pb);
-                    if latest
-                        .wake_pending
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-                        .is_ok()
+                Ok(n) => {
+                    consecutive_timeouts = 0;
+                    acc.extend_from_slice(&chunk[..n]);
+                    // Keep buffer bounded if stream sends corrupt non-JPEG bytes.
+                    if acc.len() > 8 * 1024 * 1024 {
+                        acc.clear();
+                        continue;
+                    }
+                    // Drain to the newest complete JPEG frame so latency stays low.
+                    let mut newest = None;
+                    while let Some(jpg) = ios_usb::extract_mjpeg_frame(&mut acc) {
+                        newest = Some(jpg);
+                    }
+                    if !ios_usb::mjpeg_port_is_valid(udid, port) {
+                        route_changed = true;
+                        break;
+                    }
+                    if let Some(jpg) = newest
+                        && let Ok((pb, _, _)) = frame::decode_to_pixel_buffer(&jpg, Some(max_dim))
                     {
-                        let _ = wake_tx.unbounded_send(phone_id.clone());
+                        // Re-check after decoding so a topology change during
+                        // decode never publishes a frame from a shared port.
+                        if !ios_usb::mjpeg_port_is_valid(udid, port) {
+                            route_changed = true;
+                            break;
+                        }
+                        published_any = true;
+                        empty_route_changes = 0;
+                        push_active.store(true, Ordering::Relaxed);
+                        latest.store(pb);
+                        if latest
+                            .wake_pending
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                            .is_ok()
+                        {
+                            let _ = wake_tx.unbounded_send(phone_id.clone());
+                        }
                     }
                 }
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                consecutive_timeouts += 1;
-                if consecutive_timeouts > 10 && !push_active.load(Ordering::Relaxed) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if !ios_usb::mjpeg_port_is_valid(udid, port) {
+                        route_changed = true;
+                        break;
+                    }
+                    consecutive_timeouts += 1;
+                    if consecutive_timeouts > 10 && !push_active.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    if !ios_usb::mjpeg_port_is_valid(udid, port) {
+                        route_changed = true;
+                    }
                     break;
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+        }
+        push_active.store(false, Ordering::Relaxed);
+        if !route_changed {
+            return;
+        }
+        if !published_any {
+            empty_route_changes += 1;
+            if empty_route_changes >= 3 {
+                return;
+            }
         }
     }
-    push_active.store(false, Ordering::Relaxed);
 }

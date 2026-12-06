@@ -1,5 +1,6 @@
 //! Android phone backend via ADB (USB, wireless TCP/IP, and Android Emulators).
 
+use super::scrcpy::PerformOutcome;
 use super::{ActionKind, ActionOutput, ActionRequest, PhoneShot, frame};
 use agent_screen_model::phone::{
     AndroidLaunch, PhoneInfo, PhoneKey, PhonePlatform, adb_ascii_chunks, android_id,
@@ -291,18 +292,9 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
 
     // A live scrcpy session (the Viewer, Peek or the card shows the phone)
     // injects in milliseconds; `adb shell input` stays the fallback.
-    let injected = match super::scrcpy::perform(info, req) {
-        Some(Ok(())) => true,
-        Some(Err(e)) => {
-            log::warn!("scrcpy input on {serial} failed, using adb input: {e}");
-            false
-        }
-        None => false,
-    };
-
-    if !injected {
-        perform_adb(info, req, &mut note, &mut apps)?;
-    }
+    settle(super::scrcpy::perform(info, req), serial, || {
+        perform_adb(info, req, &mut note, &mut apps)
+    })?;
 
     let shot = if req.screenshot {
         if !matches!(req.kind, ActionKind::ListApps) {
@@ -313,6 +305,31 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
         None
     };
     Ok(ActionOutput { note, apps, shot })
+}
+
+/// Finish an action the live session was asked for first. `adb` runs it only
+/// when the phone got none of it: after a part got through, running it again
+/// would repeat that part (a second scroll, the same text twice).
+fn settle(
+    outcome: PerformOutcome,
+    serial: &str,
+    adb: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    match outcome {
+        PerformOutcome::Done => Ok(()),
+        PerformOutcome::Unavailable => adb(),
+        PerformOutcome::FailedBeforeSend(e) => {
+            log::warn!("scrcpy input on {serial} failed before it sent anything, using adb: {e}");
+            adb()
+        }
+        PerformOutcome::Invalid(e) => Err(e),
+        PerformOutcome::PartialFailure(e) => {
+            log::warn!("scrcpy input on {serial} stopped partway, not repeating it over adb: {e}");
+            Err(format!(
+                "scrcpy input stopped partway through the action ({e}); check the phone screen before retrying"
+            ))
+        }
+    }
 }
 
 /// `req` through `adb shell` commands, one process per input event.
@@ -519,4 +536,64 @@ fn type_text(serial: &str, text: &str) -> Result<Option<String>, String> {
         return Ok(Some("Typed text via Android clipboard paste.".to_string()));
     }
     Err("Android `input text` only supports ASCII without '%'; install ADBKeyboard or use Android 13+ clipboard support for Unicode/special text.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `settle`'s result, and whether it ran `adb`.
+    fn settled(outcome: PerformOutcome) -> (Result<(), String>, bool) {
+        let mut ran = false;
+        let result = settle(outcome, "test-serial", || {
+            ran = true;
+            Ok(())
+        });
+        (result, ran)
+    }
+
+    #[test]
+    fn adb_runs_an_action_the_phone_got_none_of() {
+        assert_eq!(settled(PerformOutcome::Unavailable), (Ok(()), true));
+        assert_eq!(
+            settled(PerformOutcome::FailedBeforeSend("session ended".into())),
+            (Ok(()), true)
+        );
+    }
+
+    #[test]
+    fn adb_failure_is_the_result_after_a_fallback() {
+        let result = settle(
+            PerformOutcome::FailedBeforeSend("session ended".into()),
+            "test-serial",
+            || Err("device offline".into()),
+        );
+        assert_eq!(result, Err("device offline".to_string()));
+    }
+
+    #[test]
+    fn a_finished_action_skips_adb() {
+        assert_eq!(settled(PerformOutcome::Done), (Ok(()), false));
+    }
+
+    #[test]
+    fn adb_does_not_repeat_an_action_that_stopped_partway() {
+        let (result, ran) = settled(PerformOutcome::PartialFailure("broken pipe".into()));
+        assert!(!ran, "adb would repeat the part the phone already got");
+        let message = result.expect_err("the caller must hear the action stopped");
+        assert_eq!(
+            message,
+            "scrcpy input stopped partway through the action (broken pipe); check the phone screen before retrying"
+        );
+    }
+
+    #[test]
+    fn an_invalid_request_fails_without_adb() {
+        assert_eq!(
+            settled(PerformOutcome::Invalid(
+                "coordinate is required for tap".into()
+            )),
+            (Err("coordinate is required for tap".to_string()), false)
+        );
+    }
 }

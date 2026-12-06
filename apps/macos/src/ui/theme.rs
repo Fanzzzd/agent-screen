@@ -81,6 +81,11 @@ pub struct Theme {
     pub accent: Hsla,
     pub orange: Hsla,
     pub red: Hsla,
+    /// On, connected, running.
+    pub green: Hsla,
+    /// Behind Settings' sidebar, and its selected row.
+    pub sidebar: Hsla,
+    pub sidebar_selected: Hsla,
     /// Behind a display image that has no frame yet.
     pub screen_empty: Hsla,
     /// Covers the user's menu bar on an Agent Display's picture.
@@ -108,6 +113,9 @@ pub fn palette(dark: bool) -> Theme {
             accent: rgb(0x0a84ff).into(),
             orange: rgb(0xff9f0a).into(),
             red: rgb(0xff453a).into(),
+            green: rgb(0x30d158).into(),
+            sidebar: rgba(0xffffff09).into(),
+            sidebar_selected: rgba(0xffffff1c).into(),
             screen_empty: rgba(0x00000059).into(),
             menu_strip: rgb(0x323236).into(),
             segment: rgba(0xffffff38).into(),
@@ -128,6 +136,10 @@ pub fn palette(dark: bool) -> Theme {
             accent: rgb(0x007aff).into(),
             orange: rgb(0xff9500).into(),
             red: rgb(0xff3b30).into(),
+            // Darker than dark mode's: #30d158 on the light card reads at 2:1.
+            green: rgb(0x1f9d45).into(),
+            sidebar: rgba(0x00000008).into(),
+            sidebar_selected: rgba(0x00000013).into(),
             // Darker than the + tile, so an empty screen never reads as one,
             // and dark enough for the white "Waiting for picture…".
             screen_empty: rgba(0x0000008c).into(),
@@ -187,6 +199,11 @@ impl AssetSource for Assets {
             "icons/tiles.svg" => include_bytes!("../../assets/icons/tiles.svg"),
             "icons/lock.svg" => include_bytes!("../../assets/icons/lock.svg"),
             "icons/stop.svg" => include_bytes!("../../assets/icons/stop.svg"),
+            "icons/overview.svg" => include_bytes!("../../assets/icons/overview.svg"),
+            "icons/autonomy.svg" => include_bytes!("../../assets/icons/autonomy.svg"),
+            "icons/clients.svg" => include_bytes!("../../assets/icons/clients.svg"),
+            "icons/update.svg" => include_bytes!("../../assets/icons/update.svg"),
+            "icons/chevron-right.svg" => include_bytes!("../../assets/icons/chevron-right.svg"),
             _ => return Ok(None),
         };
         Ok(Some(Cow::Borrowed(bytes)))

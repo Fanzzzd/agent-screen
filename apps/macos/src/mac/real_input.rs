@@ -328,6 +328,12 @@ fn observed_idle(watching: bool, last_us: u64, now_us: u64) -> Option<f64> {
 /// The app a loan is pressing in, 0 for none. The guard that gives the
 /// front back to the user's app and the reminder leave it alone.
 static HOLDING: AtomicI32 = AtomicI32::new(0);
+/// Whether a YOLO loan currently holds the mouse detached from the cursor.
+static DETACHED: AtomicBool = AtomicBool::new(false);
+/// Serializes pointer-ownership transitions (arming a grant, holding a loan,
+/// detaching the mouse for YOLO) against cursor-guard pull-backs so the guard
+/// can never warp an active loan's cursor or reattach a YOLO loan's mouse.
+static POINTER_OWNERSHIP: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -340,6 +346,7 @@ unsafe extern "C" {
 /// Watch for the user's own input from now on, or stop. Either clears a
 /// touch from an earlier grant.
 pub fn arm(on: bool) {
+    let _guard = POINTER_OWNERSHIP.lock().unwrap_or_else(|e| e.into_inner());
     TOUCHED.store(false, Ordering::SeqCst);
     ARMED.store(on, Ordering::SeqCst);
 }
@@ -357,7 +364,7 @@ pub fn debug_is_down() -> bool {
 }
 
 pub fn armed() -> bool {
-    ARMED.load(Ordering::Relaxed)
+    ARMED.load(Ordering::SeqCst)
 }
 
 /// The user touched the mouse or keyboard while armed.
@@ -365,14 +372,37 @@ pub fn touched() -> bool {
     TOUCHED.load(Ordering::SeqCst) || !watching()
 }
 
-/// Whether the executor may move the pointer now: during a grant it
-/// watches, or while a loan presses.
+/// Whether the executor may move or detach the pointer now: during a grant it
+/// watches, while a loan presses, or while a YOLO loan holds the mouse
+/// detached.
 pub fn in_use() -> bool {
-    armed() || HOLDING.load(Ordering::Relaxed) != 0
+    armed() || HOLDING.load(Ordering::SeqCst) != 0 || DETACHED.load(Ordering::SeqCst)
+}
+
+/// Run `f` while pointer ownership cannot transition into an Input Loan
+/// (armed grant, holding loan, or detached YOLO mouse). Returns `None` if an
+/// Input Loan already owns the pointer.
+pub fn with_cursor_guard_turn<R>(f: impl FnOnce() -> R) -> Option<R> {
+    let _guard = POINTER_OWNERSHIP.lock().unwrap_or_else(|e| e.into_inner());
+    if in_use() {
+        return None;
+    }
+    Some(f())
+}
+
+/// Non-blocking counterpart to `with_cursor_guard_turn` for the HID event tap:
+/// returns `None` immediately on lock contention or while an Input Loan owns
+/// the pointer.
+pub fn try_cursor_guard_turn<R>(f: impl FnOnce() -> R) -> Option<R> {
+    let _guard = POINTER_OWNERSHIP.try_lock().ok()?;
+    if in_use() {
+        return None;
+    }
+    Some(f())
 }
 
 pub fn holding(pid: i32) -> bool {
-    pid != 0 && HOLDING.load(Ordering::Relaxed) == pid
+    pid != 0 && HOLDING.load(Ordering::SeqCst) == pid
 }
 
 /// An event this module posted.
@@ -546,7 +576,14 @@ pub fn clear_held_user_buttons() {
 /// can't bend a drag's path, or attach it again (ADR 0025). Whether
 /// WindowServer took it.
 pub fn associate_mouse(connected: bool) -> bool {
-    unsafe { CGAssociateMouseAndMouseCursorPosition(connected) == 0 }
+    let _guard = POINTER_OWNERSHIP.lock().unwrap_or_else(|e| e.into_inner());
+    let ok = unsafe { CGAssociateMouseAndMouseCursorPosition(connected) == 0 };
+    if ok {
+        DETACHED.store(!connected, Ordering::SeqCst);
+    } else if connected {
+        DETACHED.store(false, Ordering::SeqCst);
+    }
+    ok
 }
 
 /// Observe HID events before AppKit manufactures pointer moves when a
@@ -1126,14 +1163,16 @@ struct Holding;
 
 impl Holding {
     fn new(pid: i32) -> Self {
-        HOLDING.store(pid, Ordering::Relaxed);
+        let _guard = POINTER_OWNERSHIP.lock().unwrap_or_else(|e| e.into_inner());
+        HOLDING.store(pid, Ordering::SeqCst);
         Holding
     }
 }
 
 impl Drop for Holding {
     fn drop(&mut self) {
-        HOLDING.store(0, Ordering::Relaxed);
+        let _guard = POINTER_OWNERSHIP.lock().unwrap_or_else(|e| e.into_inner());
+        HOLDING.store(0, Ordering::SeqCst);
     }
 }
 

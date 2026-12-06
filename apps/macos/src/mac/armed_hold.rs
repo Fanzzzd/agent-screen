@@ -104,6 +104,11 @@ enum State {
         held: Vec<Queued>,
         /// Set immediately if macOS disables the tap and re-enabling fails.
         tap_failed: bool,
+        /// Sticky flag set the moment macOS disables the tap while `Armed`
+        /// (even if re-enable succeeds): live releases may already have passed
+        /// through during the outage, so the eventual drain must start with
+        /// `tap_broken = true` and discard held presses/drags.
+        tap_broken: bool,
     },
 }
 
@@ -257,6 +262,7 @@ fn start_id_with(
         deadline: None,
         held: Vec::new(),
         tap_failed: false,
+        tap_broken: false,
     };
     // A tap macOS disabled, as after a timeout, may not come back on: then
     // nothing holds the user's keys, and the mode opens no grant (#342).
@@ -381,8 +387,16 @@ fn hold_active_with(id: u64, tap_enabled: impl FnOnce() -> bool) -> bool {
 
 /// Atomically inspect `(hold_active, grace_over, holding)` for hold `id` under
 /// ONE `STATE` lock so `hold_lost` and `grace_over` can never diverge across
-/// watchdog expiry.
+/// watchdog expiry. Never fabricates `grace_over == true` when the tap fails
+/// or the hold ends with zero user events (which would misreport `HoldLost` as
+/// `UserTouched` in YOLO).
 pub fn hold_status(id: u64) -> (bool, bool, bool) {
+    hold_status_with(id, || {
+        TAP.get().is_some_and(|tap| CGEvent::tap_is_enabled(&tap.0))
+    })
+}
+
+fn hold_status_with(id: u64, tap_enabled: impl FnOnce() -> bool) -> (bool, bool, bool) {
     let s = state();
     match &*s {
         State::Armed {
@@ -390,18 +404,67 @@ pub fn hold_status(id: u64) -> (bool, bool, bool) {
             mode,
             armed,
             started,
-            tap_failed: false,
+            tap_failed,
             ..
         } if *current == id => {
-            let active = TAP.get().is_some_and(|tap| CGEvent::tap_is_enabled(&tap.0));
+            let active = !*tap_failed && tap_enabled();
             let grace = armed
                 .deadline(*mode)
                 .is_some_and(|deadline| millis(*started) >= deadline);
             let is_holding = armed.first().is_some();
             (active, grace, is_holding)
         }
-        _ => (false, true, false),
+        _ => (false, false, false),
     }
+}
+
+/// Atomically inspect `(hold_active, grace_over, holding)` for hold `id` under
+/// `STATE`, invoke `allow`, and run `post` while STILL holding `STATE` so hold
+/// teardown (`finish_id`, watchdog expiry, or tap failure) cannot win the gap
+/// between hold authorization and posting a Keyboard Borrow key-down event.
+pub fn post_while_armed(
+    id: u64,
+    allow: impl FnOnce(bool, bool, bool) -> bool,
+    post: impl FnOnce(),
+) -> Result<(), (bool, bool, bool)> {
+    post_while_armed_with(
+        id,
+        || TAP.get().is_some_and(|tap| CGEvent::tap_is_enabled(&tap.0)),
+        allow,
+        post,
+    )
+}
+
+fn post_while_armed_with(
+    id: u64,
+    tap_enabled: impl FnOnce() -> bool,
+    allow: impl FnOnce(bool, bool, bool) -> bool,
+    post: impl FnOnce(),
+) -> Result<(), (bool, bool, bool)> {
+    let s = state();
+    let status = match &*s {
+        State::Armed {
+            id: current,
+            mode,
+            armed,
+            started,
+            tap_failed,
+            ..
+        } if *current == id => {
+            let active = !*tap_failed && tap_enabled();
+            let grace = armed
+                .deadline(*mode)
+                .is_some_and(|deadline| millis(*started) >= deadline);
+            let is_holding = armed.first().is_some();
+            (active, grace, is_holding)
+        }
+        _ => (false, false, false),
+    };
+    if !allow(status.0, status.1, status.2) {
+        return Err(status);
+    }
+    post();
+    Ok(())
 }
 
 /// Whether a hold is armed.
@@ -609,6 +672,7 @@ fn finish_matching_with_hooks(
                 started,
                 deadline,
                 tap_failed,
+                tap_broken: armed_tap_broken,
                 held,
                 ..
             } if only_id.is_none_or(|want| *id == want) => {
@@ -626,7 +690,7 @@ fn finish_matching_with_hooks(
                     .iter()
                     .filter(|q| is_release(q.kind) || q.post_expiry_live)
                     .count();
-                let tap_broken = *tap_failed;
+                let tap_broken = *tap_failed || *armed_tap_broken;
                 let already_expired = tap_broken || now_inst >= drain_deadline;
                 if already_expired
                     && pending_tail == 0
@@ -787,6 +851,26 @@ fn is_release(kind: Kind) -> bool {
     matches!(kind, Kind::MouseUp | Kind::KeyUp | Kind::Modifiers)
 }
 
+/// Remove all non-release entries (both pre-expiry presses/drags and
+/// `post_expiry_live` presses/drags) from `queued`, decrementing
+/// `pending_tail` for every dropped `post_expiry_live` non-release entry so
+/// stale counts never keep swallowing fresh user input after the last release
+/// drains.
+fn prune_non_releases(queued: &mut Vec<Queued>, pending_tail: &mut usize) {
+    let mut dropped_tail = 0usize;
+    queued.retain(|q| {
+        if is_release(q.kind) {
+            true
+        } else {
+            if q.post_expiry_live {
+                dropped_tail += 1;
+            }
+            false
+        }
+    });
+    *pending_tail = pending_tail.saturating_sub(dropped_tail);
+}
+
 /// Send on `held` in order, tagged so the tap lets it pass.
 ///
 /// Uses the single fixed `drain_deadline` clock for both Keyboard Borrow
@@ -857,7 +941,7 @@ fn send_with(
                     if !tap_ok {
                         *tap_broken = true;
                         *expired = true;
-                        queued.retain(|q| is_release(q.kind));
+                        prune_non_releases(queued, pending_tail);
                     }
                     *pending_tail = pending_tail.saturating_sub(1);
                     if *expired
@@ -931,7 +1015,7 @@ fn send_with(
                         if tap_live {
                             queued.retain(|q| is_release(q.kind) || q.post_expiry_live);
                         } else {
-                            queued.retain(|q| is_release(q.kind));
+                            prune_non_releases(queued, pending_tail);
                         }
                         if *pending_tail == 0
                             && let Some(tap) = TAP.get()
@@ -973,7 +1057,7 @@ fn send_with(
                     if tap_live {
                         queued.retain(|q| is_release(q.kind) || q.post_expiry_live);
                     } else {
-                        queued.retain(|q| is_release(q.kind));
+                        prune_non_releases(queued, pending_tail);
                     }
                     if *pending_tail == 0
                         && let Some(tap) = TAP.get()
@@ -1216,7 +1300,16 @@ fn kind_of(kind: CGEventType) -> Option<ArmedEvent> {
 fn handle_tap_disabled_with(reenable_and_check: impl FnOnce() -> bool) -> Option<u64> {
     let mut s = state();
     match &mut *s {
-        State::Armed { id, tap_failed, .. } => {
+        State::Armed {
+            id,
+            tap_failed,
+            tap_broken,
+            ..
+        } => {
+            // Even if re-enable succeeds, live releases may already have passed
+            // through while the tap was disabled: mark sticky `tap_broken` so
+            // the eventual drain drops held presses instead of replaying them.
+            *tap_broken = true;
             if *tap_failed {
                 return None;
             }
@@ -1237,13 +1330,18 @@ fn handle_tap_disabled_with(reenable_and_check: impl FnOnce() -> bool) -> Option
                 // Tap was disabled by macOS while draining: even if re-enabling
                 // succeeds now, live releases may already have passed through
                 // while it was off. Set sticky `tap_broken = true` and keep
-                // ONLY buffered releases so neither `held` nor an already-
+                // ONLY buffered releases (updating `pending_tail` for pruned
+                // `post_expiry_live` presses) so neither `held` nor an already-
                 // dequeued local batch can replay a press after its live
-                // release, then re-enable so buffered releases still drain.
+                // release; re-enable only if tail releases still remain.
                 *tap_broken = true;
                 *expired = true;
-                held.retain(|q| is_release(q.kind));
-                let _ = reenable_and_check();
+                prune_non_releases(held, pending_tail);
+                if *pending_tail > 0 {
+                    let _ = reenable_and_check();
+                } else if let Some(tap) = TAP.get() {
+                    CGEvent::tap_enable(&tap.0, false);
+                }
             }
             None
         }
@@ -1541,6 +1639,7 @@ mod tests {
             deadline: None,
             held: Vec::new(),
             tap_failed: false,
+            tap_broken: false,
         };
 
         let ev = synthetic_event(CGEventType::LeftMouseDown);
@@ -1602,6 +1701,7 @@ mod tests {
                 Held(synthetic_event(CGEventType::KeyDown)),
             )],
             tap_failed: false,
+            tap_broken: false,
         };
 
         let mut replayed = Vec::new();
@@ -1671,6 +1771,7 @@ mod tests {
                 .map(|(k, e)| Queued::pre_expiry(k, e))
                 .collect(),
             tap_failed: false,
+            tap_broken: false,
         };
         id
     }
@@ -2236,28 +2337,51 @@ mod tests {
         assert!(matches!(*state(), State::Idle));
 
         // 6. Tap disable during `State::Draining` re-enables the tap while
-        // events/releases are still draining so live presses cannot overtake.
+        // buffered releases remain (`pending_tail > 0`) so live presses cannot
+        // overtake them, and leaves the tap off once the last release has
+        // already been posted (`pending_tail == 0`).
         let drain_id = arm(
             Mode::Auto,
             Armed::new(),
-            vec![(
-                Kind::MouseUp,
-                Held(synthetic_event(CGEventType::LeftMouseUp)),
-            )],
+            vec![
+                (
+                    Kind::MouseUp,
+                    Held(synthetic_event(CGEventType::LeftMouseUp)),
+                ),
+                (Kind::KeyUp, Held(synthetic_event(CGEventType::KeyUp))),
+            ],
         );
-        let mut reenabled_during_drain = false;
+        let mut drain_posts = 0usize;
+        let mut reenabled_while_releases_remain = false;
+        let mut reenabled_after_last_release = false;
         finish_matching(Some(drain_id), None, true, None, |_| {
-            assert_eq!(
-                handle_tap_disabled_with(|| {
-                    reenabled_during_drain = true;
-                    true
-                }),
-                None
-            );
+            drain_posts += 1;
+            if drain_posts == 1 {
+                assert_eq!(
+                    handle_tap_disabled_with(|| {
+                        reenabled_while_releases_remain = true;
+                        true
+                    }),
+                    None
+                );
+            } else {
+                assert_eq!(
+                    handle_tap_disabled_with(|| {
+                        reenabled_after_last_release = true;
+                        true
+                    }),
+                    None
+                );
+            }
         });
+        assert_eq!(drain_posts, 2);
         assert!(
-            reenabled_during_drain,
-            "tap disable during active Draining must immediately re-enable the tap"
+            reenabled_while_releases_remain,
+            "tap disable while buffered releases remain in Draining must immediately re-enable the tap"
+        );
+        assert!(
+            !reenabled_after_last_release,
+            "tap disable after the last buffered release posted must not re-enable the tap"
         );
 
         // 7. Full pre-expiry drain queue with `pending_tail > 0` must NOT let a
@@ -2265,24 +2389,35 @@ mod tests {
         let full_id = arm(
             Mode::Auto,
             Armed::new(),
-            vec![(
-                Kind::MouseUp,
-                Held(synthetic_event(CGEventType::LeftMouseUp)),
-            )],
+            vec![
+                (
+                    Kind::MouseUp,
+                    Held(synthetic_event(CGEventType::LeftMouseUp)),
+                ),
+                (Kind::KeyUp, Held(synthetic_event(CGEventType::KeyUp))),
+            ],
         );
+        let mut full_checked = false;
         let mut full_swallowed = false;
         finish_matching(Some(full_id), None, true, None, |_| {
-            if let State::Draining { held, .. } = &mut *state() {
-                while held.len() < agent_screen_model::key_hold::MAX_EVENTS {
-                    held.push(Queued::pre_expiry(
-                        Kind::KeyDown,
-                        Held(synthetic_event(CGEventType::KeyDown)),
-                    ));
+            if !full_checked {
+                full_checked = true;
+                if let State::Draining { held, .. } = &mut *state() {
+                    while held.len() < agent_screen_model::key_hold::MAX_EVENTS {
+                        held.push(Queued::pre_expiry(
+                            Kind::KeyDown,
+                            Held(synthetic_event(CGEventType::KeyDown)),
+                        ));
+                    }
+                }
+                let live_down = synthetic_event(CGEventType::LeftMouseDown);
+                full_swallowed = handle_seen_with(CGEventType::LeftMouseDown, &live_down, |_| {});
+                if let State::Draining { held, .. } = &mut *state() {
+                    held.clear();
                 }
             }
-            let live_down = synthetic_event(CGEventType::LeftMouseDown);
-            full_swallowed = handle_seen_with(CGEventType::LeftMouseDown, &live_down, |_| {});
         });
+        assert!(full_checked);
         assert!(
             full_swallowed,
             "full pre-expiry drain queue must swallow fresh MouseDown rather than letting it overtake buffered releases"
@@ -2672,8 +2807,10 @@ mod tests {
 
         // 18. Even when `handle_tap_disabled_with` succeeds in re-enabling the
         // tap during `State::Draining`, sticky `tap_broken` prevents a
-        // `post_expiry_live` MouseDown already in the local drain batch from
-        // replaying after a live release may have slipped past the disabled tap.
+        // `post_expiry_live` MouseDown ALREADY dequeued into the local drain
+        // batch from replaying after a live release may have slipped past the
+        // disabled tap. Trigger recovery on the SECOND `LeftMouseUp` (`live_up`),
+        // when `[live_up, live_down]` is already in the local batch.
         let recover_id = arm(
             Mode::Auto,
             Armed::new(),
@@ -2687,6 +2824,7 @@ mod tests {
         );
         let mut recover_posted = Vec::new();
         let mut injected_live_press = false;
+        let mut mouse_ups_seen = 0usize;
         let mut recovered_tap = false;
         finish_matching(Some(recover_id), None, true, None, |ev| {
             let kind = CGEvent::r#type(Some(ev));
@@ -2702,13 +2840,17 @@ mod tests {
                     &live_down,
                     |_| {}
                 ));
-            } else if kind == CGEventType::LeftMouseUp && !recovered_tap {
-                // Local batch now holds `[live_up, live_down]`; tap disables
-                // and recovers BEFORE `live_down` posts: `live_down` MUST drop!
-                recovered_tap = true;
-                assert_eq!(handle_tap_disabled_with(|| true), None);
+            } else if kind == CGEventType::LeftMouseUp {
+                mouse_ups_seen += 1;
+                if mouse_ups_seen == 2 && !recovered_tap {
+                    // Local batch now holds `[live_up, live_down]`; tap disables
+                    // and recovers BEFORE `live_down` posts: `live_down` MUST drop!
+                    recovered_tap = true;
+                    assert_eq!(handle_tap_disabled_with(|| true), None);
+                }
             }
         });
+        assert!(recovered_tap);
         assert_eq!(
             recover_posted,
             vec![
@@ -2717,6 +2859,130 @@ mod tests {
                 CGEventType::LeftMouseUp,
             ],
             "recovered tap during drain must still drop buffered post_expiry_live MouseDown in local batch"
+        );
+
+        // 19. Pruning `post_expiry_live` presses on tap disable decrements
+        // `pending_tail` so after the last actual release drains, fresh presses
+        // pass straight through instead of being swallowed by a stale count.
+        let prune_id = arm(
+            Mode::Auto,
+            Armed::new(),
+            vec![
+                (
+                    Kind::MouseUp,
+                    Held(synthetic_event(CGEventType::LeftMouseUp)),
+                ),
+                (Kind::KeyUp, Held(synthetic_event(CGEventType::KeyUp))),
+            ],
+        );
+        let mut prune_posts = 0usize;
+        finish_matching(Some(prune_id), None, true, None, |_| {
+            prune_posts += 1;
+            if prune_posts == 1 {
+                // `KeyUp` is still pending (`pending_tail == 1`). Expire the
+                // drain, buffer a `post_expiry_live` `LeftMouseDown` (`pending_tail == 2`),
+                // then fire tap-disable: pruning `live_down` must drop
+                // `pending_tail` back to `1` (just the remaining `KeyUp`), not leave `2`.
+                assert!(expire_draining_at_limit(prune_id));
+                let live_down = synthetic_event(CGEventType::LeftMouseDown);
+                assert!(handle_seen_with(
+                    CGEventType::LeftMouseDown,
+                    &live_down,
+                    |_| {}
+                ));
+                assert_eq!(handle_tap_disabled_with(|| true), None);
+                let tail_now = match &*state() {
+                    State::Draining {
+                        pending_tail, held, ..
+                    } => {
+                        assert!(held.is_empty());
+                        *pending_tail
+                    }
+                    _ => panic!("expected Draining"),
+                };
+                assert_eq!(tail_now, 1, "pruning live_down must decrement pending_tail");
+            } else {
+                // After `KeyUp` finishes (`pending_tail == 0`), a fresh press
+                // must pass straight through instead of being swallowed by a stale count.
+                let live_after = synthetic_event(CGEventType::LeftMouseDown);
+                assert!(
+                    !handle_seen_with(CGEventType::LeftMouseDown, &live_after, |_| {}),
+                    "once last release drains after prune, fresh press must pass through even before Draining transitions to Idle"
+                );
+            }
+        });
+        assert_eq!(prune_posts, 2);
+
+        // 20. A tap outage that recovers while `Armed` sets sticky `tap_broken`
+        // so the subsequent drain drops held presses and only drains releases.
+        let armed_recover_id = arm(
+            Mode::Auto,
+            Armed::new(),
+            vec![
+                (
+                    Kind::MouseDown,
+                    Held(synthetic_event(CGEventType::LeftMouseDown)),
+                ),
+                (
+                    Kind::MouseUp,
+                    Held(synthetic_event(CGEventType::LeftMouseUp)),
+                ),
+            ],
+        );
+        assert_eq!(handle_tap_disabled_with(|| true), None);
+        let mut armed_recover_posted = Vec::new();
+        finish_matching(Some(armed_recover_id), None, true, None, |ev| {
+            armed_recover_posted.push(CGEvent::r#type(Some(ev)));
+        });
+        assert_eq!(
+            armed_recover_posted,
+            vec![CGEventType::LeftMouseUp],
+            "recovered tap outage while Armed must still prevent held MouseDown replay"
+        );
+
+        // 21. `hold_status_with` returns `(false, false, false)` (never
+        // fabricating `grace_over == true`) when a tap fails with zero user
+        // events or after the hold ends, AND `post_while_armed_with` holds
+        // `STATE` across authorization + post.
+        let status_id = arm_borrow(Mode::Yolo, Armed::new(), Vec::new());
+        let mut posted_under_lock = false;
+        assert_eq!(
+            post_while_armed_with(
+                status_id,
+                || true,
+                |active, grace, holding| active && !grace && !holding,
+                || {
+                    posted_under_lock = matches!(STATE.try_lock(), Err(TryLockError::WouldBlock));
+                }
+            ),
+            Ok(())
+        );
+        assert!(
+            posted_under_lock,
+            "post_while_armed_with must hold STATE across post"
+        );
+        assert_eq!(handle_tap_disabled_with(|| false), Some(status_id));
+        assert_eq!(
+            hold_status_with(status_id, || false),
+            (false, false, false),
+            "failed tap with zero user events must not fabricate grace_over == true"
+        );
+        let mut posted_after_fail = false;
+        assert_eq!(
+            post_while_armed_with(
+                status_id,
+                || false,
+                |active, _, _| active,
+                || posted_after_fail = true,
+            ),
+            Err((false, false, false))
+        );
+        assert!(!posted_after_fail);
+        finish_matching(Some(status_id), None, false, None, |_| {});
+        assert_eq!(
+            hold_status_with(status_id, || true),
+            (false, false, false),
+            "ended hold with zero user events must not fabricate grace_over == true"
         );
         reset_test_state();
     }
