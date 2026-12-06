@@ -39,6 +39,11 @@ pub struct ControlError {
 }
 
 impl ControlError {
+    /// Internal `code` for an `ended` reply known by the current running app
+    /// to apply to the calling session (its own display or closed by the user).
+    /// Serialized on the wire as `"code": "ended", "currentRun": true`.
+    const ENDED_CURRENT_SESSION: &'static str = "ended_current_session";
+
     pub fn invalid(m: impl Into<String>) -> Self {
         Self {
             code: "invalid",
@@ -62,9 +67,13 @@ impl ControlError {
             blocked: None,
         }
     }
-    pub fn ended(m: impl Into<String>) -> Self {
+    pub fn ended_for(m: impl Into<String>, current_session: bool) -> Self {
         Self {
-            code: "ended",
+            code: if current_session {
+                Self::ENDED_CURRENT_SESSION
+            } else {
+                "ended"
+            },
             message: m.into(),
             blocked: None,
         }
@@ -636,11 +645,16 @@ async fn serve<R, W>(
                 Ok(Err(error)) => {
                     // front_blocked is internal: a click, type or key call
                     // queues it. Any other call that meets it just failed.
-                    let code = match error.code {
-                        "front_blocked" => "failed",
-                        code => code,
+                    let (code, current_run) = match error.code {
+                        "front_blocked" => ("failed", false),
+                        ControlError::ENDED_CURRENT_SESSION => ("ended", true),
+                        code => (code, false),
                     };
-                    json!({ "id": id, "error": { "code": code, "message": error.message } })
+                    let mut err = json!({ "code": code, "message": error.message });
+                    if current_run {
+                        err["currentRun"] = json!(true);
+                    }
+                    json!({ "id": id, "error": err })
                 }
                 Err(_) => {
                     json!({ "id": id, "error": { "code": "failed", "message": "the app dropped the request" } })

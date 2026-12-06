@@ -284,16 +284,23 @@ async fn drive(
 ) -> Reply {
     let background = why.is_none();
     let started = Instant::now();
+    let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
     loop {
-        let (status, front, paused, age) = core.read_with(cx, |c, _| {
+        let (status, front, paused, age, same_live) = core.read_with(cx, |c, _| {
+            let same_live =
+                initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime));
             (
                 c.input_queue.queue.request(request).map(|r| r.status),
                 c.input_queue.front(request).cloned(),
                 c.displays.get(id).is_some_and(|d| d.takeover),
                 c.input_queue.age(request).unwrap_or_default(),
+                same_live,
             )
         });
         let (Some(status), Some(front)) = (status, front) else {
+            if !same_live {
+                return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
+            }
             return Err(ControlError::not_found(format!(
                 "input request {request} was replaced by a newer action of yours, or its display ended, so it was not sent. Take a screenshot before you act again."
             )));
@@ -322,6 +329,9 @@ async fn drive(
                         blocked: None,
                     });
                 }
+                if matches!(ended, Status::Stopped(Stop::DisplayEnded)) || !same_live {
+                    return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
+                }
                 let how = match ended {
                     Status::Stopped(why) => stopped(why),
                     Status::Completed => "already ran",
@@ -342,15 +352,23 @@ async fn drive(
         } else if crate::mac::input::front() != Some(front.pid)
             && core.read_with(cx, |c, _| c.input_queue.may_start(id, front.pid))
         {
-            if let Some(look) = &front.look
-                && !look_kept(look, cx).await
-            {
-                let refused = ControlError::failed(format!(
-                    "The click (input request {request}) waited until the user's window of {} lost focus, but {}, so it was not sent. Take a screenshot and click again.",
-                    front.app,
-                    real_click::CONTENT_CHANGED
-                ));
-                return settle(core, request, background, Err(refused), cx);
+            if let Some(look) = &front.look {
+                let kept = look_kept(look, cx).await;
+                let still_live = core.read_with(cx, |c, _| {
+                    initial
+                        .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
+                });
+                if !still_live {
+                    return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
+                }
+                if !kept {
+                    let refused = ControlError::failed(format!(
+                        "The click (input request {request}) waited until the user's window of {} lost focus, but {}, so it was not sent. Take a screenshot and click again.",
+                        front.app,
+                        real_click::CONTENT_CHANGED
+                    ));
+                    return settle(core, request, background, Err(refused), cx);
+                }
             }
             let (started_front, held) = core.update(cx, |c, cx| {
                 let started = c.input_queue.start_front(request);
@@ -369,8 +387,22 @@ async fn drive(
                 // switching back to the app lands them in their window.
                 let forwarder = core.update(cx, |c, _| c.forwarder(id));
                 forwarder.remember_user_window(front.pid).await;
+                let still_live = core.read_with(cx, |c, _| {
+                    initial
+                        .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
+                });
+                if !still_live {
+                    return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
+                }
                 let result = replay(core, connection, &front.method, &Args(&params), cx).await;
                 forwarder.keys_done().await;
+                let still_live = core.read_with(cx, |c, _| {
+                    initial
+                        .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
+                });
+                if !still_live {
+                    return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
+                }
                 match result {
                     // The app came back to the front first: wait on.
                     Err(e) if e.code == "front_blocked" => {
@@ -414,6 +446,12 @@ async fn drive(
         if let Some(why) = why
             && started.elapsed() >= wait_limit()
         {
+            let still_live = core.read_with(cx, |c, _| {
+                initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
+            });
+            if !still_live {
+                return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
+            }
             detach(core, request, cx);
             let first = core.update(cx, |c, _| c.input_queue.drive(request));
             if first {

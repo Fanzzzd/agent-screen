@@ -32,16 +32,19 @@ pub struct Ending {
     pub session_key: Option<String>,
 }
 
-/// The last [`KEEP`] ends, one per display id, oldest first.
+/// The last [`KEEP`] ends, one per display id, oldest first, plus a
+/// lifetime-keyed history that survives handle reuse (`forget(id)`).
 #[derive(Clone, Debug, Default)]
 pub struct Endings {
     list: VecDeque<Ending>,
+    lifetimes: VecDeque<(u64, EndReason)>,
 }
 
 impl Endings {
     pub const fn new() -> Self {
         Self {
             list: VecDeque::new(),
+            lifetimes: VecDeque::new(),
         }
     }
 
@@ -73,6 +76,24 @@ impl Endings {
     /// The id is live again, as a spare handed back under its old id.
     pub fn forget(&mut self, id: DisplayId) {
         self.list.retain(|e| e.id != id);
+    }
+
+    /// Record why display lifetime `lifetime` ended. Unlike `list`, this is
+    /// not cleared by `forget(id)` when the display handle is reused.
+    pub fn record_lifetime(&mut self, lifetime: u64, reason: EndReason) {
+        self.lifetimes.retain(|(l, _)| *l != lifetime);
+        if self.lifetimes.len() >= KEEP {
+            self.lifetimes.pop_front();
+        }
+        self.lifetimes.push_back((lifetime, reason));
+    }
+
+    /// Why display lifetime `lifetime` ended, even if its handle was reused.
+    pub fn reason_for_lifetime(&self, lifetime: u64) -> Option<EndReason> {
+        self.lifetimes
+            .iter()
+            .find(|(l, _)| *l == lifetime)
+            .map(|(_, reason)| *reason)
     }
 
     /// The last `n` ends, newest first.
@@ -386,5 +407,21 @@ mod tests {
         assert!(e.get(9).is_none());
         assert!(e.get(10).is_some());
         assert_eq!(e.latest(1).next().unwrap().id, KEEP as u32 + 9);
+    }
+
+    #[test]
+    fn lifetime_reason_survives_handle_reuse_forget() {
+        let mut e = Endings::new();
+        e.record(
+            7,
+            DisplayKind::User,
+            EndReason::ClosedByUser,
+            Some("s1".into()),
+        );
+        e.record_lifetime(1, EndReason::ClosedByUser);
+        // Handle 7 is reused by a newer attachment, forgetting id 7 from `list`.
+        e.forget(7);
+        assert!(e.get(7).is_none());
+        assert_eq!(e.reason_for_lifetime(1), Some(EndReason::ClosedByUser));
     }
 }
