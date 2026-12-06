@@ -149,7 +149,9 @@ pub(super) fn phones_json(core: &Entity<Core>, cx: &mut AsyncApp) -> Value {
                 let phone = c.phones.get(id)?;
                 let mut item = phone.to_json();
                 item["displayId"] = json!(handle);
-                if let Some(other) = c.phones.same_phone(id) {
+                if let Some(other) = c.phones.same_phone(id)
+                    && !c.phones.is_dismissed(other)
+                {
                     item["samePhoneAs"] = json!(other);
                 }
                 Some(item)
@@ -312,8 +314,11 @@ pub(super) async fn use_phone(
                 );
             }
             if let AccessDecision::AskUser { kept_note, held_by } = decision {
-                let (req_id, rx) = core.update(cx, |c, cx| {
-                    c.enqueue_phone_access(
+                let queued = core.update(cx, |c, cx| {
+                    if c.phones.is_dismissed(&target.id) {
+                        return None;
+                    }
+                    Some(c.enqueue_phone_access(
                         target.id.clone(),
                         target.name.clone(),
                         target.platform,
@@ -323,8 +328,14 @@ pub(super) async fn use_phone(
                         kept_note,
                         reason.clone(),
                         cx,
-                    )
+                    ))
                 });
+                let Some((req_id, rx)) = queued else {
+                    return Err(ControlError::not_found(format!(
+                        "{} was removed from Agent Screen",
+                        target.name
+                    )));
+                };
                 let deadline = cx
                     .background_executor()
                     .timer(Duration::from_secs_f64(timeout_secs));
@@ -354,6 +365,9 @@ pub(super) async fn use_phone(
         let attached = core.update(cx, |c, cx| {
             if c.closed.contains(&connection) {
                 return Ok(Err("the connection closed"));
+            }
+            if c.phones.is_dismissed(&target.id) {
+                return Ok(Err("phone has been removed"));
             }
             if !user_approved {
                 let now_mine = c.phones.get(&target.id).is_some_and(|p| {

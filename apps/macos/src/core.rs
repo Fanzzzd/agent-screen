@@ -212,6 +212,30 @@ struct Reclaim {
 const RECLAIM_DELAY: Duration = Duration::from_secs(3);
 const RECLAIM_EVERY: Duration = Duration::from_secs(30 * 60);
 
+fn dismissed_phones_path() -> std::path::PathBuf {
+    let instance = agent_screen_mcp::endpoint::instance().unwrap_or_else(|| "default".into());
+    agent_screen_mcp::endpoint::state_dir().join(format!("dismissed-phones-{instance}.json"))
+}
+
+fn load_dismissed_phones_into(phones: &mut Phones) {
+    if let Ok(text) = std::fs::read_to_string(dismissed_phones_path()) {
+        phones.load_dismissed_json(&text);
+    }
+}
+
+fn save_dismissed_phones(phones: &Phones) {
+    let path = dismissed_phones_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let body = phones.dismissed_to_json().to_string();
+    if let Err(err) = std::fs::write(&tmp, body).and_then(|()| std::fs::rename(&tmp, &path)) {
+        let _ = std::fs::remove_file(&tmp);
+        log::warn!("phones: {}: {err}", path.display());
+    }
+}
+
 impl Core {
     pub fn new() -> Self {
         let park = crate::park_side::load();
@@ -220,9 +244,11 @@ impl Core {
         displays.bind_recorded_owners(windows::recorded_owners_handle());
         displays.bind_space_eligible(windows::space_eligible_handle());
         displays.transit = agent_screen_model::transit::Transit::new(crate::transit::load());
+        let mut phones = Phones::default();
+        load_dismissed_phones_into(&mut phones);
         Core {
             displays,
-            phones: Phones::default(),
+            phones,
             phone_trees: HashMap::new(),
             phone_access_waiters: HashMap::new(),
             phone_control_waiters: HashMap::new(),
@@ -2193,8 +2219,19 @@ impl Core {
         discovered: Vec<PhoneInfo>,
         cx: &mut Context<Self>,
     ) -> Vec<PhoneId> {
+        let dismissed_before = self.phones.dismissed.clone();
+        let persisted_before = self.phones.dismissed_to_json();
         let gone = self.phones.sync(discovered);
-        for id in &gone {
+        let newly_dismissed: Vec<PhoneId> = self
+            .phones
+            .dismissed
+            .difference(&dismissed_before)
+            .cloned()
+            .collect();
+        if self.phones.dismissed_to_json() != persisted_before {
+            save_dismissed_phones(&self.phones);
+        }
+        for id in gone.iter().chain(newly_dismissed.iter()) {
             crate::phone::released(id);
             self.phone_trees.remove(id);
             self.wake_phone_control(id, serde_json::json!({ "event": "disconnected" }));
@@ -2326,6 +2363,54 @@ impl Core {
             cx.notify();
         }
         had
+    }
+
+    /// Remove `phone_id` (and its mirrored/USB twin if present) from Peek and
+    /// agent discovery, detaching any live session, failing pending access
+    /// waiters, releasing tunnels, and persisting the dismissal.
+    pub fn dismiss_phone(&mut self, phone_id: &str, cx: &mut Context<Self>) -> Vec<PhoneId> {
+        let affected = self.phones.dismiss(phone_id);
+        let active_reqs: HashSet<u64> = self.phones.requests.iter().map(|r| r.id).collect();
+        let stale: Vec<u64> = self
+            .phone_access_waiters
+            .keys()
+            .copied()
+            .filter(|id| !active_reqs.contains(id))
+            .collect();
+        for req_id in stale {
+            if let Some(tx) = self.phone_access_waiters.remove(&req_id) {
+                let _ = tx.send(false);
+            }
+        }
+        for id in &affected {
+            crate::phone::released(id);
+            self.phone_trees.remove(id);
+            self.wake_phone_control(id, serde_json::json!({ "event": "disconnectedByUser" }));
+        }
+        save_dismissed_phones(&self.phones);
+        cx.notify();
+        affected
+    }
+
+    /// Restore a previously removed phone (and its mirrored/USB twin if present).
+    pub fn restore_phone(&mut self, phone_id: &str, cx: &mut Context<Self>) -> bool {
+        let restored = self.phones.restore(phone_id);
+        if restored {
+            save_dismissed_phones(&self.phones);
+            cx.notify();
+        }
+        restored
+    }
+
+    /// Restore only currently offline removed phone IDs, leaving connected
+    /// dismissed devices hidden.
+    pub fn restore_offline_phones(&mut self, cx: &mut Context<Self>) -> usize {
+        let count = self.phones.restore_offline();
+        if count > 0 {
+            save_dismissed_phones(&self.phones);
+            cx.notify();
+        }
+        count
     }
 
     pub fn wait_for_phone_control(

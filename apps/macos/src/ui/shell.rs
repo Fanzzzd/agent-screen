@@ -3,6 +3,7 @@
 //! cursor and AeroSpace workspaces off Agent Displays.
 
 use super::crash_card::{self, CrashCard};
+use super::device_card::{self, DeviceCard};
 use super::displays::Displays;
 use super::help_card::{self, HelpCard};
 use super::input_bar::{self, InputBar};
@@ -343,6 +344,10 @@ pub struct Shell {
     /// The Spaces card, and whether it shows.
     spaces_card: Option<(WindowHandle<SpacesCard>, Retained<NSWindow>)>,
     spaces_card_shown: bool,
+    /// The Add Device card, whether the user opened it, and whether it shows.
+    device_card: Option<(WindowHandle<DeviceCard>, Retained<NSWindow>)>,
+    device_card_wanted: bool,
+    device_card_shown: bool,
     /// Every display shares one macOS Space now ("Displays have separate
     /// Spaces" off): Settings says so.
     spaces_shared: bool,
@@ -834,6 +839,19 @@ fn open_panels(
     native::style_panel(&spaces_ns, native::LEVEL_POP_UP_MENU);
     native::own_shadow(&spaces_ns, super::theme::PANEL_MARGIN);
     native::set_keyable(&spaces_ns, false);
+    let device_card = {
+        let weak = weak.clone();
+        let core = core.clone();
+        cx.open_window(panel_options(), move |_, cx| {
+            cx.new(|cx| DeviceCard::new(weak, core, cx))
+        })?
+    };
+    let device_card_ns = device_card
+        .update(cx, |_, window, _| native::ns_window(window))?
+        .expect("Add Device card window");
+    native::style_panel(&device_card_ns, native::LEVEL_POP_UP_MENU);
+    native::own_shadow(&device_card_ns, super::theme::PANEL_MARGIN);
+    native::set_keyable(&device_card_ns, false);
     let crash = {
         let weak = weak.clone();
         cx.open_window(panel_options(), move |_, cx| {
@@ -898,6 +916,7 @@ fn open_panels(
         shell.card = Some((card, card_ns));
         shell.report_card = Some((report, report_ns));
         shell.spaces_card = Some((spaces, spaces_ns));
+        shell.device_card = Some((device_card, device_card_ns));
         shell.resumed_card = Some((resumed, resumed_ns));
         shell.crash_card = Some((crash, crash_ns));
         shell.update_card = Some((update_card, update_ns));
@@ -1218,6 +1237,9 @@ impl Shell {
             notices: Notices::default(),
             resumed_card_shown: false,
             spaces_card: None,
+            device_card: None,
+            device_card_wanted: false,
+            device_card_shown: false,
             picker: None,
             picker_at: None,
             picker_from_viewer: false,
@@ -1339,6 +1361,15 @@ impl Shell {
                     now,
                 );
                 self.apply_peek_effect(effect, cx);
+                if self.device_card_shown {
+                    let on_device_card = self
+                        .device_card
+                        .as_ref()
+                        .is_some_and(|(_, w)| contains(native::frame(w), (x, y)));
+                    if !on_icon && !on_device_card {
+                        self.dismiss_device_card(cx);
+                    }
+                }
             }
             Native::LeftDown { x, y } => self.drag_began((x, y)),
             Native::LeftDragged { x, y } => self.drag_moved((x, y), cx),
@@ -1504,10 +1535,9 @@ impl Shell {
             self.icon.set_working(working);
         }
         let viewer_phone_gone = self.viewer_open
-            && self
-                .viewer_phone
-                .as_ref()
-                .is_some_and(|pid| !core.phones.devices.contains_key(pid));
+            && self.viewer_phone.as_ref().is_some_and(|pid| {
+                !core.phones.devices.contains_key(pid) || core.phones.is_dismissed(pid)
+            });
         // Red while YOLO is on (ADR 0025); Settings follows the mode.
         let yolo = core.autonomy.mode() == agent_screen_model::autonomy::Mode::Yolo;
         if yolo != self.icon_yolo {
@@ -1706,6 +1736,7 @@ impl Shell {
         self.sync_report_card(cx);
         self.sync_crash_card(cx);
         self.sync_update_card(cx);
+        self.sync_device_card(cx);
         self.sync_spaces_card(cx);
     }
 
@@ -1900,6 +1931,82 @@ impl Shell {
         }
     }
 
+    /// Open the Add Device card under the menu bar icon and scan for connected
+    /// phones/simulators immediately.
+    pub fn open_device_card(&mut self, cx: &mut Context<Self>) {
+        self.hide_peek(cx);
+        self.device_card_wanted = true;
+        self.refresh_phones(cx);
+        self.sync_card(cx);
+    }
+
+    /// Close the Add Device card.
+    pub fn dismiss_device_card(&mut self, cx: &mut Context<Self>) {
+        if !self.device_card_wanted && !self.device_card_shown {
+            return;
+        }
+        self.device_card_wanted = false;
+        self.sync_card(cx);
+    }
+
+    fn sync_device_card(&mut self, cx: &mut Context<Self>) {
+        let Some((_, window)) = self.device_card.clone() else {
+            return;
+        };
+        let want = self.device_card_wanted
+            && self.card_shown.is_none()
+            && !self.resumed_card_shown
+            && self.report_shown.is_none()
+            && !self.crash_card_shown
+            && !self.update_card_shown
+            && !self.peek_shown;
+        if !want {
+            if self.device_card_shown {
+                self.device_card_shown = false;
+                native::order_out(&window);
+            }
+            return;
+        }
+        let Some((screen, _)) = self.host_screen() else {
+            self.device_card_shown = false;
+            return;
+        };
+        let (removed, active, has_offline) = {
+            let core = self.core.read(cx);
+            (
+                core.phones.dismissed_shown().len(),
+                core.phones.shown().len(),
+                core.phones.dismissed_offline_count() > 0,
+            )
+        };
+        let (w, h) = (
+            f64::from(device_card::WIDTH),
+            f64::from(device_card::height(removed, active, has_offline)),
+        );
+        let anchor = self.anchor();
+        let (mid, top) = (
+            anchor.origin.x + anchor.size.width / 2.0,
+            anchor.origin.y - 6.0,
+        );
+        let x = (mid - w / 2.0)
+            .min(screen.origin.x + screen.size.width - w - 8.0)
+            .max(screen.origin.x + 8.0);
+        let frame = rect(x.round(), (top - h).round(), w, h);
+        if self.device_card_shown {
+            if (native::frame(&window).size.height - h).abs() > 0.5 {
+                native::set_frame_later(&window, frame);
+            }
+            return;
+        }
+        self.device_card_shown = true;
+        native::later(move || {
+            native::set_alpha(&window, 0.0);
+            native::set_frame(&window, offset(frame, 10.0));
+            native::order_front(&window);
+            native::animate(&window, frame, 1.0, 0.24);
+        });
+    }
+
     /// Show the Spaces card when it waits and no other card or Peek shows,
     /// or hide it.
     fn sync_spaces_card(&mut self, _cx: &mut Context<Self>) {
@@ -1912,6 +2019,7 @@ impl Shell {
             && self.report_shown.is_none()
             && !self.crash_card_shown
             && !self.update_card_shown
+            && !self.device_card_shown
             && !self.peek_shown;
         if want == self.spaces_card_shown {
             return;
@@ -4284,6 +4392,7 @@ impl Shell {
             });
         }
         self.peek_shown = true;
+        self.device_card_wanted = false;
         self.refresh_counts(cx);
         self.sync_card(cx);
         true
@@ -4756,13 +4865,14 @@ impl Shell {
             let top = native::primary_height() - f.origin.y - f.size.height;
             serde_json::json!([f.origin.x, top, f.size.width, f.size.height])
         };
-        let panels: [(&str, Option<&Retained<NSWindow>>); 10] = [
+        let panels: [(&str, Option<&Retained<NSWindow>>); 11] = [
             ("peek", self.peek.as_ref().map(|(_, w)| w)),
             ("viewer", self.viewer.as_ref().map(|(_, w)| w)),
             ("help", self.card.as_ref().map(|(_, w)| w)),
             ("report", self.report_card.as_ref().map(|(_, w)| w)),
             ("resumed", self.resumed_card.as_ref().map(|(_, w)| w)),
             ("update", self.update_card.as_ref().map(|(_, w)| w)),
+            ("device", self.device_card.as_ref().map(|(_, w)| w)),
             ("spaces", self.spaces_card.as_ref().map(|(_, w)| w)),
             ("crash", self.crash_card.as_ref().map(|(_, w)| w)),
             ("picker", self.picker.as_ref().map(|(_, w)| w)),
@@ -4843,6 +4953,15 @@ impl Shell {
             "peekShown": self.peek_shown,
             "peekTile": tile,
             "peekPhoneTiles": phone_tiles,
+            "deviceCardShown": self.device_card_shown,
+            "dismissedPhones": self
+                .core
+                .read(cx)
+                .phones
+                .dismissed
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
             "phoneStreams": self.phone_streams.read(cx).debug(),
             "phoneDirect": self
                 .core
@@ -4883,7 +5002,13 @@ impl Shell {
         let Some((viewer, window)) = self.viewer.clone() else {
             return;
         };
-        let Some(info) = self.core.read(cx).phones.get(&id).map(|p| p.info.clone()) else {
+        let info = {
+            let core = self.core.read(cx);
+            (!core.phones.is_dismissed(&id))
+                .then(|| core.phones.get(&id).map(|p| p.info.clone()))
+                .flatten()
+        };
+        let Some(info) = info else {
             return;
         };
         if self.viewer_open && self.viewer_phone.as_deref() == Some(id.as_str()) {
@@ -5040,6 +5165,9 @@ impl Shell {
                 if shell.peek_shown && tiles(shell, cx) != before {
                     shell.show_peek(cx);
                 }
+                if shell.device_card_shown {
+                    shell.sync_device_card(cx);
+                }
             });
         })
         .detach();
@@ -5127,6 +5255,57 @@ impl Shell {
             .update(cx, |core, cx| core.disconnect_phone(&id, true, cx));
     }
 
+    /// Remove a phone/device from Peek and Agent Screen until the user adds it
+    /// back from Add Device. Closes its Viewer if open, detaches any live
+    /// agent, stops streaming, and persists the removal.
+    pub fn remove_phone(&mut self, id: PhoneId, cx: &mut Context<Self>) {
+        let affected = self.core.update(cx, |core, cx| core.dismiss_phone(&id, cx));
+        if self.viewer_open
+            && self
+                .viewer_phone
+                .as_ref()
+                .is_some_and(|vp| affected.contains(vp))
+        {
+            self.close_viewer(By::User, cx);
+        }
+        self.phone_streams.update(cx, |s, _| {
+            for pid in &affected {
+                s.drop_phone(pid);
+            }
+        });
+        if self.peek_shown {
+            self.show_peek(cx);
+        }
+        self.sync_card(cx);
+    }
+
+    /// Re-add a previously removed phone/device and refresh Peek/DeviceCard.
+    pub fn restore_phone(&mut self, id: PhoneId, cx: &mut Context<Self>) {
+        let restored = self.core.update(cx, |core, cx| core.restore_phone(&id, cx));
+        if restored {
+            if self.peek_shown {
+                self.show_peek(cx);
+            }
+            self.sync_card(cx);
+            self.refresh_phones(cx);
+        }
+    }
+
+    /// Re-add currently offline removed phones/devices without touching
+    /// connected devices the user chose to keep removed.
+    pub fn restore_offline_phones(&mut self, cx: &mut Context<Self>) {
+        let count = self
+            .core
+            .update(cx, |core, cx| core.restore_offline_phones(cx));
+        if count > 0 {
+            if self.peek_shown {
+                self.show_peek(cx);
+            }
+            self.sync_card(cx);
+            self.refresh_phones(cx);
+        }
+    }
+
     pub fn phone_direct_input(
         &mut self,
         id: PhoneId,
@@ -5135,6 +5314,9 @@ impl Shell {
     ) {
         let is_up = matches!(input, phone::DirectInput::PointerUp { .. });
         let Some(info) = self.core.update(cx, |core, cx| {
+            if core.phones.is_dismissed(&id) {
+                return None;
+            }
             let info = core.phones.get(&id).map(|p| p.info.clone());
             if info.as_ref().is_some_and(|i| i.available) {
                 core.take_over_phone(&id, cx);
@@ -5340,6 +5522,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let Some(info) = self.core.update(cx, |core, cx| {
+            if core.phones.is_dismissed(&id) {
+                return None;
+            }
             // Interacting with an agent-controlled phone in the Viewer starts Takeover.
             core.take_over_phone(&id, cx);
             core.phones.get(&id).map(|p| p.info.clone())
@@ -5965,6 +6150,8 @@ impl Shell {
             // Restart to Update in the menu, as a click picks it.
             "update-menu-restart" => self.install_update(cx),
             "spaces-card" => self.preview_spaces_card(cx),
+            "add-device" => self.open_device_card(cx),
+            "add-device-close" => self.dismiss_device_card(cx),
             // The crash card, with a sample crash, or its buttons as a click
             // presses them for the crash it shows. Report… puts the crash on
             // the Bug Report Card; nothing opens.
@@ -6263,6 +6450,7 @@ impl Shell {
         self.autonomy_menu(&menu, cx);
         let create = menu.action(t("New Display", "新建显示器"), MenuAction::CreateDisplay);
         native::set_key_equivalent(&create, "n", true, false, false, false);
+        menu.action(t("Add Device…", "添加设备…"), MenuAction::AddDevice);
         menu.action(t("Recordings…", "录制列表…"), MenuAction::OpenRecordings);
         menu.action(t("Displays…", "显示器…"), MenuAction::OpenDisplays);
         menu.separator();
@@ -6602,6 +6790,7 @@ impl Shell {
     fn menu(&mut self, action: MenuAction, cx: &mut Context<Self>) {
         match action {
             MenuAction::CreateDisplay => self.create_display(cx),
+            MenuAction::AddDevice => self.open_device_card(cx),
             MenuAction::AllowNewDisplays => crate::mac::display::allow_new_displays(),
             MenuAction::OpenSettings => self.open_setup(cx),
             MenuAction::OpenRecordings => self.open_recordings(cx),
