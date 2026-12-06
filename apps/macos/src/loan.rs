@@ -10,7 +10,7 @@ use crate::mac::{app_turn, armed_hold, ax, cg, input, screenshot, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
 use agent_screen_model::direct_input::{
-    Lift, LiveObservation, TargetExpectation, verify_execution,
+    EndpointPids, Lift, LiveObservation, TargetExpectation, verify_execution,
 };
 use agent_screen_model::open_menu::AIM_GONE;
 use agent_screen_model::{real_click, real_drag};
@@ -47,6 +47,20 @@ fn take_direct_element(token: u64) -> Option<ax::Sendable> {
         .remove(&token)
 }
 
+/// Resolve both process IDs (window host + optional hosted remote view panel)
+/// and raw protection status for an on-screen `host` window at `at`. Keeping
+/// both PIDs distinct ensures a matching hosted service PID can never authorize
+/// a swapped host process (or vice versa).
+pub(crate) fn resolve_user_display_target(
+    at: (f64, f64),
+    host: WindowTarget,
+) -> (EndpointPids, bool) {
+    let remote = input::remote_panel_pid_at(at, host);
+    let pids = EndpointPids::new(host.pid, remote);
+    let protected = pids.involves(crate::autonomy::is_protected_pid_raw);
+    (pids, protected)
+}
+
 fn observe_direct(
     display: DisplayId,
     area: Rect,
@@ -65,32 +79,40 @@ fn observe_direct(
     }
     let front_self_ui = front_pid == Some(me);
     let front_protected = front_pid.is_some_and(crate::autonomy::is_protected_pid_raw);
-    let (hit_pid, hit_self_ui, hit_unverified) = if let Some(target) = target_window {
+    let (hit_pids, hit_protected, hit_self_ui, hit_unverified) = if let Some(target) = target_window
+    {
         let on_screen = windows::on_user_display(display)
             .iter()
             .any(|w| w.target == target);
-        (on_screen.then_some(target.pid), target.pid == me, false)
+        let pids = on_screen.then_some(EndpointPids::host_only(target.pid));
+        (
+            pids,
+            pids.is_some_and(|p| p.involves(crate::autonomy::is_protected_pid_raw)),
+            target.pid == me,
+            false,
+        )
     } else if let Some(at) = point {
         match cg::user_display_hit_at(at) {
-            Some(hit) if hit.owner_known => (Some(hit.target.pid), hit.is_self_ui, false),
-            Some(_) => (None, front_self_ui, true),
-            None => (None, false, true),
+            Some(hit) if hit.owner_known => {
+                let (pids, protected) = resolve_user_display_target(at, hit.target);
+                (Some(pids), protected, hit.is_self_ui, false)
+            }
+            Some(_) => (None, front_protected, front_self_ui, true),
+            None => (None, false, false, true),
         }
     } else {
-        (None, false, false)
+        (None, false, false, false)
     };
-    let hit_protected = hit_pid.is_some_and(crate::autonomy::is_protected_pid_raw);
-    let (to_hit_protected, to_hit_self_ui, to_hit_unverified) = match to_point {
+    let (to_hit_pids, to_hit_protected, to_hit_self_ui, to_hit_unverified) = match to_point {
         Some(at) => match cg::user_display_hit_at(at) {
-            Some(hit) if hit.owner_known => (
-                crate::autonomy::is_protected_pid_raw(hit.target.pid),
-                hit.is_self_ui,
-                false,
-            ),
-            Some(_) => (front_protected, front_self_ui, true),
-            None => (false, false, true),
+            Some(hit) if hit.owner_known => {
+                let (pids, protected) = resolve_user_display_target(at, hit.target);
+                (Some(pids), protected, hit.is_self_ui, false)
+            }
+            Some(_) => (None, front_protected, front_self_ui, true),
+            None => (None, false, false, true),
         },
-        None => (false, false, false),
+        None => (None, false, false, false),
     };
     // Require a confirmed AX focused window ID whose geometry belongs to this
     // User Display under the canonical arrangement rule (never guess from
@@ -114,10 +136,11 @@ fn observe_direct(
     };
     LiveObservation {
         area,
-        hit_pid,
+        hit_pids,
         hit_protected,
         hit_self_ui,
         hit_unverified,
+        to_hit_pids,
         to_hit_protected,
         to_hit_self_ui,
         to_hit_unverified,
@@ -251,11 +274,17 @@ const DROP_BUSY: &str =
 /// lifts the Protected App and macOS prompt blocks for a direct action on
 /// a User Display (ADR 0032).
 pub fn execute(display: DisplayId, plan: Plan, ok: &AtomicBool, user_allowed: bool) -> Outcome {
+    if !user_allowed
+        && !matches!(plan, Plan::Direct(_))
+        && plan.involves_pid(crate::autonomy::protected_pid)
+    {
+        return Outcome::Refused("a target app is protected and requires per-request approval");
+    }
     let area = cg::display_bounds(display);
     match plan {
-        Plan::Click(click) => execute_click(display, area, click, ok),
-        Plan::MenuItem(item) => execute_menu_item(display, area, item, ok),
-        Plan::Drag(drag) => execute_drag(display, area, drag, ok),
+        Plan::Click(click) => execute_click(display, area, click, ok, user_allowed),
+        Plan::MenuItem(item) => execute_menu_item(display, area, item, ok, user_allowed),
+        Plan::Drag(drag) => execute_drag(display, area, drag, ok, user_allowed),
         Plan::Direct(direct) => execute_direct(display, area, direct, ok, user_allowed),
     }
 }
@@ -266,7 +295,7 @@ fn pointer_step_ok(
     area: Rect,
     expected_area: Rect,
     point: (f64, f64),
-    expect_pid: Option<i32>,
+    expect_pids: Option<EndpointPids>,
     expect_window: Option<u32>,
     user_allowed: bool,
     ok: &AtomicBool,
@@ -275,7 +304,7 @@ fn pointer_step_ok(
         let live = observe_direct(display, area, Some(point), None, None, false);
         if let Err(why) = verify_execution(
             expected_area,
-            TargetExpectation::Pointer { point, expect_pid },
+            TargetExpectation::Pointer { point, expect_pids },
             &live,
             lift(user_allowed),
         ) {
@@ -327,7 +356,7 @@ fn execute_direct(
                 direct.area,
                 TargetExpectation::Pointer {
                     point: at,
-                    expect_pid: direct.target_pid,
+                    expect_pids: direct.target_pids,
                 },
                 &live,
                 lift(user_allowed),
@@ -340,7 +369,7 @@ fn execute_direct(
                     area,
                     direct.area,
                     at,
-                    direct.target_pid,
+                    direct.target_pids,
                     None,
                     user_allowed,
                     ok,
@@ -353,7 +382,7 @@ fn execute_direct(
                 direct.area,
                 TargetExpectation::Pointer {
                     point: at,
-                    expect_pid: direct.target_pid,
+                    expect_pids: direct.target_pids,
                 },
                 &live,
                 lift(user_allowed),
@@ -366,7 +395,7 @@ fn execute_direct(
                     area,
                     direct.area,
                     at,
-                    direct.target_pid,
+                    direct.target_pids,
                     None,
                     user_allowed,
                     ok,
@@ -385,20 +414,58 @@ fn execute_direct(
                 TargetExpectation::Drag {
                     from,
                     to,
-                    expect_pid: direct.target_pid,
+                    expect_pids: direct.target_pids,
+                    expect_to_pids: direct.to_pids,
                 },
                 &live,
                 lift(user_allowed),
             ) {
                 return Outcome::Refused(why);
             }
+            let source_pid = direct
+                .target_pids
+                .map(|p| p.host)
+                .or_else(|| live.hit_pids.map(|p| p.host));
+            let initial_to_hit = cg::user_display_hit_at(to);
+            let initial_to_wid = initial_to_hit
+                .as_ref()
+                .filter(|h| h.owner_known && !h.is_self_ui)
+                .map(|h| h.target.window_id);
+            let initial_to_desktop = initial_to_hit.is_none();
+            let source_pids = direct.target_pids.or(live.hit_pids);
+            let is_safe_abort_point = move |p: (f64, f64)| -> bool {
+                // Re-sample the live destination window on every check so a
+                // window moving onto `p` during the scan can never pass.
+                let live_to_hit = cg::user_display_hit_at(to);
+                let live_to_wid = live_to_hit
+                    .as_ref()
+                    .filter(|h| h.owner_known && !h.is_self_ui)
+                    .map(|h| h.target.window_id);
+                let to_desktop = initial_to_desktop || live_to_hit.is_none();
+                let is_destination_window =
+                    |wid: u32| initial_to_wid == Some(wid) || live_to_wid == Some(wid);
+                match cg::user_display_hit_at(p) {
+                    Some(hit) => {
+                        if hit.is_self_ui
+                            || !hit.owner_known
+                            || is_destination_window(hit.target.window_id)
+                        {
+                            return false;
+                        }
+                        let (_, protected) = resolve_user_display_target(p, hit.target);
+                        !protected
+                    }
+                    None => !to_desktop,
+                }
+            };
             real_input::direct_drag(
                 from,
                 to,
                 button,
                 objc2_core_graphics::CGEventFlags(flags),
-                |pt, pressed| {
-                    if !pressed {
+                source_pid,
+                |pt, phase| match phase {
+                    real_input::DragPhase::Start => {
                         direct_containment_ok(display, area, user_allowed, ok, || {
                             let live =
                                 observe_direct(display, area, Some(from), Some(to), None, false);
@@ -407,26 +474,140 @@ fn execute_direct(
                                 TargetExpectation::Drag {
                                     from,
                                     to,
-                                    expect_pid: direct.target_pid,
+                                    expect_pids: direct.target_pids,
+                                    expect_to_pids: direct.to_pids,
                                 },
                                 &live,
                                 lift(user_allowed),
                             )
                             .err()
                         })
-                    } else {
-                        pointer_step_ok(
-                            display,
-                            area,
-                            direct.area,
-                            pt,
-                            None,
-                            None,
-                            user_allowed,
-                            ok,
-                        )
+                    }
+                    real_input::DragPhase::Step => {
+                        direct_containment_ok(display, area, user_allowed, ok, || {
+                            let live = observe_direct(display, area, Some(pt), None, None, false);
+                            let pid_allowed = live.hit_pids.is_some()
+                                && (live.hit_pids == direct.target_pids
+                                    || live.hit_pids == direct.to_pids);
+                            let step_lift = Lift {
+                                unrestricted: crate::autonomy::unrestricted(),
+                                user_allowed: user_allowed && pid_allowed,
+                            };
+                            verify_execution(
+                                direct.area,
+                                TargetExpectation::Pointer {
+                                    point: pt,
+                                    expect_pids: if pid_allowed { live.hit_pids } else { None },
+                                },
+                                &live,
+                                step_lift,
+                            )
+                            .err()
+                        })
+                    }
+                    real_input::DragPhase::Release => {
+                        direct_containment_ok(display, area, user_allowed, ok, || {
+                            let live = observe_direct(display, area, Some(pt), None, None, false);
+                            // At the destination release point, require the
+                            // exact approved destination host + hosted pair
+                            // (`direct.to_pids`), never accepting a swapped
+                            // host sharing the same hosted PID or `target_pids`.
+                            let pid_allowed =
+                                direct.to_pids.is_some() && live.hit_pids == direct.to_pids;
+                            let step_lift = Lift {
+                                unrestricted: crate::autonomy::unrestricted(),
+                                user_allowed: user_allowed && pid_allowed,
+                            };
+                            verify_execution(
+                                direct.area,
+                                TargetExpectation::Pointer {
+                                    point: pt,
+                                    expect_pids: direct.to_pids,
+                                },
+                                &live,
+                                step_lift,
+                            )
+                            .err()
+                        })
                     }
                 },
+                || {
+                    let Some(src_pid) = source_pid else {
+                        return false;
+                    };
+                    if crate::autonomy::unrestricted() {
+                        return true;
+                    }
+                    let approved_src =
+                        user_allowed && source_pids.is_some_and(|p| p.host == src_pid);
+                    let src_protected = source_pids.map_or_else(
+                        || crate::autonomy::is_protected_pid_raw(src_pid),
+                        |p| p.involves(crate::autonomy::is_protected_pid_raw),
+                    );
+                    approved_src || !src_protected
+                },
+                |current_at| {
+                    let live_area = cg::display_bounds(display);
+                    let search_area = if live_area.width > 0.0 && live_area.height > 0.0 {
+                        live_area
+                    } else {
+                        area
+                    };
+                    if search_area.contains(from) && is_safe_abort_point(from) {
+                        return Some(from);
+                    }
+                    if current_at != to
+                        && search_area.contains(current_at)
+                        && is_safe_abort_point(current_at)
+                    {
+                        return Some(current_at);
+                    }
+                    // Two-pass scan: first look for an empty desktop point (fast
+                    // CG-only check), then fall back to the first verified
+                    // non-destination unprotected point immediately without
+                    // caching a stale candidate across subsequent hit tests.
+                    let scan_rect = |rect: Rect| -> Option<(f64, f64)> {
+                        if rect.width <= 0.0 || rect.height <= 0.0 {
+                            return None;
+                        }
+                        if !initial_to_desktop && cg::user_display_hit_at(to).is_some() {
+                            for row in 0..5 {
+                                for col in 0..5 {
+                                    let fx = (col as f64 + 0.5) / 5.0;
+                                    let fy = (row as f64 + 0.5) / 5.0;
+                                    let p = (rect.x + rect.width * fx, rect.y + rect.height * fy);
+                                    if p != to
+                                        && cg::user_display_hit_at(p).is_none()
+                                        && is_safe_abort_point(p)
+                                    {
+                                        return Some(p);
+                                    }
+                                }
+                            }
+                        }
+                        for row in 0..5 {
+                            for col in 0..5 {
+                                let fx = (col as f64 + 0.5) / 5.0;
+                                let fy = (row as f64 + 0.5) / 5.0;
+                                let p = (rect.x + rect.width * fx, rect.y + rect.height * fy);
+                                if p != to && is_safe_abort_point(p) {
+                                    return Some(p);
+                                }
+                            }
+                        }
+                        None
+                    };
+                    if let Some(p) = scan_rect(search_area) {
+                        return Some(p);
+                    }
+                    for other in cg::active_displays().into_iter().filter(|&d| d != display) {
+                        if let Some(p) = scan_rect(cg::display_bounds(other)) {
+                            return Some(p);
+                        }
+                    }
+                    None
+                },
+                is_safe_abort_point,
             )
         }
         DirectAction::Scroll { at, delta, flags } => {
@@ -435,7 +616,7 @@ fn execute_direct(
                 direct.area,
                 TargetExpectation::Pointer {
                     point: at,
-                    expect_pid: direct.target_pid,
+                    expect_pids: direct.target_pids,
                 },
                 &live,
                 lift(user_allowed),
@@ -448,7 +629,7 @@ fn execute_direct(
                     area,
                     direct.area,
                     at,
-                    direct.target_pid,
+                    direct.target_pids,
                     None,
                     user_allowed,
                     ok,
@@ -456,50 +637,53 @@ fn execute_direct(
             })
         }
         DirectAction::Type { text } => {
+            let target_pid = direct.target_pids.map(|p| p.host);
             let live = observe_direct(display, area, None, None, None, true);
             if let Err(why) = verify_execution(
                 direct.area,
                 TargetExpectation::Keyboard {
-                    expect_pid: direct.target_pid,
+                    expect_pid: target_pid,
                 },
                 &live,
                 lift(user_allowed),
             ) {
                 return Outcome::Refused(why);
             }
-            let verified_front = direct.target_pid.or(live.front_pid);
+            let verified_front = target_pid.or(live.front_pid);
             real_input::direct_type(&text, || keyboard_step_ok(verified_front))
         }
         DirectAction::Key { chords, .. } => {
+            let target_pid = direct.target_pids.map(|p| p.host);
             let live = observe_direct(display, area, None, None, None, true);
             if let Err(why) = verify_execution(
                 direct.area,
                 TargetExpectation::Keyboard {
-                    expect_pid: direct.target_pid,
+                    expect_pid: target_pid,
                 },
                 &live,
                 lift(user_allowed),
             ) {
                 return Outcome::Refused(why);
             }
-            let verified_front = direct.target_pid.or(live.front_pid);
+            let verified_front = target_pid.or(live.front_pid);
             real_input::direct_key(&chords, || keyboard_step_ok(verified_front))
         }
         DirectAction::HoldKey {
             chord, duration_ms, ..
         } => {
+            let target_pid = direct.target_pids.map(|p| p.host);
             let live = observe_direct(display, area, None, None, None, true);
             if let Err(why) = verify_execution(
                 direct.area,
                 TargetExpectation::Keyboard {
-                    expect_pid: direct.target_pid,
+                    expect_pid: target_pid,
                 },
                 &live,
                 lift(user_allowed),
             ) {
                 return Outcome::Refused(why);
             }
-            let verified_front = direct.target_pid.or(live.front_pid);
+            let verified_front = target_pid.or(live.front_pid);
             real_input::direct_hold_key(chord, duration_ms, || keyboard_step_ok(verified_front))
         }
         DirectAction::Element {
@@ -719,7 +903,7 @@ fn execute_direct_element(
                 expected_area,
                 TargetExpectation::Pointer {
                     point: at,
-                    expect_pid: Some(window.pid),
+                    expect_pids: Some(EndpointPids::host_only(window.pid)),
                 },
                 &live,
                 lift(user_allowed),
@@ -738,7 +922,7 @@ fn execute_direct_element(
                     area,
                     expected_area,
                     at,
-                    Some(window.pid),
+                    Some(EndpointPids::host_only(window.pid)),
                     Some(window.window_id),
                     user_allowed,
                     ok,
@@ -749,7 +933,13 @@ fn execute_direct_element(
     }
 }
 
-fn execute_click(display: DisplayId, area: Rect, click: Click, ok: &AtomicBool) -> Outcome {
+fn execute_click(
+    display: DisplayId,
+    area: Rect,
+    click: Click,
+    ok: &AtomicBool,
+    user_allowed: bool,
+) -> Outcome {
     // A click aimed at a pop-up goes only onto it: the pop-up may have
     // closed while the request waited, and the window that hosts it is
     // still there (#348).
@@ -834,12 +1024,50 @@ fn execute_click(display: DisplayId, area: Rect, click: Click, ok: &AtomicBool) 
                     && cg::window_bounds(mt.window_id) != Some(mf)
                 {
                     Some("the menu closed or moved")
-                } else if !input::real_click_still_under(at, click.target, menu_target) {
-                    Some("the window was covered or left the screen")
                 } else if !input::aimed_press_reaches(click.aim, at) {
                     Some(AIM_GONE)
                 } else {
-                    None
+                    match input::real_click_hit_pid(at, click.target, menu_target) {
+                        None => Some("the window was covered or left the screen"),
+                        Some(live_pid) => {
+                            let expected_pid = menu_target.map_or(click.ax_pid, |mt| {
+                                if click.ax_pid > 0 {
+                                    click.ax_pid
+                                } else {
+                                    mt.pid
+                                }
+                            });
+                            let approved_click_pid = |pid: i32| {
+                                user_allowed
+                                    && (pid == click.target.pid
+                                        || (click.ax_pid > 0 && pid == click.ax_pid)
+                                        || menu_target.is_some_and(|mt| pid == mt.pid))
+                            };
+                            let unapproved_protected = |pid: i32| {
+                                pid > 0
+                                    && !approved_click_pid(pid)
+                                    && crate::autonomy::protected_pid(pid)
+                            };
+                            if expected_pid > 0
+                                && live_pid != expected_pid
+                                && live_pid != click.target.pid
+                            {
+                                Some("the hosted view under the click changed")
+                            } else if unapproved_protected(live_pid)
+                                || (live_pid != click.target.pid
+                                    && unapproved_protected(click.target.pid))
+                                || menu_target.is_some_and(|mt| {
+                                    mt.pid != live_pid
+                                        && mt.pid != click.target.pid
+                                        && unapproved_protected(mt.pid)
+                                })
+                            {
+                                Some("a protected app is under the click")
+                            } else {
+                                None
+                            }
+                        }
+                    }
                 }
             })
         },
@@ -847,7 +1075,13 @@ fn execute_click(display: DisplayId, area: Rect, click: Click, ok: &AtomicBool) 
     )
 }
 
-fn execute_menu_item(display: DisplayId, area: Rect, item: MenuItem, ok: &AtomicBool) -> Outcome {
+fn execute_menu_item(
+    display: DisplayId,
+    area: Rect,
+    item: MenuItem,
+    ok: &AtomicBool,
+    user_allowed: bool,
+) -> Outcome {
     if area != item.area
         || !windows::on_display(display)
             .iter()
@@ -857,12 +1091,24 @@ fn execute_menu_item(display: DisplayId, area: Rect, item: MenuItem, ok: &Atomic
     }
     real_input::pick_menu_item(item.target, area, &item.path, |at| {
         containment_ok(display, area, ok, || {
-            (!area.contains(at)).then_some("the display geometry changed")
+            if !area.contains(at) {
+                Some("the display geometry changed")
+            } else if !user_allowed && crate::autonomy::protected_pid(item.target.pid) {
+                Some("the app is protected and requires per-request approval")
+            } else {
+                None
+            }
         })
     })
 }
 
-fn execute_drag(display: DisplayId, area: Rect, plan: Drag, ok: &AtomicBool) -> Outcome {
+fn execute_drag(
+    display: DisplayId,
+    area: Rect,
+    plan: Drag,
+    ok: &AtomicBool,
+    user_allowed: bool,
+) -> Outcome {
     // As for a click: a drag aimed at a pop-up presses only that pop-up.
     if !input::aimed_press_reaches(plan.aim, plan.from) {
         return Outcome::Refused(AIM_GONE);
@@ -905,7 +1151,19 @@ fn execute_drag(display: DisplayId, area: Rect, plan: Drag, ok: &AtomicBool) -> 
         drop: plan.drop,
     };
     let windows: Vec<WindowTarget> = on_display.iter().map(|w| w.target).collect();
-    let sight = input::DragSight::default();
+    let sight = input::DragSight;
+    // Explicit user Allow only authorizes the exact PIDs in the approved plan
+    // (`target`, `drop`, `from_pid`, `to_pid`): a replacement Protected App
+    // appearing under the same host geometry still refuses live.
+    let approved_drag_pid = move |pid: i32| {
+        user_allowed
+            && (pid == plan.target.pid
+                || pid == plan.drop.pid
+                || (plan.from_pid > 0 && pid == plan.from_pid)
+                || (plan.to_pid > 0 && pid == plan.to_pid))
+    };
+    let unapproved_protected =
+        move |pid: i32| pid > 0 && !approved_drag_pid(pid) && crate::autonomy::protected_pid(pid);
     real_input::drag(
         plan.target,
         plan.drop,
@@ -928,15 +1186,110 @@ fn execute_drag(display: DisplayId, area: Rect, plan: Drag, ok: &AtomicBool) -> 
                     Some("the drop window's geometry changed")
                 } else {
                     let under = |p| scene.under(p);
-                    real_drag::refusal(&path, at, under(at), &windows).or_else(|| {
-                        // At the press, the end must lie uncovered too: the
-                        // source coming forward may cover it.
-                        (at == plan.from && plan.to != plan.from)
-                            .then(|| real_drag::refusal(&path, plan.to, under(plan.to), &windows))
-                            .flatten()
-                    })
+                    let protected_under = |p| {
+                        scene.raw_hit_pids(p).is_some_and(|(tp, hp)| {
+                            unapproved_protected(tp) || (hp != tp && unapproved_protected(hp))
+                        })
+                    };
+                    if unapproved_protected(plan.target.pid)
+                        || (plan.drop.pid != plan.target.pid && unapproved_protected(plan.drop.pid))
+                        || (plan.from_pid > 0
+                            && plan.from_pid != plan.target.pid
+                            && unapproved_protected(plan.from_pid))
+                        || (plan.to_pid > 0
+                            && plan.to_pid != plan.drop.pid
+                            && unapproved_protected(plan.to_pid))
+                    {
+                        Some("a drag target app is protected and requires per-request approval")
+                    } else if protected_under(at)
+                        || (at == plan.from && plan.to != plan.from && protected_under(plan.to))
+                    {
+                        Some("a protected app lies under the drag path")
+                    } else {
+                        real_drag::refusal(&path, at, under(at), &windows).or_else(|| {
+                            // At the press, the end must lie uncovered too: the
+                            // source coming forward may cover it.
+                            (at == plan.from && plan.to != plan.from)
+                                .then(|| {
+                                    real_drag::refusal(&path, plan.to, under(plan.to), &windows)
+                                })
+                                .flatten()
+                        })
+                    }
                 }
             })
+        },
+        || {
+            !unapproved_protected(plan.target.pid)
+                && (plan.from_pid <= 0 || !unapproved_protected(plan.from_pid))
+        },
+        |current_at| {
+            // Find an unprotected point on the live display bounds (or another
+            // active display if this one is 100% covered by Protected Apps) to
+            // release the mouse button on abort (NOT gated on `ok()`, so loan
+            // cancellation never forces a release over a protected destination).
+            let live_area = cg::display_bounds(display);
+            let search_area = if live_area.width > 0.0 && live_area.height > 0.0 {
+                live_area
+            } else {
+                area
+            };
+            let scene = sight.look(plan.target, plan.drop, search_area);
+            let protected_in = |sc: &input::DragScene, p: (f64, f64)| {
+                sc.raw_hit_pids(p).is_some_and(|(tp, hp)| {
+                    unapproved_protected(tp) || (hp != tp && unapproved_protected(hp))
+                })
+            };
+            let safe_non_drop = |sc: &input::DragScene, rect: Rect, p: (f64, f64)| {
+                rect.contains(p) && !protected_in(sc, p) && sc.under(p) != Some(plan.drop)
+            };
+            if search_area.contains(plan.from)
+                && !protected_in(&scene, plan.from)
+                && scene.under(plan.from) == Some(plan.target)
+            {
+                return Some(plan.from);
+            }
+            if current_at != plan.to && safe_non_drop(&scene, search_area, current_at) {
+                return Some(current_at);
+            }
+            let scan_scene = |sc: &input::DragScene, rect: Rect| -> Option<(f64, f64)> {
+                if rect.width <= 0.0 || rect.height <= 0.0 {
+                    return None;
+                }
+                let mut fallback = None;
+                for row in 0..5 {
+                    for col in 0..5 {
+                        let fx = (col as f64 + 0.5) / 5.0;
+                        let fy = (row as f64 + 0.5) / 5.0;
+                        let p = (rect.x + rect.width * fx, rect.y + rect.height * fy);
+                        if !safe_non_drop(sc, rect, p) {
+                            continue;
+                        }
+                        if sc.raw_hit_pids(p).is_none() {
+                            return Some(p);
+                        }
+                        fallback.get_or_insert(p);
+                    }
+                }
+                fallback
+            };
+            if let Some(p) = scan_scene(&scene, search_area) {
+                return Some(p);
+            }
+            if search_area.contains(plan.from) && !protected_in(&scene, plan.from) {
+                return Some(plan.from);
+            }
+            for other in cg::active_displays().into_iter().filter(|&d| d != display) {
+                let other_area = cg::display_bounds(other);
+                if other_area.width <= 0.0 || other_area.height <= 0.0 {
+                    continue;
+                }
+                let other_scene = sight.look(plan.target, plan.drop, other_area);
+                if let Some(p) = scan_scene(&other_scene, other_area) {
+                    return Some(p);
+                }
+            }
+            None
         },
     )
 }

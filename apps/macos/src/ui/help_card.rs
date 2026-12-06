@@ -15,7 +15,7 @@
 use super::pointer;
 pub use super::queue_card::{
     Phase, clock, preview_running, preview_steps, queue_height, queue_title, queue_view,
-    request_text, tabular,
+    request_text, running_view, tabular,
 };
 use super::reply_field::{ReplyEvent, ReplyField};
 use super::shell::{Shell, tell};

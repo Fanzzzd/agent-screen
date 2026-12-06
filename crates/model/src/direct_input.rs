@@ -168,18 +168,48 @@ pub fn map_cursor_to_display(cursor: (f64, f64), area: Rect, scale: f64) -> Opti
     Some(((cursor.0 - area.x) * scale, (cursor.1 - area.y) * scale))
 }
 
+/// Both process IDs that can receive or host pointer input at one point on a
+/// User Display: the on-screen window's owning `host` process, and any
+/// separate `hosted` remote view / `.appex` process (normalized to `None` when
+/// equal to `host`). Keeping both distinct ensures an approved hosted service
+/// PID can never authorize a different host process (or vice versa).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EndpointPids {
+    pub host: i32,
+    pub hosted: Option<i32>,
+}
+
+impl EndpointPids {
+    pub const fn new(host: i32, hosted: Option<i32>) -> Self {
+        let hosted = match hosted {
+            Some(p) if p > 0 && p != host => Some(p),
+            _ => None,
+        };
+        Self { host, hosted }
+    }
+
+    pub const fn host_only(host: i32) -> Self {
+        Self { host, hosted: None }
+    }
+
+    pub fn involves(self, mut f: impl FnMut(i32) -> bool) -> bool {
+        f(self.host) || self.hosted.is_some_and(f)
+    }
+}
+
 /// Target invariants captured when a direct User Display action is submitted
 /// and re-verified right before the Input Loan fires.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TargetExpectation {
     Pointer {
         point: (f64, f64),
-        expect_pid: Option<i32>,
+        expect_pids: Option<EndpointPids>,
     },
     Drag {
         from: (f64, f64),
         to: (f64, f64),
-        expect_pid: Option<i32>,
+        expect_pids: Option<EndpointPids>,
+        expect_to_pids: Option<EndpointPids>,
     },
     Keyboard {
         expect_pid: Option<i32>,
@@ -196,16 +226,19 @@ pub enum TargetExpectation {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LiveObservation {
     pub area: Rect,
-    /// PID currently under the pointer / drag-from / element target.
-    pub hit_pid: Option<i32>,
-    /// Whether `hit_pid` belongs to a Protected App.
+    /// Host + optional hosted process IDs currently under the pointer /
+    /// drag-from / element target.
+    pub hit_pids: Option<EndpointPids>,
+    /// Whether either process in `hit_pids` belongs to a Protected App.
     pub hit_protected: bool,
     /// Whether the target point hits an interactive window owned by Agent Screen.
     pub hit_self_ui: bool,
     /// Whether the target point hit a surface whose receiving app could not be
     /// verified (e.g., Window Server's menu bar strip or an unowned surface).
     pub hit_unverified: bool,
-    /// For a drag, whether `to` hits a Protected App.
+    /// For a drag, the host + optional hosted process IDs currently under `to`.
+    pub to_hit_pids: Option<EndpointPids>,
+    /// For a drag, whether either process under `to` belongs to a Protected App.
     pub to_hit_protected: bool,
     /// For a drag, whether `to` hits an interactive window owned by Agent Screen.
     pub to_hit_self_ui: bool,
@@ -258,14 +291,16 @@ pub fn verify_execution(
         return Err("Secure Input is active");
     }
     match expect {
-        TargetExpectation::Pointer { point, expect_pid } => {
+        TargetExpectation::Pointer { point, expect_pids } => {
             if !live.area.contains(point) {
                 return Err("the point is outside its authorized display");
             }
             if live.hit_self_ui {
                 return Err("cannot send direct input to Agent Screen's own window");
             }
-            if live.hit_protected && !targets {
+            let hit_ok = unrestricted
+                || (lift.user_allowed && expect_pids.is_some() && live.hit_pids == expect_pids);
+            if live.hit_protected && !hit_ok {
                 return Err("the window under the point belongs to a Protected App");
             }
             if live.hit_unverified && !unrestricted {
@@ -273,8 +308,8 @@ pub fn verify_execution(
                     "cannot verify which app owns the target under the point while No restrictions is off",
                 );
             }
-            if let Some(pid) = expect_pid
-                && live.hit_pid != Some(pid)
+            if let Some(pids) = expect_pids
+                && live.hit_pids != Some(pids)
             {
                 return Err("the window under the point changed while waiting");
             }
@@ -283,7 +318,8 @@ pub fn verify_execution(
         TargetExpectation::Drag {
             from,
             to,
-            expect_pid,
+            expect_pids,
+            expect_to_pids,
         } => {
             if !live.area.contains(from) || !live.area.contains(to) {
                 return Err("the drag is outside its authorized display");
@@ -291,7 +327,13 @@ pub fn verify_execution(
             if live.hit_self_ui || live.to_hit_self_ui {
                 return Err("cannot send direct input to Agent Screen's own window");
             }
-            if (live.hit_protected || live.to_hit_protected) && !targets {
+            let from_ok = unrestricted
+                || (lift.user_allowed && expect_pids.is_some() && live.hit_pids == expect_pids);
+            let to_ok = unrestricted
+                || (lift.user_allowed
+                    && expect_to_pids.is_some()
+                    && live.to_hit_pids == expect_to_pids);
+            if (live.hit_protected && !from_ok) || (live.to_hit_protected && !to_ok) {
                 return Err("the window under the drag belongs to a Protected App");
             }
             if (live.hit_unverified || live.to_hit_unverified) && !unrestricted {
@@ -299,10 +341,15 @@ pub fn verify_execution(
                     "cannot verify which app owns the target under the drag while No restrictions is off",
                 );
             }
-            if let Some(pid) = expect_pid
-                && live.hit_pid != Some(pid)
+            if let Some(pids) = expect_pids
+                && live.hit_pids != Some(pids)
             {
                 return Err("the window under the drag changed while waiting");
+            }
+            if let Some(pids) = expect_to_pids
+                && live.to_hit_pids != Some(pids)
+            {
+                return Err("the window under the drag destination changed while waiting");
             }
             Ok(())
         }
@@ -334,7 +381,7 @@ pub fn verify_execution(
             if live.hit_protected && !targets {
                 return Err("the target window belongs to a Protected App");
             }
-            if live.hit_pid != Some(expect_pid) {
+            if live.hit_pids != Some(EndpointPids::host_only(expect_pid)) {
                 return Err("the target window is no longer on this User Display");
             }
             Ok(())
@@ -415,12 +462,14 @@ mod tests {
 
     #[test]
     fn verify_execution_catches_pid_swap_protected_drift_self_ui_and_system_guards() {
+        let p42 = Some(EndpointPids::host_only(42));
         let base = LiveObservation {
             area: area(),
-            hit_pid: Some(42),
+            hit_pids: p42,
             hit_protected: false,
             hit_self_ui: false,
             hit_unverified: false,
+            to_hit_pids: p42,
             to_hit_protected: false,
             to_hit_self_ui: false,
             to_hit_unverified: false,
@@ -439,7 +488,7 @@ mod tests {
                 area(),
                 TargetExpectation::Pointer {
                     point: (100.0, 200.0),
-                    expect_pid: Some(42),
+                    expect_pids: p42,
                 },
                 &base,
                 Lift::setting(false),
@@ -447,7 +496,7 @@ mod tests {
             .is_ok()
         );
         let swapped = LiveObservation {
-            hit_pid: Some(99),
+            hit_pids: Some(EndpointPids::host_only(99)),
             ..base
         };
         assert!(
@@ -455,7 +504,7 @@ mod tests {
                 area(),
                 TargetExpectation::Pointer {
                     point: (100.0, 200.0),
-                    expect_pid: Some(42),
+                    expect_pids: p42,
                 },
                 &swapped,
                 Lift::setting(false),
@@ -473,7 +522,7 @@ mod tests {
                 area(),
                 TargetExpectation::Pointer {
                     point: (100.0, 200.0),
-                    expect_pid: Some(42),
+                    expect_pids: p42,
                 },
                 &prot,
                 Lift::setting(false),
@@ -485,7 +534,7 @@ mod tests {
                 area(),
                 TargetExpectation::Pointer {
                     point: (100.0, 200.0),
-                    expect_pid: Some(42),
+                    expect_pids: p42,
                 },
                 &prot,
                 Lift::setting(true),
@@ -504,7 +553,7 @@ mod tests {
                     area(),
                     TargetExpectation::Pointer {
                         point: (100.0, 200.0),
-                        expect_pid: Some(42),
+                        expect_pids: p42,
                     },
                     &self_hit,
                     Lift::setting(unrestricted),
@@ -521,7 +570,8 @@ mod tests {
                     TargetExpectation::Drag {
                         from: (10.0, 10.0),
                         to: (200.0, 200.0),
-                        expect_pid: Some(42),
+                        expect_pids: p42,
+                        expect_to_pids: p42,
                     },
                     &drag_to_self,
                     Lift::setting(unrestricted),
@@ -572,7 +622,8 @@ mod tests {
                 TargetExpectation::Drag {
                     from: (10.0, 10.0),
                     to: (200.0, 200.0),
-                    expect_pid: Some(42),
+                    expect_pids: p42,
+                    expect_to_pids: p42,
                 },
                 &drag_to_prot,
                 Lift::setting(false),
@@ -585,7 +636,8 @@ mod tests {
                 TargetExpectation::Drag {
                     from: (10.0, 10.0),
                     to: (200.0, 200.0),
-                    expect_pid: Some(42),
+                    expect_pids: p42,
+                    expect_to_pids: p42,
                 },
                 &drag_to_prot,
                 Lift::setting(true),
@@ -654,7 +706,7 @@ mod tests {
         // Unverified targets (such as Window Server menu bar chrome) block
         // when !unrestricted and pass when unrestricted.
         let unverified = LiveObservation {
-            hit_pid: None,
+            hit_pids: None,
             hit_unverified: true,
             ..base
         };
@@ -663,7 +715,7 @@ mod tests {
                 area(),
                 TargetExpectation::Pointer {
                     point: (100.0, 10.0),
-                    expect_pid: None,
+                    expect_pids: None,
                 },
                 &unverified,
                 Lift::setting(false),
@@ -675,7 +727,7 @@ mod tests {
                 area(),
                 TargetExpectation::Pointer {
                     point: (100.0, 10.0),
-                    expect_pid: None,
+                    expect_pids: None,
                 },
                 &unverified,
                 Lift::setting(true),
@@ -718,12 +770,14 @@ mod tests {
 
     #[test]
     fn the_users_allow_lifts_protected_apps_and_prompts_only() {
+        let p42 = Some(EndpointPids::host_only(42));
         let base = LiveObservation {
             area: area(),
-            hit_pid: Some(42),
+            hit_pids: p42,
             hit_protected: false,
             hit_self_ui: false,
             hit_unverified: false,
+            to_hit_pids: p42,
             to_hit_protected: false,
             to_hit_self_ui: false,
             to_hit_unverified: false,
@@ -741,7 +795,7 @@ mod tests {
         };
         let click = TargetExpectation::Pointer {
             point: (100.0, 200.0),
-            expect_pid: Some(42),
+            expect_pids: p42,
         };
         let keys = TargetExpectation::Keyboard {
             expect_pid: Some(42),
@@ -767,7 +821,8 @@ mod tests {
         let drag = TargetExpectation::Drag {
             from: (10.0, 10.0),
             to: (200.0, 200.0),
-            expect_pid: Some(42),
+            expect_pids: p42,
+            expect_to_pids: p42,
         };
         let drag_to_protected = LiveObservation {
             to_hit_protected: true,
@@ -775,12 +830,57 @@ mod tests {
         };
         assert!(verify_execution(area(), drag, &drag_to_protected, Lift::setting(false)).is_err());
         assert!(verify_execution(area(), drag, &drag_to_protected, allowed).is_ok());
+        // A replacement Protected App appearing at the drag destination MUST
+        // be refused even when the user clicked Allow for the original drag.
+        let drag_replacement_protected = LiveObservation {
+            to_hit_pids: Some(EndpointPids::host_only(99)),
+            to_hit_protected: true,
+            ..base
+        };
+        assert!(verify_execution(area(), drag, &drag_replacement_protected, allowed).is_err());
+        // Keeping the same hosted protected PID while swapping the host window
+        // to a different process MUST also be refused even with explicit Allow.
+        let hosted_orig = Some(EndpointPids::new(42, Some(700)));
+        let hosted_new_host = Some(EndpointPids::new(99, Some(700)));
+        let hosted_drag = TargetExpectation::Drag {
+            from: (10.0, 10.0),
+            to: (200.0, 200.0),
+            expect_pids: p42,
+            expect_to_pids: hosted_orig,
+        };
+        let same_hosted_swapped_host = LiveObservation {
+            to_hit_pids: hosted_new_host,
+            to_hit_protected: true,
+            ..base
+        };
+        assert!(verify_execution(area(), hosted_drag, &same_hosted_swapped_host, allowed).is_err());
+        let same_hosted_same_host = LiveObservation {
+            to_hit_pids: hosted_orig,
+            to_hit_protected: true,
+            ..base
+        };
+        assert!(verify_execution(area(), hosted_drag, &same_hosted_same_host, allowed).is_ok());
+        let drag_unknown_dest = TargetExpectation::Drag {
+            from: (10.0, 10.0),
+            to: (200.0, 200.0),
+            expect_pids: p42,
+            expect_to_pids: None,
+        };
+        assert!(
+            verify_execution(
+                area(),
+                drag_unknown_dest,
+                &drag_replacement_protected,
+                allowed
+            )
+            .is_err()
+        );
         // The Allow still checks the target, and lifts neither the lock,
         // Agent Screen's own windows, Secure Input, a password field nor
         // an unverified target.
         let swapped = LiveObservation {
             system_prompt: true,
-            hit_pid: Some(7),
+            hit_pids: Some(EndpointPids::host_only(7)),
             ..base
         };
         assert!(verify_execution(area(), click, &swapped, allowed).is_err());
