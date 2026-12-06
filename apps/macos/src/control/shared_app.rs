@@ -353,24 +353,6 @@ struct FocusGuard {
     known_ambiguous_new: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
 }
 
-/// Whether `w` may be treated as a candidate user window when capturing or
-/// refreshing a `FocusGuard`. Excludes the agent's window, its host window,
-/// and any window previously marked stolen or ambiguous in this action so a
-/// refresh before a trailing write (e.g. `AXSelectedTextRange`) never adopts
-/// an ambiguous window.
-fn capture_candidate_allowed(
-    w: u32,
-    agent_target: u32,
-    agent_host: Option<u32>,
-    prev_stolen: &[u32],
-    prev_ambiguous_new: &[u32],
-) -> bool {
-    w != agent_target
-        && agent_host != Some(w)
-        && !prev_stolen.contains(&w)
-        && !prev_ambiguous_new.contains(&w)
-}
-
 /// Resolve the pre-write user window and ambiguity flag from a live focus read
 /// (and optional retry when user input landed during the first walk).
 ///
@@ -381,7 +363,6 @@ fn resolve_capture_live(
     first: (Option<u32>, bool),
     retry: Option<(Option<u32>, bool)>,
     fallback: u32,
-    prev_ambiguous: bool,
 ) -> (u32, bool) {
     if first.1 {
         match retry {
@@ -392,55 +373,26 @@ fn resolve_capture_live(
     } else {
         match first.0 {
             Some(w) => (w, false),
-            None => (fallback, true || prev_ambiguous),
+            None => (fallback, true),
         }
     }
 }
 
 impl FocusGuard {
-    fn capture(b: Beside) -> Self {
-        Self::capture_from(b, b.focused, false, Vec::new(), Vec::new())
-    }
-
-    /// Refresh an existing guard before a subsequent write in the same action
-    /// (such as the trailing `AXSelectedTextRange` caret write after
-    /// `AXValue`), preserving any user window switch already confirmed by the
-    /// prior check instead of falling back to the initial `b.focused`.
+    /// Ensure a guard has been captured for this action before its first AX
+    /// write. Subsequent writes in the same action (such as the trailing
+    /// `AXSelectedTextRange` caret write after `AXValue` in Insert/Backspace)
+    /// KEEP the existing guard intact so the action's `activity_since`
+    /// baseline, `user_windows_before` snapshot, `last_read_started`,
+    /// `current_user_window`, and theft/ambiguity history are never discarded
+    /// or polluted by a delayed window that appeared between writes.
     fn refresh(slot: &mut Option<Self>, b: Beside) {
-        let (fallback, prev_ambiguous, prev_stolen, prev_ambiguous_new) = slot
-            .as_ref()
-            .map(|g| {
-                (
-                    g.current_user_window
-                        .load(std::sync::atomic::Ordering::Relaxed),
-                    g.capture_ambiguous,
-                    g.known_stolen_new
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone(),
-                    g.known_ambiguous_new
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone(),
-                )
-            })
-            .unwrap_or((b.focused, false, Vec::new(), Vec::new()));
-        *slot = Some(Self::capture_from(
-            b,
-            fallback,
-            prev_ambiguous,
-            prev_stolen,
-            prev_ambiguous_new,
-        ));
+        if slot.is_none() {
+            *slot = Some(Self::capture(b));
+        }
     }
 
-    fn capture_from(
-        b: Beside,
-        fallback: u32,
-        prev_ambiguous: bool,
-        prev_stolen: Vec<u32>,
-        prev_ambiguous_new: Vec<u32>,
-    ) -> Self {
+    fn capture(b: Beside) -> Self {
         let agent_host = ax::host_window_id(b.target);
         // Record `captured_at` BEFORE reading `windows_of` and live focus so
         // any Cmd+N opened during capture is either adopted as `live_user` or
@@ -453,13 +405,9 @@ impl FocusGuard {
         let mut user_windows_before: Vec<u32> = crate::mac::cg::windows_of(b.target.pid)
             .into_iter()
             .filter(|w| {
-                capture_candidate_allowed(
-                    w.target.window_id,
-                    b.target.window_id,
-                    agent_host,
-                    &prev_stolen,
-                    &prev_ambiguous_new,
-                ) && !crate::mac::input::on_agent_display_at(w.bounds)
+                w.target.window_id != b.target.window_id
+                    && agent_host != Some(w.target.window_id)
+                    && !crate::mac::input::on_agent_display_at(w.bounds)
             })
             .map(|w| w.target.window_id)
             .collect();
@@ -468,16 +416,12 @@ impl FocusGuard {
         // if user input landed during the AX parent walk so a switch A -> B
         // during capture is adopted rather than keeping stale A.
         let is_user_window = |w: u32| {
-            capture_candidate_allowed(
-                w,
-                b.target.window_id,
-                agent_host,
-                &prev_stolen,
-                &prev_ambiguous_new,
-            ) && (user_windows_before.contains(&w)
-                || (!crate::mac::input::on_agent_display(w)
-                    && crate::mac::cg::window_bounds(w)
-                        .is_some_and(|bounds| !crate::mac::input::on_agent_display_at(bounds))))
+            w != b.target.window_id
+                && agent_host != Some(w)
+                && (user_windows_before.contains(&w)
+                    || (!crate::mac::input::on_agent_display(w)
+                        && crate::mac::cg::window_bounds(w)
+                            .is_some_and(|bounds| !crate::mac::input::on_agent_display_at(bounds))))
         };
         let read_live = || {
             let read_started = Instant::now();
@@ -491,14 +435,10 @@ impl FocusGuard {
         let last_capture_read = retry_full.map_or(first_started, |(_, _, started)| started);
         let retry = retry_full.map(|(w, a, _)| (w, a));
         let (live_user, capture_ambiguous) =
-            resolve_capture_live((first_win, first_acted), retry, fallback, prev_ambiguous);
-        if capture_candidate_allowed(
-            live_user,
-            b.target.window_id,
-            agent_host,
-            &prev_stolen,
-            &prev_ambiguous_new,
-        ) && !user_windows_before.contains(&live_user)
+            resolve_capture_live((first_win, first_acted), retry, b.focused);
+        if live_user != b.target.window_id
+            && agent_host != Some(live_user)
+            && !user_windows_before.contains(&live_user)
         {
             user_windows_before.push(live_user);
         }
@@ -513,8 +453,8 @@ impl FocusGuard {
             activity_since: captured_at,
             last_read_started: std::sync::Arc::new(std::sync::Mutex::new(last_capture_read)),
             capture_ambiguous,
-            known_stolen_new: std::sync::Arc::new(std::sync::Mutex::new(prev_stolen)),
-            known_ambiguous_new: std::sync::Arc::new(std::sync::Mutex::new(prev_ambiguous_new)),
+            known_stolen_new: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            known_ambiguous_new: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
@@ -2931,18 +2871,17 @@ mod tests {
         // Retry fails (`None`) without new input: ambiguity MUST stay true so
         // stale fallback A is never raised.
         assert_eq!(
-            super::resolve_capture_live((Some(10), true), Some((None, false)), 10, false),
+            super::resolve_capture_live((Some(10), true), Some((None, false)), 10),
             (10, true)
         );
-        // Trailing caret capture after AXValue confirmed B (fallback = 20):
-        // failing live read keeps B (never falls back to A) and stays ambiguous.
+        // Unreadable initial live focus read keeps fallback and stays ambiguous.
         assert_eq!(
-            super::resolve_capture_live((None, false), None, 20, false),
+            super::resolve_capture_live((None, false), None, 20),
             (20, true)
         );
         // Clean retry resolving B clears ambiguity and adopts B.
         assert_eq!(
-            super::resolve_capture_live((Some(10), true), Some((Some(20), false)), 10, false),
+            super::resolve_capture_live((Some(10), true), Some((Some(20), false)), 10),
             (20, false)
         );
     }
@@ -3466,15 +3405,51 @@ mod tests {
         assert_eq!(out2, Err(FocusOutcome::Unknown { user_window: 10 }));
         assert!(raised.is_empty());
 
-        // 7. Refresh capture (`capture_candidate_allowed`) excludes windows
-        // previously recorded in `prev_ambiguous_new` or `prev_stolen`, so a
-        // trailing caret-write refresh never adopts an ambiguous window and
-        // `resolve_capture_live` keeps `(fallback, true)` instead.
-        assert!(!super::capture_candidate_allowed(77, 99, None, &[], &[77]));
-        assert!(!super::capture_candidate_allowed(88, 99, None, &[88], &[]));
-        assert!(super::capture_candidate_allowed(20, 99, None, &[88], &[77]));
+        // 7. Refreshing an existing guard (`FocusGuard::refresh`) preserves the
+        // existing `activity_since` baseline, `user_windows_before` snapshot,
+        // `current_user_window`, and theft/ambiguity history across a trailing
+        // caret write instead of recapturing.
+        let original_at = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        let existing = super::FocusGuard {
+            beside: super::Beside {
+                target: super::WindowTarget {
+                    pid: 1,
+                    window_id: 99,
+                },
+                focused: 10,
+            },
+            current_user_window: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(20)),
+            agent_host: None,
+            user_windows_before: vec![10, 20],
+            activity_since: original_at,
+            last_read_started: std::sync::Arc::new(std::sync::Mutex::new(original_at)),
+            capture_ambiguous: false,
+            known_stolen_new: std::sync::Arc::new(std::sync::Mutex::new(vec![88])),
+            known_ambiguous_new: std::sync::Arc::new(std::sync::Mutex::new(vec![77])),
+        };
+        let mut slot = Some(existing);
+        super::FocusGuard::refresh(
+            &mut slot,
+            super::Beside {
+                target: super::WindowTarget {
+                    pid: 1,
+                    window_id: 99,
+                },
+                focused: 10,
+            },
+        );
+        let kept = slot.as_ref().unwrap();
+        assert_eq!(kept.activity_since, original_at);
+        assert_eq!(kept.user_windows_before, vec![10, 20]);
         assert_eq!(
-            super::resolve_capture_live((None, false), None, 10, false),
+            kept.current_user_window
+                .load(std::sync::atomic::Ordering::Relaxed),
+            20
+        );
+        assert_eq!(*kept.known_stolen_new.lock().unwrap(), vec![88]);
+        assert_eq!(*kept.known_ambiguous_new.lock().unwrap(), vec![77]);
+        assert_eq!(
+            super::resolve_capture_live((None, false), None, 10),
             (10, true)
         );
 
