@@ -1487,10 +1487,18 @@ impl Forwarder {
 
     /// The window keys would go to now, if any.
     pub async fn keys_target(&self, within: Rect) -> Option<WindowTarget> {
+        let stopped = self.stopped.clone();
         self.run(move |w| {
+            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            if is_stopped() {
+                return None;
+            }
             // No wake: its click would count as the user's input and stop
             // the borrow, which brings the app to the front itself.
-            w.focus_something_waking(within, false)?;
+            w.focus_something_waking_checked(within, false, &is_stopped)?;
+            if is_stopped() {
+                return None;
+            }
             w.focused
         })
         .await
@@ -2547,6 +2555,18 @@ impl Worker {
     }
 
     fn focus_something_waking(&mut self, within: Rect, wake: bool) -> Option<()> {
+        self.focus_something_waking_checked(within, wake, &|| false)
+    }
+
+    fn focus_something_waking_checked(
+        &mut self,
+        within: Rect,
+        wake: bool,
+        stopped: &dyn Fn() -> bool,
+    ) -> Option<()> {
+        if stopped() {
+            return None;
+        }
         self.refused = None;
         // Keys from here to the end of the job are this display's turn at
         // the app: another session's keys or click can't make its own
@@ -2557,6 +2577,9 @@ impl Worker {
         if let Some(p) = peeked
             && !super::app_turn::take(p.host.pid, What::Keys)
         {
+            return None;
+        }
+        if stopped() {
             return None;
         }
         let Some(target) = self.pick_for_keys(within) else {
@@ -2570,12 +2593,18 @@ impl Worker {
         {
             return None;
         }
+        if stopped() {
+            return None;
+        }
         log::debug!(
             "input: keys go to {:?} (app window {:?})",
             target.target,
             target.host
         );
         self.wake_panel(target);
+        if stopped() {
+            return None;
+        }
         self.focus_waking(target.target, wake);
         // Without the wake, as for `keys_target`, nothing goes out yet.
         if wake && !self.keys_reach(target.target) {

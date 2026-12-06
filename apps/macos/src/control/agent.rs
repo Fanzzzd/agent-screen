@@ -2845,11 +2845,11 @@ async fn key_action(
                             ax::select_all(target, move || stop_check.agent_stopped())
                         })
                         .await;
-                    if forwarder.agent_stopped() {
-                        return Err(partial(pressed, stopped_input(id, "the keys", selected)));
-                    }
                     if selected {
                         continue;
+                    }
+                    if forwarder.agent_stopped() {
+                        return Err(partial(pressed, stopped_input(id, "the keys", false)));
                     }
                 }
             }

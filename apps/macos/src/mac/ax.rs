@@ -2580,6 +2580,9 @@ pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
         return false;
     }
     let is_front = is_app_active(target.pid);
+    if stopped() {
+        return false;
+    }
     // Distinguish genuine absence of a focused element from AX read failure,
     // and resolve window ownership strictly via `AXParent` (no `AXWindow`
     // fallback, which would misattribute a sheet's element to its host).

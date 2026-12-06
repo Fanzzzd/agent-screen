@@ -249,7 +249,7 @@ pub(super) fn inserted(
         }
         match now {
             StringRead::NoValue if !saw_readable => {
-                if write_confirmed {
+                if write_confirmed && !value.trim().is_empty() {
                     return InsertOutcome::Applied;
                 }
                 last_matched_before = false;
@@ -276,7 +276,7 @@ pub(super) fn inserted(
                                 text.matches(needle).count() > b.matches(needle).count()
                             }
                     }
-                    None => write_confirmed && text.contains(needle),
+                    None => write_confirmed && !value.trim().is_empty() && text.contains(needle),
                 };
                 if confirmed_present {
                     return InsertOutcome::Applied;
@@ -1817,6 +1817,34 @@ mod tests {
             )
             .0,
             InsertOutcome::WriteUncertain
+        );
+        // Confirmed whitespace-only insert with unreadable `before` cannot prove
+        // an occurrence increase on `NoValue` or arbitrary matching text.
+        assert_eq!(
+            insert_sim(
+                None,
+                "   ",
+                false,
+                &[None],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::ChangedOther
+        );
+        assert_eq!(
+            insert_sim(
+                None,
+                "   ",
+                false,
+                &[Some("hi   ")],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::ChangedOther
         );
         // Budget exhausted before any read runs (even when `before` is None)
         // must return TimedOut, NEVER Unchanged recommending retyping.
