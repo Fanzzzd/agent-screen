@@ -476,11 +476,18 @@ fn sound_filter(
         .map_err(|e| e.to_string())
 }
 
+/// Maximum time a deferred partial-cleanup watcher waits for a late
+/// ScreenCaptureKit terminal delegate callback before releasing the stream,
+/// output, and `in_flight` guard so Quit/SIGTERM never waits indefinitely or
+/// consumes the full 180 s budget when ScreenCaptureKit omits a callback.
+const DEFERRED_CLEANUP_WAIT: Duration = Duration::from_secs(30);
+
 /// Stop a recording stream, detach its recording output (retrying detachment
 /// after a second stop if the first removal errored), and drain any delegate
-/// completion callback. Returns `true` only when either output removal
-/// succeeded or the delegate confirmed termination, so callers never unlink a
-/// partial file while a timed-out native writer could still recreate it.
+/// completion callback. Returns `true` ONLY when the delegate confirmed
+/// termination (`finished.recv_timeout(drain).is_ok()`), because
+/// ScreenCaptureKit 11 can return `Ok` from `remove_recording_output` after
+/// its grace period while the native writer is still finalizing.
 fn stop_and_detach(
     stream: &SCStream,
     output: &SCRecordingOutput,
@@ -488,21 +495,20 @@ fn stop_and_detach(
     drain: Duration,
 ) -> bool {
     let _ = stream.stop_capture();
-    let detached = if stream.remove_recording_output(output).is_ok() {
-        true
-    } else {
+    if stream.remove_recording_output(output).is_err() {
         let _ = stream.stop_capture();
-        stream.remove_recording_output(output).is_ok()
-    };
-    let completed = finished.recv_timeout(drain).is_ok();
-    detached || completed
+        let _ = stream.remove_recording_output(output);
+    }
+    finished.recv_timeout(drain).is_ok()
 }
 
-/// Tear down an unpromoted stream/output and remove `file` once teardown or
-/// delegate completion is confirmed. If both detachment attempts fail and the
-/// delegate wait times out, defer unlinking to a background watcher waiting on
-/// the delegate so a late native writer cannot recreate an orphan file after
-/// premature removal.
+/// Tear down an unpromoted stream/output and remove `file` once the recording
+/// delegate confirms completion. If the callback has not arrived within
+/// `drain`, hand teardown to a bounded background watcher (`DEFERRED_CLEANUP_WAIT`)
+/// tracked in `in_flight`: on terminal callback it unlinks `file`; if the
+/// callback never arrives within `DEFERRED_CLEANUP_WAIT`, it retries stop/detach,
+/// drops `output` and `stream` (never retaining them or blocking Quit), and
+/// unlinks `file` only if a callback arrived before drop.
 fn cleanup_partial_output(
     stream: SCStream,
     output: SCRecordingOutput,
@@ -515,18 +521,29 @@ fn cleanup_partial_output(
         return;
     }
     log::warn!(
-        "recording teardown did not confirm detach or delegate completion for {}; deferring partial cleanup",
-        file.display()
+        "recording teardown did not confirm delegate completion for {}; deferring partial cleanup for up to {} s",
+        file.display(),
+        DEFERRED_CLEANUP_WAIT.as_secs()
     );
     let in_flight = RECORDINGS.track_in_flight();
     let _ = std::thread::Builder::new()
         .name("recording-deferred-cleanup".into())
         .spawn(move || {
             let _guard = in_flight;
-            let _ = finished.recv();
+            let confirmed = finished.recv_timeout(DEFERRED_CLEANUP_WAIT).is_ok();
             let _ = stream.stop_capture();
             let _ = stream.remove_recording_output(&output);
-            let _ = std::fs::remove_file(&file);
+            drop(output);
+            drop(stream);
+            if confirmed || finished.try_recv().is_ok() {
+                let _ = std::fs::remove_file(&file);
+            } else {
+                log::warn!(
+                    "recording deferred cleanup timed out after {} s without delegate callback for {}; releasing stream",
+                    DEFERRED_CLEANUP_WAIT.as_secs(),
+                    file.display()
+                );
+            }
         });
 }
 
