@@ -1268,60 +1268,143 @@ pub fn route(window: Option<(WindowTarget, Rect)>, at: (f64, f64)) -> Route {
 
 // MARK: Drags
 
-/// A drag held through the pipe, from the press to the release.
-pub struct Drag {
-    page: Page,
-    /// What the page put in an HTML5 drag it started, once it has.
-    data: Option<Value>,
-    at: (f64, f64),
-    modifiers: i64,
+/// The calls a drag makes to a page. `Pipe` is the real one; the tests
+/// swap in a recorder to fail any step.
+pub(crate) trait DragWire {
+    fn mouse(&self, kind: &str, at: (f64, f64), modifiers: i64, buttons: i64)
+    -> Result<(), String>;
+    fn drag_event(
+        &self,
+        kind: &str,
+        at: (f64, f64),
+        modifiers: i64,
+        data: &Value,
+    ) -> Result<(), String>;
+    fn intercept_drags(&self, enabled: bool) -> Result<(), String>;
+    /// The data of an HTML5 drag the page started, taken.
+    fn take_intercepted(&self) -> Option<Value>;
+    fn forget_intercepted(&self);
 }
 
-impl Drag {
-    fn mouse(&self, kind: &str, at: (f64, f64), buttons: i64) -> Result<(), String> {
-        let (x, y) = self.page.viewport.to_page(at);
+/// The app's DevTools pipe to one page.
+pub(crate) struct Pipe(Page);
+
+impl DragWire for Pipe {
+    fn mouse(
+        &self,
+        kind: &str,
+        at: (f64, f64),
+        modifiers: i64,
+        buttons: i64,
+    ) -> Result<(), String> {
+        let (x, y) = self.0.viewport.to_page(at);
         let mut params = json!({
-            "type": kind, "x": x, "y": y, "modifiers": self.modifiers,
+            "type": kind, "x": x, "y": y, "modifiers": modifiers,
             "button": "left", "buttons": buttons, "pointerType": "mouse",
         });
         if kind != "mouseMoved" {
             params["clickCount"] = json!(1);
         }
-        self.page
+        self.0
             .channel
-            .call("Input.dispatchMouseEvent", params, Some(&self.page.session))
+            .call("Input.dispatchMouseEvent", params, Some(&self.0.session))
             .map(|_| ())
     }
 
-    fn drag_event(&self, kind: &str, at: (f64, f64), data: &Value) -> Result<(), String> {
-        let (x, y) = self.page.viewport.to_page(at);
-        self.page
+    fn drag_event(
+        &self,
+        kind: &str,
+        at: (f64, f64),
+        modifiers: i64,
+        data: &Value,
+    ) -> Result<(), String> {
+        let (x, y) = self.0.viewport.to_page(at);
+        self.0
             .channel
             .call(
                 "Input.dispatchDragEvent",
-                json!({ "type": kind, "x": x, "y": y, "data": data, "modifiers": self.modifiers }),
-                Some(&self.page.session),
+                json!({ "type": kind, "x": x, "y": y, "data": data, "modifiers": modifiers }),
+                Some(&self.0.session),
             )
             .map(|_| ())
     }
 
+    fn intercept_drags(&self, enabled: bool) -> Result<(), String> {
+        self.0
+            .channel
+            .call(
+                "Input.setInterceptDrags",
+                json!({ "enabled": enabled }),
+                Some(&self.0.session),
+            )
+            .map(|_| ())
+    }
+
+    fn take_intercepted(&self) -> Option<Value> {
+        self.0.channel.intercepted(&self.0.session)
+    }
+
+    fn forget_intercepted(&self) {
+        self.0.channel.forget_intercepted(&self.0.session);
+    }
+}
+
+/// A drag held through the pipe, from the press to the release.
+///
+/// However it ends (`release`, `cancel`, an error the caller drops it on,
+/// a panic), the page's button comes up and drag interception goes off,
+/// once: `Drop` lets go for a drag that did neither.
+pub(crate) struct Drag<W: DragWire = Pipe> {
+    wire: W,
+    /// What the page put in an HTML5 drag it started, once it has.
+    data: Option<Value>,
+    at: (f64, f64),
+    modifiers: i64,
+    /// The button is up and interception is off.
+    finished: bool,
+}
+
+impl Drag {
     /// Press the left button at `at` in the page. An HTML5 drag the page
     /// starts from here is caught in the browser, not handed to macOS.
     pub fn press(page: Page, at: (f64, f64), modifiers: i64) -> Result<Drag, String> {
-        page.channel.forget_intercepted(&page.session);
-        page.channel.call(
-            "Input.setInterceptDrags",
-            json!({ "enabled": true }),
-            Some(&page.session),
-        )?;
-        let drag = Drag {
-            page,
+        Drag::begin(Pipe(page), at, modifiers)
+    }
+
+    pub fn window(&self) -> u32 {
+        self.wire.0.window.window_id
+    }
+}
+
+impl<W: DragWire> Drag<W> {
+    fn begin(wire: W, at: (f64, f64), modifiers: i64) -> Result<Self, String> {
+        wire.forget_intercepted();
+        if let Err(e) = wire.intercept_drags(true) {
+            // A call that timed out may have landed.
+            let _ = wire.intercept_drags(false);
+            return Err(e);
+        }
+        let mut drag = Drag {
+            wire,
             data: None,
             at,
             modifiers,
+            finished: false,
         };
-        drag.mouse("mousePressed", at, 1)?;
+        // A press that timed out may have landed: let go either way.
+        if let Err(e) = drag.wire.mouse("mousePressed", at, modifiers, 1) {
+            let _ = drag.let_go();
+            return Err(e);
+        }
         Ok(drag)
+    }
+
+    fn mouse(&self, kind: &str, at: (f64, f64), buttons: i64) -> Result<(), String> {
+        self.wire.mouse(kind, at, self.modifiers, buttons)
+    }
+
+    fn drag_event(&self, kind: &str, at: (f64, f64), data: &Value) -> Result<(), String> {
+        self.wire.drag_event(kind, at, self.modifiers, data)
     }
 
     /// Move with the button held; once the page has started an HTML5 drag,
@@ -1330,10 +1413,12 @@ impl Drag {
         self.at = at;
         if self.data.is_none() {
             self.mouse("mouseMoved", at, 1)?;
-            if let Some(data) = self.page.channel.intercepted(&self.page.session) {
+            if let Some(data) = self.wire.take_intercepted() {
                 log::debug!("devtools: the page started an HTML5 drag");
+                // Kept before the first event, so a cancel after a failed
+                // one still cancels the page's drag.
+                self.data = Some(data.clone());
                 self.drag_event("dragEnter", at, &data)?;
-                self.data = Some(data);
             }
             return Ok(());
         }
@@ -1341,50 +1426,64 @@ impl Drag {
         self.drag_event("dragOver", at, &data)
     }
 
-    /// Release at `at`: an HTML5 drag drops there.
+    /// Release at `at`: an HTML5 drag drops there. The button comes up and
+    /// interception goes off even when a drag event fails, which cancels
+    /// the page's drag first.
     pub fn release(mut self, at: (f64, f64)) -> Result<(), String> {
+        self.at = at;
         if self.data.is_none() {
             // A drag the page started on the last move.
             std::thread::sleep(Duration::from_millis(30));
-            if let Some(data) = self.page.channel.intercepted(&self.page.session) {
-                self.drag_event("dragEnter", at, &data)?;
-                self.data = Some(data);
+            self.data = self.wire.take_intercepted();
+            if let Some(data) = self.data.clone() {
+                // Failing here leaves `data` for `let_go` to cancel.
+                if let Err(e) = self.drag_event("dragEnter", at, &data) {
+                    let _ = self.let_go();
+                    return Err(e);
+                }
             }
         }
-        let result = match self.data.take() {
+        let dropped = match self.data.clone() {
             Some(data) => self
                 .drag_event("dragOver", at, &data)
                 .and_then(|_| self.drag_event("drop", at, &data)),
             None => Ok(()),
         };
-        let released = self.mouse("mouseReleased", at, 0);
-        self.stop_intercepting();
-        result.and(released)
+        if dropped.is_ok() {
+            self.data = None;
+        }
+        let released = self.let_go();
+        dropped.and(released)
     }
 
     /// Let go where the drag is, dropping nothing: the user took over.
     pub fn cancel(mut self) {
-        if let Some(data) = self.data.take() {
+        let _ = self.let_go();
+    }
+
+    /// Cancel the page's drag if it has one (including one intercepted during
+    /// a timed-out move or racing cancellation), lift the button and stop
+    /// intercepting, each step whatever the one before did. Runs once.
+    fn let_go(&mut self) -> Result<(), String> {
+        if std::mem::replace(&mut self.finished, true) {
+            return Ok(());
+        }
+        if let Some(data) = self.data.take().or_else(|| self.wire.take_intercepted()) {
             let _ = self.drag_event("dragCancel", self.at, &data);
         }
-        let _ = self.mouse("mouseReleased", self.at, 0);
-        self.stop_intercepting();
+        let released = self.mouse("mouseReleased", self.at, 0);
+        let intercept_off = self.wire.intercept_drags(false);
+        released.and(intercept_off)
     }
 
     pub fn at(&self) -> (f64, f64) {
         self.at
     }
+}
 
-    pub fn window(&self) -> u32 {
-        self.page.window.window_id
-    }
-
-    fn stop_intercepting(&self) {
-        let _ = self.page.channel.call(
-            "Input.setInterceptDrags",
-            json!({ "enabled": false }),
-            Some(&self.page.session),
-        );
+impl<W: DragWire> Drop for Drag<W> {
+    fn drop(&mut self) {
+        let _ = self.let_go();
     }
 }
 
@@ -1532,5 +1631,276 @@ mod refusal_tests {
         assert!(message.contains("keep this window and call request_help"));
         assert!(message.contains("will not add a pipe to this window"));
         assert!(message.contains("won't press the user's own mouse button"));
+    }
+}
+
+#[cfg(test)]
+mod drag_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// Records every call a drag makes, and fails the ones named.
+    struct Wire {
+        log: Rc<RefCell<Vec<String>>>,
+        fail: Vec<&'static str>,
+        started: RefCell<Option<Value>>,
+    }
+
+    impl Wire {
+        fn call(&self, step: &str) -> Result<(), String> {
+            self.log.borrow_mut().push(step.to_string());
+            if self.fail.contains(&step) {
+                Err(format!("{step} failed"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl DragWire for Wire {
+        fn mouse(&self, kind: &str, _: (f64, f64), _: i64, _: i64) -> Result<(), String> {
+            self.call(kind)
+        }
+        fn drag_event(&self, kind: &str, _: (f64, f64), _: i64, _: &Value) -> Result<(), String> {
+            self.call(kind)
+        }
+        fn intercept_drags(&self, enabled: bool) -> Result<(), String> {
+            self.call(if enabled {
+                "interceptOn"
+            } else {
+                "interceptOff"
+            })
+        }
+        fn take_intercepted(&self) -> Option<Value> {
+            self.started.borrow_mut().take()
+        }
+        fn forget_intercepted(&self) {}
+    }
+
+    fn wire(fail: &[&'static str], started: bool) -> (Wire, Rc<RefCell<Vec<String>>>) {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let wire = Wire {
+            log: log.clone(),
+            fail: fail.to_vec(),
+            started: RefCell::new(started.then(|| json!({ "items": [] }))),
+        };
+        (wire, log)
+    }
+
+    fn steps(log: &Rc<RefCell<Vec<String>>>) -> Vec<String> {
+        log.borrow().clone()
+    }
+
+    const AT: (f64, f64) = (1.0, 2.0);
+
+    fn pressed(fail: &[&'static str], started: bool) -> (Drag<Wire>, Rc<RefCell<Vec<String>>>) {
+        let (wire, log) = wire(fail, started);
+        let drag = Drag::begin(wire, AT, 0).expect("the press");
+        log.borrow_mut().clear();
+        (drag, log)
+    }
+
+    #[test]
+    fn a_press_that_fails_lets_go_and_stops_intercepting() {
+        let (w, log) = wire(&["mousePressed"], false);
+        let err = Drag::begin(w, AT, 0).err();
+        assert_eq!(err.as_deref(), Some("mousePressed failed"));
+        assert_eq!(
+            steps(&log),
+            [
+                "interceptOn",
+                "mousePressed",
+                "mouseReleased",
+                "interceptOff"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_press_whose_interception_fails_turns_it_off_and_sends_no_press() {
+        let (w, log) = wire(&["interceptOn"], false);
+        assert!(Drag::begin(w, AT, 0).is_err());
+        assert_eq!(steps(&log), ["interceptOn", "interceptOff"]);
+    }
+
+    #[test]
+    fn a_drag_event_failing_on_the_last_move_is_cancelled_and_released() {
+        let (drag, log) = pressed(&["dragEnter"], true);
+        assert_eq!(drag.release(AT).err().as_deref(), Some("dragEnter failed"));
+        assert_eq!(
+            steps(&log),
+            ["dragEnter", "dragCancel", "mouseReleased", "interceptOff"]
+        );
+    }
+
+    #[test]
+    fn a_failed_drag_over_still_cancels_releases_and_stops_intercepting() {
+        let (drag, log) = pressed(&["dragOver"], true);
+        assert_eq!(drag.release(AT).err().as_deref(), Some("dragOver failed"));
+        assert_eq!(
+            steps(&log),
+            [
+                "dragEnter",
+                "dragOver",
+                "dragCancel",
+                "mouseReleased",
+                "interceptOff"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_drop_still_cancels_releases_and_stops_intercepting() {
+        let (drag, log) = pressed(&["drop"], true);
+        assert_eq!(drag.release(AT).err().as_deref(), Some("drop failed"));
+        assert_eq!(
+            steps(&log),
+            [
+                "dragEnter",
+                "dragOver",
+                "drop",
+                "dragCancel",
+                "mouseReleased",
+                "interceptOff"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_release_reports_it_and_still_stops_intercepting() {
+        let (drag, log) = pressed(&["mouseReleased"], false);
+        assert_eq!(
+            drag.release(AT).err().as_deref(),
+            Some("mouseReleased failed")
+        );
+        assert_eq!(steps(&log), ["mouseReleased", "interceptOff"]);
+    }
+
+    #[test]
+    fn a_drop_reports_the_first_error_when_the_release_fails_too() {
+        let (drag, log) = pressed(&["drop", "mouseReleased"], true);
+        assert_eq!(drag.release(AT).err().as_deref(), Some("drop failed"));
+        assert_eq!(steps(&log).last().map(String::as_str), Some("interceptOff"));
+    }
+
+    #[test]
+    fn a_normal_release_drops_once_and_the_drop_of_the_drag_adds_nothing() {
+        let (drag, log) = pressed(&[], true);
+        assert!(drag.release(AT).is_ok());
+        assert_eq!(
+            steps(&log),
+            [
+                "dragEnter",
+                "dragOver",
+                "drop",
+                "mouseReleased",
+                "interceptOff"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_release_without_an_html5_drag_is_one_release() {
+        let (drag, log) = pressed(&[], false);
+        assert!(drag.release(AT).is_ok());
+        assert_eq!(steps(&log), ["mouseReleased", "interceptOff"]);
+    }
+
+    #[test]
+    fn a_failed_drag_enter_on_a_move_is_still_cancelled() {
+        let (mut drag, log) = pressed(&["dragEnter"], true);
+        assert_eq!(drag.move_to(AT).err().as_deref(), Some("dragEnter failed"));
+        drag.cancel();
+        assert_eq!(
+            steps(&log),
+            [
+                "mouseMoved",
+                "dragEnter",
+                "dragCancel",
+                "mouseReleased",
+                "interceptOff"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_drag_enter_on_a_move_is_cancelled_when_the_drag_is_dropped() {
+        let (mut drag, log) = pressed(&["dragEnter"], true);
+        assert!(drag.move_to(AT).is_err());
+        drop(drag);
+        assert_eq!(
+            steps(&log),
+            [
+                "mouseMoved",
+                "dragEnter",
+                "dragCancel",
+                "mouseReleased",
+                "interceptOff"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_move_then_a_drop_lets_go_once() {
+        let (mut drag, log) = pressed(&["mouseMoved"], false);
+        assert!(drag.move_to(AT).is_err());
+        drop(drag);
+        assert_eq!(steps(&log), ["mouseMoved", "mouseReleased", "interceptOff"]);
+    }
+
+    #[test]
+    fn a_cancel_cancels_the_page_drag_and_the_drop_after_it_adds_nothing() {
+        let (mut drag, log) = pressed(&[], true);
+        drag.move_to(AT).expect("the move");
+        drag.cancel();
+        assert_eq!(
+            steps(&log),
+            [
+                "mouseMoved",
+                "dragEnter",
+                "dragCancel",
+                "mouseReleased",
+                "interceptOff"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cancel_with_every_step_failing_still_tries_each_once() {
+        let (mut drag, log) = pressed(&["dragCancel", "mouseReleased", "interceptOff"], true);
+        drag.move_to(AT).expect("the move");
+        log.borrow_mut().clear();
+        drag.cancel();
+        assert_eq!(steps(&log), ["dragCancel", "mouseReleased", "interceptOff"]);
+    }
+
+    #[test]
+    fn a_drag_dropped_mid_flight_lets_go() {
+        let (mut drag, log) = pressed(&[], false);
+        drag.move_to(AT).expect("the move");
+        drop(drag);
+        assert_eq!(steps(&log), ["mouseMoved", "mouseReleased", "interceptOff"]);
+    }
+
+    #[test]
+    fn a_failed_move_with_queued_interception_cancels_the_drag_on_cleanup() {
+        let (mut drag, log) = pressed(&["mouseMoved"], true);
+        assert_eq!(drag.move_to(AT).err().as_deref(), Some("mouseMoved failed"));
+        drop(drag);
+        assert_eq!(
+            steps(&log),
+            ["mouseMoved", "dragCancel", "mouseReleased", "interceptOff"]
+        );
+    }
+
+    #[test]
+    fn release_surfaces_error_when_disabling_drag_interception_fails() {
+        let (drag, log) = pressed(&["interceptOff"], false);
+        assert_eq!(
+            drag.release(AT).err().as_deref(),
+            Some("interceptOff failed")
+        );
+        assert_eq!(steps(&log), ["mouseReleased", "interceptOff"]);
     }
 }
