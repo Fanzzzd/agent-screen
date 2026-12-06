@@ -1070,8 +1070,8 @@ pub fn type_keys(
             )
         },
         || {
-            if ax::focused_app_pid() == Some(target.pid) {
-                ax::make_main(target);
+            if setup_stop().is_none() && ax::focused_app_pid() == Some(target.pid) {
+                let _ = ax::make_main_if(target, || setup_stop().is_none());
             }
         },
         setup_stop,
@@ -1195,6 +1195,12 @@ trait Desk {
     fn holding(&mut self) -> bool;
     /// The armed hold (when required) is still armed and enabled.
     fn hold_active(&mut self) -> bool;
+    /// Atomically read `(hold_active, grace_over, holding)` under one lock when
+    /// available so watchdog expiry cannot leave `hold_lost == false` while
+    /// `grace_over == false`.
+    fn hold_status(&mut self) -> (bool, bool, bool) {
+        (self.hold_active(), self.grace_over(), self.holding())
+    }
     /// The observer's continuous-watching token, or None when down.
     fn observer_token(&mut self) -> Option<ObserverToken>;
     /// The observer's count of the user's tapped events.
@@ -1238,17 +1244,23 @@ struct Watch {
 }
 
 fn check_setup_stop(desk: &mut impl Desk, watch: Watch) -> Option<BorrowStop> {
-    // Run WindowServer IPC checks (secure input, live observer/hold tap
-    // health, untapped HID counter) BEFORE reading lock-free atomics
-    // (`user_input_seq`, single-load `STOP`) so any touch or Stop arriving
-    // during those IPC checks is caught before proceeding.
+    // Run WindowServer IPC checks (secure input, observer token, untapped HID
+    // counter) BEFORE atomically sampling `(hold_active, grace_over, holding)`
+    // and lock-free atomics (`user_input_seq`, single-load `STOP`), so a
+    // watchdog expiry during `untapped_hid_counter()` is always observed in
+    // `hold_lost` / `grace_over`.
     let secure_input = desk.secure_input();
     let observer_lost = desk.observer_token() != Some(watch.started_token);
-    let hold_lost = watch.hold_id.is_some() && !desk.hold_active();
     let untapped_now = desk.untapped_hid_counter();
+    let (hold_active, grace_over, holding) = if watch.hold_id.is_some() {
+        desk.hold_status()
+    } else {
+        (true, false, false)
+    };
+    let hold_lost = watch.hold_id.is_some() && !hold_active;
     let touched = user_touched(TouchSigns {
-        grace_over: watch.yolo.then(|| desk.grace_over()),
-        holding: watch.hold_id.is_some() && desk.holding(),
+        grace_over: watch.yolo.then_some(grace_over),
+        holding: watch.hold_id.is_some() && holding,
         seq_at_start: watch.started_seq,
         seq_now: desk.user_input_seq(),
         untapped_at_start: watch.started_untapped,
@@ -1276,18 +1288,24 @@ fn send_keys(desk: &mut impl Desk, keys: &[KeyChord], watch: Watch) -> Typed {
     for (sent, chord) in keys.iter().enumerate() {
         let key_start = desk.now();
         // Run pre-post idle bookkeeping FIRST, then WindowServer IPC checks
-        // (focus, secure input, observer/hold tap health, untapped HID
-        // counter), and FINALLY lock-free atomics (`user_input_seq`, single
-        // atomic `STOP` load, mode, elapsed) right before `post_prepared`.
+        // (focus, secure input, observer token, untapped HID counter), then
+        // ONE atomic `(hold_active, grace_over, holding)` snapshot, and
+        // FINALLY lock-free atomics (`user_input_seq`, single atomic `STOP`
+        // load, mode, elapsed) right before `post_prepared`.
         let post_idle = desk.prepare_post();
         let focused = desk.focused();
         let secure_input = desk.secure_input();
         let observer_lost = desk.observer_token() != Some(watch.started_token);
-        let hold_lost = watch.hold_id.is_some() && !desk.hold_active();
         let untapped_now = desk.untapped_hid_counter();
+        let (hold_active, grace_over, holding) = if watch.hold_id.is_some() {
+            desk.hold_status()
+        } else {
+            (true, false, false)
+        };
+        let hold_lost = watch.hold_id.is_some() && !hold_active;
         let touched = user_touched(TouchSigns {
-            grace_over: watch.yolo.then(|| desk.grace_over()),
-            holding: watch.hold_id.is_some() && desk.holding(),
+            grace_over: watch.yolo.then_some(grace_over),
+            holding: watch.hold_id.is_some() && holding,
             seq_at_start: watch.started_seq,
             seq_now: desk.user_input_seq(),
             untapped_at_start: watch.started_untapped,
@@ -1365,6 +1383,11 @@ impl Desk for Mac {
 
     fn hold_active(&mut self) -> bool {
         self.hold_id.is_none_or(super::armed_hold::hold_active)
+    }
+
+    fn hold_status(&mut self) -> (bool, bool, bool) {
+        self.hold_id
+            .map_or((true, false, false), super::armed_hold::hold_status)
     }
 
     fn observer_token(&mut self) -> Option<ObserverToken> {
@@ -1506,32 +1529,27 @@ fn give_back(
         target,
         hold_id.is_some(),
         |front, saved, target| {
-            if front == our_pid {
-                return;
-            }
-            // Register `front` with `catch::note_ours` BEFORE checking the
-            // hold budget so mutex contention never delays activation past the
-            // hold deadline.
-            super::catch::note_ours(front);
             if let Some(ax_deadline) = hold_deadline(300, Duration::from_millis(400))
                 && restore_allowed(hold_id, ax_deadline)
             {
+                if front == our_pid {
+                    return;
+                }
                 // Non-blocking WindowServer focus restore first when we know
                 // the user's window (or non-blocking NSRunningApplication
                 // activation when the window is unknown or `give_front` didn't
-                // switch apps), so focus leaves the agent window immediately
-                // even if AX IPC is slow or hung.
+                // switch apps), registering `catch::note_ours` BEFORE checking
+                // `restore_allowed` inside `give_front_if`/`activate_if`.
                 if let Some(win) = saved
                     .window
                     .filter(|&w| front != target.pid || w != target.window_id)
                 {
-                    super::input::give_front(front, win);
+                    let _ = super::input::give_front_if(front, win, || {
+                        restore_allowed(hold_id, ax_deadline)
+                    });
                 }
-                if front != target.pid
-                    && app::frontmost_pid() != Some(front)
-                    && restore_allowed(hold_id, ax_deadline)
-                {
-                    let _ = app::activate(front);
+                if front != target.pid && app::frontmost_pid() != Some(front) {
+                    let _ = app::activate_if(front, || restore_allowed(hold_id, ax_deadline));
                 }
                 if restore_allowed(hold_id, ax_deadline) {
                     let mut restorer = BoundedOp::new(move || {
@@ -1542,19 +1560,25 @@ fn give_back(
             } else if app::frontmost_pid() == Some(target.pid) {
                 // The hold already expired (watchdog or tap failure) while the
                 // agent's app STILL owns frontmost focus: issue one immediate
-                // non-blocking hand-off so live user keys do not land in the
-                // agent window (skip completely if the user already moved to
-                // another app).
+                // non-blocking hand-off (including when Agent Screen itself was
+                // the saved front app) so live user keys do not land in the
+                // agent window. When saved and target share a PID, re-verify
+                // `frontmost_pid() == Some(target.pid)` right before
+                // `give_front` after reading AX focus.
                 if let Some(win) = saved
                     .window
                     .filter(|&w| front != target.pid || w != target.window_id)
-                    && (front != target.pid
-                        || ax::focused_window_id(target.pid) == Some(target.window_id))
                 {
-                    super::input::give_front(front, win);
+                    let target_focused = front != target.pid
+                        || ax::focused_window_id(target.pid) == Some(target.window_id);
+                    if target_focused {
+                        let _ = super::input::give_front_if(front, win, || {
+                            app::frontmost_pid() == Some(target.pid)
+                        });
+                    }
                 }
-                if front != target.pid && app::frontmost_pid() == Some(target.pid) {
-                    let _ = app::activate(front);
+                if front != target.pid {
+                    let _ = app::activate_if(front, || app::frontmost_pid() == Some(target.pid));
                 }
             }
         },
@@ -1591,13 +1615,12 @@ fn give_back(
                             .window
                             .filter(|&w| front != target.pid || w != target.window_id)
                         {
-                            super::input::give_front(front, win);
+                            let _ = super::input::give_front_if(front, win, || {
+                                restore_allowed(hold_id, dl)
+                            });
                         }
-                        if front != target.pid
-                            && app::frontmost_pid() != Some(front)
-                            && restore_allowed(hold_id, dl)
-                        {
-                            let _ = app::activate(front);
+                        if front != target.pid && app::frontmost_pid() != Some(front) {
+                            let _ = app::activate_if(front, || restore_allowed(hold_id, dl));
                         }
                     }
                 },
@@ -1657,13 +1680,9 @@ fn give_back(
 /// `ax::set_attribute_if` so neither activation nor a delayed AX IPC can move
 /// focus after the armed hold releases the user's input.
 fn return_front_before(front: i32, deadline: Instant, hold_id: Option<u64>) {
-    // Register `front` BEFORE checking the hold budget so `catch::note_ours`
-    // mutex contention cannot push `app::activate` past the budget.
-    super::catch::note_ours(front);
-    if !restore_allowed(hold_id, deadline) {
-        return;
-    }
-    let _ = app::activate(front);
+    // Register `front` BEFORE checking the hold budget inside `activate_if` so
+    // `catch::note_ours` mutex contention cannot push activation past deadline.
+    let _ = app::activate_if(front, || restore_allowed(hold_id, deadline));
     if app::frontmost_pid() == Some(front) || !restore_allowed(hold_id, deadline) {
         return;
     }
@@ -1682,7 +1701,7 @@ fn return_front_before(front: i32, deadline: Instant, hold_id: Option<u64>) {
     while app::frontmost_pid() != Some(front) && restore_allowed(hold_id, deadline) {
         if !retried && asked.elapsed() > Duration::from_millis(120) {
             retried = true;
-            if !restore_allowed(hold_id, deadline) || !app::activate(front) {
+            if !app::activate_if(front, || restore_allowed(hold_id, deadline)) {
                 break;
             }
         }

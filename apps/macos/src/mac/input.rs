@@ -3561,7 +3561,16 @@ pub fn take_front(window: u32) -> bool {
 /// Make `pid` WindowServer's front process with its window `window` key,
 /// as the user's click on that window would: the front hold's hand-back.
 pub fn give_front(pid: i32, window: u32) -> bool {
+    give_front_if(pid, window, || true)
+}
+
+/// Like `give_front`, calling `catch::note_ours` BEFORE checking `allowed()`
+/// so mutex contention never delays `SSSetFrontProcess` past a hold budget.
+pub fn give_front_if(pid: i32, window: u32, allowed: impl FnOnce() -> bool) -> bool {
     super::catch::note_ours(pid);
+    if !allowed() {
+        return false;
+    }
     unsafe { SSSetFrontProcess(pid, window) }
 }
 

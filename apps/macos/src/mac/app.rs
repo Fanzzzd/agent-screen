@@ -534,7 +534,16 @@ pub fn identify(app: &str) -> Option<agent_screen_model::access::AppId> {
 /// Bring an app to the front through NSRunningApplication; false when
 /// macOS refuses.
 pub fn activate(pid: i32) -> bool {
+    activate_if(pid, || true)
+}
+
+/// Like `activate`, calling `catch::note_ours` BEFORE checking `allowed()` so
+/// mutex contention never delays activation past a hold budget.
+pub fn activate_if(pid: i32, allowed: impl FnOnce() -> bool) -> bool {
     super::catch::note_ours(pid);
+    if !allowed() {
+        return false;
+    }
     NSRunningApplication::runningApplicationWithProcessIdentifier(pid).is_some_and(|app| {
         app.activateWithOptions(objc2_app_kit::NSApplicationActivationOptions::empty())
     })
