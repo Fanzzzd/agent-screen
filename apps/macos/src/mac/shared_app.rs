@@ -590,11 +590,14 @@ fn page_of(element: &ax::Element) -> Option<ax::Element> {
 /// Tab (`forward`) or shift+Tab in `target`'s page: focus the next or
 /// previous element that takes focus, from `from`, the element the agent
 /// last picked, or else the page's focused element. The element focused,
-/// and its label.
+/// and its label. Calls `before_write` right before writing `AXFocused` (after
+/// the AX tree traversal finishes) so the caller captures live focus immediately
+/// before mutating.
 pub fn tab<E>(
     target: WindowTarget,
     from: Option<&ax::Element>,
     forward: bool,
+    before_write: impl FnOnce(),
     check_focus: impl FnMut() -> Result<(), E>,
 ) -> Result<Result<(ax::Element, String), WriteError>, E> {
     ax::ensure_web_tree(target);
@@ -636,6 +639,7 @@ pub fn tab<E>(
     };
     let element = stops[next].clone();
     let name = label(&element);
+    before_write();
     let result = ax::set_attribute_result(&element, "AXFocused", CFBoolean::new(true));
     let verified = handle_write_result_with(
         result,
