@@ -284,16 +284,23 @@ async fn drive(
 ) -> Reply {
     let background = why.is_none();
     let started = Instant::now();
+    let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
     loop {
-        let (status, front, paused, age) = core.read_with(cx, |c, _| {
+        let (status, front, paused, age, same_live) = core.read_with(cx, |c, _| {
+            let same_live =
+                initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime));
             (
                 c.input_queue.queue.request(request).map(|r| r.status),
                 c.input_queue.front(request).cloned(),
                 c.displays.get(id).is_some_and(|d| d.takeover),
                 c.input_queue.age(request).unwrap_or_default(),
+                same_live,
             )
         });
         let (Some(status), Some(front)) = (status, front) else {
+            if !same_live {
+                return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
+            }
             return Err(ControlError::not_found(format!(
                 "input request {request} was replaced by a newer action of yours, or its display ended, so it was not sent. Take a screenshot before you act again."
             )));
@@ -321,6 +328,9 @@ async fn drive(
                         message,
                         blocked: None,
                     });
+                }
+                if matches!(ended, Status::Stopped(Stop::DisplayEnded)) || !same_live {
+                    return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
                 }
                 let how = match ended {
                     Status::Stopped(why) => stopped(why),

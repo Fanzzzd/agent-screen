@@ -300,13 +300,16 @@ pub(super) async fn take_turn(
         held.display
     );
     ensure_mover(core, cx);
+    let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
     let mut looked = Instant::now();
     let outcome = loop {
         let (arrived, live, known) = core.read_with(cx, |c, _| {
             let slot = c.displays.turns.slot(w);
+            let live =
+                initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime));
             (
                 slot.is_some_and(|s| s.holder == id && !s.moving),
-                c.displays.get(id).is_some_and(|d| d.is_live()),
+                live,
                 slot.is_some(),
             )
         });
@@ -314,9 +317,7 @@ pub(super) async fn take_turn(
             break Ok(Map::from_iter([("takenFrom".into(), json!(held.label))]));
         }
         if !live {
-            break Err(ControlError::failed(format!(
-                "your request for the {app} window was withdrawn: the display ended"
-            )));
+            break Err(super::agent::ended_during_lifetime(core, id, initial, cx));
         }
         if let Some(message) = FAILED.with(|f| f.borrow_mut().remove(&(w, id))) {
             break Err(ControlError::failed(message));

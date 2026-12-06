@@ -95,7 +95,12 @@ fn owned_phone(
             };
             return Err(ended(handle, reason, own));
         };
-        if owner.session_key != caller_key && owner.connection != connection {
+        if !agent_screen_model::phone::owner_matches(
+            &owner.session_key,
+            owner.connection,
+            &caller_key,
+            connection,
+        ) {
             return Err(ControlError::invalid(format!(
                 "phone {handle} is attached to another agent session ({}); call use_display with phone to ask the user for it",
                 owner.client
@@ -221,9 +226,14 @@ pub(super) async fn use_phone(
         .read_with(cx, |c, _| {
             let ordered = c.phones.ordered();
             agent_screen_model::phone::choose(&ordered, &selector, |p| {
-                p.owner
-                    .as_ref()
-                    .is_some_and(|o| o.session_key == caller_key || o.connection == connection)
+                p.owner.as_ref().is_some_and(|o| {
+                    agent_screen_model::phone::owner_matches(
+                        &o.session_key,
+                        o.connection,
+                        &caller_key,
+                        connection,
+                    )
+                })
             })
             .map(|p| p.info.clone())
         })
@@ -247,9 +257,14 @@ pub(super) async fn use_phone(
 
     let already_mine = core.read_with(cx, |c, _| {
         c.phones.get(&target.id).is_some_and(|p| {
-            p.owner
-                .as_ref()
-                .is_some_and(|o| o.session_key == caller_key || o.connection == connection)
+            p.owner.as_ref().is_some_and(|o| {
+                agent_screen_model::phone::owner_matches(
+                    &o.session_key,
+                    o.connection,
+                    &caller_key,
+                    connection,
+                )
+            })
         })
     });
 
@@ -260,7 +275,14 @@ pub(super) async fn use_phone(
                 .phones
                 .get(&target.id)
                 .and_then(|p| p.owner.as_ref())
-                .filter(|o| o.session_key != caller_key && o.connection != connection)
+                .filter(|o| {
+                    !agent_screen_model::phone::owner_matches(
+                        &o.session_key,
+                        o.connection,
+                        &caller_key,
+                        connection,
+                    )
+                })
                 .map(|o| o.client.clone());
             (kept, held)
         });

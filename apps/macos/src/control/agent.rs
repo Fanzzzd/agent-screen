@@ -665,21 +665,27 @@ async fn handle_one(
     .then(|| p.int("displayId"))
     .flatten()
     .map(|id| id as DisplayId);
-    // Capture the display's kind, lifetime, and session BEFORE any async wait
-    // (permissions or screen-lock check) so a detach + re-attach during that
-    // wait can never bind a stale request to a newer attachment lifetime.
+    // Capture the display's kind, lifetime, owner session, ended state, and any
+    // recorded ending BEFORE any async wait (permissions or screen-lock check)
+    // so a detach, dismissal, or handle reuse during that wait never binds a
+    // stale request to a newer lifetime or loses the owner / close reason.
     let initial_binding = scoped_display.map(|id| {
-        (
-            id,
-            core.read_with(cx, |c, _| {
-                c.displays.get(id).map(|d| DisplayBinding {
-                    id,
-                    kind: d.kind,
-                    lifetime: d.lifetime,
-                    session: d.session().map(String::from),
-                })
-            }),
-        )
+        let (binding, ending) = core.read_with(cx, |c, _| {
+            let binding = c.displays.get(id).map(|d| DisplayBinding {
+                id,
+                kind: d.kind,
+                lifetime: d.lifetime,
+                session: d.owner.as_ref().map(|o| o.session_key.clone()),
+                ended: d.ended,
+            });
+            let ending = if binding.is_none() {
+                c.displays.endings.get(id).cloned()
+            } else {
+                None
+            };
+            (binding, ending)
+        });
+        (id, binding, ending)
     });
     // A phone has its own access rules and needs no Mac permission.
     if method == "useDisplay" && p.string("phone").is_some() {
@@ -707,37 +713,54 @@ async fn handle_one(
                     .into(),
             });
         }
-        if let Some((id, binding)) = &initial_binding {
+        if let Some((id, binding, initial_ending)) = &initial_binding {
             match binding {
                 Some(binding) => {
                     let named = p.string("sessionKey").filter(|k| !k.is_empty());
-                    let (unchanged, own) = core.read_with(cx, |c, _| {
+                    let (unchanged, own, reason) = core.read_with(cx, |c, _| {
                         let mine = named.as_ref().or_else(|| c.sessions.get(&connection));
                         let own = mine.is_some() && binding.session.as_ref() == mine;
                         let unchanged = c.displays.get(binding.id).is_some_and(|d| {
                             d.kind == binding.kind
                                 && d.lifetime == binding.lifetime
-                                && binding
-                                    .session
-                                    .as_deref()
-                                    .is_none_or(|s| d.session() == Some(s))
+                                && d.ended == binding.ended
+                                && d.owner.as_ref().map(|o| o.session_key.as_str())
+                                    == binding.session.as_deref()
                         });
-                        (unchanged, own)
+                        let reason = binding
+                            .ended
+                            .or_else(|| {
+                                c.displays
+                                    .ended_reason_for_lifetime(binding.id, binding.lifetime)
+                            })
+                            .unwrap_or(EndReason::Finished);
+                        (unchanged, own, reason)
                     });
                     if !unchanged {
-                        let reason = core
-                            .read_with(cx, |c, _| c.displays.ended_reason(binding.id))
-                            .unwrap_or(EndReason::Finished);
                         return Err(ended_error(binding.id, binding.kind, reason, own));
                     }
-                    if own && binding.kind == crate::model::DisplayKind::User {
+                    if own
+                        && binding.ended.is_none()
+                        && binding.kind == crate::model::DisplayKind::User
+                    {
                         live_user_display_guard(&core, binding, cx)?;
                     }
                 }
                 None => {
                     // The display was not attached/created when the request arrived.
-                    let exists_now = core.read_with(cx, |c, _| c.displays.get(*id).is_some());
+                    let named = p.string("sessionKey").filter(|k| !k.is_empty());
+                    let (exists_now, own_ending) = core.read_with(cx, |c, _| {
+                        let exists = c.displays.get(*id).is_some();
+                        let mine = named.as_ref().or_else(|| c.sessions.get(&connection));
+                        let own = initial_ending
+                            .as_ref()
+                            .is_some_and(|e| mine.is_some() && e.session_key.as_ref() == mine);
+                        (exists, own)
+                    });
                     if exists_now {
+                        if let Some(ending) = initial_ending {
+                            return Err(ended_error(*id, ending.kind, ending.reason, own_ending));
+                        }
                         return Err(ControlError::not_found(format!(
                             "display {id} was not active when this request arrived"
                         )));
@@ -3837,6 +3860,7 @@ struct DisplayBinding {
     kind: crate::model::DisplayKind,
     lifetime: u64,
     session: Option<String>,
+    ended: Option<EndReason>,
 }
 
 fn display_binding(core: &Entity<Core>, id: DisplayId, cx: &AsyncApp) -> DisplayBinding {
@@ -3847,13 +3871,15 @@ fn display_binding(core: &Entity<Core>, id: DisplayId, cx: &AsyncApp) -> Display
                 id,
                 kind: d.kind,
                 lifetime: d.lifetime,
-                session: d.session().map(String::from),
+                session: d.owner.as_ref().map(|o| o.session_key.clone()),
+                ended: d.ended,
             })
             .unwrap_or(DisplayBinding {
                 id,
                 kind: crate::model::DisplayKind::Virtual,
                 lifetime: 0,
                 session: None,
+                ended: None,
             })
     })
 }
@@ -3883,7 +3909,10 @@ fn live_user_display_guard(
     });
     if !still_live {
         let reason = core
-            .read_with(cx, |c, _| c.displays.ended_reason(binding.id))
+            .read_with(cx, |c, _| {
+                c.displays
+                    .ended_reason_for_lifetime(binding.id, binding.lifetime)
+            })
             .unwrap_or(EndReason::Finished);
         return Err(ended_error(
             binding.id,
@@ -5442,6 +5471,7 @@ async fn wait_for_window(
         app: window.app.clone(),
         title: window.title.clone(),
     };
+    let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
     let (serial, mut answer) = core.update(cx, |c, cx| c.wait_for_window(id, named, cx));
     log::info!(
         "display {id}: window {} ({app}) is in use; waiting in auto",
@@ -5471,11 +5501,11 @@ async fn wait_for_window(
                 )));
             }
         }
-        let live = core.read_with(cx, |c, _| c.displays.get(id).is_some_and(|d| d.is_live()));
+        let live = core.read_with(cx, |c, _| {
+            initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
+        });
         if !live {
-            break Err(ControlError::failed(format!(
-                "your request for the {app} window was withdrawn: the display ended"
-            )));
+            break Err(ended_during_lifetime(core, id, initial, cx));
         }
         let mode = crate::autonomy::mode();
         let subject = subjects(core, std::slice::from_ref(&candidates[index]), cx)
@@ -5694,13 +5724,14 @@ async fn ask_window(
         app: window.app,
         title: window.title,
     };
+    let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
     let (request, answer) = core
         .update(cx, |c, cx| {
             let asked = c.displays.request_window(id, named, held.clone());
             cx.notify();
             asked
         })
-        .ok_or_else(|| ControlError::failed(format!("display {id} has ended")))?;
+        .ok_or_else(|| ended_during_lifetime(core, id, initial, cx))?;
     let seconds = timeout.unwrap_or(120.0).clamp(1.0, 600.0);
     let timer = cx
         .background_executor()
@@ -5761,9 +5792,7 @@ async fn ask_window(
             )));
         }
         _ => {
-            return Err(ControlError::failed(format!(
-                "your request for the {app} window was withdrawn: the display ended"
-            )));
+            return Err(ended_during_lifetime(core, id, initial, cx));
         }
     }
     // The Handover moves it off the main thread; wait until it is there.
@@ -10916,8 +10945,12 @@ async fn input_queue_action_as(
         0.0
     };
     let until = Instant::now() + Duration::from_secs_f64(timeout);
+    let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
     loop {
         let state = core.update(cx, |c, cx| -> Result<(Value, bool), ControlError> {
+            if !initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime)) {
+                return Err(ended_during_lifetime_in(c, id, initial));
+            }
             if !c
                 .input_queue
                 .owner(id, connection)
@@ -12050,17 +12083,28 @@ fn ended_error(
 }
 
 /// The error for the asking session's own display that ended during its
-/// call.
-fn ended_during(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) -> ControlError {
-    let found = core.read_with(cx, |c, _| {
-        let kind = c
+/// call, using the captured `(kind, lifetime)` when available so handle reuse
+/// cannot lose the original `EndReason`.
+pub(super) fn ended_during_lifetime_in(
+    c: &Core,
+    id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
+) -> ControlError {
+    let found = match initial {
+        Some((kind, lifetime)) => c
             .displays
-            .get(id)
-            .map(|d| d.kind)
-            .or_else(|| c.displays.endings.get(id).map(|e| e.kind))
-            .unwrap_or(crate::model::DisplayKind::Virtual);
-        c.displays.ended_reason(id).map(|r| (kind, r))
-    });
+            .ended_reason_for_lifetime(id, lifetime)
+            .map(|r| (kind, r)),
+        None => {
+            let kind = c
+                .displays
+                .get(id)
+                .map(|d| d.kind)
+                .or_else(|| c.displays.endings.get(id).map(|e| e.kind))
+                .unwrap_or(crate::model::DisplayKind::Virtual);
+            c.displays.ended_reason(id).map(|r| (kind, r))
+        }
+    };
     match found {
         Some((kind, reason)) => ended_error(id, kind, reason, true),
         None => ControlError::ended_for(
@@ -12068,6 +12112,21 @@ fn ended_during(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) -> Contro
             true,
         ),
     }
+}
+
+pub(super) fn ended_during_lifetime(
+    core: &Entity<Core>,
+    id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
+    cx: &AsyncApp,
+) -> ControlError {
+    core.read_with(cx, |c, _| ended_during_lifetime_in(c, id, initial))
+}
+
+/// The error for the asking session's own display that ended during its
+/// call.
+fn ended_during(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) -> ControlError {
+    ended_during_lifetime(core, id, None, cx)
 }
 
 pub(super) async fn target(

@@ -607,19 +607,27 @@ impl Phones {
             None
         }
     }
+}
 
+/// Whether `(caller_key, caller_conn)` matches `(owner_key, owner_conn)`.
+/// When both sides carry a non-empty `session_key`, session identity takes
+/// precedence over `connection` because distinct sessions can share one
+/// control connection (ADR 0016).
+pub fn owner_matches(owner_key: &str, owner_conn: u64, caller_key: &str, caller_conn: u64) -> bool {
+    if !caller_key.is_empty() && !owner_key.is_empty() {
+        owner_key == caller_key
+    } else {
+        owner_conn == caller_conn
+    }
+}
+
+impl Phones {
     /// Whether `(session_key, connection)` was the last owner of `phone_id` in
-    /// this app run. When both sides carry a non-empty `session_key`, session
-    /// identity takes precedence over `connection` because distinct sessions
-    /// can share one control connection (ADR 0016).
+    /// this app run.
     pub fn was_owned_by(&self, phone_id: &str, session_key: &str, connection: u64) -> bool {
-        self.last_owner.get(phone_id).is_some_and(|(key, conn)| {
-            if !session_key.is_empty() && !key.is_empty() {
-                key == session_key
-            } else {
-                *conn == connection
-            }
-        })
+        self.last_owner
+            .get(phone_id)
+            .is_some_and(|(key, conn)| owner_matches(key, *conn, session_key, connection))
     }
 
     /// Attach `owner` to `phone_id`, clearing any prior Kept mark.
@@ -2446,5 +2454,12 @@ mod tests {
         phones.sync(vec![]);
         assert!(phones.was_owned_by(&id, "session-t", 42));
         assert!(!phones.was_owned_by(&id, "session-s", 42));
+
+        // Live authorization helper enforces the same session_key precedence.
+        assert!(owner_matches("session-t", 42, "session-t", 42));
+        assert!(owner_matches("session-t", 42, "session-t", 99));
+        assert!(!owner_matches("session-t", 42, "session-s", 42));
+        assert!(owner_matches("", 42, "", 42));
+        assert!(!owner_matches("", 42, "", 99));
     }
 }

@@ -1152,6 +1152,17 @@ impl<H> Displays<H> {
         }
     }
 
+    /// Why display `(id, lifetime)` ended, even if handle `id` was later
+    /// reused by a newer lifetime (which clears `id` from `endings`).
+    pub fn ended_reason_for_lifetime(&self, id: DisplayId, lifetime: u64) -> Option<EndReason> {
+        if let Some(d) = self.get(id)
+            && d.lifetime == lifetime
+        {
+            return d.ended;
+        }
+        self.endings.reason_for_lifetime(lifetime)
+    }
+
     /// A task title none of the session's live displays has: "Book
     /// flights 2" beside "Book flights", so their Display Labels differ.
     pub fn distinct_title(&self, session_key: &str, title: &str) -> String {
@@ -1380,6 +1391,7 @@ impl<H> Displays<H> {
             return false;
         }
         let kind = display.kind;
+        let lifetime = display.lifetime;
         let tracks_windows = kind.capabilities().tracks_windows;
         let key = display.owner.as_ref().map(|o| o.session_key.clone());
         display.disconnected_at_ms = None;
@@ -1387,6 +1399,7 @@ impl<H> Displays<H> {
         display.takeover = false;
         display.pointer = None;
         self.endings.record(id, kind, reason, key.clone());
+        self.endings.record_lifetime(lifetime, reason);
         if tracks_windows && let Some(key) = key {
             self.sessions.leave(&key, id);
             // Only the agent's own end_display hands its apps on. A display
