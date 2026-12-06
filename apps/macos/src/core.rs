@@ -2409,7 +2409,7 @@ fn stop_recording(id: DisplayId, cx: &mut Context<Core>) {
     if let Some(pending) = crate::mac::recording::take_for_stop(id) {
         cx.background_executor()
             .spawn(async move {
-                pending.finish();
+                let _ = pending.finish();
             })
             .detach();
     }

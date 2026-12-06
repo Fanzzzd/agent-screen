@@ -64,8 +64,15 @@ struct Recording {
 /// slot while ScreenCaptureKit sets up, so a second start, a stop or a quit
 /// during that setup finds it.
 enum Slot<R> {
-    Starting { token: u64, cancelled: bool },
-    Active { token: u64, recording: R },
+    Starting {
+        token: u64,
+        cancelled: bool,
+        partials: Vec<PathBuf>,
+    },
+    Active {
+        token: u64,
+        recording: R,
+    },
 }
 
 struct Registry<R> {
@@ -114,8 +121,8 @@ pub struct PendingStop(Finishing<'static, Recording>);
 
 impl PendingStop {
     /// Finalize this recording off the main thread. Blocking.
-    pub fn finish(self) {
-        let _ = finish(self.0);
+    pub fn finish(self) -> Done {
+        finish(self.0)
     }
 }
 
@@ -152,6 +159,7 @@ impl<R> Shared<R> {
             Slot::Starting {
                 token,
                 cancelled: false,
+                partials: Vec::new(),
             },
         );
         all.in_flight += 1;
@@ -191,12 +199,15 @@ impl<R> Shared<R> {
                     recording: Some(recording),
                 })
             }
-            Slot::Starting { token, .. } => {
+            Slot::Starting {
+                token, partials, ..
+            } => {
                 all.slots.insert(
                     id,
                     Slot::Starting {
                         token,
                         cancelled: true,
+                        partials,
                     },
                 );
                 None
@@ -243,12 +254,15 @@ impl<R> Shared<R> {
                         recording: Some(recording),
                     });
                 }
-                Some(Slot::Starting { token, .. }) => {
+                Some(Slot::Starting {
+                    token, partials, ..
+                }) => {
                     all.slots.insert(
                         id,
                         Slot::Starting {
                             token,
                             cancelled: true,
+                            partials,
                         },
                     );
                 }
@@ -267,15 +281,44 @@ impl<R> Shared<R> {
             .unwrap_or_else(|e| e.into_inner());
         all.in_flight == 0
     }
+
+    /// Take any registered partial file paths of cancelled starts that did
+    /// not finish within the shutdown wait so quit/SIGTERM can remove them.
+    fn take_cancelled_partials(&self) -> Vec<PathBuf> {
+        let mut all = self.lock();
+        let mut paths = Vec::new();
+        for slot in all.slots.values_mut() {
+            if let Slot::Starting {
+                cancelled: true,
+                partials,
+                ..
+            } = slot
+            {
+                paths.append(partials);
+            }
+        }
+        paths
+    }
 }
 
 impl<R> Ticket<'_, R> {
+    fn register_partials(&self, paths: Vec<PathBuf>) {
+        let mut all = self.shared.lock();
+        if let Some(Slot::Starting {
+            token, partials, ..
+        }) = all.slots.get_mut(&self.id)
+            && *token == self.token
+        {
+            *partials = paths;
+        }
+    }
+
     fn is_cancelled(&self) -> bool {
         let all = self.shared.lock();
         all.shutting_down
             || !matches!(
                 all.slots.get(&self.id),
-                Some(Slot::Starting { token, cancelled: false }) if *token == self.token
+                Some(Slot::Starting { token, cancelled: false, .. }) if *token == self.token
             )
     }
 
@@ -286,7 +329,7 @@ impl<R> Ticket<'_, R> {
         let mut all = self.shared.lock();
         let ours = matches!(
             all.slots.get(&self.id),
-            Some(Slot::Starting { token, cancelled: false }) if *token == self.token
+            Some(Slot::Starting { token, cancelled: false, .. }) if *token == self.token
         );
         if !ours || all.shutting_down {
             return Err(recording);
@@ -657,6 +700,9 @@ pub fn start_reserved(
         width: bounds.width,
         height: bounds.height,
     };
+    ticket
+        .0
+        .register_partials(vec![timeline.clone(), video.clone(), sound_file.clone()]);
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .write(true)
@@ -844,24 +890,24 @@ pub fn pointer(
     });
 }
 
-/// Stop recording display `id` and wait, at most 5 s, for the video to be
-/// written. None if it wasn't being recorded; a start in flight is
-/// cancelled instead. Blocking.
-pub fn stop(id: DisplayId) -> Option<Done> {
-    let active = RECORDINGS.take(id)?;
-    Some(finish(active))
-}
-
 /// Finish every recording before the app quits: refuse new ones, cancel
 /// those still starting, write out the active ones, and wait for any starts
-/// or finalizations already in flight on other threads. Blocking, and safe
-/// to call again.
+/// or finalizations already in flight on other threads (including audio mux
+/// export, which can take up to 60 s). Blocking, and safe to call again.
 pub fn stop_all() {
     for active in RECORDINGS.begin_shutdown() {
         finish(active);
     }
-    if !RECORDINGS.wait_idle(Duration::from_secs(12)) {
+    // `mux::merge` allows up to 60 s for AVAssetExportSession plus up to 10 s
+    // for video/sound stream finish, and a cancelled start can wait on
+    // ScreenCaptureKit's 30 s completion timeout. Wait up to 75 s (returning
+    // immediately once `in_flight == 0`) so Quit/SIGTERM never truncates an
+    // active export or leaves partial files behind.
+    if !RECORDINGS.wait_idle(Duration::from_secs(75)) {
         log::warn!("a recording was still finishing when the app quit");
+        for path in RECORDINGS.take_cancelled_partials() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 

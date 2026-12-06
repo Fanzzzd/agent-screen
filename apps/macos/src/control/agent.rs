@@ -855,11 +855,15 @@ async fn handle_one(
         }
         "recordStop" => {
             let id = display(&core, &p, false, cx)?;
+            // Take the active recording synchronously on the main thread while
+            // the display is validated, so a queued worker can never stop or
+            // cancel a successor recording if `endDisplay` reuses the ID first.
+            let pending = crate::mac::recording::take_for_stop(id)
+                .ok_or_else(|| ControlError::invalid("the display isn't being recorded"))?;
             let done = cx
                 .background_executor()
-                .spawn(async move { crate::mac::recording::stop(id) })
-                .await
-                .ok_or_else(|| ControlError::invalid("the display isn't being recorded"))?;
+                .spawn(async move { pending.finish() })
+                .await;
             core.update(cx, |_, cx| cx.notify());
             Ok(json!({
                 "video": done.video,
