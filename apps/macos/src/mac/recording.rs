@@ -68,38 +68,55 @@ enum Slot<R> {
     Active { token: u64, recording: R },
 }
 
-/// What `request_stop` found for a display.
-#[derive(Debug, PartialEq, Eq)]
-pub enum StopRequest {
-    /// Nothing is recording it.
-    Nothing,
-    /// A start in flight was cancelled; there is nothing to finish writing.
-    Cancelled,
-    /// A recording is active: `stop` finishes it.
-    NeedsStop,
-}
-
 struct Registry<R> {
     slots: BTreeMap<DisplayId, Slot<R>>,
     shutting_down: bool,
     next_token: u64,
-    /// Starts that hold a `Ticket`, until their cleanup is done.
+    /// Starts holding a `Ticket` plus active recordings currently in `finish()`.
+    /// `any_active()` stays true and `stop_all()` waits until this reaches 0.
     in_flight: usize,
 }
 
-/// The registry and the signal that its in-flight starts have all ended.
-/// Generic over the recording so tests need no ScreenCaptureKit.
+/// The registry and the signal that its in-flight starts and finalizations
+/// have all ended. Generic over the recording so tests need no
+/// ScreenCaptureKit.
 struct Shared<R> {
     state: Mutex<Registry<R>>,
     idle: Condvar,
 }
 
 /// A reserved `Starting` slot. Dropping it frees the slot if it is still
-/// ours and wakes `wait_idle`, so every early return of `start` cleans up.
+/// ours and wakes `wait_idle`, so every early return or cancelled cleanup of
+/// `start_reserved` keeps `in_flight > 0` until teardown finishes.
 struct Ticket<'a, R> {
     shared: &'a Shared<R>,
     id: DisplayId,
     token: u64,
+}
+
+/// An active recording extracted from the registry to be finalized. Holding
+/// this guard keeps `in_flight > 0` so `any_active()` stays true and
+/// `stop_all()` waits for MP4, timeline, and sound finalization to finish.
+struct Finishing<'a, R> {
+    shared: &'a Shared<R>,
+    id: DisplayId,
+    recording: Option<R>,
+}
+
+/// Main-thread reservation for `start_reserved`, ensuring `end_display`
+/// running before the background worker starts always cancels this start.
+pub struct StartTicket(Ticket<'static, Recording>);
+
+/// Owned active recording taken synchronously on the main thread when a
+/// display ends, so a delayed background worker finishes only this recording
+/// and can never stop a successor on a reused display ID.
+pub struct PendingStop(Finishing<'static, Recording>);
+
+impl PendingStop {
+    /// Finalize this recording off the main thread. Blocking.
+    pub fn finish(self) {
+        let _ = finish(self.0);
+    }
 }
 
 impl<R> Shared<R> {
@@ -150,7 +167,8 @@ impl<R> Shared<R> {
     }
 
     fn any_active(&self) -> bool {
-        !self.lock().slots.is_empty()
+        let all = self.lock();
+        !all.slots.is_empty() || all.in_flight > 0
     }
 
     fn with_active<T>(&self, id: DisplayId, f: impl FnOnce(&mut R) -> T) -> Option<T> {
@@ -160,25 +178,19 @@ impl<R> Shared<R> {
         }
     }
 
-    /// Cancel a start in flight, or report that `stop` has work to do.
-    /// Quick: it only takes the lock, so the main thread may call it.
-    fn request_stop(&self, id: DisplayId) -> StopRequest {
-        match self.lock().slots.get_mut(&id) {
-            None => StopRequest::Nothing,
-            Some(Slot::Starting { cancelled, .. }) => {
-                *cancelled = true;
-                StopRequest::Cancelled
-            }
-            Some(Slot::Active { .. }) => StopRequest::NeedsStop,
-        }
-    }
-
-    /// Take the active recording of `id` out, or cancel a start in flight
-    /// (None).
-    fn take(&self, id: DisplayId) -> Option<R> {
+    /// Take the active recording of `id` out wrapped in a `Finishing` guard,
+    /// or cancel a start in flight (`None`).
+    fn take(&self, id: DisplayId) -> Option<Finishing<'_, R>> {
         let mut all = self.lock();
         match all.slots.remove(&id)? {
-            Slot::Active { recording, .. } => Some(recording),
+            Slot::Active { recording, .. } => {
+                all.in_flight += 1;
+                Some(Finishing {
+                    shared: self,
+                    id,
+                    recording: Some(recording),
+                })
+            }
             Slot::Starting { token, .. } => {
                 all.slots.insert(
                     id,
@@ -194,28 +206,43 @@ impl<R> Shared<R> {
 
     /// Take the active recording of `id` out, if it is still the one with
     /// `token`: a timer of an older recording finds a newer one and leaves it.
-    fn take_token(&self, id: DisplayId, token: u64) -> Option<R> {
+    fn take_token(&self, id: DisplayId, token: u64) -> Option<Finishing<'_, R>> {
         let mut all = self.lock();
         match all.slots.get(&id) {
             Some(Slot::Active { token: t, .. }) if *t == token => {}
             _ => return None,
         }
         match all.slots.remove(&id) {
-            Some(Slot::Active { recording, .. }) => Some(recording),
+            Some(Slot::Active { recording, .. }) => {
+                all.in_flight += 1;
+                Some(Finishing {
+                    shared: self,
+                    id,
+                    recording: Some(recording),
+                })
+            }
             _ => None,
         }
     }
 
     /// Refuse new starts, cancel those in flight and take out every active
-    /// recording to finish. Repeating it finds nothing more.
-    fn begin_shutdown(&self) -> Vec<(DisplayId, R)> {
+    /// recording wrapped in `Finishing`. Repeating it finds nothing new while
+    /// `wait_idle` still blocks until every in-flight finish or cancel ends.
+    fn begin_shutdown(&self) -> Vec<Finishing<'_, R>> {
         let mut all = self.lock();
         all.shutting_down = true;
         let mut taken = Vec::new();
         let ids: Vec<DisplayId> = all.slots.keys().copied().collect();
         for id in ids {
             match all.slots.remove(&id) {
-                Some(Slot::Active { recording, .. }) => taken.push((id, recording)),
+                Some(Slot::Active { recording, .. }) => {
+                    all.in_flight += 1;
+                    taken.push(Finishing {
+                        shared: self,
+                        id,
+                        recording: Some(recording),
+                    });
+                }
                 Some(Slot::Starting { token, .. }) => {
                     all.slots.insert(
                         id,
@@ -231,7 +258,7 @@ impl<R> Shared<R> {
         taken
     }
 
-    /// Wait until no start is in flight, at most `limit`. True if none is.
+    /// Wait until no start or finalization is in flight, at most `limit`.
     fn wait_idle(&self, limit: Duration) -> bool {
         let all = self.lock();
         let (all, _) = self
@@ -243,9 +270,18 @@ impl<R> Shared<R> {
 }
 
 impl<R> Ticket<'_, R> {
+    fn is_cancelled(&self) -> bool {
+        let all = self.shared.lock();
+        all.shutting_down
+            || !matches!(
+                all.slots.get(&self.id),
+                Some(Slot::Starting { token, cancelled: false }) if *token == self.token
+            )
+    }
+
     /// Make the recording active, unless the start was cancelled or the app
-    /// is quitting. Then the slot is gone and the recording comes back to
-    /// be torn down.
+    /// is quitting. On `Err(recording)`, the `Starting` slot and `in_flight`
+    /// count stay active until `Ticket` drops after teardown finishes.
     fn promote(&self, recording: R) -> Result<(), R> {
         let mut all = self.shared.lock();
         let ours = matches!(
@@ -253,12 +289,6 @@ impl<R> Ticket<'_, R> {
             Some(Slot::Starting { token, cancelled: false }) if *token == self.token
         );
         if !ours || all.shutting_down {
-            if matches!(
-                all.slots.get(&self.id),
-                Some(Slot::Starting { token, .. }) if *token == self.token
-            ) {
-                all.slots.remove(&self.id);
-            }
             return Err(recording);
         }
         all.slots.insert(
@@ -287,18 +317,33 @@ impl<R> Drop for Ticket<'_, R> {
     }
 }
 
-/// Deletes the timeline file of a start that didn't become a recording.
-struct PartialFile(Option<PathBuf>);
-
-impl PartialFile {
-    fn keep(&mut self) {
-        self.0 = None;
+impl<R> Finishing<'_, R> {
+    fn take_recording(&mut self) -> R {
+        self.recording.take().expect("Finishing consumed once")
     }
 }
 
-impl Drop for PartialFile {
+impl<R> Drop for Finishing<'_, R> {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
+        let mut all = self.shared.lock();
+        all.in_flight -= 1;
+        drop(all);
+        self.shared.idle.notify_all();
+    }
+}
+
+/// Deletes partial files of a start that didn't become an active recording.
+struct PartialFiles(Vec<PathBuf>);
+
+impl PartialFiles {
+    fn keep(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for PartialFiles {
+    fn drop(&mut self) {
+        for path in self.0.drain(..) {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -484,21 +529,36 @@ pub fn is_recording(id: DisplayId) -> bool {
     RECORDINGS.is_recording(id)
 }
 
-/// True while any display is starting or being recorded.
+/// True while any display is starting, being recorded, or finalizing.
 pub fn any_active() -> bool {
     RECORDINGS.any_active()
 }
 
-/// Cancel a start of display `id` in flight at once, and say whether an
-/// active recording needs `stop`, which blocks. Quick, so the main thread
-/// may call it when a display ends.
-pub fn request_stop(id: DisplayId) -> StopRequest {
-    RECORDINGS.request_stop(id)
+/// Reserve display `id` synchronously on the main thread before spawning
+/// `start_reserved`, so `end_display` running before the worker starts always
+/// cancels it.
+pub fn reserve(id: DisplayId) -> Result<StartTicket, String> {
+    RECORDINGS.reserve(id).map(StartTicket)
 }
 
-/// Start recording display `id`, whose label names the files. Blocking.
-pub fn start(id: DisplayId, label: &str) -> Result<(PathBuf, PathBuf, &'static str), String> {
-    let ticket = RECORDINGS.reserve(id)?;
+/// Cancel a start of display `id` in flight, or take its active recording
+/// synchronously so a background worker finishes only this recording.
+pub fn take_for_stop(id: DisplayId) -> Option<PendingStop> {
+    RECORDINGS.take(id).map(PendingStop)
+}
+
+const CANCELLED: &str = "the recording was cancelled before it started";
+
+/// Start recording the display reserved by `ticket`, whose label names the
+/// files. Blocking.
+pub fn start_reserved(
+    ticket: StartTicket,
+    label: &str,
+) -> Result<(PathBuf, PathBuf, &'static str), String> {
+    let id = ticket.0.id;
+    if ticket.0.is_cancelled() {
+        return Err(CANCELLED.into());
+    }
     if !SCRecordingOutput::is_available() {
         return Err("recording needs macOS 15 or later".into());
     }
@@ -572,7 +632,10 @@ pub fn start(id: DisplayId, label: &str) -> Result<(PathBuf, PathBuf, &'static s
     let start_mark = began.clone();
     let callbacks = RecordingCallbacks::new()
         .on_start(move || {
-            start_mark.lock().unwrap().get_or_insert_with(Instant::now);
+            start_mark
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(Instant::now);
         })
         .on_fail(move |error| {
             log::warn!("recording of display {id} failed: {error}");
@@ -586,6 +649,10 @@ pub fn start(id: DisplayId, label: &str) -> Result<(PathBuf, PathBuf, &'static s
     stream
         .add_recording_output(&output)
         .map_err(|e| e.to_string())?;
+    if ticket.0.is_cancelled() {
+        let _ = stream.remove_recording_output(&output);
+        return Err(CANCELLED.into());
+    }
     let logical = Size {
         width: bounds.width,
         height: bounds.height,
@@ -597,7 +664,7 @@ pub fn start(id: DisplayId, label: &str) -> Result<(PathBuf, PathBuf, &'static s
         .mode(0o600)
         .open(&timeline)
         .map_err(|e| format!("can't write {}: {e}", timeline.display()))?;
-    let mut partial = PartialFile(Some(timeline.clone()));
+    let mut partial = PartialFiles(vec![timeline.clone(), video.clone()]);
     let mut writer = BufWriter::new(file);
     writeln!(
         writer,
@@ -615,6 +682,14 @@ pub fn start(id: DisplayId, label: &str) -> Result<(PathBuf, PathBuf, &'static s
     .map_err(|e| e.to_string())?;
     writer.flush().map_err(|e| e.to_string())?;
     stream.start_capture().map_err(|e| e.to_string())?;
+    if ticket.0.is_cancelled() {
+        // Stop video immediately without starting the blocking sound stream.
+        let _ = stream.remove_recording_output(&output);
+        let _ = stream.stop_capture();
+        let _ = finished.recv_timeout(Duration::from_secs(5));
+        drop(writer);
+        return Err(CANCELLED.into());
+    }
     let sound = match start_sound(id, &sound_file) {
         Ok(sound) => Some(sound),
         Err(error) => {
@@ -640,50 +715,70 @@ pub fn start(id: DisplayId, label: &str) -> Result<(PathBuf, PathBuf, &'static s
         finished,
         actions: 0,
     };
-    if let Err(recording) = ticket.promote(recording) {
+    if let Err(recording) = ticket.0.promote(recording) {
         discard(recording);
-        return Err("the recording was cancelled before it started".into());
+        partial.keep();
+        return Err(CANCELLED.into());
     }
     partial.keep();
     // Stop a forgotten recording, if it is still this one.
-    let token = ticket.token;
+    let token = ticket.0.token;
+    drop(ticket);
     std::thread::spawn(move || {
         std::thread::sleep(LONGEST);
-        if let Some(recording) = RECORDINGS.take_token(id, token) {
+        if let Some(active) = RECORDINGS.take_token(id, token) {
             log::info!(
                 "recording of display {id} reached {} min; stopping it",
                 LONGEST.as_secs() / 60
             );
-            finish(id, recording);
+            finish(active);
         }
     });
     Ok((video, timeline, codec))
 }
 
-/// Tear down a recording that was cancelled before it became active: its
-/// streams, and the files nobody was told about.
+/// Tear down a recording that was cancelled before it became active: stop
+/// video and sound streams in parallel, then delete partial files nobody was
+/// told about. Runs while the `Ticket` still holds `in_flight > 0`.
 fn discard(recording: Recording) {
-    let _ = recording.stream.remove_recording_output(&recording.output);
-    let _ = recording.stream.stop_capture();
-    let _ = recording.finished.recv_timeout(Duration::from_secs(5));
-    if let Some(sound) = recording.sound {
-        sound
-            .running
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        let _ = sound.stream.remove_recording_output(&sound.output);
-        let _ = sound.stream.stop_capture();
-        let _ = sound.finished.recv_timeout(Duration::from_secs(5));
-        let _ = std::fs::remove_file(&sound.file);
-    }
-    drop(recording.writer);
-    let _ = std::fs::remove_file(&recording.video);
-    let _ = std::fs::remove_file(&recording.timeline);
+    let Recording {
+        sound,
+        stream,
+        output,
+        video,
+        timeline,
+        writer,
+        finished,
+        ..
+    } = recording;
+    std::thread::scope(|scope| {
+        let sound_handle = sound.map(|sound| {
+            scope.spawn(move || {
+                sound
+                    .running
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                let _ = sound.stream.remove_recording_output(&sound.output);
+                let _ = sound.stream.stop_capture();
+                let _ = sound.finished.recv_timeout(Duration::from_secs(5));
+                let _ = std::fs::remove_file(&sound.file);
+            })
+        });
+        let _ = stream.remove_recording_output(&output);
+        let _ = stream.stop_capture();
+        let _ = finished.recv_timeout(Duration::from_secs(5));
+        if let Some(handle) = sound_handle {
+            let _ = handle.join();
+        }
+    });
+    drop(writer);
+    let _ = std::fs::remove_file(&video);
+    let _ = std::fs::remove_file(&timeline);
 }
 
 /// Add a line to display `id`'s timeline, if it is being recorded:
 /// `event` with `t`, the seconds into the video.
 fn clock(recording: &Recording) -> Option<f64> {
-    (*recording.began.lock().unwrap())?;
+    (*recording.began.lock().unwrap_or_else(|e| e.into_inner()))?;
     recording
         .output
         .recorded_duration()
@@ -753,23 +848,26 @@ pub fn pointer(
 /// written. None if it wasn't being recorded; a start in flight is
 /// cancelled instead. Blocking.
 pub fn stop(id: DisplayId) -> Option<Done> {
-    let recording = RECORDINGS.take(id)?;
-    Some(finish(id, recording))
+    let active = RECORDINGS.take(id)?;
+    Some(finish(active))
 }
 
 /// Finish every recording before the app quits: refuse new ones, cancel
-/// those still starting and write out the active ones. Blocking, and safe
+/// those still starting, write out the active ones, and wait for any starts
+/// or finalizations already in flight on other threads. Blocking, and safe
 /// to call again.
 pub fn stop_all() {
-    for (id, recording) in RECORDINGS.begin_shutdown() {
-        finish(id, recording);
+    for active in RECORDINGS.begin_shutdown() {
+        finish(active);
     }
-    if !RECORDINGS.wait_idle(Duration::from_secs(5)) {
-        log::warn!("a recording was still starting when the app quit");
+    if !RECORDINGS.wait_idle(Duration::from_secs(12)) {
+        log::warn!("a recording was still finishing when the app quit");
     }
 }
 
-fn finish(id: DisplayId, mut recording: Recording) -> Done {
+fn finish(mut active: Finishing<'_, Recording>) -> Done {
+    let id = active.id;
+    let mut recording = active.take_recording();
     let last_clock = clock(&recording).unwrap_or(0.0);
     // Stop capture before any sidecar flush can wait on disk I/O.
     let _ = recording.stream.remove_recording_output(&recording.output);
@@ -792,7 +890,7 @@ fn finish(id: DisplayId, mut recording: Recording) -> Done {
     if let Err(error) = recording.writer.flush() {
         log::warn!("timeline footer flush: {error}");
     }
-    let video_began = *recording.began.lock().unwrap();
+    let video_began = *recording.began.lock().unwrap_or_else(|e| e.into_inner());
     let (heard, left_out, sound_problem) = match recording.sound {
         Some(sound) => finish_sound(sound, &recording.video, video_began, problem.is_none()),
         None => (
@@ -832,10 +930,22 @@ fn finish_sound(
         .store(false, std::sync::atomic::Ordering::Relaxed);
     let _ = sound.stream.remove_recording_output(&sound.output);
     let _ = sound.stream.stop_capture();
-    let heard: Vec<String> = sound.heard.lock().unwrap().iter().cloned().collect();
-    let left_out: Vec<String> = sound.left_out.lock().unwrap().iter().cloned().collect();
+    let heard: Vec<String> = sound
+        .heard
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .cloned()
+        .collect();
+    let left_out: Vec<String> = sound
+        .left_out
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .cloned()
+        .collect();
     let written = sound.finished.recv_timeout(Duration::from_secs(5));
-    let sound_began = *sound.began.lock().unwrap();
+    let sound_began = *sound.began.lock().unwrap_or_else(|e| e.into_inner());
     let problem = match (written, video_began, sound_began) {
         _ if !video_ok => Some("the video itself failed".to_string()),
         (Ok(Ok(())), Some(v), Some(a)) => {
@@ -921,61 +1031,102 @@ mod tests {
         assert!(!all.any_active());
         let again = all.reserve(1).unwrap();
         again.promote("two").unwrap();
-        assert_eq!(all.take(1), Some("two"));
+        drop(again);
+        let mut active = all.take(1).unwrap();
+        assert_eq!(active.take_recording(), "two");
     }
 
     #[test]
-    fn partial_file_goes_unless_kept() {
+    fn partial_files_go_unless_kept() {
         let dir = std::env::temp_dir().join(format!("as-recording-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (gone, kept) = (dir.join("gone"), dir.join("kept"));
-        std::fs::write(&gone, "x").unwrap();
+        let (gone_tl, gone_mp4, kept) = (
+            dir.join("gone.jsonl"),
+            dir.join("gone.mp4"),
+            dir.join("kept"),
+        );
+        std::fs::write(&gone_tl, "x").unwrap();
+        std::fs::write(&gone_mp4, "x").unwrap();
         std::fs::write(&kept, "x").unwrap();
-        drop(PartialFile(Some(gone.clone())));
-        let mut file = PartialFile(Some(kept.clone()));
-        file.keep();
-        drop(file);
-        assert!(!gone.exists());
+        drop(PartialFiles(vec![gone_tl.clone(), gone_mp4.clone()]));
+        let mut files = PartialFiles(vec![kept.clone()]);
+        files.keep();
+        drop(files);
+        assert!(!gone_tl.exists());
+        assert!(!gone_mp4.exists());
         assert!(kept.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn stop_while_starting_makes_promotion_fail() {
+    fn stop_while_starting_cancels_and_holds_slot_until_cleanup_drops_ticket() {
         let all: Shared<&str> = Shared::new();
         let ticket = all.reserve(1).unwrap();
-        // The display ends: `end_display` cancels from the main thread.
-        assert_eq!(all.request_stop(1), StopRequest::Cancelled);
-        assert_eq!(
-            all.take(1),
-            None,
-            "stop of a starting slot finishes nothing"
-        );
-        assert!(all.is_recording(1), "the slot stays until start cleans up");
+        assert!(!ticket.is_cancelled());
+        // The display ends: `take` cancels the starting slot without taking anything.
+        assert!(all.take(1).is_none());
+        assert!(ticket.is_cancelled());
+        assert!(all.is_recording(1), "slot stays held while start cleans up");
+        assert!(all.any_active());
         let torn_down = AtomicUsize::new(0);
         if let Err(recording) = ticket.promote("late") {
             assert_eq!(recording, "late");
+            // Still in_flight while teardown runs.
+            assert!(!all.wait_idle(Duration::from_millis(10)));
             torn_down.fetch_add(1, Ordering::SeqCst);
         }
         assert_eq!(torn_down.load(Ordering::SeqCst), 1);
-        assert!(!all.is_recording(1), "no orphan stays active");
-        assert!(!all.any_active());
         drop(ticket);
-        // A new start may follow at once.
+        assert!(!all.is_recording(1), "no orphan stays active after cleanup");
+        assert!(!all.any_active());
+        assert!(all.wait_idle(Duration::from_millis(10)));
+        // A new start may follow once cleanup is done.
         assert!(all.reserve(1).is_ok());
     }
 
     #[test]
-    fn request_stop_tells_active_from_starting_from_none() {
+    fn owned_take_never_stops_successor_on_reused_display_id() {
         let all: Shared<&str> = Shared::new();
-        assert_eq!(all.request_stop(1), StopRequest::Nothing);
+        let t1 = all.reserve(1).unwrap();
+        t1.promote("first").unwrap();
+        drop(t1);
+        // Display ends: main thread takes ownership of "first" synchronously.
+        let mut first_pending = all.take(1).unwrap();
+        assert!(all.take(1).is_none(), "second end call is a no-op");
+        // Display ID 1 is reused and starts a successor recording while "first" is still finalizing.
+        let t2 = all.reserve(1).unwrap();
+        t2.promote("second").unwrap();
+        drop(t2);
+        // "first" finishes in the background without touching "second".
+        assert_eq!(first_pending.take_recording(), "first");
+        drop(first_pending);
+        assert_eq!(all.with_active(1, |r| *r), Some("second"));
+    }
+
+    #[test]
+    fn quit_waits_for_already_finishing_recording_and_any_active_stays_true() {
+        let all: Shared<&str> = Shared::new();
         let ticket = all.reserve(1).unwrap();
-        assert_eq!(all.request_stop(1), StopRequest::Cancelled);
+        ticket.promote("one").unwrap();
         drop(ticket);
-        let ticket = all.reserve(2).unwrap();
-        ticket.promote("two").unwrap();
-        assert_eq!(all.request_stop(2), StopRequest::NeedsStop);
-        assert_eq!(all.take(2), Some("two"));
+        // Manual stop / end_display takes the recording before Quit begins.
+        let finishing = all.take(1).unwrap();
+        assert!(!all.is_recording(1));
+        assert!(
+            all.any_active(),
+            "Quit must hold while finish() is in flight"
+        );
+        // Quit calls begin_shutdown() + wait_idle().
+        assert!(all.begin_shutdown().is_empty());
+        assert!(!all.wait_idle(Duration::from_millis(20)));
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                drop(finishing);
+            });
+            assert!(all.wait_idle(Duration::from_secs(5)));
+        });
+        assert!(!all.any_active());
     }
 
     #[test]
@@ -989,11 +1140,16 @@ mod tests {
         drop(second);
         let starting = all.reserve(3).unwrap();
 
-        let mut taken = all.begin_shutdown();
+        let mut taken: Vec<(DisplayId, &str)> = all
+            .begin_shutdown()
+            .into_iter()
+            .map(|mut f| (f.id, f.take_recording()))
+            .collect();
         taken.sort();
         assert_eq!(taken, vec![(1, "one"), (2, "two")]);
         assert!(all.reserve(4).is_err(), "no start after shutdown begins");
         assert!(all.with_active(1, |_| ()).is_none());
+        assert!(starting.is_cancelled());
         assert!(
             !all.wait_idle(Duration::from_millis(20)),
             "a start is still in flight"
@@ -1028,13 +1184,20 @@ mod tests {
         let old = all.reserve(1).unwrap();
         old.promote("old").unwrap();
         let old_token = old.token;
-        assert_eq!(all.take(1), Some("old"));
+        drop(old);
+        let mut taken_old = all.take(1).unwrap();
+        assert_eq!(taken_old.take_recording(), "old");
+        drop(taken_old);
         let new = all.reserve(1).unwrap();
         new.promote("new").unwrap();
-        assert_ne!(old_token, new.token);
-        assert_eq!(all.take_token(1, old_token), None, "stale timer");
+        let new_token = new.token;
+        drop(new);
+        assert_ne!(old_token, new_token);
+        assert!(all.take_token(1, old_token).is_none(), "stale timer");
         assert!(all.is_recording(1));
-        assert_eq!(all.take_token(1, new.token), Some("new"));
+        let mut taken_new = all.take_token(1, new_token).unwrap();
+        assert_eq!(taken_new.take_recording(), "new");
+        drop(taken_new);
         assert!(!all.is_recording(1));
     }
 }

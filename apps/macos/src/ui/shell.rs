@@ -939,7 +939,7 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
                 std::thread::spawn(|| {
                     crate::mac::recording::stop_all();
                     crate::mac::devtools::end_agents(true);
-                    native::main_async(|| {
+                    native::main_runloop(|| {
                         crate::mac::update::when_disarmed(native::reply_terminate);
                     });
                 });
@@ -950,7 +950,7 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
                 crate::mac::recording::stop_all();
                 dismissal::execute(&plans, main.as_deref());
                 crate::mac::devtools::end_agents(true);
-                native::main_async(|| {
+                native::main_runloop(|| {
                     crate::mac::update::when_disarmed(native::reply_terminate);
                 });
             });

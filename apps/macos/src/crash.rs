@@ -127,10 +127,31 @@ fn boot_session() -> String {
 static MARKER_C: std::sync::atomic::AtomicPtr<libc::c_char> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
+/// Write end of the self-pipe that wakes the SIGTERM cleanup thread so
+/// recordings finalize outside signal context.
+static SIGTERM_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Set on the first SIGTERM so a second SIGTERM exits immediately instead of
+/// waiting for recording finalization.
+static SIGTERM_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// A logout or `kill` ends an accessory app with SIGTERM, often without
-/// its quit hook: that is a quit, not a crash. Remove the marker, then
-/// end as SIGTERM always did. Only async-signal-safe calls.
+/// its quit hook: that is a quit, not a crash. On the first SIGTERM, wake
+/// the background cleanup thread over a non-blocking pipe (async-signal-safe)
+/// so active recordings finalize cleanly before the process exits with
+/// SIGTERM. A second SIGTERM (or a missing pipe) unlinks the marker and
+/// re-raises SIGTERM immediately. Only async-signal-safe calls.
 extern "C" fn on_sigterm(_: libc::c_int) {
+    let first = !SIGTERM_SEEN.swap(true, std::sync::atomic::Ordering::AcqRel);
+    let fd = SIGTERM_PIPE.load(std::sync::atomic::Ordering::Acquire);
+    if first && fd >= 0 {
+        let byte: u8 = 1;
+        // SAFETY: `write` is async-signal-safe and the write end is non-blocking.
+        let n = unsafe { libc::write(fd, (&raw const byte).cast(), 1) };
+        if n == 1 {
+            return;
+        }
+    }
     let path = MARKER_C.load(std::sync::atomic::Ordering::Acquire);
     if !path.is_null() {
         // SAFETY: unlink, signal and raise are async-signal-safe; `path`
@@ -146,6 +167,65 @@ extern "C" fn on_sigterm(_: libc::c_int) {
     }
 }
 
+fn spawn_sigterm_watcher() {
+    let mut fds = [-1 as libc::c_int; 2];
+    // SAFETY: `pipe` writes two valid file descriptors on success.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return;
+    }
+    let (read_fd, write_fd) = (fds[0], fds[1]);
+    // SAFETY: setting FD_CLOEXEC and O_NONBLOCK on our newly created pipe fds.
+    unsafe {
+        for fd in [read_fd, write_fd] {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+        let wflags = libc::fcntl(write_fd, libc::F_GETFL);
+        if wflags >= 0 {
+            libc::fcntl(write_fd, libc::F_SETFL, wflags | libc::O_NONBLOCK);
+        }
+    }
+    let spawned = std::thread::Builder::new()
+        .name("sigterm-watcher".into())
+        .spawn(move || {
+            let mut byte = 0u8;
+            loop {
+                // SAFETY: reading 1 byte from our pipe read end.
+                let n = unsafe { libc::read(read_fd, (&raw mut byte).cast(), 1) };
+                if n > 0 {
+                    break;
+                }
+                if n == 0 {
+                    return;
+                }
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    return;
+                }
+            }
+            // Normal thread context: finalize active recordings, cancel starts,
+            // remove the running marker, flush logs, then end with SIGTERM.
+            crate::mac::recording::stop_all();
+            clean_quit();
+            let _ = crate::lifecycle::flush();
+            // SAFETY: restoring default SIGTERM disposition and re-raising.
+            unsafe {
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                libc::raise(libc::SIGTERM);
+            }
+        });
+    if spawned.is_ok() {
+        SIGTERM_PIPE.store(write_fd, std::sync::atomic::Ordering::Release);
+    } else {
+        // SAFETY: closing unused fds if thread spawn failed.
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+    }
+}
+
 fn catch_sigterm() {
     use std::os::unix::ffi::OsStrExt;
     if let Ok(path) = std::ffi::CString::new(marker_path().as_os_str().as_bytes())
@@ -158,6 +238,7 @@ fn catch_sigterm() {
             )
             .is_ok()
     {
+        spawn_sigterm_watcher();
         // SAFETY: installs a handler that makes only async-signal-safe calls.
         unsafe {
             libc::signal(
