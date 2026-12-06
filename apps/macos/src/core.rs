@@ -113,6 +113,10 @@ pub struct Core {
     /// Open Window Request tasks waiting to re-evaluate if the user switches
     /// Autonomy Mode or toggles `unrestricted` (#414).
     autonomy_waiters: Vec<futures::channel::oneshot::Sender<()>>,
+    /// Ref-counted in-flight Handover returns (`return_handovers` /
+    /// `send_home_from`), keyed by `(display, lifetime, window)` so stranded
+    /// Review Display recovery never races an active return (#414).
+    returning_handovers: HashMap<(DisplayId, u64, WindowId), u32>,
     forwarders: HashMap<DisplayId, Forwarder>,
     /// Lifetime-scoped live flags flipped permanently to `false` the moment a
     /// display ends, enters Review, or is removed, so off-thread placement,
@@ -235,6 +239,7 @@ impl Core {
             window_wait_serial: 0,
             window_notes: HashMap::new(),
             autonomy_waiters: Vec::new(),
+            returning_handovers: HashMap::new(),
             forwarders: HashMap::new(),
             live_flags: HashMap::new(),
             elements: HashMap::new(),
@@ -1468,6 +1473,7 @@ impl Core {
                 dest(true, ReturnCause::SessionStopped, home, true) == Dest::Transit
             });
         let from_label = self.displays.get(id).map(|d| d.label()).unwrap_or_default();
+        let from_lifetime = self.displays.get(id).map(|d| d.lifetime).unwrap_or(0);
         // After this update: sending a window home updates Core too.
         cx.spawn(async move |this, cx| {
             let Some(core) = this.upgrade() else {
@@ -1484,11 +1490,18 @@ impl Core {
                 // back while an earlier window moved, and a second give-back
                 // would race their move.
                 let Ok(given) = this.update(cx, |core, _| {
-                    core.displays
+                    let given = core
+                        .displays
                         .get(id)
-                        .is_some_and(|d| d.handovers().contains(&target))
+                        .is_some_and(|d| {
+                            d.lifetime == from_lifetime && d.handovers().contains(&target)
+                        })
                         .then(|| core.displays.give_back(id, target))
-                        .flatten()
+                        .flatten();
+                    if given.is_some() {
+                        core.begin_returning_handover(id, from_lifetime, window);
+                    }
+                    given
                 }) else {
                     return;
                 };
@@ -1505,6 +1518,9 @@ impl Core {
                 {
                     match crate::transit::send(&core, to, target, home, &from_label, cx).await {
                         crate::transit::Sent::Waits => {
+                            let _ = this.update(cx, |core, _| {
+                                core.end_returning_handover(id, from_lifetime, window);
+                            });
                             log::info!("display {id}: window {window} waits on the Transit Display as the display ended");
                             continue;
                         }
@@ -1512,9 +1528,15 @@ impl Core {
                             let Ok(task) = shell
                                 .update(cx, |shell, cx| shell.send_home(target, to, Some(*back), cx))
                             else {
+                                let _ = this.update(cx, |core, _| {
+                                    core.end_returning_handover(id, from_lifetime, window);
+                                });
                                 return;
                             };
                             let home = task.await;
+                            let _ = this.update(cx, |core, _| {
+                                core.end_returning_handover(id, from_lifetime, window);
+                            });
                             log::info!("display {id}: window {window} went home from the Transit Display as its setting went off: {home}");
                             continue;
                         }
@@ -1524,9 +1546,16 @@ impl Core {
                 let Ok(task) = shell.update(cx, |shell, cx| {
                     shell.send_home_if_there(target, id, Some(given), cx)
                 }) else {
+                    let _ = this.update(cx, |core, _| {
+                        core.end_returning_handover(id, from_lifetime, window);
+                    });
                     return;
                 };
-                if task.await {
+                let left = task.await;
+                let _ = this.update(cx, |core, _| {
+                    core.end_returning_handover(id, from_lifetime, window);
+                });
+                if left {
                     log::info!("display {id}: window {window} went back to the user as the display ended");
                 } else {
                     log::warn!("display {id}: window {window} didn't leave the ended display; it stays a Handover there");
@@ -1603,6 +1632,42 @@ impl Core {
         let (tx, rx) = futures::channel::oneshot::channel();
         self.autonomy_waiters.push(tx);
         rx
+    }
+
+    pub fn begin_returning_handover(
+        &mut self,
+        display: DisplayId,
+        lifetime: u64,
+        window: WindowId,
+    ) {
+        *self
+            .returning_handovers
+            .entry((display, lifetime, window))
+            .or_insert(0) += 1;
+    }
+
+    pub fn end_returning_handover(&mut self, display: DisplayId, lifetime: u64, window: WindowId) {
+        if let Some(count) = self
+            .returning_handovers
+            .get_mut(&(display, lifetime, window))
+        {
+            if *count <= 1 {
+                self.returning_handovers
+                    .remove(&(display, lifetime, window));
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    pub fn is_returning_handover(
+        &self,
+        display: DisplayId,
+        lifetime: u64,
+        window: WindowId,
+    ) -> bool {
+        self.returning_handovers
+            .contains_key(&(display, lifetime, window))
     }
 
     fn wake_autonomy_waiters(&mut self) {

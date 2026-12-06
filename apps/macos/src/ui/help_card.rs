@@ -458,7 +458,9 @@ impl HelpCard {
                         .h(px(BUTTONS))
                         .flex()
                         .gap(px(8.))
-                        .child(
+                        .child({
+                            let request_id =
+                                display.requests.get(RequestKind::Window).map(|r| r.id);
                             card_button(
                                 "window-give",
                                 t("Hand Over", "交给它"),
@@ -468,11 +470,13 @@ impl HelpCard {
                             .flex_1()
                             .on_click(move |_, _, cx| {
                                 tell(&give, cx, move |shell, cx| {
-                                    shell.answer_window(id, true, cx);
+                                    shell.answer_window(id, request_id, true, cx);
                                 })
-                            }),
-                        )
-                        .child(
+                            })
+                        })
+                        .child({
+                            let request_id =
+                                display.requests.get(RequestKind::Window).map(|r| r.id);
                             card_button("window-keep", keep_label, Tone::Plain, &theme)
                                 .px(px(16.))
                                 // One line, however long the holder's name.
@@ -481,10 +485,10 @@ impl HelpCard {
                                 .whitespace_nowrap()
                                 .on_click(move |_, _, cx| {
                                     tell(&keep, cx, move |shell, cx| {
-                                        shell.answer_window(id, false, cx);
+                                        shell.answer_window(id, request_id, false, cx);
                                     })
-                                }),
-                        ),
+                                })
+                        }),
                 )
                 .into_any_element();
         }

@@ -940,6 +940,17 @@ pub fn on_display(display: DisplayId) -> Vec<Window> {
     on
 }
 
+/// Whether `target` is physically located on `display` by on-screen geometry
+/// alone, ignoring `RECORDED_OWNERS` (#414).
+pub fn physically_on_display(display: DisplayId, target: WindowTarget) -> bool {
+    let windows = all();
+    let online = online_display_areas();
+    let owners = BTreeMap::new();
+    filter_on_display(display, &windows, &online, &owners)
+        .into_iter()
+        .any(|w| w.target == target)
+}
+
 /// Windows on a physical User Display, including system permission dialogs,
 /// alerts and modal panels above layer 8 (excluding the menu bar and status
 /// items at layers 24-25).

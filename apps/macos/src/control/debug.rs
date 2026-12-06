@@ -945,7 +945,7 @@ async fn debug_answer_window(
     }
     let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
     let answered = shell
-        .update(cx, |shell, cx| shell.answer_window(id, give, cx))
+        .update(cx, |shell, cx| shell.answer_window(id, None, give, cx))
         .map_err(|e| ControlError::failed(e.to_string()))?;
     Ok(json!({ "answered": answered }))
 }

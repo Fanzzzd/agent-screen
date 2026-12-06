@@ -3643,12 +3643,18 @@ impl Shell {
     }
 
     /// The user answers a Window Request from the card: a window given
-    /// goes over as a Handover. False when there was no request.
-    pub fn answer_window(&mut self, id: DisplayId, give: bool, cx: &mut Context<Self>) -> bool {
+    /// goes over as a Handover. False when there was no matching request.
+    pub fn answer_window(
+        &mut self,
+        id: DisplayId,
+        request: Option<RequestId>,
+        give: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let answer = if give { Answer::Give } else { Answer::Keep };
         self.core
             .update(cx, |core, cx| {
-                core.answer(id, Kind::Window, None, answer, cx)
+                core.answer(id, Kind::Window, request, answer, cx)
             })
             .is_ok()
     }
@@ -5895,10 +5901,10 @@ impl Shell {
             "card-take-over" => self.open_for_help(id, cx),
             "card-open" => self.card_open(id, cx),
             "card-give" => {
-                self.answer_window(id, true, cx);
+                self.answer_window(id, None, true, cx);
             }
             "card-keep" => {
-                self.answer_window(id, false, cx);
+                self.answer_window(id, None, false, cx);
             }
             "card-continue" => {
                 self.answer_control(id, true, cx);
@@ -7046,12 +7052,16 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Task<bool> {
         let home = given.as_ref().and_then(GivenBack::home);
-        let ticket = self.core.update(cx, |core, _| {
+        let (ticket, return_lt) = self.core.update(cx, |core, _| {
             // Taking a window back says the app is the user's now: its
             // later windows stay on the user's screen, even one it opens
             // beside a window of its own still on the display.
             core.kept_catches.retain(|(_, k)| k.pid() != target.pid);
-            core.pending_returns.take_back(id, target.pid)
+            let lt = core.displays.get(id).map(|d| d.lifetime);
+            if let Some(lt) = lt {
+                core.begin_returning_handover(id, lt, target.window_id);
+            }
+            (core.pending_returns.take_back(id, target.pid), lt)
         });
         // Nor does the agent's cold start of it count any more.
         crate::mac::catch::end_cold_start(id, target.pid);
@@ -7110,7 +7120,16 @@ impl Shell {
                         if let Some(given) = given {
                             core.displays.give_back_failed_on(id, given);
                         }
+                        if let Some(lt) = return_lt {
+                            core.end_returning_handover(id, lt, target.window_id);
+                        }
                         cx.notify();
+                    })
+                });
+            } else if let Some(lt) = return_lt {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.core.update(cx, |core, _| {
+                        core.end_returning_handover(id, lt, target.window_id);
                     })
                 });
             }

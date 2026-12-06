@@ -272,11 +272,24 @@ impl<H> Displays<H> {
             );
         };
         let stranded_review = allow_stranded_review && holder.is_ended();
+        let holder_was_returned = holder.returned.contains(&window);
         // The user took it back from `from`, it went to another session
         // meanwhile, or `from` let it go or is a new display with a reused
         // id: `from` has nothing to give unless the caller verified it is still
         // physically stranded on an ended Review Display.
-        if !stranded_review && (holder.returned.contains(&window) || !holder.holds(target)) {
+        if !stranded_review && (holder_was_returned || !holder.holds(target)) {
+            return Err(format!(
+                "display {from} no longer has the window. Call place_window again"
+            ));
+        }
+        // Stranded review recovery must never bypass another live session's
+        // Window Turn if a different live display currently holds the window.
+        if stranded_review
+            && self
+                .list
+                .iter()
+                .any(|d| d.id != from && d.id != to && d.is_live() && d.holds(target))
+        {
             return Err(format!(
                 "display {from} no longer has the window. Call place_window again"
             ));
@@ -292,7 +305,8 @@ impl<H> Displays<H> {
             );
         }
         // Every display outside the asker's session that records it lets
-        // it go: normally only `from`.
+        // it go: normally only `from`. Stranded review recovery only strips
+        // non-live displays so it never clears a live display's record.
         let mut removed = Vec::new();
         let mut given_before = Vec::new();
         let ids: Vec<DisplayId> = self
@@ -301,6 +315,7 @@ impl<H> Displays<H> {
             .filter(|d| {
                 d.id != to
                     && !self.same_session(d.id, to)
+                    && (!stranded_review || !d.is_live() || d.id == from)
                     && (d.id == from || d.records.contains_key(&window))
             })
             .map(|d| d.id)
@@ -347,7 +362,7 @@ impl<H> Displays<H> {
             .filter(|r| r.origin == Origin::HandedOver);
         let record = Record {
             target,
-            origin: if handover.is_some() {
+            origin: if handover.is_some() || (stranded_review && holder_was_returned) {
                 Origin::HandedOver
             } else {
                 Origin::Placed
@@ -1494,12 +1509,16 @@ mod tests {
         assert!(d.transfer(7, 8, w).is_err());
 
         // Confirmed stranded Review Display transfer succeeds (even for the same
-        // session that ended display 7) and clears returned.
+        // session that ended display 7), clears returned, and preserves
+        // Origin::HandedOver because display 7 had marked it returned.
         let moved = d
             .transfer_stranded_on_review(7, 8, w)
             .expect("stranded review transfer");
         assert!(!d.get(7).unwrap().returned.contains(&w.window_id));
-        assert!(d.get(8).unwrap().records.contains_key(&w.window_id));
+        assert_eq!(
+            d.get(8).unwrap().records.get(&w.window_id).unwrap().origin,
+            Origin::HandedOver
+        );
 
         // Rolling back restores `7.returned` and removes the provisional record on 8.
         d.undo_transfer(moved);
@@ -1516,6 +1535,13 @@ mod tests {
         );
         d.get_mut(9).unwrap().returned.insert(w.window_id);
         assert!(d.transfer_stranded_on_review(9, 8, w).is_err());
+
+        // If a different live display currently holds `w`, stranded review recovery
+        // from ended display 7 must fail instead of stealing from live display 9.
+        d.get_mut(9).unwrap().returned.remove(&w.window_id);
+        d.claim_on(9, w, Origin::Placed, None);
+        assert!(d.transfer_stranded_on_review(7, 8, w).is_err());
+        assert!(d.get(9).unwrap().records.contains_key(&w.window_id));
     }
 
     #[test]

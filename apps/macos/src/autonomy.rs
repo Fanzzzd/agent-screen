@@ -34,6 +34,9 @@ static CLIENTS: Mutex<BTreeMap<u64, String>> = Mutex::new(BTreeMap::new());
 /// read `Core`.
 static ADDED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
+/// Kept Windows mirrored for off-thread pre-move authorization checks (#414).
+static KEPT: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
 #[derive(Clone)]
 struct Snapshot {
     mode: Mode,
@@ -90,6 +93,35 @@ pub fn user_displays() -> bool {
 /// Whether Agent Screen's safety blocks are disabled, from any thread.
 pub fn unrestricted() -> bool {
     UNRESTRICTED.load(Ordering::Acquire)
+}
+
+/// Whether `bundle` is currently Protected, callable from any thread.
+pub fn is_protected_now(bundle: Option<&str>) -> bool {
+    if unrestricted() {
+        return false;
+    }
+    let added = ADDED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    autonomy::protected(bundle, &clients(), &added)
+}
+
+/// Whether `window` is currently Kept, callable from any thread.
+pub fn is_kept_now(window: u32) -> bool {
+    KEPT.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&window)
+}
+
+/// Live off-thread check that an automatic Review Display transfer is still
+/// authorized right before native window placement (#414).
+pub fn review_window_allowed_now(window: u32, bundle: Option<&str>) -> bool {
+    let hands = crate::mac::activity::hands();
+    let subject = autonomy::Subject {
+        protected: is_protected_now(bundle),
+        kept: is_kept_now(window),
+        ..autonomy::Subject::default()
+    };
+    autonomy::decide(mode(), autonomy::Crossing::ReviewWindow, subject, &hands)
+        == autonomy::Decision::Go
 }
 
 /// `get_diagnostics`' `autonomy`: the mode, the stored one, why YOLO last
@@ -438,12 +470,18 @@ impl Autonomy {
     pub fn keep(&mut self, window: u32) {
         if window != 0 {
             self.kept.keep(window);
+            KEPT.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(window);
         }
     }
 
     /// The user handed it over themselves, or their words named it.
     pub fn release(&mut self, window: u32) {
         self.kept.release(window);
+        KEPT.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&window);
     }
 
     /// `get_diagnostics`' shape, from the main thread.
