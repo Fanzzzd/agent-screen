@@ -2613,23 +2613,34 @@ fn is_app_active(pid: i32) -> bool {
     focused_app_pid().is_none_or(|p| p == pid) || super::app::frontmost_pid() == Some(pid)
 }
 
-fn select_all_focus_state(target: WindowTarget, is_front: bool) -> (Option<Element>, FocusedState) {
+fn select_all_focus_state(target: WindowTarget) -> (Option<Element>, FocusedState) {
+    // Sample app activation BOTH before and after the blocking AX lookup so
+    // an app coming forward during `AXFocusedUIElement` or parent traversal
+    // never slips through as a background app eligible for `FirstText`.
+    let front_before = is_app_active(target.pid);
     // Distinguish genuine absence of a focused element from AX read failure,
     // and resolve window ownership strictly via `AXParent` (no `AXWindow`
     // fallback, which would misattribute a sheet's element to its host).
     match try_element_attribute(&application(target.pid), "AXFocusedUIElement") {
-        Err(_) => (
-            None,
-            classify_select_all_focus(Err(()), None, target.window_id, is_front, false),
-        ),
-        Ok(None) => (
-            None,
-            classify_select_all_focus(Ok(false), None, target.window_id, is_front, false),
-        ),
+        Err(_) => {
+            let is_front = front_before || is_app_active(target.pid);
+            (
+                None,
+                classify_select_all_focus(Err(()), None, target.window_id, is_front, false),
+            )
+        }
+        Ok(None) => {
+            let is_front = front_before || is_app_active(target.pid);
+            (
+                None,
+                classify_select_all_focus(Ok(false), None, target.window_id, is_front, false),
+            )
+        }
         Ok(Some(el)) => {
             let owner = strict_enclosing_window_id(&el);
             let has_text =
                 owner == Some(target.window_id) && string_attribute(&el, "AXValue").is_some();
+            let is_front = front_before || is_app_active(target.pid);
             let state =
                 classify_select_all_focus(Ok(true), owner, target.window_id, is_front, has_text);
             (Some(el), state)
@@ -2642,14 +2653,11 @@ pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
     if stopped() {
         return false;
     }
-    let is_front = is_app_active(target.pid);
+    let (focused_el, state) = select_all_focus_state(target);
     if stopped() {
         return false;
     }
-    let (focused_el, state) = select_all_focus_state(target, is_front);
-    if stopped() {
-        return false;
-    }
+    let mut from_first_text = false;
     let focused = match select_all_target(state) {
         SelectAllTarget::Focused => focused_el,
         // A non-text element has focus, ownership is unreadable, or another
@@ -2662,6 +2670,7 @@ pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
         // App Turn wait. Require `Some(true)` so a refused focus write never
         // suppresses the native Cmd+A chord.
         SelectAllTarget::FirstText => {
+            from_first_text = true;
             let window = window_or_sheet(target);
             window.and_then(|window| {
                 if stopped() {
@@ -2670,9 +2679,8 @@ pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
                 let field = first_text(&window, 0, &mut 0)?;
                 set_attribute_if(&field, "AXFocused", CFBoolean::new(true), || {
                     !stopped()
-                        && !is_app_active(target.pid)
                         && matches!(
-                            select_all_target(select_all_focus_state(target, false).1),
+                            select_all_target(select_all_focus_state(target).1),
                             SelectAllTarget::FirstText
                         )
                         && !stopped()
@@ -2723,7 +2731,24 @@ pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
     else {
         return false;
     };
-    set_attribute_if(&focused, "AXSelectedTextRange", &value, || !stopped()).unwrap_or(false)
+    // Re-verify live focus after App Turn admission so a list, button, or
+    // different field that gained focus during the 100-600 ms settle loop
+    // keeps its native Cmd+A instead of having `focused` overwritten.
+    set_attribute_if(&focused, "AXSelectedTextRange", &value, || {
+        if stopped() {
+            return false;
+        }
+        let (now_focused, now_state) = select_all_focus_state(target);
+        if stopped() {
+            return false;
+        }
+        match select_all_target(now_state) {
+            SelectAllTarget::Focused => now_focused.as_ref().is_some_and(|el| **el == *focused),
+            SelectAllTarget::FirstText => from_first_text,
+            SelectAllTarget::Key => false,
+        }
+    })
+    .unwrap_or(false)
 }
 
 /// The first text area or field under `element`, depth first.

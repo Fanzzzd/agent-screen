@@ -205,6 +205,19 @@ fn select(source: &Source) {
     on_main(|| unsafe { TISSelectInputSource(source.0) });
 }
 
+/// Select `source` on the main queue ONLY if `allowed()` still returns `true`
+/// once running on the main queue, so Takeover starting while the dispatch is
+/// queued never lets Keyboard Borrow switch the user's input source.
+fn select_if(source: &Source, allowed: &(impl Fn() -> bool + Sync)) -> bool {
+    on_main(|| {
+        if !allowed() {
+            return false;
+        }
+        unsafe { TISSelectInputSource(source.0) };
+        true
+    })
+}
+
 fn id_of(source: &Source) -> String {
     on_main(|| source_id(source.0))
 }
@@ -277,7 +290,7 @@ pub fn type_keys(
     source: Option<&str>,
     wake: impl FnOnce(),
     mode: agent_screen_model::autonomy::Mode,
-    cancelled: impl Fn() -> bool,
+    cancelled: impl Fn() -> bool + Sync,
 ) -> Result<Typed, String> {
     if cancelled() {
         return Ok(Typed::Cancelled(0));
@@ -337,12 +350,11 @@ pub fn type_keys(
 
     // The source first: switching in the agent's app would commit what its
     // input method still holds from the last call.
-    if let Some(wanted) = &wanted {
-        if cancelled() {
-            release(None);
-            return Ok(Typed::Cancelled(0));
-        }
-        select(wanted);
+    if let Some(wanted) = &wanted
+        && !select_if(wanted, &|| !cancelled())
+    {
+        release(None);
+        return Ok(Typed::Cancelled(0));
     }
     // The agent's app comes to the front, its window key, the pointer
     // where it is.

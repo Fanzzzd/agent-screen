@@ -627,6 +627,9 @@ pub fn tab(
         }
         std::thread::sleep(Duration::from_millis(30));
     }
+    if stopped() {
+        return Err(BesideError::Stopped);
+    }
     Ok((element, name))
 }
 

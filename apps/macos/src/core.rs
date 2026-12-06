@@ -2042,7 +2042,9 @@ impl Core {
                 crate::lifecycle::note("released", id, "");
                 self.reclaim_soon(cx);
             }
-            self.forwarders.remove(&id);
+            if let Some(forwarder) = self.forwarders.remove(&id) {
+                forwarder.stop_agent(true);
+            }
             self.elements.retain(|(display, _), _| *display != id);
             self.tucked.remove(&id);
             // The old side may have thawed: what waits there crosses.

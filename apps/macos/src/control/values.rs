@@ -303,19 +303,24 @@ pub(super) fn inserted_read(
                 }
                 let confirmed_present = match before_text {
                     Some(b) => {
-                        // Accept an exact replacement of the pre-write selected
-                        // range (e.g. replacing selected `"old abc"` with `"abc"`
-                        // preserves the occurrence count), or a strict increase
-                        // in occurrences of `needle` against `before`.
+                        // When replacing a known non-empty pre-write selection,
+                        // require exact (or newline-normalized) match against
+                        // the expected replacement so an unrelated concurrent
+                        // edit like `"old abc"` -> `"new abc abc"` cannot spoof
+                        // `Applied`. Only fall back to occurrence-count increase
+                        // when no non-empty replacement target is known.
                         let matches_replacement = expected_replacement
                             .as_deref()
                             .is_some_and(|exp| text.as_str() == exp)
                             || expected_replacement_norm
                                 .as_deref()
                                 .is_some_and(|exp| normalize_newlines(text) == exp);
-                        !matched_before
-                            && (matches_replacement
-                                || text.matches(needle).count() > b.matches(needle).count())
+                        if expected_replacement.is_some() {
+                            !matched_before && matches_replacement
+                        } else {
+                            !matched_before
+                                && text.matches(needle).count() > b.matches(needle).count()
+                        }
                     }
                     None if before_unavailable => {
                         // Baseline read timed out or errored: we cannot rule
@@ -2024,6 +2029,23 @@ mod tests {
             || false,
         );
         assert_eq!(out_unrelated_replace, InsertOutcome::ChangedOther);
+        // Unrelated edit `"old abc"` -> `"new abc abc"` with all of `"old abc"`
+        // selected increases `abc` count from 1 to 2, yet does NOT match
+        // expected replacement `"abc"` and must NOT report Applied (even after
+        // an uncertain write).
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let out_unrelated_higher_count = inserted_read(
+            &crate::mac::ax::StringRead::Text("old abc".into()),
+            Some((0, 7)),
+            "abc",
+            false,
+            false,
+            |_| crate::mac::ax::StringRead::Text("new abc abc".into()),
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+            || false,
+        );
+        assert_eq!(out_unrelated_higher_count, InsertOutcome::ChangedOther);
         // Budget exhausted before any read runs (even when `before` is None)
         // must return TimedOut, NEVER Unchanged recommending retyping.
         let out_no_read = inserted(

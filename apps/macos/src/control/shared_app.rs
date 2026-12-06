@@ -271,6 +271,7 @@ async fn check_focus(b: Beside, what: &str, cx: &AsyncApp) -> Result<(), Control
 
 /// A click in the agent's window beside the user's. Nothing is posted: a
 /// field under the point is picked for `type`, a control pressed.
+#[allow(clippy::too_many_arguments)]
 pub async fn click(
     id: DisplayId,
     point: (f64, f64),
@@ -278,6 +279,7 @@ pub async fn click(
     left: bool,
     count: i64,
     modifiers: bool,
+    forwarder: &crate::mac::input::Forwarder,
     cx: &AsyncApp,
 ) -> Result<Value, ControlError> {
     let n = names(b);
@@ -295,7 +297,7 @@ pub async fn click(
             ),
         ));
     }
-    press_at(id, point, b.target, why, Some(b), cx).await
+    press_at(id, point, b.target, why, Some(b), forwarder, cx).await
 }
 
 /// Why nothing is posted to a window of the user's front app whose
@@ -424,6 +426,7 @@ pub async fn element_refusal(
 /// accessibility didn't say which window has focus. Nothing is posted,
 /// as beside the user's window: a press or a picked field through
 /// accessibility, or a refusal.
+#[allow(clippy::too_many_arguments)]
 pub async fn click_unverified(
     id: DisplayId,
     point: (f64, f64),
@@ -431,6 +434,7 @@ pub async fn click_unverified(
     left: bool,
     count: i64,
     modifiers: bool,
+    forwarder: &crate::mac::input::Forwarder,
     cx: &AsyncApp,
 ) -> Result<Value, ControlError> {
     let why = unverified(target, "click");
@@ -442,7 +446,7 @@ pub async fn click_unverified(
             ),
         ));
     }
-    press_at(id, point, target, why, None, cx).await
+    press_at(id, point, target, why, None, forwarder, cx).await
 }
 
 /// A posted press, drag or click on `at` that would reach a window of the
@@ -549,8 +553,22 @@ async fn press_at(
     target: WindowTarget,
     why: String,
     check: Option<Beside>,
+    forwarder: &crate::mac::input::Forwarder,
     cx: &AsyncApp,
 ) -> Result<Value, ControlError> {
+    let stopped_before = || {
+        ControlError::takeover(format!(
+            "the user took over display {id} during the click, and nothing was sent. Call wait_for_control to wait until they hand it back."
+        ))
+    };
+    let stopped_after = || {
+        ControlError::takeover(format!(
+            "the user took over display {id} during the click, and nothing more was sent; the press may already have landed. Call wait_for_control to wait until they hand it back."
+        ))
+    };
+    if forwarder.agent_stopped() {
+        return Err(stopped_before());
+    }
     let hit = off(cx, move || {
         let hit = beside::hit(target, point);
         match hit {
@@ -639,16 +657,37 @@ async fn press_at(
         ));
     }
     let started = Instant::now();
+    if forwarder.agent_stopped() {
+        return Err(stopped_before());
+    }
     let watcher = match press_check() {
         true => Some(Watcher::new(id, target, &element, cx).await),
         false => None,
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_before());
+    }
     let before = match &watcher {
         Some(w) => Some(w.read(true, true, cx).await),
         None => None,
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_before());
+    }
     let read = started.elapsed();
-    let pressed = off(cx, move || ax::action_result(element.get(), "AXPress")).await;
+    let stop_check = forwarder.clone();
+    let pressed = off(cx, move || {
+        if stop_check.agent_stopped() {
+            return None;
+        }
+        ax::action_result_if(element.get(), "AXPress", || !stop_check.agent_stopped())
+    })
+    .await;
+    let pressed = match pressed {
+        None if forwarder.agent_stopped() => return Err(stopped_before()),
+        None => ax::Action::NotTaken,
+        Some(action) => action,
+    };
     if pressed == ax::Action::NotTaken {
         return Err(blocked(
             target,
@@ -658,9 +697,15 @@ async fn press_at(
         ));
     }
     let seen = match (&watcher, before) {
-        (Some(w), Some(before)) => w.after(before, cx).await,
+        (Some(w), Some(before)) => match w.after(before, forwarder, cx).await {
+            Ok(seen) => seen,
+            Err(()) => return Err(stopped_after()),
+        },
         _ => Effect::Unknown,
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_after());
+    }
     log::info!(
         "shared app: press on {label:?}: {seen:?}, before {} ms, all {} ms",
         read.as_millis(),
@@ -783,18 +828,30 @@ impl Watcher {
     }
 
     /// Watch for the press's effect, up to `EFFECT_WAIT`: the cheap
-    /// signals every 50 ms, the whole page once at the end.
-    async fn after(&self, before: Watch, cx: &AsyncApp) -> Effect {
+    /// signals every 50 ms, the whole page once at the end. Returns `Err(())`
+    /// if Takeover starts while polling.
+    async fn after(
+        &self,
+        before: Watch,
+        forwarder: &crate::mac::input::Forwarder,
+        cx: &AsyncApp,
+    ) -> Result<Effect, ()> {
         let started = Instant::now();
         loop {
+            if forwarder.agent_stopped() {
+                return Err(());
+            }
             let last = started.elapsed() >= EFFECT_WAIT;
             let now = self.read(false, last, cx).await;
+            if forwarder.agent_stopped() {
+                return Err(());
+            }
             let seen = effect(before, now);
             if seen == Effect::Seen {
                 log::info!("shared app: a press changed {before:?} to {now:?}");
             }
             if seen == Effect::Seen || last {
-                return seen;
+                return Ok(seen);
             }
             cx.background_executor()
                 .timer(Duration::from_millis(50))
@@ -1047,11 +1104,17 @@ pub async fn key(
     }
     let seen = match (before, answer) {
         (Some(before), Some(_)) => match &watcher {
-            Some(w) => Some(w.after(before, cx).await),
+            Some(w) => match w.after(before, forwarder, cx).await {
+                Ok(seen) => Some(seen),
+                Err(()) => return Err(stopped_err()),
+            },
             None => None,
         },
         _ => None,
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     check_focus(b, &format!("The key {name}"), cx).await?;
     let what = format!(
         "{app} is the user's front app with their window {user} focused, so {name} was not posted: it went to \"{label}\" in your window through accessibility, by {how}",

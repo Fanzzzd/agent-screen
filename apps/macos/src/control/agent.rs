@@ -2123,6 +2123,10 @@ async fn click_action(
             queued_click(core, connection, id, point, click, modifiers, aim, p, cx).await,
         ));
     }
+    // Capture the display's Forwarder before any `.await` so tearing down the
+    // display mid-call stops this handle instead of letting a later lookup
+    // fabricate a fresh unstopped Forwarder.
+    let forwarder = core.update(cx, |c, _| c.forwarder(id));
     // Check foreign-display ownership and find the top window in one
     // window-list pass. A window of the user's front app, beside the
     // window they work in: a posted click would make it key and take
@@ -2173,13 +2177,17 @@ async fn click_action(
             .shared(front == Front::FocusUnknown && shared_app::user_window(target.pid, cx).await);
         match (front, focused) {
             (Front::OtherFocused, Some(focused)) => {
+                if forwarder.agent_stopped() {
+                    return Err(stopped_input(id, "the click", false));
+                }
                 // Keys go to this window from now on, as after a
                 // click. The app is in front, so this sends no
                 // focus record.
-                show_pointer(core, id, point, true, cx).focus(target).await;
+                show_pointer(core, id, point, true, cx);
+                forwarder.focus(target).await;
                 let beside = Beside { target, focused };
                 return Ok(Arm::Early(
-                    shared_app::click(id, point, beside, left, count, !plain, cx)
+                    shared_app::click(id, point, beside, left, count, !plain, &forwarder, cx)
                         .await
                         .and_then(reply),
                 ));
@@ -2187,17 +2195,25 @@ async fn click_action(
             // The user's window may have focus: no focus record,
             // and nothing posted (#110).
             _ if shared => {
+                if forwarder.agent_stopped() {
+                    return Err(stopped_input(id, "the click", false));
+                }
                 show_pointer(core, id, point, true, cx);
                 return Ok(Arm::Early(
-                    shared_app::click_unverified(id, point, target, left, count, !plain, cx)
-                        .await
-                        .and_then(reply),
+                    shared_app::click_unverified(
+                        id, point, target, left, count, !plain, &forwarder, cx,
+                    )
+                    .await
+                    .and_then(reply),
                 ));
             }
             _ => {}
         }
     }
-    let forwarder = show_pointer(core, id, point, true, cx);
+    if forwarder.agent_stopped() {
+        return Err(stopped_input(id, "the click", false));
+    }
+    show_pointer(core, id, point, true, cx);
     // A queued element click checks the user's focus again as it goes out.
     let check_front = own.is_some();
     // An app that shows its pop-ups only while in front closes the one
@@ -3296,9 +3312,11 @@ async fn element_action(
 ) -> Result<Arm, ControlError> {
     let scope = read_scope(p)?;
     let id = input_display(core, p, cx).await?;
-    // Bind display kind, lifetime, and session ownership BEFORE any await so
-    // detaching a User Display mid-call can never fall through to the virtual AX path.
+    // Bind display kind, lifetime, session ownership, and Forwarder BEFORE any
+    // await so detaching or tearing down the display mid-call stops this
+    // handle instead of letting a later lookup fabricate a fresh unstopped one.
     let binding = display_binding(core, id, cx);
+    let forwarder = core.update(cx, |c, _| c.forwarder(id));
     let window = window_on(core, id, p, cx).await?;
     // A User Display checks macOS prompts before each action fires instead
     // (ADR 0032); the prompt is already on the user's screen.
@@ -3516,9 +3534,12 @@ async fn element_action(
         false => None,
     };
     if matches!(action.as_str(), "focus" | "set_value" | "press") {
-        core.update(cx, |c, _| c.forwarder(id))
-            .remember_user_window(window.target.pid)
-            .await;
+        if forwarder.agent_stopped() {
+            return Err(ControlError::takeover(format!(
+                "the user took over display {id} during {action}, and nothing was sent. Call wait_for_control to wait until they hand it back."
+            )));
+        }
+        forwarder.remember_user_window(window.target.pid).await;
     }
     let action_note = match act(
         core,
@@ -3527,6 +3548,7 @@ async fn element_action(
         &action,
         &element,
         p.string("value"),
+        forwarder.clone(),
         cx,
     )
     .await
@@ -3564,11 +3586,8 @@ async fn element_action(
     };
     // Typing after focusing a field, or pressing in a window, goes
     // to that window, as it would after a click there.
-    if matches!(action.as_str(), "focus" | "set_value" | "press") {
-        let forwarder = core.update(cx, |c, _| c.forwarder(id));
-        if !forwarder.agent_stopped() {
-            forwarder.focus(window.target).await;
-        }
+    if matches!(action.as_str(), "focus" | "set_value" | "press") && !forwarder.agent_stopped() {
+        forwarder.focus(window.target).await;
     }
     drop(menu_turn);
     if let Some(note) = menu_note.map(String::from).or(action_note) {
@@ -6927,6 +6946,7 @@ pub async fn place(target: WindowTarget, id: DisplayId, cx: &mut AsyncApp) -> Re
 /// One action on an accessibility element. AX actions reach background apps
 /// without focusing them; clicks go through the input forwarder at the
 /// element's center.
+#[allow(clippy::too_many_arguments)]
 async fn act(
     core: &Entity<Core>,
     id: DisplayId,
@@ -6934,10 +6954,19 @@ async fn act(
     action: &str,
     element: &ax::Element,
     value: Option<String>,
+    forwarder: crate::mac::input::Forwarder,
     cx: &mut AsyncApp,
 ) -> Result<Option<String>, ControlError> {
     let mut note = None;
     let bounds = cg::display_bounds(id);
+    let stopped_before = || {
+        ControlError::takeover(format!(
+            "the user took over display {id} during {action}, and nothing was sent. Call wait_for_control to wait until they hand it back."
+        ))
+    };
+    if forwarder.agent_stopped() {
+        return Err(stopped_before());
+    }
     // Each AX call blocks until the app answers, up to the 1 s timeout,
     // and an action that opens a modal holds it all that time.
     let off_main = async |cx: &mut AsyncApp, work: Box<dyn FnOnce(&ax::Element) -> bool + Send>| {
@@ -6952,12 +6981,32 @@ async fn act(
             .spawn(async move { ax::frame(element.get()) })
             .await
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_before());
+    }
     let center = frame.map(|f| f.mid()).filter(|c| bounds.contains(*c));
-    let perform = async |name: &'static str, cx: &mut AsyncApp| {
+    let perform = async |name: &'static str, cx: &mut AsyncApp| -> Result<bool, ControlError> {
+        if forwarder.agent_stopped() {
+            return Err(stopped_before());
+        }
         if let Some(c) = center {
             show_pointer(core, id, c, true, cx);
         }
-        off_main(cx, Box::new(move |e| ax::try_action(e, name))).await
+        let stop_check = forwarder.clone();
+        let done = off_main(
+            cx,
+            Box::new(move |e| {
+                if stop_check.agent_stopped() {
+                    return false;
+                }
+                ax::try_action_if(e, name, || !stop_check.agent_stopped()).unwrap_or(false)
+            }),
+        )
+        .await;
+        if !done && forwarder.agent_stopped() {
+            return Err(stopped_before());
+        }
+        Ok(done)
     };
     // The window the click went to, if any.
     // `own`: the element's own windows, for a click that stands for its
@@ -6967,11 +7016,17 @@ async fn act(
                        own: Option<Vec<u32>>,
                        cx: &mut AsyncApp|
            -> Result<Option<WindowTarget>, ControlError> {
+        if forwarder.agent_stopped() {
+            return Err(stopped_input(id, "the click", false));
+        }
         let c = center.ok_or_else(|| {
             ControlError::failed("the element has no visible frame on the display")
         })?;
         shared_app::posted_press_allowed(c, "click", cx).await?;
-        let forwarder = show_pointer(core, id, c, true, cx);
+        if forwarder.agent_stopped() {
+            return Err(stopped_input(id, "the click", false));
+        }
+        show_pointer(core, id, c, true, cx);
         let clicked = forwarder
             .click_in(c, button, count, Default::default(), own, true, None)
             .await;
@@ -7025,7 +7080,7 @@ async fn act(
             };
             match element_press(listed, front, user_window, at) {
                 ElementPress::Ax => {
-                    if !perform("AXPress", cx).await {
+                    if !perform("AXPress", cx).await? {
                         press_click(cx).await?;
                     }
                 }
@@ -7048,26 +7103,41 @@ async fn act(
         "double_click" => _ = click(Button::Left, 2, None, cx).await?,
         "right_click" => _ = click(Button::Right, 1, None, cx).await?,
         "show_menu" => {
-            if !perform("AXShowMenu", cx).await {
+            if !perform("AXShowMenu", cx).await? {
                 click(Button::Right, 1, None, cx).await?;
             }
         }
         "focus" => {
+            if forwarder.agent_stopped() {
+                return Err(stopped_before());
+            }
+            let stop_check = forwarder.clone();
             let focused = off_main(
                 cx,
-                Box::new(|e| {
-                    ax::set_attribute(e, "AXFocused", objc2_core_foundation::CFBoolean::new(true))
+                Box::new(move |e| {
+                    if stop_check.agent_stopped() {
+                        return false;
+                    }
+                    ax::set_attribute_if(
+                        e,
+                        "AXFocused",
+                        objc2_core_foundation::CFBoolean::new(true),
+                        || !stop_check.agent_stopped(),
+                    )
+                    .unwrap_or(false)
                 }),
             )
             .await;
             if !focused {
+                if forwarder.agent_stopped() {
+                    return Err(stopped_before());
+                }
                 return Err(ControlError::failed("the element cannot take focus"));
             }
         }
         "set_value" => {
             let value =
                 value.ok_or_else(|| ControlError::invalid("value is required for set_value"))?;
-            let forwarder = core.update(cx, |c, _| c.forwarder(id));
             let mut access = AxValues {
                 secure: false,
                 started: Instant::now(),
@@ -7086,7 +7156,6 @@ async fn act(
                 value.ok_or_else(|| ControlError::invalid("value is required for insert_text"))?;
             // Replacing the selection through accessibility is a paste that
             // needs no focus and no pasteboard.
-            let forwarder = core.update(cx, |c, _| c.forwarder(id));
             let stopped = forwarder.clone();
             enum InsertAttempt {
                 StoppedBeforeWrite,
@@ -7102,10 +7171,11 @@ async fn act(
                 // Keep ONE AX read in flight bounded strictly by the absolute
                 // deadline without mutating the shared element's messaging
                 // timeout, while checking Takeover every `READ_SLICE`.
+                type AxReadResult = (ax::StringRead, Option<(usize, usize)>);
                 struct InFlightAxRead {
                     item: ax::Sendable,
-                    req_tx: Option<std::sync::mpsc::SyncSender<Instant>>,
-                    resp_rx: Option<std::sync::mpsc::Receiver<ax::StringRead>>,
+                    req_tx: Option<std::sync::mpsc::SyncSender<(Instant, bool)>>,
+                    resp_rx: Option<std::sync::mpsc::Receiver<AxReadResult>>,
                     poisoned: bool,
                 }
                 impl InFlightAxRead {
@@ -7118,84 +7188,101 @@ async fn act(
                         }
                     }
 
-                    fn read(
+                    fn read_with_selection(
                         &mut self,
                         deadline: Instant,
+                        with_selection: bool,
                         stopped: &dyn Fn() -> bool,
-                    ) -> ax::StringRead {
+                    ) -> (ax::StringRead, Option<(usize, usize)>) {
                         if self.poisoned || stopped() || Instant::now() >= deadline {
-                            return ax::StringRead::Unavailable;
+                            return (ax::StringRead::Unavailable, None);
                         }
                         if self.req_tx.is_none() {
-                            let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<Instant>(1);
-                            let (resp_tx, resp_rx) =
-                                std::sync::mpsc::sync_channel::<ax::StringRead>(1);
+                            let (req_tx, req_rx) =
+                                std::sync::mpsc::sync_channel::<(Instant, bool)>(1);
+                            let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel::<(
+                                ax::StringRead,
+                                Option<(usize, usize)>,
+                            )>(1);
                             let item = ax::Sendable(self.item.get().clone());
                             let spawned = std::thread::Builder::new()
                                 .name("ax-value-read".into())
                                 .spawn(move || {
-                                    while let Ok(deadline) = req_rx.recv() {
+                                    while let Ok((deadline, with_selection)) = req_rx.recv() {
                                         let val = ax::try_string_attribute_until(
                                             item.get(),
                                             "AXValue",
                                             deadline,
                                         );
-                                        if resp_tx.send(val).is_err() {
+                                        let selection = if with_selection
+                                            && matches!(val, ax::StringRead::Text(_))
+                                            && Instant::now() < deadline
+                                        {
+                                            ax::selected_range(item.get())
+                                        } else {
+                                            None
+                                        };
+                                        if resp_tx.send((val, selection)).is_err() {
                                             break;
                                         }
                                     }
                                 });
                             if spawned.is_err() {
                                 self.poisoned = true;
-                                return ax::StringRead::Unavailable;
+                                return (ax::StringRead::Unavailable, None);
                             }
                             self.req_tx = Some(req_tx);
                             self.resp_rx = Some(resp_rx);
                         }
                         let Some(req_tx) = self.req_tx.as_ref() else {
-                            return ax::StringRead::Unavailable;
+                            return (ax::StringRead::Unavailable, None);
                         };
                         let Some(resp_rx) = self.resp_rx.as_ref() else {
-                            return ax::StringRead::Unavailable;
+                            return (ax::StringRead::Unavailable, None);
                         };
-                        if req_tx.send(deadline).is_err() {
+                        if req_tx.send((deadline, with_selection)).is_err() {
                             self.poisoned = true;
-                            return ax::StringRead::Unavailable;
+                            return (ax::StringRead::Unavailable, None);
                         }
                         loop {
                             if stopped() {
                                 self.poisoned = true;
-                                return ax::StringRead::Unavailable;
+                                return (ax::StringRead::Unavailable, None);
                             }
                             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                                 self.poisoned = true;
-                                return ax::StringRead::Unavailable;
+                                return (ax::StringRead::Unavailable, None);
                             };
                             match resp_rx.recv_timeout(left.min(super::values::READ_SLICE)) {
                                 Ok(val) => {
                                     if stopped() || Instant::now() >= deadline {
                                         self.poisoned = true;
-                                        return ax::StringRead::Unavailable;
+                                        return (ax::StringRead::Unavailable, None);
                                     }
                                     return val;
                                 }
                                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                                     self.poisoned = true;
-                                    return ax::StringRead::Unavailable;
+                                    return (ax::StringRead::Unavailable, None);
                                 }
                             }
                         }
                     }
+
+                    fn read(
+                        &mut self,
+                        deadline: Instant,
+                        stopped: &dyn Fn() -> bool,
+                    ) -> ax::StringRead {
+                        self.read_with_selection(deadline, false, stopped).0
+                    }
                 }
                 let mut reader = InFlightAxRead::new(e);
-                let before = reader.read(Instant::now() + Duration::from_millis(200), &|| {
-                    stopped.agent_stopped()
-                });
-                if stopped.agent_stopped() {
-                    return InsertAttempt::StoppedBeforeWrite;
-                }
-                let before_selection = ax::selected_range(e);
+                let baseline_deadline = Instant::now() + Duration::from_millis(200);
+                let (before, before_selection) =
+                    reader
+                        .read_with_selection(baseline_deadline, true, &|| stopped.agent_stopped());
                 if stopped.agent_stopped() {
                     return InsertAttempt::StoppedBeforeWrite;
                 }
@@ -7302,20 +7389,36 @@ async fn act(
             }
         }
         "increment" | "decrement" => {
+            if forwarder.agent_stopped() {
+                return Err(stopped_before());
+            }
             let name = if action == "increment" {
                 "AXIncrement"
             } else {
                 "AXDecrement"
             };
-            let confirmed = off_main(cx, Box::new(move |e| ax::perform(e, name))).await;
+            let stop_check = forwarder.clone();
+            let confirmed = off_main(
+                cx,
+                Box::new(move |e| {
+                    if stop_check.agent_stopped() {
+                        return false;
+                    }
+                    ax::perform_if(e, name, || !stop_check.agent_stopped()).unwrap_or(false)
+                }),
+            )
+            .await;
             if !confirmed {
+                if forwarder.agent_stopped() {
+                    return Err(stopped_before());
+                }
                 return Err(ControlError::failed(format!(
                     "Accessibility did not confirm {action}. The control may not support it, or the app may have acted before its response timed out. Inspect the current value before retrying; no fallback click was sent."
                 )));
             }
         }
         "scroll_into_view" => {
-            if !perform("AXScrollToVisible", cx).await {
+            if !perform("AXScrollToVisible", cx).await? {
                 return Err(ControlError::failed("the element cannot scroll into view"));
             }
         }
