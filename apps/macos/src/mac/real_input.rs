@@ -1130,7 +1130,9 @@ impl Poster {
 }
 
 /// Allocate the release before pressing, and keep it armed through unwinds.
-/// A physical button the user just pressed is theirs to release.
+/// A physical button the user just pressed is theirs to release. Always posts
+/// at the last verified `self.at` (never at an unverified live cursor that
+/// may have moved over a Protected App).
 struct Release {
     event: CFRetained<CGEvent>,
     at: (f64, f64),
@@ -1142,14 +1144,7 @@ struct Release {
 impl Drop for Release {
     fn drop(&mut self) {
         if self.pressed && buttons().should_release_synthetic(self.button) {
-            let at = if touched() {
-                CGEvent::new(None)
-                    .map(|e| CGEvent::location(Some(&e)))
-                    .map_or(self.at, |p| (p.x, p.y))
-            } else {
-                self.at
-            };
-            CGEvent::set_location(Some(&self.event), CGPoint::new(at.0, at.1));
+            CGEvent::set_location(Some(&self.event), CGPoint::new(self.at.0, self.at.1));
             super::ime::note_posted();
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&self.event));
         }
@@ -1237,6 +1232,7 @@ fn drag_board() -> isize {
 /// stopped, or a window that left the display, ends it. It gets exactly
 /// `from` at the press and exactly `to` at the release. The button goes up
 /// before this returns, however it ends.
+#[allow(clippy::too_many_arguments)]
 pub fn drag(
     target: WindowTarget,
     drop: WindowTarget,
@@ -1245,6 +1241,8 @@ pub fn drag(
     to: (f64, f64),
     flags: CGEventFlags,
     go: impl Fn((f64, f64)) -> bool,
+    can_escape: impl Fn() -> bool,
+    find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
 ) -> Outcome {
     let Ok(_session) = SESSION_INPUT.try_lock() else {
         return Outcome::Refused("another operation holds the session's keyboard or pointer");
@@ -1367,6 +1365,71 @@ pub fn drag(
     }
     if stopped.is_none() && (!allowed(at) || super::app::frontmost_pid() != Some(target.pid)) {
         stopped = Some("the approval ended before release");
+    }
+    // If the drag aborted, cancel any active drag session with Escape directed
+    // ONLY to `target.pid` via `CGEvent::post_to_pid` while `!touched()`,
+    // `!secure_blocked()`, and `can_escape()`. Then ALWAYS pick a verified
+    // unprotected release point — even if `touched()` fired (the user may have
+    // moved the pointer over a Protected App or pressed a key while the pointer
+    // sat over a newly protected destination). If every active display is
+    // covered by unapproved Protected Apps, deliver the release only directly to
+    // `target.pid` when unprotected, or suppress global HID release.
+    if stopped.is_some() {
+        if !touched()
+            && !secure_blocked()
+            && can_escape()
+            && super::app::frontmost_pid() == Some(target.pid)
+            && super::input::server_front() == target.pid
+        {
+            let esc_down = CGEvent::new_keyboard_event(poster.source.as_deref(), 53, true);
+            let esc_up = CGEvent::new_keyboard_event(poster.source.as_deref(), 53, false);
+            if let (Some(esc_down), Some(esc_up)) = (esc_down, esc_up)
+                && !touched()
+                && !secure_blocked()
+                && can_escape()
+                && super::app::frontmost_pid() == Some(target.pid)
+                && super::input::server_front() == target.pid
+            {
+                for esc in [&esc_down, &esc_up] {
+                    CGEvent::set_integer_value_field(
+                        Some(esc),
+                        CGEventField::EventSourceUserData,
+                        TAG,
+                    );
+                    super::ime::note_posted();
+                    CGEvent::post_to_pid(target.pid, Some(esc));
+                }
+            }
+        }
+        let live_at = if touched() {
+            cursor_location().unwrap_or(release.at)
+        } else {
+            release.at
+        };
+        match find_safe_release(live_at) {
+            Some(safe_at) => {
+                if !touched() && safe_at != release.at {
+                    let _ = poster.post(CGEventType::LeftMouseDragged, safe_at);
+                }
+                release.at = safe_at;
+            }
+            None => {
+                if !secure_blocked() && can_escape() {
+                    CGEvent::set_location(Some(&release.event), CGPoint::new(from.0, from.1));
+                    CGEvent::set_integer_value_field(
+                        Some(&release.event),
+                        CGEventField::EventSourceUserData,
+                        TAG,
+                    );
+                    super::ime::note_posted();
+                    CGEvent::post_to_pid(target.pid, Some(&release.event));
+                }
+                release.pressed = false;
+                log::warn!(
+                    "input queue: drag abort found no unprotected release point on any display; avoiding global mouse-up over protected destination"
+                );
+            }
+        }
     }
     std::mem::drop(release);
     let released = began.elapsed();
@@ -1957,16 +2020,29 @@ pub fn direct_move(at: (f64, f64), flags: CGEventFlags, go: impl Fn() -> bool) -
     Outcome::Done
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragPhase {
+    Start,
+    Step,
+    Release,
+}
+
 /// Direct drag from `from` to `to` (global points) on a physical User Display.
-/// `go_at(point, pressed)` re-verifies authorization and live hit-testing
-/// before moving/pressing at `from` (`pressed = false`) and before each drag
-/// step to `next` (`pressed = true`).
+/// `go_at(point, phase)` re-verifies authorization and live hit-testing before
+/// moving/pressing at `from` (`DragPhase::Start`), before intermediate drag
+/// steps (`DragPhase::Step`), and at the destination both before the final
+/// drag step and right after its sleep before releasing (`DragPhase::Release`).
+#[allow(clippy::too_many_arguments)]
 pub fn direct_drag(
     from: (f64, f64),
     to: (f64, f64),
     button: real_click::Button,
     flags: CGEventFlags,
-    go_at: impl Fn((f64, f64), bool) -> bool,
+    source_pid: Option<i32>,
+    go_at: impl Fn((f64, f64), DragPhase) -> bool,
+    can_escape: impl Fn() -> bool,
+    find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
+    verify_safe_release: impl Fn((f64, f64)) -> bool,
 ) -> Outcome {
     let Ok(_session) = SESSION_INPUT.try_lock() else {
         return Outcome::Refused("another operation holds the session's keyboard or pointer");
@@ -1982,15 +2058,15 @@ pub fn direct_drag(
         flags,
     };
     let allowed =
-        |pt: (f64, f64), pressed: bool| go_at(pt, pressed) && !touched() && !secure_blocked();
-    if !allowed(from, false) {
+        |pt: (f64, f64), phase: DragPhase| go_at(pt, phase) && !touched() && !secure_blocked();
+    if !allowed(from, DragPhase::Start) {
         return Outcome::Refused("the approval ended before the drag");
     }
     if !poster.post(CGEventType::MouseMoved, from) {
         return Outcome::Refused("the mouse event could not be created");
     }
     thread::sleep(HOVER);
-    if !allowed(from, false) {
+    if !allowed(from, DragPhase::Start) {
         return Outcome::Refused("the approval ended before the drag");
     }
     let (cg_button, bit, down, up, dragged) = direct_button(button);
@@ -2014,7 +2090,12 @@ pub fn direct_drag(
     for i in 1..=steps {
         let t = i as f64 / steps as f64;
         let next = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
-        if !allowed(next, true) {
+        let phase = if i == steps {
+            DragPhase::Release
+        } else {
+            DragPhase::Step
+        };
+        if !allowed(next, phase) {
             stopped = Some(if touched() {
                 "the user moved the mouse or pressed a key"
             } else {
@@ -2028,6 +2109,68 @@ pub fn direct_drag(
         }
         release.at = next;
         thread::sleep(STEP_GAP);
+    }
+    if stopped.is_none() && !allowed(release.at, DragPhase::Release) {
+        stopped = Some(if touched() {
+            "the user moved the mouse or pressed a key"
+        } else {
+            "the approval ended before release"
+        });
+    }
+    if stopped.is_some() {
+        if let Some(src_pid) = source_pid
+            && !touched()
+            && !secure_blocked()
+            && can_escape()
+            && super::app::frontmost_pid() == Some(src_pid)
+            && super::input::server_front() == src_pid
+        {
+            let esc_down = CGEvent::new_keyboard_event(poster.source.as_deref(), 53, true);
+            let esc_up = CGEvent::new_keyboard_event(poster.source.as_deref(), 53, false);
+            if let (Some(esc_down), Some(esc_up)) = (esc_down, esc_up)
+                && !touched()
+                && !secure_blocked()
+                && can_escape()
+                && super::app::frontmost_pid() == Some(src_pid)
+                && super::input::server_front() == src_pid
+            {
+                for esc in [&esc_down, &esc_up] {
+                    CGEvent::set_integer_value_field(
+                        Some(esc),
+                        CGEventField::EventSourceUserData,
+                        TAG,
+                    );
+                    super::ime::note_posted();
+                    CGEvent::post_to_pid(src_pid, Some(esc));
+                }
+            }
+        }
+        let live_at = if touched() {
+            cursor_location().unwrap_or(release.at)
+        } else {
+            release.at
+        };
+        match find_safe_release(live_at) {
+            Some(safe_at) => {
+                if !touched() && safe_at != release.at {
+                    let _ = poster.send(poster.mouse(dragged, safe_at, cg_button, 1));
+                }
+                if verify_safe_release(safe_at) {
+                    release.at = safe_at;
+                } else {
+                    release.pressed = false;
+                    log::warn!(
+                        "input queue: direct drag abort target became unsafe before release; suppressing mouse-up"
+                    );
+                }
+            }
+            None => {
+                release.pressed = false;
+                log::warn!(
+                    "input queue: direct drag abort found no unprotected off-destination release point on any display; suppressing mouse-up"
+                );
+            }
+        }
     }
     drop(release);
     thread::sleep(AFTER_RELEASE);

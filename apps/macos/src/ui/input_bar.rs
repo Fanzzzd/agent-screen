@@ -116,7 +116,7 @@ impl Render for InputBar {
         let chord = t("⌃⌥⌘. to stop", "按 ⌃⌥⌘. 停止");
         let chip = core.input_queue.queue.mode_grant();
         let (title, how, clock, stops) = if core.input_queue.queue.grant().is_some() {
-            let view = help_card::queue_view(core, None);
+            let view = help_card::running_view(core, None);
             let title = help_card::queue_title(&view);
             let (how, clock) = match view.phase {
                 _ if mode == Mode::Yolo => (Some(chord), None),

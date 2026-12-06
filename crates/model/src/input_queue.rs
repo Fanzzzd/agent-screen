@@ -161,6 +161,10 @@ pub struct Grant {
     pub loaned: bool,
     /// A pop-up a real click opened keeps the grant open (ADR 0028).
     pub popup: Option<PopupHold>,
+    /// When opened from a single display's "Let the agent continue" hands line,
+    /// restricts execution and admission strictly to that display's non-protected
+    /// participants.
+    scoped_display: Option<DisplayId>,
     participants: BTreeSet<Owner>,
     done: BTreeSet<Owner>,
 }
@@ -189,9 +193,10 @@ pub struct PopupHold {
 
 impl Grant {
     /// The user's approval covers this owner's requests: it was waiting
-    /// outside a Takeover at approval, or arrived during the grant.
+    /// outside a Takeover at approval, or arrived during the grant (and stays
+    /// within `scoped_display` when opened via `allow_hands`).
     pub fn admits(&self, owner: &Owner) -> bool {
-        self.participants.contains(owner)
+        self.scoped_display.is_none_or(|d| owner.display == d) && self.participants.contains(owner)
     }
 }
 
@@ -399,13 +404,14 @@ impl Queue {
         }
         match r.status {
             Status::Queued => {
+                let was_ask_only = r.ask_only;
                 r.status = Status::Stopped(Stop::Withdrawn);
                 r.times.ended = Some(now);
                 if r.front {
                     return true;
                 }
                 self.waiting.retain(|queued| *queued != id);
-                if self.grant.is_none() {
+                if self.grant.is_none() || (self.mode_grant().is_some() && was_ask_only) {
                     self.approval = self.approval.saturating_add(1);
                 }
             }
@@ -508,8 +514,32 @@ impl Queue {
             // Expire first: a retry at or after the idle deadline must not
             // make the old grant busy again.
             self.tick(now);
+            let mode_grant = self.mode_grant().is_some();
             if let Some(r) = self.requests.get_mut(&id) {
                 r.waiters += 1;
+                // Never weaken protection on retry: attaching a protected or
+                // per-request `each` plan to an earlier unprotected/planless
+                // request upgrades its flags, invalidates stale approval state,
+                // and updates the shown reason.
+                if r.status == Status::Queued {
+                    let upgraded = (ask_only && !r.ask_only) || (each && !r.each);
+                    if ask_only {
+                        r.ask_only = true;
+                    }
+                    if each && !r.each {
+                        r.each = true;
+                        r.approved = false;
+                    }
+                    if upgraded {
+                        if !reason.trim().is_empty() {
+                            r.reason = reason;
+                        }
+                        self.approval = self.approval.saturating_add(1);
+                    }
+                    if (r.each && !r.approved) || (r.ask_only && mode_grant) {
+                        r.times.allowed = None;
+                    }
+                }
             }
             self.refresh_idle(now);
             return Ok(id);
@@ -540,6 +570,7 @@ impl Queue {
         let id = self.next;
         // An agent waits on one action at a time: an older queued action
         // of the same session would otherwise run later, out of context.
+        let mut replaced_any = false;
         let requests = &mut self.requests;
         self.waiting.retain(|queued| {
             let Some(r) = requests.get_mut(queued) else {
@@ -548,6 +579,7 @@ impl Queue {
             if r.owner == owner && replaces {
                 r.status = Status::Stopped(Stop::Replaced);
                 r.times.ended = Some(now);
+                replaced_any = true;
                 false
             } else {
                 true
@@ -581,6 +613,8 @@ impl Queue {
         let mut allowed = None;
         if !self.takeovers.contains(&owner.display)
             && let Some(grant) = self.grant.as_mut()
+            && grant.scoped_display.is_none_or(|d| d == owner.display)
+            && (grant.scoped_display.is_none() || !ask_only)
             && (grant.opened == Opened::User || !ask_only)
             && !each
         {
@@ -609,6 +643,12 @@ impl Queue {
             },
         );
         self.waiting.push_back(id);
+        // Invalidate any rendered card's approval token whenever the waiting
+        // queue changes, so an in-flight Allow (e.g. awaiting `real_input::save`)
+        // cannot approve a request that was absent from the card the user clicked.
+        if self.approval != u64::MAX {
+            self.approval = self.approval.saturating_add(1);
+        }
         self.refresh_idle(now);
         Ok(id)
     }
@@ -618,6 +658,30 @@ impl Queue {
     /// Allow while a grant the mode opened is open makes it the user's,
     /// and admits every waiting owner.
     pub fn allow(&mut self, approval: u64, now: u64) -> bool {
+        self.allow_inner(approval, now, |_| true, false)
+    }
+
+    /// Like [`Queue::allow`], restricting mode-grant `ask_only` admission to
+    /// requests passing `visible` and requiring at least one matching visible
+    /// request beside a mode grant so a delayed Allow whose visible requests
+    /// were withdrawn, hidden, or entered Takeover never silently converts the
+    /// mode grant to `Opened::User` or drops its pop-up hold.
+    pub fn allow_matching(
+        &mut self,
+        approval: u64,
+        now: u64,
+        visible: impl Fn(RequestId) -> bool,
+    ) -> bool {
+        self.allow_inner(approval, now, visible, true)
+    }
+
+    fn allow_inner(
+        &mut self,
+        approval: u64,
+        now: u64,
+        visible: impl Fn(RequestId) -> bool,
+        require_mode_match: bool,
+    ) -> bool {
         if approval == self.approval
             && self.approval != u64::MAX
             && self
@@ -625,11 +689,25 @@ impl Queue {
                 .as_ref()
                 .is_some_and(|g| matches!(g.opened, Opened::Mode(_)))
         {
+            // Beside an open mode grant, the approval card only displays
+            // uncovered visible `ask_only` requests: never mark hidden
+            // non-`ask_only` or hidden lapsed requests approved.
             let waiting: Vec<(RequestId, Owner)> = self
                 .waiting()
-                .filter(|r| !self.takeovers.contains(&r.owner.display))
+                .filter(|r| {
+                    r.ask_only && visible(r.id) && !self.takeovers.contains(&r.owner.display)
+                })
                 .map(|r| (r.id, r.owner.clone()))
                 .collect();
+            if waiting.is_empty()
+                && (require_mode_match
+                    || self.waiting().any(|r| r.ask_only)
+                    || !self
+                        .waiting()
+                        .any(|r| !self.takeovers.contains(&r.owner.display)))
+            {
+                return false;
+            }
             for (id, _) in &waiting {
                 if let Some(r) = self.requests.get_mut(id) {
                     r.times.allowed.get_or_insert(now);
@@ -654,18 +732,80 @@ impl Queue {
             || self.grant.is_some()
             || self.pending_end.is_some()
             || self.active.is_some()
-            || !self.has_ready()
         {
             return false;
         }
-        let participants = self
+        let waiting: Vec<(RequestId, Owner)> = self
             .waiting()
             .filter(|r| !self.takeovers.contains(&r.owner.display))
+            .map(|r| (r.id, r.owner.clone()))
+            .collect();
+        if waiting.is_empty() {
+            return false;
+        }
+        let mut participants = BTreeSet::new();
+        for (id, owner) in waiting {
+            if let Some(r) = self.requests.get_mut(&id) {
+                r.times.allowed = Some(now);
+                r.approved = true;
+                participants.insert(owner);
+            }
+        }
+        self.approval += 1;
+        self.grant = Some(Grant {
+            id: self.approval,
+            since_ms: now,
+            idle_since_ms: None,
+            opened: Opened::User,
+            armed: false,
+            loaned: false,
+            popup: None,
+            scoped_display: None,
+            participants,
+            done: BTreeSet::new(),
+        });
+        true
+    }
+
+    /// "Let the agent continue" on `display`'s "Waiting for your mouse" line:
+    /// opens a user grant ONLY for non-`each`, non-`ask_only` waiting requests
+    /// (requiring `display` to have one ready), so clicking it on an Auto wait
+    /// can never silently approve an unrelated Protected App request on
+    /// another display.
+    pub fn allow_hands(&mut self, display: DisplayId, approval: u64, now: u64) -> bool {
+        if approval != self.approval
+            || self.approval == u64::MAX
+            || self.grant.is_some()
+            || self.pending_end.is_some()
+            || self.active.is_some()
+        {
+            return false;
+        }
+        let display_ready = self.waiting().any(|r| {
+            r.owner.display == display
+                && !self.takeovers.contains(&r.owner.display)
+                && !r.each
+                && !r.ask_only
+        });
+        if !display_ready {
+            return false;
+        }
+        let participants: BTreeSet<Owner> = self
+            .waiting()
+            .filter(|r| {
+                r.owner.display == display
+                    && !self.takeovers.contains(&r.owner.display)
+                    && !r.each
+                    && !r.ask_only
+            })
             .map(|r| r.owner.clone())
             .collect();
         for id in &self.waiting {
             if let Some(r) = self.requests.get_mut(id)
+                && r.owner.display == display
                 && !self.takeovers.contains(&r.owner.display)
+                && !r.each
+                && !r.ask_only
             {
                 r.times.allowed = Some(now);
                 r.approved = true;
@@ -680,6 +820,7 @@ impl Queue {
             armed: false,
             loaned: false,
             popup: None,
+            scoped_display: Some(display),
             participants,
             done: BTreeSet::new(),
         });
@@ -723,6 +864,7 @@ impl Queue {
             armed: true,
             loaned: false,
             popup: None,
+            scoped_display: None,
             participants,
             done: BTreeSet::new(),
         });
@@ -1027,16 +1169,27 @@ impl Queue {
 
     /// Not Now declines the waiting batch; it is not a timeout.
     pub fn decline(&mut self, approval: u64, now: u64) {
+        self.decline_matching(approval, now, |_| true);
+    }
+
+    /// Like [`Queue::decline`], restricting mode-grant `ask_only` decline to
+    /// requests visible on the approval card.
+    pub fn decline_matching(
+        &mut self,
+        approval: u64,
+        now: u64,
+        visible: impl Fn(RequestId) -> bool,
+    ) {
         if approval == self.approval && self.mode_grant().is_some() {
             // Beside a grant the mode opened, the card asks only for the
-            // requests it doesn't cover.
+            // visible requests it doesn't cover.
             self.approval = self.approval.saturating_add(1);
             let requests = &mut self.requests;
             self.waiting.retain(|id| {
                 let Some(r) = requests.get_mut(id) else {
                     return false;
                 };
-                if r.ask_only {
+                if r.ask_only && visible(r.id) {
                     r.status = Status::Declined;
                     r.times.ended = Some(now);
                     false
@@ -1075,7 +1228,14 @@ impl Queue {
 
     pub fn takeover(&mut self, display: DisplayId, user: bool, now: u64) {
         if user {
+            let had_visible = self.waiting().any(|r| {
+                r.owner.display == display
+                    && (self.grant.is_none() || (self.mode_grant().is_some() && r.ask_only))
+            });
             self.takeovers.insert(display);
+            if had_visible {
+                self.approval = self.approval.saturating_add(1);
+            }
             if self.active().is_some_and(|r| r.owner.display == display) {
                 self.stop_active(Stop::Takeover);
             }
@@ -1156,6 +1316,17 @@ impl Queue {
 
     fn end_grant(&mut self, restore: bool) {
         if let Some(grant) = self.grant.take() {
+            // Clear per-grant approval on any still-queued `ask_only` or
+            // `each` requests so a lapsed Protected App approval can never
+            // carry over when a later grant upgrades to `Opened::User`.
+            for id in &self.waiting {
+                if let Some(r) = self.requests.get_mut(id)
+                    && r.status == Status::Queued
+                    && (r.ask_only || r.each)
+                {
+                    r.approved = false;
+                }
+            }
             self.pending_end = Some(GrantEnd {
                 id: grant.id,
                 restore: restore && grant.loaned,
@@ -1164,11 +1335,6 @@ impl Queue {
                 armed: grant.armed,
             });
         }
-    }
-
-    fn has_ready(&self) -> bool {
-        self.waiting()
-            .any(|r| !self.takeovers.contains(&r.owner.display))
     }
 
     /// The call that asked for it is waiting, and its display is not in
@@ -1186,6 +1352,10 @@ impl Queue {
     fn covered(&self, r: &Request) -> bool {
         self.runnable(r)
             && self.kind_covered(r)
+            && self.grant.as_ref().is_none_or(|g| {
+                g.scoped_display
+                    .is_none_or(|d| r.owner.display == d && g.admits(&r.owner))
+            })
             && self
                 .held()
                 .is_none_or(|hold| !hold.over && hold.owner == r.owner)
@@ -1200,7 +1370,15 @@ impl Queue {
     }
 
     fn kind_covered(&self, r: &Request) -> bool {
-        (!r.each || r.approved) && !(r.ask_only && self.mode_grant().is_some())
+        if self
+            .grant
+            .as_ref()
+            .is_some_and(|g| g.scoped_display.is_some())
+            && (r.each || r.ask_only)
+        {
+            return false;
+        }
+        (!r.each || r.approved) && (!r.ask_only || (r.approved && self.mode_grant().is_none()))
     }
 
     /// One more of the agent's calls waits for it.
@@ -1258,11 +1436,13 @@ impl Queue {
             self.stop_active(why);
         }
         let waiting = self.waiting.len();
+        let mut removed_ask_only = false;
         self.waiting.retain(|id| {
             let Some(r) = self.requests.get_mut(id) else {
                 return false;
             };
             if matches(&r.owner) {
+                removed_ask_only |= r.ask_only;
                 r.status = Status::Stopped(why);
                 r.times.ended = Some(now);
                 false
@@ -1270,7 +1450,9 @@ impl Queue {
                 true
             }
         });
-        if self.grant.is_none() && self.waiting.len() != waiting {
+        if (self.grant.is_none() && self.waiting.len() != waiting)
+            || (self.mode_grant().is_some() && removed_ask_only)
+        {
             self.approval = self.approval.saturating_add(1);
         }
         for r in self.requests.values_mut() {
@@ -3131,5 +3313,224 @@ mod tests {
         // Closed connection is refused.
         q.disconnect(30, 250);
         assert_eq!(q.rebind_owner("sess-a", 30, 1, 260), None);
+    }
+
+    #[test]
+    fn retrying_with_a_protected_or_each_request_upgrades_flags_and_clears_allowance() {
+        let mut q = queue();
+        let a = owner("a", 1);
+        let id = q
+            .enqueue(a.clone(), "drag".into(), "Wait for mouse".into(), 0)
+            .unwrap();
+        q.detach(id, 0);
+        let card = q.approval();
+        assert!(!q.request(id).unwrap().ask_only);
+        assert!(!q.request(id).unwrap().each);
+
+        // User approves the unprotected request, then the grant idles out
+        // leaving it queued with `approved = true`.
+        assert!(q.allow(card, 1));
+        assert!(q.request(id).unwrap().approved);
+        assert!(!q.tick(1));
+        assert!(q.tick(1 + IDLE_MS));
+        restored(&mut q);
+
+        // Retrying the same operation with a protected `each` request must
+        // upgrade `ask_only` + `each`, revoke the earlier approval/allowance,
+        // bump the approval token, and refresh the shown reason.
+        let before_upgrade_card = q.approval();
+        let retry = q
+            .enqueue_each(
+                a.clone(),
+                "drag".into(),
+                "Drag into Keychain".into(),
+                50_000,
+            )
+            .unwrap();
+        assert_eq!(retry, id);
+        let r = q.request(id).unwrap();
+        assert!(r.ask_only);
+        assert!(r.each);
+        assert!(!r.approved);
+        assert_eq!(r.times.allowed, None);
+        assert_eq!(r.reason, "Drag into Keychain");
+        assert_ne!(q.approval(), before_upgrade_card);
+        assert!(!q.open_by_mode(Mode::Auto, 50_001));
+        assert!(!q.open_by_mode(Mode::Yolo, 50_002));
+    }
+
+    #[test]
+    fn a_protected_each_request_does_not_piggyback_on_an_open_user_grant() {
+        let mut q = queue();
+        let a = owner("a", 1);
+        let b = owner("b", 2);
+        let plain = q
+            .enqueue(a.clone(), "drag-a".into(), "Drag A".into(), 0)
+            .unwrap();
+        assert!(q.allow(q.approval(), 1));
+        assert_eq!(q.start(1), Some(plain));
+        assert!(q.finish(plain, 2));
+
+        // While the user's grant is still open, a protected `each` request
+        // must not be admitted or started without its own Allow.
+        let bank = q
+            .enqueue_each(b.clone(), "drag-b".into(), "Drag into Bank".into(), 3)
+            .unwrap();
+        assert!(!q.grant_covers(q.request(bank).unwrap()));
+        assert_eq!(q.start(3), None);
+        assert!(!q.request(bank).unwrap().approved);
+
+        // Once the user grant ends, a fresh Allow admits and runs it.
+        assert!(q.tick(3 + IDLE_MS));
+        restored(&mut q);
+        assert!(q.allow(q.approval(), 40_000));
+        assert!(q.request(bank).unwrap().approved);
+        assert_eq!(q.start(40_000), Some(bank));
+    }
+
+    #[test]
+    fn inserting_or_replacing_protected_request_invalidates_stale_approval_token() {
+        let mut q = queue();
+        let a = owner("a", 1);
+        let b = owner("b", 2);
+        let _plain = q.enqueue(a, "drag-a".into(), "Drag A".into(), 0).unwrap();
+        let stale_card = q.approval();
+
+        // A Protected App request arrives while the UI is awaiting `save()`:
+        // `stale_card` MUST be rejected instead of silently approving `bank`.
+        let bank = q
+            .enqueue_each(b.clone(), "drag-b".into(), "Drag into Bank".into(), 1)
+            .unwrap();
+        assert_ne!(q.approval(), stale_card);
+        assert!(!q.allow(stale_card, 2));
+        assert!(!q.request(bank).unwrap().approved);
+
+        // Replacing a waiting Protected App request with a new one also bumps
+        // the approval token so the previous card cannot approve the replacement.
+        let card_for_bank = q.approval();
+        let bank2 = q
+            .enqueue_each(b, "drag-b2".into(), "Different drag into Bank".into(), 3)
+            .unwrap();
+        assert_ne!(q.approval(), card_for_bank);
+        assert!(!q.allow(card_for_bank, 4));
+        assert!(!q.request(bank2).unwrap().approved);
+    }
+
+    #[test]
+    fn allow_hands_approves_plain_wait_without_approving_protected_request() {
+        let mut q = queue();
+        let a = owner("a", 1);
+        let b = owner("b", 2);
+        let plain = q.enqueue(a, "drag-a".into(), "Drag A".into(), 0).unwrap();
+        let bank = q
+            .enqueue_each(b, "drag-b".into(), "Drag into Bank".into(), 1)
+            .unwrap();
+
+        let approval = q.approval();
+        assert!(q.allow_hands(1, approval, 2));
+        assert!(q.request(plain).unwrap().approved);
+        assert!(!q.request(bank).unwrap().approved);
+        assert!(q.grant_covers(q.request(plain).unwrap()));
+        assert!(!q.grant_covers(q.request(bank).unwrap()));
+        assert_eq!(q.start(2), Some(plain));
+        assert!(q.finish(plain, 3));
+        assert_eq!(q.start(3), None);
+    }
+
+    #[test]
+    fn allow_hands_on_display_1_never_starts_older_display_2_or_lapsed_protected_request() {
+        let mut q = queue();
+        let a = owner("a", 1);
+        let b = owner("b", 2);
+        // Display 2 has an older Protected App request whose earlier grant
+        // expired while detached (leaving `approved = true`).
+        let old_bank = q
+            .enqueue_each(b.clone(), "bank".into(), "Bank click".into(), 0)
+            .unwrap();
+        q.detach(old_bank, 0);
+        assert!(q.allow(q.approval(), 1));
+        assert!(q.request(old_bank).unwrap().approved);
+        assert!(!q.tick(1));
+        assert!(q.tick(1 + IDLE_MS));
+        restored(&mut q);
+        q.attach(old_bank, 2 + IDLE_MS);
+
+        // Display 1 submits a newer plain request and the user clicks
+        // "Let the agent continue" on display 1.
+        let plain = q
+            .enqueue(a, "drag-a".into(), "Drag A".into(), 3 + IDLE_MS)
+            .unwrap();
+        let approval = q.approval();
+        assert!(q.allow_hands(1, approval, 4 + IDLE_MS));
+        // A brand-new plain request submitted on display 2 while display 1's
+        // scoped hands grant is open must NOT enter `participants` or get
+        // `allowedAt`.
+        let new_d2 = q
+            .enqueue(b.clone(), "drag-b".into(), "Drag B".into(), 4 + IDLE_MS)
+            .unwrap();
+        assert_eq!(q.request(new_d2).unwrap().times.allowed, None);
+        assert!(!q.grant_covers(q.request(new_d2).unwrap()));
+        assert!(!q.grant_covers(q.request(old_bank).unwrap()));
+        assert_eq!(
+            q.start(4 + IDLE_MS),
+            Some(plain),
+            "scoped allow_hands(1) must start display 1, never display 2's older request"
+        );
+        assert!(q.finish(plain, 5 + IDLE_MS));
+        assert_eq!(q.start(5 + IDLE_MS), None);
+        assert_eq!(q.request(new_d2).unwrap().times.allowed, None);
+    }
+
+    #[test]
+    fn mode_grant_allow_only_approves_ask_only_requests_shown_on_card() {
+        let mut q = queue();
+        let drag = add(&mut q, "a", 1, "drag", 0);
+        let bank = protected(&mut q, "b", 2, 0);
+        // A detached plain request on display 3 is NOT admitted by `open_by_mode`
+        // and NOT shown on the mode-grant card (which lists only `ask_only`).
+        let hidden = add(&mut q, "c", 3, "hidden", 0);
+        q.detach(hidden, 0);
+        assert!(q.open_by_mode(Mode::Auto, 0));
+
+        let card = q.approval();
+        assert!(q.allow(card, 2));
+        assert!(q.request(bank).unwrap().approved);
+        assert!(!q.request(hidden).unwrap().approved);
+        assert_eq!(q.request(hidden).unwrap().times.allowed, None);
+        assert_eq!(q.start(2), Some(drag));
+    }
+
+    #[test]
+    fn withdrawing_last_protected_request_during_mode_grant_invalidates_delayed_allow() {
+        let (mut q, click) = held();
+        let bank = protected(&mut q, "b", 2, 200);
+        let card = q.approval();
+        // Withdrawing the last visible protected request beside a mode grant
+        // must advance the approval revision so a delayed Allow cannot convert
+        // the grant to `Opened::User` or drop its pop-up hold.
+        assert!(q.withdraw(bank, &owner("b", 2), 250));
+        assert_ne!(q.approval(), card);
+        assert!(!q.allow(card, 300));
+        assert!(!q.allow_matching(card, 300, |_| true));
+        // Even with the current revision, `allow_matching` with zero matching
+        // visible `ask_only` requests leaves the mode grant and pop-up hold intact.
+        assert!(!q.allow_matching(q.approval(), 300, |_| true));
+        assert_eq!(q.mode_grant(), Some(Mode::Auto));
+        assert_eq!(q.popup_hold().map(|h| h.request), Some(click));
+
+        // Same invariant when a protected request is hidden by `visible` (lapsed)
+        // or its display enters Takeover.
+        let bank2 = protected(&mut q, "b", 2, 310);
+        let card2 = q.approval();
+        assert!(!q.allow_matching(card2, 320, |id| id != bank2));
+        assert_eq!(q.mode_grant(), Some(Mode::Auto));
+        assert_eq!(q.popup_hold().map(|h| h.request), Some(click));
+
+        q.takeover(2, true, 330);
+        assert_ne!(q.approval(), card2);
+        assert!(!q.allow(card2, 340));
+        assert!(!q.allow_matching(q.approval(), 340, |_| true));
+        assert_eq!(q.mode_grant(), Some(Mode::Auto));
+        assert_eq!(q.popup_hold().map(|h| h.request), Some(click));
     }
 }

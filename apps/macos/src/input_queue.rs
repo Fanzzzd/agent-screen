@@ -3,6 +3,7 @@
 //! executor, and reports back how it ended.
 
 use crate::model::{DisplayId, Displays, Owner as DisplayOwner, Rect, WindowTarget};
+use agent_screen_model::direct_input::EndpointPids;
 use agent_screen_model::front_hold;
 use agent_screen_model::input_queue::{EnqueueError, GrantEnd, Owner, Queue, RequestId, Status};
 use agent_screen_model::popup_hold::{self, Transient};
@@ -151,7 +152,12 @@ pub enum Plan {
 pub struct Direct {
     pub area: Rect,
     pub display_name: String,
-    pub target_pid: Option<i32>,
+    pub target_pids: Option<EndpointPids>,
+    /// For `DirectAction::Drag`, the destination host + hosted process IDs
+    /// observed when the drag was submitted so explicit `Allow` covers only
+    /// that exact endpoint pair, never a replacement host or hosted Protected
+    /// App appearing at `to`.
+    pub to_pids: Option<EndpointPids>,
     pub action: DirectAction,
     /// Its target is a Protected App (for a drag, at either end) or a
     /// macOS prompt is on screen: only the user's Allow on its card runs
@@ -213,6 +219,10 @@ pub struct Drag {
     /// a drag within one window (ADR 0013, "Drags between windows").
     pub drop: WindowTarget,
     pub drop_frame: Rect,
+    /// Receiving process at `from` and `to` (differs from `target.pid`/`drop.pid`
+    /// when a remote view / `.appex` is hosted inside an unprotected window).
+    pub from_pid: i32,
+    pub to_pid: i32,
     pub area: Rect,
     pub from: (f64, f64),
     pub to: (f64, f64),
@@ -273,13 +283,27 @@ pub struct Click {
 }
 
 impl Plan {
-    /// The process the loan acts on first, if known.
-    pub fn target_pid(&self) -> Option<i32> {
+    /// Whether `f` holds for any process the loan touches: a drag's start
+    /// and drop, a menu item's app, a click's window, its pop-up menu and
+    /// the process hosting the clicked element (`ax_pid`).
+    pub fn involves_pid(&self, mut f: impl FnMut(i32) -> bool) -> bool {
         match self {
-            Plan::Drag(d) => Some(d.target.pid),
-            Plan::MenuItem(m) => Some(m.target.pid),
-            Plan::Click(c) => Some(c.target.pid),
-            Plan::Direct(d) => d.target_pid,
+            Plan::Drag(d) => {
+                f(d.target.pid)
+                    || f(d.drop.pid)
+                    || (d.from_pid > 0 && f(d.from_pid))
+                    || (d.to_pid > 0 && f(d.to_pid))
+            }
+            Plan::MenuItem(m) => f(m.target.pid),
+            Plan::Click(c) => {
+                f(c.target.pid)
+                    || c.menu.is_some_and(|(m, _)| f(m.pid))
+                    || (c.ax_pid > 0 && f(c.ax_pid))
+            }
+            Plan::Direct(d) => {
+                d.target_pids.is_some_and(|p| p.involves(&mut f))
+                    || d.to_pids.is_some_and(|p| p.involves(&mut f))
+            }
         }
     }
 
@@ -419,21 +443,27 @@ impl InputQueue {
             ));
         }
         let now = self.now();
-        // Real input into a Protected App's window asks the user in every
-        // mode (ADR 0025), unless Unrestricted is on (ADR 0032).
-        let ask_only = plan
+        // Real input targeting a Protected App or a Direct User Display action
+        // needing explicit Allow runs only on the user's own Allow for that
+        // specific request (`each = true`, `ask_only = true`): never under a
+        // mode grant and never piggybacking on an earlier user grant
+        // (ADR 0025, ADR 0032).
+        let protected = plan
             .as_ref()
-            .and_then(Plan::target_pid)
-            .is_some_and(crate::autonomy::protected_pid);
-        // Direct input on a User Display aimed at a Protected App or a
-        // macOS prompt runs only on the user's own Allow for it (ADR 0032).
-        let each = matches!(&plan, Some(Plan::Direct(d)) if d.needs_allow);
+            .is_some_and(|p| p.involves_pid(crate::autonomy::protected_pid));
+        let each = protected || matches!(&plan, Some(Plan::Direct(d)) if d.needs_allow);
+        let upgraded_to_each = each
+            && self
+                .queue
+                .retry_of(&owner, &operation, false)
+                .and_then(|rid| self.queue.request(rid))
+                .is_some_and(|r| !r.each);
         let enqueued = if each {
             self.queue
                 .enqueue_each(owner, operation, reason.into(), now)
         } else {
             self.queue
-                .enqueue_for(owner, operation, reason.into(), ask_only, now)
+                .enqueue_for(owner, operation, reason.into(), false, now)
         };
         let id = enqueued.map_err(|why| {
             match why {
@@ -462,6 +492,9 @@ impl InputQueue {
             },
             None if !self.plans.contains_key(&id) => self.queue.detach(id, now),
             None => {}
+        }
+        if upgraded_to_each {
+            self.approved.remove(&id);
         }
         self.tick();
         Ok(id)
@@ -977,13 +1010,26 @@ impl InputQueue {
     }
 
     pub fn approve(&mut self, approval: u64) -> bool {
-        let changed = self.queue.allow(approval, self.now());
+        let approved = &self.approved;
+        let changed = self
+            .queue
+            .allow_matching(approval, self.now(), |id| !approved.contains(&id));
+        self.tick();
+        changed
+    }
+
+    /// "Let the agent continue" on `display`'s "Waiting for your mouse" line:
+    /// opens a user grant only for `display`'s non-protected waiting requests.
+    pub fn approve_hands(&mut self, display: DisplayId, approval: u64) -> bool {
+        let changed = self.queue.allow_hands(display, approval, self.now());
         self.tick();
         changed
     }
 
     pub fn decline(&mut self, approval: u64) {
-        self.queue.decline(approval, self.now());
+        let approved = &self.approved;
+        self.queue
+            .decline_matching(approval, self.now(), |id| !approved.contains(&id));
         self.tick();
     }
 
@@ -1136,7 +1182,9 @@ impl InputQueue {
         for r in requests.requests() {
             let walls = self.walls.entry(r.id).or_default();
             let stamp = |wall: &mut Option<u64>, noted: Option<u64>| {
-                if noted.is_some() && wall.is_none() {
+                if noted.is_none() {
+                    *wall = None;
+                } else if wall.is_none() {
                     *wall = Some(now);
                 }
             };
@@ -1187,12 +1235,16 @@ impl InputQueue {
 
     /// A waiting request the user has not allowed yet. Status stays queued
     /// for the agent either way; this only decides the card and the
-    /// notification.
+    /// notification. Beside an open mode grant, an uncovered `ask_only`
+    /// request (such as a Protected App action) still asks for Allow.
     pub fn asks(&self, id: RequestId) -> bool {
-        self.queue.grant().is_none()
+        let mode_grant = self.queue.mode_grant().is_some();
+        (self.queue.grant().is_none() || mode_grant)
             && !self.approved.contains(&id)
             && self.queue.request(id).is_some_and(|r| {
-                r.status == Status::Queued && (r.ask_only || !crate::autonomy::mode().acts())
+                r.status == Status::Queued
+                    && !self.queue.grant_covers(r)
+                    && (r.ask_only || !crate::autonomy::mode().acts())
             })
     }
 
@@ -1265,7 +1317,9 @@ impl InputQueue {
     pub fn card_display<H>(&self, displays: &Displays<H>) -> Option<DisplayId> {
         let id = if self.queue.grant().is_some() {
             self.queue
-                .active()
+                .waiting()
+                .find(|r| self.asks(r.id))
+                .or_else(|| self.queue.active())
                 .or_else(|| self.queue.waiting().next())
                 .map(|r| r.owner.display)
                 .or_else(|| {
@@ -1604,6 +1658,8 @@ mod tests {
             frame: area,
             drop: target,
             drop_frame: area,
+            from_pid: target.pid,
+            to_pid: target.pid,
             area,
             from: (x, 100.0),
             to: (x + 50.0, 200.0),
@@ -1941,6 +1997,97 @@ mod tests {
         assert_eq!(
             input.status(&a, Some(id), true)["requests"][0]["state"],
             "takeover"
+        );
+    }
+
+    #[test]
+    fn hidden_lapsed_protected_request_is_not_approved_beside_mode_grant() {
+        use agent_screen_model::input_queue::IDLE_MS;
+
+        let mut input = InputQueue::default();
+        input.register(1, &display_owner(1));
+        input.register(2, &display_owner(2));
+        input.register(3, &display_owner(3));
+        let a = input.owner(1, 1).unwrap();
+        let b = input.owner(2, 2).unwrap();
+        let c = input.owner(3, 3).unwrap();
+        let protected_direct = |pid: i32, x: f64| {
+            Plan::Direct(Direct {
+                area: Rect::new(0.0, 0.0, 1280.0, 800.0),
+                display_name: "Built-in".into(),
+                target_pids: Some(EndpointPids::host_only(pid)),
+                to_pids: None,
+                action: DirectAction::Click {
+                    at: (x, 100.0),
+                    click: agent_screen_model::real_click::Click::new(
+                        agent_screen_model::real_click::Button::Left,
+                        1,
+                    )
+                    .unwrap(),
+                    flags: 0,
+                },
+                needs_allow: true,
+            })
+        };
+        // 1. User approves protected request A (without starting it yet), then
+        //    its grant expires on idle while A stays queued (lapsed).
+        let id_a = input
+            .submit(
+                a.clone(),
+                "a".into(),
+                "Protected A".into(),
+                Some(protected_direct(101, 10.0)),
+            )
+            .unwrap();
+        assert!(input.approve(input.queue.approval()));
+        assert!(input.approved.contains(&id_a));
+        // Pause display 1 so A cannot start while the user grant times out on
+        // idle, leaving A queued but lapsed (still present in `self.approved`).
+        input.takeover(1, true);
+        let now = input.now();
+        assert!(!input.queue.tick(now));
+        assert!(input.queue.tick(now + IDLE_MS + 1));
+        if let Some(end) = input.ending() {
+            input.ended(end);
+        }
+        input.takeover(1, false);
+        assert!(input.queue.grant().is_none());
+        assert!(!input.queue.request(id_a).unwrap().approved);
+        assert!(input.approved.contains(&id_a));
+
+        // 2. An unprotected request opens a mode grant (still running), and a
+        //    SECOND protected request B arrives and is shown on the approval
+        //    card (A is hidden from the card because `self.approved` still
+        //    contains A).
+        let unprot = input
+            .submit(
+                c.clone(),
+                "u".into(),
+                "Unprotected".into(),
+                Some(drag(30.0)),
+            )
+            .unwrap();
+        assert!(input.open_by_mode(agent_screen_model::autonomy::Mode::Auto));
+        assert_eq!(input.start_loan().map(|(id, _)| id), Some(unprot));
+        let id_b = input
+            .submit(
+                b.clone(),
+                "b".into(),
+                "Protected B".into(),
+                Some(protected_direct(202, 20.0)),
+            )
+            .unwrap();
+        input.tick();
+        assert!(input.asks(id_b));
+        assert!(!input.asks(id_a));
+
+        // Approving the card must approve B ONLY — never the hidden lapsed A.
+        assert!(input.approve(input.queue.approval()));
+        assert!(input.queue.request(id_b).unwrap().approved);
+        assert!(!input.queue.request(id_a).unwrap().approved);
+        assert_eq!(
+            input.status(&a, Some(id_a), false)["requests"][0]["state"],
+            "approval_lapsed"
         );
     }
 }

@@ -4008,22 +4008,30 @@ async fn verify_user_display_window_read(
     Ok(())
 }
 
-async fn hit_user_display_at(at: (f64, f64), cx: &AsyncApp) -> Result<Option<i32>, ControlError> {
+async fn hit_user_display_at(
+    at: (f64, f64),
+    cx: &AsyncApp,
+) -> Result<Option<agent_screen_model::direct_input::EndpointPids>, ControlError> {
     let (hit, front_self) = off(cx, move || {
         let me = std::process::id() as i32;
-        (
-            cg::user_display_hit_at(at),
-            app::frontmost_pid() == Some(me),
-        )
+        let hit = cg::user_display_hit_at(at).map(|h| {
+            let pids = if h.owner_known {
+                Some(crate::loan::resolve_user_display_target(at, h.target).0)
+            } else {
+                None
+            };
+            (h, pids)
+        });
+        (hit, app::frontmost_pid() == Some(me))
     })
     .await;
     match hit {
-        Some(h) if h.is_self_ui => Err(ControlError {
+        Some((h, _)) if h.is_self_ui => Err(ControlError {
             blocked: None,
             code: "blocked",
             message: "cannot send direct input to Agent Screen's own window".into(),
         }),
-        Some(h) if h.owner_known => Ok(Some(h.target.pid)),
+        Some((h, Some(pids))) if h.owner_known => Ok(Some(pids)),
         Some(_) => {
             if front_self {
                 return Err(ControlError {
@@ -4054,7 +4062,9 @@ async fn hit_user_display_at(at: (f64, f64), cx: &AsyncApp) -> Result<Option<i32
     }
 }
 
-async fn direct_keyboard_target_pid(cx: &AsyncApp) -> Result<Option<i32>, ControlError> {
+async fn direct_keyboard_target_pid(
+    cx: &AsyncApp,
+) -> Result<Option<agent_screen_model::direct_input::EndpointPids>, ControlError> {
     let pid = off(cx, app::frontmost_pid).await;
     if pid == Some(std::process::id() as i32) {
         return Err(ControlError {
@@ -4063,7 +4073,7 @@ async fn direct_keyboard_target_pid(cx: &AsyncApp) -> Result<Option<i32>, Contro
             message: "cannot send direct keyboard input to Agent Screen's own window".into(),
         });
     }
-    Ok(pid)
+    Ok(pid.map(agent_screen_model::direct_input::EndpointPids::host_only))
 }
 
 fn physical_display_name(id: DisplayId, main_id: DisplayId) -> String {
@@ -4207,7 +4217,7 @@ async fn queued_direct_input(
     binding: &DisplayBinding,
     operation: String,
     reason: String,
-    target_pid: Option<i32>,
+    target_pids: Option<agent_screen_model::direct_input::EndpointPids>,
     action: crate::input_queue::DirectAction,
     cx: &mut AsyncApp,
 ) -> Reply {
@@ -4238,18 +4248,23 @@ async fn queued_direct_input(
         crate::input_queue::DirectAction::Drag { to, .. } => Some(*to),
         _ => None,
     };
-    let needs_allow = off(cx, move || {
-        let protected = |pid: Option<i32>| pid.is_some_and(crate::autonomy::is_protected_pid_raw);
-        let to_pid = drag_to
-            .and_then(cg::user_display_hit_at)
-            .filter(|h| h.owner_known)
-            .map(|h| h.target.pid);
+    let (to_pids, needs_allow) = off(cx, move || {
+        let protected = |pids: Option<agent_screen_model::direct_input::EndpointPids>| {
+            pids.is_some_and(|p| p.involves(crate::autonomy::is_protected_pid_raw))
+        };
+        let to_resolved = drag_to
+            .and_then(|pt| cg::user_display_hit_at(pt).map(|h| (pt, h)))
+            .filter(|(_, h)| h.owner_known)
+            .map(|(pt, h)| crate::loan::resolve_user_display_target(pt, h.target));
+        let to_pids = to_resolved.map(|(pids, _)| pids);
+        let to_protected = to_resolved.is_some_and(|(_, prot)| prot);
         let (_, prompt, _) = crate::mac::activity::live_guards();
-        agent_screen_model::direct_input::needs_user_allow(
-            protected(target_pid) || protected(to_pid),
+        let needs_allow = agent_screen_model::direct_input::needs_user_allow(
+            protected(target_pids) || to_protected,
             prompt,
             crate::autonomy::unrestricted(),
-        )
+        );
+        (to_pids, needs_allow)
     })
     .await;
     let owner = match core.read_with(cx, |c, _| c.input_queue.owner(id, connection)) {
@@ -4262,7 +4277,8 @@ async fn queued_direct_input(
     let plan = crate::input_queue::Plan::Direct(crate::input_queue::Direct {
         area,
         display_name,
-        target_pid,
+        target_pids,
+        to_pids,
         action,
         needs_allow,
     });
@@ -4394,7 +4410,9 @@ async fn user_element_action(
         binding,
         op,
         format!("Act on element ({action}) on the user's screen"),
-        Some(window.pid),
+        Some(agent_screen_model::direct_input::EndpointPids::host_only(
+            window.pid,
+        )),
         crate::input_queue::DirectAction::Element {
             token,
             window,
@@ -11718,17 +11736,17 @@ async fn queued_drag(
     // the pop-up is at its point, and the loan presses only then (#348).
     let (aim, p) = aimed;
     aimed_at(id, p, aim, from, cx).await?;
-    let (target, frame) = off(cx, move || crate::mac::input::real_drag_window_at(from))
+    let (target, frame, from_pid) = off(cx, move || crate::mac::input::real_drag_window_at(from))
         .await
         .ok_or_else(|| ControlError::not_found("no window at the drag's start"))?;
     // The window under the end may be another window of the display, as
     // when a file goes from Finder onto a web page (ADR 0013, "Drags
     // between windows").
-    let (drop, drop_frame) = match to {
+    let (drop, drop_frame, to_pid) = match to {
         Some(to) => off(cx, move || crate::mac::input::real_drag_window_at(to))
             .await
             .ok_or_else(|| ControlError::not_found("no window at the drag's end"))?,
-        None => (target, frame),
+        None => (target, frame, from_pid),
     };
     let area = cg::display_bounds(id);
     let point = |p: (f64, f64)| ((p.0 - area.x).round() as i64, (p.1 - area.y).round() as i64);
@@ -11747,6 +11765,8 @@ async fn queued_drag(
         frame,
         drop,
         drop_frame,
+        from_pid,
+        to_pid,
         area,
         from,
         to,
