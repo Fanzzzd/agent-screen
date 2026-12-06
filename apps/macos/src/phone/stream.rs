@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Owning wrapper to transfer an unlocked `CVPixelBuffer` across threads.
-struct SendPixelBuffer(CVPixelBuffer);
+pub struct SendPixelBuffer(pub CVPixelBuffer);
 
 // SAFETY: `CVPixelBuffer` is reference-counted with atomic retain/release and
 // is stored/transferred exclusively after writing completes.
@@ -467,12 +467,7 @@ impl PhoneStreams {
     /// synchronously on the main thread, so callers that already verified the
     /// phone's `attachment_id` cannot race an async PNG decode against a
     /// detach and reattach.
-    pub fn push_pixel_buffer(
-        &mut self,
-        id: PhoneId,
-        pb: objc2_core_video::CFRetained<objc2_core_video::CVPixelBuffer>,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn push_pixel_buffer(&mut self, id: PhoneId, pb: SendPixelBuffer, cx: &mut Context<Self>) {
         let tx = self.ensure_wake_pump(cx);
         let latest = self
             .entries
@@ -498,7 +493,7 @@ impl PhoneStreams {
             })
             .latest
             .clone();
-        latest.store(pb);
+        latest.store(pb.0);
         if latest
             .wake_pending
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)

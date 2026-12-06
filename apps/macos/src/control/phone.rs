@@ -31,7 +31,7 @@ const SCREEN_WINDOW: i64 = 1;
 
 fn push_decoded_frame_to_ui(
     phone_id: String,
-    pb: objc2_core_video::CFRetained<objc2_core_video::CVPixelBuffer>,
+    pb: phone::stream::SendPixelBuffer,
     cx: &mut AsyncApp,
 ) {
     cx.update(|cx| {
@@ -400,7 +400,7 @@ pub(super) async fn use_phone(
         let shot = phone::capture(&target_clone)?;
         let decoded = phone::frame::decode_to_pixel_buffer(&shot.png, Some(1080))
             .ok()
-            .map(|(pb, _, _)| pb);
+            .map(|(pb, _, _)| phone::stream::SendPixelBuffer(pb));
         Ok::<_, String>((shot, decoded))
     })
     .await;
@@ -541,7 +541,7 @@ async fn screenshot(
         let shot = phone::capture(&target)?;
         let decoded = phone::frame::decode_to_pixel_buffer(&shot.png, Some(1080))
             .ok()
-            .map(|(pb, _, _)| pb);
+            .map(|(pb, _, _)| phone::stream::SendPixelBuffer(pb));
         Ok::<_, String>((shot, decoded))
     })
     .await

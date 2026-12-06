@@ -2339,7 +2339,7 @@ mod tests {
         assert!(!d.turns.is_moving_token(123, old_tok));
         assert!(d.turns.is_moving_token(123, new_tok));
         assert!(
-            !d.turn_moved_if(123, 8, Why::Ask, None, 250, Some(old_tok)),
+            !d.turn_moved_if(123, 8, Why::User, None, 250, Some(old_tok)),
             "stale move token must not complete a newer turn"
         );
         d.undo_transfer(moved);
@@ -2352,7 +2352,7 @@ mod tests {
             d.turns.slot(123).unwrap().moving,
             "stale move token must not clear newer turn's moving flag"
         );
-        assert!(d.turn_moved_if(123, 8, Why::Ask, None, 300, Some(new_tok)));
+        assert!(d.turn_moved_if(123, 8, Why::User, None, 300, Some(new_tok)));
         assert!(!d.turns.slot(123).unwrap().moving);
     }
 }

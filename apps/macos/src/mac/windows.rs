@@ -211,7 +211,11 @@ impl Grab {
     pub fn restore_to(&self, to: (f64, f64)) -> bool {
         let (frame, from, to, area) = self.rebased(to);
         let (x, y) = agent_screen_model::viewer_press::dragged_window_origin(frame, from, to, area);
-        let _ = ax::set_frame_asked(self.target, Rect::new(x, y, frame.width, frame.height));
+        let _ = ax::set_frame_asked_if(
+            self.target,
+            Rect::new(x, y, frame.width, frame.height),
+            || true,
+        );
         !self.left_display()
     }
 }
@@ -1202,7 +1206,7 @@ pub fn kept_on(displays: &[DisplayId]) -> std::collections::HashSet<u32> {
 pub fn held(target: WindowTarget, display: DisplayId, screen_name: Option<&str>) -> bool {
     let windows = all();
     let online = online_display_areas();
-    let physical_only = HashMap::new();
+    let physical_only = std::collections::BTreeMap::new();
     if !filter_on_display(display, &windows, &online, &physical_only)
         .iter()
         .any(|w| w.target == target)
