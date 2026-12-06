@@ -1392,13 +1392,18 @@ fn give_back(
         |front, saved, target| {
             if front != our_pid {
                 // Non-blocking WindowServer focus restore first when we know
-                // the user's window, so focus leaves the agent window even if
-                // AX IPC is slow.
+                // the user's window (or non-blocking NSRunningApplication
+                // activation when the window is unknown or `give_front` didn't
+                // switch apps), so focus leaves the agent window immediately
+                // even if AX IPC is slow or hung.
                 if let Some(win) = saved
                     .window
                     .filter(|&w| front != target.pid || w != target.window_id)
                 {
                     super::input::give_front(front, win);
+                }
+                if front != target.pid && app::frontmost_pid() != Some(front) {
+                    let _ = app::activate(front);
                 }
                 let ax_deadline =
                     hold_budget(300).unwrap_or_else(|| Instant::now() + Duration::from_millis(400));
@@ -1411,9 +1416,9 @@ fn give_back(
         },
         |front| {
             if front != target.pid || app::frontmost_pid() != Some(front) {
-                return_front_unless(front, || {
-                    hold_budget(250).is_some_and(|dl| Instant::now() >= dl)
-                });
+                let dl =
+                    hold_budget(250).unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
+                return_front_before(front, dl);
                 if app::frontmost_pid() == Some(front) {
                     returned_at.set(Some(Instant::now()));
                 }
@@ -1433,12 +1438,16 @@ fn give_back(
                         .unwrap_or((None, None, None))
                 },
                 || {
-                    if let Some(front) = saved.pid.filter(|&p| p != our_pid)
-                        && let Some(win) = saved
+                    if let Some(front) = saved.pid.filter(|&p| p != our_pid) {
+                        if let Some(win) = saved
                             .window
                             .filter(|&w| front != target.pid || w != target.window_id)
-                    {
-                        super::input::give_front(front, win);
+                        {
+                            super::input::give_front(front, win);
+                        }
+                        if front != target.pid && app::frontmost_pid() != Some(front) {
+                            let _ = app::activate(front);
+                        }
                     }
                 },
                 thread::sleep,
@@ -1491,6 +1500,38 @@ fn give_back(
         );
     }
     confirmed
+}
+
+/// Bring the user's app `front` back to the front strictly before `deadline`,
+/// issuing non-blocking `app::activate` first and bounding the `AXFrontmost`
+/// write through `BoundedOp` so a hung AX IPC can never outlive the armed
+/// hold's 3 s watchdog.
+fn return_front_before(front: i32, deadline: Instant) {
+    super::catch::note_ours(front);
+    let _ = app::activate(front);
+    if app::frontmost_pid() == Some(front) || Instant::now() >= deadline {
+        return;
+    }
+    let mut setter = BoundedOp::new(move || {
+        ax::set_attribute(&ax::application(front), "AXFrontmost", CFBoolean::new(true))
+    });
+    let _ = setter.run_until(deadline);
+    let asked = Instant::now();
+    let mut retried = false;
+    while app::frontmost_pid() != Some(front) && Instant::now() < deadline {
+        if !retried && asked.elapsed() > Duration::from_millis(120) {
+            retried = true;
+            if !app::activate(front) {
+                break;
+            }
+        }
+        let step =
+            Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now()));
+        if step.is_zero() {
+            break;
+        }
+        thread::sleep(step);
+    }
 }
 
 /// Bring the user's app `front` back to the front, waiting up to 1 s.
