@@ -155,12 +155,12 @@ pub fn merge(
         let _: () = msg_send![&session, setOutputURL: &*url];
         let _: () = msg_send![&session, setOutputFileType: &*NSString::from_str("public.mpeg-4")];
     }
-    let Some(export_wait) = deadline
-        .checked_sub(CANCEL_MARGIN)
-        .and_then(|d| d.checked_duration_since(Instant::now()))
-    else {
+    let Some(export_cutoff) = deadline.checked_sub(CANCEL_MARGIN) else {
         return Err("no shutdown time left to join sound".into());
     };
+    if Instant::now() >= export_cutoff {
+        return Err("no shutdown time left to join sound".into());
+    }
     let (done, wait) = std::sync::mpsc::channel::<()>();
     let block = RcBlock::new(move || {
         let _ = done.send(());
@@ -168,7 +168,16 @@ pub fn merge(
     unsafe {
         let _: () = msg_send![&session, exportAsynchronouslyWithCompletionHandler: &*block];
     }
-    if wait.recv_timeout(export_wait).is_err() {
+    // Compute wait relative to the fixed `export_cutoff` AFTER launching
+    // AVFoundation export so export startup/scheduling overhead never shifts
+    // the cutoff past `deadline - CANCEL_MARGIN`.
+    let export_wait = export_cutoff.saturating_duration_since(Instant::now());
+    let timed_out = if export_wait.is_zero() {
+        wait.try_recv().is_err()
+    } else {
+        wait.recv_timeout(export_wait).is_err()
+    };
+    if timed_out {
         unsafe {
             let _: () = msg_send![&session, cancelExport];
         }
