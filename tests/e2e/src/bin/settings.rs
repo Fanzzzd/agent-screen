@@ -100,13 +100,16 @@ fn test(lang: &str) -> Result<()> {
     // Agent pane, its row highlighted.
     show("setup-attention")?;
     shot("attention")?;
-    // The highlight lasts 1.5 s: capture it straight away.
+    // The highlight lasts 1.5 s: hide the sign first, then capture it
+    // straight away.
+    let hidden = agent_screen_tests::hide_sign();
     control.call(
         "debugShow",
         json!({ "surface": "setup-jump:client-cursor" }),
     )?;
     sleep_ms(150);
     shot("jump")?;
+    drop(hidden);
     show("setup-close")?;
 
     for step in 1..=3 {
