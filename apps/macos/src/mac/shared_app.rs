@@ -358,56 +358,118 @@ fn current(field: &ax::Element, last: Option<&Selection>) -> Selection {
     Selection { value, range }
 }
 
+/// Outcome of an accessibility mutation that polls for its effect.
+/// `Refused` means the app rejected the write before mutating (safe to retry);
+/// `Unverified` means the app accepted the write or returned an error after
+/// attempting it, so the caller must check focus and must not retry blindly.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WriteError {
+    Refused(String),
+    Unverified(String),
+}
+
+/// Run a write-then-poll cycle while checking focus immediately after the
+/// write succeeds (before any poll sleep) and again when polling ends or
+/// times out, so verification failures can never delay or bypass focus
+/// restoration.
+fn poll_after_write_with<T, E>(
+    mut check_focus: impl FnMut() -> Result<(), E>,
+    mut poll_once: impl FnMut() -> Option<T>,
+    mut sleep: impl FnMut(Duration),
+    mut elapsed: impl FnMut() -> Duration,
+    timeout: Duration,
+    on_timeout: impl FnOnce() -> String,
+) -> Result<Result<T, WriteError>, E> {
+    check_focus()?;
+    loop {
+        if let Some(done) = poll_once() {
+            check_focus()?;
+            return Ok(Ok(done));
+        }
+        if elapsed() >= timeout {
+            check_focus()?;
+            return Ok(Err(WriteError::Unverified(on_timeout())));
+        }
+        sleep(Duration::from_millis(30));
+    }
+}
+
 /// Put `wanted` in the field and read it back: an app may take the value
 /// late, as Chromium does, or change it. `typed` is what must show in it.
-fn set_value(field: &ax::Element, before: &str, wanted: &str, typed: &str) -> Result<(), String> {
+/// Calls `check_focus` immediately after `AXValue` accepts the write (before
+/// the 1.5 s readback poll) and again when polling finishes or times out.
+fn set_value<E>(
+    field: &ax::Element,
+    before: &str,
+    wanted: &str,
+    typed: &str,
+    check_focus: impl FnMut() -> Result<(), E>,
+) -> Result<Result<(), WriteError>, E> {
     if !ax::set_attribute(field, "AXValue", &CFString::from_str(wanted)) {
-        return Err("the field refused the new text".into());
+        return Ok(Err(WriteError::Refused(
+            "the field refused the new text".into(),
+        )));
     }
     let started = Instant::now();
-    let mut shown = before.to_string();
-    while started.elapsed() < Duration::from_millis(1500) {
-        shown = ax::string_attribute(field, "AXValue").unwrap_or_default();
-        if shown == wanted || (shown != before && landed(typed, &shown)) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(30));
-    }
-    let shown: String = shown.chars().take(300).collect();
-    Err(format!(
-        "the field holds {shown:?}, not the text with {typed:?} in it"
-    ))
+    let shown = std::cell::RefCell::new(before.to_string());
+    poll_after_write_with(
+        check_focus,
+        || {
+            let now = ax::string_attribute(field, "AXValue").unwrap_or_default();
+            let ok = now == wanted || (now != before && landed(typed, &now));
+            *shown.borrow_mut() = now;
+            ok.then_some(())
+        },
+        std::thread::sleep,
+        || started.elapsed(),
+        Duration::from_millis(1500),
+        || {
+            let clipped: String = shown.borrow().chars().take(300).collect();
+            format!("the field holds {clipped:?}, not the text with {typed:?} in it")
+        },
+    )
 }
 
 /// Insert `text` at the agent's selection in `field`, without key events.
-pub fn insert(
+pub fn insert<E>(
     field: &ax::Element,
     text: &str,
     last: Option<&Selection>,
-) -> Result<Selection, String> {
+    mut check_focus: impl FnMut() -> Result<(), E>,
+) -> Result<Result<Selection, WriteError>, E> {
     let now = current(field, last);
     let (wanted, caret) = rules::insert(&now.value, Some(now.range), text);
-    set_value(field, &now.value, &wanted, text)?;
+    if let Err(err) = set_value(field, &now.value, &wanted, text, &mut check_focus)? {
+        return Ok(Err(err));
+    }
     // So the app's own caret follows, where it lets a client move it.
     ax::set_selected_range(field, (caret, 0));
-    Ok(Selection {
+    check_focus()?;
+    Ok(Ok(Selection {
         value: ax::string_attribute(field, "AXValue").unwrap_or(wanted),
         range: (caret, 0),
-    })
+    }))
 }
 
 /// Backspace at the agent's selection in `field`.
-pub fn delete_backward(field: &ax::Element, last: Option<&Selection>) -> Result<Selection, String> {
+pub fn delete_backward<E>(
+    field: &ax::Element,
+    last: Option<&Selection>,
+    mut check_focus: impl FnMut() -> Result<(), E>,
+) -> Result<Result<Selection, WriteError>, E> {
     let now = current(field, last);
     let (wanted, caret) = rules::delete_backward(&now.value, Some(now.range));
     if wanted != now.value {
-        set_value(field, &now.value, &wanted, "")?;
+        if let Err(err) = set_value(field, &now.value, &wanted, "", &mut check_focus)? {
+            return Ok(Err(err));
+        }
         ax::set_selected_range(field, (caret, 0));
+        check_focus()?;
     }
-    Ok(Selection {
+    Ok(Ok(Selection {
         value: wanted,
         range: (caret, 0),
-    })
+    }))
 }
 
 /// Select all of `field`'s text, for the next text or Backspace to
@@ -498,17 +560,25 @@ fn page_of(element: &ax::Element) -> Option<ax::Element> {
 /// previous element that takes focus, from `from`, the element the agent
 /// last picked, or else the page's focused element. The element focused,
 /// and its label.
-pub fn tab(
+pub fn tab<E>(
     target: WindowTarget,
     from: Option<&ax::Element>,
     forward: bool,
-) -> Result<(ax::Element, String), String> {
+    check_focus: impl FnMut() -> Result<(), E>,
+) -> Result<Result<(ax::Element, String), WriteError>, E> {
     ax::ensure_web_tree(target);
-    let page = from
+    let page = match from
         .filter(|e| ax::window_of(e) == Some(target.window_id))
         .and_then(page_of)
         .or_else(|| ax::window_element(target).and_then(|w| ax::web_area(&w)))
-        .ok_or("your window shows no web page accessibility can reach, and Tab moves focus only within one")?;
+    {
+        Some(page) => page,
+        None => {
+            return Ok(Err(WriteError::Refused(
+                "your window shows no web page accessibility can reach, and Tab moves focus only within one".into(),
+            )));
+        }
+    };
     let stops = descendants(&page, |e| {
         let role = role(e);
         rules::tab_stop(
@@ -525,27 +595,31 @@ pub fn tab(
     };
     let at = picked.or_else(focused);
     let Some(next) = rules::next_stop(stops.len(), at, forward) else {
-        return Err(match stops.is_empty() {
+        return Ok(Err(WriteError::Refused(match stops.is_empty() {
             true => "the page in your window has no element that takes focus".into(),
             false => format!(
                 "focus is on the page's {} element that takes focus, and past it a browser moves into its own controls, which have no route here",
                 if forward { "last" } else { "first" }
             ),
-        });
+        })));
     };
     let element = stops[next].clone();
     let name = label(&element);
     if !ax::set_attribute(&element, "AXFocused", CFBoolean::new(true)) {
-        return Err(format!("\"{name}\" refused focus through accessibility"));
+        return Ok(Err(WriteError::Refused(format!(
+            "\"{name}\" refused focus through accessibility"
+        ))));
     }
     let started = Instant::now();
-    while flag(&element, "AXFocused") != Some(true) {
-        if started.elapsed() > Duration::from_millis(1000) {
-            return Err(format!("\"{name}\" took no focus through accessibility"));
-        }
-        std::thread::sleep(Duration::from_millis(30));
-    }
-    Ok((element, name))
+    let verified = poll_after_write_with(
+        check_focus,
+        || (flag(&element, "AXFocused") == Some(true)).then_some(()),
+        std::thread::sleep,
+        || started.elapsed(),
+        Duration::from_millis(1000),
+        || format!("\"{name}\" took no focus through accessibility"),
+    )?;
+    Ok(verified.map(|()| (element, name)))
 }
 
 /// Whether a menu item is an option of a closed control that opens a
@@ -559,12 +633,89 @@ fn in_menu_control(item: &ax::Element) -> bool {
 }
 
 /// Escape: the element's cancel action.
-pub fn cancel(element: &ax::Element) -> Result<(), String> {
-    if ax::actions(element).iter().any(|a| a == "AXCancel") && ax::try_action(element, "AXCancel") {
-        return Ok(());
+pub fn cancel(element: &ax::Element) -> Result<(), WriteError> {
+    if ax::actions(element).iter().any(|a| a == "AXCancel") {
+        match ax::action_result(element, "AXCancel") {
+            ax::Action::Done => return Ok(()),
+            ax::Action::Unsure(err) => {
+                return Err(WriteError::Unverified(format!(
+                    "\"{}\" answered AXCancel with an error ({err:?})",
+                    label(element)
+                )));
+            }
+            ax::Action::NotTaken => {}
+        }
     }
-    Err(format!(
+    Err(WriteError::Refused(format!(
         "\"{}\" has no cancel action, so Escape can't reach it without a key event",
         label(element)
-    ))
+    )))
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::{WriteError, poll_after_write_with};
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    #[test]
+    fn focus_theft_immediately_after_write_aborts_before_any_poll_or_sleep() {
+        let checks = Cell::new(0);
+        let polls = Cell::new(0);
+        let sleeps = Cell::new(0);
+        let got: Result<Result<(), WriteError>, &str> = poll_after_write_with(
+            || {
+                checks.set(checks.get() + 1);
+                Err("stolen")
+            },
+            || {
+                polls.set(polls.get() + 1);
+                None
+            },
+            |_| sleeps.set(sleeps.get() + 1),
+            || Duration::ZERO,
+            Duration::from_millis(1500),
+            || "timed out".into(),
+        );
+        assert_eq!(got, Err("stolen"));
+        assert_eq!(checks.get(), 1);
+        assert_eq!(polls.get(), 0);
+        assert_eq!(sleeps.get(), 0);
+    }
+
+    #[test]
+    fn poll_timeout_still_checks_focus_and_returns_unverified() {
+        let checks = Cell::new(0);
+        let ticks = Cell::new(0u64);
+        let got: Result<Result<(), WriteError>, &str> = poll_after_write_with(
+            || {
+                checks.set(checks.get() + 1);
+                Ok(())
+            },
+            || None,
+            |_| ticks.set(ticks.get() + 1),
+            || Duration::from_millis(ticks.get() * 500),
+            Duration::from_millis(1500),
+            || "timed out".into(),
+        );
+        assert_eq!(got, Ok(Err(WriteError::Unverified("timed out".into()))));
+        assert_eq!(checks.get(), 2);
+
+        // And if focus was stolen by the time polling timed out, theft wins.
+        let checks = Cell::new(0);
+        let ticks = Cell::new(0u64);
+        let got: Result<Result<(), WriteError>, &str> = poll_after_write_with(
+            || {
+                let n = checks.get() + 1;
+                checks.set(n);
+                if n == 2 { Err("stolen") } else { Ok(()) }
+            },
+            || None,
+            |_| ticks.set(ticks.get() + 1),
+            || Duration::from_millis(ticks.get() * 500),
+            Duration::from_millis(1500),
+            || "timed out".into(),
+        );
+        assert_eq!(got, Err("stolen"));
+    }
 }

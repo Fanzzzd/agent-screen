@@ -409,7 +409,7 @@ pub fn focused_secure_field(pid: i32) -> bool {
     element_attribute(&app, "AXFocusedUIElement").is_some_and(|el| is_secure_field(&el))
 }
 
-fn focused_window_or_sheet_id(pid: i32) -> Option<u32> {
+pub(crate) fn focused_window_or_sheet_id(pid: i32) -> Option<u32> {
     let app = application(pid);
     unsafe { app.set_messaging_timeout(0.1) };
     if let Some(window) = element_attribute(&app, "AXFocusedWindow")
@@ -419,6 +419,12 @@ fn focused_window_or_sheet_id(pid: i32) -> Option<u32> {
     }
     element_attribute(&app, "AXFocusedUIElement")
         .and_then(|el| enclosing_window_id_with_timeout(&el, 0.1))
+}
+
+/// The enclosing host `AXWindow` ID when `target` is a modal sheet, or
+/// `target.window_id` itself when `target` is a normal window.
+pub(crate) fn host_window_id(target: WindowTarget) -> Option<u32> {
+    host_window_element(target).and_then(|w| window_id(&w))
 }
 
 fn main_window_id(pid: i32) -> Option<u32> {

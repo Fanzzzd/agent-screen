@@ -12,7 +12,7 @@
 use super::off;
 use super::server::ControlError;
 use crate::keychord::KeyChord;
-use crate::mac::shared_app::{self as beside, Hit, Selection};
+use crate::mac::shared_app::{self as beside, Hit, Selection, WriteError};
 use crate::mac::{ax, windows};
 use crate::model::{DisplayId, WindowTarget};
 use agent_screen_model::shared_app::{
@@ -241,16 +241,185 @@ async fn resolve(
     }
 }
 
-/// The window the front app moved focus to when that is a theft: one of
-/// the agent's own, on its display. A switch to another window of the
-/// user's, on their screen, is theirs to make and is left alone.
-fn focus_stolen(
+/// What happened to the front app's keyboard focus after an accessibility action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusStatus {
+    /// The user's original window kept focus.
+    Kept,
+    /// Focus moved to another existing window of the user's on their screen.
+    UserSwitched,
+    /// Focus moved to the agent's window, its sheet/host, another Agent
+    /// Display window, or a newly opened / unlisted dialog or sheet.
+    Stolen(u32),
+    /// Accessibility could not verify which window owns focus now.
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusOutcome {
+    Stolen { took: u32, restored: bool },
+    Unknown,
+}
+
+/// Snapshot captured before an accessibility action on a shared front app so
+/// post-action focus checks can distinguish a real switch to an existing user
+/// window from focus theft to an agent window, sheet, or newly opened dialog.
+#[derive(Clone, Debug)]
+struct FocusGuard {
+    beside: Beside,
+    agent_host: Option<u32>,
+    user_windows_before: Vec<u32>,
+}
+
+impl FocusGuard {
+    fn capture(b: Beside) -> Self {
+        let user_windows_before = windows::all()
+            .into_iter()
+            .filter(|w| {
+                w.target.pid == b.target.pid
+                    && w.target.window_id != b.target.window_id
+                    && !crate::mac::input::on_agent_display_at(w.bounds)
+            })
+            .map(|w| w.target.window_id)
+            .collect();
+        let agent_host = ax::host_window_id(b.target);
+        Self {
+            beside: b,
+            agent_host,
+            user_windows_before,
+        }
+    }
+
+    fn check_sync(&self, what: &str) -> Result<(), ControlError> {
+        let pid = self.beside.target.pid;
+        if crate::mac::input::front() != Some(pid) {
+            return Ok(());
+        }
+        let user = WindowTarget {
+            pid,
+            window_id: self.beside.focused,
+        };
+        let outcome = check_and_restore_with(
+            self.beside.focused,
+            self.beside.target.window_id,
+            self.agent_host,
+            &self.user_windows_before,
+            || ax::focused_window_or_sheet_id(pid),
+            crate::mac::input::on_agent_display,
+            || {
+                let _ = ax::make_main(user);
+            },
+            || {
+                let start = Instant::now();
+                loop {
+                    if ax::focused_window_or_sheet_id(pid) == Some(user.window_id) {
+                        return true;
+                    }
+                    if start.elapsed() >= Duration::from_millis(100) {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            },
+        );
+        let Err(outcome) = outcome else {
+            return Ok(());
+        };
+        let n = names(self.beside);
+        match outcome {
+            FocusOutcome::Stolen { took, restored } => {
+                let took_name = match took == self.beside.target.window_id {
+                    true => format!("your window {}", n.agent),
+                    false => format!("its window {}", title_of(took)),
+                };
+                log::warn!(
+                    "shared app: {what} moved {}'s focus to window {took}, restored: {restored}",
+                    n.app
+                );
+                Err(ControlError::failed(focus_stolen_message(
+                    what, &n.app, &n.user, &took_name, restored,
+                )))
+            }
+            FocusOutcome::Unknown => {
+                log::warn!(
+                    "shared app: {what} finished in {} but Accessibility could not verify focused window",
+                    n.app
+                );
+                Err(ControlError::failed(focus_unknown_message(
+                    what, &n.app, &n.user,
+                )))
+            }
+        }
+    }
+}
+
+/// Classify `now_focused` against the pre-action snapshot.
+fn classify_focus(
     user_focused: u32,
-    now_focused: Option<u32>,
     agent_target: u32,
+    agent_host: Option<u32>,
+    now_focused: Option<u32>,
+    now_in_user_windows_before: bool,
     now_on_agent_display: bool,
-) -> Option<u32> {
-    now_focused.filter(|&now| now != user_focused && (now == agent_target || now_on_agent_display))
+) -> FocusStatus {
+    let Some(now) = now_focused else {
+        return FocusStatus::Unknown;
+    };
+    if now == user_focused {
+        return FocusStatus::Kept;
+    }
+    if now == agent_target
+        || agent_host == Some(now)
+        || now_on_agent_display
+        || !now_in_user_windows_before
+    {
+        return FocusStatus::Stolen(now);
+    }
+    FocusStatus::UserSwitched
+}
+
+/// Inspect focus, re-check immediately before writing `make_main` so a late
+/// user switch to another of their own windows is not undone, and verify
+/// keyboard focus via readback before claiming restoration succeeded.
+#[allow(clippy::too_many_arguments)]
+fn check_and_restore_with(
+    user_focused: u32,
+    agent_target: u32,
+    agent_host: Option<u32>,
+    user_windows_before: &[u32],
+    mut read_focused: impl FnMut() -> Option<u32>,
+    mut on_agent_display: impl FnMut(u32) -> bool,
+    mut make_main: impl FnMut(),
+    mut confirm_restored: impl FnMut() -> bool,
+) -> Result<(), FocusOutcome> {
+    let classify = |now: Option<u32>, on_agent: &mut dyn FnMut(u32) -> bool| {
+        let in_before = now.is_some_and(|w| user_windows_before.contains(&w));
+        let on_display = now.is_some_and(on_agent);
+        classify_focus(
+            user_focused,
+            agent_target,
+            agent_host,
+            now,
+            in_before,
+            on_display,
+        )
+    };
+    match classify(read_focused(), &mut on_agent_display) {
+        FocusStatus::Kept | FocusStatus::UserSwitched => return Ok(()),
+        FocusStatus::Unknown => return Err(FocusOutcome::Unknown),
+        FocusStatus::Stolen(_) => {}
+    }
+    // Re-check immediately before calling `make_main`: if the user switched
+    // to another of their own windows while we checked display placement,
+    // leave their switch alone.
+    let took = match classify(read_focused(), &mut on_agent_display) {
+        FocusStatus::Kept | FocusStatus::UserSwitched => return Ok(()),
+        FocusStatus::Unknown => return Err(FocusOutcome::Unknown),
+        FocusStatus::Stolen(now) => now,
+    };
+    make_main();
+    let restored = confirm_restored();
+    Err(FocusOutcome::Stolen { took, restored })
 }
 
 /// What the agent is told when the app moved focus off the user's window.
@@ -264,36 +433,20 @@ fn focus_stolen_message(what: &str, app: &str, user: &str, took: &str, restored:
     )
 }
 
-/// The front app moved focus to the agent's window during an
-/// accessibility action: give it back, as the user's click would, and say
-/// so. A switch to another of the user's own windows stays.
-async fn check_focus(b: Beside, what: &str, cx: &AsyncApp) -> Result<(), ControlError> {
-    let pid = b.target.pid;
-    let (now, on_agent) = off(cx, move || {
-        let now = ax::focused_window_id(pid);
-        (now, now.is_some_and(crate::mac::input::on_agent_display))
-    })
-    .await;
-    let Some(now) = focus_stolen(b.focused, now, b.target.window_id, on_agent) else {
-        return Ok(());
-    };
-    let user = WindowTarget {
-        pid,
-        window_id: b.focused,
-    };
-    let restored = off(cx, move || ax::make_main(user)).await;
-    let n = names(b);
-    let took = match now == b.target.window_id {
-        true => format!("your window {}", n.agent),
-        false => format!("its window {}", title_of(now)),
-    };
-    log::warn!(
-        "shared app: {what} moved {}'s focus to window {now}, restored: {restored}",
-        n.app
-    );
-    Err(ControlError::failed(focus_stolen_message(
-        what, &n.app, &n.user, &took, restored,
-    )))
+/// What the agent is told when Accessibility could not verify which window
+/// kept focus after an accessibility action.
+fn focus_unknown_message(what: &str, app: &str, user: &str) -> String {
+    format!(
+        "{what} went in, but Accessibility could not verify whether {app} kept focus on the user's window {user}. Take a screenshot before you go on."
+    )
+}
+
+/// Run `guard.check_sync` in a single worker closure so reading, rechecking,
+/// restoring, and verifying focus never race across thread hops.
+async fn check_focus(guard: &FocusGuard, what: &str, cx: &AsyncApp) -> Result<(), ControlError> {
+    let guard = guard.clone();
+    let what = what.to_string();
+    off(cx, move || guard.check_sync(&what)).await
 }
 
 /// Checks focus right after an accessibility action, before `watch` runs,
@@ -685,6 +838,10 @@ async fn press_at(
             ),
         ));
     }
+    let guard = match check {
+        Some(b) => Some(off(cx, move || FocusGuard::capture(b)).await),
+        None => None,
+    };
     let started = Instant::now();
     let watcher = match press_check() {
         true => Some(Watcher::new(id, target, &element, cx).await),
@@ -711,8 +868,8 @@ async fn press_at(
     };
     let seen = check_around(
         || async {
-            match check {
-                Some(b) => check_focus(b, &what_pressed, cx).await,
+            match &guard {
+                Some(g) => check_focus(g, &what_pressed, cx).await,
                 None => Ok(()),
             }
         },
@@ -946,15 +1103,34 @@ pub async fn type_text(
     let (result, field, label) = off(cx, move || {
         if !beside::takes_text(field.get(), target) {
             let label = beside::label(field.get());
-            return (Err(format!("\"{label}\" is no text field that says what it holds, as a password field doesn't")), field, label);
+            return (
+                Ok(Err(WriteError::Refused(format!(
+                    "\"{label}\" is no text field that says what it holds, as a password field doesn't"
+                )))),
+                field,
+                label,
+            );
         }
         let label = beside::label(field.get());
-        (beside::insert(field.get(), &typed, last.as_ref()), field, label)
+        let guard = FocusGuard::capture(b);
+        let outcome = beside::insert(field.get(), &typed, last.as_ref(), || {
+            guard.check_sync("The text")
+        });
+        (outcome, field, label)
     })
     .await;
-    let selection = result.map_err(fail)?;
+    let selection = match result? {
+        Ok(selection) => selection,
+        Err(WriteError::Refused(why)) => return Err(fail(why)),
+        Err(WriteError::Unverified(why)) => {
+            return Err(ControlError::failed(format!(
+                "{before}{app} is the user's front app with their window {user} focused, so keys would reach {user}, and the text write through accessibility could not be verified: {why}. Take a screenshot before you retry.",
+                app = n.app,
+                user = n.user,
+            )));
+        }
+    };
     keep_selection(id, &field, selection);
-    check_focus(b, "The text", cx).await?;
     Ok(json!({
         "route": "accessibility",
         "note": format!(
@@ -999,6 +1175,7 @@ pub async fn key(
     }
     let (element, last) = resolve(id, b, cx).await.map_err(&fail)?;
     let target = b.target;
+    let what_key = format!("The key {name}");
     // Return that will press: its effect is watched.
     let presses = route == KeyRoute::Confirm && press_check() && {
         let e = ax::Sendable(element.get().clone());
@@ -1012,32 +1189,65 @@ pub async fn key(
         Some(w) => Some(w.read(true, true, cx).await),
         None => None,
     };
-    let (done, element) = off(cx, move || {
+    let what_for_worker = what_key.clone();
+    let (done, element, guard, already_checked) = off(cx, move || {
         let e = element.get();
+        // Read label and capture pre-action windows BEFORE mutating so no AX
+        // reads sit between the action and the first focus check.
+        let label = beside::label(e);
+        let guard = FocusGuard::capture(b);
+        let mut already_checked = false;
         let done = match route {
-            KeyRoute::Confirm => beside::confirm(e)
-                .map(|(action, answer)| (format!("its {action} action"), None, Some(answer))),
-            KeyRoute::Cancel => {
-                beside::cancel(e).map(|()| ("its AXCancel action".to_string(), None, None))
-            }
-            KeyRoute::SelectAll | KeyRoute::DeleteBackward if !beside::takes_text(e, target) => {
-                Err(format!("\"{}\" is no text field", beside::label(e)))
-            }
-            KeyRoute::SelectAll => Ok((
+            KeyRoute::Confirm => Ok(beside::confirm(e)
+                .map(|(action, answer)| (format!("its {action} action"), None, Some(answer)))
+                .map_err(WriteError::Refused)),
+            KeyRoute::Cancel => match beside::cancel(e) {
+                Ok(()) => Ok(Ok(("its AXCancel action".to_string(), None, None))),
+                Err(WriteError::Refused(why)) => Ok(Err(WriteError::Refused(why))),
+                Err(WriteError::Unverified(why)) => {
+                    already_checked = true;
+                    match guard.check_sync(&what_for_worker) {
+                        Ok(()) => Ok(Err(WriteError::Unverified(why))),
+                        Err(stolen) => Err(stolen),
+                    }
+                }
+            },
+            KeyRoute::SelectAll | KeyRoute::DeleteBackward if !beside::takes_text(e, target) => Ok(
+                Err(WriteError::Refused(format!("\"{label}\" is no text field"))),
+            ),
+            KeyRoute::SelectAll => Ok(Ok((
                 "selecting its text".into(),
                 Some(beside::select_all(e)),
                 None,
-            )),
-            KeyRoute::DeleteBackward => beside::delete_backward(e, last.as_ref())
-                .map(|s| ("deleting through its value".into(), Some(s), None)),
+            ))),
+            KeyRoute::DeleteBackward => {
+                already_checked = true;
+                beside::delete_backward(e, last.as_ref(), || guard.check_sync(&what_for_worker))
+                    .map(|res| res.map(|s| ("deleting through its value".into(), Some(s), None)))
+            }
             KeyRoute::Post | KeyRoute::Refuse | KeyRoute::FocusNext | KeyRoute::FocusPrevious => {
-                Err("no route".into())
+                Ok(Err(WriteError::Refused("no route".into())))
             }
         };
-        (done.map(|d| (d, beside::label(e))), element)
+        (
+            done.map(|res| res.map(|d| (d, label))),
+            element,
+            guard,
+            already_checked,
+        )
     })
     .await;
-    let ((how, selection, answer), label) = done.map_err(fail)?;
+    let ((how, selection, answer), label) = match done? {
+        Ok(ok) => ok,
+        Err(WriteError::Refused(why)) => return Err(fail(why)),
+        Err(WriteError::Unverified(why)) => {
+            return Err(ControlError::failed(format!(
+                "{app} is the user's front app with their window {user} focused, so the key {name} was not posted, and the accessibility action could not be verified: {why}. Take a screenshot before you retry.",
+                app = n.app,
+                user = n.user,
+            )));
+        }
+    };
     if let Some(selection) = selection {
         keep_selection(id, &element, selection);
     }
@@ -1045,8 +1255,11 @@ pub async fn key(
         (Some(before), Some(_), Some(w)) => Some(w.after(before, cx)),
         _ => None,
     };
-    let what_key = format!("The key {name}");
-    let seen = check_around(|| check_focus(b, &what_key, cx), watch).await?;
+    let seen = if already_checked && watch.is_none() {
+        None
+    } else {
+        check_around(|| check_focus(&guard, &what_key, cx), watch).await?
+    };
     let what = format!(
         "{app} is the user's front app with their window {user} focused, so {name} was not posted: it went to \"{label}\" in your window through accessibility, by {how}",
         app = n.app,
@@ -1061,8 +1274,8 @@ pub async fn key(
 /// Tab or shift+Tab beside the user's window: focus moves to the next or
 /// previous element of the agent's page through accessibility, and that
 /// element is picked for the keys and text after. Err(Ok) when focus went
-/// in but the app moved its focused window, Err(Err) a reason for the
-/// caller to word.
+/// in but the app moved its focused window or verification failed after
+/// writing, Err(Err) a refusal before any mutation for the caller to word.
 async fn tab(
     id: DisplayId,
     b: Beside,
@@ -1074,16 +1287,34 @@ async fn tab(
     // the page's focused element or its start.
     let from = resolve(id, b, cx).await.ok().map(|(e, _)| e);
     let target = b.target;
+    let what_key = format!("The key {name}");
     let moved = off(cx, move || {
-        beside::tab(target, from.as_ref().map(|e| e.get()), forward).map(|(element, label)| {
-            let point = ax::frame(&element)
-                .map(|f| (f.x + f.width / 2.0, f.y + f.height / 2.0))
-                .unwrap_or_default();
-            (ax::Sendable(element), label, point)
+        let guard = FocusGuard::capture(b);
+        beside::tab(target, from.as_ref().map(|e| e.get()), forward, || {
+            guard.check_sync(&what_key)
+        })
+        .map(|res| {
+            res.map(|(element, label)| {
+                let point = ax::frame(&element)
+                    .map(|f| (f.x + f.width / 2.0, f.y + f.height / 2.0))
+                    .unwrap_or_default();
+                (ax::Sendable(element), label, point)
+            })
         })
     })
     .await;
-    let (element, label, point) = moved.map_err(Err)?;
+    let (element, label, point) = match moved.map_err(Ok)? {
+        Ok(ok) => ok,
+        Err(WriteError::Refused(why)) => return Err(Err(why)),
+        Err(WriteError::Unverified(why)) => {
+            let n = names(b);
+            return Err(Ok(ControlError::failed(format!(
+                "{app} is the user's front app with their window {user} focused, so the key {name} was not posted, and accessibility focus could not be verified: {why}. Take a screenshot before you retry.",
+                app = n.app,
+                user = n.user,
+            ))));
+        }
+    };
     PICKED.with(|p| {
         p.borrow_mut().insert(
             id,
@@ -1095,9 +1326,6 @@ async fn tab(
             },
         )
     });
-    check_focus(b, &format!("The key {name}"), cx)
-        .await
-        .map_err(Ok)?;
     let n = names(b);
     Ok(format!(
         "{app} is the user's front app with their window {user} focused, so {name} was not posted: focus moved to \"{label}\", the {which} element of the page in your window that takes focus, through accessibility, and it is picked for the keys and text after. This order is an approximation of the page's tab order: elements in accessibility tree order whose focus can be set, so a page's tabindex order, and elements it keeps out of the order, can differ. The page saw no Tab key event.",
@@ -1109,7 +1337,10 @@ async fn tab(
 
 #[cfg(test)]
 mod tests {
-    use super::{check_around, focus_stolen, focus_stolen_message};
+    use super::{
+        FocusOutcome, FocusStatus, check_and_restore_with, check_around, classify_focus,
+        focus_stolen_message, focus_unknown_message,
+    };
     use std::cell::{Cell, RefCell};
     use std::future::Future;
     use std::pin::pin;
@@ -1127,29 +1358,133 @@ mod tests {
     }
 
     const USER: u32 = 10;
+    const USER_OTHER: u32 = 11;
     const AGENT: u32 = 20;
+    const AGENT_HOST: u32 = 21;
+    const NEW_DIALOG: u32 = 30;
 
     #[test]
-    fn focus_that_did_not_move_is_left_alone() {
-        assert_eq!(focus_stolen(USER, None, AGENT, false), None);
-        assert_eq!(focus_stolen(USER, Some(USER), AGENT, false), None);
-        assert_eq!(focus_stolen(USER, Some(USER), AGENT, true), None);
+    fn classify_focus_distinguishes_kept_user_switch_stolen_and_unknown() {
+        assert_eq!(
+            classify_focus(USER, AGENT, None, Some(USER), true, false),
+            FocusStatus::Kept
+        );
+        // Unknown focus (AX timeout / unresolved sheet) is Unknown, never Kept.
+        assert_eq!(
+            classify_focus(USER, AGENT, None, None, false, false),
+            FocusStatus::Unknown
+        );
+        // Switch to an existing window of the user's on their screen -> UserSwitched.
+        assert_eq!(
+            classify_focus(USER, AGENT, None, Some(USER_OTHER), true, false),
+            FocusStatus::UserSwitched
+        );
+        // Moved to the agent's window -> Stolen.
+        assert_eq!(
+            classify_focus(USER, AGENT, None, Some(AGENT), false, false),
+            FocusStatus::Stolen(AGENT)
+        );
+        // Moved to the host window of a sheet target -> Stolen.
+        assert_eq!(
+            classify_focus(USER, AGENT, Some(AGENT_HOST), Some(AGENT_HOST), true, false),
+            FocusStatus::Stolen(AGENT_HOST)
+        );
+        // Moved to another Agent Display window -> Stolen.
+        assert_eq!(
+            classify_focus(USER, AGENT, None, Some(NEW_DIALOG), true, true),
+            FocusStatus::Stolen(NEW_DIALOG)
+        );
+        // Newly opened dialog/popup on the user's screen or absent from windows::find
+        // (not in `user_windows_before`) -> Stolen!
+        assert_eq!(
+            classify_focus(USER, AGENT, None, Some(NEW_DIALOG), false, false),
+            FocusStatus::Stolen(NEW_DIALOG)
+        );
     }
 
     #[test]
-    fn focus_moved_to_the_agents_window_is_stolen() {
-        assert_eq!(focus_stolen(USER, Some(AGENT), AGENT, false), Some(AGENT));
-        assert_eq!(focus_stolen(USER, Some(AGENT), AGENT, true), Some(AGENT));
-    }
+    fn restoration_verifies_keyboard_focus_by_readback_and_rechecks_before_writing() {
+        // Case 1: `make_main` runs and readback confirms USER -> restored = true.
+        let wrote = Cell::new(false);
+        let out = check_and_restore_with(
+            USER,
+            AGENT,
+            None,
+            &[USER, USER_OTHER],
+            || Some(AGENT),
+            |_| true,
+            || wrote.set(true),
+            || true,
+        );
+        assert!(wrote.get());
+        assert_eq!(
+            out,
+            Err(FocusOutcome::Stolen {
+                took: AGENT,
+                restored: true
+            })
+        );
 
-    #[test]
-    fn focus_moved_to_another_agent_display_window_is_stolen() {
-        assert_eq!(focus_stolen(USER, Some(30), AGENT, true), Some(30));
-    }
+        // Case 2: `make_main` runs, but a modal keeps focus so readback fails -> restored = false.
+        let wrote = Cell::new(false);
+        let out = check_and_restore_with(
+            USER,
+            AGENT,
+            None,
+            &[USER, USER_OTHER],
+            || Some(NEW_DIALOG),
+            |_| false,
+            || wrote.set(true),
+            || false,
+        );
+        assert!(wrote.get());
+        assert_eq!(
+            out,
+            Err(FocusOutcome::Stolen {
+                took: NEW_DIALOG,
+                restored: false
+            })
+        );
 
-    #[test]
-    fn the_users_own_window_switch_is_not_undone() {
-        assert_eq!(focus_stolen(USER, Some(30), AGENT, false), None);
+        // Case 3: User switches to USER_OTHER between first read and pre-write
+        // recheck -> `make_main` MUST NOT run and switch is preserved.
+        let reads = Cell::new(0);
+        let wrote = Cell::new(false);
+        let out = check_and_restore_with(
+            USER,
+            AGENT,
+            None,
+            &[USER, USER_OTHER],
+            || {
+                let n = reads.get();
+                reads.set(n + 1);
+                if n == 0 {
+                    Some(AGENT)
+                } else {
+                    Some(USER_OTHER)
+                }
+            },
+            |w| w == AGENT,
+            || wrote.set(true),
+            || true,
+        );
+        assert_eq!(out, Ok(()));
+        assert!(!wrote.get());
+
+        // Case 4: Unknown focus -> Err(Unknown) and `make_main` is NOT called.
+        let wrote = Cell::new(false);
+        let out = check_and_restore_with(
+            USER,
+            AGENT,
+            None,
+            &[USER, USER_OTHER],
+            || None,
+            |_| false,
+            || wrote.set(true),
+            || true,
+        );
+        assert_eq!(out, Err(FocusOutcome::Unknown));
+        assert!(!wrote.get());
     }
 
     #[test]
@@ -1162,6 +1497,9 @@ mod tests {
         assert!(failed.contains("could not give focus back to \"A\""));
         assert!(!failed.contains("gave it back"));
         assert!(failed.ends_with("Take a screenshot before you go on."));
+        let unknown = focus_unknown_message("The key Return", "Dia", "\"A\"");
+        assert!(unknown.contains("could not verify"));
+        assert!(!unknown.contains("gave it back"));
     }
 
     #[test]
