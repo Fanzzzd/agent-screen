@@ -329,7 +329,11 @@ struct FocusGuard {
     current_user_window: std::sync::Arc<std::sync::atomic::AtomicU32>,
     agent_host: Option<u32>,
     user_windows_before: Vec<u32>,
-    captured_at: Instant,
+    /// Baseline timestamp for `acted_before` (initialized to `captured_at` and
+    /// advanced to `last_read_started` whenever a check calmly confirms a user
+    /// window) so a later post-watch check never reuses pre-check input to
+    /// treat a delayed agent-opened window as user-initiated.
+    activity_since: std::sync::Arc<std::sync::Mutex<Instant>>,
     /// Start timestamp of the most recent focus read on this guard (initialized
     /// from capture and preserved across immediate and post-watch `check_sync`
     /// passes) so user input during the AX write or watch interval is always
@@ -505,7 +509,7 @@ impl FocusGuard {
             current_user_window: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(live_user)),
             agent_host,
             user_windows_before,
-            captured_at,
+            activity_since: std::sync::Arc::new(std::sync::Mutex::new(captured_at)),
             last_read_started: std::sync::Arc::new(std::sync::Mutex::new(last_capture_read)),
             capture_ambiguous,
             known_stolen_new: std::sync::Arc::new(std::sync::Mutex::new(prev_stolen)),
@@ -521,7 +525,10 @@ impl FocusGuard {
         let current_user = self
             .current_user_window
             .load(std::sync::atomic::Ordering::Relaxed);
-        let captured_at = self.captured_at;
+        let activity_since = *self
+            .activity_since
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut known_stolen = self
             .known_stolen_new
             .lock()
@@ -552,7 +559,7 @@ impl FocusGuard {
                     *slot = read_started;
                     prev
                 };
-                let acted_before = user_key_or_click_since(captured_at);
+                let acted_before = user_key_or_click_since(activity_since);
                 let acted_since_prev = user_key_or_click_since(prev);
                 let window = ax::focused_window_or_sheet_id(pid);
                 let acted_during_read = user_key_or_click_since(read_started);
@@ -623,9 +630,27 @@ impl FocusGuard {
             Ok(Some(new_user_window)) => {
                 self.current_user_window
                     .store(new_user_window, std::sync::atomic::Ordering::Relaxed);
+                let confirmed_at = *self
+                    .last_read_started
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *self
+                    .activity_since
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = confirmed_at;
                 return Ok(());
             }
-            Ok(None) => return Ok(()),
+            Ok(None) => {
+                let confirmed_at = *self
+                    .last_read_started
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *self
+                    .activity_since
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = confirmed_at;
+                return Ok(());
+            }
             Err(FocusOutcome::Stolen { user_window, .. })
             | Err(FocusOutcome::Unknown { user_window }) => {
                 self.current_user_window
@@ -3694,5 +3719,49 @@ mod tests {
         );
         assert_eq!(out_pw, Err(FocusOutcome::Unknown { user_window: 10 }));
         assert!(raised.is_empty());
+
+        // 13. Post-watch check after Check 1 calmly accepted A -> B (advancing
+        // `activity_since` to Check 1's confirmation read): a delayed
+        // agent-opened standard window X (77) arriving with ZERO further input
+        // (`acted_before = false`, `acted_since_prev = false`) is classified as
+        // `Stolen(77)` and restores B (20) rather than adopting X.
+        let mut raised = Vec::new();
+        let out_delayed = check_and_restore_with(
+            20,
+            99,
+            None,
+            &[10, 20],
+            false,
+            || FocusedSample {
+                window: Some(77),
+                acted_before: false,
+                acted_during_read: false,
+                acted_since_prev: false,
+            },
+            |w| {
+                if w == 77 {
+                    WindowPlacement::UserDisplay {
+                        standard: Some(true),
+                    }
+                } else {
+                    WindowPlacement::AgentDisplay
+                }
+            },
+            |w, allowed| {
+                if allowed() {
+                    raised.push(w);
+                }
+            },
+            |w| w == 20,
+        );
+        assert_eq!(
+            out_delayed,
+            Err(FocusOutcome::Stolen {
+                took: 77,
+                restored: true,
+                user_window: 20,
+            })
+        );
+        assert_eq!(raised, vec![20]);
     }
 }
