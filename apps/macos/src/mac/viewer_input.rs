@@ -38,11 +38,10 @@ use std::collections::{HashMap, VecDeque};
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
-#[derive(Default)]
-struct State {
+struct State<F = Forwarder> {
     /// The Viewer's NSWindow.
     window: usize,
-    display: Option<(u32, Forwarder)>,
+    display: Option<(u32, F)>,
     /// The display image in window points, top-left origin.
     content: Option<[f64; 4]>,
     /// The Dismissal sheet is up: everything goes to GPUI.
@@ -74,6 +73,28 @@ struct State {
     reported: Option<(u32, bool, Instant)>,
 }
 
+impl<F> Default for State<F> {
+    fn default() -> Self {
+        Self {
+            window: 0,
+            display: None,
+            content: None,
+            blocked: false,
+            pressed: None,
+            last_remote: None,
+            click: None,
+            front_after_release: None,
+            frame_pixels: None,
+            downs: HashMap::new(),
+            held: VecDeque::new(),
+            held_since: None,
+            wait: 0,
+            gave_up: false,
+            reported: None,
+        }
+    }
+}
+
 /// How often a stream of motion, scrolls or keys reaches a Takeover's
 /// watch. A press going down or up reaches it at once.
 const REPORT_EVERY: Duration = Duration::from_millis(100);
@@ -85,7 +106,7 @@ const REPORT_EVERY: Duration = Duration::from_millis(100);
 /// here. When the Viewer stops showing a display, the shell's
 /// `note_viewer_left` ends the hold there instead. The one input source
 /// for Done Signals: Viewer Passthrough swaps it for HID idle here.
-fn report_input(s: &mut State) {
+fn report_input_with<F>(s: &mut State<F>, mut send: impl FnMut(u32, bool)) {
     let Some(display) = s.display.as_ref().map(|(d, _)| *d) else {
         return;
     };
@@ -97,7 +118,13 @@ fn report_input(s: &mut State) {
         return;
     }
     s.reported = Some((display, held, now));
-    native::send(Native::ViewerInput { display, held });
+    send(display, held);
+}
+
+fn report_input(s: &mut State) {
+    report_input_with(s, |display, held| {
+        native::send(Native::ViewerInput { display, held });
+    });
 }
 
 /// The press the user holds on the picture changes: the watch hears it.
@@ -326,11 +353,16 @@ fn shown_display() -> Option<u32> {
     })
 }
 
-/// A Takeover ended: keys the target got the press of come up there now,
-/// as their releases may never reach the Viewer.
+/// A Takeover ended: any held mouse press and keys the target got the press
+/// of come up there now, as their releases may never reach the Viewer.
 fn release_after_takeover() {
+    let mut had_mouse = false;
+    let mut after = None;
     let busy = STATE.with(|s| match s.try_borrow_mut() {
         Ok(mut s) => {
+            let (mouse, list) = release_mouse(&mut s, true, "takeover ended");
+            had_mouse = mouse;
+            after = list;
             if release_downs(&mut s) {
                 log::debug!("viewer: keys released as the Takeover ended");
             }
@@ -340,6 +372,11 @@ fn release_after_takeover() {
     });
     if busy {
         native::main_async(release_after_takeover);
+        return;
+    }
+    drop(after);
+    if had_mouse {
+        clear_menu_press();
     }
 }
 
@@ -416,38 +453,212 @@ fn modifiers_now() -> CGEventFlags {
     CGEventFlags(NSEvent::modifierFlags_class().0 as u64)
 }
 
-/// The display changes: keys sent down to the old one come up there, and
-/// held ones are dropped.
-fn release_all(s: &mut State) {
-    let dropped = std::mem::take(&mut s.held);
-    s.held_since = None;
-    forget_downs(s, &dropped);
-    let sent = release_downs(s);
-    if let Some((display, _)) = &s.display
-        && (sent || !dropped.is_empty())
-    {
-        log::debug!("viewer: keys released on display {display} as the Viewer left it");
+/// Planned mouse-up release extracted from `State` so switching displays,
+/// closing the Viewer, modal sheet blocking, and missed-tap cleanup all share
+/// one release path and can be unit-tested without AppKit.
+#[derive(Clone)]
+struct PendingMouseUp<F> {
+    display: u32,
+    forwarder: F,
+    at: (f64, f64),
+    button: Button,
+    click: Option<Click>,
+}
+
+/// What releasing a held Viewer press needs to perform outside the state lock.
+struct MouseRelease<F> {
+    had_press: bool,
+    mouse_up: Option<PendingMouseUp<F>>,
+    after: Option<AfterList>,
+}
+
+/// Clear any held mouse press from `State`, returning the `mouse_up` call and
+/// deferred list-hold cleanup. Updates Takeover's held-input watch when
+/// `notify` is true.
+fn take_pressed_mouse<F: Clone>(
+    s: &mut State<F>,
+    notify: bool,
+    on_notify: impl FnMut(u32, bool),
+) -> MouseRelease<F> {
+    let Some(button) = s.pressed.take() else {
+        return MouseRelease {
+            had_press: false,
+            mouse_up: None,
+            after: None,
+        };
+    };
+    let at = s.last_remote.take();
+    let click = s.click.take();
+    let after = s.front_after_release.take();
+    if notify {
+        report_input_with(s, on_notify);
     }
+    let mouse_up = at
+        .zip(s.display.clone())
+        .map(|(at, (display, forwarder))| PendingMouseUp {
+            display,
+            forwarder,
+            at,
+            button,
+            click,
+        });
+    MouseRelease {
+        had_press: true,
+        mouse_up,
+        after,
+    }
+}
+
+/// Release any held mouse button on the shown display's forwarder.
+fn release_mouse_with<F: Clone>(
+    s: &mut State<F>,
+    notify: bool,
+    mut on_mouse_up: impl FnMut(PendingMouseUp<F>),
+    on_notify: impl FnMut(u32, bool),
+) -> (bool, Option<AfterList>) {
+    let released = take_pressed_mouse(s, notify, on_notify);
+    if let Some(up) = released.mouse_up {
+        on_mouse_up(up);
+    }
+    (released.had_press, released.after)
+}
+
+/// Release any held mouse button on the shown display's `Forwarder`.
+fn release_mouse(s: &mut State, notify: bool, reason: &str) -> (bool, Option<AfterList>) {
+    release_mouse_with(
+        s,
+        notify,
+        |up| {
+            log::debug!(
+                "viewer: released held mouse press on display {} ({reason})",
+                up.display
+            );
+            up.forwarder
+                .mouse_up(up.at, up.button, 1, CGEventFlags::empty(), up.click);
+        },
+        |display, held| native::send(Native::ViewerInput { display, held }),
+    )
+}
+
+/// Reset private-tap menu tracking after a synthetic mouse release.
+fn clear_menu_press() {
+    MENU.with(|m| {
+        let mut menu = m.get();
+        menu.lost_release();
+        m.set(menu);
+    });
+}
+
+/// The display changes or a modal sheet blocks the Viewer: any held mouse
+/// button and keys sent down to the shown display come up there, and held
+/// lookup keys are dropped.
+fn release_all_with<F: Clone>(
+    s: &mut State<F>,
+    notify: bool,
+    on_mouse_up: impl FnMut(PendingMouseUp<F>),
+    on_key_up: impl FnMut(u32, &F, u16),
+    on_notify: impl FnMut(u32, bool),
+) -> (bool, bool, bool, Option<AfterList>) {
+    let (had_mouse, after) = release_mouse_with(s, notify, on_mouse_up, on_notify);
+    let dropped = std::mem::take(&mut s.held);
+    let had_dropped = !dropped.is_empty();
+    s.held_since = None;
+    forget_downs_in(s, &dropped);
+    let sent_keys = release_downs_with(s, on_key_up);
     // The next display's keys wait for its own lookup.
     s.gave_up = false;
+    (had_mouse, sent_keys, had_dropped, after)
+}
+
+fn forget_downs_in<F>(s: &mut State<F>, dropped: &VecDeque<Held>) {
+    for held in dropped {
+        if held.event.r#type() == NSEventType::KeyDown {
+            s.downs.remove(&held.event.keyCode());
+        }
+    }
 }
 
 /// Release every key the shown target got the press of. The keys stay
 /// down on the keyboard: their releases, when they come, go nowhere.
 /// Whether any went.
-fn release_downs(s: &mut State) -> bool {
+fn release_downs_with<F: Clone>(s: &mut State<F>, mut on_key_up: impl FnMut(u32, &F, u16)) -> bool {
     let shown = s.display.clone();
     let mut sent = false;
     for (code, down) in s.downs.iter_mut() {
         if *down == Down::Raw {
             if let Some((display, forwarder)) = &shown {
-                forwarder.key(*code, false, CGEventFlags(0), cg::display_bounds(*display));
+                on_key_up(*display, forwarder, *code);
                 sent = true;
             }
             *down = Down::UpSent;
         }
     }
     sent
+}
+
+fn release_downs(s: &mut State) -> bool {
+    release_downs_with(s, |display, forwarder, code| {
+        forwarder.key(code, false, CGEventFlags(0), cg::display_bounds(display));
+    })
+}
+
+fn apply_show_with<F: Clone>(
+    s: &mut State<F>,
+    display: Option<(u32, F)>,
+    on_mouse_up: impl FnMut(PendingMouseUp<F>),
+    on_key_up: impl FnMut(u32, &F, u16),
+) -> (bool, Option<AfterList>) {
+    let id = |d: &Option<(u32, F)>| d.as_ref().map(|(id, _)| *id);
+    let (had_mouse, after) = if id(&s.display) != id(&display) {
+        let (mouse, sent_keys, had_dropped, list) =
+            release_all_with(s, false, on_mouse_up, on_key_up, |_, _| {});
+        if let Some((old_display, _)) = &s.display
+            && (sent_keys || had_dropped)
+        {
+            log::debug!("viewer: keys released on display {old_display} (display changed)");
+        }
+        (mouse, list)
+    } else {
+        release_mouse_with(s, false, on_mouse_up, |_, _| {})
+    };
+    s.display = display;
+    // No report: the shell notes the Viewer leaving or coming back.
+    s.pressed = None;
+    s.last_remote = None;
+    s.reported = None;
+    s.click = None;
+    // A press on a list that never comes up holds no key.
+    let stale_after = s.front_after_release.take();
+    (had_mouse, after.or(stale_after))
+}
+
+fn apply_layout_with<F: Clone>(
+    s: &mut State<F>,
+    content: Option<[f64; 4]>,
+    blocked: bool,
+    frame_pixels: Option<[usize; 2]>,
+    on_mouse_up: impl FnMut(PendingMouseUp<F>),
+    on_key_up: impl FnMut(u32, &F, u16),
+    on_notify: impl FnMut(u32, bool),
+) -> (bool, bool, Option<AfterList>) {
+    let newly_blocked = !s.blocked && blocked;
+    s.content = content;
+    s.blocked = blocked;
+    s.frame_pixels = frame_pixels;
+    let mut had_mouse = false;
+    let mut after = None;
+    if newly_blocked {
+        let (mouse, sent_keys, had_dropped, list) =
+            release_all_with(s, true, on_mouse_up, on_key_up, on_notify);
+        if let Some((display, _)) = &s.display
+            && (sent_keys || had_dropped)
+        {
+            log::debug!("viewer: keys released on display {display} (modal sheet blocked viewer)");
+        }
+        had_mouse = mouse;
+        after = list;
+    }
+    (newly_blocked, had_mouse, after)
 }
 
 /// Held key events stay current across a new generation that drops no
@@ -1221,24 +1432,33 @@ pub fn attach(window: &NSWindow) {
 
 /// The display the Viewer shows, or None once it is closed.
 pub fn show(display: Option<(u32, Forwarder)>) {
-    STATE.with(|s| {
+    let (had_mouse, after) = STATE.with(|s| {
         let mut s = s.borrow_mut();
-        let id = |d: &Option<(u32, Forwarder)>| d.as_ref().map(|(id, _)| *id);
-        if id(&s.display) != id(&display) {
-            release_all(&mut s);
-        }
-        s.display = display;
-        // No report: the shell notes the Viewer leaving or coming back.
-        s.pressed = None;
-        s.reported = None;
-        s.click = None;
-        // A press on a list that never comes up holds no key.
-        s.front_after_release = None;
+        let result = apply_show_with(
+            &mut s,
+            display,
+            |up| {
+                log::debug!(
+                    "viewer: released held mouse press on display {} (display changed)",
+                    up.display
+                );
+                up.forwarder
+                    .mouse_up(up.at, up.button, 1, CGEventFlags::empty(), up.click);
+            },
+            |display, forwarder, code| {
+                forwarder.key(code, false, CGEventFlags(0), cg::display_bounds(display));
+            },
+        );
         publish_picture(&s);
         if let Some((display, forwarder)) = &s.display {
             inspect_for_input_method(forwarder, *display);
         }
+        result
     });
+    drop(after);
+    if had_mouse {
+        clear_menu_press();
+    }
     // A composition belongs to the display it started on.
     drop_composition();
 }
@@ -1251,11 +1471,32 @@ pub fn show(display: Option<(u32, Forwarder)>) {
 /// waits for the event to finish: a second borrow would panic inside an
 /// AppKit callback and abort the app (issue #40).
 pub fn layout(content: Option<[f64; 4]>, blocked: bool, frame_pixels: Option<[usize; 2]>) {
+    let mut newly_blocked = false;
+    let mut had_mouse = false;
+    let mut after = None;
     let busy = STATE.with(|s| match s.try_borrow_mut() {
         Ok(mut s) => {
-            s.content = content;
-            s.blocked = blocked;
-            s.frame_pixels = frame_pixels;
+            let (blocked_now, mouse, list) = apply_layout_with(
+                &mut s,
+                content,
+                blocked,
+                frame_pixels,
+                |up| {
+                    log::debug!(
+                        "viewer: released held mouse press on display {} (modal sheet blocked viewer)",
+                        up.display
+                    );
+                    up.forwarder
+                        .mouse_up(up.at, up.button, 1, CGEventFlags::empty(), up.click);
+                },
+                |display, forwarder, code| {
+                    forwarder.key(code, false, CGEventFlags(0), cg::display_bounds(display));
+                },
+                |display, held| native::send(Native::ViewerInput { display, held }),
+            );
+            newly_blocked = blocked_now;
+            had_mouse = mouse;
+            after = list;
             publish_picture(&s);
             false
         }
@@ -1264,6 +1505,14 @@ pub fn layout(content: Option<[f64; 4]>, blocked: bool, frame_pixels: Option<[us
     if busy {
         log::debug!("viewer: layout reported during input handling, applied after it");
         native::main_async(move || layout(content, blocked, frame_pixels));
+        return;
+    }
+    drop(after);
+    if had_mouse {
+        clear_menu_press();
+    }
+    if newly_blocked {
+        drop_composition();
     }
 }
 
@@ -2096,27 +2345,17 @@ fn is_release(kind: NSEventType) -> bool {
 /// the target its release where the press last was, and end a list's key
 /// hold, as the release would have.
 fn release_lost_press() {
-    let after = STATE.with(|s| {
+    let (had_mouse, after) = STATE.with(|s| {
         let Ok(mut s) = s.try_borrow_mut() else {
-            return None;
+            return (false, None);
         };
-        let pressed = s.pressed?;
-        // The watch hears the release too, or idle waits forever.
-        set_pressed(&mut s, None);
-        let at = s.last_remote.take();
-        let click = s.click.take();
-        if let (Some(at), Some((display, forwarder))) = (at, &s.display) {
-            log::info!("viewer: released the press on display {display} the tap missed");
-            forwarder.mouse_up(at, pressed, 1, CGEventFlags::empty(), click);
-        }
-        s.front_after_release.take()
+        release_mouse(&mut s, true, "private tap missed release")
     });
     drop(after);
-    MENU.with(|m| {
-        let mut menu = m.get();
-        menu.lost_release();
-        m.set(menu);
-    });
+    if had_mouse {
+        log::info!("viewer: released the press the private tap missed");
+    }
+    clear_menu_press();
 }
 
 /// End a press on a list's key hold whose release went unhandled: until it
@@ -2437,5 +2676,191 @@ mod click_diagnostics_tests {
         });
         assert_eq!(queries.get(), 1);
         assert!(rows.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod held_release_tests {
+    use super::*;
+
+    type FakeForwarder = u32;
+
+    #[test]
+    fn switching_displays_releases_held_mouse_at_last_drag_point_on_previous_display() {
+        let mut s: State<FakeForwarder> = State::default();
+        let mut mouse_ups = Vec::new();
+        let mut key_ups = Vec::new();
+
+        apply_show_with(
+            &mut s,
+            Some((10, 100)),
+            |up| mouse_ups.push((up.display, up.forwarder, up.button, up.at)),
+            |d, f, c| key_ups.push((d, *f, c)),
+        );
+        s.pressed = Some(Button::Left);
+        s.last_remote = Some((240.0, 310.0));
+        s.downs.insert(49, Down::Raw);
+
+        let (had_mouse, _) = apply_show_with(
+            &mut s,
+            Some((20, 200)),
+            |up| mouse_ups.push((up.display, up.forwarder, up.button, up.at)),
+            |d, f, c| key_ups.push((d, *f, c)),
+        );
+
+        assert!(had_mouse);
+        assert_eq!(mouse_ups, vec![(10, 100, Button::Left, (240.0, 310.0))]);
+        assert_eq!(key_ups, vec![(10, 100, 49)]);
+        assert_eq!(s.display, Some((20, 200)));
+        assert!(s.pressed.is_none());
+        assert!(s.last_remote.is_none());
+        assert_eq!(s.downs.get(&49), Some(&Down::UpSent));
+    }
+
+    #[test]
+    fn closing_viewer_releases_held_mouse_and_keys() {
+        let mut s: State<FakeForwarder> = State {
+            display: Some((10, 100)),
+            pressed: Some(Button::Right),
+            last_remote: Some((55.0, 88.0)),
+            ..Default::default()
+        };
+        s.downs.insert(12, Down::Raw);
+
+        let mut mouse_ups = Vec::new();
+        let mut key_ups = Vec::new();
+        let (had_mouse, _) = apply_show_with(
+            &mut s,
+            None,
+            |up| mouse_ups.push((up.display, up.forwarder, up.button, up.at)),
+            |d, f, c| key_ups.push((d, *f, c)),
+        );
+
+        assert!(had_mouse);
+        assert_eq!(mouse_ups, vec![(10, 100, Button::Right, (55.0, 88.0))]);
+        assert_eq!(key_ups, vec![(10, 100, 12)]);
+        assert!(s.pressed.is_none());
+        assert!(s.display.is_none());
+    }
+
+    #[test]
+    fn reshowing_same_display_still_releases_held_mouse() {
+        let mut s: State<FakeForwarder> = State {
+            display: Some((10, 100)),
+            pressed: Some(Button::Left),
+            last_remote: Some((12.0, 34.0)),
+            ..Default::default()
+        };
+
+        let mut mouse_ups = Vec::new();
+        let mut key_ups = Vec::new();
+        let (had_mouse, _) = apply_show_with(
+            &mut s,
+            Some((10, 101)),
+            |up| mouse_ups.push((up.display, up.forwarder, up.button, up.at)),
+            |d, f, c| key_ups.push((d, *f, c)),
+        );
+
+        assert!(had_mouse);
+        assert_eq!(mouse_ups, vec![(10, 100, Button::Left, (12.0, 34.0))]);
+        assert!(key_ups.is_empty());
+        assert_eq!(s.display, Some((10, 101)));
+        assert!(s.pressed.is_none());
+    }
+
+    #[test]
+    fn modal_sheet_blocking_releases_held_mouse_and_keys_once_and_notifies() {
+        let mut s: State<FakeForwarder> = State {
+            display: Some((10, 100)),
+            pressed: Some(Button::Middle),
+            last_remote: Some((300.0, 400.0)),
+            ..Default::default()
+        };
+        s.downs.insert(0, Down::Raw);
+        let mut mouse_ups = Vec::new();
+        let mut key_ups = Vec::new();
+        let mut notified = Vec::new();
+
+        let (newly_blocked, had_mouse, _) = apply_layout_with(
+            &mut s,
+            Some([0.0, 0.0, 640.0, 400.0]),
+            true,
+            None,
+            |up| mouse_ups.push((up.display, up.forwarder, up.button, up.at)),
+            |d, f, c| key_ups.push((d, *f, c)),
+            |d, held| notified.push((d, held)),
+        );
+        assert!(newly_blocked && had_mouse);
+
+        // Repeated blocked paints and unblocking emit no duplicate releases.
+        let (newly_blocked2, had_mouse2, _) = apply_layout_with(
+            &mut s,
+            Some([0.0, 0.0, 640.0, 400.0]),
+            true,
+            None,
+            |up| mouse_ups.push((up.display, up.forwarder, up.button, up.at)),
+            |d, f, c| key_ups.push((d, *f, c)),
+            |d, held| notified.push((d, held)),
+        );
+        assert!(!newly_blocked2 && !had_mouse2);
+
+        let (newly_blocked3, had_mouse3, _) = apply_layout_with(
+            &mut s,
+            Some([0.0, 0.0, 640.0, 400.0]),
+            false,
+            None,
+            |up| mouse_ups.push((up.display, up.forwarder, up.button, up.at)),
+            |d, f, c| key_ups.push((d, *f, c)),
+            |d, held| notified.push((d, held)),
+        );
+        assert!(!newly_blocked3 && !had_mouse3);
+
+        assert_eq!(mouse_ups, vec![(10, 100, Button::Middle, (300.0, 400.0))]);
+        assert_eq!(key_ups, vec![(10, 100, 0)]);
+        assert_eq!(notified, vec![(10, false)]);
+        assert!(s.pressed.is_none());
+        assert!(s.last_remote.is_none());
+    }
+
+    #[test]
+    fn releasing_without_held_button_emits_nothing() {
+        let mut s: State<FakeForwarder> = State {
+            display: Some((10, 100)),
+            ..Default::default()
+        };
+        let mut mouse_ups = Vec::new();
+        let mut key_ups = Vec::new();
+        let mut notified = Vec::new();
+
+        let (newly_blocked, had_mouse, _) = apply_layout_with(
+            &mut s,
+            None,
+            true,
+            None,
+            |up| mouse_ups.push(up),
+            |d, f, c| key_ups.push((d, *f, c)),
+            |d, held| notified.push((d, held)),
+        );
+        assert!(newly_blocked && !had_mouse);
+
+        let (had_mouse_switch, _) = apply_show_with(
+            &mut s,
+            Some((20, 200)),
+            |up| mouse_ups.push(up),
+            |d, f, c| key_ups.push((d, *f, c)),
+        );
+        assert!(!had_mouse_switch);
+
+        let (had_mouse_close, _) = apply_show_with(
+            &mut s,
+            None,
+            |up| mouse_ups.push(up),
+            |d, f, c| key_ups.push((d, *f, c)),
+        );
+        assert!(!had_mouse_close);
+
+        assert!(mouse_ups.is_empty());
+        assert!(key_ups.is_empty());
+        assert!(notified.is_empty());
     }
 }
