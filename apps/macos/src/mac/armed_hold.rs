@@ -43,6 +43,10 @@ enum State {
         id: u64,
         deadline: Instant,
         expired: bool,
+        /// True for the brief window while the draining thread is posting a
+        /// pre-expiry `MouseDown`; keeps any concurrent `MouseUp` queued behind
+        /// it and defers tap disable until the post completes.
+        posting_mouse_down: bool,
         held: Vec<(Kind, Held)>,
     },
     Armed {
@@ -346,6 +350,12 @@ fn finish_with(pointer: Option<(f64, f64)>, confirmed: bool, post: impl FnMut(&C
     finish_matching(None, pointer, confirmed, None, post);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FinishOutcome {
+    took_armed: bool,
+    confirmed: bool,
+}
+
 fn finish_matching(
     only_id: Option<u64>,
     pointer: Option<(f64, f64)>,
@@ -353,7 +363,15 @@ fn finish_matching(
     allow_key_down: Option<&mut dyn FnMut(Instant) -> bool>,
     post: impl FnMut(&CGEvent),
 ) -> bool {
-    finish_matching_with_clock(only_id, pointer, confirmed, allow_key_down, millis, post)
+    finish_matching_with_clock(
+        only_id,
+        pointer,
+        confirmed,
+        allow_key_down,
+        |_| Instant::now(),
+        post,
+    )
+    .confirmed
 }
 
 fn finish_matching_with_clock(
@@ -361,10 +379,10 @@ fn finish_matching_with_clock(
     pointer: Option<(f64, f64)>,
     confirmed: bool,
     mut allow_key_down: Option<&mut dyn FnMut(Instant) -> bool>,
-    mut elapsed_ms: impl FnMut(Instant) -> u64,
+    mut now_instant: impl FnMut(Instant) -> Instant,
     mut post: impl FnMut(&CGEvent),
-) -> bool {
-    let (taken, now, deadline_ms, drain_deadline) = {
+) -> FinishOutcome {
+    let (taken, now_ms, drain_deadline) = {
         let mut s = state();
         match &*s {
             State::Armed {
@@ -375,35 +393,53 @@ fn finish_matching_with_clock(
                 ..
             } if only_id.is_none_or(|want| *id == want) => {
                 let drain_id = *id;
-                let now = elapsed_ms(*started);
+                let now_inst = now_instant(*started);
+                let now_ms = now_inst.saturating_duration_since(*started).as_millis() as u64;
                 let deadline_ms = armed
                     .first()
-                    .unwrap_or(now)
+                    .unwrap_or(now_ms)
                     .saturating_add(agent_screen_model::key_hold::MAX_HOLD_MS);
-                let drain_deadline = deadline.unwrap_or_else(|| {
-                    Instant::now() + Duration::from_millis(deadline_ms.saturating_sub(now))
-                });
+                let drain_deadline =
+                    deadline.unwrap_or_else(|| *started + Duration::from_millis(deadline_ms));
+                let already_expired = now_inst >= drain_deadline;
+                if already_expired && let Some(tap) = TAP.get() {
+                    CGEvent::tap_enable(&tap.0, false);
+                }
                 let taken = std::mem::replace(
                     &mut *s,
                     State::Draining {
                         id: drain_id,
                         deadline: drain_deadline,
-                        expired: false,
+                        expired: already_expired,
+                        posting_mouse_down: false,
                         held: Vec::new(),
                     },
                 );
-                (taken, now, deadline_ms, drain_deadline)
+                (taken, now_ms, drain_deadline)
             }
-            State::Armed { .. } => return confirmed,
+            State::Armed { .. } => {
+                return FinishOutcome {
+                    took_armed: false,
+                    confirmed,
+                };
+            }
             // Another finish is draining: it lets go.
-            State::Draining { .. } => return confirmed,
+            State::Draining { .. } => {
+                return FinishOutcome {
+                    took_armed: false,
+                    confirmed,
+                };
+            }
             State::Idle => {
                 if only_id.is_none()
                     && let Some(tap) = TAP.get()
                 {
                     CGEvent::tap_enable(&tap.0, false);
                 }
-                return confirmed;
+                return FinishOutcome {
+                    took_armed: false,
+                    confirmed,
+                };
             }
         }
     };
@@ -415,20 +451,24 @@ fn finish_matching_with_clock(
         ..
     } = taken
     else {
-        return confirmed;
+        return FinishOutcome {
+            took_armed: false,
+            confirmed,
+        };
     };
     let mut key_downs = held.iter().filter(|(k, _)| *k == Kind::KeyDown).count();
     let mut events = held.len();
     let mut still_confirmed = confirmed;
     let mut saw_mouse_down = false;
-    let mut remaining_ms = || deadline_ms.saturating_sub(elapsed_ms(started));
+    let mut clock = || now_instant(started);
     let mut discarded = send_with(
+        drain_id,
         &held,
         pointer,
         &mut still_confirmed,
         &mut saw_mouse_down,
         drain_deadline,
-        &mut remaining_ms,
+        &mut clock,
         &mut allow_key_down,
         &mut post,
     );
@@ -461,12 +501,13 @@ fn finish_matching_with_clock(
         events += more.len();
         key_downs += more.iter().filter(|(k, _)| *k == Kind::KeyDown).count();
         discarded += send_with(
+            drain_id,
             &more,
             pointer,
             &mut still_confirmed,
             &mut saw_mouse_down,
             drain_deadline,
-            &mut remaining_ms,
+            &mut clock,
             &mut allow_key_down,
             &mut post,
         );
@@ -474,7 +515,9 @@ fn finish_matching_with_clock(
     let stats = Stats {
         events,
         key_downs,
-        ms: armed.first().map_or(0, |first| now.saturating_sub(first)),
+        ms: armed
+            .first()
+            .map_or(0, |first| now_ms.saturating_sub(first)),
         sent: still_confirmed,
         discarded,
     };
@@ -488,38 +531,55 @@ fn finish_matching_with_clock(
         );
     }
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
-    still_confirmed
+    FinishOutcome {
+        took_armed: true,
+        confirmed: still_confirmed,
+    }
+}
+
+fn draining_expired(drain_id: u64) -> bool {
+    matches!(
+        &*state(),
+        State::Draining {
+            id,
+            expired: true,
+            ..
+        } if *id == drain_id
+    )
 }
 
 /// Send on `held` in order, tagged so the tap lets it pass.
 ///
-/// When `allow_key_down` is `Some` (Keyboard Borrow hand-back), re-verifies
-/// focus before every `KeyDown` with the absolute `Instant` deadline at
-/// `MAX_HOLD_MS`, drops any `KeyDown` after a replayed `MouseDown`, and
-/// re-checks the deadline after `allow_key_down` so draining never exceeds the
-/// 3 s hold limit. When `allow_key_down` is `None` (ordinary Auto/YOLO Input
-/// Grants), preserves ADR 0025 in-order replay.
+/// Uses the single fixed `drain_deadline` clock for both Keyboard Borrow
+/// (`allow_key_down.is_some()`) and ordinary Auto/YOLO Input Grants (`None`):
+/// once the hold expires (`now() >= drain_deadline` or `expired`), live input
+/// may already be passing through the tap, so no further buffered `KeyDown`,
+/// `MouseDown`, or `MouseDragged` is posted (preventing stale presses from
+/// landing after live focus changes or overtaking a live `MouseUp`). Only
+/// releases and modifier changes (`KeyUp`, `MouseUp`, `Modifiers`) continue
+/// draining.
 #[allow(clippy::too_many_arguments)]
 fn send_with(
+    drain_id: u64,
     held: &[(Kind, Held)],
     pointer: Option<(f64, f64)>,
     still_confirmed: &mut bool,
     saw_mouse_down: &mut bool,
     drain_deadline: Instant,
-    remaining_ms: &mut impl FnMut() -> u64,
+    now: &mut impl FnMut() -> Instant,
     allow_key_down: &mut Option<&mut dyn FnMut(Instant) -> bool>,
     post: &mut impl FnMut(&CGEvent),
 ) -> usize {
     let mut discarded = 0;
     for (kind, Held(event)) in held {
         if !sent_on_discard(*kind) {
-            let ok = if !*still_confirmed {
+            let ok = if !*still_confirmed || now() >= drain_deadline || draining_expired(drain_id) {
                 false
             } else if let Some(check) = allow_key_down.as_deref_mut() {
                 !*saw_mouse_down
-                    && remaining_ms() > 0
                     && check(drain_deadline)
-                    && remaining_ms() > 0
+                    && now() < drain_deadline
+                    && !draining_expired(drain_id)
             } else {
                 true
             };
@@ -529,7 +589,34 @@ fn send_with(
                 continue;
             }
         }
+        if *kind == Kind::MouseDragged && (now() >= drain_deadline || draining_expired(drain_id)) {
+            *still_confirmed = false;
+            discarded += 1;
+            continue;
+        }
+        let mut guard_mouse_down = false;
         if *kind == Kind::MouseDown {
+            let mut s = state();
+            let may_post = match &mut *s {
+                State::Draining {
+                    id,
+                    deadline,
+                    expired,
+                    posting_mouse_down,
+                    ..
+                } if *id == drain_id && !*expired && now() < *deadline => {
+                    *posting_mouse_down = true;
+                    true
+                }
+                _ => false,
+            };
+            drop(s);
+            if !may_post {
+                *still_confirmed = false;
+                discarded += 1;
+                continue;
+            }
+            guard_mouse_down = true;
             *saw_mouse_down = true;
         }
         if matches!(kind, Kind::MouseDown | Kind::MouseUp | Kind::MouseDragged)
@@ -544,6 +631,22 @@ fn send_with(
         // Past this hold's own tap, which stays on while it drains: sent
         // back through it at the HID level, they came in out of order.
         post(event);
+        if guard_mouse_down {
+            let mut s = state();
+            if let State::Draining {
+                id,
+                expired,
+                posting_mouse_down,
+                ..
+            } = &mut *s
+                && *id == drain_id
+            {
+                *posting_mouse_down = false;
+                if *expired && let Some(tap) = TAP.get() {
+                    CGEvent::tap_enable(&tap.0, false);
+                }
+            }
+        }
     }
     discarded
 }
@@ -553,13 +656,16 @@ fn millis(since: Instant) -> u64 {
 }
 
 /// Mark a `State::Draining` hold expired at its 3 s hard limit and disable
-/// the tap immediately, without posting from the watchdog thread so the
-/// single draining thread finishes its local batch and queued releases in
-/// strict FIFO order (never posting `MouseUp` before `MouseDown`).
+/// the tap immediately (unless a pre-expiry `MouseDown` post is currently in
+/// flight, in which case the drain thread disables the tap as soon as that
+/// post returns), without posting concurrently out of order.
 fn expire_draining_at_limit(id: u64) -> bool {
     let mut s = state();
     let State::Draining {
-        id: now, expired, ..
+        id: now,
+        expired,
+        posting_mouse_down,
+        ..
     } = &mut *s
     else {
         return false;
@@ -568,10 +674,27 @@ fn expire_draining_at_limit(id: u64) -> bool {
         return false;
     }
     *expired = true;
-    if let Some(tap) = TAP.get() {
+    if !*posting_mouse_down && let Some(tap) = TAP.get() {
         CGEvent::tap_enable(&tap.0, false);
     }
     true
+}
+
+/// End or expire hold `id` at its `MAX_HOLD_MS` limit without a race window
+/// between `Armed` and `Draining`: if another thread transitions `Armed` to
+/// `Draining` before `finish_matching_with_clock` takes the lock, it falls
+/// straight through to `expire_draining_at_limit(id)`.
+fn expire_at_limit_with(id: u64, post: impl FnMut(&CGEvent)) -> bool {
+    let outcome = finish_matching_with_clock(Some(id), None, false, None, |_| Instant::now(), post);
+    if outcome.took_armed {
+        log::warn!("armed hold: held for the limit; letting go");
+        return true;
+    }
+    if expire_draining_at_limit(id) {
+        log::warn!("armed hold: drain reached the limit; disabled tap");
+        return true;
+    }
+    false
 }
 
 /// However the restoration or drain goes, the hold lets go at `deadline`
@@ -585,15 +708,9 @@ fn limit_later(id: u64, deadline: Instant) {
             if !wait.is_zero() {
                 std::thread::sleep(wait);
             }
-            let is_armed = matches!(&*state(), State::Armed { id: now, .. } if *now == id);
-            if is_armed {
-                log::warn!("armed hold: held for the limit; letting go");
-                finish_id(id, None, false);
-                return;
-            }
-            if expire_draining_at_limit(id) {
-                log::warn!("armed hold: drain reached the limit; disabled tap");
-            }
+            expire_at_limit_with(id, |event| {
+                CGEvent::post(CGEventTapLocation::SessionEventTap, Some(event));
+            });
         });
 }
 
@@ -785,14 +902,20 @@ fn handle_seen_with(
     if let State::Draining {
         deadline,
         expired,
+        posting_mouse_down,
         held,
         ..
     } = &mut *guard
     {
         if *expired || Instant::now() >= *deadline {
+            *expired = true;
             // Hard 3 s limit reached while draining: stop buffering new user
-            // input immediately and let it pass straight through.
-            return false;
+            // input immediately and let it pass straight through, EXCEPT a
+            // live MouseUp arriving while a pre-expiry MouseDown post is
+            // currently in flight so it cannot overtake that MouseDown.
+            if !(*posting_mouse_down && seen == ArmedEvent::Input(Kind::MouseUp)) {
+                return false;
+            }
         }
         // Behind what `finish` is sending on.
         // A release or modifier change always queues, so it can't pass a
@@ -1351,11 +1474,11 @@ mod tests {
         // post-check rejects key 1 AND skips key 2 without calling `check` again.
         let now_ms = std::cell::Cell::new(2950u64);
         let ax_calls = std::cell::Cell::new(0usize);
-        let seen_remaining = std::cell::Cell::new(Duration::ZERO);
+        let seen_deadline = std::cell::Cell::new(None::<Instant>);
         let mut posted = Vec::new();
         let mut slow_check = |deadline: Instant| {
             ax_calls.set(ax_calls.get() + 1);
-            seen_remaining.set(deadline.saturating_duration_since(Instant::now()));
+            seen_deadline.set(Some(deadline));
             now_ms.set(3150);
             true
         };
@@ -1364,15 +1487,13 @@ mod tests {
             None,
             true,
             Some(&mut slow_check),
-            |_| now_ms.get(),
+            |started| started + Duration::from_millis(now_ms.get()),
             |ev| posted.push(CGEvent::r#type(Some(ev))),
-        );
+        )
+        .confirmed;
         assert!(!stayed_confirmed);
         assert_eq!(ax_calls.get(), 1);
-        assert!(
-            seen_remaining.get() > Duration::from_millis(100)
-                && seen_remaining.get() <= Duration::from_millis(150)
-        );
+        assert!(seen_deadline.get().is_some());
         assert_eq!(posted, vec![CGEventType::KeyUp]);
         let stats = last().expect("stats recorded");
         assert_eq!(stats.discarded, 2);
@@ -1402,12 +1523,47 @@ mod tests {
             None,
             true,
             Some(&mut check2),
-            |_| 3100, // 0 ms left
+            |started| started + Duration::from_millis(3100), // 0 ms left
             |ev| posted2.push(CGEvent::r#type(Some(ev))),
-        );
+        )
+        .confirmed;
         assert!(!ok2);
         assert_eq!(ax_calls2.get(), 0);
         assert_eq!(posted2, vec![CGEventType::KeyUp]);
+
+        // Ordinary Auto/YOLO Input Grant (`None`) ALSO drops buffered KeyDowns
+        // once the drain deadline expires while live input resumes.
+        let mut armed3 = Armed::new();
+        assert_eq!(
+            armed3.see(ArmedEvent::Input(Kind::KeyDown), Mode::Auto, 100),
+            ArmedVerdict::Hold
+        );
+        let id3 = arm(
+            Mode::Auto,
+            armed3,
+            vec![
+                (Kind::KeyDown, Held(synthetic_event(CGEventType::KeyDown))),
+                (Kind::KeyDown, Held(synthetic_event(CGEventType::KeyDown))),
+                (Kind::KeyUp, Held(synthetic_event(CGEventType::KeyUp))),
+            ],
+        );
+        let grant_ms = std::cell::Cell::new(2950u64);
+        let mut grant_posted = Vec::new();
+        let grant_ok = finish_matching_with_clock(
+            Some(id3),
+            None,
+            true,
+            None,
+            |started| started + Duration::from_millis(grant_ms.get()),
+            |ev| {
+                grant_posted.push(CGEvent::r#type(Some(ev)));
+                // Expire after the first KeyDown posts.
+                grant_ms.set(3150);
+            },
+        )
+        .confirmed;
+        assert!(!grant_ok);
+        assert_eq!(grant_posted, vec![CGEventType::KeyDown, CGEventType::KeyUp]);
         reset_test_state();
     }
 
@@ -1423,11 +1579,16 @@ mod tests {
         let late_armed = synthetic_event(CGEventType::KeyDown);
         assert!(!handle_seen_with(CGEventType::KeyDown, &late_armed, |_| {}));
         assert!(!expire_draining_at_limit(armed_id));
+        // `expire_at_limit_with` ends Armed holds cleanly.
+        assert!(expire_at_limit_with(armed_id, |_| {}));
+        assert!(matches!(*state(), State::Idle));
 
         // 2. While draining: local batch has KeyDown + MouseDown; during the
-        // KeyDown check, MouseUp queues into `State::Draining`, then the
-        // watchdog marks `expired = true` without posting out of order.
-        // Single drain thread MUST still post MouseDown BEFORE MouseUp!
+        // KeyDown check, the watchdog expires draining (`expire_at_limit_with`
+        // handles Draining directly without missing Armed->Draining). Once
+        // expired, live MouseUp passes through and the stale buffered MouseDown
+        // is DROPPED instead of replaying after a live MouseUp (preventing a
+        // stuck delivered button bit), while any queued MouseUp still drains.
         let mut armed = Armed::new();
         assert_eq!(
             armed.see(ArmedEvent::Input(Kind::KeyDown), Mode::Auto, 100),
@@ -1448,13 +1609,19 @@ mod tests {
         let mut check_ran = false;
         let mut check = |_: Instant| {
             check_ran = true;
-            // Queue MouseUp while draining, then fire watchdog expiry.
+            // Queue MouseUp before expiry, then fire watchdog via `expire_at_limit_with`.
             let up = synthetic_event(CGEventType::LeftMouseUp);
             assert!(handle_seen_with(CGEventType::LeftMouseUp, &up, |_| {}));
-            assert!(expire_draining_at_limit(id));
+            assert!(expire_at_limit_with(id, |_| {}));
             // Any further input after expiry passes straight through.
             let extra = synthetic_event(CGEventType::KeyDown);
             assert!(!handle_seen_with(CGEventType::KeyDown, &extra, |_| {}));
+            let live_up = synthetic_event(CGEventType::LeftMouseUp);
+            assert!(!handle_seen_with(
+                CGEventType::LeftMouseUp,
+                &live_up,
+                |_| {}
+            ));
             false
         };
         let stayed_confirmed = finish_matching(Some(id), None, true, Some(&mut check), |ev| {
@@ -1464,8 +1631,44 @@ mod tests {
         assert!(!stayed_confirmed);
         assert_eq!(
             posted,
-            vec![CGEventType::LeftMouseDown, CGEventType::LeftMouseUp],
-            "MouseDown MUST still post before MouseUp when watchdog expires draining"
+            vec![CGEventType::LeftMouseUp],
+            "expired drain must drop stale buffered MouseDown and only emit releases"
+        );
+        assert!(matches!(*state(), State::Idle));
+
+        // 3. If expiry happens mid-post of a pre-expiry MouseDown, a concurrent
+        // MouseUp still queues behind that MouseDown so it cannot overtake it.
+        let mut armed_mid = Armed::new();
+        assert_eq!(
+            armed_mid.see(ArmedEvent::Input(Kind::MouseDown), Mode::Auto, 100),
+            ArmedVerdict::Hold
+        );
+        let id_mid = arm(
+            Mode::Auto,
+            armed_mid,
+            vec![(
+                Kind::MouseDown,
+                Held(synthetic_event(CGEventType::LeftMouseDown)),
+            )],
+        );
+        let mut mid_posted = Vec::new();
+        let mut fired_mid = false;
+        finish_matching(Some(id_mid), None, true, None, |ev| {
+            let kind = CGEvent::r#type(Some(ev));
+            mid_posted.push(kind);
+            if kind == CGEventType::LeftMouseDown && !fired_mid {
+                fired_mid = true;
+                assert!(expire_at_limit_with(id_mid, |_| {}));
+                let up = synthetic_event(CGEventType::LeftMouseUp);
+                assert!(
+                    handle_seen_with(CGEventType::LeftMouseUp, &up, |_| {}),
+                    "MouseUp during in-flight MouseDown post must queue behind it"
+                );
+            }
+        });
+        assert_eq!(
+            mid_posted,
+            vec![CGEventType::LeftMouseDown, CGEventType::LeftMouseUp]
         );
         assert!(matches!(*state(), State::Idle));
         reset_test_state();
