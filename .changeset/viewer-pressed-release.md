@@ -2,4 +2,4 @@
 default: patch
 ---
 
-Switching displays, closing the Viewer, or opening a modal sheet over the Viewer while holding a mouse button now releases that button (and held keys when blocked by a sheet) on the active display instead of leaving the button pressed.
+Switching displays, closing the Viewer, opening a modal sheet over the Viewer, or ending a Takeover while holding a mouse button now releases that button on the previous or active display (and releases held keys when blocked by a sheet or ending a Takeover) instead of leaving the button pressed.
