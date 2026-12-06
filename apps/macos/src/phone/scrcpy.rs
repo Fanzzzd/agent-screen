@@ -159,6 +159,22 @@ impl Control {
     pub fn reset_video(&self) -> Result<(), String> {
         self.send(&proto::reset_video())
     }
+
+    fn send_with(
+        &self,
+        msg: &[u8],
+        write: impl FnOnce(&mut TcpStream, &[u8]) -> std::io::Result<()>,
+    ) -> Result<(), String> {
+        let mut socket = self.socket.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_alive() {
+            return Err("the scrcpy session ended".into());
+        }
+        write(&mut socket, msg).map_err(|e| {
+            self.alive.store(false, Ordering::Release);
+            let _ = socket.shutdown(Shutdown::Both);
+            format!("scrcpy control socket of {}: {e}", self.serial)
+        })
+    }
 }
 
 impl Wire for Control {
@@ -168,15 +184,7 @@ impl Wire for Control {
     /// onto a truncated frame after a partial write, and tells the server to
     /// exit rather than keeping a dead control channel open.
     fn send(&self, msg: &[u8]) -> Result<(), String> {
-        let mut socket = self.socket.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.is_alive() {
-            return Err("the scrcpy session ended".into());
-        }
-        socket.write_all(msg).map_err(|e| {
-            self.alive.store(false, Ordering::Release);
-            let _ = socket.shutdown(Shutdown::Both);
-            format!("scrcpy control socket of {}: {e}", self.serial)
-        })
+        self.send_with(msg, |socket, msg| socket.write_all(msg))
     }
 
     fn video_size(&self) -> (u32, u32) {
@@ -1301,9 +1309,6 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let client = TcpStream::connect(addr).expect("connect loopback");
         let (mut peer, _) = listener.accept().expect("accept loopback");
-        client
-            .set_write_timeout(Some(Duration::from_millis(150)))
-            .unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
 
         let control = Arc::new(Control {
@@ -1315,21 +1320,45 @@ mod tests {
         let video_ended = AtomicBool::new(false);
         assert!(!session_ended(&video_ended, &control));
 
-        // 4 MiB overflows the loopback send+recv buffers when `peer` isn't
-        // reading, so `write_all` writes a partial prefix and times out.
-        let big = vec![b'A'; 4 * 1024 * 1024];
-        let c1 = control.clone();
-        let t1 = std::thread::spawn(move || c1.send(&big));
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (fail_tx, fail_rx) = std::sync::mpsc::channel();
 
-        // Wait until t1 holds `control.socket` inside `write_all`, then queue
-        // a second writer behind the same lock while `alive` is still true.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while control.socket.try_lock().is_ok() {
-            assert!(Instant::now() < deadline, "t1 never acquired socket lock");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        // t1 holds `control.socket`, writes a partial frame prefix onto the
+        // loopback stream, and waits until the test signals it to fail.
+        let c1 = control.clone();
+        let t1 = std::thread::spawn(move || {
+            c1.send_with(b"PARTIAL", |socket, msg| {
+                socket.write_all(msg)?;
+                locked_tx.send(()).unwrap();
+                fail_rx.recv().unwrap();
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "simulated write timeout after partial prefix",
+                ))
+            })
+        });
+
+        locked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("t1 acquired socket lock");
+        assert!(control.socket.try_lock().is_err());
+
+        // Start t2 while t1 still holds `control.socket` and `alive` is true.
+        // Wait for t2 to run past its entry signal and park on the contended
+        // mutex before letting t1 return its write error.
         let c2 = control.clone();
-        let t2 = std::thread::spawn(move || c2.send(b"TAIL"));
+        let t2 = std::thread::spawn(move || {
+            assert!(c2.is_alive());
+            entered_tx.send(()).unwrap();
+            c2.send(b"TAIL")
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("t2 started");
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(control.is_alive());
+        fail_tx.send(()).unwrap();
 
         let r1 = t1.join().unwrap();
         let r2 = t2.join().unwrap();
@@ -1342,18 +1371,13 @@ mod tests {
         );
 
         // `peer` must hit EOF (proving `Control::send` shut down the socket
-        // while `control` is still alive) with no bytes from the queued writer.
+        // while `control` is still alive) with only t1's prefix and none of t2.
         let mut received = Vec::new();
-        let n = peer
-            .read_to_end(&mut received)
+        peer.read_to_end(&mut received)
             .expect("peer should see EOF from socket shutdown");
-        assert!(
-            n > 0 && n < 4 * 1024 * 1024,
-            "expected partial prefix, got {n}"
-        );
-        assert!(
-            received.iter().all(|&b| b == b'A'),
-            "queued writer bytes leaked onto truncated control frame"
+        assert_eq!(
+            received, b"PARTIAL",
+            "queued writer bytes must not land after a partial control write"
         );
     }
 
