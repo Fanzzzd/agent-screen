@@ -5674,7 +5674,8 @@ async fn wait_for_window(
         match answer.try_recv() {
             Ok(Some(crate::autonomy::WaitAnswer::HandOver)) => {
                 let physical_on = off(cx, move || windows::physical_display_of(target)).await;
-                let held_now = core.read_with(cx, |c, _| c.displays.held_by(id, target, physical_on));
+                let held_now =
+                    core.read_with(cx, |c, _| c.displays.held_by(id, target, physical_on));
                 let remaining = until
                     .saturating_duration_since(Instant::now())
                     .as_secs_f64();
