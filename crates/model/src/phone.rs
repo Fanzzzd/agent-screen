@@ -542,15 +542,15 @@ impl Phones {
             self.requests.retain(|r| &r.phone_id != id);
         }
         // Propagate dismissal across paired iPhone Mirroring + USB transports
-        // when the second transport appears later so a dismissed iPhone never
-        // leaks back into Peek or MCP over the newly connected transport.
+        // ONLY when Mirroring is actively connected (`available`) so a closed
+        // unnamed Mirroring placeholder never dismisses an unrelated USB iPhone.
         let paired_dismissed: Vec<PhoneId> = self
             .devices
             .keys()
             .filter(|id| {
                 !self.dismissed.contains(*id)
                     && self
-                        .same_phone(id)
+                        .paired_dismiss_twin(id)
                         .is_some_and(|twin| self.dismissed.contains(twin))
             })
             .cloned()
@@ -605,20 +605,39 @@ impl Phones {
             .unwrap_or_default()
     }
 
+    /// The mirrored/USB twin that shares dismissal state with `phone_id`:
+    /// requires the Mirroring session to be actively available (not the closed
+    /// unnamed placeholder) so dismissing a closed Mirroring entry never hides
+    /// an unrelated USB iPhone.
+    fn paired_dismiss_twin(&self, phone_id: &str) -> Option<&PhoneId> {
+        let ordered = self.ordered_all();
+        let (mirroring, usb) = mirrored_usb(&ordered)?;
+        if !mirroring.info.available {
+            return None;
+        }
+        if mirroring.info.id == phone_id {
+            Some(&usb.info.id)
+        } else if usb.info.id == phone_id {
+            Some(&mirroring.info.id)
+        } else {
+            None
+        }
+    }
+
     pub fn is_dismissed(&self, id: &str) -> bool {
         self.dismissed.contains(id)
             || self
-                .same_phone(id)
+                .paired_dismiss_twin(id)
                 .is_some_and(|twin| self.dismissed.contains(twin))
     }
 
-    /// Remove `id` (and its mirrored/USB twin for the same physical phone, if
-    /// present) from Peek and agent discovery until the user adds it back.
-    /// Detaches any live agent session and drops pending access requests for
-    /// affected entries. Returns every affected `PhoneId`.
+    /// Remove `id` (and its active mirrored/USB twin for the same physical
+    /// phone, if present) from Peek and agent discovery until the user adds it
+    /// back. Detaches any live agent session and drops pending access requests
+    /// for affected entries. Returns every affected `PhoneId`.
     pub fn dismiss(&mut self, id: &str) -> Vec<PhoneId> {
         let mut affected = vec![id.to_string()];
-        if let Some(twin) = self.same_phone(id).cloned()
+        if let Some(twin) = self.paired_dismiss_twin(id).cloned()
             && !affected.contains(&twin)
         {
             affected.push(twin);
@@ -631,10 +650,10 @@ impl Phones {
         affected
     }
 
-    /// Restore a previously removed phone (and its mirrored/USB twin, if
-    /// present) so it shows in Peek and is available to agents again.
+    /// Restore a previously removed phone (and its active mirrored/USB twin,
+    /// if present) so it shows in Peek and is available to agents again.
     pub fn restore(&mut self, id: &str) -> bool {
-        let twin = self.same_phone(id).cloned();
+        let twin = self.paired_dismiss_twin(id).cloned();
         let mut restored = self.dismissed.remove(id);
         if let Some(twin) = twin {
             restored |= self.dismissed.remove(&twin);
@@ -2791,5 +2810,41 @@ mod tests {
         assert!(!phones.is_dismissed(&offline_android.id));
         assert!(phones.is_dismissed(&mirroring.id));
         assert!(phones.is_dismissed(&usb.id));
+    }
+
+    #[test]
+    fn closed_mirroring_placeholder_dismissal_never_hides_unrelated_usb_iphone() {
+        let mut phones = Phones::default();
+        let placeholder = PhoneInfo {
+            id: "iphone-mirroring:default".into(),
+            platform: PhonePlatform::IphoneMirroring,
+            name: "iPhone Mirroring".into(),
+            serial: "com.apple.ScreenContinuity".into(),
+            os_version: None,
+            screen_size: (390, 844),
+            available: false,
+            status_note: Some("Open iPhone Mirroring".into()),
+            is_physical: true,
+        };
+        let usb = PhoneInfo {
+            id: "ios-usb:udid-other".into(),
+            platform: PhonePlatform::IosUsb,
+            name: "Work iPhone".into(),
+            serial: "udid-other".into(),
+            os_version: Some("18.0".into()),
+            screen_size: (1179, 2556),
+            available: true,
+            status_note: None,
+            is_physical: true,
+        };
+        phones.sync(vec![placeholder.clone()]);
+        phones.dismiss(&placeholder.id);
+        // Plugging in a USB iPhone while Mirroring stays closed must keep the
+        // USB iPhone visible and attachable.
+        phones.sync(vec![placeholder.clone(), usb.clone()]);
+        assert!(phones.is_dismissed(&placeholder.id));
+        assert!(!phones.is_dismissed(&usb.id));
+        assert_eq!(phones.shown().len(), 1);
+        assert_eq!(phones.shown()[0].info.id, usb.id);
     }
 }

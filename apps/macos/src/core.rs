@@ -2219,12 +2219,18 @@ impl Core {
         discovered: Vec<PhoneInfo>,
         cx: &mut Context<Self>,
     ) -> Vec<PhoneId> {
-        let dismissed_before = self.phones.dismissed.len();
+        let dismissed_before = self.phones.dismissed.clone();
         let gone = self.phones.sync(discovered);
-        if self.phones.dismissed.len() != dismissed_before {
+        let newly_dismissed: Vec<PhoneId> = self
+            .phones
+            .dismissed
+            .difference(&dismissed_before)
+            .cloned()
+            .collect();
+        if !newly_dismissed.is_empty() {
             save_dismissed_phones(&self.phones);
         }
-        for id in &gone {
+        for id in gone.iter().chain(newly_dismissed.iter()) {
             crate::phone::released(id);
             self.phone_trees.remove(id);
             self.wake_phone_control(id, serde_json::json!({ "event": "disconnected" }));

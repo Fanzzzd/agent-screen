@@ -18,32 +18,34 @@ use gpui::{
 
 pub const WIDTH: f32 = 340.;
 const SECTION_HEADER: f32 = 16.;
-const DEVICE_ROW: f32 = 34.;
+const ROW_H: f32 = 30.;
+const ROW_GAP: f32 = 4.;
 const GUIDE_ROW: f32 = 46.;
 const MAX_ROWS: usize = 6;
+
+fn list_height(rows: usize) -> f32 {
+    let shown = rows.min(MAX_ROWS);
+    if shown == 0 {
+        0.
+    } else {
+        shown as f32 * ROW_H + shown.saturating_sub(1) as f32 * ROW_GAP
+    }
+}
 
 /// Compute card height for the current device lists so the panel can be sized
 /// cleanly before painting.
 pub fn height(removed: usize, active: usize, has_offline_removed: bool) -> f32 {
     let mut h = PADDING * 2. + TITLE + BUTTONS + GAP;
-    let shown_removed = removed.min(MAX_ROWS);
-    if shown_removed > 0 {
-        h += GAP
-            + SECTION_HEADER
-            + 4.
-            + shown_removed as f32 * DEVICE_ROW
-            + shown_removed.saturating_sub(1) as f32 * 4.;
+    let removed_h = list_height(removed);
+    if removed_h > 0. {
+        h += GAP + SECTION_HEADER + ROW_GAP + removed_h;
     }
-    let shown_active = active.min(MAX_ROWS);
-    if shown_active > 0 {
-        h += GAP
-            + SECTION_HEADER
-            + 4.
-            + shown_active as f32 * DEVICE_ROW
-            + shown_active.saturating_sub(1) as f32 * 4.;
+    let active_h = list_height(active);
+    if active_h > 0. {
+        h += GAP + SECTION_HEADER + ROW_GAP + active_h;
     }
     // Three concise platform connection tips (iPhone, Android, Simulator).
-    h += GAP + SECTION_HEADER + 4. + 3. * GUIDE_ROW + 12.;
+    h += GAP + SECTION_HEADER + ROW_GAP + 3. * GUIDE_ROW + 12.;
     if has_offline_removed {
         h += GAP + 26.;
     }
@@ -130,10 +132,7 @@ impl DeviceCard {
                                 .flex_col()
                                 .gap(px(4.))
                                 .when(removed_count > MAX_ROWS, |list| {
-                                    list.h(px(
-                                        MAX_ROWS as f32 * DEVICE_ROW + (MAX_ROWS - 1) as f32 * 4.
-                                    ))
-                                    .overflow_y_scroll()
+                                    list.h(px(list_height(MAX_ROWS))).overflow_y_scroll()
                                 })
                                 .children(
                                     removed
@@ -157,10 +156,7 @@ impl DeviceCard {
                                 .flex_col()
                                 .gap(px(4.))
                                 .when(active_count > MAX_ROWS, |list| {
-                                    list.h(px(
-                                        MAX_ROWS as f32 * DEVICE_ROW + (MAX_ROWS - 1) as f32 * 4.
-                                    ))
-                                    .overflow_y_scroll()
+                                    list.h(px(list_height(MAX_ROWS))).overflow_y_scroll()
                                 })
                                 .children(
                                     active
@@ -302,7 +298,8 @@ fn removed_device_row(
     let restore_id = row.id.clone();
     let shell = shell.clone();
     div()
-        .h(px(DEVICE_ROW - 4.))
+        .flex_none()
+        .h(px(ROW_H))
         .px(px(8.))
         .rounded(px(8.))
         .bg(theme.control)
@@ -380,7 +377,8 @@ fn active_device_row(
         theme.orange
     };
     div()
-        .h(px(DEVICE_ROW - 4.))
+        .flex_none()
+        .h(px(ROW_H))
         .px(px(8.))
         .rounded(px(8.))
         .bg(theme.control)
