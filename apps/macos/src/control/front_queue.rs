@@ -352,9 +352,8 @@ async fn drive(
         } else if crate::mac::input::front() != Some(front.pid)
             && core.read_with(cx, |c, _| c.input_queue.may_start(id, front.pid))
         {
-            if let Some(look) = &front.look
-                && !look_kept(look, cx).await
-            {
+            if let Some(look) = &front.look {
+                let kept = look_kept(look, cx).await;
                 let still_live = core.read_with(cx, |c, _| {
                     initial
                         .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
@@ -362,12 +361,14 @@ async fn drive(
                 if !still_live {
                     return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
                 }
-                let refused = ControlError::failed(format!(
-                    "The click (input request {request}) waited until the user's window of {} lost focus, but {}, so it was not sent. Take a screenshot and click again.",
-                    front.app,
-                    real_click::CONTENT_CHANGED
-                ));
-                return settle(core, request, background, Err(refused), cx);
+                if !kept {
+                    let refused = ControlError::failed(format!(
+                        "The click (input request {request}) waited until the user's window of {} lost focus, but {}, so it was not sent. Take a screenshot and click again.",
+                        front.app,
+                        real_click::CONTENT_CHANGED
+                    ));
+                    return settle(core, request, background, Err(refused), cx);
+                }
             }
             let (started_front, held) = core.update(cx, |c, cx| {
                 let started = c.input_queue.start_front(request);
@@ -431,6 +432,12 @@ async fn drive(
         if let Some(why) = why
             && started.elapsed() >= wait_limit()
         {
+            let still_live = core.read_with(cx, |c, _| {
+                initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
+            });
+            if !still_live {
+                return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
+            }
             detach(core, request, cx);
             let first = core.update(cx, |c, _| c.input_queue.drive(request));
             if first {

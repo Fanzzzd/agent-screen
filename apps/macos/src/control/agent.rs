@@ -5501,10 +5501,12 @@ async fn wait_for_window(
                 )));
             }
         }
-        let live = core.read_with(cx, |c, _| {
-            initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
-        });
-        if !live {
+        let same_live = |cx: &AsyncApp| {
+            core.read_with(cx, |c, _| {
+                initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
+            })
+        };
+        if !same_live(cx) {
             break Err(ended_during_lifetime(core, id, initial, cx));
         }
         let mode = crate::autonomy::mode();
@@ -5512,6 +5514,9 @@ async fn wait_for_window(
             .await
             .remove(0);
         let hands = off(cx, crate::mac::activity::hands).await;
+        if !same_live(cx) {
+            break Err(ended_during_lifetime(core, id, initial, cx));
+        }
         match autonomy::decide(mode, autonomy::Crossing::UserWindow, subject, &hands) {
             autonomy::Decision::Go => {
                 break take_by_mode(core, id, window.clone(), mode, cx)
@@ -5529,6 +5534,9 @@ async fn wait_for_window(
             _ => {}
         }
         if Instant::now() >= until {
+            if !same_live(cx) {
+                break Err(ended_during_lifetime(core, id, initial, cx));
+            }
             let ago = crate::mac::activity::unused_ms(target.window_id)
                 .map(|ms| format!(" (last used {} s ago)", ms / 1000))
                 .unwrap_or_default();
@@ -5666,11 +5674,17 @@ async fn where_now(
 async fn after_hand_over(
     core: &Entity<Core>,
     id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
     target: WindowTarget,
     app: &str,
     named: Option<&Held>,
     cx: &mut AsyncApp,
 ) -> Result<Asked, ControlError> {
+    let same_live = |cx: &AsyncApp| {
+        core.read_with(cx, |c, _| {
+            initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
+        })
+    };
     let state = match where_now(core, id, target, cx).await {
         Now::Here => held::NowState::Here,
         Now::Held(now) => held::NowState::Held(now),
@@ -5678,7 +5692,10 @@ async fn after_hand_over(
         Now::Unheld => held::NowState::Unheld,
         Now::Gone => held::NowState::Gone,
     };
-    match held::decide_after_hand_over(state, named) {
+    if !same_live(cx) {
+        return Err(ended_during_lifetime(core, id, initial, cx));
+    }
+    let result = match held::decide_after_hand_over(state, named) {
         held::HandOverAction::AlreadyHere => Ok(Asked::Done(Map::new())),
         held::HandOverAction::Transfer(now) => transfer_window(
             core,
@@ -5705,7 +5722,11 @@ async fn after_hand_over(
         held::HandOverAction::Closed => Err(ControlError::failed(format!(
             "the {app} window closed while the user decided"
         ))),
+    };
+    if !same_live(cx) {
+        return Err(ended_during_lifetime(core, id, initial, cx));
     }
+    result
 }
 
 /// One Window Request, and what came of the user's answer.
@@ -5757,11 +5778,11 @@ async fn ask_window(
     };
     match (resolution, &held) {
         (Resolution::HandedOver(_), Some(held)) => {
-            return after_hand_over(core, id, target, &app, Some(held), cx).await;
+            return after_hand_over(core, id, initial, target, &app, Some(held), cx).await;
         }
         // The user's window, which another session took while they decided.
         (Resolution::Claimed, _) => {
-            return after_hand_over(core, id, target, &app, None, cx).await;
+            return after_hand_over(core, id, initial, target, &app, None, cx).await;
         }
         (Resolution::HandedOver(_), None) => {}
         (Resolution::Declined, Some(held)) => {
