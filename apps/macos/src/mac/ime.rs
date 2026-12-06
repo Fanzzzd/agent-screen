@@ -598,78 +598,86 @@ fn read_handback_focus_with(
     (front_now, focused_app_now, focused_window_now)
 }
 
-/// Runs synchronous hand-back focus checks on a lazy helper thread bounded
-/// strictly by an absolute `Instant` deadline (`deadline.checked_duration_since`),
-/// so thread/channel setup plus a hung 1 s system-wide AX query can never hold
-/// the draining armed-hold tap past `MAX_HOLD_MS`. Once a check times out, the
-/// checker closes its channel and never returns `true` again.
-struct BoundedCheck<F> {
-    check: Option<F>,
+/// Runs a synchronous OS/AX operation on a lazy helper thread bounded strictly
+/// by an absolute `Instant` deadline (`deadline.checked_duration_since`), so
+/// thread/channel setup plus a hung 1 s system-wide AX query can never stall
+/// hand-back or drain past `MAX_HOLD_MS`. Once a call times out, the worker
+/// closes its channel and never starts another blocked call.
+struct BoundedOp<T, F> {
+    op: Option<F>,
     worker: Option<(
         std::sync::mpsc::SyncSender<()>,
-        std::sync::mpsc::Receiver<bool>,
+        std::sync::mpsc::Receiver<T>,
     )>,
     timed_out: bool,
 }
 
-impl<F: FnMut() -> bool + Send + 'static> BoundedCheck<F> {
-    fn new(check: F) -> Self {
+impl<T: Send + 'static, F: FnMut() -> T + Send + 'static> BoundedOp<T, F> {
+    fn new(op: F) -> Self {
         Self {
-            check: Some(check),
+            op: Some(op),
             worker: None,
             timed_out: false,
         }
     }
 
-    fn run_until(&mut self, deadline: Instant) -> bool {
+    fn run_until(&mut self, deadline: Instant) -> Option<T> {
         if self.timed_out || Instant::now() >= deadline {
-            return false;
+            return None;
         }
         if self.worker.is_none() {
-            let Some(mut check) = self.check.take() else {
-                return false;
-            };
+            let mut op = self.op.take()?;
             let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<()>(1);
-            let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+            let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel::<T>(1);
             if thread::Builder::new()
                 .name("ime-handback-check".into())
                 .spawn(move || {
                     while req_rx.recv().is_ok() {
-                        let ok = check();
-                        if resp_tx.send(ok).is_err() {
+                        let out = op();
+                        if resp_tx.send(out).is_err() {
                             break;
                         }
                     }
                 })
                 .is_err()
             {
-                return false;
+                return None;
             }
             self.worker = Some((req_tx, resp_rx));
         }
-        let Some((req_tx, resp_rx)) = &self.worker else {
-            return false;
-        };
+        let (req_tx, resp_rx) = self.worker.as_ref()?;
         if req_tx.send(()).is_err() {
             self.timed_out = true;
             self.worker = None;
-            return false;
+            return None;
         }
         // Compute remaining wait AFTER worker setup and dispatch so setup time
         // cannot push `recv_timeout` past the absolute `deadline`.
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             self.timed_out = true;
             self.worker = None;
-            return false;
+            return None;
         };
         match resp_rx.recv_timeout(remaining) {
-            Ok(ok) => ok,
+            Ok(out) => Some(out),
             Err(_) => {
                 self.timed_out = true;
                 self.worker = None;
-                false
+                None
             }
         }
+    }
+}
+
+struct BoundedCheck<F>(BoundedOp<bool, F>);
+
+impl<F: FnMut() -> bool + Send + 'static> BoundedCheck<F> {
+    fn new(check: F) -> Self {
+        Self(BoundedOp::new(check))
+    }
+
+    fn run_until(&mut self, deadline: Instant) -> bool {
+        self.0.run_until(deadline).unwrap_or(false)
     }
 }
 
@@ -927,7 +935,7 @@ pub fn type_keys(
     }
     // In Auto and YOLO an armed hold is required (ADR 0025): without it the
     // borrow refuses before touching focus.
-    let hold_id = start_hold_for_borrow(mode, super::armed_hold::start_id)?;
+    let hold_id = start_hold_for_borrow(mode, super::armed_hold::start_borrow_id)?;
     let yolo = hold_id.is_some() && mode == agent_screen_model::autonomy::Mode::Yolo;
     let enforced_mode = mode.acts().then_some(mode);
     let saved = save_front();
@@ -1359,44 +1367,88 @@ fn give_back(
     let our_pid = std::process::id() as i32;
     let before_restore = app::frontmost_pid();
     let returned_at = std::cell::Cell::new(None);
+    // Keep hand-back AX waits strictly inside the armed hold's 3 s limit
+    // (`MAX_HOLD_MS`) so slow/hung AX IPC never lets expiry happen while the
+    // agent window is still focused.
+    let hold_budget = |margin_ms: u64| -> Option<Instant> {
+        hold_id.and_then(super::armed_hold::deadline).map(|dl| {
+            dl.checked_sub(Duration::from_millis(margin_ms))
+                .unwrap_or(dl)
+        })
+    };
+    let focus_reader = std::cell::RefCell::new(BoundedOp::new(move || {
+        read_handback_focus_with(
+            saved.pid,
+            our_pid,
+            ax::focused_window_id,
+            app::frontmost_pid,
+            ax::focused_app_pid,
+        )
+    }));
     let confirmed = complete_handback_with(
         saved,
         target,
         hold_id.is_some(),
         |front, saved, target| {
             if front != our_pid {
-                restore_saved_windows(front, saved, target);
+                // Non-blocking WindowServer focus restore first when we know
+                // the user's window, so focus leaves the agent window even if
+                // AX IPC is slow.
+                if let Some(win) = saved
+                    .window
+                    .filter(|&w| front != target.pid || w != target.window_id)
+                {
+                    super::input::give_front(front, win);
+                }
+                let ax_deadline =
+                    hold_budget(300).unwrap_or_else(|| Instant::now() + Duration::from_millis(400));
+                if Instant::now() < ax_deadline {
+                    let mut restorer =
+                        BoundedOp::new(move || restore_saved_windows(front, saved, target));
+                    let _ = restorer.run_until(ax_deadline);
+                }
             }
         },
         |front| {
             if front != target.pid || app::frontmost_pid() != Some(front) {
-                return_front(front);
+                return_front_unless(front, || {
+                    hold_budget(250).is_some_and(|dl| Instant::now() >= dl)
+                });
                 if app::frontmost_pid() == Some(front) {
                     returned_at.set(Some(Instant::now()));
                 }
             }
         },
-        |front, _want| {
+        |_front, _want| {
             let start = Instant::now();
             wait_for_handback_with(
                 saved,
                 target,
                 || {
-                    read_handback_focus_with(
-                        Some(front),
-                        our_pid,
-                        ax::focused_window_id,
-                        app::frontmost_pid,
-                        ax::focused_app_pid,
-                    )
+                    let dl = hold_budget(200)
+                        .unwrap_or_else(|| Instant::now() + Duration::from_millis(500));
+                    focus_reader
+                        .borrow_mut()
+                        .run_until(dl)
+                        .unwrap_or((None, None, None))
                 },
                 || {
-                    if front != our_pid {
-                        restore_saved_windows(front, saved, target);
+                    if let Some(front) = saved.pid.filter(|&p| p != our_pid)
+                        && let Some(win) = saved
+                            .window
+                            .filter(|&w| front != target.pid || w != target.window_id)
+                    {
+                        super::input::give_front(front, win);
                     }
                 },
                 thread::sleep,
-                || start.elapsed(),
+                || {
+                    if hold_budget(200).is_some_and(|dl| Instant::now() >= dl) {
+                        Duration::from_millis(500)
+                    } else {
+                        start.elapsed()
+                    }
+                },
             );
         },
         || HOLDING.store(0, Ordering::Relaxed),
@@ -1405,23 +1457,25 @@ fn give_back(
                 select(source);
             }
         },
-        |pid| {
+        |_pid| {
             if hold_id.is_some()
                 && let Some(at) = returned_at.get()
-                && before_restore != pid
+                && before_restore != saved.pid
             {
-                let left = REPLAY_SETTLE.saturating_sub(at.elapsed());
+                let mut left = REPLAY_SETTLE.saturating_sub(at.elapsed());
+                if let Some(dl) = hold_budget(150) {
+                    left = left.min(dl.saturating_duration_since(Instant::now()));
+                }
                 if !left.is_zero() {
                     thread::sleep(left);
                 }
             }
-            read_handback_focus_with(
-                pid,
-                our_pid,
-                ax::focused_window_id,
-                app::frontmost_pid,
-                ax::focused_app_pid,
-            )
+            let dl =
+                hold_budget(100).unwrap_or_else(|| Instant::now() + Duration::from_millis(500));
+            focus_reader
+                .borrow_mut()
+                .run_until(dl)
+                .unwrap_or((None, None, None))
         },
         |confirmed| {
             if let Some(id) = hold_id {
