@@ -650,7 +650,9 @@ fn watch_input() {
     static WATCHING: std::sync::Once = std::sync::Once::new();
     WATCHING.call_once(|| {
         crate::mac::real_input::watch();
-        // After real_input::watch: a tap inserted later runs first.
+        // After real_input::watch, before private_press: a tap inserted later
+        // runs first, so Viewer private presses stay first (ADR 0014).
+        crate::mac::cursor_guard::install_tap();
         viewer_input::install_private_press();
     });
 }
@@ -10359,90 +10361,18 @@ pub fn beep() {
     objc2_app_kit::NSBeep();
 }
 
-/// Keep the user's cursor off Agent Displays. They sit outside anything the
-/// user can see, so a cursor there is lost. A window manager can warp it
-/// there: AeroSpace's `move-mouse monitor-lazy-center` does when focus
-/// moves to a window on an Agent Display.
+/// Keep the user's cursor off Agent Screen Hidden Displays (active Agent
+/// Displays, Spares, retiring displays, fillers, and other instances' virtual
+/// displays). The guard runs on its own thread plus an active HID motion/drag
+/// tap once Accessibility is granted, so main-thread stalls never trap the
+/// pointer.
 fn cursor_guard(core: Entity<Core>, cx: &mut App) {
-    use futures::StreamExt;
-    let (tx, mut rx) = crate::core::wake_channel();
-    cx.observe(&core, move |_, _| {
-        tx.notify();
+    crate::mac::cursor_guard::set_owned_virtual_ids(core.read(cx).virtual_ids());
+    crate::mac::cursor_guard::start();
+    cx.observe(&core, |core, cx| {
+        crate::mac::cursor_guard::set_owned_virtual_ids(core.read(cx).virtual_ids());
     })
     .detach();
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        let mut last_good: Option<(f64, f64)> = None;
-        let mut cached_bounds: (u64, Vec<DisplayId>, Vec<Rect>) = (0, Vec::new(), Vec::new());
-        loop {
-            let ids: Vec<DisplayId> = cx.update(|cx| {
-                core.read(cx)
-                    .displays
-                    .virtual_displays()
-                    .map(|d| d.id)
-                    .collect()
-            });
-            if ids.is_empty() {
-                // Sleep with zero timer wakeups until a display appears.
-                if rx.next().await.is_none() {
-                    break;
-                }
-                while rx.try_recv().is_ok() {}
-                continue;
-            }
-            while rx.try_recv().is_ok() {}
-            cx.background_executor()
-                .timer(Duration::from_millis(33))
-                .await;
-            let stamp = cg::display_change_stamp();
-            let cache_valid = cached_bounds.0 == stamp && cached_bounds.1 == ids;
-            let bounds_in = if cache_valid {
-                Some(cached_bounds.2.clone())
-            } else {
-                None
-            };
-            // Reading the cursor asks WindowServer: off the UI thread.
-            let ids_bg = ids.clone();
-            let (next_good, bounds) = cx
-                .background_spawn(async move {
-                    let bounds = bounds_in.unwrap_or_else(|| {
-                        ids_bg.iter().copied().map(cg::display_bounds).collect()
-                    });
-                    let next = pull_cursor_back(&bounds, last_good);
-                    (next, bounds)
-                })
-                .await;
-            last_good = next_good;
-            if !cache_valid {
-                cached_bounds = (stamp, ids, bounds);
-            }
-        }
-    })
-    .detach();
-}
-
-/// Put the cursor back where it last was off `areas`, if it is on one of
-/// them. Where it is now when that is a good place.
-fn pull_cursor_back(areas: &[Rect], last_good: Option<(f64, f64)>) -> Option<(f64, f64)> {
-    // An approved Input Queue drag holds the pointer there on purpose; the
-    // grant's end puts it back, or the guard does once the user takes it.
-    if crate::mac::real_input::in_use() {
-        return last_good;
-    }
-    let Some(event) = objc2_core_graphics::CGEvent::new(None) else {
-        return last_good;
-    };
-    let at = objc2_core_graphics::CGEvent::location(Some(&event));
-    let at = (at.x, at.y);
-    if !areas.iter().any(|area| area.contains(at)) {
-        return Some(at);
-    }
-    let back = last_good.unwrap_or_else(|| cg::display_bounds(cg::main_display()).mid());
-    log::debug!("cursor pulled back from {at:?} to {back:?}");
-    objc2_core_graphics::CGWarpMouseCursorPosition(objc2_core_foundation::CGPoint::new(
-        back.0, back.1,
-    ));
-    objc2_core_graphics::CGAssociateMouseAndMouseCursorPosition(true);
-    last_good
 }
 
 #[cfg(test)]
