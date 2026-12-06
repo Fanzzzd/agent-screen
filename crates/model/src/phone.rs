@@ -1500,6 +1500,25 @@ pub fn is_leftover_tunnel(record: &TunnelRecord, ps_out: &str) -> bool {
     exe == "iproxy" || exe.ends_with("/iproxy")
 }
 
+/// Whether `udid` may use an anonymous shared localhost WDA port (8100, 9100
+/// or a single-device env override) without a per-UDID tunnel: only when
+/// `connected_udids` contains that exact single USB iOS device. Zero devices,
+/// multiple devices, or a departing UDID not in `connected_udids` must not
+/// use a shared port.
+pub fn allow_shared_wda_port(
+    connected_udids: &std::collections::BTreeSet<String>,
+    udid: &str,
+) -> bool {
+    connected_udids.len() == 1 && connected_udids.contains(udid)
+}
+
+/// Client timeout for one `/wda/keys` POST: 10 s plus 1 s per 10 characters,
+/// capped at 120 s, so long text isn't retried while WDA is still typing.
+pub fn wda_type_timeout(char_count: usize) -> std::time::Duration {
+    let secs = (10 + char_count / 10).min(120);
+    std::time::Duration::from_secs(secs as u64)
+}
+
 /// Longest side of an iPhone USB MJPEG frame for Peek and the cards.
 pub const MJPEG_PEEK_DIM: u32 = 420;
 /// Longest side of an iPhone USB MJPEG frame for the Viewer.
@@ -1553,6 +1572,30 @@ pub fn mjpeg_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_wda_port_only_for_sole_connected_udid() {
+        use std::collections::BTreeSet;
+        let none: BTreeSet<String> = BTreeSet::new();
+        let one: BTreeSet<String> = ["A".to_string()].into_iter().collect();
+        let two: BTreeSet<String> = ["A".to_string(), "B".to_string()].into_iter().collect();
+
+        assert!(!allow_shared_wda_port(&none, "A"));
+        assert!(allow_shared_wda_port(&one, "A"));
+        assert!(!allow_shared_wda_port(&one, "B"));
+        assert!(!allow_shared_wda_port(&two, "A"));
+        assert!(!allow_shared_wda_port(&two, "B"));
+    }
+
+    #[test]
+    fn wda_type_timeout_scales_with_text_and_caps() {
+        use std::time::Duration;
+        assert_eq!(wda_type_timeout(0), Duration::from_secs(10));
+        assert_eq!(wda_type_timeout(50), Duration::from_secs(15));
+        assert_eq!(wda_type_timeout(600), Duration::from_secs(70));
+        assert_eq!(wda_type_timeout(5000), Duration::from_secs(120));
+        assert!(wda_type_timeout(200) > wda_type_timeout(100));
+    }
 
     fn up_at(t: &'static str, p: (f64, f64), c: i64) -> PointerAction<&'static str> {
         PointerAction::Up {
