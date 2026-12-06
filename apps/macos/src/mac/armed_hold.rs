@@ -296,30 +296,59 @@ pub fn disarm_if_empty() -> bool {
 /// `confirmed`, whether the user's window is key again, without which the
 /// key downs are dropped. Blocks only to post.
 pub fn finish(pointer: Option<(f64, f64)>, confirmed: bool) {
-    finish_matching(None, pointer, confirmed, |event| {
-        CGEvent::post(CGEventTapLocation::SessionEventTap, Some(event));
-    });
+    finish_matching(
+        None,
+        pointer,
+        confirmed,
+        || true,
+        |event| {
+            CGEvent::post(CGEventTapLocation::SessionEventTap, Some(event));
+        },
+    );
 }
 
 /// As `finish`, but only ends hold `id` (a no-op if `id` was already
 /// released by its hard timeout or tap failure).
 pub fn finish_id(id: u64, pointer: Option<(f64, f64)>, confirmed: bool) {
-    finish_matching(Some(id), pointer, confirmed, |event| {
+    finish_matching(
+        Some(id),
+        pointer,
+        confirmed,
+        || true,
+        |event| {
+            CGEvent::post(CGEventTapLocation::SessionEventTap, Some(event));
+        },
+    );
+}
+
+/// As `finish_id`, re-running `allow_key_down` right before every replayed
+/// `KeyDown` (including events queued while draining) so focus loss caused by
+/// a replayed click or concurrent switch immediately drops remaining key downs
+/// rather than sending them into the wrong window. Returns whether every key
+/// down stayed confirmed.
+pub fn finish_id_checked(
+    id: u64,
+    pointer: Option<(f64, f64)>,
+    confirmed: bool,
+    allow_key_down: impl FnMut() -> bool,
+) -> bool {
+    finish_matching(Some(id), pointer, confirmed, allow_key_down, |event| {
         CGEvent::post(CGEventTapLocation::SessionEventTap, Some(event));
-    });
+    })
 }
 
 #[cfg(test)]
 fn finish_with(pointer: Option<(f64, f64)>, confirmed: bool, post: impl FnMut(&CGEvent)) {
-    finish_matching(None, pointer, confirmed, post);
+    finish_matching(None, pointer, confirmed, || true, post);
 }
 
 fn finish_matching(
     only_id: Option<u64>,
     pointer: Option<(f64, f64)>,
     confirmed: bool,
+    mut allow_key_down: impl FnMut() -> bool,
     mut post: impl FnMut(&CGEvent),
-) {
+) -> bool {
     let taken = {
         let mut s = state();
         match *s {
@@ -330,16 +359,16 @@ fn finish_matching(
                     held: Vec::new(),
                 },
             ),
-            State::Armed { .. } => return,
+            State::Armed { .. } => return confirmed,
             // Another finish is draining: it lets go.
-            State::Draining { .. } => return,
+            State::Draining { .. } => return confirmed,
             State::Idle => {
                 if only_id.is_none()
                     && let Some(tap) = TAP.get()
                 {
                     CGEvent::tap_enable(&tap.0, false);
                 }
-                return;
+                return confirmed;
             }
         }
     };
@@ -351,13 +380,19 @@ fn finish_matching(
         ..
     } = taken
     else {
-        return;
+        return confirmed;
     };
-    let key_downs = held.iter().filter(|(k, _)| *k == Kind::KeyDown).count();
+    let mut key_downs = held.iter().filter(|(k, _)| *k == Kind::KeyDown).count();
     let mut events = held.len();
-    let mut discarded = if confirmed { 0 } else { key_downs };
+    let mut still_confirmed = confirmed;
     let now = millis(started);
-    send_with(&held, pointer, confirmed, &mut post);
+    let mut discarded = send_with(
+        &held,
+        pointer,
+        &mut still_confirmed,
+        &mut allow_key_down,
+        &mut post,
+    );
     // What the user did meanwhile goes out after, in order. The tap goes
     // off under the same lock that finds OUR drain's queue empty; never clear
     // or disable a different hold's state.
@@ -380,21 +415,25 @@ fn finish_matching(
             }
         };
         events += more.len();
-        if !confirmed {
-            discarded += more.iter().filter(|(k, _)| *k == Kind::KeyDown).count();
-        }
-        send_with(&more, pointer, confirmed, &mut post);
+        key_downs += more.iter().filter(|(k, _)| *k == Kind::KeyDown).count();
+        discarded += send_with(
+            &more,
+            pointer,
+            &mut still_confirmed,
+            &mut allow_key_down,
+            &mut post,
+        );
     }
     let stats = Stats {
         events,
         key_downs,
         ms: armed.first().map_or(0, |first| now.saturating_sub(first)),
-        sent: confirmed,
+        sent: still_confirmed,
         discarded,
     };
     if events == 0 {
         log::info!("armed hold: off, nothing held");
-    } else if confirmed {
+    } else if still_confirmed {
         log::info!("armed hold: off, sent on {stats:?}");
     } else {
         log::warn!(
@@ -402,18 +441,24 @@ fn finish_matching(
         );
     }
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
+    still_confirmed
 }
 
-/// Send on `held` in order, tagged so the tap lets it pass; without
-/// `confirmed`, the key downs are dropped.
+/// Send on `held` in order, tagged so the tap lets it pass; re-verifies
+/// `allow_key_down` before every `KeyDown`, latching `still_confirmed = false`
+/// and dropping all subsequent key downs the moment confirmation is lost.
 fn send_with(
     held: &[(Kind, Held)],
     pointer: Option<(f64, f64)>,
-    confirmed: bool,
+    still_confirmed: &mut bool,
+    allow_key_down: &mut impl FnMut() -> bool,
     post: &mut impl FnMut(&CGEvent),
-) {
+) -> usize {
+    let mut discarded = 0;
     for (kind, Held(event)) in held {
-        if !confirmed && !sent_on_discard(*kind) {
+        if !sent_on_discard(*kind) && (!*still_confirmed || !allow_key_down()) {
+            *still_confirmed = false;
+            discarded += 1;
             continue;
         }
         if matches!(kind, Kind::MouseDown | Kind::MouseUp | Kind::MouseDragged)
@@ -429,6 +474,7 @@ fn send_with(
         // back through it at the HID level, they came in out of order.
         post(event);
     }
+    discarded
 }
 
 fn millis(since: Instant) -> u64 {
@@ -1003,16 +1049,22 @@ mod tests {
         let mut tap_polled_while_draining = false;
         let mut disable_while_draining = Some(999);
         let mut callback_ran = false;
-        finish_matching(Some(id), None, true, |_| {
-            callback_ran = true;
-            // Inside `finish_matching`'s post callback, `STATE` is `State::Draining`
-            // and the tap would still report enabled.
-            active_while_draining = hold_active_with(id, || {
-                tap_polled_while_draining = true;
-                true
-            });
-            disable_while_draining = handle_tap_disabled_with(|| false);
-        });
+        finish_matching(
+            Some(id),
+            None,
+            true,
+            || true,
+            |_| {
+                callback_ran = true;
+                // Inside `finish_matching`'s post callback, `STATE` is `State::Draining`
+                // and the tap would still report enabled.
+                active_while_draining = hold_active_with(id, || {
+                    tap_polled_while_draining = true;
+                    true
+                });
+                disable_while_draining = handle_tap_disabled_with(|| false);
+            },
+        );
         assert!(callback_ran);
         assert!(!active_while_draining);
         assert!(!tap_polled_while_draining);
@@ -1034,16 +1086,22 @@ mod tests {
         // instead of overwriting `State::Draining`.
         let mut start_during_drain = Some(999);
         let mut enable_called = false;
-        finish_matching(Some(id1), None, true, |_| {
-            start_during_drain = start_id_with(
-                Mode::Auto,
-                || {
-                    enable_called = true;
-                    true
-                },
-                || {},
-            );
-        });
+        finish_matching(
+            Some(id1),
+            None,
+            true,
+            || true,
+            |_| {
+                start_during_drain = start_id_with(
+                    Mode::Auto,
+                    || {
+                        enable_called = true;
+                        true
+                    },
+                    || {},
+                );
+            },
+        );
         assert_eq!(start_during_drain, None);
         assert!(!enable_called);
 
@@ -1059,9 +1117,15 @@ mod tests {
             vec![(Kind::KeyDown, Held(synthetic_event(CGEventType::KeyDown)))],
         );
         let mut replacement_id = 0;
-        finish_matching(Some(id_old), None, true, |_| {
-            replacement_id = arm(Mode::Auto, Armed::new(), Vec::new());
-        });
+        finish_matching(
+            Some(id_old),
+            None,
+            true,
+            || true,
+            |_| {
+                replacement_id = arm(Mode::Auto, Armed::new(), Vec::new());
+            },
+        );
         assert!(
             hold_active_with(replacement_id, || true),
             "old drain must never clear a replacement hold"
@@ -1077,7 +1141,7 @@ mod tests {
         assert!(hold_active_with(id1, || true));
 
         // Simulate `limit_later` releasing hold id1 after MAX_HOLD_MS.
-        finish_matching(Some(id1), None, false, |_| {});
+        finish_matching(Some(id1), None, false, || true, |_| {});
         assert!(!hold_active_with(id1, || true));
         assert!(!grace_over());
 
@@ -1086,8 +1150,56 @@ mod tests {
         let id2 = arm(Mode::Yolo, Armed::new(), Vec::new());
         assert!(!hold_active_with(id1, || true));
         assert!(hold_active_with(id2, || true));
-        finish_matching(Some(id1), None, false, |_| {});
+        finish_matching(Some(id1), None, false, || true, |_| {});
         assert!(hold_active_with(id2, || true));
+        reset_test_state();
+    }
+
+    #[test]
+    fn replayed_click_losing_focus_drops_subsequent_and_draining_key_downs() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_test_state();
+        let id = arm(
+            Mode::Auto,
+            Armed::new(),
+            vec![
+                (
+                    Kind::MouseDown,
+                    Held(synthetic_event(CGEventType::LeftMouseDown)),
+                ),
+                (Kind::KeyDown, Held(synthetic_event(CGEventType::KeyDown))),
+                (Kind::KeyUp, Held(synthetic_event(CGEventType::KeyUp))),
+            ],
+        );
+
+        // Replaying the initial MouseDown simulates focus moving away from the
+        // saved window; the subsequent KeyDown and another KeyDown queued while
+        // draining MUST be dropped, while KeyUp still drains cleanly.
+        let focus_ok = std::cell::Cell::new(true);
+        let queued_late = std::cell::Cell::new(false);
+        let mut posted = Vec::new();
+        let stayed_confirmed = finish_matching(
+            Some(id),
+            None,
+            true,
+            || focus_ok.get(),
+            |ev| {
+                let kind = CGEvent::r#type(Some(ev));
+                posted.push(kind);
+                if kind == CGEventType::LeftMouseDown {
+                    focus_ok.set(false);
+                    if !queued_late.replace(true) {
+                        let late = synthetic_event(CGEventType::KeyDown);
+                        assert!(handle_seen_with(CGEventType::KeyDown, &late, |_| {}));
+                    }
+                }
+            },
+        );
+        assert!(!stayed_confirmed);
+        assert_eq!(posted, vec![CGEventType::LeftMouseDown, CGEventType::KeyUp]);
+        let stats = last().expect("stats recorded");
+        assert!(!stats.sent);
+        assert_eq!(stats.discarded, 2);
         reset_test_state();
     }
 }

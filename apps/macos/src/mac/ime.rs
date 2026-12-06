@@ -636,7 +636,7 @@ fn complete_handback_with(
     mut clear_holding: impl FnMut(),
     mut restore_source: impl FnMut(),
     mut read_front_and_focused: impl FnMut(Option<i32>) -> (Option<i32>, Option<i32>, Option<u32>),
-    mut finish_hold: impl FnMut(bool),
+    mut finish_hold: impl FnMut(bool) -> bool,
 ) -> bool {
     if let Some(front) = saved.pid {
         restore_windows(front, saved, target);
@@ -659,9 +659,10 @@ fn complete_handback_with(
         focused_window_now,
     );
     if held {
-        finish_hold(confirmed);
+        finish_hold(confirmed)
+    } else {
+        confirmed
     }
-    confirmed
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1059,6 +1060,12 @@ struct Watch {
 }
 
 fn check_setup_stop(desk: &mut impl Desk, watch: Watch) -> Option<BorrowStop> {
+    // Run WindowServer IPC checks (secure input, live observer/hold tap
+    // health) BEFORE reading the lock-free user-input sequence so any touch
+    // arriving during those IPC checks is caught before proceeding.
+    let secure_input = desk.secure_input();
+    let observer_lost = desk.observer_token() != Some(watch.started_token);
+    let hold_lost = watch.hold_id.is_some() && !desk.hold_active();
     let touched = user_touched(TouchSigns {
         grace_over: watch.yolo.then(|| desk.grace_over()),
         holding: watch.hold_id.is_some() && desk.holding(),
@@ -1067,8 +1074,6 @@ fn check_setup_stop(desk: &mut impl Desk, watch: Watch) -> Option<BorrowStop> {
         untapped_at_start: watch.started_untapped,
         untapped_now: desk.untapped_hid_counter(),
     });
-    let observer_lost = desk.observer_token() != Some(watch.started_token);
-    let hold_lost = watch.hold_id.is_some() && !desk.hold_active();
     BorrowCheck {
         stop_pressed: desk.stop_pressed(),
         revoked: desk.revoked(),
@@ -1077,7 +1082,7 @@ fn check_setup_stop(desk: &mut impl Desk, watch: Watch) -> Option<BorrowStop> {
         observer_lost,
         hold_lost,
         focused: true,
-        secure_input: desk.secure_input(),
+        secure_input,
         elapsed: Duration::ZERO,
     }
     .stop()
@@ -1089,10 +1094,13 @@ fn send_keys(desk: &mut impl Desk, keys: &[KeyChord], watch: Watch) -> Typed {
     let started = desk.now();
     for (sent, chord) in keys.iter().enumerate() {
         let key_start = desk.now();
-        // The focus read is the slow one. Touch, observer, hold, and mode
-        // checks run after it so anything arriving meanwhile stops this key.
+        // Run all IPC checks (focus, secure input, live observer and hold tap
+        // health) BEFORE reading the lock-free user-input sequence and Stop
+        // flags so any touch arriving during those IPC checks stops this key.
         let focused = desk.focused();
         let secure_input = desk.secure_input();
+        let observer_lost = desk.observer_token() != Some(watch.started_token);
+        let hold_lost = watch.hold_id.is_some() && !desk.hold_active();
         let touched = user_touched(TouchSigns {
             grace_over: watch.yolo.then(|| desk.grace_over()),
             holding: watch.hold_id.is_some() && desk.holding(),
@@ -1101,8 +1109,6 @@ fn send_keys(desk: &mut impl Desk, keys: &[KeyChord], watch: Watch) -> Typed {
             untapped_at_start: watch.started_untapped,
             untapped_now: desk.untapped_hid_counter(),
         });
-        let observer_lost = desk.observer_token() != Some(watch.started_token);
-        let hold_lost = watch.hold_id.is_some() && !desk.hold_active();
         let check = BorrowCheck {
             stop_pressed: desk.stop_pressed(),
             revoked: desk.revoked(),
@@ -1333,7 +1339,11 @@ fn give_back(
         },
         |confirmed| {
             if let Some(id) = hold_id {
-                super::armed_hold::finish_id(id, None, confirmed);
+                super::armed_hold::finish_id_checked(id, None, confirmed, || {
+                    handback_confirmed_now(saved, target)
+                })
+            } else {
+                confirmed
             }
         },
     );
@@ -2007,7 +2017,10 @@ mod tests {
             || {},
             || {},
             |_| (Some(500), Some(500), Some(10)),
-            |confirmed| finish_arg = Some(confirmed),
+            |confirmed| {
+                finish_arg = Some(confirmed);
+                confirmed
+            },
         );
         assert!(restored_windows);
         assert!(ok);
@@ -2027,7 +2040,10 @@ mod tests {
             || {},
             || {},
             |_| (Some(500), Some(500), Some(20)),
-            |confirmed| finish_arg = Some(confirmed),
+            |confirmed| {
+                finish_arg = Some(confirmed);
+                confirmed
+            },
         );
         assert!(!ok);
         assert_eq!(finish_arg, Some(false));
@@ -2050,7 +2066,10 @@ mod tests {
             || {},
             || {},
             |_| (Some(100), Some(999), Some(1)),
-            |confirmed| finish_arg = Some(confirmed),
+            |confirmed| {
+                finish_arg = Some(confirmed);
+                confirmed
+            },
         );
         assert!(!ok);
         assert_eq!(finish_arg, Some(false));
@@ -2071,7 +2090,10 @@ mod tests {
             || {},
             || {},
             |_| (Some(500), Some(500), Some(20)),
-            |confirmed| finish_arg = Some(confirmed),
+            |confirmed| {
+                finish_arg = Some(confirmed);
+                confirmed
+            },
         );
         assert!(!ok);
         assert_eq!(finish_arg, Some(false));
@@ -2092,10 +2114,102 @@ mod tests {
             || {},
             || {},
             |_| (Some(500), Some(500), Some(20)),
-            |confirmed| finish_arg = Some(confirmed),
+            |confirmed| {
+                finish_arg = Some(confirmed);
+                confirmed
+            },
         );
         assert!(!ok);
         assert_eq!(finish_arg, Some(false));
+
+        // Case 6: initial confirmation succeeded, then mid-drain focus loss
+        // caused `finish_hold` to drop keys and return false -> overall false.
+        let ok = complete_handback_with(
+            saved,
+            target,
+            true,
+            |_, _, _| {},
+            |_| {},
+            |_, _| {},
+            || {},
+            || {},
+            |_| (Some(500), Some(500), Some(10)),
+            |confirmed| {
+                assert!(confirmed);
+                false
+            },
+        );
+        assert!(!ok);
+    }
+
+    #[test]
+    fn user_touch_arriving_during_observer_token_check_stops_next_key() {
+        struct RaceDesk {
+            token: ObserverToken,
+            seq: u64,
+            posts: usize,
+        }
+        impl Desk for RaceDesk {
+            fn now(&mut self) -> Duration {
+                Duration::ZERO
+            }
+            fn stop_pressed(&mut self) -> bool {
+                false
+            }
+            fn revoked(&mut self) -> bool {
+                false
+            }
+            fn mode_changed(&mut self) -> bool {
+                false
+            }
+            fn grace_over(&mut self) -> bool {
+                false
+            }
+            fn holding(&mut self) -> bool {
+                false
+            }
+            fn hold_active(&mut self) -> bool {
+                true
+            }
+            fn observer_token(&mut self) -> Option<ObserverToken> {
+                // Simulate a physical user keystroke recorded by the observer
+                // while the live tap-health IPC inside `observer_token()` runs.
+                self.seq += 1;
+                Some(self.token)
+            }
+            fn user_input_seq(&mut self) -> u64 {
+                self.seq
+            }
+            fn untapped_hid_counter(&mut self) -> u64 {
+                0
+            }
+            fn focused(&mut self) -> bool {
+                true
+            }
+            fn secure_input(&mut self) -> bool {
+                false
+            }
+            fn post(&mut self, _: &KeyChord, _: bool) {
+                self.posts += 1;
+            }
+            fn sleep(&mut self, _: Duration) {}
+        }
+        let token = ObserverToken::for_test(1);
+        let watch = Watch {
+            yolo: false,
+            hold_id: None,
+            started_token: token,
+            started_seq: 0,
+            started_untapped: 0,
+        };
+        let mut desk = RaceDesk {
+            token,
+            seq: 0,
+            posts: 0,
+        };
+        let keys = keys(1);
+        assert_eq!(send_keys(&mut desk, &keys, watch), Typed::Stopped(0));
+        assert_eq!(desk.posts, 0);
     }
 
     #[test]
