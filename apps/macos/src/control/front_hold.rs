@@ -260,24 +260,30 @@ pub async fn hold(
 /// Returns `Some(blocking_pid)` when a mode-initiated front hold must abort:
 /// `app` became protected, the live WindowServer front process is no longer
 /// what `start` expected (`app` for `Take`, `own` for `InFront`), or the
-/// current front app (live or last activation) is a Protected App.
+/// current front app (live or last activation) is a Protected App. Re-reads
+/// `server_front()` AFTER all protection lookups so a Protected App gaining
+/// focus during those lookups cannot be displaced by `take_front`.
 fn mode_front_blocked(start: Start, app: i32, own: i32) -> Option<i32> {
+    let expected = match start {
+        Start::Take => app,
+        Start::InFront => own,
+        Start::NotNeeded => return Some(app),
+    };
     if crate::autonomy::protected_pid(app) {
         return Some(app);
     }
     let current = crate::mac::input::server_front();
-    let expected_changed = match start {
-        Start::Take => current != app,
-        Start::InFront => current != own,
-        Start::NotNeeded => true,
-    };
-    if expected_changed || (current > 0 && crate::autonomy::protected_pid(current)) {
+    if current != expected || (current > 0 && crate::autonomy::protected_pid(current)) {
         return Some(current);
     }
     if let Some(front) = crate::mac::input::front()
         && crate::autonomy::protected_pid(front)
     {
         return Some(front);
+    }
+    let final_front = crate::mac::input::server_front();
+    if final_front != expected {
+        return Some(final_front);
     }
     None
 }

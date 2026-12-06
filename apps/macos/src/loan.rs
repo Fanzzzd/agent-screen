@@ -859,20 +859,30 @@ fn execute_click(
                                     mt.pid
                                 }
                             });
+                            let approved_click_pid = |pid: i32| {
+                                user_allowed
+                                    && (pid == click.target.pid
+                                        || (click.ax_pid > 0 && pid == click.ax_pid)
+                                        || menu_target.is_some_and(|mt| pid == mt.pid))
+                            };
+                            let unapproved_protected = |pid: i32| {
+                                pid > 0
+                                    && !approved_click_pid(pid)
+                                    && crate::autonomy::protected_pid(pid)
+                            };
                             if expected_pid > 0
                                 && live_pid != expected_pid
                                 && live_pid != click.target.pid
                             {
                                 Some("the hosted view under the click changed")
-                            } else if !user_allowed
-                                && (crate::autonomy::protected_pid(live_pid)
-                                    || (live_pid != click.target.pid
-                                        && crate::autonomy::protected_pid(click.target.pid))
-                                    || menu_target.is_some_and(|mt| {
-                                        mt.pid != live_pid
-                                            && mt.pid != click.target.pid
-                                            && crate::autonomy::protected_pid(mt.pid)
-                                    }))
+                            } else if unapproved_protected(live_pid)
+                                || (live_pid != click.target.pid
+                                    && unapproved_protected(click.target.pid))
+                                || menu_target.is_some_and(|mt| {
+                                    mt.pid != live_pid
+                                        && mt.pid != click.target.pid
+                                        && unapproved_protected(mt.pid)
+                                })
                             {
                                 Some("a protected app is under the click")
                             } else {
@@ -986,23 +996,33 @@ fn execute_drag(
                     Some("the drop window's geometry changed")
                 } else {
                     let under = |p| scene.under(p);
-                    let protected_under = |p| {
-                        !user_allowed
-                            && scene.raw_hit_pids(p).is_some_and(|(tp, hp)| {
-                                crate::autonomy::protected_pid(tp)
-                                    || (hp != tp && crate::autonomy::protected_pid(hp))
-                            })
+                    // Explicit user Allow only authorizes the exact PIDs in the
+                    // approved plan (`target`, `drop`, `from_pid`, `to_pid`): a
+                    // replacement Protected App appearing under the same host
+                    // geometry still refuses live.
+                    let approved_drag_pid = |pid: i32| {
+                        user_allowed
+                            && (pid == plan.target.pid
+                                || pid == plan.drop.pid
+                                || (plan.from_pid > 0 && pid == plan.from_pid)
+                                || (plan.to_pid > 0 && pid == plan.to_pid))
                     };
-                    if !user_allowed
-                        && (crate::autonomy::protected_pid(plan.target.pid)
-                            || (plan.drop.pid != plan.target.pid
-                                && crate::autonomy::protected_pid(plan.drop.pid))
-                            || (plan.from_pid > 0
-                                && plan.from_pid != plan.target.pid
-                                && crate::autonomy::protected_pid(plan.from_pid))
-                            || (plan.to_pid > 0
-                                && plan.to_pid != plan.drop.pid
-                                && crate::autonomy::protected_pid(plan.to_pid)))
+                    let unapproved_protected = |pid: i32| {
+                        pid > 0 && !approved_drag_pid(pid) && crate::autonomy::protected_pid(pid)
+                    };
+                    let protected_under = |p| {
+                        scene.raw_hit_pids(p).is_some_and(|(tp, hp)| {
+                            unapproved_protected(tp) || (hp != tp && unapproved_protected(hp))
+                        })
+                    };
+                    if unapproved_protected(plan.target.pid)
+                        || (plan.drop.pid != plan.target.pid && unapproved_protected(plan.drop.pid))
+                        || (plan.from_pid > 0
+                            && plan.from_pid != plan.target.pid
+                            && unapproved_protected(plan.from_pid))
+                        || (plan.to_pid > 0
+                            && plan.to_pid != plan.drop.pid
+                            && unapproved_protected(plan.to_pid))
                     {
                         Some("a drag target app is protected and requires per-request approval")
                     } else if protected_under(at)
@@ -1019,6 +1039,40 @@ fn execute_drag(
                                 })
                                 .flatten()
                         })
+                    }
+                }
+            })
+        },
+        |abort_at| {
+            // Safe abort pullback point (typically `plan.from`): check ONLY
+            // `abort_at` itself (without re-checking the newly protected or
+            // covered destination `plan.to`), so abort can pull back to `from`
+            // and avoid dropping onto the protected destination.
+            let scene = sight.look(plan.target, plan.drop, area);
+            containment_ok(display, area, ok, || {
+                if !area.contains(abort_at) {
+                    Some("abort pullback point left display")
+                } else if scene.frame(plan.target.window_id) != Some(frame) {
+                    Some("the source window geometry changed")
+                } else if scene.under(abort_at) != Some(plan.target) {
+                    Some("the source point is no longer uncovered")
+                } else {
+                    let approved_source_pid = |pid: i32| {
+                        user_allowed
+                            && (pid == plan.target.pid
+                                || (plan.from_pid > 0 && pid == plan.from_pid))
+                    };
+                    let protected_here = scene.raw_hit_pids(abort_at).is_some_and(|(tp, hp)| {
+                        (tp > 0 && !approved_source_pid(tp) && crate::autonomy::protected_pid(tp))
+                            || (hp > 0
+                                && hp != tp
+                                && !approved_source_pid(hp)
+                                && crate::autonomy::protected_pid(hp))
+                    });
+                    if protected_here {
+                        Some("a protected app lies under the abort pullback point")
+                    } else {
+                        None
                     }
                 }
             })

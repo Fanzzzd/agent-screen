@@ -929,6 +929,7 @@ fn drag_board() -> isize {
 /// stopped, or a window that left the display, ends it. It gets exactly
 /// `from` at the press and exactly `to` at the release. The button goes up
 /// before this returns, however it ends.
+#[allow(clippy::too_many_arguments)]
 pub fn drag(
     target: WindowTarget,
     drop: WindowTarget,
@@ -937,6 +938,7 @@ pub fn drag(
     to: (f64, f64),
     flags: CGEventFlags,
     go: impl Fn((f64, f64)) -> bool,
+    safe_abort_point: impl Fn((f64, f64)) -> bool,
 ) -> Outcome {
     let Ok(_session) = SESSION_INPUT.try_lock() else {
         return Outcome::Refused("another operation holds the session's keyboard or pointer");
@@ -1061,22 +1063,28 @@ pub fn drag(
         stopped = Some("the approval ended before release");
     }
     // If containment/protection aborted the drag (not user touch), cancel the
-    // active drag session with Escape and pull the pointer back to `from` when
-    // safe before releasing the button so `Release` never completes a drop
-    // onto a newly covered or protected destination.
+    // active drag session with Escape ONLY while `target.pid` is still the live
+    // front app (never posting global Escape to another app), and pull the
+    // pointer back to a safe abort point (`from`, checked without re-checking
+    // the newly covered/protected destination `to`) before releasing the button
+    // so `Release` never completes a drop onto a newly protected destination.
     if stopped.is_some() && !touched() {
-        for down in [true, false] {
-            if let Some(esc) = CGEvent::new_keyboard_event(poster.source.as_deref(), 53, down) {
-                CGEvent::set_integer_value_field(
-                    Some(&esc),
-                    CGEventField::EventSourceUserData,
-                    TAG,
-                );
-                super::ime::note_posted();
-                CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&esc));
+        if super::app::frontmost_pid() == Some(target.pid)
+            && super::input::server_front() == target.pid
+        {
+            for down in [true, false] {
+                if let Some(esc) = CGEvent::new_keyboard_event(poster.source.as_deref(), 53, down) {
+                    CGEvent::set_integer_value_field(
+                        Some(&esc),
+                        CGEventField::EventSourceUserData,
+                        TAG,
+                    );
+                    super::ime::note_posted();
+                    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&esc));
+                }
             }
         }
-        if release.at != from && allowed(from) {
+        if release.at != from && !touched() && safe_abort_point(from) {
             let _ = poster.post(CGEventType::LeftMouseDragged, from);
             release.at = from;
         }
