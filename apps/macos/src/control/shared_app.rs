@@ -529,9 +529,12 @@ impl FocusGuard {
             &mut known_stolen,
             &mut known_ambiguous,
             || {
+                // Capture `read_started` BEFORE querying `acted_since_prev` so
+                // the `[prev_read_started, ...]` and `[read_started, ...]`
+                // intervals overlap with zero gap before the AX focus read.
+                let read_started = Instant::now();
                 let acted_before = user_key_or_click_since(captured_at);
                 let acted_since_prev = prev_read_started.get().is_some_and(user_key_or_click_since);
-                let read_started = Instant::now();
                 prev_read_started.set(Some(read_started));
                 let window = ax::focused_window_or_sheet_id(pid);
                 let acted_during_read = user_key_or_click_since(read_started);
@@ -890,7 +893,10 @@ fn check_and_restore_with_history(
                     {
                         known_ambiguous_new.push(w);
                     }
-                    if matches!(looked_up, FocusStatus::Unknown) {
+                    if matches!(looked_up, FocusStatus::Unknown)
+                        || (sample.acted_since_prev
+                            && !matches!(looked_up, FocusStatus::UserSwitched(_)))
+                    {
                         ambiguous_switch = true;
                     }
                     let after = sample_focus();
@@ -3584,6 +3590,63 @@ mod tests {
             |_| true,
         );
         assert_eq!(out_w, Err(FocusOutcome::Unknown { user_window: 10 }));
+        assert!(raised.is_empty());
+
+        // 11. Calm initial theft (99), then user input lands while waiting on
+        // `make_main_if` before `allowed()` reads a newly discovered agent
+        // dialog (88) twice (`sample.acted_since_prev = true`,
+        // `after.acted_since_prev = false`): must keep ambiguity and refuse
+        // raising stale A (10).
+        let wait_new_dialog = [
+            FocusedSample {
+                window: Some(99),
+                acted_before: false,
+                acted_during_read: false,
+                acted_since_prev: false,
+            },
+            FocusedSample {
+                window: Some(88),
+                acted_before: true,
+                acted_during_read: false,
+                acted_since_prev: true,
+            },
+            FocusedSample {
+                window: Some(88),
+                acted_before: true,
+                acted_during_read: false,
+                acted_since_prev: false,
+            },
+        ];
+        let idx = Cell::new(0usize);
+        let mut raised = Vec::new();
+        let out_nd = check_and_restore_with(
+            10,
+            99,
+            None,
+            &[10, 20],
+            false,
+            || {
+                let i = idx.get().min(wait_new_dialog.len() - 1);
+                idx.set(i + 1);
+                wait_new_dialog[i]
+            },
+            |w| {
+                if w == 88 {
+                    WindowPlacement::UserDisplay {
+                        standard: Some(false),
+                    }
+                } else {
+                    WindowPlacement::AgentDisplay
+                }
+            },
+            |w, allowed| {
+                if allowed() {
+                    raised.push(w);
+                }
+            },
+            |_| true,
+        );
+        assert_eq!(out_nd, Err(FocusOutcome::Unknown { user_window: 10 }));
         assert!(raised.is_empty());
     }
 }
