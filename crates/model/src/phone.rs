@@ -1396,28 +1396,113 @@ pub fn adb_ascii_chunks(text: &str, max_chars: usize) -> Option<Vec<String>> {
     Some(chunks)
 }
 
-/// Whether a `Simulator.app` window titled `title` shows the simulator named
-/// `device_name` (as `simctl` names it, with or without " (Simulator)").
-///
-/// Recent Xcode titles the window with the device name alone ("iPhone 16");
-/// older releases append the OS ("iPhone 16 – iOS 18.2"). A longer name that
-/// merely starts with it ("iPhone 16 Pro") is another device.
-pub fn simulator_title_matches(title: &str, device_name: &str) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimulatorTitleMatch {
+    /// Window title includes a dash-separated OS suffix matching `os_version`.
+    ExactOs,
+    /// Bare device name (no OS suffix), or any dash suffix when `os_version`
+    /// is unspecified.
+    BareOrUnspecified,
+}
+
+fn classify_simulator_title(
+    title: &str,
+    device_name: &str,
+    os_version: Option<&str>,
+) -> Option<SimulatorTitleMatch> {
     let name = device_name
         .strip_suffix(" (Simulator)")
         .unwrap_or(device_name)
         .trim();
     if name.is_empty() {
-        return false;
+        return None;
     }
     let title = title.trim();
-    match title.strip_prefix(name) {
-        Some("") => true,
-        Some(rest) => {
-            let rest = rest.trim_start();
-            rest.starts_with('–') || rest.starts_with('—') || rest.starts_with('-')
+    let rest = title.strip_prefix(name)?;
+    if rest.is_empty() {
+        return Some(SimulatorTitleMatch::BareOrUnspecified);
+    }
+    let trimmed = rest.trim_start();
+    let after_dash = trimmed
+        .strip_prefix('–')
+        .or_else(|| trimmed.strip_prefix('—'))
+        .or_else(|| trimmed.strip_prefix('-'))?;
+    let suffix = after_dash.trim();
+    match os_version.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(expected) => suffix
+            .eq_ignore_ascii_case(expected)
+            .then_some(SimulatorTitleMatch::ExactOs),
+        None => Some(SimulatorTitleMatch::BareOrUnspecified),
+    }
+}
+
+/// Outcome of resolving a `Simulator.app` window for a booted simulator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimulatorWindowLookup<'a, T> {
+    Unique(&'a T),
+    NotFound,
+    Ambiguous(usize),
+}
+
+/// Whether a `Simulator.app` window titled `title` shows the simulator named
+/// `device_name` (as `simctl` names it, with or without " (Simulator)") and,
+/// when `os_version` is given and the title includes a dash-separated OS
+/// suffix, that suffix matches `os_version` (case-insensitive, trimmed).
+///
+/// Recent Xcode titles the window with the device name alone ("iPhone 16");
+/// older releases or same-name pairs append the OS ("iPhone 16 – iOS 18.2").
+/// A longer name that merely starts with it ("iPhone 16 Pro") is another
+/// device.
+pub fn simulator_title_matches_os(
+    title: &str,
+    device_name: &str,
+    os_version: Option<&str>,
+) -> bool {
+    classify_simulator_title(title, device_name, os_version).is_some()
+}
+
+/// Whether a `Simulator.app` window titled `title` shows the simulator named
+/// `device_name` without constraining the OS suffix.
+pub fn simulator_title_matches(title: &str, device_name: &str) -> bool {
+    simulator_title_matches_os(title, device_name, None)
+}
+
+/// Pick the unique `Simulator.app` window matching `device_name` and optional
+/// `os_version`, preferring explicit OS-suffix matches over bare-name matches.
+/// Returns `Ambiguous(count)` when more than one window matches at the chosen
+/// specificity level so input and streaming never route to the wrong simulator.
+pub fn lookup_simulator_window<'a, T>(
+    windows: &'a [(&str, T)],
+    device_name: &str,
+    os_version: Option<&str>,
+) -> SimulatorWindowLookup<'a, T> {
+    let mut exact = Vec::new();
+    let mut bare = Vec::new();
+    for (title, item) in windows {
+        match classify_simulator_title(title, device_name, os_version) {
+            Some(SimulatorTitleMatch::ExactOs) => exact.push(item),
+            Some(SimulatorTitleMatch::BareOrUnspecified) => bare.push(item),
+            None => {}
         }
-        None => false,
+    }
+    let chosen = if !exact.is_empty() { exact } else { bare };
+    match chosen.as_slice() {
+        [only] => SimulatorWindowLookup::Unique(only),
+        [] => SimulatorWindowLookup::NotFound,
+        many => SimulatorWindowLookup::Ambiguous(many.len()),
+    }
+}
+
+/// Convenience wrapper around [`lookup_simulator_window`] returning `Some`
+/// only when a single unambiguous `Simulator.app` window matches.
+pub fn select_simulator_window<'a, T>(
+    windows: &'a [(&str, T)],
+    device_name: &str,
+    os_version: Option<&str>,
+) -> Option<&'a T> {
+    match lookup_simulator_window(windows, device_name, os_version) {
+        SimulatorWindowLookup::Unique(item) => Some(item),
+        SimulatorWindowLookup::NotFound | SimulatorWindowLookup::Ambiguous(_) => None,
     }
 }
 
@@ -2329,6 +2414,105 @@ mod tests {
         ));
         assert!(!simulator_title_matches("Simulator", "iPhone 16"));
         assert!(!simulator_title_matches("iPhone 16", " (Simulator)"));
+    }
+
+    #[test]
+    fn simulator_title_matches_os_enforces_runtime_version_when_present() {
+        assert!(simulator_title_matches_os(
+            "iPhone 16",
+            "iPhone 16 (Simulator)",
+            Some("iOS 18.2")
+        ));
+        assert!(simulator_title_matches_os(
+            "iPhone 16 – iOS 18.2",
+            "iPhone 16",
+            Some("iOS 18.2")
+        ));
+        assert!(simulator_title_matches_os(
+            "iPhone 16 — ios 18.2",
+            "iPhone 16",
+            Some("iOS 18.2")
+        ));
+        assert!(simulator_title_matches_os(
+            "iPhone 16 - iOS 18.2",
+            "iPhone 16",
+            Some("iOS 18.2")
+        ));
+        assert!(!simulator_title_matches_os(
+            "iPhone 16 – iOS 17.5",
+            "iPhone 16",
+            Some("iOS 18.2")
+        ));
+        assert!(!simulator_title_matches_os(
+            "iPhone 16 – ",
+            "iPhone 16",
+            Some("iOS 18.2")
+        ));
+        assert!(!simulator_title_matches_os(
+            "iPhone 16 Pro – iOS 18.2",
+            "iPhone 16",
+            Some("iOS 18.2")
+        ));
+    }
+
+    #[test]
+    fn select_simulator_window_prefers_exact_os_and_refuses_ambiguous_matches() {
+        let different_os = [
+            ("iPhone 16 – iOS 17.5", 101u32),
+            ("iPhone 16 – iOS 18.2", 102u32),
+        ];
+        assert_eq!(
+            select_simulator_window(&different_os, "iPhone 16", Some("iOS 18.2")),
+            Some(&102)
+        );
+        assert_eq!(
+            select_simulator_window(&different_os, "iPhone 16", Some("iOS 17.5")),
+            Some(&101)
+        );
+        assert_eq!(
+            select_simulator_window(&different_os, "iPhone 16", Some("iOS 16.4")),
+            None
+        );
+        // Without os_version, two matching suffixed windows are ambiguous.
+        assert_eq!(
+            lookup_simulator_window(&different_os, "iPhone 16", None),
+            SimulatorWindowLookup::Ambiguous(2)
+        );
+
+        // Two bare windows with the same device name are refused as ambiguous.
+        let duplicate_bare = [("iPhone 16", 201u32), ("iPhone 16", 202u32)];
+        assert_eq!(
+            lookup_simulator_window(&duplicate_bare, "iPhone 16", Some("iOS 18.2")),
+            SimulatorWindowLookup::Ambiguous(2)
+        );
+        assert_eq!(
+            select_simulator_window(&duplicate_bare, "iPhone 16", Some("iOS 18.2")),
+            None
+        );
+
+        // Duplicate exact-OS windows are also refused as ambiguous.
+        let duplicate_exact = [
+            ("iPhone 16 – iOS 18.2", 301u32),
+            ("iPhone 16 – iOS 18.2", 302u32),
+        ];
+        assert_eq!(
+            lookup_simulator_window(&duplicate_exact, "iPhone 16", Some("iOS 18.2")),
+            SimulatorWindowLookup::Ambiguous(2)
+        );
+
+        // Explicit OS match beats an unsuffixed bare window.
+        let mixed = [("iPhone 16", 401u32), ("iPhone 16 – iOS 18.2", 402u32)];
+        assert_eq!(
+            select_simulator_window(&mixed, "iPhone 16", Some("iOS 18.2")),
+            Some(&402)
+        );
+
+        // Prefix collision does not create false ambiguity.
+        let with_pro = [("iPhone 16 Pro", 501u32), ("iPhone 16", 502u32)];
+        assert_eq!(
+            select_simulator_window(&with_pro, "iPhone 16", Some("iOS 18.2")),
+            Some(&502)
+        );
     }
 
     #[test]

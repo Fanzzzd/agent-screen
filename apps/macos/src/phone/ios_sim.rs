@@ -9,7 +9,8 @@ use super::{ActionKind, ActionOutput, ActionRequest, PhoneShot, frame, window_in
 use crate::mac::windows;
 use crate::model::Rect;
 use agent_screen_model::phone::{
-    PhoneInfo, PhoneKey, PhonePlatform, ios_sim_id, scroll_to_swipe, simulator_title_matches,
+    PhoneInfo, PhoneKey, PhonePlatform, SimulatorWindowLookup, ios_sim_id, lookup_simulator_window,
+    scroll_to_swipe,
 };
 use agent_screen_model::phone_tree::PhoneTree;
 use objc2_core_graphics::CGEventFlags;
@@ -115,15 +116,38 @@ fn parse_runtime_version(runtime_id: &str) -> Option<String> {
     Some(format!("iOS {}", ver.replace('-', ".")))
 }
 
-/// The `Simulator.app` window showing `device_name`, or `None`: input never
-/// goes to another simulator's window when the names don't match.
-fn find_simulator_window(device_name: &str) -> Option<windows::Window> {
-    windows::all().into_iter().find(|w| {
-        w.app == "Simulator"
-            && w.layer == 0
-            && w.bounds.width >= 150.0
-            && simulator_title_matches(&w.title, device_name)
-    })
+enum SimulatorWindowError {
+    NotFound,
+    Ambiguous(usize),
+}
+
+/// The unique `Simulator.app` window showing `device_name` (and matching
+/// `os_version` when the title carries a runtime suffix). Refuses ambiguous
+/// multi-window matches so input and streaming never route to the wrong
+/// simulator.
+fn find_simulator_window(
+    device_name: &str,
+    os_version: Option<&str>,
+) -> Result<windows::Window, SimulatorWindowError> {
+    let candidates: Vec<windows::Window> = windows::all()
+        .into_iter()
+        .filter(|w| w.app == "Simulator" && w.layer == 0 && w.bounds.width >= 150.0)
+        .collect();
+    let entries: Vec<(&str, usize)> = candidates
+        .iter()
+        .enumerate()
+        .map(|(idx, w)| (w.title.as_str(), idx))
+        .collect();
+    match lookup_simulator_window(&entries, device_name, os_version) {
+        SimulatorWindowLookup::Unique(&idx) => Ok(candidates.into_iter().nth(idx).unwrap()),
+        SimulatorWindowLookup::NotFound => Err(SimulatorWindowError::NotFound),
+        SimulatorWindowLookup::Ambiguous(count) => {
+            log::warn!(
+                "ios_sim: refusing ambiguous Simulator.app window lookup for {device_name:?} ({os_version:?}): {count} windows matched"
+            );
+            Err(SimulatorWindowError::Ambiguous(count))
+        }
+    }
 }
 
 fn sim_content_rect(win: &windows::Window) -> Rect {
@@ -138,16 +162,19 @@ fn sim_content_rect(win: &windows::Window) -> Rect {
 
 /// Return the live `Simulator.app` window target, full bounds, and content rect
 /// (excluding the macOS titlebar) for zero-latency Viewer input forwarding.
-pub fn window_and_content(device_name: &str) -> Option<(crate::model::WindowTarget, Rect, Rect)> {
-    let win = find_simulator_window(device_name)?;
+pub fn window_and_content(
+    device_name: &str,
+    os_version: Option<&str>,
+) -> Option<(crate::model::WindowTarget, Rect, Rect)> {
+    let win = find_simulator_window(device_name, os_version).ok()?;
     let content = sim_content_rect(&win);
     Some((win.target, win.bounds, content))
 }
 
 /// Return `(window_id, (width_pt, height_pt))` of the matching `Simulator.app`
 /// window so `PhoneStreams` can attach a native 60 FPS `SCStream` to it.
-pub fn stream_window(device_name: &str) -> Option<(u32, (u32, u32))> {
-    let win = find_simulator_window(device_name)?;
+pub fn stream_window(device_name: &str, os_version: Option<&str>) -> Option<(u32, (u32, u32))> {
+    let win = find_simulator_window(device_name, os_version).ok()?;
     Some((
         win.target.window_id,
         (
@@ -233,9 +260,17 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
             apps = Some(found);
         }
         _ => {
-            let win = find_simulator_window(&info.name).ok_or_else(|| {
-                "Simulator.app window not found; open Simulator.app to send touch/key events to the booted simulator.".to_string()
-            })?;
+            let win = find_simulator_window(&info.name, info.os_version.as_deref()).map_err(
+                |err| match err {
+                    SimulatorWindowError::NotFound => {
+                        "Simulator.app window not found; open Simulator.app to send touch/key events to the booted simulator.".to_string()
+                    }
+                    SimulatorWindowError::Ambiguous(count) => format!(
+                        "Refused to route input: {count} Simulator.app windows match {:?}; close or rename duplicate simulator windows so the target is unique.",
+                        info.name
+                    ),
+                },
+            )?;
             let content = sim_content_rect(&win);
             let screen = info.screen_size;
             match req.kind {

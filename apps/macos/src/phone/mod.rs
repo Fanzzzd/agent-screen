@@ -419,7 +419,9 @@ fn cached_window(
     }
     let fresh = match info.platform {
         PhonePlatform::IphoneMirroring => ios_mirroring::window_and_content(),
-        PhonePlatform::IosSimulator => ios_sim::window_and_content(&info.name),
+        PhonePlatform::IosSimulator => {
+            ios_sim::window_and_content(&info.name, info.os_version.as_deref())
+        }
         _ => None,
     }?;
     cache

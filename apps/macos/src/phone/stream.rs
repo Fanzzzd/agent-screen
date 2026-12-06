@@ -236,7 +236,7 @@ fn lookup_stream_window(info: &PhoneInfo) -> Option<(u32, (f64, f64, f64, f64))>
     match info.platform {
         PhonePlatform::IphoneMirroring => ios_mirroring::stream_window(),
         PhonePlatform::IosSimulator => {
-            let (wid, sz) = ios_sim::stream_window(&info.name)?;
+            let (wid, sz) = ios_sim::stream_window(&info.name, info.os_version.as_deref())?;
             let inset = 28.0_f64.min(sz.1 as f64 * 0.10);
             Some((
                 wid,
