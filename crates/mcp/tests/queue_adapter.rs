@@ -963,6 +963,7 @@ fn direct_user_display_plan_tracks_ended_only_direct() {
             area,
             display_name: "Built-in Retina Display".into(),
             target_pid: None,
+            to_pid: None,
             action,
             needs_allow: false,
         });
@@ -1005,6 +1006,7 @@ fn a_direct_plan_that_needs_allow_runs_only_on_the_users_allow() {
         area,
         display_name: "Built-in Retina Display".into(),
         target_pid: Some(77),
+        to_pid: None,
         action: DirectAction::Click {
             at: (700.0, 400.0),
             click: agent_screen_model::real_click::Click::new(
@@ -1060,6 +1062,7 @@ fn rebind_owner_migrates_same_session_and_retires_element_tokens() {
             area,
             display_name: "Built-in Retina Display".into(),
             target_pid: Some(42),
+            to_pid: None,
             action: DirectAction::Element {
                 token,
                 window: model::WindowTarget {

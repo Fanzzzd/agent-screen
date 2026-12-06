@@ -938,7 +938,8 @@ pub fn drag(
     to: (f64, f64),
     flags: CGEventFlags,
     go: impl Fn((f64, f64)) -> bool,
-    safe_abort_point: impl Fn((f64, f64)) -> bool,
+    can_escape: impl Fn() -> bool,
+    find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
 ) -> Outcome {
     let Ok(_session) = SESSION_INPUT.try_lock() else {
         return Outcome::Refused("another operation holds the session's keyboard or pointer");
@@ -1063,30 +1064,52 @@ pub fn drag(
         stopped = Some("the approval ended before release");
     }
     // If containment/protection aborted the drag (not user touch), cancel the
-    // active drag session with Escape ONLY while `target.pid` is still the live
-    // front app (never posting global Escape to another app), and pull the
-    // pointer back to a safe abort point (`from`, checked without re-checking
-    // the newly covered/protected destination `to`) before releasing the button
-    // so `Release` never completes a drop onto a newly protected destination.
+    // active drag session with Escape directed ONLY to `target.pid` via
+    // `CGEvent::post_to_pid` (never global HID, so a foreground switch before
+    // or between key-down and key-up can never hit another app) and ONLY while
+    // `can_escape()` confirms the source did not become an unapproved Protected
+    // App. Then move the pointer to an unprotected release point (ignoring
+    // loan cancellation) or disarm `release` if every point on the display is
+    // covered by an unapproved Protected App, so `LeftMouseUp` never completes
+    // a drop onto a newly protected destination.
     if stopped.is_some() && !touched() {
-        if super::app::frontmost_pid() == Some(target.pid)
+        if can_escape()
+            && super::app::frontmost_pid() == Some(target.pid)
             && super::input::server_front() == target.pid
         {
-            for down in [true, false] {
-                if let Some(esc) = CGEvent::new_keyboard_event(poster.source.as_deref(), 53, down) {
+            let esc_down = CGEvent::new_keyboard_event(poster.source.as_deref(), 53, true);
+            let esc_up = CGEvent::new_keyboard_event(poster.source.as_deref(), 53, false);
+            if let (Some(esc_down), Some(esc_up)) = (esc_down, esc_up)
+                && can_escape()
+                && super::app::frontmost_pid() == Some(target.pid)
+                && super::input::server_front() == target.pid
+            {
+                for esc in [&esc_down, &esc_up] {
                     CGEvent::set_integer_value_field(
-                        Some(&esc),
+                        Some(esc),
                         CGEventField::EventSourceUserData,
                         TAG,
                     );
                     super::ime::note_posted();
-                    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&esc));
+                    CGEvent::post_to_pid(target.pid, Some(esc));
                 }
             }
         }
-        if release.at != from && !touched() && safe_abort_point(from) {
-            let _ = poster.post(CGEventType::LeftMouseDragged, from);
-            release.at = from;
+        if !touched() {
+            match find_safe_release(release.at) {
+                Some(safe_at) => {
+                    if safe_at != release.at {
+                        let _ = poster.post(CGEventType::LeftMouseDragged, safe_at);
+                        release.at = safe_at;
+                    }
+                }
+                None => {
+                    release.pressed = false;
+                    log::warn!(
+                        "input queue: drag abort found no unprotected release point on display; suppressing mouse-up over protected destination"
+                    );
+                }
+            }
         }
     }
     std::mem::drop(release);

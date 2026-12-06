@@ -152,6 +152,10 @@ pub struct Direct {
     pub area: Rect,
     pub display_name: String,
     pub target_pid: Option<i32>,
+    /// For `DirectAction::Drag`, the destination app PID observed when the
+    /// drag was submitted so explicit `Allow` covers only that PID, never a
+    /// replacement Protected App appearing at `to`.
+    pub to_pid: Option<i32>,
     pub action: DirectAction,
     /// Its target is a Protected App (for a drag, at either end) or a
     /// macOS prompt is on screen: only the user's Allow on its card runs

@@ -612,6 +612,8 @@ impl Queue {
         let mut allowed = None;
         if !self.takeovers.contains(&owner.display)
             && let Some(grant) = self.grant.as_mut()
+            && grant.scoped_display.is_none_or(|d| d == owner.display)
+            && (grant.scoped_display.is_none() || !ask_only)
             && (grant.opened == Opened::User || !ask_only)
             && !each
         {
@@ -3394,6 +3396,14 @@ mod tests {
             .unwrap();
         let approval = q.approval();
         assert!(q.allow_hands(1, approval, 4 + IDLE_MS));
+        // A brand-new plain request submitted on display 2 while display 1's
+        // scoped hands grant is open must NOT enter `participants` or get
+        // `allowedAt`.
+        let new_d2 = q
+            .enqueue(b.clone(), "drag-b".into(), "Drag B".into(), 4 + IDLE_MS)
+            .unwrap();
+        assert_eq!(q.request(new_d2).unwrap().times.allowed, None);
+        assert!(!q.grant_covers(q.request(new_d2).unwrap()));
         assert!(!q.grant_covers(q.request(old_bank).unwrap()));
         assert_eq!(
             q.start(4 + IDLE_MS),
@@ -3402,6 +3412,7 @@ mod tests {
         );
         assert!(q.finish(plain, 5 + IDLE_MS));
         assert_eq!(q.start(5 + IDLE_MS), None);
+        assert_eq!(q.request(new_d2).unwrap().times.allowed, None);
     }
 
     #[test]

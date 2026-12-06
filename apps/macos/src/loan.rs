@@ -80,17 +80,18 @@ fn observe_direct(
         (None, false, false)
     };
     let hit_protected = hit_pid.is_some_and(crate::autonomy::is_protected_pid_raw);
-    let (to_hit_protected, to_hit_self_ui, to_hit_unverified) = match to_point {
+    let (to_hit_pid, to_hit_protected, to_hit_self_ui, to_hit_unverified) = match to_point {
         Some(at) => match cg::user_display_hit_at(at) {
             Some(hit) if hit.owner_known => (
+                Some(hit.target.pid),
                 crate::autonomy::is_protected_pid_raw(hit.target.pid),
                 hit.is_self_ui,
                 false,
             ),
-            Some(_) => (front_protected, front_self_ui, true),
-            None => (false, false, true),
+            Some(_) => (None, front_protected, front_self_ui, true),
+            None => (None, false, false, true),
         },
-        None => (false, false, false),
+        None => (None, false, false, false),
     };
     // Require a confirmed AX focused window ID whose geometry belongs to this
     // User Display under the canonical arrangement rule (never guess from
@@ -118,6 +119,7 @@ fn observe_direct(
         hit_protected,
         hit_self_ui,
         hit_unverified,
+        to_hit_pid,
         to_hit_protected,
         to_hit_self_ui,
         to_hit_unverified,
@@ -392,6 +394,7 @@ fn execute_direct(
                     from,
                     to,
                     expect_pid: direct.target_pid,
+                    expect_to_pid: direct.to_pid,
                 },
                 &live,
                 lift(user_allowed),
@@ -414,6 +417,7 @@ fn execute_direct(
                                     from,
                                     to,
                                     expect_pid: direct.target_pid,
+                                    expect_to_pid: direct.to_pid,
                                 },
                                 &live,
                                 lift(user_allowed),
@@ -421,16 +425,26 @@ fn execute_direct(
                             .err()
                         })
                     } else {
-                        pointer_step_ok(
-                            display,
-                            area,
-                            direct.area,
-                            pt,
-                            None,
-                            None,
-                            user_allowed,
-                            ok,
-                        )
+                        direct_containment_ok(display, area, user_allowed, ok, || {
+                            let live = observe_direct(display, area, Some(pt), None, None, false);
+                            let pid_allowed = live.hit_pid.is_some()
+                                && (live.hit_pid == direct.target_pid
+                                    || live.hit_pid == direct.to_pid);
+                            let step_lift = Lift {
+                                unrestricted: crate::autonomy::unrestricted(),
+                                user_allowed: user_allowed && pid_allowed,
+                            };
+                            verify_execution(
+                                direct.area,
+                                TargetExpectation::Pointer {
+                                    point: pt,
+                                    expect_pid: if pid_allowed { live.hit_pid } else { None },
+                                },
+                                &live,
+                                step_lift,
+                            )
+                            .err()
+                        })
                     }
                 },
             )
@@ -974,6 +988,18 @@ fn execute_drag(
     };
     let windows: Vec<WindowTarget> = on_display.iter().map(|w| w.target).collect();
     let sight = input::DragSight;
+    // Explicit user Allow only authorizes the exact PIDs in the approved plan
+    // (`target`, `drop`, `from_pid`, `to_pid`): a replacement Protected App
+    // appearing under the same host geometry still refuses live.
+    let approved_drag_pid = move |pid: i32| {
+        user_allowed
+            && (pid == plan.target.pid
+                || pid == plan.drop.pid
+                || (plan.from_pid > 0 && pid == plan.from_pid)
+                || (plan.to_pid > 0 && pid == plan.to_pid))
+    };
+    let unapproved_protected =
+        move |pid: i32| pid > 0 && !approved_drag_pid(pid) && crate::autonomy::protected_pid(pid);
     real_input::drag(
         plan.target,
         plan.drop,
@@ -996,20 +1022,6 @@ fn execute_drag(
                     Some("the drop window's geometry changed")
                 } else {
                     let under = |p| scene.under(p);
-                    // Explicit user Allow only authorizes the exact PIDs in the
-                    // approved plan (`target`, `drop`, `from_pid`, `to_pid`): a
-                    // replacement Protected App appearing under the same host
-                    // geometry still refuses live.
-                    let approved_drag_pid = |pid: i32| {
-                        user_allowed
-                            && (pid == plan.target.pid
-                                || pid == plan.drop.pid
-                                || (plan.from_pid > 0 && pid == plan.from_pid)
-                                || (plan.to_pid > 0 && pid == plan.to_pid))
-                    };
-                    let unapproved_protected = |pid: i32| {
-                        pid > 0 && !approved_drag_pid(pid) && crate::autonomy::protected_pid(pid)
-                    };
                     let protected_under = |p| {
                         scene.raw_hit_pids(p).is_some_and(|(tp, hp)| {
                             unapproved_protected(tp) || (hp != tp && unapproved_protected(hp))
@@ -1043,39 +1055,54 @@ fn execute_drag(
                 }
             })
         },
-        |abort_at| {
-            // Safe abort pullback point (typically `plan.from`): check ONLY
-            // `abort_at` itself (without re-checking the newly protected or
-            // covered destination `plan.to`), so abort can pull back to `from`
-            // and avoid dropping onto the protected destination.
+        || {
+            !unapproved_protected(plan.target.pid)
+                && (plan.from_pid <= 0 || !unapproved_protected(plan.from_pid))
+        },
+        |current_at| {
+            // Find an unprotected point on `area` to release the mouse button
+            // on abort (NOT gated on `ok()`, so loan cancellation never forces
+            // a release over a newly protected destination).
             let scene = sight.look(plan.target, plan.drop, area);
-            containment_ok(display, area, ok, || {
-                if !area.contains(abort_at) {
-                    Some("abort pullback point left display")
-                } else if scene.frame(plan.target.window_id) != Some(frame) {
-                    Some("the source window geometry changed")
-                } else if scene.under(abort_at) != Some(plan.target) {
-                    Some("the source point is no longer uncovered")
-                } else {
-                    let approved_source_pid = |pid: i32| {
-                        user_allowed
-                            && (pid == plan.target.pid
-                                || (plan.from_pid > 0 && pid == plan.from_pid))
-                    };
-                    let protected_here = scene.raw_hit_pids(abort_at).is_some_and(|(tp, hp)| {
-                        (tp > 0 && !approved_source_pid(tp) && crate::autonomy::protected_pid(tp))
-                            || (hp > 0
-                                && hp != tp
-                                && !approved_source_pid(hp)
-                                && crate::autonomy::protected_pid(hp))
-                    });
-                    if protected_here {
-                        Some("a protected app lies under the abort pullback point")
-                    } else {
-                        None
+            let protected_at = |p: (f64, f64)| {
+                scene.raw_hit_pids(p).is_some_and(|(tp, hp)| {
+                    unapproved_protected(tp) || (hp != tp && unapproved_protected(hp))
+                })
+            };
+            let safe_non_drop = |p: (f64, f64)| {
+                area.contains(p) && !protected_at(p) && scene.under(p) != Some(plan.drop)
+            };
+            if area.contains(plan.from)
+                && !protected_at(plan.from)
+                && scene.under(plan.from) == Some(plan.target)
+            {
+                return Some(plan.from);
+            }
+            if current_at != plan.to && safe_non_drop(current_at) {
+                return Some(current_at);
+            }
+            let mut fallback = None;
+            for row in 0..5 {
+                for col in 0..5 {
+                    let fx = (col as f64 + 0.5) / 5.0;
+                    let fy = (row as f64 + 0.5) / 5.0;
+                    let p = (area.x + area.width * fx, area.y + area.height * fy);
+                    if !safe_non_drop(p) {
+                        continue;
                     }
+                    if scene.raw_hit_pids(p).is_none() {
+                        return Some(p);
+                    }
+                    fallback.get_or_insert(p);
                 }
-            })
+            }
+            if fallback.is_some() {
+                return fallback;
+            }
+            if area.contains(plan.from) && !protected_at(plan.from) {
+                return Some(plan.from);
+            }
+            None
         },
     )
 }

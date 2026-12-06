@@ -180,6 +180,7 @@ pub enum TargetExpectation {
         from: (f64, f64),
         to: (f64, f64),
         expect_pid: Option<i32>,
+        expect_to_pid: Option<i32>,
     },
     Keyboard {
         expect_pid: Option<i32>,
@@ -205,6 +206,8 @@ pub struct LiveObservation {
     /// Whether the target point hit a surface whose receiving app could not be
     /// verified (e.g., Window Server's menu bar strip or an unowned surface).
     pub hit_unverified: bool,
+    /// For a drag, the PID currently under `to`.
+    pub to_hit_pid: Option<i32>,
     /// For a drag, whether `to` hits a Protected App.
     pub to_hit_protected: bool,
     /// For a drag, whether `to` hits an interactive window owned by Agent Screen.
@@ -265,7 +268,9 @@ pub fn verify_execution(
             if live.hit_self_ui {
                 return Err("cannot send direct input to Agent Screen's own window");
             }
-            if live.hit_protected && !targets {
+            let hit_ok = unrestricted
+                || (lift.user_allowed && expect_pid.is_some() && live.hit_pid == expect_pid);
+            if live.hit_protected && !hit_ok {
                 return Err("the window under the point belongs to a Protected App");
             }
             if live.hit_unverified && !unrestricted {
@@ -284,6 +289,7 @@ pub fn verify_execution(
             from,
             to,
             expect_pid,
+            expect_to_pid,
         } => {
             if !live.area.contains(from) || !live.area.contains(to) {
                 return Err("the drag is outside its authorized display");
@@ -291,7 +297,13 @@ pub fn verify_execution(
             if live.hit_self_ui || live.to_hit_self_ui {
                 return Err("cannot send direct input to Agent Screen's own window");
             }
-            if (live.hit_protected || live.to_hit_protected) && !targets {
+            let from_ok = unrestricted
+                || (lift.user_allowed && expect_pid.is_some() && live.hit_pid == expect_pid);
+            let to_ok = unrestricted
+                || (lift.user_allowed
+                    && expect_to_pid.is_some()
+                    && live.to_hit_pid == expect_to_pid);
+            if (live.hit_protected && !from_ok) || (live.to_hit_protected && !to_ok) {
                 return Err("the window under the drag belongs to a Protected App");
             }
             if (live.hit_unverified || live.to_hit_unverified) && !unrestricted {
@@ -303,6 +315,11 @@ pub fn verify_execution(
                 && live.hit_pid != Some(pid)
             {
                 return Err("the window under the drag changed while waiting");
+            }
+            if let Some(pid) = expect_to_pid
+                && live.to_hit_pid != Some(pid)
+            {
+                return Err("the window under the drag destination changed while waiting");
             }
             Ok(())
         }
@@ -421,6 +438,7 @@ mod tests {
             hit_protected: false,
             hit_self_ui: false,
             hit_unverified: false,
+            to_hit_pid: Some(42),
             to_hit_protected: false,
             to_hit_self_ui: false,
             to_hit_unverified: false,
@@ -522,6 +540,7 @@ mod tests {
                         from: (10.0, 10.0),
                         to: (200.0, 200.0),
                         expect_pid: Some(42),
+                        expect_to_pid: Some(42),
                     },
                     &drag_to_self,
                     Lift::setting(unrestricted),
@@ -573,6 +592,7 @@ mod tests {
                     from: (10.0, 10.0),
                     to: (200.0, 200.0),
                     expect_pid: Some(42),
+                    expect_to_pid: Some(42),
                 },
                 &drag_to_prot,
                 Lift::setting(false),
@@ -586,6 +606,7 @@ mod tests {
                     from: (10.0, 10.0),
                     to: (200.0, 200.0),
                     expect_pid: Some(42),
+                    expect_to_pid: Some(42),
                 },
                 &drag_to_prot,
                 Lift::setting(true),
@@ -724,6 +745,7 @@ mod tests {
             hit_protected: false,
             hit_self_ui: false,
             hit_unverified: false,
+            to_hit_pid: Some(42),
             to_hit_protected: false,
             to_hit_self_ui: false,
             to_hit_unverified: false,
@@ -768,6 +790,7 @@ mod tests {
             from: (10.0, 10.0),
             to: (200.0, 200.0),
             expect_pid: Some(42),
+            expect_to_pid: Some(42),
         };
         let drag_to_protected = LiveObservation {
             to_hit_protected: true,
@@ -775,6 +798,29 @@ mod tests {
         };
         assert!(verify_execution(area(), drag, &drag_to_protected, Lift::setting(false)).is_err());
         assert!(verify_execution(area(), drag, &drag_to_protected, allowed).is_ok());
+        // A replacement Protected App appearing at the drag destination MUST
+        // be refused even when the user clicked Allow for the original drag.
+        let drag_replacement_protected = LiveObservation {
+            to_hit_pid: Some(99),
+            to_hit_protected: true,
+            ..base
+        };
+        assert!(verify_execution(area(), drag, &drag_replacement_protected, allowed).is_err());
+        let drag_unknown_dest = TargetExpectation::Drag {
+            from: (10.0, 10.0),
+            to: (200.0, 200.0),
+            expect_pid: Some(42),
+            expect_to_pid: None,
+        };
+        assert!(
+            verify_execution(
+                area(),
+                drag_unknown_dest,
+                &drag_replacement_protected,
+                allowed
+            )
+            .is_err()
+        );
         // The Allow still checks the target, and lifts neither the lock,
         // Agent Screen's own windows, Secure Input, a password field nor
         // an unverified target.

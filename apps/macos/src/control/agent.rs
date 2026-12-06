@@ -4186,18 +4186,19 @@ async fn queued_direct_input(
         crate::input_queue::DirectAction::Drag { to, .. } => Some(*to),
         _ => None,
     };
-    let needs_allow = off(cx, move || {
+    let (to_pid, needs_allow) = off(cx, move || {
         let protected = |pid: Option<i32>| pid.is_some_and(crate::autonomy::is_protected_pid_raw);
         let to_pid = drag_to
             .and_then(cg::user_display_hit_at)
             .filter(|h| h.owner_known)
             .map(|h| h.target.pid);
         let (_, prompt, _) = crate::mac::activity::live_guards();
-        agent_screen_model::direct_input::needs_user_allow(
+        let needs_allow = agent_screen_model::direct_input::needs_user_allow(
             protected(target_pid) || protected(to_pid),
             prompt,
             crate::autonomy::unrestricted(),
-        )
+        );
+        (to_pid, needs_allow)
     })
     .await;
     let owner = match core.read_with(cx, |c, _| c.input_queue.owner(id, connection)) {
@@ -4211,6 +4212,7 @@ async fn queued_direct_input(
         area,
         display_name,
         target_pid,
+        to_pid,
         action,
         needs_allow,
     });
