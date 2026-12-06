@@ -93,9 +93,21 @@ fn suite(options: &Options) -> Result<bool> {
     if let Err(e) = field_app() {
         println!("note: Field.app didn't build, so scripts that need it will fail: {e:#}");
     }
+    if options.while_you_work && std::env::var_os("AGENTSCREEN_KEEP_CONNECT_POLICY").is_some() {
+        println!(
+            "note: ignoring AGENTSCREEN_KEEP_CONNECT_POLICY under --while-you-work so virtual displays do not mirror onto your screen"
+        );
+    }
     println!("Building {} script binary(ies) once...", order.len());
     let executables = prebuild_scripts(&order);
-    let rows = run_all(&order, options.limits, took, &executables, prebuilt_app)?;
+    let rows = run_all(
+        &order,
+        options.limits,
+        took,
+        &executables,
+        prebuilt_app,
+        options.while_you_work,
+    )?;
     println!("\n{}", plan::table(&rows));
     println!("Each script's output is in {}.", logs().display());
     Ok(plan::passed(&rows))
@@ -347,6 +359,7 @@ fn run_all(
     mut took: BTreeMap<String, u64>,
     executables: &BTreeMap<String, PathBuf>,
     prebuilt_app: bool,
+    while_you_work: bool,
 ) -> Result<Vec<Row>> {
     std::fs::create_dir_all(logs())?;
     let began = now()?;
@@ -396,7 +409,7 @@ fn run_all(
             );
         }
         println!("[{}/{}] {}", i + 1, order.len(), script.name);
-        let row = run(script, executables, prebuilt_app)?;
+        let row = run(script, executables, prebuilt_app, while_you_work)?;
         println!(
             "        {} in {}{}",
             row.outcome.name(),
@@ -457,6 +470,7 @@ fn run(
     script: &Script,
     executables: &BTreeMap<String, PathBuf>,
     prebuilt_app: bool,
+    while_you_work: bool,
 ) -> Result<Row> {
     let log = logs().join(format!("{}.log", script.name));
     let file = std::fs::File::create(&log)?;
@@ -476,9 +490,11 @@ fn run(
     } else {
         cmd.env_remove("AGENTSCREEN_E2E_PREBUILT");
     }
+    cmd.current_dir(root()).envs(script.env.iter().copied());
+    if while_you_work {
+        cmd.env_remove("AGENTSCREEN_KEEP_CONNECT_POLICY");
+    }
     let status = cmd
-        .current_dir(root())
-        .envs(script.env.iter().copied())
         .stdin(Stdio::null())
         .stdout(file.try_clone()?)
         .stderr(file)
