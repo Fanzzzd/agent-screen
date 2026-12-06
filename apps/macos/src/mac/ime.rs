@@ -88,6 +88,8 @@ pub enum Typed {
     Stopped(usize),
     /// The user pressed Stop on the Input Bar after this many keys.
     Halted(usize),
+    /// The display entered Takeover or ended after this many keys.
+    Cancelled(usize),
 }
 
 /// The Input Bar's Stop during a Keyboard Borrow: `type_keys` reads it
@@ -199,8 +201,52 @@ fn current_source() -> Source {
     on_main(|| Source(unsafe { TISCopyCurrentKeyboardInputSource() }))
 }
 
-fn select(source: &Source) {
-    on_main(|| unsafe { TISSelectInputSource(source.0) });
+enum SourceSwitch {
+    Cancelled,
+    Unchanged,
+    Switched { before: Source, wanted_id: String },
+}
+
+/// Snapshot the current input source, check `allowed()`, and switch to `wanted`
+/// in ONE main-queue turn so the user selecting `wanted` between snapshot and
+/// switch is treated as a no-op (`Unchanged`) and a non-zero
+/// `TISSelectInputSource` status is never recorded as a switch.
+fn switch_source_if(wanted: &Source, allowed: &(impl Fn() -> bool + Sync)) -> SourceSwitch {
+    on_main(|| {
+        if !allowed() {
+            return SourceSwitch::Cancelled;
+        }
+        let now = unsafe { TISCopyCurrentKeyboardInputSource() };
+        if now.is_null() {
+            return SourceSwitch::Unchanged;
+        }
+        let before = Source(now);
+        let wanted_id = source_id(wanted.0);
+        if source_id(before.0) == wanted_id {
+            return SourceSwitch::Unchanged;
+        }
+        if unsafe { TISSelectInputSource(wanted.0) } != 0 {
+            return SourceSwitch::Unchanged;
+        }
+        SourceSwitch::Switched { before, wanted_id }
+    })
+}
+
+/// Restore `before` on the main queue ONLY if our temporary `wanted_id` is
+/// still the active input source, so Takeover never leaves the agent's
+/// temporary IME active in the user's app AND never overwrites a source the
+/// user chose themselves.
+fn restore_source_if_still(before: &Source, wanted_id: &str) {
+    on_main(|| {
+        let now = unsafe { TISCopyCurrentKeyboardInputSource() };
+        if now.is_null() {
+            return;
+        }
+        let now = Source(now);
+        if source_id(now.0) == wanted_id {
+            unsafe { TISSelectInputSource(before.0) };
+        }
+    });
 }
 
 fn id_of(source: &Source) -> String {
@@ -275,17 +321,27 @@ pub fn type_keys(
     source: Option<&str>,
     wake: impl FnOnce(),
     mode: agent_screen_model::autonomy::Mode,
+    cancelled: impl Fn() -> bool + Sync,
 ) -> Result<Typed, String> {
+    if cancelled() {
+        return Ok(Typed::Cancelled(0));
+    }
     let _session = super::real_input::SESSION_INPUT.try_lock().map_err(|_| {
         "an operation is using the session's keyboard or pointer; try again after it ends"
             .to_string()
     })?;
+    if cancelled() {
+        return Ok(Typed::Cancelled(0));
+    }
     may_borrow(keys.len(), mode)?;
     // In Auto and YOLO an armed hold keeps the user's keys from the agent's
     // app; in Auto their first key stops the borrow, in YOLO it runs on
     // for `HELD_GRACE_MS` (ADR 0025). Not after a Stop, nor once the mode
     // the call was decided in has changed: the tap isn't armed then.
     if mode.acts() {
+        if cancelled() {
+            return Ok(Typed::Cancelled(0));
+        }
         if STOP.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(Typed::Halted(0));
         }
@@ -295,11 +351,14 @@ pub fn type_keys(
             );
         }
     }
+    if cancelled() {
+        return Ok(Typed::Cancelled(0));
+    }
     let held = mode.acts() && super::armed_hold::start(mode);
     let yolo = held && mode == agent_screen_model::autonomy::Mode::Yolo;
-    let release = |front: Option<i32>| {
+    let release = |front: Option<i32>, allow_confirm: bool| {
         if held {
-            let confirmed = front.is_none_or(|f| app::frontmost_pid() == Some(f));
+            let confirmed = allow_confirm && front.is_none_or(|f| app::frontmost_pid() == Some(f));
             super::armed_hold::finish(None, confirmed);
         }
     };
@@ -307,35 +366,92 @@ pub fn type_keys(
         Some(id) => match on_main(|| find_source(id)) {
             Some(found) => Some(found),
             None => {
-                release(None);
+                release(None, true);
                 return Err(format!("no enabled input source {id}"));
             }
         },
         None => None,
     };
+    if cancelled() {
+        release(None, false);
+        return Ok(Typed::Cancelled(0));
+    }
     let front = app::frontmost_pid();
-    let before = current_source();
 
     // The source first: switching in the agent's app would commit what its
     // input method still holds from the last call.
-    if let Some(wanted) = &wanted {
-        select(wanted);
-    }
+    let switched_to = if let Some(wanted) = &wanted {
+        match switch_source_if(wanted, &|| !cancelled()) {
+            SourceSwitch::Cancelled => {
+                release(None, false);
+                return Ok(Typed::Cancelled(0));
+            }
+            SourceSwitch::Unchanged => None,
+            SourceSwitch::Switched { before, wanted_id } => Some((before, wanted_id)),
+        }
+    } else {
+        None
+    };
+    let restore_source = || {
+        if let Some((before, wanted_id)) = switched_to.as_ref() {
+            restore_source_if_still(before, wanted_id);
+        }
+    };
     // The agent's app comes to the front, its window key, the pointer
     // where it is.
     let application = ax::application(target.pid);
+    if cancelled() {
+        restore_source();
+        release(None, false);
+        return Ok(Typed::Cancelled(0));
+    }
     HOLDING.store(target.pid, std::sync::atomic::Ordering::Relaxed);
     super::catch::note_ours(target.pid);
-    ax::set_attribute(&application, "AXFrontmost", CFBoolean::new(true));
-    ax::make_main(target);
+    if ax::set_attribute_if(&application, "AXFrontmost", CFBoolean::new(true), || {
+        !cancelled()
+    })
+    .is_none()
+        && cancelled()
+    {
+        HOLDING.store(0, std::sync::atomic::Ordering::Relaxed);
+        restore_source();
+        release(None, false);
+        return Ok(Typed::Cancelled(0));
+    }
+    let allow_cleanup = || !cancelled();
+    if !ax::make_main_if(target, || !cancelled()) && cancelled() {
+        give_back_if(
+            front,
+            target.pid,
+            switched_to.as_ref().map(|(b, id)| (b, id.as_str())),
+            &allow_cleanup,
+        );
+        release(front, false);
+        return Ok(Typed::Cancelled(0));
+    }
     // Keys go to whichever app has keyboard focus. Unless it is the agent's,
     // send none: they would land in the user's app.
     let asked = Instant::now();
     while ax::focused_app_pid() != Some(target.pid) {
+        if cancelled() {
+            give_back_if(
+                front,
+                target.pid,
+                switched_to.as_ref().map(|(b, id)| (b, id.as_str())),
+                &allow_cleanup,
+            );
+            release(front, false);
+            return Ok(Typed::Cancelled(0));
+        }
         if asked.elapsed() > Duration::from_secs(1) {
             let holder = ax::focused_app_pid();
-            give_back(front, target.pid, wanted.is_some().then_some(&before));
-            release(front);
+            give_back_if(
+                front,
+                target.pid,
+                switched_to.as_ref().map(|(b, id)| (b, id.as_str())),
+                &allow_cleanup,
+            );
+            release(front, !cancelled());
             return Err(format!(
                 "the app couldn't take keyboard focus: {} keeps it, so nothing was typed",
                 holder
@@ -345,18 +461,47 @@ pub fn type_keys(
         }
         thread::sleep(Duration::from_millis(20));
     }
+    if cancelled() {
+        give_back_if(
+            front,
+            target.pid,
+            switched_to.as_ref().map(|(b, id)| (b, id.as_str())),
+            &allow_cleanup,
+        );
+        release(front, false);
+        return Ok(Typed::Cancelled(0));
+    }
     // The window lost key status when the user's app came back after an
     // earlier call, and keys reach it again only after a click.
     wake();
     // A source just selected takes the app's keys only once the input
     // method has set up there: until then, a first letter goes in raw.
-    if let Some(wanted) = &wanted {
-        let id = id_of(wanted);
+    if let Some((before, id)) = switched_to.as_ref() {
         let asked = Instant::now();
-        while id_of(&current_source()) != id && asked.elapsed() < Duration::from_secs(1) {
+        while id_of(&current_source()) != *id && asked.elapsed() < Duration::from_secs(1) {
+            if cancelled() {
+                give_back_if(
+                    front,
+                    target.pid,
+                    Some((before, id.as_str())),
+                    &allow_cleanup,
+                );
+                release(front, false);
+                return Ok(Typed::Cancelled(0));
+            }
             thread::sleep(Duration::from_millis(20));
         }
         thread::sleep(Duration::from_millis(250));
+    }
+    if cancelled() {
+        give_back_if(
+            front,
+            target.pid,
+            switched_to.as_ref().map(|(b, id)| (b, id.as_str())),
+            &allow_cleanup,
+        );
+        release(front, false);
+        return Ok(Typed::Cancelled(0));
     }
     thread::sleep(Duration::from_millis(100));
     let started = Instant::now();
@@ -364,7 +509,12 @@ pub fn type_keys(
     let mut sent = 0;
     let mut stopped = false;
     let mut halted = false;
+    let mut cancelled_out = false;
     for chord in keys {
+        if cancelled() {
+            cancelled_out = true;
+            break;
+        }
         if STOP.load(std::sync::atomic::Ordering::SeqCst) {
             halted = true;
             break;
@@ -385,6 +535,10 @@ pub fn type_keys(
             stopped = true;
             break;
         }
+        if cancelled() {
+            cancelled_out = true;
+            break;
+        }
         for down in [true, false] {
             let Some(event): Option<CFRetained<CGEvent>> =
                 CGEvent::new_keyboard_event(source_state.as_deref(), chord.code, down)
@@ -399,22 +553,39 @@ pub fn type_keys(
                 super::real_input::TAG,
             );
             note_posted();
+            if down && cancelled() {
+                cancelled_out = true;
+                break;
+            }
             CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&event));
             thread::sleep(Duration::from_millis(10));
+        }
+        if cancelled_out {
+            break;
         }
         sent += 1;
         thread::sleep(PER_KEY - Duration::from_millis(20));
     }
-    thread::sleep(Duration::from_millis(100));
+    if !cancelled_out && !cancelled() {
+        thread::sleep(Duration::from_millis(100));
+    }
 
-    give_back(front, target.pid, wanted.is_some().then_some(&before));
-    release(front);
+    give_back_if(
+        front,
+        target.pid,
+        switched_to.as_ref().map(|(b, id)| (b, id.as_str())),
+        &allow_cleanup,
+    );
+    release(front, !cancelled_out && !cancelled());
     log::info!(
         "typed {sent} of {} keys through the input method into pid {}; front app back to {front:?}",
         keys.len(),
         target.pid
     );
-    Ok(if halted {
+    let cancelled_any = cancelled_out || cancelled();
+    Ok(if cancelled_any {
+        Typed::Cancelled(sent)
+    } else if halted {
         Typed::Halted(sent)
     } else if stopped {
         Typed::Stopped(sent)
@@ -423,17 +594,24 @@ pub fn type_keys(
     })
 }
 
-/// The user's front app, then their input source if the call changed it.
-/// In that order: switching sources in the agent's app would commit what
-/// its input method holds. Some apps, such as Electron ones, ignore
-/// AXFrontmost; NSRunningApplication brings those.
-fn give_back(front: Option<i32>, agent: i32, source: Option<&Source>) {
-    if let Some(front) = front.filter(|&p| p != agent) {
-        return_front(front);
+/// Restore the user's front app ONLY while `allow()` remains true, and restore
+/// their saved input source whenever our temporary source is still active (so
+/// Takeover never leaves our temporary IME selected AND never overwrites a
+/// source the user switched to themselves).
+fn give_back_if(
+    front: Option<i32>,
+    agent: i32,
+    source: Option<(&Source, &str)>,
+    allow: &(impl Fn() -> bool + Sync),
+) {
+    if allow()
+        && let Some(front) = front.filter(|&p| p != agent)
+    {
+        return_front_unless(front, || !allow());
     }
     HOLDING.store(0, std::sync::atomic::Ordering::Relaxed);
-    if let Some(source) = source {
-        select(source);
+    if let Some((before, wanted_id)) = source {
+        restore_source_if_still(before, wanted_id);
     }
 }
 
@@ -447,8 +625,21 @@ pub fn return_front(front: i32) {
 /// Dia, take AXFrontmost and stay behind; NSRunningApplication brings
 /// those.
 pub fn return_front_unless(front: i32, stop: impl Fn() -> bool) {
+    if stop() {
+        return;
+    }
     super::catch::note_ours(front);
-    ax::set_attribute(&ax::application(front), "AXFrontmost", CFBoolean::new(true));
+    if ax::set_attribute_if(
+        &ax::application(front),
+        "AXFrontmost",
+        CFBoolean::new(true),
+        || !stop(),
+    )
+    .is_none()
+        && stop()
+    {
+        return;
+    }
     let asked = Instant::now();
     let mut fallback = false;
     while app::frontmost_pid() != Some(front) && asked.elapsed() < Duration::from_secs(1) {
@@ -458,7 +649,7 @@ pub fn return_front_unless(front: i32, stop: impl Fn() -> bool) {
         if !fallback && asked.elapsed() > Duration::from_millis(200) {
             fallback = true;
             log::debug!("front: pid {front} ignored AXFrontmost; activating it");
-            if !app::activate(front) {
+            if stop() || !app::activate(front) {
                 // It quit, or macOS refused: waiting won't change that.
                 break;
             }

@@ -1,0 +1,859 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<title>Agent Screen Settings: v3 guided (引导与主页分离)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!--
+  Direction 3: first launch is a three-step guided setup; after it the window
+  opens on a compact home. Tokens, fonts and primitives come from current.html
+  (the restoration of apps/macos/src/ui/setup.rs). Attention items reuse the
+  Help Card family (apps/macos/src/ui/help_card.rs): asking_card fill, 2 pt
+  asking_border, hand icon 15 + 13 pt semibold title, "待处理" badge,
+  12.5 pt reason (zh line 17), 30 pt Orange/Plain buttons.
+-->
+<style>
+  @font-face { font-family: "AS CJK"; src: local("PingFangSC-Regular"); font-weight: 100 400; size-adjust: 98.8%; unicode-range: U+2E80-2FFF, U+3000-303F, U+3040-9FFF, U+F900-FAFF, U+FF00-FFEF; }
+  @font-face { font-family: "AS CJK"; src: local("PingFangSC-Medium"); font-weight: 500; size-adjust: 98.8%; unicode-range: U+2E80-2FFF, U+3000-303F, U+3040-9FFF, U+F900-FAFF, U+FF00-FFEF; }
+  @font-face { font-family: "AS CJK"; src: local("PingFangSC-Semibold"); font-weight: 600 900; size-adjust: 98.8%; unicode-range: U+2E80-2FFF, U+3000-303F, U+3040-9FFF, U+F900-FAFF, U+FF00-FFEF; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    font-family: "AS CJK", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    background: radial-gradient(120% 90% at 30% 10%, #6f7d8f 0%, #4b5563 45%, #2c323b 100%);
+    min-height: 100vh; display: flex; flex-direction: column; align-items: center;
+  }
+  body.light-desk { background: radial-gradient(120% 90% at 30% 10%, #dfe6ee 0%, #b9c4d0 50%, #8e9aa8 100%); }
+
+  /* ---------- prototype control strip (not part of the app) ---------- */
+  #strip {
+    margin: 12px 12px 0; padding: 8px 12px; max-width: 1280px;
+    display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center;
+    font: 11px/1.3 ui-monospace, "SF Mono", Menlo, monospace; color: #222;
+    background: repeating-linear-gradient(45deg, #fff8d6, #fff8d6 10px, #fff3bf 10px, #fff3bf 20px);
+    border: 1px dashed #b59b2a; border-radius: 6px;
+  }
+  #strip .tag { font-weight: 700; color: #7a5d00; text-transform: uppercase; letter-spacing: .04em; }
+  #strip .grp { display: flex; align-items: center; gap: 4px; }
+  #strip .grp > span { color: #555; }
+  #strip .br { flex-basis: 100%; height: 0; }
+  #strip button { font: inherit; border: 1px solid #c9b46a; background: #fffdf2; color: #222; padding: 2px 6px; border-radius: 4px; cursor: pointer; }
+  #strip button.on { background: #3b3200; color: #fff8d6; border-color: #3b3200; }
+  #strip select { font: inherit; padding: 1px 2px; border: 1px solid #c9b46a; background: #fffdf2; border-radius: 4px; }
+  #stage { flex: 1; display: flex; align-items: flex-start; justify-content: center; gap: 36px; padding: 24px 0 40px; }
+  #notes { width: 300px; margin-top: 8px; font: 12.5px/1.6 "AS CJK", -apple-system, sans-serif; color: #eef1f5; }
+  body.light-desk #notes { color: #1d1d1f; }
+  #notes p { margin-bottom: 10px; }
+  #notes p b { font-weight: 600; }
+
+  /* ---------- the window ---------- */
+  .win {
+    --card: #1e1e20; --card-border: rgba(255,255,255,.15); --label: #f5f5f7; --secondary: #98989d;
+    --control: rgba(255,255,255,.12); --control-hover: rgba(255,255,255,.2);
+    --accent: #0a84ff; --accent-90: rgba(10,132,255,.9); --orange: #ff9f0a; --red: #ff453a; --green: #30d158;
+    --asking-card: #282219; --asking-border: rgba(255,159,10,.7);
+    --tl-off: #4a4a4d; --sbtn-bg: rgba(255,255,255,.12);
+    width: 520px; display: flex; flex-direction: column; flex: none;
+    background: var(--card); color: var(--label);
+    border-radius: 16px; position: relative; overflow: hidden;
+    box-shadow: 0 0 0 .5px rgba(0,0,0,.85), inset 0 0 0 .5px rgba(255,255,255,.2), 0 24px 70px rgba(0,0,0,.55), 0 6px 18px rgba(0,0,0,.3);
+    cursor: default; user-select: none;
+  }
+  .win.light {
+    --card: #f6f6f8; --card-border: rgba(0,0,0,.12); --label: #1d1d1f; --secondary: #6e6e73;
+    --control: rgba(0,0,0,.06); --control-hover: rgba(0,0,0,.12);
+    --accent: #007aff; --accent-90: rgba(0,122,255,.9); --orange: #ff9500; --red: #ff3b30;
+    --asking-card: #fffaf0; --asking-border: rgba(255,149,0,.6);
+    --tl-off: #d0d0d3; --sbtn-bg: rgba(0,0,0,.072);
+    box-shadow: 0 0 0 .5px rgba(0,0,0,.25), 0 24px 70px rgba(0,0,0,.3), 0 6px 18px rgba(0,0,0,.15);
+  }
+  .win.setup { height: 680px; }
+  .win.home { max-height: 760px; }
+  .traffic { position: absolute; top: 14px; left: 13.5px; display: flex; gap: 9.3px; z-index: 5; }
+  .traffic i { width: 14px; height: 14px; border-radius: 50%; background: var(--tl-off); display: block; }
+  .traffic i:first-child { background: #ff5f57; box-shadow: inset 0 0 0 .5px rgba(0,0,0,.15); }
+  .scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollbar-width: none; }
+  .scroll::-webkit-scrollbar { display: none; }
+  .content { display: flex; flex-direction: column; padding: 0 32px 20px; }
+
+  .t { line-height: 1.618; }
+  .ititle { font-size: 13px; font-weight: 600; line-height: 21px; }
+  .idetail { font-size: 11.5px; color: var(--secondary); line-height: 18.5px; }
+  .inote { font-size: 11px; line-height: 18px; }
+  .ic { display: inline-block; flex: none; background: currentColor; -webkit-mask: var(--i) center / contain no-repeat; mask: var(--i) center / contain no-repeat; }
+
+  /* step indicator, in the title bar row */
+  .steps { position: absolute; top: 0; left: 0; right: 0; height: 42px; display: flex; align-items: center; justify-content: center; gap: 8px; z-index: 4; }
+  .step { display: flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 600; color: var(--secondary); line-height: 18.5px; white-space: nowrap; }
+  .step .n { width: 18px; height: 18px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 10.5px; font-weight: 700; background: var(--control); color: var(--secondary); }
+  .step .n .ic { width: 11px; height: 11px; }
+  .step.cur { color: var(--label); }
+  .step.cur .n { background: var(--accent-90); color: #fff; }
+  .step.ok .n { background: rgba(48,209,88,.18); color: var(--green); }
+  .step.ok, .step.cur { cursor: default; }
+  .step-line { width: 22px; height: 1px; background: var(--card-border); }
+
+  /* onboarding body */
+  .ob { padding: 58px 32px 12px; display: flex; flex-direction: column; }
+  .ob .h { font-size: 17px; font-weight: 700; line-height: 27.5px; }
+  .ob .lead { font-size: 12.5px; color: var(--secondary); line-height: 20px; margin-top: 2px; }
+  .ob .grp-h { margin: 16px 4px 5px; font-size: 11.5px; font-weight: 600; color: var(--secondary); line-height: 18.5px; display: flex; justify-content: space-between; align-items: center; }
+  .ob .grp-h.first { margin-top: 18px; }
+  .ob-foot { flex: none; padding: 12px 32px 20px; border-top: 1px solid var(--card-border); display: flex; align-items: center; gap: 12px; }
+  .ob-foot .note { flex: 1; min-width: 0; font-size: 11px; color: var(--secondary); line-height: 18px; }
+
+  /* home header */
+  .hhdr { padding: 40px 0 0; display: flex; align-items: center; gap: 12px; }
+  .hhdr img { width: 40px; height: 40px; flex: none; }
+  .hhdr .txt { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .hhdr .name { font-size: 17px; font-weight: 700; line-height: 27.5px; }
+  .hhdr .status { font-size: 12px; color: var(--secondary); line-height: 19.5px; }
+
+  /* sections */
+  .sec { margin-top: 16px; display: flex; flex-direction: column; }
+  .sec-h { padding: 0 4px 5px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .sec-h .title { font-size: 11.5px; font-weight: 600; color: var(--secondary); line-height: 18.5px; }
+  .rows { border-radius: 12px; background: var(--control); display: flex; flex-direction: column; }
+  .rows > .sep { border-top: 1px solid var(--card-border); }
+  .rows.danger { box-shadow: inset 0 0 0 1px rgba(255,69,58,.32); }
+  .rows.ok { box-shadow: inset 0 0 0 1.5px rgba(48,209,88,.75); }
+  .foot-note { padding: 6px 4px 0; font-size: 11px; color: var(--secondary); line-height: 18px; }
+
+  /* rows: no badges; status lives on the right */
+  .row { display: flex; align-items: center; gap: 12px; padding: 9px 14px; }
+  .row.top { align-items: flex-start; }
+  .row .col { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+  .row .lead-ic { flex: none; width: 18px; height: 18px; margin-top: 0; display: flex; align-items: center; justify-content: center; }
+  .done { flex: none; display: flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; color: var(--green); line-height: 19.5px; white-space: nowrap; }
+  .done .ic { width: 14px; height: 14px; }
+  .busy { flex: none; font-size: 12px; color: var(--secondary); line-height: 19.5px; white-space: nowrap; }
+  .acts { margin-top: 6px; display: flex; justify-content: flex-end; gap: 8px; }
+
+  /* status rings for onboarding rows */
+  .ring { width: 16px; height: 16px; border-radius: 50%; border: 1.5px solid var(--secondary); opacity: .7; }
+  .ring.wait { border-color: var(--accent); border-right-color: transparent; opacity: 1; animation: spin 1s linear infinite; }
+  .ring.warn { border-color: var(--orange); opacity: 1; }
+  .ring.okc { border: none; background: var(--green); opacity: 1; display: flex; align-items: center; justify-content: center; color: #fff; }
+  .ring.okc .ic { width: 11px; height: 11px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: pulse 1.4s ease-in-out infinite; flex: none; }
+  @keyframes pulse { 0%,100% { opacity: .35; } 50% { opacity: 1; } }
+
+  /* buttons */
+  .btn { flex: none; height: 28px; padding: 0 14px; display: flex; align-items: center; gap: 5px; border-radius: 999px; background: var(--control); color: var(--label); font-size: 12px; font-weight: 600; white-space: nowrap; }
+  .btn:hover { background: var(--control-hover); }
+  .btn.pro, .sbtn.pro { color: #fff; }
+  .btn.dis { opacity: .4; pointer-events: none; }
+  .btn:active, .sbtn:active, .seg:active, .tile:active, .cbtn:active { opacity: .7; }
+  .sbtn { flex: none; height: 24px; padding: 0 11px; display: flex; align-items: center; border-radius: 999px; background: var(--sbtn-bg); color: var(--label); font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+  .sbtn:hover { background: var(--control-hover); }
+  .sbtn.risk { background: rgba(255,69,58,.12); color: var(--red); }
+  .sbtn.risk:hover { background: rgba(255,69,58,.2); }
+  .link { font-size: 11.5px; font-weight: 500; color: var(--accent); white-space: nowrap; line-height: 18.5px; }
+  .link:hover { opacity: .75; } .link:active { opacity: .6; }
+  .links { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+
+  /* Help Card family button: 30 pt, 13 pt semibold, Orange with the hand */
+  .cbtn { flex: none; height: 30px; padding: 0 16px; display: flex; align-items: center; gap: 5px; border-radius: 999px; font-size: 13px; font-weight: 600; white-space: nowrap; background: var(--control); color: var(--label); }
+  .cbtn:hover { background: var(--control-hover); }
+  .cbtn.orange { background: rgba(255,159,10,.9); color: #fff; }
+  .cbtn.orange:hover { background: var(--orange); }
+  .cbtn.accent { background: var(--accent-90); color: #fff; }
+  .cbtn .ic { width: 13px; height: 13px; }
+
+  /* attention card = Help Card family */
+  .hc { border-radius: 14px; background: var(--asking-card); border: 2px solid var(--asking-border); padding: 11px 13px 13px; display: flex; flex-direction: column; gap: 8px; }
+  .hc + .hc { margin-top: 8px; }
+  .hc .tr { height: 20px; display: flex; align-items: center; gap: 7px; }
+  .hc .tr > .ic { width: 15px; height: 15px; color: var(--orange); }
+  .hc .tr .tt { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .hc .tr .bdg { flex: none; padding: 1px 6px; border-radius: 6px; background: rgba(255,159,10,.16); color: var(--orange); font-size: 10.5px; font-weight: 600; white-space: nowrap; line-height: 16px; }
+  .hc .rs { font-size: 12.5px; line-height: 17px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  html[lang=en] .hc .rs { line-height: 18px; }
+  .hc .bt { display: flex; justify-content: flex-end; gap: 8px; }
+  /* the lighter "next step" card: same shape, no orange */
+  .hc.soft { background: var(--control); border-color: transparent; }
+  .hc.soft .tr > .ic { color: var(--accent); }
+  .attn { margin-top: 16px; display: flex; flex-direction: column; gap: 8px; }
+  .hc .it { display: flex; align-items: center; gap: 12px; padding-top: 8px; border-top: 1px solid rgba(255,159,10,.22); }
+  .hc .it:first-of-type { border-top: none; padding-top: 0; }
+  .hc .it .col { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+  .hc .it .tt2 { font-size: 13px; font-weight: 600; line-height: 20px; }
+  .hc .it .rs { color: var(--secondary); }
+  .win.light .hc .it { border-top-color: rgba(255,149,0,.25); }
+
+  /* segmented */
+  .segs { flex: none; display: flex; padding: 2px; gap: 2px; border-radius: 999px; background: var(--card); }
+  .seg { height: 24px; padding: 0 14px; display: flex; align-items: center; justify-content: center; border-radius: 999px; font-size: 11.5px; font-weight: 600; color: var(--label); white-space: nowrap; }
+  .segs.park .seg { padding: 0 12px; }
+  .seg:not(.on):hover { background: var(--control-hover); }
+  .seg.on { background: var(--accent-90); color: #fff; }
+  .seg.on.red { background: rgba(255,69,58,.9); }
+  .segs.big { padding: 3px; gap: 3px; }
+  .segs.big .seg { flex: 1; height: 30px; font-size: 13px; }
+
+  /* autonomy */
+  .auto { padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+  .auto .line { font-size: 12.5px; line-height: 18px; color: var(--label); }
+  .confirm { padding: 12px; border-radius: 10px; display: flex; flex-direction: column; gap: 4px; }
+
+  /* clients */
+  .client { display: flex; align-items: center; gap: 10px; padding: 7px 14px; }
+  .client .col { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+  .client .line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .client .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; }
+  .client .cname { font-size: 12.5px; font-weight: 600; white-space: nowrap; line-height: 20px; }
+  .client .pill { font-size: 11px; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .client .err { padding-left: 13px; font-size: 11px; color: var(--orange); line-height: 18px; }
+  .disc { display: flex; align-items: center; gap: 8px; padding: 9px 14px; }
+  .disc .chev { width: 10px; height: 10px; color: var(--secondary); transform: rotate(90deg); transition: transform .15s; }
+  .disc.open .chev { transform: rotate(180deg); }
+  .now { flex: none; align-self: center; display: flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; background: var(--control); font-size: 11.5px; font-weight: 500; color: var(--label); line-height: 18.5px; white-space: nowrap; }
+  .now .ic { width: 14px; height: 14px; }
+
+  /* prompt (step 3) */
+  .prompt { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .prompt .q { font-size: 15px; font-weight: 600; line-height: 24px; }
+  .prompt .bar { display: flex; align-items: center; gap: 10px; }
+  .prompt .st { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--secondary); line-height: 18.5px; }
+
+  /* wallpaper */
+  .tiles { display: flex; gap: 6px; padding: 0 14px 12px; }
+  .tile { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; border-radius: 7px; }
+  .tile .pic { height: 32px; border-radius: 6px; overflow: hidden; border: 2px solid var(--card-border); }
+  .tile.on .pic { border-color: var(--accent); }
+  .tile .pic img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .tile .def { width: 100%; height: 100%; background: rgb(69,61,111); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; }
+  .tile .def b { display: block; border-radius: 1px; background: #fff; }
+  .tile .lbl { font-size: 10.5px; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--secondary); line-height: 17px; }
+  .tile.on .lbl { color: var(--label); font-weight: 600; }
+  .tag-exp { display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 5px; font-size: 10.5px; font-weight: 600; line-height: 16px; vertical-align: 1px; background: rgba(255,159,10,.16); color: var(--orange); }
+  .tag-on { display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 5px; font-size: 10.5px; font-weight: 600; line-height: 16px; vertical-align: 1px; background: rgba(255,69,58,.16); color: var(--red); }
+  [data-a] { cursor: default; }
+</style>
+</head>
+<body>
+<div id="strip"></div>
+<div id="stage"><div class="win" id="win"></div><div id="notes"></div></div>
+
+<script>
+const ASSETS = '../../../apps/macos/assets/';
+const VERSION = '0.1.49';
+
+// ---------------------------------------------------------------- state
+const S = {
+  lang: 'zh', dark: true,
+  view: 'home', step: 1,                           // view: setup|home; step 1..3
+  screen: 'on', ax: 'on', notif: 'on',             // screen off|waiting|stuck|on|restart; ax off|waiting|stuck|on; notif on|notasked|denied|unknown
+  reset: 'idle',
+  rows: 'mixed', busy: null, copied: null, clientRows: null, otherOpen: false, allOpen: false,
+  loaded: true,                                    // an agent (Claude Code) loaded the tools
+  prompt: 'waiting', notifOffered: true,           // prompt waiting|copied|done
+  live: 1, review: 1,                              // Agent Displays in use / Review Displays (core.displays, as Peek shows)
+  autonomy: 'ask', yoloConfirm: false, yoloEnded: 'none', glow: false,
+  userDisplays: false, unrestricted: false, unrestrictedConfirm: false,
+  reportsOn: true,
+  colorsync: 'missing', wallpaper: 'default', hasCustom: false,
+  parkMode: 'auto', parkSide: 'right', ucRecommended: 'none',
+  channel: 'stable', aerospace: 'on', spacesShared: false, transitOn: false,
+  temp: 'none', moving: 'idle',
+};
+
+function t(en, zh) { return S.lang === 'en' ? en : zh; }
+const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+const ic = (name, extra='') => `<span class="ic" style="--i:url(${ASSETS}icons/${name}.svg)${extra}"></span>`;
+function rgb(name) {
+  const d = S.dark;
+  return { accent: d ? [10,132,255] : [0,122,255], orange: d ? [255,159,10] : [255,149,0], red: d ? [255,69,58] : [255,59,48],
+           green: [48,209,88], secondary: d ? [152,152,157] : [110,110,115], label: d ? [245,245,247] : [29,29,31] }[name];
+}
+const css = (name, a=1) => { const [r,g,b] = rgb(name); return a === 1 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${a})`; };
+
+// ---------------------------------------------------------------- clients (crates/mcp/src/install/mod.rs; preview_rows)
+const CLIENTS = {
+  'claude-code': ['Claude Code', false], 'codex': ['Codex', false], 'cursor': ['Cursor', false],
+  'claude-desktop': ['Claude Desktop', true], 'gemini-cli': ['Gemini CLI', false], 'opencode': ['OpenCode', false], 'zed': ['Zed', false],
+};
+function loadRows() {
+  const row = (id, pill, error=null) => ({ id, name: CLIENTS[id][0], restart: CLIENTS[id][1], pill, error });
+  S.clientRows = S.rows === 'mixed' ? [
+      row('claude-code','live'), row('codex','configured'), row('claude-desktop','configured'), row('cursor','stale'),
+      row('zed','invalid','settings.json was left as it is: expected a value at line 4'), row('gemini-cli','notconnected'), row('opencode','notconnected')]
+    : S.rows === 'two' ? [row('claude-code', S.loaded ? 'live' : 'configured'), row('codex','configured')]
+    : S.rows === 'fresh' ? [row('claude-code','notconnected'), row('codex','notconnected'), row('cursor','stale'), row('gemini-cli','notconnected')]
+    : S.rows === 'empty' ? [] : null;
+}
+const rows = () => S.clientRows || [];
+const connected = r => r.pill === 'live' || r.pill === 'configured';
+const pendingRows = () => rows().filter(r => r.pill === 'notconnected' || r.pill === 'stale');
+const anyConnected = () => rows().some(connected);
+const agentName = () => S.loaded ? 'Claude Code' : null;
+
+// ---------------------------------------------------------------- derived
+const granted = p => S[p] === 'on' || (p === 'screen' && S.screen === 'restart');
+const complete = () => granted('screen') && granted('ax');
+const ready = () => complete() && S.screen !== 'restart';
+const next = () => !granted('screen') ? 'screen' : !granted('ax') ? 'ax' : null;
+const stepDone = n => n === 1 ? ready() : n === 2 ? anyConnected() : S.prompt === 'done' || S.loaded;
+
+// ---------------------------------------------------------------- primitives
+function btn(id, title, prominent, cls='') {
+  const st = prominent ? ` pro" style="background:${css(prominent,.9)}` : '';
+  return `<div class="btn ${cls}${st}" role="button" data-a="${id}">${esc(title)}</div>`;
+}
+function sbtn(id, title, tone) {
+  if (tone === 'risk') return `<div class="sbtn risk" role="button" data-a="${id}">${esc(title)}</div>`;
+  const st = tone ? ` pro" style="background:${css(tone,.9)}` : '';
+  return `<div class="sbtn${st}" role="button" data-a="${id}">${esc(title)}</div>`;
+}
+function cbtn(id, title, tone) {   // help_card::button: Orange (hand) / Plain / Accent
+  return `<div class="cbtn ${tone || ''}" role="button" data-a="${id}">${tone === 'orange' ? ic('hand') : ''}${esc(title)}</div>`;
+}
+const link = (id, label) => `<div class="link" role="button" data-a="${id}">${esc(label)}</div>`;
+const done = label => `<div class="done">${ic('check')}<span>${esc(label)}</span></div>`;
+const busy = label => `<div class="busy">${esc(label)}</div>`;
+function row(title, detail, note, action, opt={}) {
+  return `<div class="row${opt.top ? ' top' : ''}">${opt.lead ? `<div class="lead-ic"${opt.top ? ' style="margin-top:2px"' : ''}>${opt.lead}</div>` : ''}<div class="col">
+    <div class="ititle">${opt.titleHtml || esc(title)}</div>
+    ${detail ? `<div class="idetail">${esc(detail)}</div>` : ''}
+    ${note ? `<div class="inote" style="color:${css(note[1])}">${esc(note[0])}</div>` : ''}
+    ${opt.extra || ''}</div>${action || ''}</div>`;
+}
+function group(items, cls='') {
+  return `<div class="rows ${cls}">${items.filter(Boolean).map((r,i) => `<div class="${i ? 'sep' : ''}">${r}</div>`).join('')}</div>`;
+}
+function section(title, items, trailing='', cls='', foot='') {
+  return `<div class="sec"><div class="sec-h"><div class="title">${esc(title)}</div>${trailing}</div>${group(items, cls)}${foot ? `<div class="foot-note">${esc(foot)}</div>` : ''}</div>`;
+}
+function segmented(prefix, options, chosen, cls='') {
+  return `<div class="segs ${cls}">${options.map(([v, label, red]) =>
+    `<div class="seg${chosen === v ? ' on' : ''}${red ? ' red' : ''}" role="button" data-a="${prefix}:${v}">${esc(label)}</div>`).join('')}</div>`;
+}
+// Help Card family card. tone: 'attn' (orange, waits for the user) or 'soft' (next step, no orange)
+function hcard(title, reason, buttons, tone='attn', icon='hand') {
+  const badge = tone === 'attn' ? `<div class="bdg">${t('Waiting for you', '待处理')}</div>` : '';
+  return `<div class="hc${tone === 'soft' ? ' soft' : ''}"><div class="tr">${ic(icon)}<div class="tt">${esc(title)}</div>${badge}</div>
+    <div class="rs">${esc(reason)}</div>${buttons ? `<div class="bt">${buttons}</div>` : ''}</div>`;
+}
+const ring = kind => kind === 'ok' ? `<div class="ring okc">${ic('check')}</div>` : `<div class="ring ${kind}"></div>`;
+
+// ---------------------------------------------------------------- shared copy
+const MODE_LINE = {
+  ask: () => t('Agents ask before they take a window, your mouse or your keyboard.', 'agent 取用窗口、鼠标或键盘前先询问'),
+  auto: () => t('Agents take windows you aren’t using and use your mouse and keyboard while they rest. Touch either to stop.', 'agent 取用你没在用的窗口，在鼠标和键盘空闲时使用，一碰即停'),
+  yolo: () => t('Agents take windows, your mouse and your keyboard at once, even while you use them. ⌃⌥⌘. stops them.', 'agent 立即占用窗口、鼠标和键盘，你正在用也不等；按 ⌃⌥⌘. 停止'),
+};
+const YOLO_ENDED = {
+  locked: () => t('YOLO turned off when your Mac locked.', 'Mac 锁定后 YOLO 已关闭'),
+  slept: () => t('YOLO turned off when your Mac slept.', 'Mac 睡眠后 YOLO 已关闭'),
+  switched: () => t('YOLO turned off when you switched users.', '切换用户后 YOLO 已关闭'),
+  restarted: () => t('YOLO turned off when Agent Screen restarted.', 'Agent Screen 重启后 YOLO 已关闭'),
+};
+const PROMPT = () => t('Use Agent Screen to open Calculator and compute 12 × 34', '用 Agent Screen 打开计算器算 12 × 34');
+const permName = p => p === 'screen' ? t('Screen & System Audio Recording', '录屏与系统录音') : t('Accessibility', '辅助功能');
+const permDetail = p => p === 'screen' ? t('Show agent displays and take screenshots', '显示 Agent 显示器的画面并截图') : t('Click, type and place windows for agents', '代 agent 点击、输入和摆放窗口');
+const PERM_NOTE = () => t('Used only on this Mac. Turn off anytime in System Settings.', '权限仅在本机使用，可随时在系统设置中关闭。');
+
+// ---------------------------------------------------------------- permission rows (step 1 and home)
+function permRow(p, compact) {
+  const g = granted(p);
+  const restartHere = p === 'screen' && S.screen === 'restart';
+  const stuck = S[p] === 'stuck' && !g;
+  const waiting = (S[p] === 'waiting' || stuck) && !g;
+  let action;
+  if (stuck) action = btn('ask-reset', t('Reset & Reopen…', '重置并重启…'), 'accent');
+  else if (restartHere) action = btn('relaunch', t('Reopen Agent Screen', '重新打开 Agent Screen'), 'accent');
+  else if (g) action = done(t('On', '已开启'));
+  else action = btn('grant:' + p, waiting ? t('Open Settings Again', '重新打开设置') : t('Turn On…', '开启…'), next() === p && !waiting ? 'accent' : null);
+  let note = null;
+  if (restartHere) note = [t('Takes effect once Agent Screen reopens', '重新打开 Agent Screen 后生效'), 'orange'];
+  else if (stuck) note = [t('Already on? Reset clears the old entry', '已开启仍无效？重置可清除旧条目'), 'orange'];
+  else if (waiting) note = [t('Turn on Agent Screen in System Settings. This row updates by itself.', '在系统设置中打开 Agent Screen 的开关，此处会自动更新'), 'secondary'];
+  const extra = stuck ? `<div style="display:flex">${link('grant:' + p, t('Open Settings Again', '重新打开设置'))}</div>` : '';
+  const lead = compact ? null : ring(g && !restartHere ? 'ok' : stuck || restartHere ? 'warn' : waiting ? 'wait' : 'off');
+  return row(permName(p), compact && g ? null : permDetail(p), note, action, { lead, extra, top: !!note });
+}
+function resetRow() {
+  const note = S.reset === 'failed' ? [S.lang === 'en' ? "Didn't work: this copy has no bundle id; nothing was reset" : '未成功：this copy has no bundle id; nothing was reset', 'orange'] : null;
+  return `<div style="background:${css('orange', .08)};border-radius:12px 12px 0 0">${row(
+    t("Reset Agent Screen's Permissions?", '重置 Agent Screen 的权限？'),
+    t('Clears only its Screen Recording, Accessibility and Input Monitoring entries, ends open Agent Displays, then reopens Settings', '仅清除它的录屏、辅助功能和输入监控条目，结束已打开的 Agent 显示器，然后重新打开设置'),
+    note, null, { top: true, extra: `<div class="acts">${btn('reset-cancel', t('Cancel', '取消'))}${btn('reset-go', t('Reset & Reopen', '重置并重启'), 'orange')}</div>` })}</div>`;
+}
+function notificationsRow(offer) {
+  const on = S.notif === 'on';
+  let action;
+  if (on) action = done(t('On', '已开启'));
+  else if (S.notif === 'unknown') action = '';
+  else action = btn('notif', S.notif === 'denied' ? t('Open Settings…', '打开设置…') : t('Allow…', '允许…'), offer && S.notif === 'notasked' ? 'accent' : null);
+  const detail = S.notif === 'denied'
+    ? t('Off in System Settings. Turn on Allow Notifications for Agent Screen.', '已在系统设置中关闭。请开启 Agent Screen 的“允许通知”。')
+    : t('When an agent needs your help or is done', 'Agent 需要协助或结束使用显示器时提醒你');
+  return row(t('Notifications', '通知'), detail, null, action, offer ? { lead: `<span style="color:var(--accent);display:flex">${ic('bell', ';width:16px;height:16px')}</span>` } : {});
+}
+
+// ---------------------------------------------------------------- client rows
+function pillOf(r) {
+  return {
+    live: [t('Live now', '已实时连入'), 'green'],
+    configured: r.restart ? [t('Configured · restart the app', '已配置，重启后生效'), 'green'] : [t('Configured · new sessions pick it up', '已配置，新开会话生效'), 'green'],
+    stale: [t('Old path', '路径已过期'), 'orange'],
+    notconnected: [t('Not connected', '未接入'), 'secondary'],
+    invalid: [t("Config can't be read", '配置格式有误'), 'red'],
+  }[r.pill];
+}
+function clientRow(r) {
+  const [label, color] = pillOf(r);
+  let action;
+  if (S.busy === r.id || (S.busy === 'all' && (r.pill === 'notconnected' || r.pill === 'stale'))) action = busy(t('Working…', '正在处理…'));
+  else {
+    const [key, l, tone] = { notconnected: ['connect', t('Connect', '接入')], stale: ['fix', t('Fix Path', '修复路径'), 'orange'],
+      live: ['disconnect', t('Disconnect', '断开')], configured: ['disconnect', t('Disconnect', '断开')], invalid: ['show', t('Show File', '显示文件')] }[r.pill];
+    action = sbtn(`client-${key}:${r.id}`, l, tone);
+  }
+  return `<div class="client"><div class="col"><div class="line"><div class="dot" style="background:${css(color)}"></div>
+    <div class="cname">${esc(r.name)}</div><div class="pill" style="color:${css(color)}">${esc(label)}</div></div>
+    ${r.error ? `<div class="err">${esc(r.error)}</div>` : ''}</div>${action}</div>`;
+}
+function otherClients() {
+  const copy = (kind, label) => sbtn('copy:' + kind, S.copied === kind ? t('Copied', '已复制') : label);
+  const open = S.otherOpen;
+  const head = `<div class="disc${open ? ' open' : ''}" role="button" data-a="toggle-other">${ic('chevron-up', '', '')}
+    <div class="col" style="flex:1;min-width:0"><div class="ititle">${t('Other MCP Clients', '其他客户端')}</div>
+    <div class="idetail">${t("Copy the server's config in the format your client takes", '按客户端的格式复制服务器配置')}</div></div></div>`;
+  const body = open ? `<div style="padding:0 14px 12px 32px"><div class="links" style="margin-top:0">${copy('json', 'JSON')}${copy('opencode', 'OpenCode')}${copy('toml', 'TOML')}${copy('command', t('Command', '命令'))}</div>
+    <div style="display:flex;margin-top:6px">${link('guide', t('Client Guide', '客户端说明'))}</div></div>` : '';
+  return head.replace('<span class="ic"', '<span class="ic chev"') + body;
+}
+function connectAllSentence() {
+  const p = pendingRows();
+  const add = p.filter(r => r.pill === 'notconnected').map(r => r.name);
+  const fix = p.filter(r => r.pill === 'stale').map(r => r.name);
+  const join = a => S.lang === 'en' ? a.join(', ').replace(/, ([^,]*)$/, ' and $1') : a.join('、');
+  const parts = [];
+  if (add.length) parts.push(S.lang === 'en' ? `Connects ${join(add)}` : `接入 ${join(add)}`);
+  if (fix.length) parts.push(S.lang === 'en' ? `fixes ${join(fix)}'s path` : `修复 ${join(fix)} 的路径`);
+  return parts.join(S.lang === 'en' ? ', ' : '，');
+}
+
+// ---------------------------------------------------------------- onboarding
+function stepIndicator() {
+  const names = [t('Permissions', '授权'), t('Connect', '接入 agent'), t('Try It', '试一试')];
+  return `<div class="steps">${names.map((n, i) => {
+    const k = i + 1, cur = S.step === k, ok = !cur && stepDone(k);
+    return `${i ? '<div class="step-line"></div>' : ''}<div class="step${cur ? ' cur' : ok ? ' ok' : ''}" role="button" data-a="goto:${k}">
+      <div class="n">${ok ? ic('check') : k}</div><span>${esc(n)}</span></div>`;
+  }).join('')}</div>`;
+}
+function stepPermissions() {
+  const items = [S.reset !== 'idle' ? resetRow() : null, permRow('screen'), permRow('ax')];
+  const ok = ready();
+  return `<div class="h">${t('Get Agent Screen working', '让 Agent Screen 开始工作')}</div>
+    ${S.temp !== 'none' ? `<div style="margin:4px 0 12px">${moveCard()}</div>` : ''}
+    <div class="lead">${t('Agents use apps on a display beside yours. Agent Screen needs to see that display and to click and type for the agent.', 'Agent 在独立的显示器上操作 app。Agent Screen 需要读取该显示器的画面，并代 agent 点击和输入。')}</div>
+    <div class="grp-h first"><span>${ok ? t('Both are on', '两项权限均已开启') : t('Two permissions', '两项权限')}</span>${link('ask-reset', t('Reset Permissions…', '重置权限…'))}</div>
+    ${group(items, ok ? 'ok' : '')}`;
+}
+function stepConnect() {
+  const list = S.clientRows;
+  let top;
+  if (list === null) top = row(t('MCP Clients', 'MCP 客户端'), t('Looking for agent clients…', '正在查找 agent 客户端…'), null, `<div class="ring wait"></div>`);
+  else if (!list.length) top = row(t('MCP Clients', 'MCP 客户端'), t('No agent client found. Use Other MCP Clients below', '未找到 agent 客户端，请使用下方的其他客户端'), null, '');
+  else {
+    const p = pendingRows().length;
+    const title = S.lang === 'en' ? `${list.length} found on this Mac` : `在这台 Mac 上找到 ${list.length} 个`;
+    let action, detail;
+    if (S.busy === 'all') { action = busy(t('Connecting…', '正在接入…')); detail = connectAllSentence(); }
+    else if (p) { action = btn('connect-all', S.lang === 'en' ? `Connect All Detected (${p})` : `一键接入全部 (${p})`, 'accent'); detail = connectAllSentence(); }
+    else { action = done(t('Connected', '已接入')); detail = agentName() ? (S.lang === 'en' ? `${agentName()} loaded the tools` : `${agentName()} 已加载工具`) : t('Start a new agent session to pick it up', '新开 agent 会话即可生效'); }
+    top = row(title, detail, null, action);
+  }
+  const fix = rows().filter(r => r.pill === 'stale' || r.pill === 'invalid');
+  const rest = rows().filter(r => !(r.pill === 'stale' || r.pill === 'invalid'));
+  return `<div class="h">${t('Connect your agent', '接入你的 agent')}</div>
+    <div class="lead">${t('Agent Screen adds its MCP server to the agent clients on this Mac.', 'Agent Screen 会把它的 MCP 服务器写入这台 Mac 上的 agent 客户端。')}</div>
+    ${fix.length ? `<div class="grp-h first" style="color:var(--orange)"><span>${t('Needs fixing', '需要修复')}</span></div>${group(fix.map(clientRow))}` : ''}
+    <div class="grp-h${fix.length ? '' : ' first'}"><span>${t('Agent clients', 'Agent 客户端')}</span></div>
+    ${group([top, ...rest.map(clientRow)], anyConnected() && !pendingRows().length ? 'ok' : '')}
+    <div style="margin-top:12px">${group([otherClients()])}</div>`;
+}
+function stepTry() {
+  const isDone = S.prompt === 'done';
+  const names = rows().filter(connected).map(r => r.name);
+  const configuredLine = names.length
+    ? (S.lang === 'en' ? `${names.slice(0,2).join(' and ')} ${names.length > 1 ? 'are' : 'is'} configured. New sessions pick it up.` : `${names.slice(0,2).join('、')} 已配置，新开会话生效`)
+    : t('No agent connected yet. Go back to step 2 first.', '尚未接入 agent，请先完成第 2 步');
+  let status, action;
+  if (isDone) {
+    status = `<div class="st" style="color:var(--green);font-weight:600">${ic('check', ';width:14px;height:14px')}${esc(S.lang === 'en' ? 'Claude Code is using Agent Screen' : 'Claude Code 已在使用 Agent Screen')}</div>`;
+    action = done(t('Working', '已生效'));
+  } else {
+    status = `<div class="st"><div class="pulse"></div>${t('Paste it into a new agent session', '粘贴到新的 agent 会话中')}</div>`;
+    action = btn('copy-prompt', S.prompt === 'copied' ? t('Copied', '已复制') : t('Copy', '复制'), S.prompt === 'copied' ? null : 'accent');
+  }
+  const promptBox = `<div class="prompt"><div class="q">${esc(PROMPT())}</div><div class="bar">${status}${action}</div></div>`;
+  const after = isDone
+    ? `<div class="lead" style="margin-top:10px">${t('Its apps run on its own display, off your screen. Ask your agent to create a display any time.', '它的 app 在自己的显示器上运行，不占用你的屏幕。以后直接让 agent 创建显示器即可。')}</div>
+       ${S.notifOffered ? `<div class="grp-h"><span>${t('One more thing', '还有一项')}</span></div>${group([notificationsRow(true)])}` : ''}`
+    : `<div class="foot-note" style="padding-left:4px;margin-top:8px;display:flex;gap:6px;align-items:center">${esc(configuredLine)}</div>
+       <div class="foot-note" style="padding-left:4px">${t('This step turns green by itself once an agent loads the tools.', 'agent 加载工具后，此处会自动变绿。')}</div>`;
+  return `<div class="h">${isDone ? t('It works', '已经可以用了') : t('Try it', '试一试')}</div>
+    <div class="lead">${isDone ? t('Your agent loaded Agent Screen’s tools.', '你的 agent 已加载 Agent Screen 的工具。') : t('Send this to your agent. Watch its display open.', '把这句话发给你的 agent，看它打开自己的显示器。')}</div>
+    <div class="grp-h first"><span>${t('Test prompt', '测试指令')}</span></div>
+    ${group([promptBox], isDone ? 'ok' : '')}${after}`;
+}
+function renderSetup() {
+  const body = S.step === 1 ? stepPermissions() : S.step === 2 ? stepConnect() : stepTry();
+  const can = stepDone(S.step);
+  const last = S.step === 3;
+  const primary = last ? btn('finish', t('Done', '完成'), can ? 'accent' : null)
+                       : btn('next', t('Continue', '继续'), can ? 'accent' : null, can ? '' : 'dis');
+  const note = S.step === 1 ? PERM_NOTE() : '';
+  return `${stepIndicator()}<div class="scroll"><div class="ob">${body}</div></div>
+    <div class="ob-foot">${btn('skip', t('Later', '稍后'))}<div class="note">${esc(note)}</div>${primary}</div>`;
+}
+
+// ---------------------------------------------------------------- home
+function moveCard(make = hcard) {
+  const detail = {
+    dmg: t('Running from the disk image: permissions and agents set up here break once it moves', '当前从磁盘映像运行，移动后此处设置的权限和 agent 会失效'),
+    downloads: t('Running from Downloads: permissions and agents set up here break once it moves', '当前从“下载”运行，移动后此处设置的权限和 agent 会失效'),
+    translocated: t("macOS runs a temporary copy: permissions and agents set up here won't last", 'macOS 正在运行临时副本，此处设置的权限和 agent 不会保留'),
+  }[S.temp];
+  let reason = detail, buttons;
+  if (S.moving === 'replace') { reason = t('Replace the Agent Screen in Applications?', '替换“应用程序”中的 Agent Screen？'); buttons = cbtn('move-cancel', t('Cancel', '取消')) + cbtn('move-replace', t('Replace', '替换'), 'orange'); }
+  else if (S.moving === 'copying') buttons = busy(t('Copying…', '正在拷贝…'));
+  else if (S.moving === 'failed') { reason = S.lang === 'en' ? "Didn't work: You can't write to Applications. Drag it to Applications in Finder instead." : '未成功：你无权写入“应用程序”。请在访达中将它拖到“应用程序”。'; buttons = cbtn('move', t('Try Again', '重试'), 'orange'); }
+  else buttons = cbtn('move', t('Move to Applications…', '移至应用程序…'), 'orange');
+  return make(t('Move to Applications First', '请先移至“应用程序”'), reason, buttons);
+}
+// Attention items share one Help Card ("needs you"); next-step suggestions sit in a plain group under it.
+function attention() {
+  const cards = [];
+  const hcard = (title, reason, buttons, tone = 'attn', icon = 'hand') => ({ title, reason, buttons, tone, icon });
+  if (S.temp !== 'none') cards.push(moveCard(hcard));
+  if (!complete()) cards.push(hcard(t('Permissions are off', '权限未开启'),
+      S.lang === 'en' ? `${[!granted('screen') && 'Screen Recording', !granted('ax') && 'Accessibility'].filter(Boolean).join(' and ')} is off. Agents can't use their displays.` : `${[!granted('screen') && '录屏', !granted('ax') && '辅助功能'].filter(Boolean).join('、')}未开启，agent 无法使用显示器`,
+      cbtn('goto:1', t('Turn On…', '开启…'), 'orange')));
+  if (S.screen === 'restart') cards.push(hcard(t('Screen Recording Not Active Yet', '录屏权限尚未生效'),
+      t('Takes effect once Agent Screen reopens', '重新打开 Agent Screen 后生效'), cbtn('relaunch', t('Reopen Agent Screen', '重新打开 Agent Screen'), 'orange')));
+  for (const r of rows()) {
+    if (r.pill === 'stale') cards.push(hcard(S.lang === 'en' ? `${r.name} Uses an Old Path` : `${r.name} 的路径已过期`,
+      S.lang === 'en' ? `${r.name} can't start Agent Screen until the path is fixed.` : `修复路径前，${r.name} 无法启动 Agent Screen`,
+      S.busy === r.id ? busy(t('Working…', '正在处理…')) : cbtn('client-fix:' + r.id, t('Fix Path', '修复路径'), 'orange')));
+    if (r.pill === 'invalid') cards.push(hcard(S.lang === 'en' ? `${r.name}'s Config Can't Be Read` : `${r.name} 的配置格式有误`,
+      r.error, cbtn('client-show:' + r.id, t('Show File', '显示文件'), 'orange')));
+  }
+  if (S.aerospace === 'pinned') cards.push(hcard(t('Keep AeroSpace Off Agent Displays', '让 AeroSpace 忽略 Agent 显示器'),
+      S.lang === 'en' ? 'Workspace 3 is pinned to a monitor number an agent uses' : '工作区 3 固定的显示器编号已被 agent 占用', cbtn('aero-config', t('Open Config…', '打开配置…'), 'orange')));
+  if (S.spacesShared) cards.push(hcard(t('Displays Have Separate Spaces', '显示器具有单独的空间'),
+      t("Off: switching desktops moves agents' windows away", '已关闭：切换桌面会移走 agent 的窗口'),
+      cbtn('spaces', t('Open Settings…', '打开设置…'), 'orange')));
+  if (S.clientRows !== null && !anyConnected()) cards.push(hcard(t('No Agent Connected', '尚未接入 agent'),
+      t('Connect your agent, then ask it to create a display.', '先接入 agent，再让它创建显示器。'), cbtn('goto:2', t('Connect…', '接入…'), 'orange')));
+  // lighter "next step" cards: not orange, nothing is broken
+  if (anyConnected() && !S.loaded && S.prompt !== 'done') cards.push(hcard(t('Try It', '试一试'),
+      t('Start a new agent session and ask it to create a display. Its apps run there, off your screen.', '新建一个 agent 会话，让它创建显示器。它的 app 将在其中运行，不占用你的屏幕。'),
+      sbtn('goto:3', t('Show Test Prompt', '查看测试指令'), 'accent'), 'soft', 'play'));
+  if (S.colorsync === 'missing' && S.loaded && (S.live + S.review) > 0 && complete()) cards.push(hcard(t('Smooth Display Changes', '流畅切换显示器'),
+      t('Prevents stutter. Needs admin password once', '防止卡顿。需输入一次管理员密码'), sbtn('colorsync', t('Install…', '安装…'), 'accent'), 'soft', 'display'));
+  const attn = cards.filter(c => c.tone === 'attn'), soft = cards.filter(c => c.tone === 'soft');
+  if (!cards.length) return '';
+  const card = attn.length ? `<div class="hc"><div class="tr">${ic('hand')}<div class="tt">${t('Needs You', '需要你处理')}</div>
+      <div class="bdg">${S.lang === 'en' ? `${attn.length} waiting` : `${attn.length} 项待处理`}</div></div>
+      ${attn.map(c => `<div class="it"><div class="col"><div class="tt2">${esc(c.title)}</div><div class="rs">${esc(c.reason)}</div></div>${c.buttons}</div>`).join('')}</div>` : '';
+  const tips = soft.length ? group(soft.map(c => row(c.title, c.reason, null, c.buttons,
+      { lead: `<span style="color:var(--accent);display:flex">${ic(c.icon, ';width:16px;height:16px')}</span>` }))) : '';
+  return `<div class="attn">${card}${tips}</div>`;
+}
+function homeHeader() {
+  let status;
+  if (agentName()) status = S.lang === 'en' ? `${agentName()} loaded the tools` : `${agentName()} 已加载工具`;
+  else if (anyConnected()) status = t('Configured. New agent sessions pick it up.', '已配置，新开 agent 会话即可使用');
+  else status = t('No agent connected yet.', '尚未接入 agent');
+  // Live and Review Displays come from core.displays, the same list Peek shows.
+  const parts = [];
+  if (S.live) parts.push(S.lang === 'en' ? `${S.live} display in use` : `${S.live} 块显示器在用`);
+  if (S.review) parts.push(S.lang === 'en' ? `${S.review} in review` : `${S.review} 块待查看`);
+  const now = parts.length ? `<div class="now">${ic('display')}<span>${esc(parts.join(S.lang === 'en' ? ', ' : '，'))}</span></div>` : '';
+  return `<div class="hhdr"><img src="${ASSETS}app-icon.png" alt=""><div class="txt"><div class="name">Agent Screen</div><div class="status">${esc(status)}</div></div>${now}</div>`;
+}
+function agentsSection() {
+  const list = rows();
+  const on = list.filter(connected);
+  const items = on.map(clientRow);
+  const rest = list.filter(r => !connected(r));
+  const open = S.allOpen;
+  const p = pendingRows().length;
+  const head = `<div class="disc${open ? ' open' : ''}" role="button" data-a="toggle-all"><span class="ic chev" style="--i:url(${ASSETS}icons/chevron-up.svg)"></span>
+    <div class="ititle" style="flex:1">${S.lang === 'en' ? `All clients (${list.length})` : `全部客户端 (${list.length})`}</div>
+    ${!open && rest.length ? `<div class="idetail">${esc(S.lang === 'en' ? `${rest.length} more` : `另有 ${rest.length} 个`)}</div>` : ''}</div>`;
+  items.push(head);
+  if (open) {
+    if (p) items.push(row(S.lang === 'en' ? `${list.length} found on this Mac` : `在这台 Mac 上找到 ${list.length} 个`, connectAllSentence(), null,
+      S.busy === 'all' ? busy(t('Connecting…', '正在接入…')) : btn('connect-all', S.lang === 'en' ? `Connect All Detected (${p})` : `一键接入全部 (${p})`, 'accent')));
+    items.push(...rest.map(clientRow));
+    items.push(otherClients());
+  }
+  return section(t('Agents', 'Agent'), items);
+}
+function autonomySection() {
+  const ended = S.autonomy !== 'yolo' && S.yoloEnded !== 'none' ? YOLO_ENDED[S.yoloEnded]() : null;
+  const confirm = S.yoloConfirm ? `<div class="confirm" style="background:${css('red', .08)}">
+      <div class="ititle">${t('Turn on YOLO?', '开启 YOLO？')}</div>
+      <div class="idetail">${t('Agents won’t wait for you. Password fields, system prompts and protected apps stay out. YOLO turns off when your Mac locks or sleeps.', 'agent 不再等你。密码框、系统提示和受保护的 app 除外。Mac 锁定或睡眠后 YOLO 自动关闭')}</div>
+      <div class="acts">${btn('yolo-cancel', t('Cancel', '取消'))}${btn('yolo-confirm', t('Turn On YOLO', '开启 YOLO'), 'red')}</div></div>` : '';
+  const body = `<div class="auto">${segmented('autonomy', [['ask', t('Ask', '询问')], ['auto', t('Auto', '自动')], ['yolo', 'YOLO', true]], S.autonomy, 'big')}
+    <div class="line">${esc(MODE_LINE[S.autonomy]())}</div>
+    ${ended ? `<div class="inote" style="color:var(--secondary)">${esc(ended)}</div>` : ''}
+    ${S.glow ? `<div class="inote" style="color:var(--red)">${t('This glow means an agent has your mouse or keyboard.', '出现红光表示 agent 正在用你的鼠标或键盘')}</div>` : ''}
+    ${confirm}</div>`;
+  return section(t('Autonomy', '自主模式'), [body], link('glow', t('Show the Red Glow', '预览红光')), S.autonomy === 'yolo' ? 'danger' : '');
+}
+const BUILT_IN = [['indigo','Indigo','靛蓝'],['paper','Paper','素纸'],['mist','Mist','雾蓝'],['amber','Amber','暖杏'],['sky','Sky','彩霞']];
+function wallpaperRow() {
+  const detail = S.wallpaper === 'default' ? t('Names each display. Not in screenshots', '标出每块显示器，截图中不含')
+    : S.wallpaper === 'custom' ? t('Your picture. Not in screenshots', '你选的图片，截图中不含') : t('Built-in picture. Not in screenshots', '内置图片，截图中不含');
+  const choices = ['default', ...BUILT_IN.map(b => b[0]), ...(S.hasCustom ? ['custom'] : [])];
+  const tile = c => {
+    const b = BUILT_IN.find(x => x[0] === c);
+    const label = c === 'default' ? t('Default', '默认') : c === 'custom' ? t('Yours', '自选') : t(b[1], b[2]);
+    const pic = c === 'default' ? `<div class="def"><b style="width:22px;height:4px;opacity:.95"></b><b style="width:30px;height:2px;opacity:.6"></b></div>`
+      : c === 'custom' ? `<img src="${ASSETS}wallpapers/thumbs/amber.png" alt="" style="filter:hue-rotate(140deg)">` : `<img src="${ASSETS}wallpapers/thumbs/${c}.png" alt="">`;
+    return `<div class="tile${S.wallpaper === c ? ' on' : ''}" role="button" data-a="wallpaper:${c}"><div class="pic">${pic}</div><div class="lbl">${esc(label)}</div></div>`;
+  };
+  return `${row(t('Wallpaper', '壁纸'), detail, null, sbtn('choose-wallpaper', t('Choose…', '选择…')))}<div class="tiles">${choices.map(tile).join('')}</div>`;
+}
+const sideName = s => s === 'left' ? t('left', '左侧') : t('right', '右侧');
+function parkDetail() {
+  const side = sideName(S.parkSide), rec = S.ucRecommended;
+  if (S.parkMode === 'auto' && rec !== 'none') { const peer = sideName(S.parkSide === 'left' ? 'right' : 'left'); return [S.lang === 'en' ? `Auto: ${side}, away from the Mac linked on the ${peer}` : `自动：${side}，避开${peer}链接的 Mac`, false]; }
+  if (S.parkMode === 'auto') return [S.lang === 'en' ? `Auto: ${side}, until a Mac is linked on one side` : `自动：${side}，有 Mac 链接在某一侧时自动避开`, false];
+  if (rec !== 'none' && rec !== S.parkSide) return [S.lang === 'en' ? `A Mac is linked on the ${sideName(S.parkSide)}. Choose Auto to keep that edge free` : `${sideName(S.parkSide)}链接了一台 Mac。选“自动”可空出这条边`, true];
+  return [t('Displays in use move when they end', '使用中的显示器结束后再移过去'), false];
+}
+function displaysSection() {
+  const cs = S.colorsync;
+  const csAction = cs === 'on' ? done(t('On', '已开启')) : cs === 'busy' ? busy(t('Waiting for your password…', '等待输入密码…')) : sbtn('colorsync', cs === 'outdated' ? t('Update…', '更新…') : t('Install…', '安装…'));
+  const csDetail = cs === 'error' ? (S.lang === 'en' ? "Didn't work: the helper didn't start" : '未成功：the helper didn\'t start') : cs === 'on' ? t('Keeps many displays from making your Mac stutter', '多块显示器时保持系统流畅') : t('Prevents stutter. Needs admin password once', '防止卡顿。需输入一次管理员密码');
+  const [pd, warn] = parkDetail();
+  const items = [
+    row(t('Smooth Display Changes', '流畅切换显示器'), csDetail, null, csAction),
+    wallpaperRow(),
+    row(t('Side of Your Screens', '放在屏幕哪一侧'), null, null, segmented('park', [['auto', t('Auto', '自动')], ['left', t('Left', '左侧')], ['right', t('Right', '右侧')]], S.parkMode === 'auto' ? 'auto' : S.parkSide, 'park'),
+        { extra: `<div class="idetail" style="color:${warn ? 'var(--orange)' : 'var(--secondary)'}">${esc(pd)}</div>` }),
+    row(t('Your Screens', '你的屏幕'), t('Where Universal Control links another Mac', '通用控制把另一台 Mac 链接在哪里'), null, sbtn('screens', t('Show…', '查看…'))),
+  ];
+  if (S.aerospace !== 'absent') {
+    const pinned = S.aerospace === 'pinned', ig = S.aerospace === 'on';
+    items.push(row(t('Keep AeroSpace Off Agent Displays', '让 AeroSpace 忽略 Agent 显示器'),
+      ig ? t("Leaves Agent Screen's displays alone", '忽略 Agent Screen 的显示器') : t("Otherwise it puts your workspaces on agents' displays", '否则会把你的工作区放到 agent 的显示器上'),
+      pinned ? [S.lang === 'en' ? 'Workspace 3 is pinned to a monitor number an agent uses' : '工作区 3 固定的显示器编号已被 agent 占用', 'orange'] : null,
+      pinned ? sbtn('aero-config', t('Open Config…', '打开配置…')) : ig ? done(t('On', '已开启')) : sbtn('aero-setup', t('Set Up…', '配置…'))));
+  }
+  if (S.spacesShared) items.push(row(t('Displays Have Separate Spaces', '显示器具有单独的空间'), t("Off: switching desktops moves agents' windows away", '已关闭：切换桌面会移走 agent 的窗口'),
+      [t('Turn it on in Desktop & Dock > Mission Control, then log out', '请在“桌面与程序坞 > 调度中心”中打开，然后注销'), 'orange'], sbtn('spaces', t('Open Settings…', '打开设置…'))));
+  return section(t('Agent Displays', 'Agent 显示器'), items);
+}
+function alertsSection() {
+  const on = S.reportsOn;
+  return section(t('Notifications & Reports', '通知与报告'), [notificationsRow(false),
+    row(t('Bug Reports', '问题报告'), on ? t("Agents' reports wait on a card for your review", 'Agent 的报告先显示在卡片上供你审阅') : t('Off. Agents only show you their report', '已关闭。Agent 仅向你展示报告'), null,
+      sbtn('reports', on ? t('Turn Off', '关闭') : t('Turn On', '开启')))]);
+}
+function permissionsSection() {
+  return section(t('Permissions', '权限'), [S.reset !== 'idle' ? resetRow() : null, permRow('screen', true), permRow('ax', true)],
+    link('ask-reset', t('Reset Permissions…', '重置权限…')), '', PERM_NOTE());
+}
+function updatesSection() {
+  return section(t('Updates', '更新'), [row(t('Update Channel', '更新渠道'),
+    S.channel === 'stable' ? t('Releases only.', '仅正式发布的版本。') : t('Daily builds from main before the next release.', '来自 main 的每日构建，提前体验新修复。'),
+    [S.lang === 'en' ? `Version ${VERSION}` : `版本 ${VERSION}`, 'secondary'],
+    segmented('channel', [['stable', t('Stable', '稳定版')], ['nightly', t('Nightly', '每日构建')]], S.channel))]);
+}
+function advancedSection() {
+  const ud = S.userDisplays, un = S.unrestricted;
+  const onTag = `<span class="tag-on">${t('On', '已开启')}</span>`;
+  const unConfirm = S.unrestrictedConfirm && !un ? `<div class="confirm" style="margin:0 14px 12px;background:${css('red', .08)}">
+      <div class="ititle">${t('Turn on No restrictions?', '开启「不拦截任何弹窗与 app」？')}</div>
+      <div class="idetail">${t('Agents may then use System Settings, password managers and other protected apps, click macOS prompts, type into password fields and Secure Input, and take kept windows. Ask mode and a locked screen still stop them. This is dangerous, and it stays on until you turn it off.', 'agent 将可以使用系统设置、密码管理器等受保护的 app，点击系统弹窗，在密码框和安全输入中输入，并取用保留窗口。询问模式和锁屏仍会拦住它们。此项有风险，开启后一直有效，直到你关闭')}</div>
+      <div class="acts">${btn('unr-cancel', t('Cancel', '取消'))}${btn('unr-confirm', t('Turn On', '开启'), 'red')}</div></div>` : '';
+  const items = [
+    row(null, ud ? t('Agents can use your main and external displays via use_display under Autonomy Mode', 'Agent 可在自主模式约束下通过 use_display 使用你的主屏与副屏')
+                 : t('Off. Agents only operate on private virtual Agent Displays', '已关闭。Agent 仅使用独立的虚拟 Agent 显示器'), null,
+      ud ? sbtn('user-displays', t('Turn Off', '关闭')) : sbtn('user-displays', t('Turn On', '开启'), 'risk'),
+      { titleHtml: esc(t('Allow agents on your screens', '允许 agent 使用你的屏幕')) + (ud ? onTag : '') }),
+    row(null, un ? t('On. Agent Screen doesn’t stop agents at protected apps, macOS prompts, password fields or kept windows. Stays on until you turn it off', '已开启。Agent Screen 不再拦截受保护的 app、系统弹窗、密码框和保留窗口。你关闭前一直开启')
+                 : t('Off. Protected apps, macOS prompts, password fields and kept windows stay with you', '已关闭。受保护的 app、系统弹窗、密码框和保留窗口仍归你'), null,
+      un ? sbtn('unrestricted', t('Turn Off', '关闭')) : sbtn('unrestricted', t('Turn On…', '开启…'), 'risk'),
+      { titleHtml: esc(t('No restrictions', '不拦截任何弹窗与 app')) + (un ? onTag : '') }) + unConfirm,
+    row(null, t('Click the app in the Dock to get its window.', '点 Dock 里的 app 即可取回窗口。'), null,
+      sbtn('transit', S.transitOn ? t('Turn Off', '关闭') : t('Turn On', '开启')),
+      { titleHtml: esc(t('Returned Windows Wait in Transit', '归还的窗口先放中转区')) + `<span class="tag-exp">${t('Experimental', '实验性')}</span>` }),
+  ];
+  return section(t('Advanced', '高级'), items, `<div class="idetail">${t('Lifts protections or is experimental', '会放宽保护，或仍在实验')}</div>`, 'danger');
+}
+function renderHome() {
+  return `<div class="scroll"><div class="content">${homeHeader()}${attention()}${autonomySection()}${agentsSection()}
+    ${displaysSection()}${alertsSection()}${permissionsSection()}${updatesSection()}${advancedSection()}</div></div>`;
+}
+
+// ---------------------------------------------------------------- render
+function render() {
+  const win = document.getElementById('win');
+  const scrollTop = win.querySelector('.scroll')?.scrollTop || 0;
+  win.className = 'win ' + S.view + (S.dark ? '' : ' light');
+  document.body.className = S.dark ? '' : 'light-desk';
+  document.documentElement.lang = S.lang === 'en' ? 'en' : 'zh-Hans';
+  win.innerHTML = `<div class="traffic"><i></i><i></i><i></i></div>${S.view === 'setup' ? renderSetup() : renderHome()}`;
+  const sc = win.querySelector('.scroll'); if (sc) sc.scrollTop = scrollTop;
+  renderStrip(); renderNotes();
+}
+
+// ---------------------------------------------------------------- in-window behavior
+function later(ms, fn) { setTimeout(() => { fn(); render(); }, ms); }
+function client(id) { return rows().find(x => x.id === id); }
+document.getElementById('win').addEventListener('click', e => {
+  const el = e.target.closest('[data-a]');
+  if (!el) return;
+  const [a, arg] = el.dataset.a.split(':');
+  switch (a) {
+    case 'goto': { const k = +arg; if (S.view === 'home' || stepDone(k) || k <= S.step) { S.view = 'setup'; S.step = k; } break; }
+    case 'next': S.step = Math.min(3, S.step + 1); break;
+    case 'skip': if (S.step < 3) S.step++; else S.view = 'home'; break;
+    case 'finish': S.view = 'home'; break;
+    case 'grant':   // the app opens System Settings; the row waits, then turns green by itself
+      S[arg] = 'waiting'; render();
+      later(1600, () => { if (S[arg] === 'waiting') S[arg] = 'on'; });
+      return;
+    case 'relaunch': S.screen = 'on'; break;
+    case 'notif': S.notif = 'on'; break;
+    case 'ask-reset': S.reset = 'confirm'; break;
+    case 'reset-cancel': S.reset = 'idle'; break;
+    case 'reset-go': Object.assign(S, { reset: 'idle', screen: 'off', ax: 'off', notif: 'notasked', view: 'setup', step: 1 }); break;
+    case 'autonomy':
+      if (arg === 'yolo' && S.autonomy !== 'yolo') S.yoloConfirm = true;
+      else { S.autonomy = arg; S.yoloConfirm = false; S.yoloEnded = 'none'; }
+      break;
+    case 'yolo-cancel': S.yoloConfirm = false; break;
+    case 'yolo-confirm': S.autonomy = 'yolo'; S.yoloConfirm = false; break;
+    case 'glow': S.glow = true; later(4000, () => { S.glow = false; }); break;
+    case 'user-displays': S.userDisplays = !S.userDisplays; break;
+    case 'unrestricted': if (S.unrestricted) S.unrestricted = false; else S.unrestrictedConfirm = true; break;
+    case 'unr-cancel': S.unrestrictedConfirm = false; break;
+    case 'unr-confirm': S.unrestricted = true; S.unrestrictedConfirm = false; break;
+    case 'connect-all':
+      S.busy = 'all';
+      later(900, () => { S.busy = null; rows().forEach(r => { if (r.pill === 'notconnected' || r.pill === 'stale') r.pill = 'configured'; }); });
+      break;
+    case 'client-connect': case 'client-fix': case 'client-disconnect':
+      S.busy = arg;
+      later(700, () => { S.busy = null; const r = client(arg); r.pill = a === 'client-disconnect' ? 'notconnected' : 'configured'; });
+      break;
+    case 'toggle-other': S.otherOpen = !S.otherOpen; break;
+    case 'toggle-all': S.allOpen = !S.allOpen; break;
+    case 'copy': S.copied = arg; break;
+    case 'copy-prompt':   // simulate an agent loading the tools a moment after the paste
+      S.prompt = 'copied'; render();
+      later(2200, () => { if (S.prompt === 'copied') { S.prompt = 'done'; S.loaded = true; const cc = client('claude-code'); if (cc) cc.pill = 'live'; } });
+      return;
+    case 'reports': S.reportsOn = !S.reportsOn; break;
+    case 'colorsync': S.colorsync = 'busy'; later(1200, () => { S.colorsync = 'on'; }); break;
+    case 'wallpaper': S.wallpaper = arg; break;
+    case 'park': if (arg === 'auto') S.parkMode = 'auto'; else { S.parkMode = 'manual'; S.parkSide = arg; } break;
+    case 'channel': S.channel = arg; break;
+    case 'aero-setup': S.aerospace = 'on'; break;
+    case 'transit': S.transitOn = !S.transitOn; break;
+    case 'move': S.moving = 'copying'; later(1000, () => { S.moving = 'replace'; }); break;
+    case 'move-cancel': S.moving = 'idle'; break;
+    case 'move-replace': S.moving = 'copying'; break;
+    default: return;
+  }
+  render();
+});
+
+// ---------------------------------------------------------------- control strip
+const VIEWS = {
+  s1:   { view: 'setup', step: 1, screen: 'off', ax: 'off', notif: 'notasked', reset: 'idle', rows: 'fresh', loaded: false, prompt: 'waiting', temp: 'none', live: 0, review: 0 },
+  s2:   { view: 'setup', step: 2, screen: 'on', ax: 'on', notif: 'notasked', reset: 'idle', rows: 'fresh', loaded: false, prompt: 'waiting', live: 0, review: 0 },
+  s3:   { view: 'setup', step: 3, screen: 'on', ax: 'on', notif: 'notasked', rows: 'two', loaded: false, prompt: 'waiting', live: 0, review: 0 },
+  home: { view: 'home', screen: 'on', ax: 'on', notif: 'on', rows: 'two', loaded: true, prompt: 'done', spacesShared: false, aerospace: 'on', temp: 'none', colorsync: 'on', live: 1, review: 0 },
+  attn: { view: 'home', screen: 'on', ax: 'on', notif: 'on', rows: 'mixed', loaded: true, prompt: 'done', spacesShared: true, aerospace: 'on', temp: 'none', colorsync: 'missing', live: 1, review: 1 },
+  fresh:{ view: 'home', screen: 'on', ax: 'on', notif: 'notasked', rows: 'two', loaded: false, prompt: 'waiting', spacesShared: false, colorsync: 'missing', live: 0, review: 0 },
+  none: { view: 'home', screen: 'on', ax: 'on', notif: 'on', rows: 'empty', loaded: false, prompt: 'waiting', spacesShared: false, live: 0, review: 0 },
+};
+const SUB = {   // sub-states per step
+  1: [['Both off', { screen: 'off', ax: 'off', reset: 'idle' }], ['Waiting', { screen: 'waiting', ax: 'off', reset: 'idle' }], ['Still off', { screen: 'stuck', ax: 'off', reset: 'idle' }],
+      ['Reset confirm', { screen: 'stuck', ax: 'off', reset: 'confirm' }], ['Reset failed', { screen: 'stuck', ax: 'off', reset: 'failed' }],
+      ['Screen on, AX waiting', { screen: 'on', ax: 'waiting', reset: 'idle' }], ['Needs reopen', { screen: 'restart', ax: 'on', reset: 'idle' }], ['Both on', { screen: 'on', ax: 'on', reset: 'idle' }],
+      ['From Downloads', { temp: 'downloads', moving: 'idle' }]],
+  2: [['Fresh (3 to connect)', { rows: 'fresh', busy: null }], ['Mixed (stale + invalid)', { rows: 'mixed', loaded: false }], ['Probing', { rows: 'probing' }], ['None found', { rows: 'empty' }], ['All connected', { rows: 'two', loaded: false }]],
+  3: [['Waiting', { prompt: 'waiting', loaded: false }], ['Copied', { prompt: 'copied', loaded: false }], ['Success', { prompt: 'done', loaded: true, notif: 'notasked', notifOffered: true }], ['Success, notif on', { prompt: 'done', loaded: true, notif: 'on' }]],
+};
+const SELECTS = [
+  ['screen', 'Screen Rec.', [['off', 'off'], ['waiting', 'waiting'], ['stuck', 'still off'], ['on', 'on'], ['restart', 'needs reopen']]],
+  ['ax', 'Accessibility', [['off', 'off'], ['waiting', 'waiting'], ['stuck', 'still off'], ['on', 'on']]],
+  ['notif', 'Notifications', [['on', 'on'], ['notasked', 'not asked'], ['denied', 'denied'], ['unknown', 'unknown']]],
+  ['rows', 'Agent rows', [['mixed', 'mixed'], ['two', 'two configured'], ['fresh', 'fresh'], ['empty', 'none found'], ['probing', 'probing']]],
+  ['yoloEnded', 'YOLO ended', [['none', 'none'], ['locked', 'locked'], ['slept', 'slept'], ['switched', 'switched'], ['restarted', 'restarted']]],
+  ['colorsync', 'Smooth', [['missing', 'missing'], ['outdated', 'outdated'], ['busy', 'busy'], ['on', 'on'], ['error', 'error']]],
+  ['aerospace', 'AeroSpace', [['absent', 'absent'], ['on', 'on'], ['setup', 'not set up'], ['pinned', 'pinned']]],
+  ['ucRecommended', 'UC link', [['none', 'none'], ['left', 'left'], ['right', 'right']]],
+  ['spacesShared', 'Shared Spaces', [[false, 'no'], [true, 'yes']]],
+  ['hasCustom', 'Own picture', [[false, 'no'], [true, 'yes']]],
+  ['temp', 'Location', [['none', 'Applications'], ['dmg', 'disk image'], ['downloads', 'Downloads'], ['translocated', 'translocated']]],
+  ['moving', 'Move step', [['idle', 'idle'], ['replace', 'ask replace'], ['copying', 'copying'], ['failed', 'failed']]],
+];
+let lastView = 'attn';
+function viewKey() { return S.view === 'setup' ? 's' + S.step : lastView; }
+function renderStrip() {
+  const b = (k, v, l, on) => `<button data-k="${k}" data-v="${v}" class="${on ? 'on' : ''}">${l}</button>`;
+  const vk = viewKey();
+  let html = `<span class="tag">Prototype controls</span>`;
+  html += `<span class="grp"><span>Language</span>${b('lang','zh','中文',S.lang==='zh')}${b('lang','en','English',S.lang==='en')}</span>`;
+  html += `<span class="grp"><span>Appearance</span>${b('dark','true','Dark',S.dark)}${b('dark','false','Light',!S.dark)}</span>`;
+  html += `<span class="grp"><span>First launch</span>${b('v','s1','1 授权',vk==='s1')}${b('v','s2','2 接入',vk==='s2')}${b('v','s3','3 试一试',vk==='s3')}</span>`;
+  html += `<span class="grp"><span>Ready (home)</span>${b('v','attn','With attention',S.view==='home'&&vk==='attn')}${b('v','home','All good',S.view==='home'&&vk==='home')}${b('v','fresh','Never loaded',S.view==='home'&&vk==='fresh')}${b('v','none','Nothing connected',S.view==='home'&&vk==='none')}</span>`;
+  html += `<span class="grp"><span>Autonomy</span>${['ask','auto','yolo','confirm'].map(m => b('mode', m, m === 'confirm' ? 'YOLO confirm' : m, (S.yoloConfirm ? 'confirm' : S.autonomy) === m)).join('')}</span>`;
+  html += `<span class="grp"><span>Risky</span>${b('unr','confirm','No-restr. confirm',S.unrestrictedConfirm)}${b('unr','on','No-restr. on',S.unrestricted)}${b('ud','x','Your screens on',S.userDisplays)}</span>`;
+  html += `<div class="br"></div>`;
+  if (S.view === 'setup') html += `<span class="grp"><span>Step ${S.step} states</span>${SUB[S.step].map(([l], i) => b('sub', i, l, false)).join('')}</span><div class="br"></div>`;
+  html += SELECTS.map(([key, label, opts]) => `<span class="grp"><span>${label}</span><select data-k="${key}">${opts.map(([v, l]) =>
+      `<option value="${v}"${String(S[key]) === String(v) ? ' selected' : ''}>${l}</option>`).join('')}</select></span>`).join('');
+  document.getElementById('strip').innerHTML = html;
+}
+function setKey(key, raw) {
+  const v = raw === 'true' ? true : raw === 'false' ? false : raw;
+  if (key === 'v') { if (!v.startsWith('s')) lastView = v; Object.assign(S, { busy: null, reset: 'idle', moving: 'idle', yoloConfirm: false, unrestrictedConfirm: false, allOpen: false, otherOpen: false }, VIEWS[v]); loadRows(); }
+  else if (key === 'sub') { Object.assign(S, SUB[S.step][+v][1]); if ('rows' in SUB[S.step][+v][1] || 'loaded' in SUB[S.step][+v][1]) loadRows(); }
+  else if (key === 'mode') { if (v === 'confirm') { if (S.autonomy === 'yolo') S.autonomy = 'ask'; S.yoloConfirm = true; } else { S.autonomy = v; S.yoloConfirm = false; } if (S.view !== 'home') { S.view = 'home'; } }
+  else if (key === 'unr') { S.view = 'home'; if (v === 'confirm') { S.unrestricted = false; S.unrestrictedConfirm = true; } else { S.unrestricted = !S.unrestricted; S.unrestrictedConfirm = false; } }
+  else if (key === 'ud') { S.view = 'home'; S.userDisplays = !S.userDisplays; }
+  else { S[key] = v; if (key === 'rows') loadRows(); }
+  render();
+}
+document.getElementById('strip').addEventListener('click', e => { const b = e.target.closest('button[data-k]'); if (b) setKey(b.dataset.k, b.dataset.v); });
+document.getElementById('strip').addEventListener('change', e => { const s = e.target.closest('select[data-k]'); if (s) setKey(s.dataset.k, s.value); });
+
+// ---------------------------------------------------------------- notes beside the window
+function renderNotes() {
+  document.getElementById('notes').innerHTML = `
+  <p><b>首次启动和日常是两个画面。</b>首次启动走三步：授权、接入 agent、试一试，标题栏有步骤指示，每步都能点“稍后”跳过。第 3 步在 agent 加载工具时自动变绿，这是成功的时刻。</p>
+  <p><b>请求放到用得上的时候。</b>通知在第 3 步成功后才问，因为它只在 agent 求助或结束时有用；流畅切换显示器等 agent 真开过显示器后，才在主页给一张不带橙色的建议卡。</p>
+  <p><b>主页第一屏回答三件事：</b>谁接入了（Claude Code 实时连入、在用与待查看的显示器数，数据来自 core.displays，与 Peek 一致）、当前自主模式（整行三段控件和一句说明）、哪里坏了（求助卡片样式：橙色手形、待处理标记、橙色按钮）。</p>
+  <p><b>行不再带 34 pt 图标。</b>状态只在右侧出现一次（已开启、按钮、segmented）。路径过期和配置有误的客户端排在最前，未接入的客户端和“其他客户端”收进“全部客户端”。测试指令行移到第 3 步，主页只在已配置但从未加载时给一张“试一试”入口。</p>
+  <p><b>危险开关单独成组。</b>“允许 agent 使用你的屏幕”“不拦截任何弹窗与 app”和实验性的中转区放进底部“高级”，红色描边，开启按钮用红色，确认框不变。YOLO 时自主模式整组也描红。</p>
+  <p><b>宽度保持 520。</b>两种画面都是单列；求助卡片原本 320 宽，放进 456 的内容区仍然只占两行。主页去掉了底部的说明和“完成”按钮，权限说明挪到权限组下方。引导页固定 680 高，按钮位置不跳。</p>`;
+}
+
+// URL hash presets: #lang=en&v=s1&sub=2
+const params = new URLSearchParams(location.hash.slice(1));
+loadRows();
+setKey('v', 'attn');
+for (const [k, v] of params) if (k !== 'scroll') setKey(k, v);
+render();
+if (params.get('scroll')) { const s = document.querySelector('.scroll'); if (s) s.scrollTop = params.get('scroll') === 'end' ? s.scrollHeight : +params.get('scroll'); }
+</script>
+</body>
+</html>

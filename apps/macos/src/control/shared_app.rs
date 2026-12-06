@@ -318,6 +318,22 @@ fn user_key_or_click_since(since: Instant) -> bool {
     })
 }
 
+/// Advance the per-guard focus-read baseline only when neither the gap since
+/// the previous baseline nor the focus read itself observed user key/click
+/// activity. Otherwise keep the earlier baseline so a pending user window
+/// switch that had not settled yet during a `Kept` check is never discarded
+/// before a subsequent write or check.
+fn advance_last_read_started(
+    last_read_started: &mut Instant,
+    read_started: Instant,
+    acted_since_prev: bool,
+    acted_during_read: bool,
+) {
+    if !acted_since_prev && !acted_during_read {
+        *last_read_started = read_started;
+    }
+}
+
 /// Snapshot captured before an accessibility action on a shared front app so
 /// post-action focus checks can distinguish a real switch to a user window
 /// from focus theft to an agent window, sheet, or newly opened dialog.
@@ -331,14 +347,13 @@ struct FocusGuard {
     user_windows_before: Vec<u32>,
     /// Capture timestamp before `windows_of` and live focus read. Immutable for
     /// the guard's lifetime so a brand-new standard window on the user's display
-    /// after ANY user input since capture is consistently classified `Unknown`
-    /// (never raising stale focus over a user's `Cmd+N` window and never
-    /// silently adopting a delayed agent-opened standard window).
+    /// or any later focus theft after user input since capture is never
+    /// misclassified into raising a stale window over an in-flight user switch.
     activity_since: Instant,
-    /// Start timestamp of the most recent focus read on this guard (initialized
-    /// from capture and preserved across immediate and post-watch `check_sync`
-    /// passes) so user input during the AX write or watch interval is always
-    /// reflected in `acted_since_prev` on the next check's first sample.
+    /// Start timestamp of the most recent calm focus read on this guard
+    /// (initialized from capture and never advanced past observed user input)
+    /// so user input during an AX write, readback poll, or watch interval stays
+    /// visible to subsequent checks.
     last_read_started: std::sync::Arc<std::sync::Mutex<Instant>>,
     /// True if user key/click input arrived during capture's live-focus read
     /// (even after one re-read), so `current_user_window` may be stale and
@@ -430,9 +445,8 @@ impl FocusGuard {
             let acted = user_key_or_click_since(read_started);
             (focused, acted, read_started)
         };
-        let (first_win, first_acted, first_started) = read_live();
+        let (first_win, first_acted, _first_started) = read_live();
         let retry_full = first_acted.then(read_live);
-        let last_capture_read = retry_full.map_or(first_started, |(_, _, started)| started);
         let retry = retry_full.map(|(w, a, _)| (w, a));
         let (live_user, capture_ambiguous) =
             resolve_capture_live((first_win, first_acted), retry, b.focused);
@@ -451,14 +465,22 @@ impl FocusGuard {
             agent_host,
             user_windows_before,
             activity_since: captured_at,
-            last_read_started: std::sync::Arc::new(std::sync::Mutex::new(last_capture_read)),
+            last_read_started: std::sync::Arc::new(std::sync::Mutex::new(captured_at)),
             capture_ambiguous,
             known_stolen_new: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             known_ambiguous_new: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
-    fn check_sync(&self, what: &str) -> Result<(), ControlError> {
+    fn check_sync(
+        &self,
+        what: &str,
+        stopped: &dyn Fn() -> bool,
+        stopped_err: &dyn Fn() -> ControlError,
+    ) -> Result<(), ControlError> {
+        if stopped() {
+            return Err(stopped_err());
+        }
         let pid = self.beside.target.pid;
         if crate::mac::input::front() != Some(pid) {
             return Ok(());
@@ -489,18 +511,23 @@ impl FocusGuard {
             || {
                 // Capture `read_started` BEFORE querying `acted_since_prev` so
                 // the `[prev, ...]` and `[read_started, ...]` intervals overlap
-                // with zero gap across both within-check and post-watch reads.
+                // with zero gap, and only advance `last_read_started` when no
+                // user input was observed in `[prev, end_of_read]`.
                 let read_started = Instant::now();
-                let prev = {
-                    let mut slot = last_read_started.lock().unwrap_or_else(|e| e.into_inner());
-                    let prev = *slot;
-                    *slot = read_started;
-                    prev
-                };
+                let prev = *last_read_started.lock().unwrap_or_else(|e| e.into_inner());
                 let acted_before = user_key_or_click_since(activity_since);
                 let acted_since_prev = user_key_or_click_since(prev);
                 let window = ax::focused_window_or_sheet_id(pid);
                 let acted_during_read = user_key_or_click_since(read_started);
+                {
+                    let mut slot = last_read_started.lock().unwrap_or_else(|e| e.into_inner());
+                    advance_last_read_started(
+                        &mut slot,
+                        read_started,
+                        acted_since_prev,
+                        acted_during_read,
+                    );
+                }
                 FocusedSample {
                     window,
                     acted_before,
@@ -523,17 +550,23 @@ impl FocusGuard {
                 }
             },
             |target_user, allowed| {
+                if stopped() {
+                    return;
+                }
                 let _ = ax::make_main_if(
                     WindowTarget {
                         pid,
                         window_id: target_user,
                     },
-                    allowed,
+                    || !stopped() && allowed() && !stopped(),
                 );
             },
             |target_user| {
                 let start = Instant::now();
                 loop {
+                    if stopped() {
+                        return false;
+                    }
                     if ax::focused_window_or_sheet_id(pid) == Some(target_user) {
                         return true;
                     }
@@ -544,6 +577,9 @@ impl FocusGuard {
                 }
             },
         );
+        if stopped() {
+            return Err(stopped_err());
+        }
         {
             let mut stolen = self
                 .known_stolen_new
@@ -817,7 +853,9 @@ fn check_and_restore_with_history(
                     return ResolvedFocus {
                         status: FocusStatus::Stolen(w),
                         switched_user_window: switched,
-                        ambiguous_switch: ambiguous_switch || sample.acted_since_prev,
+                        ambiguous_switch: ambiguous_switch
+                            || sample.acted_before
+                            || sample.acted_since_prev,
                     };
                 }
                 Some(w) if known_ambiguous_new.contains(&w) => {
@@ -864,7 +902,7 @@ fn check_and_restore_with_history(
                         known_ambiguous_new.push(w);
                     }
                     if matches!(looked_up, FocusStatus::Unknown)
-                        || (sample.acted_since_prev
+                        || ((sample.acted_before || sample.acted_since_prev)
                             && !matches!(looked_up, FocusStatus::UserSwitched(_)))
                     {
                         ambiguous_switch = true;
@@ -885,7 +923,7 @@ fn check_and_restore_with_history(
                             && sample.acted_during_read);
                     if settled_on_w {
                         let ambiguous = ambiguous_switch
-                            || (after.acted_since_prev
+                            || ((after.acted_before || after.acted_since_prev)
                                 && !matches!(looked_up, FocusStatus::UserSwitched(_)));
                         return ResolvedFocus {
                             status: looked_up,
@@ -928,7 +966,8 @@ fn check_and_restore_with_history(
             status: final_status,
             switched_user_window: switched,
             ambiguous_switch: ambiguous_switch
-                || (sample.acted_since_prev && matches!(final_status, FocusStatus::Stolen(_))),
+                || ((sample.acted_before || sample.acted_since_prev)
+                    && matches!(final_status, FocusStatus::Stolen(_))),
         }
     };
 
@@ -1071,11 +1110,25 @@ fn focus_unknown_message(what: &str, app: &str, user: &str) -> String {
 }
 
 /// Run `guard.check_sync` in a single worker closure so reading, rechecking,
-/// restoring, and verifying focus never race across thread hops.
-async fn check_focus(guard: &FocusGuard, what: &str, cx: &AsyncApp) -> Result<(), ControlError> {
+/// restoring, and verifying focus never race across thread hops. Never
+/// restores focus once Takeover has stopped `forwarder`.
+async fn check_focus(
+    guard: &FocusGuard,
+    what: &str,
+    forwarder: &crate::mac::input::Forwarder,
+    stopped_err: impl Fn() -> ControlError + Send + Sync + 'static,
+    cx: &AsyncApp,
+) -> Result<(), ControlError> {
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let guard = guard.clone();
     let what = what.to_string();
-    off(cx, move || guard.check_sync(&what)).await
+    let stop_check = forwarder.clone();
+    off(cx, move || {
+        guard.check_sync(&what, &|| stop_check.agent_stopped(), &stopped_err)
+    })
+    .await
 }
 
 /// Checks focus right after an accessibility action, before `watch` runs,
@@ -1100,6 +1153,7 @@ where
 
 /// A click in the agent's window beside the user's. Nothing is posted: a
 /// field under the point is picked for `type`, a control pressed.
+#[allow(clippy::too_many_arguments)]
 pub async fn click(
     id: DisplayId,
     point: (f64, f64),
@@ -1107,6 +1161,7 @@ pub async fn click(
     left: bool,
     count: i64,
     modifiers: bool,
+    forwarder: &crate::mac::input::Forwarder,
     cx: &AsyncApp,
 ) -> Result<Value, ControlError> {
     let n = names(b);
@@ -1124,7 +1179,7 @@ pub async fn click(
             ),
         ));
     }
-    press_at(id, point, b.target, why, Some(b), cx).await
+    press_at(id, point, b.target, why, Some(b), forwarder, cx).await
 }
 
 /// Why nothing is posted to a window of the user's front app whose
@@ -1253,6 +1308,7 @@ pub async fn element_refusal(
 /// accessibility didn't say which window has focus. Nothing is posted,
 /// as beside the user's window: a press or a picked field through
 /// accessibility, or a refusal.
+#[allow(clippy::too_many_arguments)]
 pub async fn click_unverified(
     id: DisplayId,
     point: (f64, f64),
@@ -1260,6 +1316,7 @@ pub async fn click_unverified(
     left: bool,
     count: i64,
     modifiers: bool,
+    forwarder: &crate::mac::input::Forwarder,
     cx: &AsyncApp,
 ) -> Result<Value, ControlError> {
     let why = unverified(target, "click");
@@ -1271,7 +1328,7 @@ pub async fn click_unverified(
             ),
         ));
     }
-    press_at(id, point, target, why, None, cx).await
+    press_at(id, point, target, why, None, forwarder, cx).await
 }
 
 /// A posted press, drag or click on `at` that would reach a window of the
@@ -1378,8 +1435,22 @@ async fn press_at(
     target: WindowTarget,
     why: String,
     check: Option<Beside>,
+    forwarder: &crate::mac::input::Forwarder,
     cx: &AsyncApp,
 ) -> Result<Value, ControlError> {
+    let stopped_before = move || {
+        ControlError::takeover(format!(
+            "the user took over display {id} during the click, and nothing was sent. Call wait_for_control to wait until they hand it back."
+        ))
+    };
+    let stopped_after = move || {
+        ControlError::takeover(format!(
+            "the user took over display {id} during the click, and nothing more was sent; the press may already have landed. Call wait_for_control to wait until they hand it back."
+        ))
+    };
+    if forwarder.agent_stopped() {
+        return Err(stopped_before());
+    }
     let hit = off(cx, move || {
         let hit = beside::hit(target, point);
         match hit {
@@ -1417,6 +1488,9 @@ async fn press_at(
             ));
         }
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_before());
+    }
     PICKED.with(|p| {
         p.borrow_mut().insert(
             id,
@@ -1468,26 +1542,49 @@ async fn press_at(
         ));
     }
     let started = Instant::now();
+    if forwarder.agent_stopped() {
+        return Err(stopped_before());
+    }
     let watcher = match press_check() {
         true => Some(Watcher::new(id, target, &element, cx).await),
         false => None,
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_before());
+    }
     let before = match &watcher {
         Some(w) => Some(w.read(true, true, cx).await),
         None => None,
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_before());
+    }
     let read = started.elapsed();
     // Capture live user focus AFTER acquiring the App Turn right before
     // `AXPress` (and after Watcher::new + baseline read) so neither watch
-    // setup nor an App Turn wait can separate capture from the press.
+    // setup nor an App Turn wait can separate capture from the press, while
+    // aborting before mutating Accessibility if Takeover has started.
+    let stop_check = forwarder.clone();
     let (pressed, guard) = off(cx, move || {
+        if stop_check.agent_stopped() {
+            return (None, None);
+        }
         let mut guard = None;
-        let pressed = ax::action_result_prepared(element.get(), "AXPress", || {
+        let pressed = ax::action_result_if(element.get(), "AXPress", || {
+            if stop_check.agent_stopped() {
+                return false;
+            }
             guard = check.map(FocusGuard::capture);
+            !stop_check.agent_stopped()
         });
         (pressed, guard)
     })
     .await;
+    let pressed = match pressed {
+        None if forwarder.agent_stopped() => return Err(stopped_before()),
+        None => ax::Action::NotTaken,
+        Some(action) => action,
+    };
     if pressed == ax::Action::NotTaken {
         return Err(blocked(
             target,
@@ -1498,20 +1595,30 @@ async fn press_at(
     }
     let what_pressed = format!("The press on \"{label}\"");
     let watch = match (&watcher, before) {
-        (Some(w), Some(before)) => Some(w.after(before, cx)),
+        (Some(w), Some(before)) => Some(w.after(before, forwarder, cx)),
         _ => None,
     };
-    let seen = check_around(
+    let seen = match check_around(
         || async {
+            if forwarder.agent_stopped() {
+                return Err(stopped_after());
+            }
             match &guard {
-                Some(g) => check_focus(g, &what_pressed, cx).await,
+                Some(g) => check_focus(g, &what_pressed, forwarder, stopped_after, cx).await,
                 None => Ok(()),
             }
         },
         watch,
     )
     .await?
-    .unwrap_or(Effect::Unknown);
+    {
+        Some(Ok(seen)) => seen,
+        Some(Err(())) => return Err(stopped_after()),
+        None => Effect::Unknown,
+    };
+    if forwarder.agent_stopped() {
+        return Err(stopped_after());
+    }
     log::info!(
         "shared app: press on {label:?}: {seen:?}, before {} ms, all {} ms",
         read.as_millis(),
@@ -1631,18 +1738,30 @@ impl Watcher {
     }
 
     /// Watch for the press's effect, up to `EFFECT_WAIT`: the cheap
-    /// signals every 50 ms, the whole page once at the end.
-    async fn after(&self, before: Watch, cx: &AsyncApp) -> Effect {
+    /// signals every 50 ms, the whole page once at the end. Returns `Err(())`
+    /// if Takeover starts while polling.
+    async fn after(
+        &self,
+        before: Watch,
+        forwarder: &crate::mac::input::Forwarder,
+        cx: &AsyncApp,
+    ) -> Result<Effect, ()> {
         let started = Instant::now();
         loop {
+            if forwarder.agent_stopped() {
+                return Err(());
+            }
             let last = started.elapsed() >= EFFECT_WAIT;
             let now = self.read(false, last, cx).await;
+            if forwarder.agent_stopped() {
+                return Err(());
+            }
             let seen = effect(before, now);
             if seen == Effect::Seen {
                 log::info!("shared app: a press changed {before:?} to {now:?}");
             }
             if seen == Effect::Seen || last {
-                return seen;
+                return Ok(seen);
             }
             cx.background_executor()
                 .timer(Duration::from_millis(50))
@@ -1705,8 +1824,17 @@ pub async fn type_text(
     b: Beside,
     text: &str,
     posted: usize,
+    forwarder: &crate::mac::input::Forwarder,
     cx: &AsyncApp,
 ) -> Result<Value, ControlError> {
+    let stopped_err = || {
+        ControlError::takeover(format!(
+            "the user took over display {id}; nothing more was sent. Call wait_for_control to wait until they hand it back."
+        ))
+    };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let n = names(b);
     let before = match posted {
         0 => String::new(),
@@ -1733,9 +1861,22 @@ pub async fn type_text(
         ))
     };
     let (field, last) = resolve(id, b, cx).await.map_err(&fail)?;
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let target = b.target;
     let typed = text.to_string();
+    let stop_check = forwarder.clone();
     let (result, field, label) = off(cx, move || {
+        let is_stopped = || stop_check.agent_stopped();
+        let stopped_err_worker = || {
+            ControlError::takeover(format!(
+                "the user took over display {id}; nothing more was sent. Call wait_for_control to wait until they hand it back."
+            ))
+        };
+        if is_stopped() {
+            return (Ok(Err(WriteError::Stopped)), field, String::new());
+        }
         if !beside::takes_text(field.get(), target) {
             let label = beside::label(field.get());
             return (
@@ -1752,6 +1893,7 @@ pub async fn type_text(
             field.get(),
             &typed,
             last.as_ref(),
+            &is_stopped,
             || {
                 FocusGuard::refresh(&mut guard.borrow_mut(), b);
             },
@@ -1760,7 +1902,7 @@ pub async fn type_text(
                     .borrow()
                     .as_ref()
                     .expect("before_write captures FocusGuard before check_focus")
-                    .check_sync("The text")
+                    .check_sync("The text", &is_stopped, &stopped_err_worker)
             },
         );
         (outcome, field, label)
@@ -1768,6 +1910,7 @@ pub async fn type_text(
     .await;
     let selection = match result? {
         Ok(selection) => selection,
+        Err(WriteError::Stopped) => return Err(stopped_err()),
         Err(WriteError::Refused(why)) => return Err(fail(why)),
         Err(WriteError::Unverified(why)) => {
             return Err(ControlError::failed(format!(
@@ -1777,6 +1920,9 @@ pub async fn type_text(
             )));
         }
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     keep_selection(id, &field, selection);
     Ok(json!({
         "route": "accessibility",
@@ -1797,8 +1943,17 @@ pub async fn key(
     b: Beside,
     chord: KeyChord,
     name: &str,
+    forwarder: &crate::mac::input::Forwarder,
     cx: &AsyncApp,
 ) -> Result<(String, Option<bool>), ControlError> {
+    let stopped_err = move || {
+        ControlError::takeover(format!(
+            "the user took over display {id}; nothing more was sent. Call wait_for_control to wait until they hand it back."
+        ))
+    };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let route = key_route(Front::OtherFocused, chord);
     if route == KeyRoute::Refuse {
         return Err(refusal(b, &format!("the key {name}")));
@@ -1815,12 +1970,15 @@ pub async fn key(
         )
     };
     if let KeyRoute::FocusNext | KeyRoute::FocusPrevious = route {
-        return tab(id, b, route == KeyRoute::FocusNext, name, cx)
+        return tab(id, b, route == KeyRoute::FocusNext, name, forwarder, cx)
             .await
             .map(|note| (note, None))
             .map_err(|e| e.unwrap_or_else(fail));
     }
     let (element, last) = resolve(id, b, cx).await.map_err(&fail)?;
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let target = b.target;
     let what_key = format!("The key {name}");
     // Return that will press: its effect is watched.
@@ -1828,16 +1986,35 @@ pub async fn key(
         let e = ax::Sendable(element.get().clone());
         off(cx, move || beside::confirm_acts(e.get())).await
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let watcher = match presses {
         true => Some(Watcher::new(id, target, &element, cx).await),
         false => None,
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let before = match &watcher {
         Some(w) => Some(w.read(true, true, cx).await),
         None => None,
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let what_for_worker = what_key.clone();
+    let stop_check = forwarder.clone();
     let (done, element, guard, already_checked) = off(cx, move || {
+        let is_stopped = || stop_check.agent_stopped();
+        let stopped_err_worker = || {
+            ControlError::takeover(format!(
+                "the user took over display {id}; nothing more was sent. Call wait_for_control to wait until they hand it back."
+            ))
+        };
+        if is_stopped() {
+            return (Ok(Err(WriteError::Stopped)), element, None, false);
+        }
         let e = element.get();
         let label = beside::label(e);
         let guard = std::cell::RefCell::new(None::<FocusGuard>);
@@ -1849,29 +2026,25 @@ pub async fn key(
                 .borrow()
                 .as_ref()
                 .expect("before_write captures FocusGuard before check_focus")
-                .check_sync(&what_for_worker)
+                .check_sync(&what_for_worker, &is_stopped, &stopped_err_worker)
         };
         let mut already_checked = false;
         let done = match route {
-            KeyRoute::Confirm => Ok(beside::confirm(e, capture)
-                .map(|(action, answer)| (format!("its {action} action"), None, Some(answer)))
-                .map_err(WriteError::Refused)),
+            KeyRoute::Confirm => Ok(beside::confirm(e, &is_stopped, capture)
+                .map(|(action, answer)| (format!("its {action} action"), None, Some(answer)))),
             KeyRoute::Cancel => {
                 already_checked = true;
-                beside::cancel(e, &label, capture, check_now)
+                beside::cancel(e, &label, &is_stopped, capture, check_now)
                     .map(|res| res.map(|()| ("its AXCancel action".to_string(), None, None)))
             }
             KeyRoute::SelectAll | KeyRoute::DeleteBackward if !beside::takes_text(e, target) => Ok(
                 Err(WriteError::Refused(format!("\"{label}\" is no text field"))),
             ),
-            KeyRoute::SelectAll => Ok(Ok((
-                "selecting its text".into(),
-                Some(beside::select_all(e, capture)),
-                None,
-            ))),
+            KeyRoute::SelectAll => Ok(beside::select_all(e, &is_stopped, capture)
+                .map(|s| ("selecting its text".into(), Some(s), None))),
             KeyRoute::DeleteBackward => {
                 already_checked = true;
-                beside::delete_backward(e, last.as_ref(), capture, check_now)
+                beside::delete_backward(e, last.as_ref(), &is_stopped, capture, check_now)
                     .map(|res| res.map(|s| ("deleting through its value".into(), Some(s), None)))
             }
             KeyRoute::Post | KeyRoute::Refuse | KeyRoute::FocusNext | KeyRoute::FocusPrevious => {
@@ -1888,6 +2061,7 @@ pub async fn key(
     .await;
     let ((how, selection, answer), label) = match done? {
         Ok(ok) => ok,
+        Err(WriteError::Stopped) => return Err(stopped_err()),
         Err(WriteError::Refused(why)) => return Err(fail(why)),
         Err(WriteError::Unverified(why)) => {
             return Err(ControlError::failed(format!(
@@ -1897,27 +2071,41 @@ pub async fn key(
             )));
         }
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     if let Some(selection) = selection {
         keep_selection(id, &element, selection);
     }
     let watch = match (before, answer, &watcher) {
-        (Some(before), Some(_), Some(w)) => Some(w.after(before, cx)),
+        (Some(before), Some(_), Some(w)) => Some(w.after(before, forwarder, cx)),
         _ => None,
     };
     let seen = if already_checked && watch.is_none() {
         None
     } else {
-        check_around(
+        match check_around(
             || async {
+                if forwarder.agent_stopped() {
+                    return Err(stopped_err());
+                }
                 match &guard {
-                    Some(g) => check_focus(g, &what_key, cx).await,
+                    Some(g) => check_focus(g, &what_key, forwarder, stopped_err, cx).await,
                     None => Ok(()),
                 }
             },
             watch,
         )
         .await?
+        {
+            Some(Ok(seen)) => Some(seen),
+            Some(Err(())) => return Err(stopped_err()),
+            None => None,
+        }
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let what = format!(
         "{app} is the user's front app with their window {user} focused, so {name} was not posted: it went to \"{label}\" in your window through accessibility, by {how}",
         app = n.app,
@@ -1927,6 +2115,25 @@ pub async fn key(
         (Some(answer), Some(seen)) => outcome(&what, answer, seen),
         _ => Ok((format!("{what}."), None)),
     }
+}
+
+/// Complete `tab` after `AXFocused` lands: read the element's frame point and
+/// run `check_focus` again so asynchronous focus theft during the final
+/// `ax::frame` read is always caught.
+fn finish_tab_with<T, E>(
+    stopped: &dyn Fn() -> bool,
+    read_point: impl FnOnce() -> T,
+    mut check_focus: impl FnMut() -> Result<(), E>,
+) -> Result<Result<T, WriteError>, E> {
+    if stopped() {
+        return Ok(Err(WriteError::Stopped));
+    }
+    let point = read_point();
+    if stopped() {
+        return Ok(Err(WriteError::Stopped));
+    }
+    check_focus()?;
+    Ok(Ok(point))
 }
 
 /// Tab or shift+Tab beside the user's window: focus moves to the next or
@@ -1939,42 +2146,75 @@ async fn tab(
     b: Beside,
     forward: bool,
     name: &str,
+    forwarder: &crate::mac::input::Forwarder,
     cx: &AsyncApp,
 ) -> Result<String, Result<ControlError, String>> {
+    let stopped_err = || {
+        Ok(ControlError::takeover(format!(
+            "the user took over display {id}; nothing more was sent. Call wait_for_control to wait until they hand it back."
+        )))
+    };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     // From what the last click or Tab picked; with nothing picked, from
     // the page's focused element or its start.
     let from = resolve(id, b, cx).await.ok().map(|(e, _)| e);
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let target = b.target;
     let what_key = format!("The key {name}");
+    let stop_check = forwarder.clone();
     let moved = off(cx, move || {
+        let is_stopped = || stop_check.agent_stopped();
+        let stopped_err_worker = || {
+            ControlError::takeover(format!(
+                "the user took over display {id}; nothing more was sent. Call wait_for_control to wait until they hand it back."
+            ))
+        };
+        if is_stopped() {
+            return Ok(Err(WriteError::Stopped));
+        }
         let guard = std::cell::RefCell::new(None::<FocusGuard>);
-        beside::tab(
+        let check_now = || {
+            guard
+                .borrow()
+                .as_ref()
+                .expect("before_write captures FocusGuard before check_focus")
+                .check_sync(&what_key, &is_stopped, &stopped_err_worker)
+        };
+        let (element, label) = match beside::tab(
             target,
             from.as_ref().map(|e| e.get()),
             forward,
+            &is_stopped,
             || {
                 FocusGuard::refresh(&mut guard.borrow_mut(), b);
             },
+            check_now,
+        )? {
+            Ok(ok) => ok,
+            Err(err) => return Ok(Err(err)),
+        };
+        let point = match finish_tab_with(
+            &is_stopped,
             || {
-                guard
-                    .borrow()
-                    .as_ref()
-                    .expect("before_write captures FocusGuard before check_focus")
-                    .check_sync(&what_key)
-            },
-        )
-        .map(|res| {
-            res.map(|(element, label)| {
-                let point = ax::frame(&element)
+                ax::frame(&element)
                     .map(|f| (f.x + f.width / 2.0, f.y + f.height / 2.0))
-                    .unwrap_or_default();
-                (ax::Sendable(element), label, point)
-            })
-        })
+                    .unwrap_or_default()
+            },
+            check_now,
+        )? {
+            Ok(point) => point,
+            Err(err) => return Ok(Err(err)),
+        };
+        Ok(Ok((ax::Sendable(element), label, point)))
     })
     .await;
     let (element, label, point) = match moved.map_err(Ok)? {
         Ok(ok) => ok,
+        Err(WriteError::Stopped) => return Err(stopped_err()),
         Err(WriteError::Refused(why)) => return Err(Err(why)),
         Err(WriteError::Unverified(why)) => {
             let n = names(b);
@@ -1985,6 +2225,9 @@ async fn tab(
             ))));
         }
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     PICKED.with(|p| {
         p.borrow_mut().insert(
             id,
@@ -2436,7 +2679,7 @@ mod tests {
                 let n = reads.get();
                 reads.set(n + 1);
                 match n {
-                    0..=2 => sample(Some(moved_user_win), true, false),
+                    0..=2 => sample(Some(moved_user_win), false, false),
                     _ => sample(Some(USER_OTHER), true, false),
                 }
             },
@@ -2601,8 +2844,8 @@ mod tests {
         assert_eq!(out, Err(FocusOutcome::Unknown { user_window: USER }));
 
         // Case 7b: Input arriving AFTER `read_focused()` (during placement lookup)
-        // of a brand-new standard window -> IdleThroughout during read -> Stolen
-        // and restores USER even after the user begins typing into it.
+        // of a brand-new standard window cannot distinguish typing into it from
+        // a user window switch -> refuses raising stale USER (`Unknown`).
         let user_keyed_during_lookup = Cell::new(false);
         let wrote = RefCell::new(Vec::new());
         let out = check_and_restore_with(
@@ -2623,15 +2866,8 @@ mod tests {
             },
             |target| target == USER,
         );
-        assert_eq!(*wrote.borrow(), vec![USER]);
-        assert_eq!(
-            out,
-            Err(FocusOutcome::Stolen {
-                took: NEW_DIALOG,
-                restored: true,
-                user_window: USER,
-            })
-        );
+        assert!(wrote.borrow().is_empty());
+        assert_eq!(out, Err(FocusOutcome::Unknown { user_window: USER }));
 
         // Case 7c: Focus briefly bounces NEW_DIALOG -> USER_OTHER -> NEW_DIALOG
         // across the 2 passes of `resolve_focus` -> `known_stolen` persisted in
@@ -2710,8 +2946,10 @@ mod tests {
         );
 
         // Case 8: Two-check watch sequence: Check 1 sees user switch USER -> USER_OTHER
-        // and returns `Ok(Some(USER_OTHER))`; Check 2 uses updated target USER_OTHER
-        // when AGENT steals focus during the watch.
+        // and returns `Ok(Some(USER_OTHER))`; Check 2 uses updated target USER_OTHER.
+        // Because user input happened since capture (`acted_before: true`), an
+        // earlier second switch or shortcut may still be in flight, so Check 2
+        // refuses raising USER_OTHER (`Unknown`) rather than risking a stale raise.
         let mut target_user = USER;
         let out1 = check_and_restore_with(
             target_user,
@@ -2745,12 +2983,10 @@ mod tests {
             },
             |target| target == USER_OTHER,
         );
-        assert_eq!(restored_target.get(), USER_OTHER);
+        assert_eq!(restored_target.get(), 0);
         assert_eq!(
             out2,
-            Err(FocusOutcome::Stolen {
-                took: AGENT,
-                restored: true,
+            Err(FocusOutcome::Unknown {
                 user_window: USER_OTHER,
             })
         );
@@ -3766,5 +4002,96 @@ mod tests {
         assert_eq!(out_14, Err(FocusOutcome::Unknown { user_window: 20 }));
         assert!(raised.is_empty());
         assert!(ambiguous_14.contains(&77));
+
+        // 15. Intervening `Kept` check with `acted_since_prev: true` must NOT
+        // advance `last_read_started`, AND a subsequent known-agent check with
+        // `acted_before: true` (even if `acted_since_prev: false`) must NOT
+        // raise stale A over an in-flight user window switch B.
+        let t0 = std::time::Instant::now() - std::time::Duration::from_secs(2);
+        let t1 = std::time::Instant::now();
+        let mut last = t0;
+        super::advance_last_read_started(&mut last, t1, true, false);
+        assert_eq!(last, t0, "acted_since_prev must keep previous baseline");
+        super::advance_last_read_started(&mut last, t1, false, true);
+        assert_eq!(last, t0, "acted_during_read must keep previous baseline");
+        super::advance_last_read_started(&mut last, t1, false, false);
+        assert_eq!(
+            last, t1,
+            "calm read with no user input may advance baseline"
+        );
+
+        let mut stolen_15 = Vec::new();
+        let mut ambiguous_15 = Vec::new();
+        // Check 1: user clicked B during AXValue readback, AX still reads A -> Kept.
+        let out_15a = check_and_restore_with_history(
+            10,
+            99,
+            None,
+            &[10, 20],
+            false,
+            &mut stolen_15,
+            &mut ambiguous_15,
+            || FocusedSample {
+                window: Some(10),
+                acted_before: true,
+                acted_during_read: false,
+                acted_since_prev: true,
+            },
+            |_| WindowPlacement::UserDisplay {
+                standard: Some(true),
+            },
+            |_, _| panic!("Kept must not restore"),
+            |_| true,
+        );
+        assert_eq!(out_15a, Ok(None));
+        // Check 2: B settled and trailing caret write stole focus to AGENT (99).
+        // Even if `acted_since_prev` were false, preserved `acted_before: true`
+        // refuses raising stale A (10).
+        let mut raised = Vec::new();
+        let out_15b = check_and_restore_with_history(
+            10,
+            99,
+            None,
+            &[10, 20],
+            false,
+            &mut stolen_15,
+            &mut ambiguous_15,
+            || FocusedSample {
+                window: Some(99),
+                acted_before: true,
+                acted_during_read: false,
+                acted_since_prev: false,
+            },
+            |_| WindowPlacement::AgentDisplay,
+            |w, allowed| {
+                if allowed() {
+                    raised.push(w);
+                }
+            },
+            |_| true,
+        );
+        assert_eq!(out_15b, Err(FocusOutcome::Unknown { user_window: 10 }));
+        assert!(raised.is_empty());
+
+        // 16. `tab` checks focus again AFTER reading the focused element's frame
+        // so async focus theft during `ax::frame` is never reported as success.
+        let frame_read = Cell::new(false);
+        let focus_checked = Cell::new(false);
+        let got: Result<Result<(f64, f64), super::WriteError>, &str> = super::finish_tab_with(
+            &|| false,
+            || {
+                assert!(!focus_checked.get());
+                frame_read.set(true);
+                (12.0, 34.0)
+            },
+            || {
+                assert!(frame_read.get(), "check_focus must run after ax::frame");
+                focus_checked.set(true);
+                Err("stolen-during-frame-read")
+            },
+        );
+        assert!(frame_read.get());
+        assert!(focus_checked.get());
+        assert_eq!(got, Err("stolen-during-frame-read"));
     }
 }

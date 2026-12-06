@@ -159,7 +159,6 @@ pub enum MenuAction {
     IgnoreInAeroSpace,
     ConnectAgents,
     ChooseWallpaper,
-    DefaultWallpaper,
     Quit,
     OpenDisplay {
         display: u32,
@@ -1869,23 +1868,36 @@ pub fn intercept_terminate(mtm: objc2::MainThreadMarker, hold: impl Fn() -> bool
     }
 }
 
-/// Let a held quit go ahead. Callable from any thread: the reply goes
-/// through the main run loop, which the waiting quit keeps running.
-pub fn reply_terminate() {
+/// Run `f` on the main thread's `CFRunLoop` in common modes and wake it.
+/// Unlike `main_async`, this runs inside `NSApplication::terminate:`'s nested
+/// run loop even when `terminate:` itself was dispatched from the main
+/// dispatch queue.
+pub fn main_runloop(f: impl FnOnce() + Send + 'static) {
     use objc2_core_foundation::{CFRunLoop, kCFRunLoopCommonModes};
     let Some(main) = CFRunLoop::main() else {
         return;
     };
-    let block = RcBlock::new(|| {
-        if let Some(mtm) = objc2::MainThreadMarker::new() {
-            objc2_app_kit::NSApplication::sharedApplication(mtm)
-                .replyToApplicationShouldTerminate(true);
+    let f = std::sync::Mutex::new(Some(f));
+    let block = RcBlock::new(move || {
+        if let Some(f) = f.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            f();
         }
     });
     unsafe {
         main.perform_block(kCFRunLoopCommonModes.map(|m| m.as_ref()), Some(&block));
     }
     main.wake_up();
+}
+
+/// Let a held quit go ahead. Callable from any thread: the reply goes
+/// through the main run loop, which the waiting quit keeps running.
+pub fn reply_terminate() {
+    main_runloop(|| {
+        if let Some(mtm) = objc2::MainThreadMarker::new() {
+            objc2_app_kit::NSApplication::sharedApplication(mtm)
+                .replyToApplicationShouldTerminate(true);
+        }
+    });
 }
 
 pub const LEVEL_FLOATING: isize = 3;

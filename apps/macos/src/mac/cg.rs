@@ -32,12 +32,107 @@ unsafe extern "C" {
 
 /// When a display last began or finished changing, in ms since `SINCE`.
 static CHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Packed display reconfiguration state: bits `1..64` hold a monotonic
+/// generation counter, and bit `0` holds whether `kCGDisplayBeginConfigurationFlag`
+/// is active without a matching completion yet. Packed into one `AtomicU64` so
+/// readers observe both fields as one atomic snapshot.
+static DISPLAY_STATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SINCE: std::sync::LazyLock<std::time::Instant> =
     std::sync::LazyLock::new(std::time::Instant::now);
 
-extern "C" fn display_changed(_: u32, _: u32, _: *mut std::ffi::c_void) {
+/// `kCGDisplayBeginConfigurationFlag` from CoreGraphics.
+const DISPLAY_BEGIN_CONFIGURATION_FLAG: u32 = 1 << 0;
+
+/// Atomic snapshot of CoreGraphics display-reconfiguration progress.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DisplayChangeState {
+    pub generation: u64,
+    pub reconfiguring: bool,
+}
+
+fn pack_display_state(generation: u64, reconfiguring: bool) -> u64 {
+    (generation << 1) | u64::from(reconfiguring)
+}
+
+fn unpack_display_state(raw: u64) -> DisplayChangeState {
+    DisplayChangeState {
+        generation: raw >> 1,
+        reconfiguring: (raw & 1) != 0,
+    }
+}
+
+extern "C" fn display_changed(_: u32, flags: u32, _: *mut std::ffi::c_void) {
     let now = SINCE.elapsed().as_millis() as u64;
     CHANGED.store(now.max(1), std::sync::atomic::Ordering::Relaxed);
+    let begin = (flags & DISPLAY_BEGIN_CONFIGURATION_FLAG) != 0;
+    let prev = DISPLAY_STATE
+        .fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |raw| Some(pack_display_state((raw >> 1).wrapping_add(1), begin)),
+        )
+        .unwrap_or(0);
+    let next = DisplayChangeState {
+        generation: (prev >> 1).wrapping_add(1),
+        reconfiguring: begin,
+    };
+    super::cursor_guard::notify_displays_changed(next);
+}
+
+/// Atomic snapshot of the display-reconfiguration generation and active flag.
+pub fn display_change_state() -> DisplayChangeState {
+    unpack_display_state(DISPLAY_STATE.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// Clear a stuck `reconfiguring` bit if CoreGraphics never delivered a
+/// completion callback for `expected_generation`. Advances the generation and
+/// clears the bit only if the packed state still matches
+/// `(expected_generation, true)`, so a newer callback is never clobbered.
+pub fn clear_stale_reconfiguring(expected_generation: u64) -> bool {
+    let expected = pack_display_state(expected_generation, true);
+    let next = pack_display_state(expected_generation.wrapping_add(1), false);
+    DISPLAY_STATE
+        .compare_exchange(
+            expected,
+            next,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_ok()
+}
+
+#[cfg(test)]
+mod display_state_tests {
+    use super::*;
+
+    #[test]
+    fn clear_stale_reconfiguring_only_advances_matching_stuck_generation() {
+        let g = 100_u64;
+        DISPLAY_STATE.store(
+            pack_display_state(g, true),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        // Mismatched generation does not clear the stuck bit.
+        assert!(!clear_stale_reconfiguring(g - 1));
+        assert_eq!(
+            display_change_state(),
+            DisplayChangeState {
+                generation: g,
+                reconfiguring: true
+            }
+        );
+        // Matching generation clears reconfiguring and advances generation.
+        assert!(clear_stale_reconfiguring(g));
+        assert_eq!(
+            display_change_state(),
+            DisplayChangeState {
+                generation: g + 1,
+                reconfiguring: false
+            }
+        );
+        // Already clear: second call is a no-op.
+        assert!(!clear_stale_reconfiguring(g + 1));
+    }
 }
 
 /// Start noting display changes, once. Call on the main thread, whose run

@@ -9,7 +9,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2_foundation::{NSArray, NSString, NSURL};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[link(name = "AVFoundation", kind = "framework")]
 unsafe extern "C" {}
@@ -79,10 +79,24 @@ fn first_track(asset: &AnyObject, kind: &str) -> Option<Retained<AnyObject>> {
     tracks.firstObject()
 }
 
-/// Write `video` with `audio`'s sound into `out`. `offset` is how many
-/// seconds after the video the audio began; the audio is cut to the
-/// video's length. False when the audio file holds no sound.
-pub fn merge(video: &Path, audio: &Path, offset: f64, out: &Path) -> Result<bool, String> {
+/// Margin reserved inside `deadline` so `cancelExport`, completion settling,
+/// and partial `.joined.mp4` unlinking finish strictly BEFORE `deadline`.
+const CANCEL_MARGIN: Duration = Duration::from_millis(750);
+
+/// Write `video` with `audio`'s sound into `out`, completing or cancelling and
+/// removing any partial `out` strictly before `deadline`. `offset` is how many
+/// seconds after the video the audio began; the audio is cut to the video's
+/// length. False when the audio file holds no sound.
+pub fn merge(
+    video: &Path,
+    audio: &Path,
+    offset: f64,
+    out: &Path,
+    deadline: Instant,
+) -> Result<bool, String> {
+    if Instant::now() + CANCEL_MARGIN >= deadline {
+        return Err("no shutdown time left to join sound".into());
+    }
     let video_asset = asset(video)?;
     let audio_asset = asset(audio)?;
     let video_track = first_track(&video_asset, "vide").ok_or("the video has no picture")?;
@@ -141,6 +155,12 @@ pub fn merge(video: &Path, audio: &Path, offset: f64, out: &Path) -> Result<bool
         let _: () = msg_send![&session, setOutputURL: &*url];
         let _: () = msg_send![&session, setOutputFileType: &*NSString::from_str("public.mpeg-4")];
     }
+    let Some(export_cutoff) = deadline.checked_sub(CANCEL_MARGIN) else {
+        return Err("no shutdown time left to join sound".into());
+    };
+    if Instant::now() >= export_cutoff {
+        return Err("no shutdown time left to join sound".into());
+    }
     let (done, wait) = std::sync::mpsc::channel::<()>();
     let block = RcBlock::new(move || {
         let _ = done.send(());
@@ -148,11 +168,34 @@ pub fn merge(video: &Path, audio: &Path, offset: f64, out: &Path) -> Result<bool
     unsafe {
         let _: () = msg_send![&session, exportAsynchronouslyWithCompletionHandler: &*block];
     }
-    if wait.recv_timeout(Duration::from_secs(60)).is_err() {
+    // Compute wait relative to the fixed `export_cutoff` AFTER launching
+    // AVFoundation export so export startup/scheduling overhead never shifts
+    // the cutoff past `deadline - CANCEL_MARGIN`.
+    let export_wait = export_cutoff.saturating_duration_since(Instant::now());
+    let timed_out = if export_wait.is_zero() {
+        wait.try_recv().is_err()
+    } else {
+        wait.recv_timeout(export_wait).is_err()
+    };
+    if timed_out {
         unsafe {
             let _: () = msg_send![&session, cancelExport];
         }
-        return Err("joining the sound took over 60 s".into());
+        // Keep cancellation wait strictly inside `deadline`, leaving ~250 ms
+        // for `remove_file(out)` so Quit never exits before partial cleanup.
+        let cancel_wait = deadline
+            .checked_sub(Duration::from_millis(250))
+            .and_then(|d| d.checked_duration_since(Instant::now()))
+            .unwrap_or(Duration::ZERO)
+            .min(Duration::from_millis(500));
+        if !cancel_wait.is_zero() {
+            let _ = wait.recv_timeout(cancel_wait);
+        }
+        let _ = std::fs::remove_file(out);
+        return Err(format!(
+            "joining the sound took over {} s",
+            export_wait.as_secs().max(1)
+        ));
     }
     // AVAssetExportSessionStatusCompleted.
     let status: isize = unsafe { msg_send![&session, status] };
@@ -164,6 +207,7 @@ pub fn merge(video: &Path, audio: &Path, offset: f64, out: &Path) -> Result<bool
                 d.to_string()
             })
             .unwrap_or_else(|| format!("status {status}"));
+        let _ = std::fs::remove_file(out);
         return Err(format!("joining the sound failed: {text}"));
     }
     Ok(true)

@@ -14,6 +14,7 @@ pub mod cg;
 pub mod claims;
 pub mod click_diagnostics;
 pub mod colorsync;
+pub mod cursor_guard;
 pub mod devtools;
 pub mod display;
 pub mod hang;
