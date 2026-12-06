@@ -329,11 +329,12 @@ struct FocusGuard {
     current_user_window: std::sync::Arc<std::sync::atomic::AtomicU32>,
     agent_host: Option<u32>,
     user_windows_before: Vec<u32>,
-    /// Baseline timestamp for `acted_before` (initialized to `captured_at` and
-    /// advanced to `last_read_started` whenever a check calmly confirms a user
-    /// window) so a later post-watch check never reuses pre-check input to
-    /// treat a delayed agent-opened window as user-initiated.
-    activity_since: std::sync::Arc<std::sync::Mutex<Instant>>,
+    /// Capture timestamp before `windows_of` and live focus read. Immutable for
+    /// the guard's lifetime so a brand-new standard window on the user's display
+    /// after ANY user input since capture is consistently classified `Unknown`
+    /// (never raising stale focus over a user's `Cmd+N` window and never
+    /// silently adopting a delayed agent-opened standard window).
+    activity_since: Instant,
     /// Start timestamp of the most recent focus read on this guard (initialized
     /// from capture and preserved across immediate and post-watch `check_sync`
     /// passes) so user input during the AX write or watch interval is always
@@ -393,46 +394,6 @@ fn resolve_capture_live(
             Some(w) => (w, false),
             None => (fallback, true || prev_ambiguous),
         }
-    }
-}
-
-/// Compute the updated `activity_since` baseline after a check calmly confirms
-/// a user window (`Ok(None)` = stayed on current window, `Ok(Some(_))` =
-/// switched to another user window).
-///
-/// - On a confirmed switch (`switched == true`), the switch was read calmly at
-///   `penult_read_started` and confirmed calmly at `final_read_started`:
-///   - When no user input landed between those two reads
-///     (`!final_acted_since_prev`), advance to `final_read_started` so ANY
-///     earlier input that caused `A -> B` (whether before sample 0 or during
-///     an overlapping retry sample 0) cannot be reused by a delayed
-///     agent-opened window during the watch.
-///   - When user input DID land between `penult_read_started` and
-///     `final_read_started` (e.g. `Cmd+N` during `window_placement`), advance
-///     only to `penult_read_started` so that `Cmd+N` stays visible to the
-///     post-watch check while still discarding earlier switch input.
-/// - When focus stayed on the same window (`switched == false`), advance to
-///   `final_read_started` only when no user input was observed in this check
-///   at all; otherwise keep `old_baseline` so an in-flight `Cmd+N` whose
-///   window focuses during the watch is not discarded.
-fn advance_baseline_on_confirm(
-    old_baseline: Instant,
-    switched: bool,
-    penult_read_started: Option<Instant>,
-    final_read_started: Instant,
-    final_acted_since_prev: bool,
-    any_input_in_check: bool,
-) -> Instant {
-    if switched {
-        if final_acted_since_prev {
-            penult_read_started.unwrap_or(final_read_started)
-        } else {
-            final_read_started
-        }
-    } else if !any_input_in_check {
-        final_read_started
-    } else {
-        old_baseline
     }
 }
 
@@ -549,7 +510,7 @@ impl FocusGuard {
             current_user_window: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(live_user)),
             agent_host,
             user_windows_before,
-            activity_since: std::sync::Arc::new(std::sync::Mutex::new(captured_at)),
+            activity_since: captured_at,
             last_read_started: std::sync::Arc::new(std::sync::Mutex::new(last_capture_read)),
             capture_ambiguous,
             known_stolen_new: std::sync::Arc::new(std::sync::Mutex::new(prev_stolen)),
@@ -565,10 +526,7 @@ impl FocusGuard {
         let current_user = self
             .current_user_window
             .load(std::sync::atomic::Ordering::Relaxed);
-        let activity_since = *self
-            .activity_since
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let activity_since = self.activity_since;
         let mut known_stolen = self
             .known_stolen_new
             .lock()
@@ -580,10 +538,6 @@ impl FocusGuard {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let last_read_started = self.last_read_started.clone();
-        let penult_read_started = std::cell::Cell::new(None::<Instant>);
-        let final_read_started = std::cell::Cell::new(None::<Instant>);
-        let final_acted_since_prev = std::cell::Cell::new(false);
-        let any_input_in_check = std::cell::Cell::new(false);
         let outcome = check_and_restore_with_history(
             current_user,
             self.beside.target.window_id,
@@ -607,12 +561,6 @@ impl FocusGuard {
                 let acted_since_prev = user_key_or_click_since(prev);
                 let window = ax::focused_window_or_sheet_id(pid);
                 let acted_during_read = user_key_or_click_since(read_started);
-                penult_read_started.set(final_read_started.get());
-                final_read_started.set(Some(read_started));
-                final_acted_since_prev.set(acted_since_prev);
-                if acted_since_prev || acted_during_read {
-                    any_input_in_check.set(true);
-                }
                 FocusedSample {
                     window,
                     acted_before,
@@ -680,47 +628,9 @@ impl FocusGuard {
             Ok(Some(new_user_window)) => {
                 self.current_user_window
                     .store(new_user_window, std::sync::atomic::Ordering::Relaxed);
-                let confirmed_at = final_read_started.get().unwrap_or_else(|| {
-                    *self
-                        .last_read_started
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                });
-                let next_baseline = advance_baseline_on_confirm(
-                    activity_since,
-                    true,
-                    penult_read_started.get(),
-                    confirmed_at,
-                    final_acted_since_prev.get(),
-                    any_input_in_check.get(),
-                );
-                *self
-                    .activity_since
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = next_baseline;
                 return Ok(());
             }
-            Ok(None) => {
-                let confirmed_at = final_read_started.get().unwrap_or_else(|| {
-                    *self
-                        .last_read_started
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                });
-                let next_baseline = advance_baseline_on_confirm(
-                    activity_since,
-                    false,
-                    penult_read_started.get(),
-                    confirmed_at,
-                    final_acted_since_prev.get(),
-                    any_input_in_check.get(),
-                );
-                *self
-                    .activity_since
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = next_baseline;
-                return Ok(());
-            }
+            Ok(None) => return Ok(()),
             Err(FocusOutcome::Stolen { user_window, .. })
             | Err(FocusOutcome::Unknown { user_window }) => {
                 self.current_user_window
@@ -811,15 +721,22 @@ fn classify_focus(
                     }
                 }
             } else {
+                // Any brand-new standard (or unknown-subrole) window on the
+                // user's display after user input since capture is strictly
+                // ambiguous between a user's `Cmd+N` and an agent-opened
+                // window coinciding with earlier user input (e.g. typing or
+                // clicking another window): `CGEventSourceSecondsSinceLastEventType`
+                // cannot tell which key/click happened or whether it opened the
+                // window. Returning `Unknown` neither silently adopts an
+                // agent-opened window as `UserSwitched` nor raises an older
+                // window over the user's `Cmd+N` window.
                 match (standard, user_activity) {
-                    (Some(true), UserActivity::ActedBefore) => FocusStatus::UserSwitched(now),
-                    (Some(true), UserActivity::IdleThroughout) => FocusStatus::Stolen(now),
-                    (Some(true), UserActivity::ActedDuringRead) => FocusStatus::Unknown,
                     (Some(false), _) => FocusStatus::Stolen(now),
-                    (None, UserActivity::IdleThroughout) => FocusStatus::Stolen(now),
-                    (None, UserActivity::ActedBefore | UserActivity::ActedDuringRead) => {
-                        FocusStatus::Unknown
-                    }
+                    (Some(true) | None, UserActivity::IdleThroughout) => FocusStatus::Stolen(now),
+                    (
+                        Some(true) | None,
+                        UserActivity::ActedBefore | UserActivity::ActedDuringRead,
+                    ) => FocusStatus::Unknown,
                 }
             }
         }
@@ -2234,7 +2151,9 @@ mod tests {
             ),
             FocusStatus::UserSwitched(USER_OTHER)
         );
-        // User acted before read and opened a brand-new standard window on their display -> UserSwitched.
+        // User acted before read and a brand-new standard window appeared on their display ->
+        // Unknown (ambiguous between user's Cmd+N and a delayed agent-opened standard window
+        // coinciding with earlier typing/clicking; never adopts silently and never raises stale USER).
         assert_eq!(
             classify_focus(
                 USER,
@@ -2245,7 +2164,7 @@ mod tests {
                 user_std,
                 UserActivity::ActedBefore
             ),
-            FocusStatus::UserSwitched(NEW_DIALOG)
+            FocusStatus::Unknown
         );
         // User acted DURING read for a brand-new standard window -> Unknown (ambiguous between Cmd+N and typing into theft).
         assert_eq!(
@@ -3834,41 +3753,28 @@ mod tests {
         );
         assert_eq!(raised, vec![20]);
 
-        // 14. Baseline update across Check 1 -> Check 2 (`advance_baseline_on_confirm`):
-        // (a) Calm switch A -> B with no input after `t0` advances baseline to `t1`
-        //     (so pre-`t0` input is discarded and a delayed agent window is Stolen).
-        // (b) Switch A -> B where user presses Cmd+N during placement lookup
-        //     (`t_cmdn` in `[t0, t1]`, `saw_input_after_first = true`) keeps
-        //     baseline at `t0` (<= `t_cmdn`) so Check 2 sees `acted_before = true`
-        //     and adopts the user's new window instead of raising B.
-        // (c) Stayed on A (`switched = false`) with pre-check input keeps old
-        //     baseline so an in-flight Cmd+N focusing during watch is preserved.
-        let t_cap = std::time::Instant::now();
-        let t0 = t_cap + std::time::Duration::from_millis(10);
-        let t_click_during_first = t_cap + std::time::Duration::from_millis(12);
-        let t1 = t_cap + std::time::Duration::from_millis(20);
-        let t_cmdn = t_cap + std::time::Duration::from_millis(25);
-        let t2 = t_cap + std::time::Duration::from_millis(30);
-
-        // (a) Calm switch A -> B (even after an overlapping sample 0 at `t0`
-        // where the click at `t_click_during_first` caused A -> B, followed by
-        // calm sample 1 at `t1` and calm confirmation sample 2 at `t2`):
-        // advances all the way to `t2`, discarding `t_click_during_first` so a
-        // delayed agent window X during watch sees `acted_before = false`.
-        let b_retry_switch =
-            super::advance_baseline_on_confirm(t_cap, true, Some(t1), t2, false, true);
-        assert_eq!(b_retry_switch, t2);
-        assert!(t_click_during_first < b_retry_switch);
+        // 14. Immutable capture baseline + Unknown for brand-new standard windows
+        // after ANY user input since capture:
+        // (a) After a user switch A -> B (with or without a Cmd+N before retry,
+        //     during placement lookup, or during watch), `activity_since` remains
+        //     `captured_at`, so a brand-new standard window X (77) during watch
+        //     sees `acted_before = true` and resolves to `Err(FocusOutcome::Unknown)`:
+        //     it NEVER raises B over a user's Cmd+N window AND NEVER silently
+        //     accepts a delayed agent-opened standard window as `Ok(UserSwitched)`.
+        let mut stolen_14 = Vec::new();
+        let mut ambiguous_14 = Vec::new();
         let mut raised = Vec::new();
-        let out_after_retry = check_and_restore_with(
+        let out_14 = check_and_restore_with_history(
             20,
             99,
             None,
             &[10, 20],
             false,
+            &mut stolen_14,
+            &mut ambiguous_14,
             || FocusedSample {
                 window: Some(77),
-                acted_before: t_click_during_first >= b_retry_switch,
+                acted_before: true,
                 acted_during_read: false,
                 acted_since_prev: false,
             },
@@ -3882,51 +3788,8 @@ mod tests {
             },
             |w| w == 20,
         );
-        assert_eq!(
-            out_after_retry,
-            Err(FocusOutcome::Stolen {
-                took: 77,
-                restored: true,
-                user_window: 20,
-            })
-        );
-        assert_eq!(raised, vec![20]);
-
-        // (b) Switch A -> B where user presses Cmd+N during placement lookup
-        // (`t_cmdn` in `[t1, t2]`, `final_acted_since_prev = true`): advances
-        // only to `t1` (`<= t_cmdn` and `> t_click_during_first`), preserving
-        // Cmd+N so Check 2 adopts the user's new window instead of raising B.
-        let b_cmdn_during_placement =
-            super::advance_baseline_on_confirm(t_cap, true, Some(t1), t2, true, true);
-        assert_eq!(b_cmdn_during_placement, t1);
-        assert!(t_click_during_first < b_cmdn_during_placement);
-        assert!(t_cmdn >= b_cmdn_during_placement);
-        let out_cmdn = check_and_restore_with(
-            20,
-            99,
-            None,
-            &[10, 20],
-            false,
-            || FocusedSample {
-                window: Some(77),
-                acted_before: t_cmdn >= b_cmdn_during_placement,
-                acted_during_read: false,
-                acted_since_prev: false,
-            },
-            |_| WindowPlacement::UserDisplay {
-                standard: Some(true),
-            },
-            |_, _| panic!("must not raise B over user's Cmd+N window"),
-            |_| true,
-        );
-        assert_eq!(out_cmdn, Ok(Some(77)));
-
-        // (c) Stayed on A (`switched = false`): keeps `old_baseline` on any
-        // input in check, advances to `t0` only when completely idle.
-        let b_kept_with_input =
-            super::advance_baseline_on_confirm(t_cap, false, None, t0, true, true);
-        assert_eq!(b_kept_with_input, t_cap);
-        let b_kept_idle = super::advance_baseline_on_confirm(t_cap, false, None, t0, false, false);
-        assert_eq!(b_kept_idle, t0);
+        assert_eq!(out_14, Err(FocusOutcome::Unknown { user_window: 20 }));
+        assert!(raised.is_empty());
+        assert!(ambiguous_14.contains(&77));
     }
 }
