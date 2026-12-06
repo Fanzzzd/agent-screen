@@ -351,7 +351,7 @@ pub const SCRIPTS: &[Script] = &[
     script("perf", &[Performance], Full, Agent, 6).manual(MEASURES),
     script("placebrowser", &[Windows, Browser], Full, Agent, 1),
     script("placeheld", &[Windows], Full, Agent, 2),
-    script("placefront", &[Windows, WindowAccess], Full, Hook, 3),
+    script("placefront", &[Windows, WindowAccess], Full, Hook, 3).hands_off(),
     script("placesize", &[Windows], Core, Agent, 1),
     script("onboarding", &[Settings], Full, Hook, 0).hands_off().env(&[("E2E_NOW", "1")]),
     script("pointer", &[Viewer], Full, Hook, 2)
@@ -578,6 +578,31 @@ mod tests {
         assert!(needs_app("takeover"));
         for name in ["control", "selfupdate", "smoke", "stop", "suite"] {
             assert!(!needs_app(name), "{name}");
+        }
+    }
+
+    /// Any script that moves the pointer/keyboard via `hid`, switches the user's
+    /// input source via `plain_keyboard`, or allows a window on the user's
+    /// screen via `allow_on_your_screen` must be marked `hands_off` so
+    /// `--while-you-work` skips it.
+    #[test]
+    fn hands_off_covers_scripts_that_touch_screen_or_input() {
+        let bin_dir = crate::root().join("tests/e2e/src/bin");
+        let markers = ["allow_on_your_screen(", "hid(", "plain_keyboard("];
+        for s in SCRIPTS {
+            if s.hands_off || s.name == "suite" {
+                continue;
+            }
+            let path = bin_dir.join(format!("{}.rs", s.name));
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            for marker in markers {
+                assert!(
+                    !text.contains(marker),
+                    "{} calls `{marker}` but is not marked `.hands_off()` in manifest.rs",
+                    s.name
+                );
+            }
         }
     }
 }

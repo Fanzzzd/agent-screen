@@ -91,7 +91,7 @@ fn suite(options: &Options) -> Result<bool> {
         println!("note: Field.app didn't build, so scripts that need it will fail: {e:#}");
     }
     println!("Building {} script binary(ies) once...", order.len());
-    let executables = prebuild_scripts(&order)?;
+    let executables = prebuild_scripts(&order);
     let rows = run_all(&order, options.limits, took, &executables, prebuilt_app)?;
     println!("\n{}", plan::table(&rows));
     println!("Each script's output is in {}.", logs().display());
@@ -297,11 +297,16 @@ fn now() -> Result<i64> {
 /// Build all selected script binaries in one Cargo invocation before running
 /// any script so compile work stays outside the hands-off phase and each
 /// script launches directly without repeated Cargo startup overhead.
-fn prebuild_scripts(order: &[&'static Script]) -> Result<BTreeMap<String, PathBuf>> {
+///
+/// Uses `--keep-going` and falls back per-script when any binary fails to
+/// compile so one broken script never prevents the rest of the suite from
+/// running and reporting its full result table.
+fn prebuild_scripts(order: &[&'static Script]) -> BTreeMap<String, PathBuf> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut cmd = Command::new(cargo);
     cmd.args([
         "build",
+        "--keep-going",
         "--package",
         "agent-screen-tests",
         "--message-format=json-render-diagnostics",
@@ -309,19 +314,28 @@ fn prebuild_scripts(order: &[&'static Script]) -> Result<BTreeMap<String, PathBu
     for script in order {
         cmd.args(["--bin", script.name]);
     }
-    let output = cmd
+    let output = match cmd
         .current_dir(root())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .output()
-        .context("cargo can't build the selected e2e scripts")?;
+    {
+        Ok(output) => output,
+        Err(e) => {
+            println!("note: batch prebuild could not start ({e}); compiling scripts individually");
+            return BTreeMap::new();
+        }
+    };
+    let built = plan::built_executables(&String::from_utf8_lossy(&output.stdout));
     if !output.status.success() {
-        bail!("cargo build failed for the selected e2e scripts");
+        println!(
+            "note: batch prebuild finished with errors ({}/{} built); unbuilt scripts will compile individually",
+            built.len(),
+            order.len()
+        );
     }
-    Ok(plan::built_executables(&String::from_utf8_lossy(
-        &output.stdout,
-    )))
+    built
 }
 
 fn run_all(

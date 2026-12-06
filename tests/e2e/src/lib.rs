@@ -555,13 +555,20 @@ fn swift_app_as(tool_name: &str, name: &str, id: &str) -> Result<PathBuf> {
     if up_to_date {
         return Ok(app);
     }
+    let sig_dir = app.join("Contents/_CodeSignature");
+    if sig_dir.exists() {
+        std::fs::remove_dir_all(&sig_dir)?;
+    }
     std::fs::create_dir_all(&macos)?;
     std::fs::copy(&src, &dst)?;
     std::fs::write(&plist_path, plist)?;
-    sh(
+    if let Err(err) = sh(
         "/usr/bin/codesign",
         &["--force", "--sign", "-", app.to_str().unwrap()],
-    )?;
+    ) {
+        let _ = std::fs::remove_dir_all(&sig_dir);
+        return Err(err);
+    }
     Ok(app)
 }
 
