@@ -299,7 +299,6 @@ enum FocusOutcome {
 /// pointer moves, which never open a new window).
 fn user_key_or_click_since(since: Instant) -> bool {
     use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
-    let window = since.elapsed().as_secs_f64();
     [
         CGEventType::KeyDown,
         CGEventType::LeftMouseDown,
@@ -308,8 +307,14 @@ fn user_key_or_click_since(since: Instant) -> bool {
     ]
     .into_iter()
     .any(|kind| {
-        CGEventSource::seconds_since_last_event_type(CGEventSourceStateID::HIDSystemState, kind)
-            < window
+        let age = CGEventSource::seconds_since_last_event_type(
+            CGEventSourceStateID::HIDSystemState,
+            kind,
+        );
+        // Compute `since.elapsed()` AFTER querying Core Graphics so the elapsed
+        // bound is >= the instant `age` was measured and never misses a key or
+        // click that landed at or after `since`.
+        age <= since.elapsed().as_secs_f64()
     })
 }
 
@@ -325,6 +330,11 @@ struct FocusGuard {
     agent_host: Option<u32>,
     user_windows_before: Vec<u32>,
     captured_at: Instant,
+    /// Start timestamp of the most recent focus read on this guard (initialized
+    /// from capture and preserved across immediate and post-watch `check_sync`
+    /// passes) so user input during the AX write or watch interval is always
+    /// reflected in `acted_since_prev` on the next check's first sample.
+    last_read_started: std::sync::Arc<std::sync::Mutex<Instant>>,
     /// True if user key/click input arrived during capture's live-focus read
     /// (even after one re-read), so `current_user_window` may be stale and
     /// restoration must refuse (`Unknown`) rather than raising an abandoned window.
@@ -469,12 +479,14 @@ impl FocusGuard {
             let focused =
                 ax::focused_window_or_sheet_id(b.target.pid).filter(|&w| is_user_window(w));
             let acted = user_key_or_click_since(read_started);
-            (focused, acted)
+            (focused, acted, read_started)
         };
-        let first = read_live();
-        let retry = first.1.then(read_live);
+        let (first_win, first_acted, first_started) = read_live();
+        let retry_full = first_acted.then(read_live);
+        let last_capture_read = retry_full.map_or(first_started, |(_, _, started)| started);
+        let retry = retry_full.map(|(w, a, _)| (w, a));
         let (live_user, capture_ambiguous) =
-            resolve_capture_live(first, retry, fallback, prev_ambiguous);
+            resolve_capture_live((first_win, first_acted), retry, fallback, prev_ambiguous);
         if capture_candidate_allowed(
             live_user,
             b.target.window_id,
@@ -494,6 +506,7 @@ impl FocusGuard {
             agent_host,
             user_windows_before,
             captured_at,
+            last_read_started: std::sync::Arc::new(std::sync::Mutex::new(last_capture_read)),
             capture_ambiguous,
             known_stolen_new: std::sync::Arc::new(std::sync::Mutex::new(prev_stolen)),
             known_ambiguous_new: std::sync::Arc::new(std::sync::Mutex::new(prev_ambiguous_new)),
@@ -519,7 +532,7 @@ impl FocusGuard {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let prev_read_started = std::cell::Cell::new(None::<Instant>);
+        let last_read_started = self.last_read_started.clone();
         let outcome = check_and_restore_with_history(
             current_user,
             self.beside.target.window_id,
@@ -530,12 +543,17 @@ impl FocusGuard {
             &mut known_ambiguous,
             || {
                 // Capture `read_started` BEFORE querying `acted_since_prev` so
-                // the `[prev_read_started, ...]` and `[read_started, ...]`
-                // intervals overlap with zero gap before the AX focus read.
+                // the `[prev, ...]` and `[read_started, ...]` intervals overlap
+                // with zero gap across both within-check and post-watch reads.
                 let read_started = Instant::now();
+                let prev = {
+                    let mut slot = last_read_started.lock().unwrap_or_else(|e| e.into_inner());
+                    let prev = *slot;
+                    *slot = read_started;
+                    prev
+                };
                 let acted_before = user_key_or_click_since(captured_at);
-                let acted_since_prev = prev_read_started.get().is_some_and(user_key_or_click_since);
-                prev_read_started.set(Some(read_started));
+                let acted_since_prev = user_key_or_click_since(prev);
                 let window = ax::focused_window_or_sheet_id(pid);
                 let acted_during_read = user_key_or_click_since(read_started);
                 FocusedSample {
@@ -3647,6 +3665,34 @@ mod tests {
             |_| true,
         );
         assert_eq!(out_nd, Err(FocusOutcome::Unknown { user_window: 10 }));
+        assert!(raised.is_empty());
+
+        // 12. Post-watch first sample carries `acted_since_prev = true` from
+        // the guard's persisted `last_read_started`: if user switched A -> B
+        // during the watch and a delayed theft landed on AGENT (99) before the
+        // post-watch check, the check refuses raising stale A (10).
+        let mut raised = Vec::new();
+        let out_pw = check_and_restore_with(
+            10,
+            99,
+            None,
+            &[10, 20],
+            false,
+            || FocusedSample {
+                window: Some(99),
+                acted_before: true,
+                acted_during_read: false,
+                acted_since_prev: true,
+            },
+            |_| WindowPlacement::AgentDisplay,
+            |w, allowed| {
+                if allowed() {
+                    raised.push(w);
+                }
+            },
+            |_| true,
+        );
+        assert_eq!(out_pw, Err(FocusOutcome::Unknown { user_window: 10 }));
         assert!(raised.is_empty());
     }
 }
