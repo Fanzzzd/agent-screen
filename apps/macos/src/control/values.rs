@@ -243,10 +243,15 @@ pub(super) fn inserted_read(
         value.trim()
     };
     let expected_replacement = match (before_text, before_selection) {
-        (Some(b), Some((start, len))) if len > 0 => replace_utf16_range(b, start, len, value),
+        (Some(b), Some((start, len))) => replace_utf16_range(b, start, len, value),
         _ => None,
     };
     let expected_replacement_norm = expected_replacement.as_deref().map(normalize_newlines);
+    let is_identity_replacement = before_selection.is_some_and(|(_, len)| len > 0)
+        && before_text.is_some_and(|b| {
+            expected_replacement.as_deref() == Some(b)
+                || expected_replacement_norm.as_deref() == Some(normalize_newlines(b).as_str())
+        });
     let finish_unmatched = |saw_confirmed_change: bool,
                             ran_read: bool,
                             last_matched_before: bool,
@@ -316,7 +321,15 @@ pub(super) fn inserted_read(
                                 .as_deref()
                                 .is_some_and(|exp| normalize_newlines(text) == exp);
                         if expected_replacement.is_some() {
-                            !matched_before && matches_replacement
+                            if is_identity_replacement {
+                                // Replacing a non-empty selection with identical
+                                // text leaves `AXValue == before`; accept when
+                                // the write was positively confirmed instead of
+                                // returning `Unchanged` and advising retyping.
+                                write_confirmed && matches_replacement
+                            } else {
+                                !matched_before && matches_replacement
+                            }
                         } else {
                             !matched_before
                                 && text.matches(needle).count() > b.matches(needle).count()
@@ -2046,6 +2059,64 @@ mod tests {
             || false,
         );
         assert_eq!(out_unrelated_higher_count, InsertOutcome::ChangedOther);
+        // Known caret `(0, 0)` in `"old"` inserting `"abc"` expects `"abcold"`,
+        // so unrelated readback `"old abc"` must NOT report Applied.
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let out_caret_mismatch = inserted_read(
+            &crate::mac::ax::StringRead::Text("old".into()),
+            Some((0, 0)),
+            "abc",
+            false,
+            true,
+            |_| crate::mac::ax::StringRead::Text("old abc".into()),
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+            || false,
+        );
+        assert_eq!(out_caret_mismatch, InsertOutcome::ChangedOther);
+        // Known caret `(0, 0)` in `"old"` inserting `"abc"` -> `"abcold"` succeeds.
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let out_caret_match = inserted_read(
+            &crate::mac::ax::StringRead::Text("old".into()),
+            Some((0, 0)),
+            "abc",
+            false,
+            true,
+            |_| crate::mac::ax::StringRead::Text("abcold".into()),
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+            || false,
+        );
+        assert_eq!(out_caret_match, InsertOutcome::Applied);
+        // Replacing selected `"abc"` `(0, 3)` with identical `"abc"`:
+        // confirmed write reports `Applied` (never `Unchanged` advising retype),
+        // uncertain write reports `WriteUncertain` (never `Unchanged` or `Applied`).
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let out_identity_confirmed = inserted_read(
+            &crate::mac::ax::StringRead::Text("abc".into()),
+            Some((0, 3)),
+            "abc",
+            false,
+            true,
+            |_| crate::mac::ax::StringRead::Text("abc".into()),
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+            || false,
+        );
+        assert_eq!(out_identity_confirmed, InsertOutcome::Applied);
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let out_identity_uncertain = inserted_read(
+            &crate::mac::ax::StringRead::Text("abc".into()),
+            Some((0, 3)),
+            "abc",
+            false,
+            false,
+            |_| crate::mac::ax::StringRead::Text("abc".into()),
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+            || false,
+        );
+        assert_eq!(out_identity_uncertain, InsertOutcome::WriteUncertain);
         // Budget exhausted before any read runs (even when `before` is None)
         // must return TimedOut, NEVER Unchanged recommending retyping.
         let out_no_read = inserted(

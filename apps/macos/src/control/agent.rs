@@ -6964,6 +6964,11 @@ async fn act(
             "the user took over display {id} during {action}, and nothing was sent. Call wait_for_control to wait until they hand it back."
         ))
     };
+    let stopped_after = || {
+        ControlError::takeover(format!(
+            "the user took over display {id} during {action}, and nothing more was sent; the action may already have taken effect. Call wait_for_control to wait until they hand it back."
+        ))
+    };
     if forwarder.agent_stopped() {
         return Err(stopped_before());
     }
@@ -7003,8 +7008,12 @@ async fn act(
             }),
         )
         .await;
-        if !done && forwarder.agent_stopped() {
-            return Err(stopped_before());
+        if forwarder.agent_stopped() {
+            return Err(if done {
+                stopped_after()
+            } else {
+                stopped_before()
+            });
         }
         Ok(done)
     };
@@ -7128,10 +7137,14 @@ async fn act(
                 }),
             )
             .await;
+            if forwarder.agent_stopped() {
+                return Err(if focused {
+                    stopped_after()
+                } else {
+                    stopped_before()
+                });
+            }
             if !focused {
-                if forwarder.agent_stopped() {
-                    return Err(stopped_before());
-                }
                 return Err(ControlError::failed("the element cannot take focus"));
             }
         }
@@ -7170,12 +7183,18 @@ async fn act(
                 }
                 // Keep ONE AX read in flight bounded strictly by the absolute
                 // deadline without mutating the shared element's messaging
-                // timeout, while checking Takeover every `READ_SLICE`.
-                type AxReadResult = (ax::StringRead, Option<(usize, usize)>);
+                // timeout, while checking Takeover every `READ_SLICE`. Sends
+                // `AXValue` immediately before reading `AXSelectedTextRange` so
+                // a slow selection read never discards an already-valid value
+                // baseline.
+                enum AxReadMsg {
+                    Value(ax::StringRead),
+                    Selection(Option<(usize, usize)>),
+                }
                 struct InFlightAxRead {
                     item: ax::Sendable,
                     req_tx: Option<std::sync::mpsc::SyncSender<(Instant, bool)>>,
-                    resp_rx: Option<std::sync::mpsc::Receiver<AxReadResult>>,
+                    resp_rx: Option<std::sync::mpsc::Receiver<AxReadMsg>>,
                     poisoned: bool,
                 }
                 impl InFlightAxRead {
@@ -7185,6 +7204,38 @@ async fn act(
                             req_tx: None,
                             resp_rx: None,
                             poisoned: false,
+                        }
+                    }
+
+                    fn recv_bounded(
+                        &mut self,
+                        deadline: Instant,
+                        stopped: &dyn Fn() -> bool,
+                    ) -> Option<AxReadMsg> {
+                        let resp_rx = self.resp_rx.as_ref()?;
+                        loop {
+                            if stopped() {
+                                self.poisoned = true;
+                                return None;
+                            }
+                            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                                self.poisoned = true;
+                                return None;
+                            };
+                            match resp_rx.recv_timeout(left.min(super::values::READ_SLICE)) {
+                                Ok(msg) => {
+                                    if stopped() || Instant::now() >= deadline {
+                                        self.poisoned = true;
+                                        return None;
+                                    }
+                                    return Some(msg);
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                    self.poisoned = true;
+                                    return None;
+                                }
+                            }
                         }
                     }
 
@@ -7200,10 +7251,7 @@ async fn act(
                         if self.req_tx.is_none() {
                             let (req_tx, req_rx) =
                                 std::sync::mpsc::sync_channel::<(Instant, bool)>(1);
-                            let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel::<(
-                                ax::StringRead,
-                                Option<(usize, usize)>,
-                            )>(1);
+                            let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel::<AxReadMsg>(2);
                             let item = ax::Sendable(self.item.get().clone());
                             let spawned = std::thread::Builder::new()
                                 .name("ax-value-read".into())
@@ -7214,16 +7262,20 @@ async fn act(
                                             "AXValue",
                                             deadline,
                                         );
-                                        let selection = if with_selection
-                                            && matches!(val, ax::StringRead::Text(_))
-                                            && Instant::now() < deadline
-                                        {
-                                            ax::selected_range(item.get())
-                                        } else {
-                                            None
-                                        };
-                                        if resp_tx.send((val, selection)).is_err() {
+                                        let want_sel = with_selection
+                                            && matches!(val, ax::StringRead::Text(_));
+                                        if resp_tx.send(AxReadMsg::Value(val)).is_err() {
                                             break;
+                                        }
+                                        if want_sel {
+                                            let sel = if Instant::now() < deadline {
+                                                ax::selected_range(item.get())
+                                            } else {
+                                                None
+                                            };
+                                            if resp_tx.send(AxReadMsg::Selection(sel)).is_err() {
+                                                break;
+                                            }
                                         }
                                     }
                                 });
@@ -7237,37 +7289,23 @@ async fn act(
                         let Some(req_tx) = self.req_tx.as_ref() else {
                             return (ax::StringRead::Unavailable, None);
                         };
-                        let Some(resp_rx) = self.resp_rx.as_ref() else {
-                            return (ax::StringRead::Unavailable, None);
-                        };
                         if req_tx.send((deadline, with_selection)).is_err() {
                             self.poisoned = true;
                             return (ax::StringRead::Unavailable, None);
                         }
-                        loop {
-                            if stopped() {
-                                self.poisoned = true;
-                                return (ax::StringRead::Unavailable, None);
+                        let Some(AxReadMsg::Value(val)) = self.recv_bounded(deadline, stopped)
+                        else {
+                            return (ax::StringRead::Unavailable, None);
+                        };
+                        let sel = if with_selection && matches!(val, ax::StringRead::Text(_)) {
+                            match self.recv_bounded(deadline, stopped) {
+                                Some(AxReadMsg::Selection(sel)) => sel,
+                                _ => None,
                             }
-                            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                                self.poisoned = true;
-                                return (ax::StringRead::Unavailable, None);
-                            };
-                            match resp_rx.recv_timeout(left.min(super::values::READ_SLICE)) {
-                                Ok(val) => {
-                                    if stopped() || Instant::now() >= deadline {
-                                        self.poisoned = true;
-                                        return (ax::StringRead::Unavailable, None);
-                                    }
-                                    return val;
-                                }
-                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                                    self.poisoned = true;
-                                    return (ax::StringRead::Unavailable, None);
-                                }
-                            }
-                        }
+                        } else {
+                            None
+                        };
+                        (val, sel)
                     }
 
                     fn read(
@@ -7408,10 +7446,14 @@ async fn act(
                 }),
             )
             .await;
+            if forwarder.agent_stopped() {
+                return Err(if confirmed {
+                    stopped_after()
+                } else {
+                    stopped_before()
+                });
+            }
             if !confirmed {
-                if forwarder.agent_stopped() {
-                    return Err(stopped_before());
-                }
                 return Err(ControlError::failed(format!(
                     "Accessibility did not confirm {action}. The control may not support it, or the app may have acted before its response timed out. Inspect the current value before retrying; no fallback click was sent."
                 )));

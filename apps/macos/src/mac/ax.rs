@@ -278,6 +278,22 @@ pub fn set_attribute_if(
     Some(unsafe { element.set_attribute_value(&name, value) } == AXError::Success)
 }
 
+/// Take the process's App Turn, then compute the attribute value (or abort by
+/// returning `None`) after App Turn admission so both the guard check and the
+/// value itself reflect post-App-Turn state immediately before writing.
+fn set_computed_attribute_if<T: AsRef<CFType>>(
+    element: &AXUIElement,
+    name: &str,
+    compute: impl FnOnce() -> Option<T>,
+) -> Option<bool> {
+    if !input_turn(element) {
+        return None;
+    }
+    let value = compute()?;
+    let name = CFString::from_str(name);
+    Some(unsafe { element.set_attribute_value(&name, value.as_ref()) } == AXError::Success)
+}
+
 /// Take the process's App Turn, re-check `allowed`, and set the attribute
 /// only if `allowed` still returns `true`, preserving the distinction between
 /// a definite refusal (`Action::NotTaken`) and an uncertain error or timeout
@@ -2641,6 +2657,19 @@ fn select_all_focus_state(target: WindowTarget) -> (Option<Element>, FocusedStat
             let has_text =
                 owner == Some(target.window_id) && string_attribute(&el, "AXValue").is_some();
             let is_front = front_before || is_app_active(target.pid);
+            // Re-read `AXFocusedUIElement` AFTER the blocking owner/value reads
+            // so a same-app focus change (e.g. text field -> list) during those
+            // reads cannot pass as the old field.
+            let still_same = try_element_attribute(&application(target.pid), "AXFocusedUIElement")
+                .ok()
+                .flatten()
+                .is_some_and(|now| *now == *el);
+            if !still_same {
+                return (
+                    None,
+                    classify_select_all_focus(Err(()), None, target.window_id, is_front, false),
+                );
+            }
             let state =
                 classify_select_all_focus(Ok(true), owner, target.window_id, is_front, has_text);
             (Some(el), state)
@@ -2725,28 +2754,30 @@ pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
     if stopped() || !settable(&focused, "AXSelectedTextRange") {
         return false;
     }
-    let range = objc2_core_foundation::CFRange::new(0, text.encode_utf16().count() as isize);
-    let Some(value) =
-        (unsafe { AXValue::new(AXValueType::CFRange, NonNull::from(&range).cast::<c_void>()) })
-    else {
-        return false;
-    };
-    // Re-verify live focus after App Turn admission so a list, button, or
-    // different field that gained focus during the 100-600 ms settle loop
-    // keeps its native Cmd+A instead of having `focused` overwritten.
-    set_attribute_if(&focused, "AXSelectedTextRange", &value, || {
+    // Acquire App Turn FIRST, then re-read live `AXValue` length AND re-verify
+    // live focus identity/eligibility immediately before writing
+    // `AXSelectedTextRange`, so text appended during the App Turn wait is
+    // included and a list/button/other field that gained focus keeps native Cmd+A.
+    set_computed_attribute_if(&focused, "AXSelectedTextRange", || {
         if stopped() {
-            return false;
+            return None;
         }
+        let live_text = string_attribute(&focused, "AXValue")?;
         let (now_focused, now_state) = select_all_focus_state(target);
         if stopped() {
-            return false;
+            return None;
         }
-        match select_all_target(now_state) {
+        let focus_ok = match select_all_target(now_state) {
             SelectAllTarget::Focused => now_focused.as_ref().is_some_and(|el| **el == *focused),
             SelectAllTarget::FirstText => from_first_text,
             SelectAllTarget::Key => false,
+        };
+        if !focus_ok {
+            return None;
         }
+        let range =
+            objc2_core_foundation::CFRange::new(0, live_text.encode_utf16().count() as isize);
+        unsafe { AXValue::new(AXValueType::CFRange, NonNull::from(&range).cast::<c_void>()) }
     })
     .unwrap_or(false)
 }

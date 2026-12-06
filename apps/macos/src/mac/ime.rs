@@ -201,10 +201,6 @@ fn current_source() -> Source {
     on_main(|| Source(unsafe { TISCopyCurrentKeyboardInputSource() }))
 }
 
-fn select(source: &Source) {
-    on_main(|| unsafe { TISSelectInputSource(source.0) });
-}
-
 /// Select `source` on the main queue ONLY if `allowed()` still returns `true`
 /// once running on the main queue, so Takeover starting while the dispatch is
 /// queued never lets Keyboard Borrow switch the user's input source.
@@ -325,9 +321,9 @@ pub fn type_keys(
     }
     let held = mode.acts() && super::armed_hold::start(mode);
     let yolo = held && mode == agent_screen_model::autonomy::Mode::Yolo;
-    let release = |front: Option<i32>| {
+    let release = |front: Option<i32>, allow_confirm: bool| {
         if held {
-            let confirmed = front.is_none_or(|f| app::frontmost_pid() == Some(f));
+            let confirmed = allow_confirm && front.is_none_or(|f| app::frontmost_pid() == Some(f));
             super::armed_hold::finish(None, confirmed);
         }
     };
@@ -335,14 +331,14 @@ pub fn type_keys(
         Some(id) => match on_main(|| find_source(id)) {
             Some(found) => Some(found),
             None => {
-                release(None);
+                release(None, true);
                 return Err(format!("no enabled input source {id}"));
             }
         },
         None => None,
     };
     if cancelled() {
-        release(None);
+        release(None, false);
         return Ok(Typed::Cancelled(0));
     }
     let front = app::frontmost_pid();
@@ -353,17 +349,14 @@ pub fn type_keys(
     if let Some(wanted) = &wanted
         && !select_if(wanted, &|| !cancelled())
     {
-        release(None);
+        release(None, false);
         return Ok(Typed::Cancelled(0));
     }
     // The agent's app comes to the front, its window key, the pointer
     // where it is.
     let application = ax::application(target.pid);
     if cancelled() {
-        if wanted.is_some() {
-            select(&before);
-        }
-        release(None);
+        release(None, false);
         return Ok(Typed::Cancelled(0));
     }
     HOLDING.store(target.pid, std::sync::atomic::Ordering::Relaxed);
@@ -375,15 +368,18 @@ pub fn type_keys(
         && cancelled()
     {
         HOLDING.store(0, std::sync::atomic::Ordering::Relaxed);
-        if wanted.is_some() {
-            select(&before);
-        }
-        release(None);
+        release(None, false);
         return Ok(Typed::Cancelled(0));
     }
+    let allow_cleanup = || !cancelled();
     if !ax::make_main_if(target, || !cancelled()) && cancelled() {
-        give_back(front, target.pid, wanted.is_some().then_some(&before));
-        release(front);
+        give_back_if(
+            front,
+            target.pid,
+            wanted.is_some().then_some(&before),
+            &allow_cleanup,
+        );
+        release(front, false);
         return Ok(Typed::Cancelled(0));
     }
     // Keys go to whichever app has keyboard focus. Unless it is the agent's,
@@ -391,14 +387,24 @@ pub fn type_keys(
     let asked = Instant::now();
     while ax::focused_app_pid() != Some(target.pid) {
         if cancelled() {
-            give_back(front, target.pid, wanted.is_some().then_some(&before));
-            release(front);
+            give_back_if(
+                front,
+                target.pid,
+                wanted.is_some().then_some(&before),
+                &allow_cleanup,
+            );
+            release(front, false);
             return Ok(Typed::Cancelled(0));
         }
         if asked.elapsed() > Duration::from_secs(1) {
             let holder = ax::focused_app_pid();
-            give_back(front, target.pid, wanted.is_some().then_some(&before));
-            release(front);
+            give_back_if(
+                front,
+                target.pid,
+                wanted.is_some().then_some(&before),
+                &allow_cleanup,
+            );
+            release(front, !cancelled());
             return Err(format!(
                 "the app couldn't take keyboard focus: {} keeps it, so nothing was typed",
                 holder
@@ -409,8 +415,13 @@ pub fn type_keys(
         thread::sleep(Duration::from_millis(20));
     }
     if cancelled() {
-        give_back(front, target.pid, wanted.is_some().then_some(&before));
-        release(front);
+        give_back_if(
+            front,
+            target.pid,
+            wanted.is_some().then_some(&before),
+            &allow_cleanup,
+        );
+        release(front, false);
         return Ok(Typed::Cancelled(0));
     }
     // The window lost key status when the user's app came back after an
@@ -423,8 +434,8 @@ pub fn type_keys(
         let asked = Instant::now();
         while id_of(&current_source()) != id && asked.elapsed() < Duration::from_secs(1) {
             if cancelled() {
-                give_back(front, target.pid, Some(&before));
-                release(front);
+                give_back_if(front, target.pid, Some(&before), &allow_cleanup);
+                release(front, false);
                 return Ok(Typed::Cancelled(0));
             }
             thread::sleep(Duration::from_millis(20));
@@ -432,8 +443,13 @@ pub fn type_keys(
         thread::sleep(Duration::from_millis(250));
     }
     if cancelled() {
-        give_back(front, target.pid, wanted.is_some().then_some(&before));
-        release(front);
+        give_back_if(
+            front,
+            target.pid,
+            wanted.is_some().then_some(&before),
+            &allow_cleanup,
+        );
+        release(front, false);
         return Ok(Typed::Cancelled(0));
     }
     thread::sleep(Duration::from_millis(100));
@@ -486,16 +502,30 @@ pub fn type_keys(
                 super::real_input::TAG,
             );
             note_posted();
+            if down && cancelled() {
+                cancelled_out = true;
+                break;
+            }
             CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&event));
             thread::sleep(Duration::from_millis(10));
+        }
+        if cancelled_out {
+            break;
         }
         sent += 1;
         thread::sleep(PER_KEY - Duration::from_millis(20));
     }
-    thread::sleep(Duration::from_millis(100));
+    if !cancelled_out && !cancelled() {
+        thread::sleep(Duration::from_millis(100));
+    }
 
-    give_back(front, target.pid, wanted.is_some().then_some(&before));
-    release(front);
+    give_back_if(
+        front,
+        target.pid,
+        wanted.is_some().then_some(&before),
+        &allow_cleanup,
+    );
+    release(front, !cancelled_out && !cancelled());
     log::info!(
         "typed {sent} of {} keys through the input method into pid {}; front app back to {front:?}",
         keys.len(),
@@ -512,17 +542,23 @@ pub fn type_keys(
     })
 }
 
-/// The user's front app, then their input source if the call changed it.
-/// In that order: switching sources in the agent's app would commit what
-/// its input method holds. Some apps, such as Electron ones, ignore
-/// AXFrontmost; NSRunningApplication brings those.
-fn give_back(front: Option<i32>, agent: i32, source: Option<&Source>) {
-    if let Some(front) = front.filter(|&p| p != agent) {
-        return_front(front);
+/// Restore the user's front app and input source ONLY while `allow()` remains
+/// true, so Takeover starting before or during cleanup never has its focus or
+/// input source overwritten by the old saved app.
+fn give_back_if(
+    front: Option<i32>,
+    agent: i32,
+    source: Option<&Source>,
+    allow: &(impl Fn() -> bool + Sync),
+) {
+    if allow()
+        && let Some(front) = front.filter(|&p| p != agent)
+    {
+        return_front_unless(front, || !allow());
     }
     HOLDING.store(0, std::sync::atomic::Ordering::Relaxed);
     if let Some(source) = source {
-        select(source);
+        let _ = select_if(source, allow);
     }
 }
 
@@ -536,8 +572,21 @@ pub fn return_front(front: i32) {
 /// Dia, take AXFrontmost and stay behind; NSRunningApplication brings
 /// those.
 pub fn return_front_unless(front: i32, stop: impl Fn() -> bool) {
+    if stop() {
+        return;
+    }
     super::catch::note_ours(front);
-    ax::set_attribute(&ax::application(front), "AXFrontmost", CFBoolean::new(true));
+    if ax::set_attribute_if(
+        &ax::application(front),
+        "AXFrontmost",
+        CFBoolean::new(true),
+        || !stop(),
+    )
+    .is_none()
+        && stop()
+    {
+        return;
+    }
     let asked = Instant::now();
     let mut fallback = false;
     while app::frontmost_pid() != Some(front) && asked.elapsed() < Duration::from_secs(1) {
@@ -547,7 +596,7 @@ pub fn return_front_unless(front: i32, stop: impl Fn() -> bool) {
         if !fallback && asked.elapsed() > Duration::from_millis(200) {
             fallback = true;
             log::debug!("front: pid {front} ignored AXFrontmost; activating it");
-            if !app::activate(front) {
+            if stop() || !app::activate(front) {
                 // It quit, or macOS refused: waiting won't change that.
                 break;
             }

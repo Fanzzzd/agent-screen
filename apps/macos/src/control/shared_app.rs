@@ -243,10 +243,27 @@ async fn resolve(
 
 /// The front app moved focus to the agent's window during an
 /// accessibility action: give it back, as the user's click would, and say
-/// so.
-async fn check_focus(b: Beside, what: &str, cx: &AsyncApp) -> Result<(), ControlError> {
+/// so. Never restores focus once Takeover has started on `id`.
+async fn check_focus(
+    id: DisplayId,
+    b: Beside,
+    what: &str,
+    forwarder: &crate::mac::input::Forwarder,
+    cx: &AsyncApp,
+) -> Result<(), ControlError> {
+    let stopped_err = || {
+        ControlError::takeover(format!(
+            "the user took over display {id}; nothing more was sent. Call wait_for_control to wait until they hand it back."
+        ))
+    };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let pid = b.target.pid;
     let now = off(cx, move || ax::focused_window_id(pid)).await;
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     if now.is_none_or(|now| now == b.focused) {
         return Ok(());
     }
@@ -254,7 +271,17 @@ async fn check_focus(b: Beside, what: &str, cx: &AsyncApp) -> Result<(), Control
         pid,
         window_id: b.focused,
     };
-    off(cx, move || ax::make_main(user)).await;
+    let stop_check = forwarder.clone();
+    off(cx, move || {
+        if stop_check.agent_stopped() {
+            return;
+        }
+        let _ = ax::make_main_if(user, || !stop_check.agent_stopped());
+    })
+    .await;
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let n = names(b);
     let now = now.unwrap_or_default();
     let took = match now == b.target.window_id {
@@ -712,7 +739,7 @@ async fn press_at(
         started.elapsed().as_millis()
     );
     if let Some(b) = check {
-        check_focus(b, &format!("The press on \"{label}\""), cx).await?;
+        check_focus(id, b, &format!("The press on \"{label}\""), forwarder, cx).await?;
     }
     let what = format!(
         "{why}, so the click went to \"{label}\" as an accessibility press, not a posted click"
@@ -985,8 +1012,11 @@ pub async fn type_text(
         Err(beside::BesideError::Stopped) => return Err(stopped_err()),
         Err(beside::BesideError::Failed(why)) => return Err(fail(why)),
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     keep_selection(id, &field, selection);
-    check_focus(b, "The text", cx).await?;
+    check_focus(id, b, "The text", forwarder, cx).await?;
     Ok(json!({
         "route": "accessibility",
         "note": format!(
@@ -1099,6 +1129,9 @@ pub async fn key(
         Err(beside::BesideError::Stopped) => return Err(stopped_err()),
         Err(beside::BesideError::Failed(why)) => return Err(fail(why)),
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     if let Some(selection) = selection {
         keep_selection(id, &element, selection);
     }
@@ -1115,7 +1148,7 @@ pub async fn key(
     if forwarder.agent_stopped() {
         return Err(stopped_err());
     }
-    check_focus(b, &format!("The key {name}"), cx).await?;
+    check_focus(id, b, &format!("The key {name}"), forwarder, cx).await?;
     let what = format!(
         "{app} is the user's front app with their window {user} focused, so {name} was not posted: it went to \"{label}\" in your window through accessibility, by {how}",
         app = n.app,
@@ -1176,6 +1209,9 @@ async fn tab(
         Err(beside::BesideError::Stopped) => return Err(stopped_err()),
         Err(beside::BesideError::Failed(why)) => return Err(Err(why)),
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     PICKED.with(|p| {
         p.borrow_mut().insert(
             id,
@@ -1187,9 +1223,12 @@ async fn tab(
             },
         )
     });
-    check_focus(b, &format!("The key {name}"), cx)
+    check_focus(id, b, &format!("The key {name}"), forwarder, cx)
         .await
         .map_err(Ok)?;
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let n = names(b);
     Ok(format!(
         "{app} is the user's front app with their window {user} focused, so {name} was not posted: focus moved to \"{label}\", the {which} element of the page in your window that takes focus, through accessibility, and it is picked for the keys and text after. This order is an approximation of the page's tab order: elements in accessibility tree order whose focus can be set, so a page's tabindex order, and elements it keeps out of the order, can differ. The page saw no Tab key event.",
