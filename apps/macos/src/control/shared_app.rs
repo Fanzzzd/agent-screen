@@ -241,32 +241,79 @@ async fn resolve(
     }
 }
 
+/// The window the front app moved focus to when that is a theft: one of
+/// the agent's own, on its display. A switch to another window of the
+/// user's, on their screen, is theirs to make and is left alone.
+fn focus_stolen(
+    user_focused: u32,
+    now_focused: Option<u32>,
+    agent_target: u32,
+    now_on_agent_display: bool,
+) -> Option<u32> {
+    now_focused.filter(|&now| now != user_focused && (now == agent_target || now_on_agent_display))
+}
+
+/// What the agent is told when the app moved focus off the user's window.
+fn focus_stolen_message(what: &str, app: &str, user: &str, took: &str, restored: bool) -> String {
+    let after = match restored {
+        true => format!("so Agent Screen gave it back to {user}"),
+        false => format!("and Agent Screen could not give focus back to {user}"),
+    };
+    format!(
+        "{what} went in, but {app} then moved its focus from the user's window {user} to {took}, {after}. Take a screenshot before you go on."
+    )
+}
+
 /// The front app moved focus to the agent's window during an
 /// accessibility action: give it back, as the user's click would, and say
-/// so.
+/// so. A switch to another of the user's own windows stays.
 async fn check_focus(b: Beside, what: &str, cx: &AsyncApp) -> Result<(), ControlError> {
     let pid = b.target.pid;
-    let now = off(cx, move || ax::focused_window_id(pid)).await;
-    if now.is_none_or(|now| now == b.focused) {
+    let (now, on_agent) = off(cx, move || {
+        let now = ax::focused_window_id(pid);
+        (now, now.is_some_and(crate::mac::input::on_agent_display))
+    })
+    .await;
+    let Some(now) = focus_stolen(b.focused, now, b.target.window_id, on_agent) else {
         return Ok(());
-    }
+    };
     let user = WindowTarget {
         pid,
         window_id: b.focused,
     };
-    off(cx, move || ax::make_main(user)).await;
+    let restored = off(cx, move || ax::make_main(user)).await;
     let n = names(b);
-    let now = now.unwrap_or_default();
     let took = match now == b.target.window_id {
         true => format!("your window {}", n.agent),
         false => format!("its window {}", title_of(now)),
     };
-    log::warn!("shared app: {what} moved {}'s focus to window {now}", n.app);
-    Err(ControlError::failed(format!(
-        "{what} went in, but {app} then moved its focus from the user's window {user} to {took}, so Agent Screen gave it back to {user}. Take a screenshot before you go on.",
-        app = n.app,
-        user = n.user,
+    log::warn!(
+        "shared app: {what} moved {}'s focus to window {now}, restored: {restored}",
+        n.app
+    );
+    Err(ControlError::failed(focus_stolen_message(
+        what, &n.app, &n.user, &took, restored,
     )))
+}
+
+/// Checks focus right after an accessibility action, before `watch` runs,
+/// so the user's typing doesn't land in the agent's window for the length
+/// of the watch; checks again after it when it ran, since focus can move
+/// while it waits. `None` when there was nothing to watch.
+async fn check_around<T, E, Fut>(
+    mut check: impl FnMut() -> Fut,
+    watch: Option<impl Future<Output = T>>,
+) -> Result<Option<T>, E>
+where
+    Fut: Future<Output = Result<(), E>>,
+{
+    check().await?;
+    let Some(watch) = watch else {
+        return Ok(None);
+    };
+    let seen = watch.await;
+    check().await?;
+    Ok(Some(seen))
 }
 
 /// A click in the agent's window beside the user's. Nothing is posted: a
@@ -657,18 +704,27 @@ async fn press_at(
             ),
         ));
     }
-    let seen = match (&watcher, before) {
-        (Some(w), Some(before)) => w.after(before, cx).await,
-        _ => Effect::Unknown,
+    let what_pressed = format!("The press on \"{label}\"");
+    let watch = match (&watcher, before) {
+        (Some(w), Some(before)) => Some(w.after(before, cx)),
+        _ => None,
     };
+    let seen = check_around(
+        || async {
+            match check {
+                Some(b) => check_focus(b, &what_pressed, cx).await,
+                None => Ok(()),
+            }
+        },
+        watch,
+    )
+    .await?
+    .unwrap_or(Effect::Unknown);
     log::info!(
         "shared app: press on {label:?}: {seen:?}, before {} ms, all {} ms",
         read.as_millis(),
         started.elapsed().as_millis()
     );
-    if let Some(b) = check {
-        check_focus(b, &format!("The press on \"{label}\""), cx).await?;
-    }
     let what = format!(
         "{why}, so the click went to \"{label}\" as an accessibility press, not a posted click"
     );
@@ -985,14 +1041,12 @@ pub async fn key(
     if let Some(selection) = selection {
         keep_selection(id, &element, selection);
     }
-    let seen = match (before, answer) {
-        (Some(before), Some(_)) => match &watcher {
-            Some(w) => Some(w.after(before, cx).await),
-            None => None,
-        },
+    let watch = match (before, answer, &watcher) {
+        (Some(before), Some(_), Some(w)) => Some(w.after(before, cx)),
         _ => None,
     };
-    check_focus(b, &format!("The key {name}"), cx).await?;
+    let what_key = format!("The key {name}");
+    let seen = check_around(|| check_focus(b, &what_key, cx), watch).await?;
     let what = format!(
         "{app} is the user's front app with their window {user} focused, so {name} was not posted: it went to \"{label}\" in your window through accessibility, by {how}",
         app = n.app,
@@ -1055,6 +1109,125 @@ async fn tab(
 
 #[cfg(test)]
 mod tests {
+    use super::{check_around, focus_stolen, focus_stolen_message};
+    use std::cell::{Cell, RefCell};
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    /// Runs a future that never waits on anything but itself.
+    fn block_on<F: Future>(f: F) -> F::Output {
+        let mut f = pin!(f);
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+        }
+    }
+
+    const USER: u32 = 10;
+    const AGENT: u32 = 20;
+
+    #[test]
+    fn focus_that_did_not_move_is_left_alone() {
+        assert_eq!(focus_stolen(USER, None, AGENT, false), None);
+        assert_eq!(focus_stolen(USER, Some(USER), AGENT, false), None);
+        assert_eq!(focus_stolen(USER, Some(USER), AGENT, true), None);
+    }
+
+    #[test]
+    fn focus_moved_to_the_agents_window_is_stolen() {
+        assert_eq!(focus_stolen(USER, Some(AGENT), AGENT, false), Some(AGENT));
+        assert_eq!(focus_stolen(USER, Some(AGENT), AGENT, true), Some(AGENT));
+    }
+
+    #[test]
+    fn focus_moved_to_another_agent_display_window_is_stolen() {
+        assert_eq!(focus_stolen(USER, Some(30), AGENT, true), Some(30));
+    }
+
+    #[test]
+    fn the_users_own_window_switch_is_not_undone() {
+        assert_eq!(focus_stolen(USER, Some(30), AGENT, false), None);
+    }
+
+    #[test]
+    fn the_message_says_gave_it_back_only_when_it_did() {
+        let ok = focus_stolen_message("The key Return", "Dia", "\"A\"", "your window \"B\"", true);
+        assert!(ok.contains("so Agent Screen gave it back to \"A\""));
+        assert!(!ok.contains("could not"));
+        let failed =
+            focus_stolen_message("The key Return", "Dia", "\"A\"", "your window \"B\"", false);
+        assert!(failed.contains("could not give focus back to \"A\""));
+        assert!(!failed.contains("gave it back"));
+        assert!(failed.ends_with("Take a screenshot before you go on."));
+    }
+
+    #[test]
+    fn theft_right_after_the_action_aborts_before_the_watch_runs() {
+        let checks = Cell::new(0);
+        let watched = Cell::new(false);
+        let out: Result<Option<u8>, &str> = block_on(check_around(
+            || {
+                checks.set(checks.get() + 1);
+                async { Err("stolen") }
+            },
+            Some(async {
+                watched.set(true);
+                7
+            }),
+        ));
+        assert_eq!(out, Err("stolen"));
+        assert_eq!(checks.get(), 1);
+        assert!(!watched.get());
+    }
+
+    #[test]
+    fn focus_is_checked_before_and_after_a_watch() {
+        let log = RefCell::new(Vec::new());
+        let out: Result<Option<u8>, &str> = block_on(check_around(
+            || {
+                log.borrow_mut().push("check");
+                async { Ok(()) }
+            },
+            Some(async {
+                log.borrow_mut().push("watch");
+                7
+            }),
+        ));
+        assert_eq!(out, Ok(Some(7)));
+        assert_eq!(*log.borrow(), ["check", "watch", "check"]);
+    }
+
+    #[test]
+    fn theft_during_the_watch_is_caught_after_it() {
+        let checks = Cell::new(0);
+        let out: Result<Option<u8>, &str> = block_on(check_around(
+            || {
+                checks.set(checks.get() + 1);
+                let second = checks.get() == 2;
+                async move { if second { Err("stolen") } else { Ok(()) } }
+            },
+            Some(async { 7 }),
+        ));
+        assert_eq!(out, Err("stolen"));
+    }
+
+    #[test]
+    fn without_a_watch_focus_is_checked_once() {
+        let checks = Cell::new(0);
+        let out: Result<Option<u8>, &str> = block_on(check_around(
+            || {
+                checks.set(checks.get() + 1);
+                async { Ok(()) }
+            },
+            None::<std::future::Ready<u8>>,
+        ));
+        assert_eq!(out, Ok(None));
+        assert_eq!(checks.get(), 1);
+    }
+
     #[test]
     fn an_unverified_focus_is_refused_without_blaming_the_user() {
         let unknown = super::unknown_focus(
