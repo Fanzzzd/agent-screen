@@ -925,6 +925,10 @@ fn defer_unlink_after_terminal(
 /// finalization and never leaks `.sound.mov` on timeout or spawn failure.
 enum SoundHandoff {
     Pending,
+    /// Thread spawn failed: stop/detach the sound stream AFTER video teardown
+    /// finishes (inside `claim_sound_handoff`) so a slow sound writer can
+    /// never delay video teardown or timeline finalization.
+    Inline(Sound),
     Ready(StoppedSound),
     Abandoned,
 }
@@ -972,6 +976,13 @@ fn claim_sound_handoff(slot: &SoundHandoffSlot, video_ok: bool) -> Option<Stoppe
                 std::mem::replace(&mut *state, SoundHandoff::Abandoned)
         {
             return Some(sound);
+        }
+        if matches!(*state, SoundHandoff::Inline(_))
+            && let SoundHandoff::Inline(sound) =
+                std::mem::replace(&mut *state, SoundHandoff::Abandoned)
+        {
+            drop(state);
+            return Some(stop_sound_stream(sound));
         }
         if matches!(*state, SoundHandoff::Abandoned) {
             return None;
@@ -1754,16 +1765,17 @@ fn finish(mut active: Finishing<'_, Recording>) -> Done {
             if let Some((sound, stop_guard)) =
                 sound_box.lock().unwrap_or_else(|e| e.into_inner()).take()
             {
-                // Detach and drop `sound` immediately (no wait before video
-                // teardown!) and publish `Ready(stopped)` so video finishes
-                // first and `finish_sound` still muxes or unlinks cleanly.
-                let stopped = stop_sound_stream(sound);
+                // Defer `stop_sound_stream` until AFTER video teardown (inside
+                // `claim_sound_handoff`) because `remove_recording_output` can
+                // block waiting on the sound writer's terminal callback.
                 let (lock, cv) = &*slot;
-                *lock.lock().unwrap_or_else(|e| e.into_inner()) = SoundHandoff::Ready(stopped);
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = SoundHandoff::Inline(sound);
                 cv.notify_all();
                 drop(stop_guard);
             }
-            log::warn!("recording: failed to spawn background sound stop thread; detached inline");
+            log::warn!(
+                "recording: failed to spawn background sound stop thread; deferring sound teardown until after video"
+            );
         }
         slot
     });
