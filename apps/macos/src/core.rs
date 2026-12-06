@@ -2402,10 +2402,11 @@ fn schedule_sweep(cx: &mut Context<Core>) {
     .detach();
 }
 
-/// A recording ends with its Agent Session's use of the display. Writing
-/// the video out takes a moment, off the main thread.
+/// A recording ends with its Agent Session's use of the display. A start
+/// still in flight is cancelled here and now, so it can't finish after the
+/// display is gone. Writing the video out takes a moment, off the main thread.
 fn stop_recording(id: DisplayId, cx: &mut Context<Core>) {
-    if crate::mac::recording::is_recording(id) {
+    if crate::mac::recording::request_stop(id) == crate::mac::recording::StopRequest::NeedsStop {
         cx.background_executor()
             .spawn(async move { crate::mac::recording::stop(id) })
             .detach();
