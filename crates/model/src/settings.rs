@@ -357,19 +357,21 @@ impl Wizard {
         }
     }
 
-    /// The step shown: permissions until they are ready, and only them for
-    /// a returning user.
+    /// The step shown: permissions until they are ready and the user
+    /// pressed Continue, and only them for a returning user.
     pub fn current(&self, ready: bool) -> u8 {
         if !ready || self.returning {
             1
         } else {
-            self.step.clamp(2, 3)
+            self.step.clamp(1, 3)
         }
     }
 
-    /// Greyed out: its prerequisites aren't met.
+    /// Greyed out: its prerequisites aren't met. The open step never is.
     pub fn locked(&self, n: u8, ready: bool, connected: usize) -> bool {
-        !self.returning && ((n >= 2 && !ready) || (n == 3 && connected == 0))
+        !self.returning
+            && n != self.current(ready)
+            && ((n >= 2 && !ready) || (n == 3 && connected == 0))
     }
 
     /// Shows a check.
@@ -552,10 +554,15 @@ mod tests {
             w.primary(false, 0, false),
             Primary::Continue { enabled: false }
         );
-        // Permissions on: step 2 shows by itself.
-        assert_eq!(w.current(true), 2);
+        // Permissions on: step 1 stays, with Notifications still offered,
+        // until Continue.
+        assert_eq!(w.current(true), 1);
+        assert_eq!(
+            w.primary(true, 0, false),
+            Primary::Continue { enabled: true }
+        );
+        assert!(!w.finished(1, true, 0, false));
         assert!(!w.locked(2, true, 0) && w.locked(3, true, 0));
-        assert!(w.finished(1, true, 0, false));
         w.go(3, true, 0);
         assert_eq!(w.step, 1, "step 3 waits for a client");
         w.go(2, true, 0);
@@ -574,9 +581,57 @@ mod tests {
         assert!(w.finished(2, true, 1, false));
         assert_eq!(w.primary(true, 1, false), Primary::OpenSettings);
         assert_eq!(w.primary(true, 1, true), Primary::Done { enabled: true });
-        assert!(w.finished(3, true, 1, true) || w.current(true) == 3);
         // Permissions lost again: back to step 1.
         assert_eq!(w.current(false), 1);
+    }
+
+    #[test]
+    fn the_rail_goes_back_to_step_one_and_never_dims_the_open_step() {
+        let mut w = Wizard::open(false);
+        w.go(2, true, 1);
+        w.go(3, true, 1);
+        // The client disconnected while step 3 shows: it stays usable.
+        assert!(!w.locked(3, true, 0));
+        assert_eq!(w.current(true), 3);
+        // Step 1 in the rail goes there.
+        assert!(w.can_go(1, true, 0));
+        w.go(1, true, 0);
+        assert_eq!(w.current(true), 1);
+        assert_eq!(
+            w.primary(true, 0, false),
+            Primary::Continue { enabled: true }
+        );
+        // Not open, step 3 is locked again without a client.
+        assert!(w.locked(3, true, 0));
+    }
+
+    #[test]
+    fn aerospace_counts_once_when_unset_and_pinned() {
+        let unset = Facts {
+            aerospace_unset: true,
+            ..Facts::default()
+        };
+        assert_eq!(attention(&unset, &[]), vec![Attention::AeroSpace]);
+        assert_eq!(mark(Pane::Displays, &unset, &[]), Mark::Orange);
+        let both = Facts {
+            aerospace_pinned: true,
+            ..unset
+        };
+        assert_eq!(attention(&both, &[]), vec![Attention::AeroSpace]);
+    }
+
+    #[test]
+    fn a_fixed_broken_row_joins_the_list() {
+        let broken = [("a", Pill::Live), ("b", Pill::Stale)];
+        let mut order = ClientOrder::default();
+        order.settle(&broken);
+        let g = groups(&broken, &order);
+        assert_eq!((g.fixing, g.listed), (vec![1], vec![0]));
+        let fixed = [("a", Pill::Live), ("b", Pill::Configured)];
+        order.settle(&fixed);
+        let g = groups(&fixed, &order);
+        assert!(g.fixing.is_empty());
+        assert_eq!(g.listed, vec![0, 1]);
     }
 
     #[test]
