@@ -739,12 +739,18 @@ fn check_and_restore_with(
                         ambiguous_switch = true;
                     }
                     let after = sample_focus();
+                    if after.window == Some(w) && after.acted_during_read {
+                        // User input overlapped the confirmation read of `w`:
+                        // do not confirm `UserSwitched(w)` or `Stolen(w)` on an
+                        // overlapping read; mark ambiguous and re-sample.
+                        ambiguous_switch = true;
+                        sample = after;
+                        continue;
+                    }
                     let settled_on_w = after.window == Some(w)
-                        && !(matches!(looked_up, FocusStatus::Stolen(_))
-                            && after.acted_during_read)
-                        && !(matches!(looked_up, FocusStatus::Unknown)
-                            && sample.acted_during_read
-                            && !after.acted_during_read);
+                        && !(in_before
+                            && matches!(looked_up, FocusStatus::Unknown)
+                            && sample.acted_during_read);
                     if settled_on_w {
                         return ResolvedFocus {
                             status: looked_up,
@@ -2808,5 +2814,90 @@ mod tests {
             |_| true,
         );
         assert_eq!(out, Ok(Some(20)));
+
+        // Calm read of existing B followed by an overlapping confirmation read
+        // (`acted_during_read = true`) must NOT confirm `UserSwitched(B)`.
+        let overlap_confirm = [
+            FocusedSample {
+                window: Some(20),
+                acted_before: true,
+                acted_during_read: false,
+            },
+            FocusedSample {
+                window: Some(20),
+                acted_before: true,
+                acted_during_read: true,
+            },
+            FocusedSample {
+                window: Some(99),
+                acted_before: true,
+                acted_during_read: false,
+            },
+        ];
+        let idx = Cell::new(0usize);
+        let mut raised = Vec::new();
+        let out = check_and_restore_with(
+            10,
+            99,
+            None,
+            &[10, 20],
+            false,
+            || {
+                let i = idx.get().min(overlap_confirm.len() - 1);
+                idx.set(i + 1);
+                overlap_confirm[i]
+            },
+            |_| WindowPlacement::UserDisplay {
+                standard: Some(true),
+            },
+            |w, allowed| {
+                if allowed() {
+                    raised.push(w);
+                }
+            },
+            |_| true,
+        );
+        assert_eq!(out, Err(FocusOutcome::Unknown { user_window: 10 }));
+        assert!(raised.is_empty());
+
+        // New standard window (`!in_before`) whose first read overlapped user
+        // input must return `Unknown` rather than letting a calm retry count
+        // that same keystroke as `ActedBefore` and adopt an agent-opened window.
+        let new_window_samples = [
+            FocusedSample {
+                window: Some(77),
+                acted_before: false,
+                acted_during_read: true,
+            },
+            FocusedSample {
+                window: Some(77),
+                acted_before: true,
+                acted_during_read: false,
+            },
+            FocusedSample {
+                window: Some(77),
+                acted_before: true,
+                acted_during_read: false,
+            },
+        ];
+        let idx = Cell::new(0usize);
+        let out = check_and_restore_with(
+            10,
+            99,
+            None,
+            &[10],
+            false,
+            || {
+                let i = idx.get().min(new_window_samples.len() - 1);
+                idx.set(i + 1);
+                new_window_samples[i]
+            },
+            |_| WindowPlacement::UserDisplay {
+                standard: Some(true),
+            },
+            |_, _| panic!("must not restore on Unknown"),
+            |_| true,
+        );
+        assert_eq!(out, Err(FocusOutcome::Unknown { user_window: 10 }));
     }
 }
