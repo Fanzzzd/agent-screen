@@ -1614,7 +1614,7 @@ async fn debug_show(
         let shown = if surface == "transitTile" {
             "peek"
         } else {
-            "settings"
+            "setup-pane-displays"
         };
         shell
             .update(cx, |shell, cx| shell.debug_show(shown, id, cx))
@@ -1641,7 +1641,7 @@ async fn debug_show(
             .update(cx, |shell, cx| match choice {
                 Some(choice) => shell.choose_park(choice, cx),
                 None => {
-                    shell.open_setup(cx);
+                    shell.show_setup_pane(agent_screen_model::settings::Pane::Displays, cx);
                     false
                 }
             })
@@ -1668,7 +1668,7 @@ async fn debug_show(
             .update(cx, |shell, cx| match channel {
                 Some(channel) => shell.choose_update_channel(channel, cx),
                 None => {
-                    shell.open_setup(cx);
+                    shell.show_setup_pane(agent_screen_model::settings::Pane::Updates, cx);
                     false
                 }
             })
@@ -1698,7 +1698,9 @@ async fn debug_show(
         let done = shell
             .update(cx, |shell, cx| -> Result<(), ControlError> {
                 match change {
-                    AutonomyChange::Setup => shell.open_setup(cx),
+                    AutonomyChange::Setup => {
+                        shell.show_setup_pane(agent_screen_model::settings::Pane::Autonomy, cx)
+                    }
                     AutonomyChange::Choose(mode) => {
                         shell.choose_autonomy(mode, Source::Settings, cx)
                     }
@@ -1724,6 +1726,15 @@ async fn debug_show(
                         shell.confirm_unrestricted(Source::Settings, cx)
                     }
                     AutonomyChange::UnrestrictedCancel => shell.cancel_unrestricted(cx),
+                    AutonomyChange::UserDisplaysConfirm if !shell.user_displays_confirming() => {
+                        return Err(ControlError::invalid(
+                            "Allow agents on your screens' confirmation is not showing: debugShow autonomy-user-displays-on first",
+                        ));
+                    }
+                    AutonomyChange::UserDisplaysConfirm => {
+                        shell.confirm_user_displays(Source::Settings, cx)
+                    }
+                    AutonomyChange::UserDisplaysCancel => shell.close_confirm(cx),
                     AutonomyChange::Stop => shell.stop_autonomy(Source::Chord, cx),
                     AutonomyChange::Lock => shell.yolo_ends(YoloEnd::Locked, cx),
                     AutonomyChange::Sleep => shell.yolo_ends(YoloEnd::Slept, cx),
@@ -1732,11 +1743,15 @@ async fn debug_show(
             })
             .map_err(|e| ControlError::failed(e.to_string()))?;
         done?;
-        let (confirming, unrestricted_confirming) = shell
+        let (confirming, unrestricted_confirming, user_displays_confirming) = shell
             .update(cx, |shell, _| {
-                (shell.yolo_confirming(), shell.unrestricted_confirming())
+                (
+                    shell.yolo_confirming(),
+                    shell.unrestricted_confirming(),
+                    shell.user_displays_confirming(),
+                )
             })
-            .unwrap_or((false, false));
+            .unwrap_or((false, false, false));
         let mode = crate::autonomy::mode();
         let user_displays = crate::autonomy::user_displays();
         let unrestricted = crate::autonomy::unrestricted();
@@ -1747,6 +1762,7 @@ async fn debug_show(
             "unrestricted": unrestricted,
             "confirming": confirming,
             "unrestrictedConfirming": unrestricted_confirming,
+            "userDisplaysConfirming": user_displays_confirming,
         }));
     }
     // The display's waiting Window Request in Auto, and its buttons.
@@ -1901,6 +1917,8 @@ enum AutonomyChange {
     Cancel,
     UnrestrictedConfirm,
     UnrestrictedCancel,
+    UserDisplaysConfirm,
+    UserDisplaysCancel,
     Stop,
     Lock,
     Sleep,
@@ -1919,6 +1937,8 @@ fn autonomy_surface(surface: &str) -> Option<AutonomyChange> {
         "autonomy-unrestricted-off" => AutonomyChange::Unrestricted(false),
         "autonomy-unrestricted-confirm" => AutonomyChange::UnrestrictedConfirm,
         "autonomy-unrestricted-cancel" => AutonomyChange::UnrestrictedCancel,
+        "autonomy-user-displays-confirm" => AutonomyChange::UserDisplaysConfirm,
+        "autonomy-user-displays-cancel" => AutonomyChange::UserDisplaysCancel,
         "autonomy-yolo-confirm" => AutonomyChange::Confirm,
         "autonomy-yolo-cancel" => AutonomyChange::Cancel,
         "autonomy-stop" => AutonomyChange::Stop,

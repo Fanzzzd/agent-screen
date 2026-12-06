@@ -1,7 +1,8 @@
 //! Agents on the user's screens (ADR 0032), with no input sent:
 //!
 //! - `useDisplay` answers `disabled` while "Allow agents on your screens"
-//!   is off, and attaches to the main screen once it is on.
+//!   is off; its switch asks first, Cancel leaves it off, and once Turn
+//!   On turns it on the main screen attaches.
 //! - On the User Display, window tools (`placeWindow`, `setDisposition`,
 //!   `recordStart`) are refused.
 //! - No restrictions turns on only after its confirmation; Cancel leaves it
@@ -86,11 +87,25 @@ fn test() -> Result<()> {
         format!("{:?}", r.error),
     );
 
-    // On: the main screen attaches, as a User Display.
+    // The switch asks first, and Cancel leaves it off.
     let r = show(&control, "autonomy-user-displays-on")?;
     check(
-        "the switch turns access on",
-        r["allowUserDisplays"] == true,
+        "the switch asks before access turns on",
+        r["userDisplaysConfirming"] == true && r["allowUserDisplays"] == false,
+        r.to_string(),
+    );
+    let r = show(&control, "autonomy-user-displays-cancel")?;
+    check(
+        "Cancel leaves access off",
+        r["userDisplaysConfirming"] == false && r["allowUserDisplays"] == false,
+        r.to_string(),
+    );
+    // On after its Turn On: the main screen attaches, as a User Display.
+    show(&control, "autonomy-user-displays-on")?;
+    let r = show(&control, "autonomy-user-displays-confirm")?;
+    check(
+        "Turn On turns access on",
+        r["allowUserDisplays"] == true && r["userDisplaysConfirming"] == false,
         r.to_string(),
     );
     let attached = use_main(&control)?;
