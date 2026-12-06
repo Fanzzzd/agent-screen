@@ -163,10 +163,11 @@ impl Control {
     fn send_with(
         &self,
         msg: &[u8],
+        check_alive: impl FnOnce(&Self) -> bool,
         write: impl FnOnce(&mut TcpStream, &[u8]) -> std::io::Result<()>,
     ) -> Result<(), String> {
         let mut socket = self.socket.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.is_alive() {
+        if !check_alive(self) {
             return Err("the scrcpy session ended".into());
         }
         write(&mut socket, msg).map_err(|e| {
@@ -184,7 +185,7 @@ impl Wire for Control {
     /// onto a truncated frame after a partial write, and tells the server to
     /// exit rather than keeping a dead control channel open.
     fn send(&self, msg: &[u8]) -> Result<(), String> {
-        self.send_with(msg, |socket, msg| socket.write_all(msg))
+        self.send_with(msg, Control::is_alive, |socket, msg| socket.write_all(msg))
     }
 
     fn video_size(&self) -> (u32, u32) {
@@ -1304,80 +1305,88 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_control_write_shuts_down_the_socket_and_blocks_queued_writers() {
+    fn a_failed_control_write_shuts_down_the_socket_and_checks_alive_under_lock() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().unwrap();
         let client = TcpStream::connect(addr).expect("connect loopback");
         let (mut peer, _) = listener.accept().expect("accept loopback");
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
 
-        let control = Arc::new(Control {
+        let control = Control {
             serial: "test-serial".into(),
             socket: Mutex::new(client),
             video_size: Mutex::new((1080, 2400)),
             alive: AtomicBool::new(true),
-        });
+        };
         let video_ended = AtomicBool::new(false);
         assert!(!session_ended(&video_ended, &control));
 
-        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (fail_tx, fail_rx) = std::sync::mpsc::channel();
-
-        // t1 holds `control.socket`, writes a partial frame prefix onto the
-        // loopback stream, and waits until the test signals it to fail.
-        let c1 = control.clone();
-        let t1 = std::thread::spawn(move || {
-            c1.send_with(b"PARTIAL", |socket, msg| {
+        // First writer sends a partial frame prefix onto the loopback stream,
+        // then fails with a write timeout. `std::sync::Mutex` is non-reentrant,
+        // so `WouldBlock` inside `check_alive` proves the liveness check runs
+        // strictly while `control.socket` is locked (zero scheduler timing).
+        let mut first_checked_under_lock = false;
+        let r1 = control.send_with(
+            b"PARTIAL",
+            |c| {
+                first_checked_under_lock = matches!(
+                    c.socket.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                );
+                c.is_alive()
+            },
+            |socket, msg| {
                 socket.write_all(msg)?;
-                locked_tx.send(()).unwrap();
-                fail_rx.recv().unwrap();
                 Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "simulated write timeout after partial prefix",
                 ))
-            })
-        });
-
-        locked_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("t1 acquired socket lock");
-        assert!(control.socket.try_lock().is_err());
-
-        // Start t2 while t1 still holds `control.socket` and `alive` is true.
-        // Wait for t2 to run past its entry signal and park on the contended
-        // mutex before letting t1 return its write error.
-        let c2 = control.clone();
-        let t2 = std::thread::spawn(move || {
-            assert!(c2.is_alive());
-            entered_tx.send(()).unwrap();
-            c2.send(b"TAIL")
-        });
-        entered_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("t2 started");
-        std::thread::sleep(Duration::from_millis(30));
-        assert!(control.is_alive());
-        fail_tx.send(()).unwrap();
-
-        let r1 = t1.join().unwrap();
-        let r2 = t2.join().unwrap();
+            },
+        );
+        assert!(
+            first_checked_under_lock,
+            "is_alive must run while control.socket is locked"
+        );
         assert!(r1.is_err(), "partial write should fail on timeout");
-        assert_eq!(r2, Err("the scrcpy session ended".into()));
         assert!(!control.is_alive());
         assert!(
             session_ended(&video_ended, &control),
             "control failure must mark the session ended so the supervisor restarts it"
         );
 
+        // Any writer entering after (or queued behind) the failed write checks
+        // `is_alive` under `control.socket`, sees `false`, and writes nothing.
+        let mut second_checked_under_lock = false;
+        let mut second_wrote = false;
+        let r2 = control.send_with(
+            b"TAIL",
+            |c| {
+                second_checked_under_lock = matches!(
+                    c.socket.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                );
+                c.is_alive()
+            },
+            |socket, msg| {
+                second_wrote = true;
+                socket.write_all(msg)
+            },
+        );
+        assert!(
+            second_checked_under_lock,
+            "follow-up is_alive check must run under control.socket lock"
+        );
+        assert!(!second_wrote, "follow-up writer must not touch the socket");
+        assert_eq!(r2, Err("the scrcpy session ended".into()));
+
         // `peer` must hit EOF (proving `Control::send` shut down the socket
-        // while `control` is still alive) with only t1's prefix and none of t2.
+        // while `control` is still alive) with only the truncated prefix.
         let mut received = Vec::new();
         peer.read_to_end(&mut received)
             .expect("peer should see EOF from socket shutdown");
         assert_eq!(
             received, b"PARTIAL",
-            "queued writer bytes must not land after a partial control write"
+            "follow-up writer bytes must not land after a partial control write"
         );
     }
 
