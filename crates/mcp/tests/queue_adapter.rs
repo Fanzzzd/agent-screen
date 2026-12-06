@@ -5,15 +5,34 @@
 use agent_screen_model::model;
 
 /// The app's Autonomy Mode, which reads OS state there: Ask here, and no
-/// Protected App, so the coordinator decides as 0.1.44 did.
+/// Protected App, so the coordinator decides as 0.1.44 did. A test sets
+/// its own thread's mode and Protected App pids with `set_mode` and
+/// `protect`; every test runs on its own thread, so the defaults hold for
+/// the rest.
 #[allow(dead_code)]
 mod autonomy {
-    pub fn mode() -> agent_screen_model::autonomy::Mode {
-        agent_screen_model::autonomy::Mode::Ask
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static MODE: Cell<agent_screen_model::autonomy::Mode> =
+            const { Cell::new(agent_screen_model::autonomy::Mode::Ask) };
+        static PROTECTED: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
     }
 
-    pub fn protected_pid(_pid: i32) -> bool {
-        false
+    pub fn mode() -> agent_screen_model::autonomy::Mode {
+        MODE.with(Cell::get)
+    }
+
+    pub fn protected_pid(pid: i32) -> bool {
+        PROTECTED.with(|p| p.borrow().contains(&pid))
+    }
+
+    pub fn set_mode(mode: agent_screen_model::autonomy::Mode) {
+        MODE.with(|m| m.set(mode));
+    }
+
+    pub fn protect(pids: &[i32]) {
+        PROTECTED.with(|p| *p.borrow_mut() = pids.to_vec());
     }
 }
 
@@ -1108,4 +1127,191 @@ fn rebind_owner_migrates_same_session_and_retires_element_tokens() {
         .unwrap();
     input.end_display(10);
     assert_eq!(input.drain_retired_element_tokens(), vec![101]);
+}
+
+fn drag_between(source: i32, drop: i32) -> Plan {
+    let Plan::Drag(mut drag) = plan(1.0) else {
+        unreachable!()
+    };
+    drag.target.pid = source;
+    drag.drop.pid = drop;
+    Plan::Drag(drag)
+}
+
+fn click_with(target: i32, menu: Option<i32>, ax_pid: i32) -> Plan {
+    use agent_screen_model::real_click;
+    Plan::Click(Click {
+        target: model::WindowTarget {
+            pid: target,
+            window_id: 7,
+        },
+        frame: model::Rect::new(100.0, 100.0, 400.0, 300.0),
+        menu: menu.map(|pid| {
+            (
+                model::WindowTarget { pid, window_id: 8 },
+                model::Rect::new(120.0, 120.0, 80.0, 80.0),
+            )
+        }),
+        ax_pid,
+        area: model::Rect::new(0.0, 0.0, 800.0, 600.0),
+        at: (300.0, 250.0),
+        click: real_click::Click::of_action("left_click").unwrap(),
+        flags: 0,
+        app: "App".into(),
+        title: None,
+        region: model::Rect::new(0.0, 0.0, 4.0, 4.0),
+        look: vec![0; 48],
+        element: None,
+        asked_ms: 0,
+        aim: None,
+    })
+}
+
+/// Submits `plan` for session 1 on display 1 and returns its id.
+fn submit_plan(input: &mut InputQueue, plan: Plan) -> u64 {
+    submit_as(input, 1, plan)
+}
+
+/// Submits `plan` for session `n` on display `n`. Sessions each have one
+/// waiting action: a later one of the same session replaces the earlier.
+fn submit_as(input: &mut InputQueue, n: u32, plan: Plan) -> u64 {
+    if input.owner(n, u64::from(n)).is_err() {
+        input.register(n, &owner(u64::from(n)));
+    }
+    let who = input.owner(n, u64::from(n)).unwrap();
+    input
+        .submit(who, "op".into(), "Reason".into(), Some(plan))
+        .unwrap()
+}
+
+#[test]
+fn a_protected_app_at_either_end_of_a_drag_asks_in_every_mode() {
+    use agent_screen_model::autonomy::Mode;
+    for mode in [Mode::Auto, Mode::Yolo] {
+        for (source, drop) in [(1, 2), (2, 1)] {
+            autonomy::set_mode(mode);
+            autonomy::protect(&[2]);
+            let mut input = InputQueue::default();
+            let id = submit_plan(&mut input, drag_between(source, drop));
+            assert!(input.queue.request(id).unwrap().ask_only);
+            assert!(input.asks(id), "{mode:?} {source}->{drop} shows the card");
+            assert!(!input.mode_waits(id));
+            assert!(!input.mode_wanted());
+            assert!(input.approval_count() > 0);
+            assert!(!input.open_by_mode(mode), "the mode opens no grant");
+            assert!(input.queue.grant().is_none());
+            assert!(input.start_loan().is_none());
+            assert!(input.asks(id));
+        }
+    }
+    autonomy::set_mode(Mode::Ask);
+    autonomy::protect(&[]);
+}
+
+#[test]
+fn a_drag_between_unprotected_apps_runs_under_a_mode_grant() {
+    use agent_screen_model::autonomy::Mode;
+    autonomy::set_mode(Mode::Auto);
+    autonomy::protect(&[2]);
+    let mut input = InputQueue::default();
+    let id = submit_plan(&mut input, drag_between(1, 3));
+    assert!(!input.queue.request(id).unwrap().ask_only);
+    assert!(input.mode_waits(id));
+    assert!(input.mode_wanted());
+    assert!(!input.asks(id));
+    assert!(input.open_by_mode(Mode::Auto));
+    let (loan, _) = input.start_loan().expect("the drag runs");
+    assert_eq!(loan, id);
+    input.finish_loan(id, None, true);
+    autonomy::set_mode(Mode::Ask);
+    autonomy::protect(&[]);
+}
+
+#[test]
+fn a_protected_menu_or_hosted_view_in_a_click_asks_in_every_mode() {
+    use agent_screen_model::autonomy::Mode;
+    autonomy::protect(&[2]);
+    for mode in [Mode::Auto, Mode::Yolo] {
+        autonomy::set_mode(mode);
+        for (name, plan, ask) in [
+            ("protected menu", click_with(1, Some(2), 1), true),
+            ("protected ax_pid", click_with(1, None, 2), true),
+            ("protected target", click_with(2, None, 2), true),
+            ("unprotected ax_pid -1", click_with(1, None, -1), false),
+            ("unprotected all", click_with(1, Some(3), 4), false),
+        ] {
+            let mut input = InputQueue::default();
+            let id = submit_plan(&mut input, plan);
+            assert_eq!(
+                input.queue.request(id).unwrap().ask_only,
+                ask,
+                "{mode:?} {name}"
+            );
+            assert_eq!(input.asks(id), ask, "{mode:?} {name}");
+            assert_eq!(input.mode_waits(id), !ask, "{mode:?} {name}");
+            assert_eq!(input.open_by_mode(mode), !ask, "{mode:?} {name}");
+        }
+    }
+    autonomy::set_mode(Mode::Ask);
+    autonomy::protect(&[]);
+}
+
+#[test]
+fn a_protected_menu_item_asks_in_every_mode() {
+    use agent_screen_model::autonomy::Mode;
+    autonomy::set_mode(Mode::Yolo);
+    autonomy::protect(&[2]);
+    let mut input = InputQueue::default();
+    let item = MenuItem {
+        target: model::WindowTarget {
+            pid: 2,
+            window_id: 7,
+        },
+        area: model::Rect::new(0.0, 0.0, 800.0, 600.0),
+        app: "Settings".into(),
+        path: vec![(3, "Go".into()), (0, "Previous view".into())],
+    };
+    let id = submit_plan(&mut input, Plan::MenuItem(item));
+    assert!(input.queue.request(id).unwrap().ask_only);
+    assert!(input.asks(id));
+    assert!(!input.open_by_mode(Mode::Yolo));
+    autonomy::set_mode(Mode::Ask);
+    autonomy::protect(&[]);
+}
+
+/// A request that only the user may allow keeps its card after a mode
+/// grant for another request on the same display ends.
+#[test]
+fn an_ask_only_request_waiting_through_a_mode_grant_still_asks_after_it() {
+    use agent_screen_model::autonomy::Mode;
+    autonomy::set_mode(Mode::Auto);
+    autonomy::protect(&[2]);
+    let mut input = InputQueue::default();
+    let protected = submit_plan(&mut input, drag_between(1, 2));
+    let plain = submit_as(&mut input, 2, drag_between(1, 3));
+    assert!(input.queue.request(protected).unwrap().ask_only);
+    assert!(!input.queue.request(plain).unwrap().ask_only);
+    assert!(input.open_by_mode(Mode::Auto));
+    assert!(
+        !input.approved.contains(&protected),
+        "a mode grant never approves it"
+    );
+    let (loan, _) = input.start_loan().expect("the plain drag runs");
+    assert_eq!(loan, plain);
+    input.finish_loan(plain, None, true);
+    input.tick();
+    assert!(!input.approved.contains(&protected));
+    idle_out(&mut input);
+    settle(&mut input);
+    assert!(input.queue.grant().is_none());
+    assert_eq!(
+        input.queue.request(protected).unwrap().status,
+        agent_screen_model::input_queue::Status::Queued
+    );
+    assert!(input.asks(protected), "the user is still asked");
+    assert!(input.approval_count() > 0);
+    let displays = displays(&[1]);
+    assert_eq!(input.card_display(&displays), Some(1));
+    autonomy::set_mode(Mode::Ask);
+    autonomy::protect(&[]);
 }

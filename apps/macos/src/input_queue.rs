@@ -273,13 +273,19 @@ pub struct Click {
 }
 
 impl Plan {
-    /// The process the loan acts on first, if known.
-    pub fn target_pid(&self) -> Option<i32> {
+    /// Whether `f` holds for any process the loan touches: a drag's start
+    /// and drop, a menu item's app, a click's window, its pop-up menu and
+    /// the process hosting the clicked element (`ax_pid`).
+    pub fn involves_pid(&self, mut f: impl FnMut(i32) -> bool) -> bool {
         match self {
-            Plan::Drag(d) => Some(d.target.pid),
-            Plan::MenuItem(m) => Some(m.target.pid),
-            Plan::Click(c) => Some(c.target.pid),
-            Plan::Direct(d) => d.target_pid,
+            Plan::Drag(d) => f(d.target.pid) || f(d.drop.pid),
+            Plan::MenuItem(m) => f(m.target.pid),
+            Plan::Click(c) => {
+                f(c.target.pid)
+                    || c.menu.is_some_and(|(m, _)| f(m.pid))
+                    || (c.ax_pid > 0 && f(c.ax_pid))
+            }
+            Plan::Direct(d) => d.target_pid.is_some_and(f),
         }
     }
 
@@ -423,8 +429,7 @@ impl InputQueue {
         // mode (ADR 0025), unless Unrestricted is on (ADR 0032).
         let ask_only = plan
             .as_ref()
-            .and_then(Plan::target_pid)
-            .is_some_and(crate::autonomy::protected_pid);
+            .is_some_and(|p| p.involves_pid(crate::autonomy::protected_pid));
         // Direct input on a User Display aimed at a Protected App or a
         // macOS prompt runs only on the user's own Allow for it (ADR 0032).
         let each = matches!(&plan, Some(Plan::Direct(d)) if d.needs_allow);
