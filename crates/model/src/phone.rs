@@ -156,6 +156,10 @@ pub struct PhoneSession {
     pub control_request: Option<String>,
     pub pointer: Option<PhonePointer>,
     pub user_instruction: Option<String>,
+    /// Monotonic attachment generation bumped on every fresh `attach` (from
+    /// detached or from another session) and cleared on `detach`, so an
+    /// in-flight call can detect a detach+reattach even by the same session.
+    pub attachment_id: u64,
 }
 
 impl PhoneSession {
@@ -170,6 +174,7 @@ impl PhoneSession {
             control_request: None,
             pointer: None,
             user_instruction: None,
+            attachment_id: 0,
         }
     }
 
@@ -488,6 +493,7 @@ pub struct Phones {
     pub kept: BTreeSet<PhoneId>,
     pub requests: VecDeque<PhoneAccessRequest>,
     next_request_id: u64,
+    next_attachment_id: u64,
     pointer_seq: u64,
     /// Display handles by phone, stable for the app's run so a phone
     /// unplugged and plugged back keeps its `display_id`.
@@ -630,13 +636,15 @@ impl Phones {
             .is_some_and(|(key, conn)| owner_matches(key, *conn, session_key, connection))
     }
 
-    /// Attach `owner` to `phone_id`, clearing any prior Kept mark.
+    /// Attach `owner` to `phone_id`, clearing any prior Kept mark. Returns the
+    /// phone's `attachment_id` (bumped whenever transitioning from detached or
+    /// another session).
     pub fn attach(
         &mut self,
         phone_id: &str,
         owner: Owner,
         user_instruction: Option<String>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<u64, &'static str> {
         let Some(phone) = self.devices.get_mut(phone_id) else {
             return Err("phone not found");
         };
@@ -649,6 +657,10 @@ impl Phones {
             (owner.session_key.clone(), owner.connection),
         );
         phone.owner = Some(owner);
+        if !same_session || phone.attachment_id == 0 {
+            self.next_attachment_id += 1;
+            phone.attachment_id = self.next_attachment_id;
+        }
         if !same_session {
             phone.takeover = false;
             phone.help_reason = None;
@@ -662,7 +674,7 @@ impl Phones {
             phone.user_instruction = user_instruction;
         }
         self.kept.remove(phone_id);
-        Ok(())
+        Ok(phone.attachment_id)
     }
 
     /// Detach `phone_id`. When `by_user` is true, marks the phone as Kept so
@@ -672,6 +684,7 @@ impl Phones {
             return false;
         };
         let had = phone.owner.take().is_some();
+        phone.attachment_id = 0;
         phone.takeover = false;
         phone.help_reason = None;
         phone.help_steps.clear();
@@ -2461,5 +2474,30 @@ mod tests {
         assert!(!owner_matches("session-t", 42, "session-s", 42));
         assert!(owner_matches("", 42, "", 42));
         assert!(!owner_matches("", 42, "", 99));
+    }
+
+    #[test]
+    fn phone_attachment_id_bumps_across_same_session_detach_and_reattach() {
+        let mut phones = Phones::default();
+        let info = android_phone("p1", true);
+        let id = info.id.clone();
+        phones.sync(vec![info]);
+        let owner_t = Owner {
+            session_key: "session-t".into(),
+            client: "Codex".into(),
+            title: "T".into(),
+            connection: 42,
+        };
+        let first = phones.attach(&id, owner_t.clone(), None).unwrap();
+        assert!(first > 0);
+        // Re-attaching the same already-attached session keeps its generation.
+        let reused = phones.attach(&id, owner_t.clone(), None).unwrap();
+        assert_eq!(reused, first);
+        // Detaching clears attachment_id; re-attaching even the SAME session
+        // gets a strictly newer generation so stale in-flight captures fail.
+        assert!(phones.detach(&id, false));
+        assert_eq!(phones.get(&id).unwrap().attachment_id, 0);
+        let second = phones.attach(&id, owner_t, None).unwrap();
+        assert!(second > first);
     }
 }

@@ -72,6 +72,8 @@ fn ended(handle: DisplayId, reason: EndReason, own: bool) -> ControlError {
 
 /// The caller's phone behind `handle`, refusing a phone another session
 /// holds, one the user took over (for input), and one that isn't ready.
+/// Also returns the current `attachment_id` so multi-step async operations can
+/// detect a detach+reattach even by the same session.
 fn owned_phone(
     core: &Entity<Core>,
     connection: u64,
@@ -80,7 +82,7 @@ fn owned_phone(
     phone_id: &str,
     input: bool,
     cx: &mut AsyncApp,
-) -> Result<PhoneInfo, ControlError> {
+) -> Result<(PhoneInfo, u64), ControlError> {
     let caller_key = session_key(core, connection, p, cx);
     core.read_with(cx, |c, _| {
         let own = c.phones.was_owned_by(phone_id, &caller_key, connection);
@@ -121,7 +123,7 @@ fn owned_phone(
                     .unwrap_or_else(|| format!("{} is not ready", phone.info.name)),
             ));
         }
-        Ok(phone.info.clone())
+        Ok((phone.info.clone(), phone.attachment_id))
     })
 }
 
@@ -255,7 +257,7 @@ pub(super) async fn use_phone(
         connection,
     };
 
-    let (handle, already_mine) = loop {
+    let ((handle, attachment_id), already_mine) = loop {
         let (already_mine, kept, held_by_other) = core.read_with(cx, |c, _| {
             let already_mine = c.phones.get(&target.id).is_some_and(|p| {
                 p.owner.as_ref().is_some_and(|o| {
@@ -379,7 +381,7 @@ pub(super) async fn use_phone(
                 .phones
                 .attach(&target.id, owner.clone(), user_instruction.clone());
             cx.notify();
-            Ok(r.map(|_| c.phones.handle(&target.id)))
+            Ok(r.map(|attachment_id| (c.phones.handle(&target.id), attachment_id)))
         });
         match attached {
             Ok(res) => break (res.map_err(ControlError::failed)?, already_mine),
@@ -391,9 +393,10 @@ pub(super) async fn use_phone(
     // Viewer have a frame.
     let target_clone = target.clone();
     let shot = off(cx, move || phone::capture(&target_clone)).await;
-    // Re-verify the phone is still attached to this session after the async
-    // capture; a detach or ownership change mid-capture must not return a
-    // stale attachment reply or overwrite the new owner's screen size.
+    // Re-verify the phone is still on the exact same attachment generation
+    // after the async capture; a detach (even followed by a same-session
+    // reattach) or ownership change mid-capture must not return a stale
+    // attachment reply or overwrite the newer attachment's screen size.
     core.read_with(cx, |c, _| {
         let own = c.phones.was_owned_by(&target.id, &caller_key, connection);
         let Some(phone) = c.phones.get(&target.id) else {
@@ -417,6 +420,9 @@ pub(super) async fn use_phone(
                 "phone {handle} is attached to another agent session ({}); call use_display with phone to ask the user for it",
                 owner.client
             )));
+        }
+        if phone.attachment_id != attachment_id {
+            return Err(ended(handle, EndReason::Finished, true));
         }
         Ok(())
     })?;
@@ -559,7 +565,7 @@ pub(super) async fn on_display(
             | ControlOp::ElementAction
             | ControlOp::LaunchApp
     );
-    let info = owned_phone(core, connection, p, handle, phone_id, input, cx)?;
+    let (info, attachment_id) = owned_phone(core, connection, p, handle, phone_id, input, cx)?;
     match op {
         ControlOp::Screenshot => {
             if p.0.get("region").is_some_and(|r| !r.is_null()) {
@@ -571,6 +577,10 @@ pub(super) async fn on_display(
                 cx.background_executor()
                     .timer(Duration::from_millis(300))
                     .await;
+                let (_, now_att) = owned_phone(core, connection, p, handle, phone_id, false, cx)?;
+                if now_att != attachment_id {
+                    return Err(ended(handle, EndReason::Finished, true));
+                }
             }
             screenshot(core, &info, cx).await
         }
@@ -578,6 +588,10 @@ pub(super) async fn on_display(
             cx.background_executor()
                 .timer(Duration::from_millis(300))
                 .await;
+            let (_, now_att) = owned_phone(core, connection, p, handle, phone_id, false, cx)?;
+            if now_att != attachment_id {
+                return Err(ended(handle, EndReason::Finished, true));
+            }
             Ok(json!({}))
         }
         ControlOp::Click => {
@@ -743,7 +757,7 @@ pub(super) async fn on_display(
         }
         ControlOp::ElementAction => {
             screen_window(p)?;
-            element_action(core, &info, p, cx).await
+            element_action(core, connection, handle, &info, attachment_id, p, cx).await
         }
         ControlOp::EndDisplay => {
             core.update(cx, |c, cx| c.disconnect_phone(&info.id, false, cx));
@@ -849,7 +863,10 @@ async fn window_state(
 /// long-press; set_value and insert_text tap and type; read_text reads.
 async fn element_action(
     core: &Entity<Core>,
+    connection: u64,
+    handle: DisplayId,
     info: &PhoneInfo,
+    attachment_id: u64,
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
@@ -886,9 +903,13 @@ async fn element_action(
             cx.background_executor()
                 .timer(Duration::from_millis(200))
                 .await;
+            let (now_info, now_att) = owned_phone(core, connection, p, handle, &info.id, true, cx)?;
+            if now_att != attachment_id {
+                return Err(ended(handle, EndReason::Finished, true));
+            }
             let mut req = request(ActionKind::Type);
             req.text = Some(text);
-            return Ok(noted(perform(core, info, req, cx).await?));
+            return Ok(noted(perform(core, &now_info, req, cx).await?));
         }
         other => {
             return Err(ControlError::invalid(format!(

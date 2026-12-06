@@ -29,9 +29,9 @@ type Dropped = (DisplayId, Option<u32>, Call, Instant);
 thread_local! {
     /// The mover runs.
     static MOVING: Cell<bool> = const { Cell::new(false) };
-    /// A move to a waiter that failed, by window and waiter: its
-    /// place_window call answers with it.
-    static FAILED: RefCell<HashMap<(u32, DisplayId), String>> = RefCell::new(HashMap::new());
+    /// A move to a waiter that failed, by `(window, waiter, display_lifetime)`:
+    /// only the matching waiter lifetime's `place_window` call consumes it.
+    static FAILED: RefCell<HashMap<(u32, DisplayId, u64), String>> = RefCell::new(HashMap::new());
     /// Calls that ended without [`CallTurn::end`]: an early return or a
     /// cancelled call, with when. [`settle`] counts them as ended then.
     static ENDED: RefCell<Vec<Dropped>> = const { RefCell::new(Vec::new()) };
@@ -279,6 +279,7 @@ pub(super) fn attach(
 pub(super) async fn take_turn(
     core: &Entity<Core>,
     id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
     window: windows::Window,
     held: Held,
     timeout: Option<f64>,
@@ -289,18 +290,24 @@ pub(super) async fn take_turn(
     let app = window.app.clone();
     let seconds = timeout.unwrap_or(120.0).clamp(0.0, 600.0);
     let until = Instant::now() + Duration::from_secs_f64(seconds);
-    core.update(cx, |c, cx| {
+    let initial = initial
+        .or_else(|| core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime))));
+    let joined = core.update(cx, |c, cx| {
+        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
+            return Err(super::agent::ended_during_lifetime_in(c, id, initial));
+        }
         let now = c.elapsed_ms();
         c.displays
             .turn_join(w, held.display, target.pid, &app, id, now);
         cx.notify();
+        Ok(())
     });
+    joined?;
     log::info!(
         "display {id}: in line for window {w} ({app}), which display {} has",
         held.display
     );
     ensure_mover(core, cx);
-    let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
     let mut looked = Instant::now();
     let same_live = |cx: &AsyncApp| {
         core.read_with(cx, |c, _| {
@@ -324,7 +331,9 @@ pub(super) async fn take_turn(
         if arrived {
             break Ok(Map::from_iter([("takenFrom".into(), json!(held.label))]));
         }
-        if let Some(message) = FAILED.with(|f| f.borrow_mut().remove(&(w, id))) {
+        if let Some((_, lt)) = initial
+            && let Some(message) = FAILED.with(|f| f.borrow_mut().remove(&(w, id, lt)))
+        {
             break Err(ControlError::failed(message));
         }
         if !known {
@@ -369,10 +378,15 @@ pub(super) async fn take_turn(
         cx.background_executor().timer(TICK).await;
     };
     core.update(cx, |c, cx| {
-        let now = c.elapsed_ms();
-        c.displays.turns.leave_call(w, id, now);
-        cx.notify();
+        if initial.is_some_and(|(_, lt)| c.displays.get(id).is_some_and(|d| d.lifetime == lt)) {
+            let now = c.elapsed_ms();
+            c.displays.turns.leave_call(w, id, now);
+            cx.notify();
+        }
     });
+    if let Some((_, lt)) = initial {
+        FAILED.with(|f| f.borrow_mut().remove(&(w, id, lt)));
+    }
     outcome
 }
 
@@ -381,18 +395,24 @@ pub(super) async fn take_turn(
 pub(super) async fn user_move(
     core: &Entity<Core>,
     id: DisplayId,
+    to_initial: Option<(crate::model::DisplayKind, u64)>,
     window: &windows::Window,
     held: &Held,
     cx: &mut AsyncApp,
 ) -> Result<Map<String, Value>, ControlError> {
     let target = window.target;
     let w = target.window_id;
-    let to_initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
+    let to_initial = to_initial
+        .or_else(|| core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime))));
     core.update(cx, |c, _| {
+        if !to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
+            return Err(super::agent::ended_during_lifetime_in(c, id, to_initial));
+        }
         let now = c.elapsed_ms();
         c.displays
             .turn_join(w, held.display, target.pid, &window.app, id, now);
-    });
+        Ok(())
+    })?;
     let moved = match inputs_done(core, held.display, w, cx).await {
         Ok(()) => {
             super::agent::transfer_window(
@@ -413,8 +433,12 @@ pub(super) async fn user_move(
     };
     if moved.is_err() {
         core.update(cx, |c, _| {
-            let now = c.elapsed_ms();
-            c.displays.turns.leave_call(w, id, now);
+            if to_initial
+                .is_some_and(|(_, lt)| c.displays.get(id).is_some_and(|d| d.lifetime == lt))
+            {
+                let now = c.elapsed_ms();
+                c.displays.turns.leave_call(w, id, now);
+            }
         });
     }
     moved
@@ -487,7 +511,9 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
                 Next::Back(to, why) => (to, why, true),
                 Next::Stay => continue,
             };
-            let moved = move_window(core, window, from, to, why, next, cx).await;
+            let to_initial =
+                core.read_with(cx, |c, _| c.displays.get(to).map(|d| (d.kind, d.lifetime)));
+            let moved = move_window(core, window, from, to, to_initial, why, next, cx).await;
             if let Err(e) = &moved
                 && e.code == NOT_DUE
             {
@@ -502,15 +528,20 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
                     "turn: window {window} could not move from display {from} to display {to}: {message}"
                 );
                 core.update(cx, |c, cx| {
+                    let same_to = to_initial.is_some_and(|(_, lt)| {
+                        c.displays.get(to).is_some_and(|d| d.lifetime == lt)
+                    });
                     if back {
                         // It stays with its taker by today's rules, unless
-                        // its turn went meanwhile (Take Back).
-                        if c.displays.turns.slot(window).is_some() {
+                        // its turn went meanwhile (Take Back) or `to` changed.
+                        if same_to && c.displays.turns.slot(window).is_some() {
                             c.displays.turns.set_turn(to, window, 0, "", Turn::Done);
                         }
-                    } else {
+                    } else if same_to {
                         c.displays.turns.leave_call(window, to, c.elapsed_ms());
-                        FAILED.with(|f| f.borrow_mut().insert((window, to), message));
+                        if let Some((_, lt)) = to_initial {
+                            FAILED.with(|f| f.borrow_mut().insert((window, to, lt), message));
+                        }
                     }
                     cx.notify();
                 });
@@ -527,11 +558,13 @@ pub(super) const NOT_DUE: &str = "not_due";
 
 /// One move of `window` from display `from`, which has it, to `to`, as
 /// the mover picked it (`next`).
+#[allow(clippy::too_many_arguments)]
 async fn move_window(
     core: &Entity<Core>,
     window: u32,
     from: DisplayId,
     to: DisplayId,
+    to_initial: Option<(crate::model::DisplayKind, u64)>,
     why: Why,
     next: Next,
     cx: &mut AsyncApp,
@@ -559,7 +592,7 @@ async fn move_window(
         from,
         &label,
         to,
-        None,
+        to_initial,
         target,
         &app,
         why,

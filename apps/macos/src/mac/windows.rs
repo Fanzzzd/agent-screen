@@ -1334,7 +1334,24 @@ pub fn place_for_agent(
     display: DisplayId,
     screen_name: Option<&str>,
 ) -> Result<(), String> {
-    LANES.agent_move(target.window_id, || place(target, display, screen_name))
+    place_for_agent_if(target, display, screen_name, || true)
+}
+
+/// Move a window onto a display for the agent inside the per-window move lane,
+/// aborting before any native move if `still_valid()` turns false (e.g. the
+/// display ended or was replaced). Blocking.
+pub fn place_for_agent_if(
+    target: WindowTarget,
+    display: DisplayId,
+    screen_name: Option<&str>,
+    still_valid: impl Fn() -> bool,
+) -> Result<(), String> {
+    LANES.agent_move(target.window_id, || {
+        if !still_valid() {
+            return Err("the display ended".into());
+        }
+        place(target, display, screen_name)
+    })
 }
 
 /// Put a window that fell off its display back into `bounds` after the
@@ -1436,16 +1453,20 @@ pub fn times_returned(window: u32) -> u64 {
 }
 
 /// Move a window handed over onto a display, unless it went home again
-/// since the hand-over was decided (`seen` from `times_returned`). It is
-/// the agent's to keep there from now on. The frame it had in the Dock, when
-/// it came out of there: the one place that is decided. Blocking.
-pub fn place_handed_over(
+/// since the hand-over was decided (`seen` from `times_returned`) or
+/// `still_valid()` turns false before placement (e.g. the display ended).
+/// Blocking.
+pub fn place_handed_over_if(
     target: WindowTarget,
     display: DisplayId,
     screen_name: Option<&str>,
     seen: u64,
+    still_valid: impl Fn() -> bool,
 ) -> Result<Option<Rect>, String> {
     LANES.unless_returned_since(target.window_id, seen, true, || {
+        if !still_valid() {
+            return Err("the display ended".into());
+        }
         // Minimized: it comes out onto the display, and goes back to the
         // Dock if it can't be placed there.
         let docked = if cg::on_screen_ids().contains(&target.window_id) {
@@ -1453,6 +1474,12 @@ pub fn place_handed_over(
         } else {
             Some(bring_out(target, display)?)
         };
+        if !still_valid() {
+            if let Some(home) = docked {
+                let _ = put_back(target, home);
+            }
+            return Err("the display ended".into());
+        }
         let placed = place(target, display, screen_name);
         if let (Err(error), Some(home)) = (&placed, docked) {
             log::info!(
@@ -1465,6 +1492,19 @@ pub fn place_handed_over(
         }
         placed.map(|()| docked)
     })
+}
+
+/// Move a window handed over onto a display, unless it went home again
+/// since the hand-over was decided (`seen` from `times_returned`). It is
+/// the agent's to keep there from now on. The frame it had in the Dock, when
+/// it came out of there: the one place that is decided. Blocking.
+pub fn place_handed_over(
+    target: WindowTarget,
+    display: DisplayId,
+    screen_name: Option<&str>,
+    seen: u64,
+) -> Result<Option<Rect>, String> {
+    place_handed_over_if(target, display, screen_name, seen, || true)
 }
 
 /// Write a window's frame for the agent, unless it went home since `seen`.
