@@ -62,6 +62,26 @@ impl LatestPhoneFrame {
         self.frame_count.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Publish `pb` only while `broken` is false, synchronized under `self.buffer`
+    /// so [`LatestPhoneFrame::halt`] establishes a strict barrier: once `halt`
+    /// returns, no in-flight output callback can publish another frame.
+    fn store_if_active(&self, pb: CVPixelBuffer, broken: &AtomicBool) -> bool {
+        let mut guard = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
+        if broken.load(Ordering::Acquire) {
+            return false;
+        }
+        *guard = Some(SendPixelBuffer(pb));
+        self.frame_count.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Atomically flip `broken` to true under `self.buffer`, guaranteeing no
+    /// already-running capture callback can publish a frame afterward.
+    fn halt(&self, broken: &AtomicBool) {
+        let _guard = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
+        broken.store(true, Ordering::Release);
+    }
+
     fn get(&self) -> Option<CVPixelBuffer> {
         self.buffer
             .lock()
@@ -83,6 +103,7 @@ struct WindowCapture {
     pixels: (u32, u32),
     fps: i32,
     broken: Arc<AtomicBool>,
+    latest: Arc<LatestPhoneFrame>,
 }
 
 impl WindowCapture {
@@ -125,6 +146,7 @@ impl WindowCapture {
             .map_err(|e| format!("SCStream creation failed: {e}"))?;
 
         let broken_out = broken.clone();
+        let latest_out = latest.clone();
         stream
             .add_output_handler(
                 move |sample: CMSampleBuffer, kind: SCStreamOutputType| {
@@ -140,8 +162,9 @@ impl WindowCapture {
                     }
                     let buffer =
                         unsafe { CVPixelBuffer::wrap_under_get_rule(raw as CVPixelBufferRef) };
-                    latest.store(buffer);
-                    on_frame();
+                    if latest_out.store_if_active(buffer, &broken_out) {
+                        on_frame();
+                    }
                 },
                 SCStreamOutputType::Screen,
             )
@@ -157,6 +180,7 @@ impl WindowCapture {
             pixels,
             fps,
             broken,
+            latest,
         })
     }
 
@@ -165,7 +189,7 @@ impl WindowCapture {
     }
 
     fn stop(&mut self) {
-        self.broken.store(true, Ordering::Release);
+        self.latest.halt(&self.broken);
         let _ = self.stream.stop_capture();
     }
 
@@ -356,10 +380,10 @@ struct ActiveTransport {
     push_active: Arc<AtomicBool>,
     /// Live `SCStream` handle when streaming a macOS window directly.
     window_capture: Option<Arc<Mutex<WindowCapture>>>,
-    /// Shared broken/stopped flag of `window_capture`, set synchronously on
-    /// `stop_now()` so output callbacks halt immediately even before the
-    /// background `stop_capture()` finishes or an in-flight refit drops its Arc.
-    window_broken: Option<Arc<AtomicBool>>,
+    /// Shared broken/stopped flag and frame slot of `window_capture`, halted
+    /// synchronously under `latest.buffer` on `stop_now()` so no already-running
+    /// callback can publish a frame after `stop_now()` returns.
+    window_broken: Option<(Arc<AtomicBool>, Arc<LatestPhoneFrame>)>,
     /// Live scrcpy session when streaming an Android phone.
     scrcpy: Option<scrcpy::Session>,
     /// Phone id owning `scrcpy`, so teardown drains queued Viewer lifts first.
@@ -392,8 +416,8 @@ impl ActiveTransport {
     fn stop_now(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.push_active.store(false, Ordering::Relaxed);
-        if let Some(broken) = self.window_broken.take() {
-            broken.store(true, Ordering::Release);
+        if let Some((broken, latest)) = self.window_broken.take() {
+            latest.halt(&broken);
         }
         if let Some(cap) = self.window_capture.take() {
             // Stop and drop `SCStream` off the main thread so `stop_capture`
@@ -927,7 +951,8 @@ impl PhoneStreams {
                                         if let Some(mut old) = entry.transport.take() {
                                             old.stop_now();
                                         }
-                                        let window_broken = cap.broken.clone();
+                                        let window_broken =
+                                            (cap.broken.clone(), cap.latest.clone());
                                         entry.transport = Some(ActiveTransport {
                                             stop: Arc::new(AtomicBool::new(false)),
                                             push_active: Arc::new(AtomicBool::new(true)),

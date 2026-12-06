@@ -1422,11 +1422,27 @@ fn normalize_simulator_name(device_name: &str) -> &str {
         .trim()
 }
 
+fn is_os_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "ios" | "ipados" | "watchos" | "tvos" | "visionos" | "xros" | "macos"
+    )
+}
+
+fn is_prerelease_word(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "beta" | "rc" | "alpha" | "preview" | "seed" | "build"
+    ) || matches!(word, "测试版" | "测试" | "预览版" | "预览")
+}
+
 /// Returns `(normalized_parts, specificity_tier)` where:
-/// - tier 3: dotted version (`"18.2"`, `"iOS18.2"`, `"18.2.1"`)
-/// - tier 2: compact OS/localized-prefixed major version (`"iOS18"`, `"iPadOS18"`, `"系统18"`)
-/// - tier 1: bare standalone major version (`"18"`)
-fn parse_version_token(raw: &str) -> Option<(Vec<u32>, u8)> {
+/// - tier 4: dotted version (`"18.2"`, `"iOS18.2"`, `"18.2.1"`)
+/// - tier 3: known OS-labeled major version (`"iOS18"`, `"iPadOS18"`, or `"18"` after `"iOS"`)
+/// - tier 2: non-prerelease compact localized major version (`"系统18"`) or standalone major integer
+/// - tier 1: prerelease-qualified integer (`"Beta 2"`, `"测试版2"`, `"RC 1"`)
+fn parse_version_token(raw: &str, prev: Option<&str>) -> Option<(Vec<u32>, u8)> {
     if raw.is_empty() {
         return None;
     }
@@ -1451,7 +1467,16 @@ fn parse_version_token(raw: &str) -> Option<(Vec<u32>, u8)> {
         while parts.len() > 1 && parts.last() == Some(&0) {
             parts.pop();
         }
-        return Some((parts, if dotted { 3 } else { 1 }));
+        let tier = if dotted {
+            4
+        } else if prev.is_some_and(is_os_word) {
+            3
+        } else if prev.is_some_and(is_prerelease_word) {
+            1
+        } else {
+            2
+        };
+        return Some((parts, tier));
     }
     // Case 2: non-digit prefix directly glued to a version (e.g. "iOS18.2",
     // "系统18.2", or compact major-only "iOS18" / "iPadOS18" / "系统18"). Never
@@ -1468,14 +1493,13 @@ fn parse_version_token(raw: &str) -> Option<(Vec<u32>, u8)> {
     let head = tail[..i].trim_end_matches('.');
     let dotted = head.contains('.');
     let mut known_os_prefix = false;
+    let mut prerelease_prefix = false;
     if !dotted {
         if i < tb.len() {
             return None;
         }
-        known_os_prefix = matches!(
-            prefix.to_ascii_lowercase().as_str(),
-            "ios" | "ipados" | "watchos" | "tvos" | "visionos" | "xros" | "macos"
-        );
+        known_os_prefix = is_os_word(prefix);
+        prerelease_prefix = is_prerelease_word(prefix);
         if !known_os_prefix && prefix.is_ascii() {
             return None;
         }
@@ -1488,16 +1512,16 @@ fn parse_version_token(raw: &str) -> Option<(Vec<u32>, u8)> {
     while parts.len() > 1 && parts.last() == Some(&0) {
         parts.pop();
     }
-    Some((
-        parts,
-        if dotted {
-            3
-        } else if known_os_prefix {
-            2
-        } else {
-            1
-        },
-    ))
+    let tier = if dotted {
+        4
+    } else if known_os_prefix {
+        3
+    } else if prerelease_prefix {
+        1
+    } else {
+        2
+    };
+    Some((parts, tier))
 }
 
 fn parse_simulator_runtime(text: &str) -> Option<(RuntimeFamily, Vec<u32>)> {
@@ -1520,22 +1544,23 @@ fn parse_simulator_runtime(text: &str) -> Option<(RuntimeFamily, Vec<u32>)> {
         RuntimeFamily::Other
     };
 
-    // Split on whitespace and wrapper punctuation so build annotations like
-    // "(22C150) iOS 18.2" or "Beta 2 (22C150) iOS18" are parsed per token,
-    // preferring dotted versions (tier 3) > compact OS versions (tier 2) >
-    // bare standalone integers (tier 1).
+    // Split on whitespace and wrapper punctuation so build/prerelease tokens
+    // like "(22C150)", "Beta 2", or "测试版2" never override the OS version.
     let mut best: Option<(Vec<u32>, u8)> = None;
+    let mut prev: Option<&str> = None;
     for tok in trimmed
         .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':'))
+        .filter(|t| !t.is_empty())
     {
-        if let Some((parts, tier)) = parse_version_token(tok) {
-            if tier == 3 {
+        if let Some((parts, tier)) = parse_version_token(tok, prev) {
+            if tier == 4 {
                 return Some((family, parts));
             }
-            if best.as_ref().is_none_or(|(_, prev)| tier > *prev) {
+            if best.as_ref().is_none_or(|(_, prev_tier)| tier > *prev_tier) {
                 best = Some((parts, tier));
             }
         }
+        prev = Some(tok);
     }
     best.map(|(parts, _)| (family, parts))
 }
@@ -2744,6 +2769,16 @@ mod tests {
             "iPhone 16 – 系统18",
             "iPhone 16",
             Some("iOS 18.0")
+        ));
+        assert!(simulator_title_matches_os(
+            "iPhone 16 – Beta 2 (22C150) 系统18",
+            "iPhone 16",
+            Some("iOS 18.0")
+        ));
+        assert!(!simulator_title_matches_os(
+            "iPhone 16 – Beta 2 (22C150) 系统18",
+            "iPhone 16",
+            Some("iOS 2")
         ));
         assert!(!simulator_title_matches_os(
             "iPhone 16 – (22C150) iOS 17.5",

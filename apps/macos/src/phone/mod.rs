@@ -665,6 +665,29 @@ pub fn shown(id: &str, cx: &gpui::App) -> bool {
 /// tunnels. Called when the phone goes away, or when no Agent Session
 /// uses it and nothing shows it ([`shown`]); using or showing it again
 /// starts them on demand.
+/// Pop any active tracked press for `phone_id` and release it at its last
+/// tracked point via `send`. Used by [`released`] on the phone's FIFO thread.
+fn release_tracked_press<T: Copy>(
+    pressed: &Mutex<PressMap<T>>,
+    phone_id: &str,
+    send: impl FnOnce(T, DirectInput) -> Result<(), String>,
+) {
+    let active = pressed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(phone_id);
+    if let Some((entry, (x, y))) = active {
+        let _ = send(
+            entry,
+            DirectInput::PointerUp {
+                x,
+                y,
+                click_count: 1,
+            },
+        );
+    }
+}
+
 pub fn released(phone_id: &str) {
     // Never discard an active Viewer press synchronously outside the phone's
     // FIFO input queue: if a PointerUp is already queued it must finish first;
@@ -677,21 +700,9 @@ pub fn released(phone_id: &str) {
     if let Some(tx) = existing_tx {
         let pid = phone_id.to_string();
         let _ = tx.send(Box::new(move || {
-            let active = pressed_targets()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&pid);
-            if let Some((entry, (x, y))) = active {
-                let _ = send_direct_to_target(
-                    entry.target,
-                    entry.screen,
-                    DirectInput::PointerUp {
-                        x,
-                        y,
-                        click_count: 1,
-                    },
-                );
-            }
+            release_tracked_press(pressed_targets(), &pid, |entry, input| {
+                send_direct_to_target(entry.target, entry.screen, input)
+            });
         }));
     }
     if let Some(udid) = phone_id.strip_prefix("ios-usb:") {
@@ -840,6 +851,78 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, "ambiguous");
         assert_eq!(sent, vec![(77, "down"), (77, "drag"), (77, "up")]);
+        assert!(pressed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn disconnect_cleanup_releases_held_press_and_blocks_late_events_on_replacement() {
+        let pressed = Mutex::new(HashMap::new());
+        let mut sent: Vec<(u32, &'static str, f64, f64)> = Vec::new();
+        let record = |sent: &mut Vec<(u32, &'static str, f64, f64)>, t: u32, i: DirectInput| {
+            match i {
+                DirectInput::PointerDown { x, y, .. } => sent.push((t, "down", x, y)),
+                DirectInput::PointerDrag { x, y } => sent.push((t, "drag", x, y)),
+                DirectInput::PointerUp { x, y, .. } => sent.push((t, "up", x, y)),
+                DirectInput::Scroll { x, y, .. } => sent.push((t, "scroll", x, y)),
+            }
+            Ok(())
+        };
+
+        dispatch_with_press_tracking(
+            &pressed,
+            "ios-sim:udid-1",
+            DirectInput::PointerDown {
+                x: 10.0,
+                y: 20.0,
+                click_count: 1,
+            },
+            || Ok(77u32),
+            |t, i| record(&mut sent, t, i),
+        )
+        .unwrap();
+        dispatch_with_press_tracking(
+            &pressed,
+            "ios-sim:udid-1",
+            DirectInput::PointerDrag { x: 40.0, y: 55.0 },
+            || Err("should not resolve".into()),
+            |t, i| record(&mut sent, t, i),
+        )
+        .unwrap();
+
+        // Phone disconnects mid-drag: FIFO cleanup releases on 77 at last_point (40, 55).
+        release_tracked_press(&pressed, "ios-sim:udid-1", |t, i| record(&mut sent, t, i));
+
+        // Phone rediscovers on replacement window 99: late drag/up from the old
+        // gesture must NOT touch replacement window 99.
+        dispatch_with_press_tracking(
+            &pressed,
+            "ios-sim:udid-1",
+            DirectInput::PointerDrag { x: 42.0, y: 58.0 },
+            || Ok(99u32),
+            |t, i| record(&mut sent, t, i),
+        )
+        .unwrap();
+        dispatch_with_press_tracking(
+            &pressed,
+            "ios-sim:udid-1",
+            DirectInput::PointerUp {
+                x: 42.0,
+                y: 58.0,
+                click_count: 1,
+            },
+            || Ok(99u32),
+            |t, i| record(&mut sent, t, i),
+        )
+        .unwrap();
+
+        assert_eq!(
+            sent,
+            vec![
+                (77, "down", 10.0, 20.0),
+                (77, "drag", 40.0, 55.0),
+                (77, "up", 40.0, 55.0),
+            ]
+        );
         assert!(pressed.lock().unwrap().is_empty());
     }
 }
