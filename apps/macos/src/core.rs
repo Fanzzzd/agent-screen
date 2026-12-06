@@ -1382,7 +1382,6 @@ impl Core {
             for (to, pids) in handed {
                 crate::control::agent::catch_again(cx.entity(), to, pids, cx);
             }
-            stop_recording(id, cx);
             // A window it took on a visit goes back, and one a session
             // waits for goes on, instead of home (ADR 0030).
             let moving = crate::control::turn::display_ended(self, id);
@@ -2404,12 +2403,16 @@ fn schedule_sweep(cx: &mut Context<Core>) {
     .detach();
 }
 
-/// A recording ends with its Agent Session's use of the display. Writing
-/// the video out takes a moment, off the main thread.
+/// A recording ends with its Agent Session's use of the display. A start
+/// still in flight is cancelled here and now, and an active recording is
+/// taken out of the registry synchronously on the main thread so a delayed
+/// background stop can never hit a successor recording on a reused display ID.
 fn stop_recording(id: DisplayId, cx: &mut Context<Core>) {
-    if crate::mac::recording::is_recording(id) {
+    if let Some(pending) = crate::mac::recording::take_for_stop(id) {
         cx.background_executor()
-            .spawn(async move { crate::mac::recording::stop(id) })
+            .spawn(async move {
+                let _ = pending.finish();
+            })
             .detach();
     }
 }

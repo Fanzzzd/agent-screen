@@ -835,9 +835,14 @@ async fn handle_one(
             let label = core.read_with(cx, |c, _| {
                 c.displays.get(id).map(|d| d.label()).unwrap_or_default()
             });
+            // Reserve the recording slot synchronously on the main thread while
+            // the display is verified live, so `end_display` running before the
+            // background worker starts always cancels this start instead of
+            // letting it record a Review Display or reused display ID.
+            let ticket = crate::mac::recording::reserve(id).map_err(ControlError::failed)?;
             let (video, timeline, codec) = cx
                 .background_executor()
-                .spawn(async move { crate::mac::recording::start(id, &label) })
+                .spawn(async move { crate::mac::recording::start_reserved(ticket, &label) })
                 .await
                 .map_err(ControlError::failed)?;
             core.update(cx, |_, cx| cx.notify());
@@ -850,11 +855,15 @@ async fn handle_one(
         }
         "recordStop" => {
             let id = display(&core, &p, false, cx)?;
+            // Take the active recording synchronously on the main thread while
+            // the display is validated, so a queued worker can never stop or
+            // cancel a successor recording if `endDisplay` reuses the ID first.
+            let pending = crate::mac::recording::take_for_stop(id)
+                .ok_or_else(|| ControlError::invalid("the display isn't being recorded"))?;
             let done = cx
                 .background_executor()
-                .spawn(async move { crate::mac::recording::stop(id) })
-                .await
-                .ok_or_else(|| ControlError::invalid("the display isn't being recorded"))?;
+                .spawn(async move { pending.finish() })
+                .await;
             core.update(cx, |_, cx| cx.notify());
             Ok(json!({
                 "video": done.video,
