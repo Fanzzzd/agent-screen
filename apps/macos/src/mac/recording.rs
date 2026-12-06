@@ -275,7 +275,18 @@ impl<'a, R> InFlightGuard<'a, R> {
     /// `shutdown_deadline` under the registry lock, keeps `in_flight` held and
     /// returns `Err((self, deadline))` so a watcher cannot race Quit at its
     /// interactive timeout and exit early.
-    fn finish_unless_shutting_down(mut self) -> Result<(), (Self, Instant)> {
+    fn finish_unless_shutting_down(self) -> Result<(), (Self, Instant)> {
+        self.finish_unless_shutting_down_with(|| {})
+    }
+
+    /// Like `finish_unless_shutting_down`, running `before_release` while the
+    /// registry lock is held and `in_flight > 0` so a concurrent Quit cannot
+    /// observe zero in-flight work until after `before_release` (e.g. flushing
+    /// a timeout timeline footer) finishes.
+    fn finish_unless_shutting_down_with(
+        mut self,
+        before_release: impl FnOnce(),
+    ) -> Result<(), (Self, Instant)> {
         let mut all = self.shared.lock();
         if let Some(dl) = all.shutdown_deadline
             && Instant::now() < dl
@@ -283,6 +294,7 @@ impl<'a, R> InFlightGuard<'a, R> {
             drop(all);
             return Err((self, dl));
         }
+        before_release();
         self.armed = false;
         all.in_flight -= 1;
         drop(all);
@@ -839,6 +851,7 @@ fn defer_unlink_after_terminal(
                         // `shutdown_deadline`), while still waiting for the
                         // unlink to finish within the active shutdown budget.
                         let (done_tx, done_rx) = mpsc::channel();
+                        let fallback_path = path.clone();
                         let spawned = std::thread::Builder::new()
                             .name("recording-unlink".into())
                             .spawn(move || {
@@ -866,6 +879,8 @@ fn defer_unlink_after_terminal(
                                     _ => break,
                                 }
                             }
+                        } else {
+                            let _ = std::fs::remove_file(fallback_path);
                         }
                     }
                     drop(guard);
@@ -883,38 +898,171 @@ fn defer_unlink_after_terminal(
         });
 }
 
-/// Hold `in_flight` and the timeline `writer` for a real video recording whose
-/// interactive 5 s wait timed out, so a subsequent Quit (`stop_all`) waits for
-/// the late writer to finish (extending to `shutdown_deadline` if Quit starts)
-/// AND writes the accurate final `timeline_end(seconds, complete)` footer once
-/// the late video settles instead of prematurely stamping `complete: false`.
+/// Shared handoff between `finish()` / `defer_wait_after_terminal` and the
+/// background sound-stop worker so a slow sound stop never blocks video/timeline
+/// finalization and never leaks `.sound.mov` on timeout or spawn failure.
+enum SoundHandoff {
+    Pending,
+    Ready(StoppedSound),
+    Abandoned,
+}
+
+type SoundHandoffSlot = Arc<(Mutex<SoundHandoff>, Condvar)>;
+
+fn write_timeline_footer(
+    writer: &mut BufWriter<std::fs::File>,
+    video: &Path,
+    seconds: f64,
+    complete: bool,
+) {
+    if let Err(error) = writeln!(
+        writer,
+        "{}",
+        recording_playback::timeline_end(seconds, complete)
+    ) {
+        log::warn!("timeline of {}: {error}", video.display());
+    }
+    if let Err(error) = writer.flush() {
+        log::warn!("timeline footer flush: {error}");
+    }
+}
+
+/// Non-blocking abandon of `sound_handoff`: marks the slot `Abandoned` so any
+/// in-flight sound-stop worker routes its result to deferred unlink, and if a
+/// stopped sound is already ready, arms delegate/drop unlink (removing it now
+/// if the delegate has already finished or deallocated).
+fn abandon_sound_handoff_nonblocking(slot: &SoundHandoffSlot) {
+    let (lock, cv) = &**slot;
+    let ready = {
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::mem::replace(&mut *state, SoundHandoff::Abandoned);
+        cv.notify_all();
+        match prev {
+            SoundHandoff::Ready(sound) => Some(sound),
+            _ => None,
+        }
+    };
+    if let Some(sound) = ready
+        && !sound.cb_handle.arm_delete(sound.file.clone())
+        && matches!(
+            sound.finished.try_recv(),
+            Ok(_) | Err(mpsc::TryRecvError::Disconnected)
+        )
+        && let Some(path) = sound.cb_handle.take_armed_delete()
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Claim a stopped sound from `slot`, waiting up to `FINISH_WAIT` (or the
+/// active shutdown deadline) and marking `Abandoned` on timeout so the worker
+/// cleans up `.sound.mov` without leaking.
+fn claim_sound_handoff(slot: &SoundHandoffSlot, video_ok: bool) -> Option<StoppedSound> {
+    let (lock, cv) = &**slot;
+    let mut deadline =
+        writer_shutdown_deadline(video_ok).unwrap_or_else(|| Instant::now() + FINISH_WAIT);
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if matches!(*state, SoundHandoff::Ready(_))
+            && let SoundHandoff::Ready(sound) =
+                std::mem::replace(&mut *state, SoundHandoff::Abandoned)
+        {
+            return Some(sound);
+        }
+        if matches!(*state, SoundHandoff::Abandoned) {
+            return None;
+        }
+        let now = Instant::now();
+        if let Some(sd) = writer_shutdown_deadline(video_ok) {
+            deadline = sd;
+        }
+        let Some(left) = deadline.checked_duration_since(now) else {
+            *state = SoundHandoff::Abandoned;
+            return None;
+        };
+        let (next, _) = cv
+            .wait_timeout(state, left.min(Duration::from_millis(250)))
+            .unwrap_or_else(|e| e.into_inner());
+        state = next;
+    }
+}
+
+struct LateVideoState {
+    guard: InFlightGuard<'static, Recording>,
+    finished: mpsc::Receiver<Result<(), String>>,
+    cb_handle: CallbackHandle,
+    video: PathBuf,
+    writer: BufWriter<std::fs::File>,
+    seconds: f64,
+    timeline_failed: bool,
+    sound_handoff: Option<SoundHandoffSlot>,
+    video_began: Option<Instant>,
+}
+
+/// Hold `in_flight`, the timeline `writer`, and any `sound_handoff` for a real
+/// video recording whose interactive 5 s wait timed out, so a subsequent Quit
+/// (`stop_all`) waits for the late writer to finish (extending to
+/// `shutdown_deadline` if Quit starts), muxes audio if the late video succeeds,
+/// and writes the accurate `timeline_end(seconds, complete)` footer before
+/// releasing the wait guard.
+#[allow(clippy::too_many_arguments)]
 fn defer_wait_after_terminal(
     finished: mpsc::Receiver<Result<(), String>>,
     cb_handle: CallbackHandle,
     video: PathBuf,
-    mut writer: BufWriter<std::fs::File>,
+    writer: BufWriter<std::fs::File>,
     seconds: f64,
     timeline_failed: bool,
+    sound_handoff: Option<SoundHandoffSlot>,
+    video_began: Option<Instant>,
 ) {
-    let in_flight = RECORDINGS.track_in_flight();
-    let _ = std::thread::Builder::new()
+    let guard = RECORDINGS.track_in_flight();
+    let state_box = Arc::new(Mutex::new(Some(LateVideoState {
+        guard,
+        finished,
+        cb_handle,
+        video,
+        writer,
+        seconds,
+        timeline_failed,
+        sound_handoff,
+        video_began,
+    })));
+    let worker_box = state_box.clone();
+    let spawned = std::thread::Builder::new()
         .name("recording-late-video-wait".into())
         .spawn(move || {
-            let mut guard = in_flight;
-            let (video_ok, guard) = loop {
-                let outcome = wait_for_terminal_with(&finished, DEFERRED_CLEANUP_WAIT, || {
-                    RECORDINGS.shutdown_deadline()
-                });
+            let Some(mut state) = worker_box.lock().unwrap_or_else(|e| e.into_inner()).take()
+            else {
+                return;
+            };
+            let mut guard = state.guard;
+            let video_ok = loop {
+                let outcome =
+                    wait_for_terminal_with(&state.finished, DEFERRED_CLEANUP_WAIT, || {
+                        RECORDINGS.shutdown_deadline()
+                    });
                 match outcome {
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        match guard.finish_unless_shutting_down() {
+                        let timed_out_finish = guard.finish_unless_shutting_down_with(|| {
+                            write_timeline_footer(
+                                &mut state.writer,
+                                &state.video,
+                                state.seconds,
+                                false,
+                            );
+                            state.cb_handle.release_sender();
+                            if let Some(slot) = state.sound_handoff.as_ref() {
+                                abandon_sound_handoff_nonblocking(slot);
+                            }
+                        });
+                        match timed_out_finish {
                             Ok(()) => {
-                                cb_handle.release_sender();
                                 log::warn!(
                                     "late video writer for {} did not report completion before wait limit; releasing wait guard",
-                                    video.display()
+                                    state.video.display()
                                 );
-                                break (false, None);
+                                return;
                             }
                             Err((kept, _dl)) => {
                                 guard = kept;
@@ -923,28 +1071,35 @@ fn defer_wait_after_terminal(
                         }
                     }
                     Ok(Ok(())) => {
-                        cb_handle.release_sender();
-                        break (true, Some(guard));
+                        state.cb_handle.release_sender();
+                        break true;
                     }
                     _ => {
-                        cb_handle.release_sender();
-                        break (false, Some(guard));
+                        state.cb_handle.release_sender();
+                        break false;
                     }
                 }
             };
-            let complete = !timeline_failed && video_ok;
-            if let Err(error) = writeln!(
-                writer,
-                "{}",
-                recording_playback::timeline_end(seconds, complete)
-            ) {
-                log::warn!("timeline of {}: {error}", video.display());
-            }
-            if let Err(error) = writer.flush() {
-                log::warn!("timeline footer flush: {error}");
+            let complete = !state.timeline_failed && video_ok;
+            write_timeline_footer(&mut state.writer, &state.video, state.seconds, complete);
+            if let Some(slot) = state.sound_handoff
+                && let Some(sound) = claim_sound_handoff(&slot, video_ok)
+            {
+                let _ = finish_sound(sound, &state.video, state.video_began, video_ok);
             }
             drop(guard);
         });
+    if spawned.is_err() {
+        log::warn!("recording: failed to spawn late video watcher; finalizing inline");
+        if let Some(mut state) = state_box.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            write_timeline_footer(&mut state.writer, &state.video, state.seconds, false);
+            state.cb_handle.release_sender();
+            if let Some(slot) = state.sound_handoff {
+                abandon_sound_handoff_nonblocking(&slot);
+            }
+            drop(state.guard);
+        }
+    }
 }
 
 /// Tear down an unpromoted stream/output and remove `file` once the recording
@@ -1543,11 +1698,6 @@ fn finish(mut active: Finishing<'_, Recording>) -> Done {
     // state under a mutex so a stop completing right at timeout NEVER leaks
     // `.sound.mov` (either `finish` claims it or the worker hands it to
     // `defer_unlink_after_terminal` before releasing `stop_guard`).
-    enum SoundHandoff {
-        Pending,
-        Ready(StoppedSound),
-        Abandoned,
-    }
     let sound_handoff = sound.map(|sound| {
         // Stop the sound follower immediately BEFORE spawning so even if
         // thread creation fails, the follower exits and releases its stream
@@ -1555,12 +1705,21 @@ fn finish(mut active: Finishing<'_, Recording>) -> Done {
         sound
             .running
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        let slot = Arc::new((Mutex::new(SoundHandoff::Pending), Condvar::new()));
+        let slot: SoundHandoffSlot = Arc::new((Mutex::new(SoundHandoff::Pending), Condvar::new()));
         let worker_slot = slot.clone();
         let stop_guard = RECORDINGS.track_in_flight();
+        let sound_box = Arc::new(Mutex::new(Some((sound, stop_guard))));
+        let worker_sound = sound_box.clone();
         let spawned = std::thread::Builder::new()
             .name("recording-sound-stop".into())
             .spawn(move || {
+                let Some((sound, stop_guard)) = worker_sound
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                else {
+                    return;
+                };
                 let stopped = stop_sound_stream(sound);
                 let (lock, cv) = &*worker_slot;
                 let abandoned = {
@@ -1587,6 +1746,25 @@ fn finish(mut active: Finishing<'_, Recording>) -> Done {
                 drop(stop_guard);
             });
         if spawned.is_err() {
+            if let Some((sound, stop_guard)) =
+                sound_box.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                let already_terminal = sound.cb_handle.arm_delete(sound.file.clone());
+                let _ = sound.stream.remove_recording_output(&sound.output);
+                let _ = sound.stream.stop_capture();
+                drop(sound.output);
+                drop(sound.stream);
+                if !already_terminal
+                    && matches!(
+                        sound.finished.try_recv(),
+                        Ok(_) | Err(mpsc::TryRecvError::Disconnected)
+                    )
+                    && let Some(path) = sound.cb_handle.take_armed_delete()
+                {
+                    let _ = std::fs::remove_file(path);
+                }
+                drop(stop_guard);
+            }
             let (lock, cv) = &*slot;
             *lock.lock().unwrap_or_else(|e| e.into_inner()) = SoundHandoff::Abandoned;
             cv.notify_all();
@@ -1650,9 +1828,16 @@ fn finish(mut active: Finishing<'_, Recording>) -> Done {
                 .shutdown_deadline()
                 .is_some_and(|dl| Instant::now() >= dl);
             if !shutdown_expired {
-                // Hand `writer` to the late-video watcher so it writes the
-                // accurate `complete` flag once the writer actually finishes
-                // (including when Quit extends the wait past 5 s).
+                let video_began = *began.lock().unwrap_or_else(|e| e.into_inner());
+                let sound_problem = if sound_handoff.is_some() {
+                    Some("waiting for the video to finish before merging sound".into())
+                } else {
+                    Some("the sound stream didn't start".into())
+                };
+                // Hand `writer` and `sound_handoff` to the late-video watcher
+                // so it writes the accurate `complete` flag AND muxes audio
+                // once the late writer finishes (including when Quit extends
+                // the wait past 5 s).
                 defer_wait_after_terminal(
                     finished,
                     cb_handle,
@@ -1660,55 +1845,11 @@ fn finish(mut active: Finishing<'_, Recording>) -> Done {
                     writer,
                     seconds,
                     timeline_failed,
+                    sound_handoff,
+                    video_began,
                 );
-                let video_began = *began.lock().unwrap_or_else(|e| e.into_inner());
-                let (heard, left_out, sound_problem) = match sound_handoff {
-                    Some(slot) => {
-                        let (lock, cv) = &*slot;
-                        let mut deadline = writer_shutdown_deadline(false)
-                            .unwrap_or_else(|| Instant::now() + FINISH_WAIT);
-                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let claimed = loop {
-                            if matches!(*state, SoundHandoff::Ready(_))
-                                && let SoundHandoff::Ready(sound) =
-                                    std::mem::replace(&mut *state, SoundHandoff::Abandoned)
-                            {
-                                break Some(sound);
-                            }
-                            if matches!(*state, SoundHandoff::Abandoned) {
-                                break None;
-                            }
-                            let now = Instant::now();
-                            if let Some(sd) = writer_shutdown_deadline(false) {
-                                deadline = sd;
-                            }
-                            let Some(left) = deadline.checked_duration_since(now) else {
-                                *state = SoundHandoff::Abandoned;
-                                break None;
-                            };
-                            let (next, _) = cv
-                                .wait_timeout(state, left.min(Duration::from_millis(250)))
-                                .unwrap_or_else(|e| e.into_inner());
-                            state = next;
-                        };
-                        drop(state);
-                        match claimed {
-                            Some(sound) => finish_sound(sound, &video, video_began, false),
-                            None => (
-                                Vec::new(),
-                                Vec::new(),
-                                Some("the sound stream took too long to stop".into()),
-                            ),
-                        }
-                    }
-                    None => (
-                        Vec::new(),
-                        Vec::new(),
-                        Some("the sound stream didn't start".into()),
-                    ),
-                };
                 log::info!(
-                    "recorded display {id}: {:.1} s, {} actions, sound of {heard:?}, {}",
+                    "recorded display {id}: {:.1} s, {} actions (video finalizing in background), {}",
                     seconds,
                     actions,
                     video.display()
@@ -1720,8 +1861,8 @@ fn finish(mut active: Finishing<'_, Recording>) -> Done {
                     seconds,
                     actions,
                     problem: Some("the video took more than 5 s to finish writing".into()),
-                    heard,
-                    left_out,
+                    heard: Vec::new(),
+                    left_out: Vec::new(),
                     sound_problem,
                 };
             }
@@ -1730,57 +1871,18 @@ fn finish(mut active: Finishing<'_, Recording>) -> Done {
         }
     };
     let complete = !timeline_failed && problem.is_none();
-    if let Err(error) = writeln!(
-        writer,
-        "{}",
-        recording_playback::timeline_end(seconds, complete)
-    ) {
-        log::warn!("timeline of {}: {error}", video.display());
-    }
-    if let Err(error) = writer.flush() {
-        log::warn!("timeline footer flush: {error}");
-    }
+    write_timeline_footer(&mut writer, &video, seconds, complete);
     let video_began = *began.lock().unwrap_or_else(|e| e.into_inner());
     let video_ok = problem.is_none();
     let (heard, left_out, sound_problem) = match sound_handoff {
-        Some(slot) => {
-            let (lock, cv) = &*slot;
-            let mut deadline =
-                writer_shutdown_deadline(video_ok).unwrap_or_else(|| Instant::now() + FINISH_WAIT);
-            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let claimed = loop {
-                if matches!(*state, SoundHandoff::Ready(_))
-                    && let SoundHandoff::Ready(sound) =
-                        std::mem::replace(&mut *state, SoundHandoff::Abandoned)
-                {
-                    break Some(sound);
-                }
-                if matches!(*state, SoundHandoff::Abandoned) {
-                    break None;
-                }
-                let now = Instant::now();
-                if let Some(sd) = writer_shutdown_deadline(video_ok) {
-                    deadline = sd;
-                }
-                let Some(left) = deadline.checked_duration_since(now) else {
-                    *state = SoundHandoff::Abandoned;
-                    break None;
-                };
-                let (next, _) = cv
-                    .wait_timeout(state, left.min(Duration::from_millis(250)))
-                    .unwrap_or_else(|e| e.into_inner());
-                state = next;
-            };
-            drop(state);
-            match claimed {
-                Some(sound) => finish_sound(sound, &video, video_began, video_ok),
-                None => (
-                    Vec::new(),
-                    Vec::new(),
-                    Some("the sound stream took too long to stop".into()),
-                ),
-            }
-        }
+        Some(slot) => match claim_sound_handoff(&slot, video_ok) {
+            Some(sound) => finish_sound(sound, &video, video_began, video_ok),
+            None => (
+                Vec::new(),
+                Vec::new(),
+                Some("the sound stream took too long to stop".into()),
+            ),
+        },
         None => (
             Vec::new(),
             Vec::new(),
@@ -2255,22 +2357,35 @@ mod tests {
             dl.saturating_duration_since(writer_dl) >= MUX_SHUTDOWN_RESERVE,
             "writer shutdown deadline must reserve >= MUX_SHUTDOWN_RESERVE for audio muxing"
         );
-        // Active shutdown prevents the watcher from dropping `in_flight` on timeout.
-        let kept = match guard.finish_unless_shutting_down() {
+        // Active shutdown prevents the watcher from running `before_release`
+        // or dropping `in_flight` on timeout.
+        let mut ran_during_shutdown = false;
+        let kept = match guard.finish_unless_shutting_down_with(|| {
+            ran_during_shutdown = true;
+        }) {
             Ok(()) => panic!("must not release in_flight while shutdown deadline is active"),
             Err((g, got_dl)) => {
                 assert_eq!(got_dl, dl);
                 g
             }
         };
+        assert!(!ran_during_shutdown);
         assert!(all.any_active());
         drop(kept);
         assert!(!all.any_active());
 
-        // Without shutdown, `finish_unless_shutting_down` releases cleanly.
+        // Without shutdown, `finish_unless_shutting_down_with` runs
+        // `before_release` while `in_flight > 0` before releasing the guard.
         let all2: Shared<&str> = Shared::new();
         let g2 = all2.track_in_flight();
-        assert!(g2.finish_unless_shutting_down().is_ok());
+        let mut ran_while_active = false;
+        assert!(
+            g2.finish_unless_shutting_down_with(|| {
+                ran_while_active = true;
+            })
+            .is_ok()
+        );
+        assert!(ran_while_active);
         assert!(!all2.any_active());
     }
 }
