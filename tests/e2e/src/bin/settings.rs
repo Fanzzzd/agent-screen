@@ -11,8 +11,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Frame, capture, check, debug_pid, instance, json, run, sleep_ms, start_test_app,
-    stop_test_app, windows_of,
+    Control, Frame, capture_window, check, debug_pid, instance, json, run, sleep_ms,
+    start_test_app, stop_test_app, windows_of,
 };
 use anyhow::{Context, Result};
 
@@ -67,10 +67,7 @@ fn test(lang: &str) -> Result<()> {
                     w.height == 660.0,
                     format!("{} × {}", w.width, w.height),
                 );
-                let file = capture(
-                    &format!("settings-{tag}-{name}"),
-                    [w.x, w.y, w.width, w.height],
-                )?;
+                let file = capture_window(&format!("settings-{tag}-{name}"), w.id)?;
                 println!("     {name}: {}", file.display());
             }
             None => {
@@ -100,16 +97,13 @@ fn test(lang: &str) -> Result<()> {
     // Agent pane, its row highlighted.
     show("setup-attention")?;
     shot("attention")?;
-    // The highlight lasts 1.5 s: hide the sign first, then capture it
-    // straight away.
-    let hidden = agent_screen_tests::hide_sign();
+    // The highlight lasts 1.5 s: capture it straight away.
     control.call(
         "debugShow",
         json!({ "surface": "setup-jump:client-cursor" }),
     )?;
     sleep_ms(150);
     shot("jump")?;
-    drop(hidden);
     show("setup-close")?;
 
     for step in 1..=3 {

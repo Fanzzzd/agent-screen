@@ -71,8 +71,8 @@ impl Setup {
             )
             .into(),
             None => t(
-                "Connect your agent below, then ask it to create a display.",
-                "先在下方接入 agent，再让它创建显示器。",
+                "Connect your agent, then ask it to create a display.",
+                "先接入 agent，再让它创建显示器。",
             )
             .into(),
         }
