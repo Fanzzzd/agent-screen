@@ -399,13 +399,37 @@ type CachedWindow = (
     Instant,
 );
 
-fn cached_window(
+fn direct_window(
     info: &PhoneInfo,
-) -> Option<(
-    crate::model::WindowTarget,
-    crate::model::Rect,
-    crate::model::Rect,
-)> {
+    refresh_peers: bool,
+) -> Result<
+    (
+        crate::model::WindowTarget,
+        crate::model::Rect,
+        crate::model::Rect,
+    ),
+    String,
+> {
+    if info.platform == PhonePlatform::IosSimulator {
+        // Resolve Simulator.app windows live (never reuse a stale 300 ms cache)
+        // so opening or booting a second same-name simulator refuses ambiguous
+        // Viewer input immediately instead of targeting the wrong simulator.
+        return ios_sim::window_and_content_checked(
+            &info.serial,
+            &info.name,
+            info.os_version.as_deref(),
+            refresh_peers,
+        )
+        .map_err(|err| match err {
+            ios_sim::SimulatorWindowError::NotFound => {
+                "phone window not available for direct input".into()
+            }
+            ios_sim::SimulatorWindowError::Ambiguous(count) => format!(
+                "refused to route input: {count} Simulator.app windows or booted simulators match {:?}",
+                info.name
+            ),
+        });
+    }
     static CACHE: OnceLock<Mutex<HashMap<PhoneId, CachedWindow>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let now = Instant::now();
@@ -414,21 +438,19 @@ fn cached_window(
         if let Some(&(target, bounds, content, at)) = g.get(&info.id)
             && now.duration_since(at) < Duration::from_millis(300)
         {
-            return Some((target, bounds, content));
+            return Ok((target, bounds, content));
         }
     }
     let fresh = match info.platform {
         PhonePlatform::IphoneMirroring => ios_mirroring::window_and_content(),
-        PhonePlatform::IosSimulator => {
-            ios_sim::window_and_content(&info.name, info.os_version.as_deref())
-        }
         _ => None,
-    }?;
+    }
+    .ok_or_else(|| "phone window not available for direct input".to_string())?;
     cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(info.id.clone(), (fresh.0, fresh.1, fresh.2, now));
-    Some(fresh)
+    Ok(fresh)
 }
 
 /// Dispatch a real-time pointer/scroll event directly to a macOS-window-backed
@@ -461,9 +483,8 @@ pub fn dispatch_direct(info: &PhoneInfo, input: DirectInput) -> Result<(), Strin
     if info.platform == PhonePlatform::Android {
         return scrcpy::dispatch_direct(info, input);
     }
-    let Some((target, bounds, content)) = cached_window(info) else {
-        return Err("phone window not available for direct input".into());
-    };
+    let (target, bounds, content) =
+        direct_window(info, matches!(input, DirectInput::PointerDown { .. }))?;
     let screen = info.screen_size;
     match input {
         DirectInput::PointerDown { x, y, click_count } => {

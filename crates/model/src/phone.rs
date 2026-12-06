@@ -1405,15 +1405,105 @@ enum SimulatorTitleMatch {
     BareOrUnspecified,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RuntimeFamily {
+    Ios,
+    WatchOs,
+    TvOs,
+    VisionOs,
+    MacOs,
+    Other,
+}
+
+fn normalize_simulator_name(device_name: &str) -> &str {
+    device_name
+        .strip_suffix(" (Simulator)")
+        .unwrap_or(device_name)
+        .trim()
+}
+
+fn parse_simulator_runtime(text: &str) -> Option<(RuntimeFamily, Vec<u32>)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let family = if lower.contains("watchos") {
+        RuntimeFamily::WatchOs
+    } else if lower.contains("tvos") {
+        RuntimeFamily::TvOs
+    } else if lower.contains("visionos") || lower.contains("xros") {
+        RuntimeFamily::VisionOs
+    } else if lower.contains("macos") {
+        RuntimeFamily::MacOs
+    } else if lower.contains("ipados") || lower.contains("ios") {
+        RuntimeFamily::Ios
+    } else {
+        RuntimeFamily::Other
+    };
+
+    // Extract the first numeric OS version (e.g. "18.2", "18.2.1", "18") while
+    // ignoring build identifiers like "22C150" (digits without '.' directly
+    // followed by a letter).
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            i += 1;
+        }
+        let token = trimmed[start..i].trim_end_matches('.');
+        let followed_by_letter = i < bytes.len() && bytes[i].is_ascii_alphabetic();
+        if !token.is_empty() && (token.contains('.') || !followed_by_letter) {
+            let parts: Option<Vec<u32>> = token.split('.').map(|p| p.parse::<u32>().ok()).collect();
+            if let Some(mut parts) = parts
+                && !parts.is_empty()
+            {
+                while parts.len() > 1 && parts.last() == Some(&0) {
+                    parts.pop();
+                }
+                return Some((family, parts));
+            }
+        }
+    }
+    None
+}
+
+/// Whether a Simulator.app runtime suffix (e.g. `"iOS 18.2"`, `"iPadOS 18.2"`,
+/// `"iOS 18.2 (22C150)"`, or a localized label containing `"18.2"`) matches
+/// `expected`. Treats `iOS` and `iPadOS` as the same CoreSimulator family and
+/// rejects mismatched versions or incompatible Apple OS families (`watchOS`,
+/// `tvOS`, `visionOS`, `macOS`).
+pub fn simulator_runtime_matches(suffix: &str, expected: &str) -> bool {
+    let suffix = suffix.trim();
+    let expected = expected.trim();
+    if suffix.is_empty() || expected.is_empty() {
+        return false;
+    }
+    match (
+        parse_simulator_runtime(suffix),
+        parse_simulator_runtime(expected),
+    ) {
+        (Some((s_fam, s_ver)), Some((e_fam, e_ver))) => {
+            let family_ok =
+                s_fam == e_fam || s_fam == RuntimeFamily::Other || e_fam == RuntimeFamily::Other;
+            family_ok && s_ver == e_ver
+        }
+        (_, None) => suffix.eq_ignore_ascii_case(expected),
+        (None, Some(_)) => false,
+    }
+}
+
 fn classify_simulator_title(
     title: &str,
     device_name: &str,
     os_version: Option<&str>,
 ) -> Option<SimulatorTitleMatch> {
-    let name = device_name
-        .strip_suffix(" (Simulator)")
-        .unwrap_or(device_name)
-        .trim();
+    let name = normalize_simulator_name(device_name);
     if name.is_empty() {
         return None;
     }
@@ -1429,11 +1519,20 @@ fn classify_simulator_title(
         .or_else(|| trimmed.strip_prefix('-'))?;
     let suffix = after_dash.trim();
     match os_version.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(expected) => suffix
-            .eq_ignore_ascii_case(expected)
-            .then_some(SimulatorTitleMatch::ExactOs),
+        Some(expected) => {
+            simulator_runtime_matches(suffix, expected).then_some(SimulatorTitleMatch::ExactOs)
+        }
         None => Some(SimulatorTitleMatch::BareOrUnspecified),
     }
+}
+
+/// A booted simulator record from `simctl list devices booted -j`, used to
+/// detect same-name booted peers before accepting an unsuffixed window title.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootedSimulator {
+    pub udid: String,
+    pub name: String,
+    pub os_version: Option<String>,
 }
 
 /// Outcome of resolving a `Simulator.app` window for a booted simulator.
@@ -1447,7 +1546,8 @@ pub enum SimulatorWindowLookup<'a, T> {
 /// Whether a `Simulator.app` window titled `title` shows the simulator named
 /// `device_name` (as `simctl` names it, with or without " (Simulator)") and,
 /// when `os_version` is given and the title includes a dash-separated OS
-/// suffix, that suffix matches `os_version` (case-insensitive, trimmed).
+/// suffix, that suffix matches `os_version` (including `iOS`/`iPadOS` and
+/// localized runtime labels carrying the same version).
 ///
 /// Recent Xcode titles the window with the device name alone ("iPhone 16");
 /// older releases or same-name pairs append the OS ("iPhone 16 – iOS 18.2").
@@ -1468,14 +1568,47 @@ pub fn simulator_title_matches(title: &str, device_name: &str) -> bool {
 }
 
 /// Pick the unique `Simulator.app` window matching `device_name` and optional
-/// `os_version`, preferring explicit OS-suffix matches over bare-name matches.
-/// Returns `Ambiguous(count)` when more than one window matches at the chosen
-/// specificity level so input and streaming never route to the wrong simulator.
-pub fn lookup_simulator_window<'a, T>(
+/// `os_version` for a specific booted simulator `udid`, checking `booted` peers
+/// so a bare window title ("iPhone 16") never routes to a different booted
+/// same-name simulator (even if one has no open window), and duplicate booted
+/// same-name + same-runtime simulators are refused as `Ambiguous`.
+pub fn lookup_simulator_window_for_device<'a, T>(
     windows: &'a [(&str, T)],
+    udid: &str,
     device_name: &str,
     os_version: Option<&str>,
+    booted: &[BootedSimulator],
 ) -> SimulatorWindowLookup<'a, T> {
+    let target_name = normalize_simulator_name(device_name);
+    if target_name.is_empty() {
+        return SimulatorWindowLookup::NotFound;
+    }
+
+    let mut same_name_peers = 0usize;
+    let mut same_runtime_peers = 0usize;
+    for peer in booted {
+        if !udid.is_empty() && peer.udid == udid {
+            continue;
+        }
+        if normalize_simulator_name(&peer.name) != target_name {
+            continue;
+        }
+        same_name_peers += 1;
+        let runtime_overlaps = match (
+            os_version.map(str::trim).filter(|s| !s.is_empty()),
+            peer.os_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            (Some(a), Some(b)) => simulator_runtime_matches(a, b),
+            _ => true,
+        };
+        if runtime_overlaps {
+            same_runtime_peers += 1;
+        }
+    }
+
     let mut exact = Vec::new();
     let mut bare = Vec::new();
     for (title, item) in windows {
@@ -1485,12 +1618,33 @@ pub fn lookup_simulator_window<'a, T>(
             None => {}
         }
     }
-    let chosen = if !exact.is_empty() { exact } else { bare };
-    match chosen.as_slice() {
-        [only] => SimulatorWindowLookup::Unique(only),
+
+    if !exact.is_empty() {
+        return match exact.as_slice() {
+            [only] if same_runtime_peers == 0 => SimulatorWindowLookup::Unique(only),
+            [_] => SimulatorWindowLookup::Ambiguous(same_runtime_peers + 1),
+            many => SimulatorWindowLookup::Ambiguous(many.len()),
+        };
+    }
+
+    match bare.as_slice() {
+        [only] if same_name_peers == 0 => SimulatorWindowLookup::Unique(only),
+        [_] => SimulatorWindowLookup::Ambiguous(same_name_peers + 1),
         [] => SimulatorWindowLookup::NotFound,
         many => SimulatorWindowLookup::Ambiguous(many.len()),
     }
+}
+
+/// Pick the unique `Simulator.app` window matching `device_name` and optional
+/// `os_version`, preferring explicit OS-suffix matches over bare-name matches.
+/// Returns `Ambiguous(count)` when more than one window matches at the chosen
+/// specificity level so input and streaming never route to the wrong simulator.
+pub fn lookup_simulator_window<'a, T>(
+    windows: &'a [(&str, T)],
+    device_name: &str,
+    os_version: Option<&str>,
+) -> SimulatorWindowLookup<'a, T> {
+    lookup_simulator_window_for_device(windows, "", device_name, os_version, &[])
 }
 
 /// Convenience wrapper around [`lookup_simulator_window`] returning `Some`
@@ -2453,6 +2607,168 @@ mod tests {
             "iPhone 16",
             Some("iOS 18.2")
         ));
+        // iPadOS / localized / build-annotated suffixes carrying the same OS version match.
+        assert!(simulator_title_matches_os(
+            "iPad Pro – iPadOS 18.2",
+            "iPad Pro (Simulator)",
+            Some("iOS 18.2")
+        ));
+        assert!(simulator_title_matches_os(
+            "iPad Pro – iOS 18.2",
+            "iPad Pro",
+            Some("iPadOS 18.2")
+        ));
+        assert!(simulator_title_matches_os(
+            "iPhone 16 – iOS 18.2 (22C150)",
+            "iPhone 16",
+            Some("iOS 18.2")
+        ));
+        assert!(simulator_title_matches_os(
+            "iPhone 16 – 系统 18.2",
+            "iPhone 16",
+            Some("iOS 18.2")
+        ));
+        // Mismatched patch version or incompatible Apple OS family is rejected.
+        assert!(!simulator_title_matches_os(
+            "iPhone 16 – iOS 18.2.1",
+            "iPhone 16",
+            Some("iOS 18.2")
+        ));
+        assert!(!simulator_title_matches_os(
+            "iPhone 16 – watchOS 18.2",
+            "iPhone 16",
+            Some("iOS 18.2")
+        ));
+        assert!(!simulator_title_matches_os(
+            "iPhone 16 – tvOS 18.2",
+            "iPhone 16",
+            Some("iOS 18.2")
+        ));
+        assert!(!simulator_title_matches_os(
+            "iPhone 16 – visionOS 18.2",
+            "iPhone 16",
+            Some("iOS 18.2")
+        ));
+        assert!(!simulator_title_matches_os(
+            "iPhone 16 – 22C150",
+            "iPhone 16",
+            Some("iOS 18.2")
+        ));
+    }
+
+    #[test]
+    fn lookup_simulator_window_for_device_checks_booted_peers_for_bare_and_duplicate_runtimes() {
+        let booted_diff_os = vec![
+            BootedSimulator {
+                udid: "udid-18".into(),
+                name: "iPhone 16".into(),
+                os_version: Some("iOS 18.2".into()),
+            },
+            BootedSimulator {
+                udid: "udid-17".into(),
+                name: "iPhone 16".into(),
+                os_version: Some("iOS 17.5".into()),
+            },
+        ];
+        // Only a bare window is open while two same-name simulators are booted:
+        // neither UDID may route to the lone bare window.
+        let bare_only = [("iPhone 16", 10u32)];
+        assert_eq!(
+            lookup_simulator_window_for_device(
+                &bare_only,
+                "udid-18",
+                "iPhone 16 (Simulator)",
+                Some("iOS 18.2"),
+                &booted_diff_os,
+            ),
+            SimulatorWindowLookup::Ambiguous(2)
+        );
+        assert_eq!(
+            lookup_simulator_window_for_device(
+                &bare_only,
+                "udid-17",
+                "iPhone 16 (Simulator)",
+                Some("iOS 17.5"),
+                &booted_diff_os,
+            ),
+            SimulatorWindowLookup::Ambiguous(2)
+        );
+
+        // An explicit OS suffix still uniquely identifies the matching booted UDID.
+        let with_exact = [("iPhone 16", 10u32), ("iPhone 16 – iOS 18.2", 11u32)];
+        assert_eq!(
+            lookup_simulator_window_for_device(
+                &with_exact,
+                "udid-18",
+                "iPhone 16",
+                Some("iOS 18.2"),
+                &booted_diff_os,
+            ),
+            SimulatorWindowLookup::Unique(&11)
+        );
+        // Meanwhile 17.5 has only the bare window available -> still Ambiguous!
+        assert_eq!(
+            lookup_simulator_window_for_device(
+                &with_exact,
+                "udid-17",
+                "iPhone 16",
+                Some("iOS 17.5"),
+                &booted_diff_os,
+            ),
+            SimulatorWindowLookup::Ambiguous(2)
+        );
+
+        // When only ONE simulator of that name is booted, a bare title matches uniquely.
+        let single_booted = vec![booted_diff_os[0].clone()];
+        assert_eq!(
+            lookup_simulator_window_for_device(
+                &bare_only,
+                "udid-18",
+                "iPhone 16 (Simulator)",
+                Some("iOS 18.2"),
+                &single_booted,
+            ),
+            SimulatorWindowLookup::Unique(&10)
+        );
+
+        // Two booted simulators with the SAME name AND SAME runtime refuse even
+        // a lone exact-OS window because we cannot tell which UDID owns it.
+        let booted_same_os = vec![
+            BootedSimulator {
+                udid: "udid-a".into(),
+                name: "iPhone 16".into(),
+                os_version: Some("iOS 18.2".into()),
+            },
+            BootedSimulator {
+                udid: "udid-b".into(),
+                name: "iPhone 16".into(),
+                os_version: Some("iOS 18.2".into()),
+            },
+        ];
+        let exact_only = [("iPhone 16 – iOS 18.2", 20u32)];
+        assert_eq!(
+            lookup_simulator_window_for_device(
+                &exact_only,
+                "udid-a",
+                "iPhone 16",
+                Some("iOS 18.2"),
+                &booted_same_os,
+            ),
+            SimulatorWindowLookup::Ambiguous(2)
+        );
+
+        // No matching windows still returns NotFound even with booted peers.
+        let unrelated = [("iPhone 16 Pro – iOS 18.2", 30u32)];
+        assert_eq!(
+            lookup_simulator_window_for_device(
+                &unrelated,
+                "udid-a",
+                "iPhone 16",
+                Some("iOS 18.2"),
+                &booted_same_os,
+            ),
+            SimulatorWindowLookup::NotFound
+        );
     }
 
     #[test]

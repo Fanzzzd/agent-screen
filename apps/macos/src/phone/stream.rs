@@ -232,18 +232,53 @@ fn target_window_pixels(source_rect: (f64, f64, f64, f64), is_viewer: bool) -> (
     )
 }
 
-fn lookup_stream_window(info: &PhoneInfo) -> Option<(u32, (f64, f64, f64, f64))> {
+enum StreamWindow {
+    Unique(u32, (f64, f64, f64, f64)),
+    NotFound,
+    Ambiguous,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowCapAction {
+    Healthy,
+    Start,
+    StopAndPoll,
+}
+
+fn window_cap_action(broken: bool, current_wid: u32, lookup: &StreamWindow) -> WindowCapAction {
+    match lookup {
+        StreamWindow::Unique(wid, _) if !broken && *wid == current_wid => WindowCapAction::Healthy,
+        StreamWindow::Unique(_, _) => WindowCapAction::Start,
+        StreamWindow::Ambiguous => WindowCapAction::StopAndPoll,
+        StreamWindow::NotFound if broken => WindowCapAction::StopAndPoll,
+        StreamWindow::NotFound => WindowCapAction::Healthy,
+    }
+}
+
+fn lookup_stream_window(info: &PhoneInfo) -> StreamWindow {
     match info.platform {
-        PhonePlatform::IphoneMirroring => ios_mirroring::stream_window(),
+        PhonePlatform::IphoneMirroring => match ios_mirroring::stream_window() {
+            Some((wid, rect)) => StreamWindow::Unique(wid, rect),
+            None => StreamWindow::NotFound,
+        },
         PhonePlatform::IosSimulator => {
-            let (wid, sz) = ios_sim::stream_window(&info.name, info.os_version.as_deref())?;
-            let inset = 28.0_f64.min(sz.1 as f64 * 0.10);
-            Some((
-                wid,
-                (0.0, inset, sz.0 as f64, (sz.1 as f64 - inset).max(2.0)),
-            ))
+            match ios_sim::stream_window_checked(
+                &info.serial,
+                &info.name,
+                info.os_version.as_deref(),
+            ) {
+                Ok((wid, sz)) => {
+                    let inset = 28.0_f64.min(sz.1 as f64 * 0.10);
+                    StreamWindow::Unique(
+                        wid,
+                        (0.0, inset, sz.0 as f64, (sz.1 as f64 - inset).max(2.0)),
+                    )
+                }
+                Err(ios_sim::SimulatorWindowError::NotFound) => StreamWindow::NotFound,
+                Err(ios_sim::SimulatorWindowError::Ambiguous(_)) => StreamWindow::Ambiguous,
+            }
         }
-        _ => None,
+        _ => StreamWindow::NotFound,
     }
 }
 
@@ -258,12 +293,13 @@ fn reconfigure_for(
     seq: &AtomicU64,
     mine: u64,
 ) {
-    let Some((_, source_rect)) = lookup_stream_window(info) else {
+    let StreamWindow::Unique(wid, source_rect) = lookup_stream_window(info) else {
         return;
     };
     let target_px = target_window_pixels(source_rect, is_viewer);
     let fps = if is_viewer { 60 } else { 10 };
     if let Ok(mut guard) = cap.lock()
+        && guard.window_id == wid
         && seq.load(Ordering::SeqCst) == mine
     {
         let _ = guard.reconfigure(target_px, source_rect, fps);
@@ -752,8 +788,8 @@ impl PhoneStreams {
                     // The capture's lock and the window lookup wait on
                     // ScreenCaptureKit and WindowServer: never on the main
                     // thread, where they stalled the UI every 800 ms.
-                    let needs_start = match window_cap {
-                        None => true,
+                    let action = match window_cap {
+                        None => WindowCapAction::Start,
                         Some(cap) => {
                             let info_bg = info.clone();
                             cx.background_executor()
@@ -762,103 +798,130 @@ impl PhoneStreams {
                                         .lock()
                                         .map(|c| (c.is_broken(), c.window_id))
                                         .unwrap_or((true, 0));
-                                    let live_wid = lookup_stream_window(&info_bg).map(|(w, _)| w);
-                                    broken || live_wid.is_some_and(|w| w != current_wid)
+                                    let lookup = lookup_stream_window(&info_bg);
+                                    window_cap_action(broken, current_wid, &lookup)
                                 })
                                 .await
                         }
                     };
 
-                    if needs_start {
-                        let info_bg = info.clone();
-                        let latest_bg = latest.clone();
-                        let tx_bg = wake_tx.clone();
-                        let id_bg = id.clone();
-                        let started = cx
-                            .background_executor()
-                            .spawn(async move {
-                                let (wid, source_rect) = lookup_stream_window(&info_bg)
-                                    .ok_or_else(|| "phone window not found".to_string())?;
-                                let target_px = target_window_pixels(source_rect, is_viewer);
-                                let fps = if is_viewer { 60 } else { 10 };
-                                let latest_cb = latest_bg.clone();
-                                WindowCapture::start(
-                                    wid,
-                                    target_px,
-                                    source_rect,
-                                    fps,
-                                    latest_bg,
-                                    move || {
-                                        if latest_cb
-                                            .wake_pending
-                                            .compare_exchange(
-                                                false,
-                                                true,
-                                                Ordering::AcqRel,
-                                                Ordering::Relaxed,
-                                            )
-                                            .is_ok()
-                                        {
-                                            let _ = tx_bg.unbounded_send(id_bg.clone());
+                    match action {
+                        WindowCapAction::StopAndPoll => {
+                            // Lookup became ambiguous (or the stream broke and
+                            // the window vanished): tear down the SCStream and
+                            // fall through to UDID-based polling immediately.
+                            teardown_transport(&this, &id, generation, cx);
+                            has_transport = false;
+                            push_active = false;
+                        }
+                        WindowCapAction::Start => {
+                            let info_bg = info.clone();
+                            let latest_bg = latest.clone();
+                            let tx_bg = wake_tx.clone();
+                            let id_bg = id.clone();
+                            let started = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    let (wid, source_rect) = match lookup_stream_window(&info_bg) {
+                                        StreamWindow::Unique(wid, rect) => (wid, rect),
+                                        StreamWindow::Ambiguous => {
+                                            return Err("phone window lookup ambiguous".to_string());
                                         }
-                                    },
-                                )
-                            })
-                            .await;
-
-                        if let Ok(cap) = started {
-                            // A rejected capture must not drop on the main
-                            // thread: `SCStream::stop_capture` blocks. It
-                            // stays in `slot` until installed, and any
-                            // leftover (also when the update never ran) is
-                            // dropped on a background thread.
-                            let slot = Arc::new(Mutex::new(Some(cap)));
-                            let slot_in = slot.clone();
-                            let still_valid = this
-                                .update(cx, |streams, _| {
-                                    let Some(entry) = streams.entries.get_mut(&id) else {
-                                        return false;
+                                        StreamWindow::NotFound => {
+                                            return Err("phone window not found".to_string());
+                                        }
                                     };
-                                    if entry.generation != generation || entry.wants.is_empty() {
-                                        return false;
-                                    }
-                                    let Some(cap) = slot_in.lock().ok().and_then(|mut g| g.take())
-                                    else {
-                                        return false;
-                                    };
-                                    if let Some(mut old) = entry.transport.take() {
-                                        old.stop_now();
-                                    }
-                                    entry.transport = Some(ActiveTransport {
-                                        stop: Arc::new(AtomicBool::new(false)),
-                                        push_active: Arc::new(AtomicBool::new(true)),
-                                        window_capture: Some(Arc::new(Mutex::new(cap))),
-                                        scrcpy: None,
-                                        scrcpy_phone: None,
-                                        mjpeg: None,
-                                    });
-                                    true
+                                    let target_px = target_window_pixels(source_rect, is_viewer);
+                                    let fps = if is_viewer { 60 } else { 10 };
+                                    let latest_cb = latest_bg.clone();
+                                    WindowCapture::start(
+                                        wid,
+                                        target_px,
+                                        source_rect,
+                                        fps,
+                                        latest_bg,
+                                        move || {
+                                            if latest_cb
+                                                .wake_pending
+                                                .compare_exchange(
+                                                    false,
+                                                    true,
+                                                    Ordering::AcqRel,
+                                                    Ordering::Relaxed,
+                                                )
+                                                .is_ok()
+                                            {
+                                                let _ = tx_bg.unbounded_send(id_bg.clone());
+                                            }
+                                        },
+                                    )
                                 })
-                                .unwrap_or(false);
-                            let leftover = slot.lock().ok().and_then(|mut g| g.take());
-                            if let Some(cap) = leftover {
-                                std::thread::spawn(move || drop(cap));
+                                .await;
+
+                            if let Ok(cap) = started {
+                                // A rejected capture must not drop on the main
+                                // thread: `SCStream::stop_capture` blocks. It
+                                // stays in `slot` until installed, and any
+                                // leftover (also when the update never ran) is
+                                // dropped on a background thread.
+                                let slot = Arc::new(Mutex::new(Some(cap)));
+                                let slot_in = slot.clone();
+                                let still_valid = this
+                                    .update(cx, |streams, _| {
+                                        let Some(entry) = streams.entries.get_mut(&id) else {
+                                            return false;
+                                        };
+                                        if entry.generation != generation || entry.wants.is_empty()
+                                        {
+                                            return false;
+                                        }
+                                        let Some(cap) =
+                                            slot_in.lock().ok().and_then(|mut g| g.take())
+                                        else {
+                                            return false;
+                                        };
+                                        if let Some(mut old) = entry.transport.take() {
+                                            old.stop_now();
+                                        }
+                                        entry.transport = Some(ActiveTransport {
+                                            stop: Arc::new(AtomicBool::new(false)),
+                                            push_active: Arc::new(AtomicBool::new(true)),
+                                            window_capture: Some(Arc::new(Mutex::new(cap))),
+                                            scrcpy: None,
+                                            scrcpy_phone: None,
+                                            mjpeg: None,
+                                        });
+                                        true
+                                    })
+                                    .unwrap_or(false);
+                                let leftover = slot.lock().ok().and_then(|mut g| g.take());
+                                if let Some(cap) = leftover {
+                                    std::thread::spawn(move || drop(cap));
+                                }
+                                if !still_valid {
+                                    break;
+                                }
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(800))
+                                    .await;
+                                continue;
+                            } else if has_transport {
+                                // Replacing a broken or retargeted SCStream
+                                // failed (e.g. window became ambiguous): drop
+                                // the stale transport and fall back to polling.
+                                teardown_transport(&this, &id, generation, cx);
+                                has_transport = false;
+                                push_active = false;
                             }
-                            if !still_valid {
-                                break;
-                            }
+                        }
+                        WindowCapAction::Healthy => {
+                            // SCStream is healthy and pushing frames at 60 FPS!
+                            // Just sleep and periodically verify the window hasn't closed/recreated.
                             cx.background_executor()
                                 .timer(Duration::from_millis(800))
                                 .await;
                             continue;
                         }
-                    } else {
-                        // SCStream is healthy and pushing frames at 60 FPS!
-                        // Just sleep and periodically verify the window hasn't closed/recreated.
-                        cx.background_executor()
-                            .timer(Duration::from_millis(800))
-                            .await;
-                        continue;
                     }
                 }
 
@@ -1339,5 +1402,45 @@ fn run_wda_mjpeg_loop(
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_cap_action_tears_down_on_ambiguity_and_restarts_on_window_change() {
+        let rect = (0.0, 28.0, 390.0, 816.0);
+        assert_eq!(
+            window_cap_action(false, 42, &StreamWindow::Unique(42, rect)),
+            WindowCapAction::Healthy
+        );
+        assert_eq!(
+            window_cap_action(false, 42, &StreamWindow::Unique(99, rect)),
+            WindowCapAction::Start
+        );
+        assert_eq!(
+            window_cap_action(true, 42, &StreamWindow::Unique(42, rect)),
+            WindowCapAction::Start
+        );
+        // Ambiguous lookup MUST tear down an active SCStream immediately so the
+        // supervisor falls back to UDID-based simctl capture.
+        assert_eq!(
+            window_cap_action(false, 42, &StreamWindow::Ambiguous),
+            WindowCapAction::StopAndPoll
+        );
+        assert_eq!(
+            window_cap_action(true, 42, &StreamWindow::Ambiguous),
+            WindowCapAction::StopAndPoll
+        );
+        assert_eq!(
+            window_cap_action(true, 42, &StreamWindow::NotFound),
+            WindowCapAction::StopAndPoll
+        );
+        assert_eq!(
+            window_cap_action(false, 42, &StreamWindow::NotFound),
+            WindowCapAction::Healthy
+        );
     }
 }
