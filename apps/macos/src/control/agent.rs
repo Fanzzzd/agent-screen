@@ -757,10 +757,10 @@ async fn handle_one(
                             .is_some_and(|e| mine.is_some() && e.session_key.as_ref() == mine);
                         (exists, own)
                     });
+                    if let Some(ending) = initial_ending {
+                        return Err(ended_error(*id, ending.kind, ending.reason, own_ending));
+                    }
                     if exists_now {
-                        if let Some(ending) = initial_ending {
-                            return Err(ended_error(*id, ending.kind, ending.reason, own_ending));
-                        }
                         return Err(ControlError::not_found(format!(
                             "display {id} was not active when this request arrived"
                         )));
@@ -3889,13 +3889,6 @@ fn live_user_display_guard(
     binding: &DisplayBinding,
     cx: &AsyncApp,
 ) -> Result<(), ControlError> {
-    if !crate::autonomy::user_displays() {
-        return Err(ControlError {
-            blocked: None,
-            code: "disabled",
-            message: "Access to the user's screens was turned off. Tell the user to enable \"Allow agents on your screens\" in Agent Screen Settings, then call use_display again.".into(),
-        });
-    }
     let still_live = core.read_with(cx, |c, _| {
         c.displays.get(binding.id).is_some_and(|d| {
             d.is_user_display()
@@ -3920,6 +3913,13 @@ fn live_user_display_guard(
             reason,
             true,
         ));
+    }
+    if !crate::autonomy::user_displays() {
+        return Err(ControlError {
+            blocked: None,
+            code: "disabled",
+            message: "Access to the user's screens was turned off. Tell the user to enable \"Allow agents on your screens\" in Agent Screen Settings, then call use_display again.".into(),
+        });
     }
     Ok(())
 }
@@ -5796,11 +5796,22 @@ async fn ask_window(
         }
     }
     // The Handover moves it off the main thread; wait until it is there.
+    let same_live = |cx: &AsyncApp| {
+        core.read_with(cx, |c, _| {
+            initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
+        })
+    };
     for _ in 0..30 {
+        if !same_live(cx) {
+            return Err(ended_during_lifetime(core, id, initial, cx));
+        }
         let there = off(cx, move || {
             windows::on_display(id).iter().any(|w| w.target == target)
         })
         .await;
+        if !same_live(cx) {
+            return Err(ended_during_lifetime(core, id, initial, cx));
+        }
         if there {
             return Ok(Asked::Done(Map::from_iter([(
                 "handedOver".into(),
@@ -5810,6 +5821,9 @@ async fn ask_window(
         cx.background_executor()
             .timer(Duration::from_millis(100))
             .await;
+    }
+    if !same_live(cx) {
+        return Err(ended_during_lifetime(core, id, initial, cx));
     }
     Err(ControlError::failed(format!(
         "the user handed over the {app} window, but it didn't reach the display"

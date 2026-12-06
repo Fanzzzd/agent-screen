@@ -302,6 +302,11 @@ pub(super) async fn take_turn(
     ensure_mover(core, cx);
     let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
     let mut looked = Instant::now();
+    let same_live = |cx: &AsyncApp| {
+        core.read_with(cx, |c, _| {
+            initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
+        })
+    };
     let outcome = loop {
         let (arrived, live, known) = core.read_with(cx, |c, _| {
             let slot = c.displays.turns.slot(w);
@@ -313,11 +318,11 @@ pub(super) async fn take_turn(
                 slot.is_some(),
             )
         });
-        if arrived {
-            break Ok(Map::from_iter([("takenFrom".into(), json!(held.label))]));
-        }
         if !live {
             break Err(super::agent::ended_during_lifetime(core, id, initial, cx));
+        }
+        if arrived {
+            break Ok(Map::from_iter([("takenFrom".into(), json!(held.label))]));
         }
         if let Some(message) = FAILED.with(|f| f.borrow_mut().remove(&(w, id))) {
             break Err(ControlError::failed(message));
@@ -329,7 +334,11 @@ pub(super) async fn take_turn(
         }
         if looked.elapsed() >= Duration::from_secs(2) {
             looked = Instant::now();
-            if off(cx, move || windows::find(w).is_none()).await {
+            let gone = off(cx, move || windows::find(w).is_none()).await;
+            if !same_live(cx) {
+                break Err(super::agent::ended_during_lifetime(core, id, initial, cx));
+            }
+            if gone {
                 core.update(cx, |c, _| c.displays.turns.forget(w));
                 break Err(ControlError::not_found(format!(
                     "the {app} window closed while you waited for it"
@@ -337,6 +346,9 @@ pub(super) async fn take_turn(
             }
         }
         if Instant::now() >= until {
+            if !same_live(cx) {
+                break Err(super::agent::ended_during_lifetime(core, id, initial, cx));
+            }
             let entries = core.update(cx, |c, _| {
                 let now = c.elapsed_ms();
                 c.displays.turn_entries(id, Some(w), now)

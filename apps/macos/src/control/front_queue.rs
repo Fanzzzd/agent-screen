@@ -355,6 +355,13 @@ async fn drive(
             if let Some(look) = &front.look
                 && !look_kept(look, cx).await
             {
+                let still_live = core.read_with(cx, |c, _| {
+                    initial
+                        .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
+                });
+                if !still_live {
+                    return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
+                }
                 let refused = ControlError::failed(format!(
                     "The click (input request {request}) waited until the user's window of {} lost focus, but {}, so it was not sent. Take a screenshot and click again.",
                     front.app,

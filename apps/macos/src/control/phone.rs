@@ -255,21 +255,18 @@ pub(super) async fn use_phone(
         connection,
     };
 
-    let already_mine = core.read_with(cx, |c, _| {
-        c.phones.get(&target.id).is_some_and(|p| {
-            p.owner.as_ref().is_some_and(|o| {
-                agent_screen_model::phone::owner_matches(
-                    &o.session_key,
-                    o.connection,
-                    &caller_key,
-                    connection,
-                )
-            })
-        })
-    });
-
-    if !already_mine {
-        let (kept, held_by_other) = core.read_with(cx, |c, _| {
+    let (handle, already_mine) = loop {
+        let (already_mine, kept, held_by_other) = core.read_with(cx, |c, _| {
+            let already_mine = c.phones.get(&target.id).is_some_and(|p| {
+                p.owner.as_ref().is_some_and(|o| {
+                    agent_screen_model::phone::owner_matches(
+                        &o.session_key,
+                        o.connection,
+                        &caller_key,
+                        connection,
+                    )
+                })
+            });
             let kept = c.phones.kept.contains(&target.id);
             let held = c
                 .phones
@@ -284,71 +281,111 @@ pub(super) async fn use_phone(
                     )
                 })
                 .map(|o| o.client.clone());
-            (kept, held)
+            (already_mine, kept, held)
         });
-        let mode = crate::autonomy::mode();
-        let at_rest = off(cx, || crate::mac::activity::hands().at_rest().is_ok()).await;
-        let decision = decide_access(
-            mode,
-            kept,
-            held_by_other,
-            user_instruction.is_some(),
-            target.is_physical,
-            at_rest,
-        );
 
-        if let (AccessDecision::Allow, Some(words)) = (&decision, &user_instruction) {
-            log::info!(
-                "phone {}: {} takes it on the user's words as the agent relayed them: {words:?}",
-                target.id,
-                owner.client
+        let mut user_approved = false;
+        let had_other = held_by_other.is_some();
+        if !already_mine {
+            let mode = crate::autonomy::mode();
+            let at_rest = off(cx, || crate::mac::activity::hands().at_rest().is_ok()).await;
+            let decision = decide_access(
+                mode,
+                kept,
+                held_by_other,
+                user_instruction.is_some(),
+                target.is_physical,
+                at_rest,
             );
-        }
-        if let AccessDecision::AskUser { kept_note, held_by } = decision {
-            let (req_id, rx) = core.update(cx, |c, cx| {
-                c.enqueue_phone_access(
-                    target.id.clone(),
-                    target.name.clone(),
-                    target.platform,
-                    target.is_physical,
-                    owner.clone(),
-                    held_by,
-                    kept_note,
-                    reason.clone(),
-                    cx,
-                )
-            });
-            let deadline = cx
-                .background_executor()
-                .timer(Duration::from_secs_f64(timeout_secs));
-            let allowed = futures::select! {
-                ans = rx.fuse() => ans.unwrap_or(false),
-                _ = deadline.fuse() => {
-                    core.update(cx, |c, cx| c.cancel_phone_access(req_id, cx));
+
+            if let (AccessDecision::Allow, Some(words)) = (&decision, &user_instruction) {
+                log::info!(
+                    "phone {}: {} takes it on the user's words as the agent relayed them: {words:?}",
+                    target.id,
+                    owner.client
+                );
+            }
+            if let AccessDecision::AskUser { kept_note, held_by } = decision {
+                let (req_id, rx) = core.update(cx, |c, cx| {
+                    c.enqueue_phone_access(
+                        target.id.clone(),
+                        target.name.clone(),
+                        target.platform,
+                        target.is_physical,
+                        owner.clone(),
+                        held_by,
+                        kept_note,
+                        reason.clone(),
+                        cx,
+                    )
+                });
+                let deadline = cx
+                    .background_executor()
+                    .timer(Duration::from_secs_f64(timeout_secs));
+                let allowed = futures::select! {
+                    ans = rx.fuse() => ans.unwrap_or(false),
+                    _ = deadline.fuse() => {
+                        core.update(cx, |c, cx| c.cancel_phone_access(req_id, cx));
+                        return Err(ControlError::failed(format!(
+                            "timed out waiting for the user to allow control of {} on Agent Screen's menu bar card",
+                            target.name
+                        )));
+                    }
+                };
+                if !allowed {
                     return Err(ControlError::failed(format!(
-                        "timed out waiting for the user to allow control of {} on Agent Screen's menu bar card",
+                        "the user declined agent control of {}",
                         target.name
                     )));
                 }
-            };
-            if !allowed {
-                return Err(ControlError::failed(format!(
-                    "the user declined agent control of {}",
-                    target.name
-                )));
+                user_approved = true;
             }
         }
-    }
 
-    let attached = core.update(cx, |c, cx| {
-        if c.closed.contains(&connection) {
-            return Err("the connection closed");
+        // Re-verify ownership and Kept atomically before attaching when no
+        // approval card ran so concurrent Auto/YOLO calls cannot silently
+        // overwrite an owner that attached while `at_rest` was checked.
+        let attached = core.update(cx, |c, cx| {
+            if c.closed.contains(&connection) {
+                return Ok(Err("the connection closed"));
+            }
+            if !user_approved {
+                let now_mine = c.phones.get(&target.id).is_some_and(|p| {
+                    p.owner.as_ref().is_some_and(|o| {
+                        agent_screen_model::phone::owner_matches(
+                            &o.session_key,
+                            o.connection,
+                            &caller_key,
+                            connection,
+                        )
+                    })
+                });
+                let now_kept = c.phones.kept.contains(&target.id);
+                let now_other = c.phones.get(&target.id).is_some_and(|p| {
+                    p.owner.as_ref().is_some_and(|o| {
+                        !agent_screen_model::phone::owner_matches(
+                            &o.session_key,
+                            o.connection,
+                            &caller_key,
+                            connection,
+                        )
+                    })
+                });
+                if !now_mine && ((now_other && !had_other) || (now_kept && !kept)) {
+                    return Err(());
+                }
+            }
+            let r = c
+                .phones
+                .attach(&target.id, owner.clone(), user_instruction.clone());
+            cx.notify();
+            Ok(r.map(|_| c.phones.handle(&target.id)))
+        });
+        match attached {
+            Ok(res) => break (res.map_err(ControlError::failed)?, already_mine),
+            Err(()) => continue,
         }
-        let r = c.phones.attach(&target.id, owner, user_instruction.clone());
-        cx.notify();
-        r.map(|_| c.phones.handle(&target.id))
-    });
-    let handle = attached.map_err(ControlError::failed)?;
+    };
 
     // A first screenshot, so the agent sees the screen and Peek and the
     // Viewer have a frame.
