@@ -5781,10 +5781,8 @@ impl Shell {
                 } else {
                     setup::ResetStep::Confirm
                 };
-                if self.setup.is_none() {
-                    self.open_setup(cx);
-                }
-                self.push_setup(cx);
+                self.confirm = None;
+                self.show_setup_pane(agent_screen_model::settings::Pane::Permissions, cx);
             }
             // The Agents section with made-up rows: one of each state
             // (`mixed`), and the test prompt waiting or done. Its buttons
