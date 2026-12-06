@@ -447,6 +447,12 @@ impl InputQueue {
             .as_ref()
             .is_some_and(|p| p.involves_pid(crate::autonomy::protected_pid));
         let each = protected || matches!(&plan, Some(Plan::Direct(d)) if d.needs_allow);
+        let upgraded_to_each = each
+            && self
+                .queue
+                .retry_of(&owner, &operation, false)
+                .and_then(|rid| self.queue.request(rid))
+                .is_some_and(|r| !r.each);
         let enqueued = if each {
             self.queue
                 .enqueue_each(owner, operation, reason.into(), now)
@@ -481,6 +487,9 @@ impl InputQueue {
             },
             None if !self.plans.contains_key(&id) => self.queue.detach(id, now),
             None => {}
+        }
+        if upgraded_to_each {
+            self.approved.remove(&id);
         }
         self.tick();
         Ok(id)

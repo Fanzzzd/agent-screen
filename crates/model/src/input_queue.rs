@@ -687,9 +687,6 @@ impl Queue {
                 })
                 .map(|r| (r.id, r.owner.clone()))
                 .collect();
-            if waiting.is_empty() {
-                return false;
-            }
             for (id, _) in &waiting {
                 if let Some(r) = self.requests.get_mut(id) {
                     r.times.allowed.get_or_insert(now);
@@ -719,7 +716,7 @@ impl Queue {
         }
         let waiting: Vec<(RequestId, Owner)> = self
             .waiting()
-            .filter(|r| visible(r.id) && !self.takeovers.contains(&r.owner.display))
+            .filter(|r| !self.takeovers.contains(&r.owner.display))
             .map(|r| (r.id, r.owner.clone()))
             .collect();
         if waiting.is_empty() {
@@ -1185,19 +1182,12 @@ impl Queue {
             return;
         }
         self.approval = self.approval.saturating_add(1);
-        let requests = &mut self.requests;
-        self.waiting.retain(|id| {
-            let Some(r) = requests.get_mut(id) else {
-                return false;
-            };
-            if visible(r.id) {
+        for id in self.waiting.drain(..) {
+            if let Some(r) = self.requests.get_mut(&id) {
                 r.status = Status::Declined;
                 r.times.ended = Some(now);
-                false
-            } else {
-                true
             }
-        });
+        }
     }
 
     /// The session declares itself done, for every display it has: a
