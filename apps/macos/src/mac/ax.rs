@@ -2562,7 +2562,10 @@ fn is_app_active(pid: i32) -> bool {
 /// menu acts on the key window's first responder, which an app in the
 /// background doesn't have, so neither its menu item nor a posted cmd+a
 /// selects anything there.
-pub fn select_all(target: WindowTarget) -> bool {
+pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
+    if stopped() {
+        return false;
+    }
     let is_front = is_app_active(target.pid);
     // Distinguish genuine absence of a focused element from AX read failure,
     // and resolve window ownership strictly via `AXParent` (no `AXWindow`
@@ -2591,21 +2594,27 @@ pub fn select_all(target: WindowTarget) -> bool {
                 (Some(el), state)
             }
         };
+    if stopped() {
+        return false;
+    }
     let focused = match select_all_target(state) {
         SelectAllTarget::Focused => focused_el,
         // A non-text element has focus, ownership is unreadable, or another
         // window of a frontmost app holds focus: leave focus untouched.
         SelectAllTarget::Key => return false,
         // A background app with no focused element in this window: take the
-        // window's first text field and focus it ONLY if the app is still in
-        // the background right before writing `AXFocused` (after AX lookup and
-        // App Turn wait).
+        // window's first text field and focus it ONLY if Takeover has not
+        // started and the app is still in the background right before writing
+        // `AXFocused` (after AX lookup and App Turn wait).
         SelectAllTarget::FirstText => {
             let window = window_or_sheet(target);
             window.and_then(|window| {
+                if stopped() {
+                    return None;
+                }
                 let field = first_text(&window, 0, &mut 0)?;
                 set_attribute_if(&field, "AXFocused", CFBoolean::new(true), || {
-                    !is_app_active(target.pid)
+                    !stopped() && !is_app_active(target.pid)
                 })?;
                 Some(field)
             })
@@ -2614,6 +2623,9 @@ pub fn select_all(target: WindowTarget) -> bool {
     let Some(focused) = focused else {
         return false;
     };
+    if stopped() {
+        return false;
+    }
     let Some(mut text) = string_attribute(&focused, "AXValue") else {
         return false;
     };
@@ -2622,7 +2634,13 @@ pub fn select_all(target: WindowTarget) -> bool {
     // caret: wait until the text holds still for 100 ms, at most 600 ms.
     let mut still = 0;
     for _ in 0..12 {
+        if stopped() {
+            return false;
+        }
         std::thread::sleep(std::time::Duration::from_millis(50));
+        if stopped() {
+            return false;
+        }
         let now = string_attribute(&focused, "AXValue").unwrap_or_default();
         if now == text {
             still += 1;
@@ -2634,7 +2652,7 @@ pub fn select_all(target: WindowTarget) -> bool {
             text = now;
         }
     }
-    if !settable(&focused, "AXSelectedTextRange") {
+    if stopped() || !settable(&focused, "AXSelectedTextRange") {
         return false;
     }
     let range = objc2_core_foundation::CFRange::new(0, text.encode_utf16().count() as isize);
@@ -2643,7 +2661,7 @@ pub fn select_all(target: WindowTarget) -> bool {
     else {
         return false;
     };
-    set_attribute(&focused, "AXSelectedTextRange", &value)
+    set_attribute_if(&focused, "AXSelectedTextRange", &value, || !stopped()).unwrap_or(false)
 }
 
 /// The first text area or field under `element`, depth first.

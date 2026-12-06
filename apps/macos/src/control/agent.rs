@@ -2832,12 +2832,23 @@ async fn key_action(
             // background lacks; set the selection through accessibility.
             if chord == KeyChord::parse("cmd+a").expect("a chord")
                 && let Some(target) = forwarder.keys_target(bounds).await
-                && cx
-                    .background_executor()
-                    .spawn(async move { ax::select_all(target) })
-                    .await
             {
-                continue;
+                if forwarder.agent_stopped() {
+                    return Err(partial(pressed, stopped_input(id, "the keys", false)));
+                }
+                let stop_check = forwarder.clone();
+                let selected = cx
+                    .background_executor()
+                    .spawn(async move {
+                        ax::select_all(target, move || stop_check.agent_stopped())
+                    })
+                    .await;
+                if forwarder.agent_stopped() {
+                    return Err(partial(pressed, stopped_input(id, "the keys", false)));
+                }
+                if selected {
+                    continue;
+                }
             }
             // A posted key may move focus on from what the last
             // click picked, as Tab does.
@@ -7072,10 +7083,7 @@ async fn act(
             enum InsertAttempt {
                 StoppedBeforeWrite,
                 Refused,
-                Polled {
-                    write_unsure: bool,
-                    outcome: super::values::InsertOutcome,
-                },
+                Polled(super::values::InsertOutcome),
             }
             let item = ax::Sendable(element.clone());
             let attempt = off(cx, move || {
@@ -7093,9 +7101,9 @@ async fn act(
                 }
                 // Use `set_attribute_result_if` so Takeover during the App Turn
                 // wait aborts before touching Accessibility, while uncertain
-                // errors/timeouts still run readback and never recommend blind
-                // retyping.
-                let write_unsure = match ax::set_attribute_result_if(
+                // errors/timeouts still run readback and never report success
+                // without positive text confirmation.
+                let write_confirmed = match ax::set_attribute_result_if(
                     e,
                     "AXSelectedText",
                     &objc2_core_foundation::CFString::from_str(&value),
@@ -7103,44 +7111,49 @@ async fn act(
                 ) {
                     None if stopped.agent_stopped() => return InsertAttempt::StoppedBeforeWrite,
                     None | Some(ax::Action::NotTaken) => return InsertAttempt::Refused,
-                    Some(ax::Action::Done) => false,
+                    Some(ax::Action::Done) => true,
                     Some(ax::Action::Unsure(_)) => {
                         if stopped.agent_stopped() {
-                            return InsertAttempt::Polled {
-                                write_unsure: true,
-                                outcome: super::values::InsertOutcome::Stopped,
-                            };
+                            return InsertAttempt::Polled(super::values::InsertOutcome::Stopped);
                         }
-                        true
+                        false
                     }
                 };
-                // Keep ONE AX read in flight for the full remaining budget while
-                // checking Takeover every `READ_SLICE` so >100 ms replies succeed
-                // on the first attempt and Takeover still interrupts promptly.
+                // Keep ONE AX read in flight bounded strictly by the absolute
+                // `readback_deadline` (deducting worker setup and queue delay)
+                // while checking Takeover every `READ_SLICE`.
                 struct InFlightAxRead {
                     item: ax::Sendable,
-                    req_tx: Option<std::sync::mpsc::SyncSender<Duration>>,
+                    req_tx: Option<std::sync::mpsc::SyncSender<Instant>>,
                     resp_rx: Option<std::sync::mpsc::Receiver<ax::StringRead>>,
                     poisoned: bool,
                 }
                 impl InFlightAxRead {
                     fn read(
                         &mut self,
-                        budget: Duration,
+                        deadline: Instant,
                         stopped: &dyn Fn() -> bool,
                     ) -> ax::StringRead {
-                        if self.poisoned || stopped() {
+                        if self.poisoned || stopped() || Instant::now() >= deadline {
                             return ax::StringRead::Unavailable;
                         }
                         if self.req_tx.is_none() {
-                            let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<Duration>(1);
+                            let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<Instant>(1);
                             let (resp_tx, resp_rx) =
                                 std::sync::mpsc::sync_channel::<ax::StringRead>(1);
                             let item = ax::Sendable(self.item.get().clone());
                             let spawned = std::thread::Builder::new()
                                 .name("ax-value-read".into())
                                 .spawn(move || {
-                                    while let Ok(timeout) = req_rx.recv() {
+                                    while let Ok(deadline) = req_rx.recv() {
+                                        let Some(timeout) =
+                                            deadline.checked_duration_since(Instant::now())
+                                        else {
+                                            if resp_tx.send(ax::StringRead::Unavailable).is_err() {
+                                                break;
+                                            }
+                                            continue;
+                                        };
                                         let val = ax::try_string_attribute_with_timeout(
                                             item.get(),
                                             "AXValue",
@@ -7164,11 +7177,10 @@ async fn act(
                         let Some(resp_rx) = self.resp_rx.as_ref() else {
                             return ax::StringRead::Unavailable;
                         };
-                        if req_tx.send(budget).is_err() {
+                        if req_tx.send(deadline).is_err() {
                             self.poisoned = true;
                             return ax::StringRead::Unavailable;
                         }
-                        let deadline = Instant::now() + budget;
                         loop {
                             if stopped() {
                                 self.poisoned = true;
@@ -7196,19 +7208,18 @@ async fn act(
                     poisoned: false,
                 };
                 let started = Instant::now();
+                let readback_deadline = started + super::values::INSERT_BUDGET;
                 let outcome = super::values::inserted(
                     before.as_deref(),
                     &value,
                     secure,
-                    |budget| reader.read(budget, &|| stopped.agent_stopped()),
+                    write_confirmed,
+                    |_budget| reader.read(readback_deadline, &|| stopped.agent_stopped()),
                     std::thread::sleep,
                     || started.elapsed(),
                     || stopped.agent_stopped(),
                 );
-                InsertAttempt::Polled {
-                    write_unsure,
-                    outcome,
-                }
+                InsertAttempt::Polled(outcome)
             })
             .await;
             match attempt {
@@ -7217,41 +7228,29 @@ async fn act(
                         "the user took over display {id} during insert_text, and nothing was sent. Call wait_for_control to wait until they hand it back."
                     )));
                 }
-                InsertAttempt::Polled {
-                    outcome: super::values::InsertOutcome::Stopped,
-                    ..
-                } => {
+                InsertAttempt::Polled(super::values::InsertOutcome::Stopped) => {
                     return Err(ControlError::takeover(format!(
                         "the user took over display {id} during insert_text, and nothing more was sent; the text may already be in. Call wait_for_control to wait until they hand it back."
                     )));
                 }
-                InsertAttempt::Polled {
-                    outcome: super::values::InsertOutcome::Applied,
-                    ..
-                } => {
+                InsertAttempt::Polled(super::values::InsertOutcome::Applied) => {
                     if forwarder.agent_stopped() {
                         return Err(ControlError::takeover(format!(
                             "the user took over display {id} during insert_text, and nothing more was sent; the text may already be in. Call wait_for_control to wait until they hand it back."
                         )));
                     }
                 }
-                InsertAttempt::Polled {
-                    outcome: super::values::InsertOutcome::ChangedOther,
-                    ..
-                } => {
+                InsertAttempt::Polled(super::values::InsertOutcome::ChangedOther) => {
                     if forwarder.agent_stopped() {
                         return Err(ControlError::takeover(format!(
                             "the user took over display {id} during insert_text, and nothing more was sent; the text may already be in. Call wait_for_control to wait until they hand it back."
                         )));
                     }
                     return Err(ControlError::failed(
-                        "inserted text into the element and its value changed without containing the exact text; the app may have transformed or formatted it. Inspect the field before retrying so text isn't typed twice",
+                        "inserted text into the element and its value changed or became unreadable without confirming the exact text; inspect the field before retrying so text isn't typed twice",
                     ));
                 }
-                InsertAttempt::Polled {
-                    outcome: super::values::InsertOutcome::TimedOut,
-                    ..
-                } => {
+                InsertAttempt::Polled(super::values::InsertOutcome::TimedOut) => {
                     if forwarder.agent_stopped() {
                         return Err(ControlError::takeover(format!(
                             "the user took over display {id} during insert_text, and nothing more was sent; the text may already be in. Call wait_for_control to wait until they hand it back."
@@ -7261,10 +7260,7 @@ async fn act(
                         "inserted text into the element, but Accessibility timed out verifying the updated value; inspect the field before retrying so text isn't typed twice",
                     ));
                 }
-                InsertAttempt::Polled {
-                    write_unsure: true,
-                    outcome: super::values::InsertOutcome::Unchanged,
-                } => {
+                InsertAttempt::Polled(super::values::InsertOutcome::WriteUncertain) => {
                     if forwarder.agent_stopped() {
                         return Err(ControlError::takeover(format!(
                             "the user took over display {id} during insert_text, and nothing more was sent; the text may already be in. Call wait_for_control to wait until they hand it back."
@@ -7275,10 +7271,7 @@ async fn act(
                     ));
                 }
                 InsertAttempt::Refused
-                | InsertAttempt::Polled {
-                    write_unsure: false,
-                    outcome: super::values::InsertOutcome::Unchanged,
-                } => {
+                | InsertAttempt::Polled(super::values::InsertOutcome::Unchanged) => {
                     return Err(ControlError::failed(
                         "the element takes no inserted text; focus it and type instead",
                     ));
@@ -7524,14 +7517,15 @@ impl super::values::ValueAccess for AxValues<'_> {
             if !ax::settable(item.get(), "AXValue") {
                 return Set::NotSettable;
             }
-            match ax::set_attribute_if(
+            match ax::set_attribute_result_if(
                 item.get(),
                 "AXValue",
                 &objc2_core_foundation::CFString::from_str(&value),
                 || !stopped(),
             ) {
-                Some(true) => Set::Sent,
-                Some(false) => Set::Refused,
+                Some(ax::Action::Done) => Set::Sent,
+                Some(ax::Action::NotTaken) => Set::Refused,
+                Some(ax::Action::Unsure(_)) => Set::Uncertain,
                 None if stopped() => Set::Stopped,
                 None => Set::Refused,
             }

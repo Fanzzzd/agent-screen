@@ -22,9 +22,12 @@ use std::time::{Duration, Instant};
 pub(super) enum Set {
     /// The element doesn't let clients change its value: nothing was sent.
     NotSettable,
-    /// Accessibility reported an error, as when the app answered late; the
-    /// value may have changed anyway.
+    /// Accessibility definitely rejected the write before mutating (e.g.
+    /// unsupported/illegal argument); safe to advise typing on a secure field.
     Refused,
+    /// Accessibility reported an uncertain error or timeout (`Action::Unsure`):
+    /// the write may still have landed, so never blindly advise typing again.
+    Uncertain,
     Sent,
     /// The user took over before the write went out.
     Stopped,
@@ -140,13 +143,18 @@ pub(super) const INSERT_BUDGET: Duration = Duration::from_millis(600);
 pub(super) enum InsertOutcome {
     Applied,
     Stopped,
-    /// Readback confirmed `AXValue` stayed unchanged: safe to suggest typing.
+    /// Write succeeded and readback positively confirmed `AXValue` stayed equal
+    /// to `before`: safe to suggest typing.
     Unchanged,
     /// Readback observed `AXValue` change from `before` (or `before` was
-    /// unreadable while readback returned text) without containing the exact
-    /// inserted text (e.g. capitalization or formatting): caller must inspect
-    /// before retrying so text isn't typed twice.
+    /// unreadable while readback returned text, or a readable value disappeared
+    /// into `NoValue`) without containing the exact inserted text: caller must
+    /// inspect before retrying so text isn't typed twice.
     ChangedOther,
+    /// Write returned an uncertain error/timeout (`Action::Unsure`) and readback
+    /// could not positively verify the text landed (including secure, empty, or
+    /// unreadable fields): caller must inspect before retrying.
+    WriteUncertain,
     /// Write succeeded, but Accessibility timed out or errored before
     /// confirming whether the text landed: caller must inspect before retrying
     /// rather than blindly typing again.
@@ -169,10 +177,12 @@ pub(super) const READ_SLICE: Duration = Duration::from_millis(100);
 /// after every read. Only a confirmed `StringRead::NoValue` (never
 /// `Unavailable` / timeout, and never after a readable value was seen) counts
 /// as an unreadable element succeeding.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn inserted(
     before: Option<&str>,
     value: &str,
     secure: bool,
+    write_confirmed: bool,
     mut read: impl FnMut(Duration) -> crate::mac::ax::StringRead,
     mut pause: impl FnMut(Duration),
     elapsed: impl Fn() -> Duration,
@@ -183,58 +193,92 @@ pub(super) fn inserted(
         return InsertOutcome::Stopped;
     }
     if value.is_empty() || secure {
-        return InsertOutcome::Applied;
+        return if write_confirmed {
+            InsertOutcome::Applied
+        } else {
+            InsertOutcome::WriteUncertain
+        };
     }
     let before_known = before.is_some();
     let mut saw_readable = before_known;
     let mut saw_confirmed_change = false;
+    let mut last_matched_before = false;
     let mut last_unavailable = false;
-    let finish_unmatched =
-        |saw_confirmed_change: bool, saw_readable: bool, last_unavailable: bool| {
-            if saw_confirmed_change {
-                InsertOutcome::ChangedOther
-            } else if last_unavailable {
-                InsertOutcome::TimedOut
-            } else if !before_known && saw_readable {
-                InsertOutcome::ChangedOther
-            } else {
-                InsertOutcome::Unchanged
-            }
-        };
+    let finish_unmatched = |saw_confirmed_change: bool,
+                            saw_readable: bool,
+                            last_matched_before: bool,
+                            last_unavailable: bool| {
+        if saw_confirmed_change {
+            InsertOutcome::ChangedOther
+        } else if !write_confirmed {
+            InsertOutcome::WriteUncertain
+        } else if last_unavailable {
+            InsertOutcome::TimedOut
+        } else if before_known && last_matched_before {
+            InsertOutcome::Unchanged
+        } else if saw_readable {
+            // Either `before` was unreadable while readback returned text, or
+            // a previously readable `before` disappeared into `NoValue`: we
+            // have no positive proof the field stayed unchanged.
+            InsertOutcome::ChangedOther
+        } else {
+            InsertOutcome::Unchanged
+        }
+    };
     loop {
         if stopped() {
             return InsertOutcome::Stopped;
         }
         let remaining = INSERT_BUDGET.saturating_sub(elapsed());
         if remaining < MIN_READ_BUDGET {
-            return finish_unmatched(saw_confirmed_change, saw_readable, last_unavailable);
+            return finish_unmatched(
+                saw_confirmed_change,
+                saw_readable,
+                last_matched_before,
+                last_unavailable,
+            );
         }
         let now = read(remaining);
         if stopped() {
             return InsertOutcome::Stopped;
         }
         match now {
-            StringRead::NoValue if !saw_readable => return InsertOutcome::Applied,
+            StringRead::NoValue if !saw_readable => {
+                if write_confirmed {
+                    return InsertOutcome::Applied;
+                }
+                last_matched_before = false;
+                last_unavailable = false;
+            }
             StringRead::Text(ref text) => {
                 saw_readable = true;
                 last_unavailable = false;
+                let matched_before = before == Some(text.as_str());
+                last_matched_before = matched_before;
                 if before.is_some_and(|b| b != text.as_str()) {
                     saw_confirmed_change = true;
                 }
-                if Some(text.as_str()) != before && text.contains(value.trim()) {
+                if !matched_before && text.contains(value.trim()) {
                     return InsertOutcome::Applied;
                 }
             }
             StringRead::NoValue => {
+                last_matched_before = false;
                 last_unavailable = false;
             }
             StringRead::Unavailable => {
+                last_matched_before = false;
                 last_unavailable = true;
             }
         }
         let remaining = INSERT_BUDGET.saturating_sub(elapsed());
         if remaining < INSERT_POLL + MIN_READ_BUDGET {
-            return finish_unmatched(saw_confirmed_change, saw_readable, last_unavailable);
+            return finish_unmatched(
+                saw_confirmed_change,
+                saw_readable,
+                last_matched_before,
+                last_unavailable,
+            );
         }
         pause(INSERT_POLL);
     }
@@ -530,7 +574,7 @@ async fn attribute(
 ) -> Result<(), ControlError> {
     let set = access.set(value).await;
     check(access, display)?;
-    let sent = match set {
+    let (sent, uncertain) = match set {
         Set::Stopped => {
             return Err(ControlError::takeover(format!(
                 "the user took over display {display} during set_value, and nothing was sent. Call wait_for_control to wait until they hand it back."
@@ -541,14 +585,20 @@ async fn attribute(
                 "the element's value cannot be set, and nothing was sent; focus it and type instead",
             ));
         }
-        Set::Refused => false,
-        Set::Sent => true,
+        Set::Refused => (false, false),
+        Set::Uncertain => (false, true),
+        Set::Sent => (true, false),
     };
-    // A password field reads back masked: trust `Set::Sent`, and fail
-    // immediately on `Set::Refused` so an old mask cannot falsely match.
+    // A password field reads back masked: trust `Set::Sent`, advise typing
+    // only on definite `Set::Refused`, and ask to inspect on `Set::Uncertain`
+    // (where a timed-out write may already have applied).
     if access.is_secure() {
         return if sent {
             Ok(())
+        } else if uncertain {
+            Err(ControlError::failed(
+                "Accessibility reported an error or timeout while setting the password field; the password may already be set. Inspect it before retrying so it isn't typed twice",
+            ))
         } else {
             Err(ControlError::failed(format!(
                 "the password field refused the value {value:?}; focus it and type instead"
@@ -600,6 +650,10 @@ async fn attribute(
         Some(shown) if same(&shown, value) => Ok(()),
         shown if sent => Err(ControlError::failed(format!(
             "set the element's value to {value:?}, but it shows {}; the app may have changed or rejected it. Inspect it before retrying",
+            shown_text(&shown)
+        ))),
+        shown if uncertain => Err(ControlError::failed(format!(
+            "Accessibility reported an error or timeout while setting the element's value to {value:?} and it shows {}; the value may already have changed. Inspect it before retrying so text isn't typed twice",
             shown_text(&shown)
         ))),
         shown => Err(ControlError::failed(format!(
@@ -1408,6 +1462,29 @@ mod tests {
         stop_after_pauses: usize,
         stop_during_read: Option<usize>,
     ) -> (InsertOutcome, usize, Duration, Vec<Duration>) {
+        insert_sim_write(
+            before,
+            value,
+            secure,
+            true,
+            reads,
+            read_cost,
+            stop_after_pauses,
+            stop_during_read,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_sim_write(
+        before: Option<&str>,
+        value: &str,
+        secure: bool,
+        write_confirmed: bool,
+        reads: &[Option<&str>],
+        read_cost: Duration,
+        stop_after_pauses: usize,
+        stop_during_read: Option<usize>,
+    ) -> (InsertOutcome, usize, Duration, Vec<Duration>) {
         use crate::mac::ax::StringRead;
         let clock = std::cell::Cell::new(Duration::ZERO);
         let pauses = std::cell::Cell::new(0usize);
@@ -1418,6 +1495,7 @@ mod tests {
             before,
             value,
             secure,
+            write_confirmed,
             |budget| {
                 budgets.borrow_mut().push(budget);
                 let i = at.get();
@@ -1600,7 +1678,9 @@ mod tests {
             .0,
             InsertOutcome::Applied
         );
-        // Readable before (`Some("a")`), then AX timeout (`None`) -> must NOT succeed!
+        // Readable before (`Some("a")`), then `NoValue` -> value disappeared so
+        // we cannot prove it stayed unchanged; must NOT return Applied or
+        // Unchanged (do not advise retyping).
         assert_eq!(
             insert_sim(
                 Some("a"),
@@ -1612,8 +1692,74 @@ mod tests {
                 None
             )
             .0,
-            InsertOutcome::Unchanged
+            InsertOutcome::ChangedOther
         );
+        // Uncertain write (`write_confirmed = false`): secure, empty, and
+        // unreadable (`None`) MUST NOT return Applied!
+        assert_eq!(
+            insert_sim_write(
+                Some(""),
+                "pw",
+                true,
+                false,
+                &[None],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::WriteUncertain
+        );
+        assert_eq!(
+            insert_sim_write(
+                Some("a"),
+                "",
+                false,
+                false,
+                &[Some("a")],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::WriteUncertain
+        );
+        assert_eq!(
+            insert_sim_write(
+                None,
+                "b",
+                false,
+                false,
+                &[None],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::WriteUncertain
+        );
+        // Uncertain write whose readback positively confirms the inserted text -> Applied!
+        assert_eq!(
+            insert_sim_write(
+                Some("a"),
+                "b",
+                false,
+                false,
+                &[Some("ab")],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::Applied
+        );
+        // Uncertain password `set_value` fails with inspect guidance, never advising typing again.
+        let mut fake = field(&[Some("\u{2022}")]);
+        fake.secure = true;
+        fake.set = Set::Uncertain;
+        let err = run(&mut fake, "secret").unwrap_err();
+        assert!(err.message.contains("Inspect"), "{}", err.message);
+        assert!(!err.message.contains("type instead"), "{}", err.message);
     }
 
     #[test]
