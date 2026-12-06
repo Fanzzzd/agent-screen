@@ -362,6 +362,8 @@ fn plan(x: f64) -> Plan {
             window_id: 7,
         },
         drop_frame: model::Rect::new(0.0, 0.0, 800.0, 600.0),
+        from_pid: 1,
+        to_pid: 1,
         area: model::Rect::new(0.0, 0.0, 800.0, 600.0),
         from: (x, 10.0),
         to: (x + 50.0, 10.0),
@@ -1135,6 +1137,19 @@ fn drag_between(source: i32, drop: i32) -> Plan {
     };
     drag.target.pid = source;
     drag.drop.pid = drop;
+    drag.from_pid = source;
+    drag.to_pid = drop;
+    Plan::Drag(drag)
+}
+
+fn drag_hosted(host_from: i32, from_pid: i32, host_to: i32, to_pid: i32) -> Plan {
+    let Plan::Drag(mut drag) = plan(1.0) else {
+        unreachable!()
+    };
+    drag.target.pid = host_from;
+    drag.drop.pid = host_to;
+    drag.from_pid = from_pid;
+    drag.to_pid = to_pid;
     Plan::Drag(drag)
 }
 
@@ -1406,5 +1421,104 @@ fn a_protected_request_does_not_piggyback_on_an_open_user_grant() {
     assert!(input.asks(protected));
     assert!(input.approve(input.queue.approval()));
     assert_eq!(input.start_loan().map(|(id, _)| id), Some(protected));
+    autonomy::protect(&[]);
+}
+
+#[test]
+fn a_protected_hosted_drag_endpoint_asks_even_when_host_windows_are_unprotected() {
+    use agent_screen_model::autonomy::Mode;
+    autonomy::protect(&[9]);
+    for mode in [Mode::Auto, Mode::Yolo] {
+        autonomy::set_mode(mode);
+        for (name, drag) in [
+            ("protected hosted source", drag_hosted(1, 9, 3, 3)),
+            ("protected hosted destination", drag_hosted(1, 1, 3, 9)),
+        ] {
+            let mut input = InputQueue::default();
+            let id = submit_plan(&mut input, drag);
+            assert!(input.queue.request(id).unwrap().ask_only, "{mode:?} {name}");
+            assert!(input.queue.request(id).unwrap().each, "{mode:?} {name}");
+            assert!(input.asks(id), "{mode:?} {name}");
+            assert!(!input.open_by_mode(mode), "{mode:?} {name}");
+        }
+    }
+    autonomy::set_mode(Mode::Ask);
+    autonomy::protect(&[]);
+}
+
+#[test]
+fn retrying_an_approved_planless_request_with_protected_plan_clears_allowed_at_wall_time() {
+    use agent_screen_model::autonomy::Mode;
+    autonomy::set_mode(Mode::Auto);
+    autonomy::protect(&[2]);
+    let mut input = InputQueue::default();
+    input.register(1, &owner(1));
+    let a = input.owner(1, 1).unwrap();
+    let id = input
+        .submit(a.clone(), "shared-op".into(), "Need mouse".into(), None)
+        .unwrap();
+    assert!(input.approve(input.queue.approval()));
+    assert!(input.status(&a, Some(id), false)["requests"][0]["timing"]["allowedAt"].is_u64());
+    expire(&mut input);
+
+    let retry = input
+        .submit(
+            a.clone(),
+            "shared-op".into(),
+            "Drag into protected app".into(),
+            Some(drag_between(1, 2)),
+        )
+        .unwrap();
+    assert_eq!(retry, id);
+    let status = input.status(&a, Some(id), false);
+    assert!(
+        status["requests"][0]["timing"]["allowedAt"].is_null(),
+        "upgraded retry must clear stale allowedAt: {status}"
+    );
+    autonomy::set_mode(Mode::Ask);
+    autonomy::protect(&[]);
+}
+
+#[test]
+fn approve_hands_never_approves_an_unrelated_protected_app_request() {
+    use agent_screen_model::autonomy::Mode;
+    autonomy::set_mode(Mode::Auto);
+    autonomy::protect(&[2]);
+    let mut input = InputQueue::default();
+    let shared = owner(1);
+    input.register(1, &shared);
+    input.register(2, &shared);
+    let on_1 = input.owner(1, 1).unwrap();
+    let on_2 = input.owner(2, 1).unwrap();
+    let plain = input
+        .submit(
+            on_1,
+            "plain".into(),
+            "Plain drag".into(),
+            Some(drag_between(1, 3)),
+        )
+        .unwrap();
+    let protected = input
+        .submit(
+            on_2,
+            "prot".into(),
+            "Protected drag".into(),
+            Some(drag_between(1, 2)),
+        )
+        .unwrap();
+
+    // Clicking "Let the agent continue" on display 1 admits only display 1's
+    // unprotected request, never display 2's Protected App request (even when
+    // both belong to the same session).
+    assert!(input.approve_hands(1, input.queue.approval()));
+    assert_eq!(input.start_loan().map(|(id, _)| id), Some(plain));
+    input.finish_loan(plain, None, true);
+    assert!(input.start_loan().is_none());
+    assert!(!input.queue.request(protected).unwrap().approved);
+    assert!(!input.approved.contains(&protected));
+
+    expire(&mut input);
+    assert!(input.asks(protected));
+    autonomy::set_mode(Mode::Ask);
     autonomy::protect(&[]);
 }

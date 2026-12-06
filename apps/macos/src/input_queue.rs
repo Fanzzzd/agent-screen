@@ -213,6 +213,10 @@ pub struct Drag {
     /// a drag within one window (ADR 0013, "Drags between windows").
     pub drop: WindowTarget,
     pub drop_frame: Rect,
+    /// Receiving process at `from` and `to` (differs from `target.pid`/`drop.pid`
+    /// when a remote view / `.appex` is hosted inside an unprotected window).
+    pub from_pid: i32,
+    pub to_pid: i32,
     pub area: Rect,
     pub from: (f64, f64),
     pub to: (f64, f64),
@@ -278,7 +282,12 @@ impl Plan {
     /// the process hosting the clicked element (`ax_pid`).
     pub fn involves_pid(&self, mut f: impl FnMut(i32) -> bool) -> bool {
         match self {
-            Plan::Drag(d) => f(d.target.pid) || f(d.drop.pid),
+            Plan::Drag(d) => {
+                f(d.target.pid)
+                    || f(d.drop.pid)
+                    || (d.from_pid > 0 && f(d.from_pid))
+                    || (d.to_pid > 0 && f(d.to_pid))
+            }
             Plan::MenuItem(m) => f(m.target.pid),
             Plan::Click(c) => {
                 f(c.target.pid)
@@ -988,6 +997,14 @@ impl InputQueue {
         changed
     }
 
+    /// "Let the agent continue" on `display`'s "Waiting for your mouse" line:
+    /// opens a user grant only for `display`'s non-protected waiting requests.
+    pub fn approve_hands(&mut self, display: DisplayId, approval: u64) -> bool {
+        let changed = self.queue.allow_hands(display, approval, self.now());
+        self.tick();
+        changed
+    }
+
     pub fn decline(&mut self, approval: u64) {
         self.queue.decline(approval, self.now());
         self.tick();
@@ -1142,7 +1159,9 @@ impl InputQueue {
         for r in requests.requests() {
             let walls = self.walls.entry(r.id).or_default();
             let stamp = |wall: &mut Option<u64>, noted: Option<u64>| {
-                if noted.is_some() && wall.is_none() {
+                if noted.is_none() {
+                    *wall = None;
+                } else if wall.is_none() {
                     *wall = Some(now);
                 }
             };
@@ -1616,6 +1635,8 @@ mod tests {
             frame: area,
             drop: target,
             drop_frame: area,
+            from_pid: target.pid,
+            to_pid: target.pid,
             area,
             from: (x, 100.0),
             to: (x + 50.0, 200.0),

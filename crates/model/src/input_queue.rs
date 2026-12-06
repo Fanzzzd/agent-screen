@@ -564,6 +564,7 @@ impl Queue {
         let id = self.next;
         // An agent waits on one action at a time: an older queued action
         // of the same session would otherwise run later, out of context.
+        let mut replaced_any = false;
         let requests = &mut self.requests;
         self.waiting.retain(|queued| {
             let Some(r) = requests.get_mut(queued) else {
@@ -572,6 +573,7 @@ impl Queue {
             if r.owner == owner && replaces {
                 r.status = Status::Stopped(Stop::Replaced);
                 r.times.ended = Some(now);
+                replaced_any = true;
                 false
             } else {
                 true
@@ -633,6 +635,12 @@ impl Queue {
             },
         );
         self.waiting.push_back(id);
+        // Invalidate any rendered card's approval token whenever the waiting
+        // queue changes, so an in-flight Allow (e.g. awaiting `real_input::save`)
+        // cannot approve a request that was absent from the card the user clicked.
+        if self.approval != u64::MAX {
+            self.approval = self.approval.saturating_add(1);
+        }
         self.refresh_idle(now);
         Ok(id)
     }
@@ -690,6 +698,65 @@ impl Queue {
         for id in &self.waiting {
             if let Some(r) = self.requests.get_mut(id)
                 && !self.takeovers.contains(&r.owner.display)
+            {
+                r.times.allowed = Some(now);
+                r.approved = true;
+            }
+        }
+        self.approval += 1;
+        self.grant = Some(Grant {
+            id: self.approval,
+            since_ms: now,
+            idle_since_ms: None,
+            opened: Opened::User,
+            armed: false,
+            loaned: false,
+            popup: None,
+            participants,
+            done: BTreeSet::new(),
+        });
+        true
+    }
+
+    /// "Let the agent continue" on `display`'s "Waiting for your mouse" line:
+    /// opens a user grant ONLY for non-`each`, non-`ask_only` waiting requests
+    /// (requiring `display` to have one ready), so clicking it on an Auto wait
+    /// can never silently approve an unrelated Protected App request on
+    /// another display.
+    pub fn allow_hands(&mut self, display: DisplayId, approval: u64, now: u64) -> bool {
+        if approval != self.approval
+            || self.approval == u64::MAX
+            || self.grant.is_some()
+            || self.pending_end.is_some()
+            || self.active.is_some()
+        {
+            return false;
+        }
+        let display_ready = self.waiting().any(|r| {
+            r.owner.display == display
+                && !self.takeovers.contains(&r.owner.display)
+                && !r.each
+                && !r.ask_only
+        });
+        if !display_ready {
+            return false;
+        }
+        let participants: BTreeSet<Owner> = self
+            .waiting()
+            .filter(|r| {
+                r.owner.display == display
+                    && !self.takeovers.contains(&r.owner.display)
+                    && !r.each
+                    && !r.ask_only
+            })
+            .map(|r| r.owner.clone())
+            .collect();
+        for id in &self.waiting {
+            if let Some(r) = self.requests.get_mut(id)
+                && r.owner.display == display
+                && !self.takeovers.contains(&r.owner.display)
+                && !r.each
+                && !r.ask_only
             {
                 r.times.allowed = Some(now);
                 r.approved = true;
@@ -1224,7 +1291,7 @@ impl Queue {
     }
 
     fn kind_covered(&self, r: &Request) -> bool {
-        (!r.each || r.approved) && !(r.ask_only && self.mode_grant().is_some())
+        (!r.each || r.approved) && (!r.ask_only || (r.approved && self.mode_grant().is_none()))
     }
 
     /// One more of the agent's calls waits for it.
@@ -3228,5 +3295,54 @@ mod tests {
         assert!(q.allow(q.approval(), 40_000));
         assert!(q.request(bank).unwrap().approved);
         assert_eq!(q.start(40_000), Some(bank));
+    }
+
+    #[test]
+    fn inserting_or_replacing_protected_request_invalidates_stale_approval_token() {
+        let mut q = queue();
+        let a = owner("a", 1);
+        let b = owner("b", 2);
+        let _plain = q.enqueue(a, "drag-a".into(), "Drag A".into(), 0).unwrap();
+        let stale_card = q.approval();
+
+        // A Protected App request arrives while the UI is awaiting `save()`:
+        // `stale_card` MUST be rejected instead of silently approving `bank`.
+        let bank = q
+            .enqueue_each(b.clone(), "drag-b".into(), "Drag into Bank".into(), 1)
+            .unwrap();
+        assert_ne!(q.approval(), stale_card);
+        assert!(!q.allow(stale_card, 2));
+        assert!(!q.request(bank).unwrap().approved);
+
+        // Replacing a waiting Protected App request with a new one also bumps
+        // the approval token so the previous card cannot approve the replacement.
+        let card_for_bank = q.approval();
+        let bank2 = q
+            .enqueue_each(b, "drag-b2".into(), "Different drag into Bank".into(), 3)
+            .unwrap();
+        assert_ne!(q.approval(), card_for_bank);
+        assert!(!q.allow(card_for_bank, 4));
+        assert!(!q.request(bank2).unwrap().approved);
+    }
+
+    #[test]
+    fn allow_hands_approves_plain_wait_without_approving_protected_request() {
+        let mut q = queue();
+        let a = owner("a", 1);
+        let b = owner("b", 2);
+        let plain = q.enqueue(a, "drag-a".into(), "Drag A".into(), 0).unwrap();
+        let bank = q
+            .enqueue_each(b, "drag-b".into(), "Drag into Bank".into(), 1)
+            .unwrap();
+
+        let approval = q.approval();
+        assert!(q.allow_hands(1, approval, 2));
+        assert!(q.request(plain).unwrap().approved);
+        assert!(!q.request(bank).unwrap().approved);
+        assert!(q.grant_covers(q.request(plain).unwrap()));
+        assert!(!q.grant_covers(q.request(bank).unwrap()));
+        assert_eq!(q.start(2), Some(plain));
+        assert!(q.finish(plain, 3));
+        assert_eq!(q.start(3), None);
     }
 }

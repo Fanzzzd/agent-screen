@@ -963,7 +963,7 @@ fn execute_drag(
         drop: plan.drop,
     };
     let windows: Vec<WindowTarget> = on_display.iter().map(|w| w.target).collect();
-    let sight = input::DragSight::default();
+    let sight = input::DragSight;
     real_input::drag(
         plan.target,
         plan.drop,
@@ -996,7 +996,13 @@ fn execute_drag(
                     if !user_allowed
                         && (crate::autonomy::protected_pid(plan.target.pid)
                             || (plan.drop.pid != plan.target.pid
-                                && crate::autonomy::protected_pid(plan.drop.pid)))
+                                && crate::autonomy::protected_pid(plan.drop.pid))
+                            || (plan.from_pid > 0
+                                && plan.from_pid != plan.target.pid
+                                && crate::autonomy::protected_pid(plan.from_pid))
+                            || (plan.to_pid > 0
+                                && plan.to_pid != plan.drop.pid
+                                && crate::autonomy::protected_pid(plan.to_pid)))
                     {
                         Some("a drag target app is protected and requires per-request approval")
                     } else if protected_under(at)

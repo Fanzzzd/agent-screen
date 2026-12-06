@@ -2567,8 +2567,9 @@ impl Shell {
             .update(cx, |core, cx| core.answer_window_wait(id, answer, cx))
     }
 
-    /// "Let the agent continue" on the "Waiting for your mouse" line: the
-    /// user's own Allow, which opens an ordinary grant.
+    /// "Let the agent continue" on the "Waiting for your mouse" line: opens a
+    /// user grant ONLY for non-`each`, non-`ask_only` waiting requests (never
+    /// approving an unrelated Protected App request on another display).
     pub fn allow_hands(&mut self, id: DisplayId, cx: &mut Context<Self>) {
         let previewed = self.core.update(cx, |core, cx| {
             let had = core.input_queue.hands_preview.remove(&id);
@@ -2580,7 +2581,25 @@ impl Shell {
             return;
         }
         let approval = self.core.read(cx).input_queue.queue.approval();
-        self.answer_input(approval, true, cx);
+        cx.spawn(async move |this, cx| {
+            let saved = cx
+                .background_executor()
+                .spawn(async { crate::mac::real_input::save() })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                let granted = shell.core.update(cx, |core, cx| {
+                    let granted = core.input_queue.approve_hands(id, approval);
+                    cx.notify();
+                    granted
+                });
+                if granted {
+                    shell.real_saved.get_or_insert(saved);
+                }
+                shell.drive_queue(cx);
+                shell.sync_card(cx);
+            });
+        })
+        .detach();
     }
 
     /// What `debugGlow` reports of the shell: the state, the preview, how

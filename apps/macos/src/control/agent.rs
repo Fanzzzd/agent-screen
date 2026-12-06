@@ -10996,17 +10996,17 @@ async fn queued_drag(
     // the pop-up is at its point, and the loan presses only then (#348).
     let (aim, p) = aimed;
     aimed_at(id, p, aim, from, cx).await?;
-    let (target, frame) = off(cx, move || crate::mac::input::real_drag_window_at(from))
+    let (target, frame, from_pid) = off(cx, move || crate::mac::input::real_drag_window_at(from))
         .await
         .ok_or_else(|| ControlError::not_found("no window at the drag's start"))?;
     // The window under the end may be another window of the display, as
     // when a file goes from Finder onto a web page (ADR 0013, "Drags
     // between windows").
-    let (drop, drop_frame) = match to {
+    let (drop, drop_frame, to_pid) = match to {
         Some(to) => off(cx, move || crate::mac::input::real_drag_window_at(to))
             .await
             .ok_or_else(|| ControlError::not_found("no window at the drag's end"))?,
-        None => (target, frame),
+        None => (target, frame, from_pid),
     };
     let area = cg::display_bounds(id);
     let point = |p: (f64, f64)| ((p.0 - area.x).round() as i64, (p.1 - area.y).round() as i64);
@@ -11025,6 +11025,8 @@ async fn queued_drag(
         frame,
         drop,
         drop_frame,
+        from_pid,
+        to_pid,
         area,
         from,
         to,

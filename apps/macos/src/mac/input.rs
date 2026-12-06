@@ -2977,9 +2977,7 @@ const WHEEL_GAP: Duration = Duration::from_millis(12);
 /// window, which refuses at the press and the release. The drag's own
 /// image, which moves with the pointer, isn't a change.
 #[derive(Default)]
-pub struct DragSight {
-    panels: std::cell::RefCell<Option<(Vec<PanelKey>, Vec<cg::WindowInfo>)>>,
-}
+pub struct DragSight;
 
 type PanelKey = (WindowTarget, i64, Rect);
 
@@ -2995,10 +2993,11 @@ pub struct DragScene {
 impl DragSight {
     /// The windows now, read once for every point a check looks at. `source`
     /// and `drop` are the windows the drag starts and ends in on `area`.
+    /// Always reads `cg::remote_panels()` live so a hosted view swapped behind
+    /// an unmoved host window can never bypass live Protected App checks.
     pub fn look(&self, source: WindowTarget, drop: WindowTarget, area: Rect) -> DragScene {
         let menu = CGWindowLevelForKey(CGWindowLevelKey::MainMenuWindowLevelKey) as i64;
         let status = CGWindowLevelForKey(CGWindowLevelKey::StatusWindowLevelKey) as i64;
-        let dragging = CGWindowLevelForKey(CGWindowLevelKey::DraggingWindowLevelKey) as i64;
         // Only windows a press can reach are read in full: the menu bar
         // strips and status items, most of the list, are sorted out first.
         let on_screen = cg::on_screen_where(|_, layer, _| {
@@ -3009,19 +3008,9 @@ impl DragSight {
             .map(|w| (w.target.window_id, w.bounds))
             .collect();
         let mut hits = reachable(on_screen, menu, status);
-        let key: Vec<PanelKey> = hits
-            .iter()
-            .filter(|h| !(h.layer == dragging && h.target.pid == source.pid))
-            .map(|h| (h.target, h.layer, h.bounds))
-            .collect();
-        let mut cache = self.panels.borrow_mut();
-        if cache.as_ref().is_none_or(|(seen, _)| *seen != key) {
-            *cache = Some((key, cg::remote_panels()));
-        }
-        if let Some((_, panels)) = cache.as_ref() {
-            let popup_menu = CGWindowLevelForKey(CGWindowLevelKey::PopUpMenuWindowLevelKey) as i64;
-            mark_panels(&mut hits, panels, popup_menu);
-        }
+        let panels = cg::remote_panels();
+        let popup_menu = CGWindowLevelForKey(CGWindowLevelKey::PopUpMenuWindowLevelKey) as i64;
+        mark_panels(&mut hits, &panels, popup_menu);
         DragScene {
             hits,
             frames,
@@ -3060,15 +3049,19 @@ impl DragScene {
     }
 
     /// Raw `(target_pid, host_pid)` of the topmost non-drag-image window under
-    /// `at`, before collapsing hosted views to their host or pop-up menus to
-    /// `drop`, so execution can reject paths or endpoints over Protected Apps.
+    /// `at` (resolved at the exact point via `Hit::at` so popover arrows and
+    /// borders map to their host while remote-view content maps to its hosted
+    /// process), so execution can reject paths or endpoints over Protected Apps.
     pub fn raw_hit_pids(&self, at: (f64, f64)) -> Option<(i32, i32)> {
         let dragging = CGWindowLevelForKey(CGWindowLevelKey::DraggingWindowLevelKey) as i64;
         self.hits
             .iter()
             .filter(|h| !(h.layer == dragging && h.target.pid == self.source.pid))
             .find(|h| h.bounds.contains(at))
-            .map(|h| (h.target.pid, h.host.pid))
+            .map(|h| {
+                let resolved = h.at(at);
+                (resolved.target.pid, resolved.host.pid)
+            })
     }
 }
 
@@ -3375,6 +3368,17 @@ fn mark_panels_using(
     }
 }
 
+/// Windows input can reach, front to back, reading `cg::remote_panels()` live
+/// (bypassing `PANEL_CACHE`) for real-input planning and execution protection
+/// checks so a replaced hosted view process can never slip past a cached PID.
+fn hits_fresh() -> Vec<Hit> {
+    let mut list = hits_on_screen();
+    let panels = cg::remote_panels();
+    let popup_menu = CGWindowLevelForKey(CGWindowLevelKey::PopUpMenuWindowLevelKey) as i64;
+    mark_panels(&mut list, &panels, popup_menu);
+    list
+}
+
 /// The app window at a global point, as a press there would hit it, and
 /// its frame. None for a menu, a pop-up, or a panel another process draws.
 /// The window at `at` by the window that hosts it, and the frame of what is
@@ -3391,13 +3395,13 @@ pub fn window_at(at: (f64, f64)) -> Option<(WindowTarget, Rect)> {
 }
 
 /// The window under a `real_input` drag's start or end: includes sheets and
-/// panels (levels 0..=8) by their host window (#205).
-pub fn real_drag_window_at(at: (f64, f64)) -> Option<(WindowTarget, Rect)> {
-    hits()
-        .into_iter()
-        .find(|h| h.bounds.contains(at))
+/// panels (levels 0..=8) by their host window (#205), plus the live receiving
+/// process (`hit.target.pid`, resolved at `at` via `Hit::at`) so protected
+/// hosted views inside an unprotected host ask for approval at submission time.
+pub fn real_drag_window_at(at: (f64, f64)) -> Option<(WindowTarget, Rect, i32)> {
+    topmost_hit_in(&hits_fresh(), at)
         .filter(|h| (0..=8).contains(&h.layer))
-        .map(|h| (h.host, h.bounds))
+        .map(|h| (h.host, h.bounds, h.target.pid))
 }
 
 /// What a `real_input` click hits on a display: either a display window
@@ -3414,7 +3418,7 @@ pub struct RealClickHit {
 pub fn real_click_at(at: (f64, f64), display_windows: &[WindowTarget]) -> Option<RealClickHit> {
     let popup_menu = CGWindowLevelForKey(CGWindowLevelKey::PopUpMenuWindowLevelKey) as i64;
     resolve_real_click(
-        &hits(),
+        &hits_fresh(),
         display_windows,
         popup_menu,
         cg::is_remote_view_service,
@@ -3423,16 +3427,17 @@ pub fn real_click_at(at: (f64, f64), display_windows: &[WindowTarget]) -> Option
 }
 
 /// Whether `at` is still directly over `expected` (`menu` when clicking an
-/// open pop-up menu, else `window`), returning the live hit's raw receiving
-/// PID (`hit.target.pid`) so hosted view replacements and live Protected App
-/// checks cannot bypass containment.
+/// open pop-up menu, else `window`), returning the live point-resolved
+/// receiving PID (`topmost_hit_in(&hits_fresh(), at).target.pid`) so hosted
+/// view replacements cannot bypass containment while popover arrows/borders
+/// stay aligned with `resolve_real_click`.
 pub fn real_click_hit_pid(
     at: (f64, f64),
     window: WindowTarget,
     menu: Option<WindowTarget>,
 ) -> Option<i32> {
     let popup_menu = CGWindowLevelForKey(CGWindowLevelKey::PopUpMenuWindowLevelKey) as i64;
-    let hit = hits().into_iter().find(|h| h.bounds.contains(at))?;
+    let hit = topmost_hit_in(&hits_fresh(), at)?;
     let matches = match menu {
         Some(menu) => hit.layer == popup_menu && hit.host == menu,
         None => (0..=8).contains(&hit.layer) && hit.host == window,

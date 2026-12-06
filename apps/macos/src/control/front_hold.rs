@@ -106,18 +106,22 @@ pub async fn hold(
     }
     // Where the front goes after: the app's focused window, unless it is
     // the agent's or accessibility can't name it (`front_hold::back`).
-    // For mode-initiated holds, re-verify `app` is still unprotected.
-    let (back, protected) = off(cx, move || {
-        if by_mode && crate::autonomy::protected_pid(app) {
-            return (None, true);
+    // For mode-initiated holds, re-verify `app` and the live front process
+    // before touching AX or taking front, so a newly foregrounded Protected
+    // App can never be displaced.
+    let (back, blocked_front) = off(cx, move || {
+        if by_mode && let Some(front) = mode_front_blocked(start, app, own) {
+            return (None, Some(front));
         }
         let focused = crate::mac::ax::focused_window_id(app);
         let agents = focused.is_some_and(crate::mac::input::on_agent_display);
-        (front_hold::back(focused, agents, initiator), false)
+        (front_hold::back(focused, agents, initiator), None)
     })
     .await;
-    if protected {
-        log::info!("front hold: pid {app} became protected; mode hold aborted");
+    if let Some(front) = blocked_front {
+        log::info!(
+            "front hold: pid {app} became protected or front changed to {front}; mode hold aborted"
+        );
         return None;
     }
     let Some(back) = back else {
@@ -163,8 +167,10 @@ pub async fn hold(
         drop(keys);
         return None;
     }
-    if by_mode && crate::autonomy::protected_pid(app) {
-        log::info!("front hold: pid {app} became protected before taking front; mode hold aborted");
+    if by_mode && let Some(front) = mode_front_blocked(start, app, own) {
+        log::info!(
+            "front hold: pid {app} became protected or front changed to {front} before taking front; mode hold aborted"
+        );
         core.update(cx, |c, _| c.input_queue.end_hold());
         drop(keys);
         return None;
@@ -249,6 +255,31 @@ pub async fn hold(
         }
     }
     Some(end)
+}
+
+/// Returns `Some(blocking_pid)` when a mode-initiated front hold must abort:
+/// `app` became protected, the live WindowServer front process is no longer
+/// what `start` expected (`app` for `Take`, `own` for `InFront`), or the
+/// current front app (live or last activation) is a Protected App.
+fn mode_front_blocked(start: Start, app: i32, own: i32) -> Option<i32> {
+    if crate::autonomy::protected_pid(app) {
+        return Some(app);
+    }
+    let current = crate::mac::input::server_front();
+    let expected_changed = match start {
+        Start::Take => current != app,
+        Start::InFront => current != own,
+        Start::NotNeeded => true,
+    };
+    if expected_changed || (current > 0 && crate::autonomy::protected_pid(current)) {
+        return Some(current);
+    }
+    if let Some(front) = crate::mac::input::front()
+        && crate::autonomy::protected_pid(front)
+    {
+        return Some(front);
+    }
+    None
 }
 
 /// Clears the hold's record when the hold ends. After a panic the record

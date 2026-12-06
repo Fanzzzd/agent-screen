@@ -1542,6 +1542,8 @@ async fn debug_show(
                         window_id: 0,
                     },
                     drop_frame: area,
+                    from_pid: 0,
+                    to_pid: 0,
                     area,
                     from: at(from),
                     to: at(to),

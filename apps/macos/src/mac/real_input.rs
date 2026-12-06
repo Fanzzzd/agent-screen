@@ -1060,6 +1060,27 @@ pub fn drag(
     if stopped.is_none() && (!allowed(at) || super::app::frontmost_pid() != Some(target.pid)) {
         stopped = Some("the approval ended before release");
     }
+    // If containment/protection aborted the drag (not user touch), cancel the
+    // active drag session with Escape and pull the pointer back to `from` when
+    // safe before releasing the button so `Release` never completes a drop
+    // onto a newly covered or protected destination.
+    if stopped.is_some() && !touched() {
+        for down in [true, false] {
+            if let Some(esc) = CGEvent::new_keyboard_event(poster.source.as_deref(), 53, down) {
+                CGEvent::set_integer_value_field(
+                    Some(&esc),
+                    CGEventField::EventSourceUserData,
+                    TAG,
+                );
+                super::ime::note_posted();
+                CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&esc));
+            }
+        }
+        if release.at != from && allowed(from) {
+            let _ = poster.post(CGEventType::LeftMouseDragged, from);
+            release.at = from;
+        }
+    }
     std::mem::drop(release);
     let released = began.elapsed();
     let over_ms = over.map_or(0, |t| t.elapsed().as_millis());
