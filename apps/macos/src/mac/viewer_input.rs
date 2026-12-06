@@ -48,6 +48,10 @@ struct State<F = Forwarder> {
     blocked: bool,
     /// The button the user pressed on the image, until it comes up.
     pressed: Option<Button>,
+    /// Private-tap epoch in which `pressed` started, so a deferred tap-disable
+    /// recovery from before an epoch bump never releases a fresh press started
+    /// in the new epoch.
+    pressed_epoch: Option<u64>,
     /// Last valid global point mapped during the current press or drag, so a
     /// release after the display goes offline still releases the gesture.
     last_remote: Option<(f64, f64)>,
@@ -81,6 +85,7 @@ impl<F> Default for State<F> {
             content: None,
             blocked: false,
             pressed: None,
+            pressed_epoch: None,
             last_remote: None,
             click: None,
             front_after_release: None,
@@ -130,6 +135,7 @@ fn report_input(s: &mut State) {
 /// The press the user holds on the picture changes: the watch hears it.
 fn set_pressed(s: &mut State, pressed: Option<Button>) {
     s.pressed = pressed;
+    s.pressed_epoch = pressed.map(|_| PRIVATE_GATE.lock().unwrap_or_else(|e| e.into_inner()).epoch);
     report_input(s);
 }
 
@@ -555,6 +561,7 @@ fn plan_release_mouse_matching<F: Clone>(
         }
         return;
     };
+    s.pressed_epoch = None;
     let at = s.last_remote.take();
     let click = s.click.take();
     let after = s.front_after_release.take();
@@ -724,6 +731,7 @@ fn apply_show_plan<F: Clone>(
     };
     s.display = display;
     s.pressed = None;
+    s.pressed_epoch = None;
     s.last_remote = None;
     s.reported = None;
     s.click = None;
@@ -2444,7 +2452,8 @@ unsafe extern "C-unwind" fn private_press_seen(
             .unwrap_or_else(|e| e.into_inner())
             .on_tap_disabled();
         if let Some(epoch) = lost_epoch {
-            dispatch2::DispatchQueue::main().exec_async(move || release_lost_press(epoch));
+            dispatch2::DispatchQueue::main()
+                .exec_async(move || release_lost_press_after_disable(epoch));
         }
         if let Some(tap) = PRIVATE_TAP.get() {
             CGEvent::tap_enable(&tap.0, true);
@@ -2538,38 +2547,70 @@ fn is_release(kind: NSEventType) -> bool {
 /// retry never releases a newer press or clears a newer menu press. When
 /// `only_button` is `Some(b)`, only releases if `b` is the held button.
 fn release_lost_press(epoch: u64) {
-    release_lost_press_matching(epoch, None);
+    release_lost_press_inner(epoch, None, true, false);
+}
+
+/// Recovery queued right after `on_tap_disabled()` already bumped `epoch` and
+/// cleared `held`: releases any pre-disable press without bumping `epoch` a
+/// second time (so a fresh press accepted in `epoch` after tap re-enable is
+/// preserved) and skips presses started in `epoch`.
+fn release_lost_press_after_disable(epoch: u64) {
+    release_lost_press_inner(epoch, None, false, true);
 }
 
 fn release_lost_press_matching(epoch: u64, only_button: Option<Button>) {
+    release_lost_press_inner(epoch, only_button, true, false);
+}
+
+fn release_lost_press_inner(
+    epoch: u64,
+    only_button: Option<Button>,
+    bump_on_release: bool,
+    skip_current_epoch_press: bool,
+) {
     let outcome = STATE.with(|s| match s.try_borrow_mut() {
         Ok(mut s) => {
             let current = PRIVATE_GATE.lock().unwrap_or_else(|e| e.into_inner()).epoch;
             if current != epoch {
                 return Ok(None);
             }
+            if skip_current_epoch_press && s.pressed_epoch == Some(epoch) {
+                return Ok(None);
+            }
+            let unrelated_press = only_button.is_some_and(|b| s.pressed.is_some_and(|p| p != b));
             let mut plan = ReleasePlan::default();
             plan_release_mouse_matching(&mut s, true, only_button, &mut plan);
-            if plan.had_mouse {
+            if plan.had_mouse && bump_on_release {
                 bump_private_tap();
             }
-            Ok(Some(plan))
+            Ok(Some((plan, unrelated_press)))
         }
         Err(_) => Err(()),
     });
     let Ok(matched) = outcome else {
-        native::main_async(move || release_lost_press_matching(epoch, only_button));
+        native::main_async(move || {
+            release_lost_press_inner(
+                epoch,
+                only_button,
+                bump_on_release,
+                skip_current_epoch_press,
+            )
+        });
         return;
     };
-    let Some(plan) = matched else {
-        // Stale retry from a superseded epoch: leave current menu/press state alone.
+    let Some((plan, unrelated_press)) = matched else {
+        // Stale retry from a superseded epoch (or a fresh press already started
+        // in the post-disable epoch): leave current menu/press state alone.
         return;
     };
     let had_mouse = plan.had_mouse;
     execute_release_plan(plan, "private tap missed release");
     if had_mouse {
         log::info!("viewer: released the press the private tap missed");
-    } else if only_button.is_none() {
+    } else if !unrelated_press {
+        // Clears Give-menu dismissal press tracking when its outside release
+        // arrives (when `s.pressed` is `None`), without touching menu tracking
+        // on an unrelated button up during a live drag.
         clear_menu_press();
     }
 }
