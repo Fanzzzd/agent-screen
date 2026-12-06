@@ -501,7 +501,12 @@ fn start_sound(id: DisplayId, file: &Path) -> Result<Sound, String> {
     stream
         .add_recording_output(&output)
         .map_err(|e| e.to_string())?;
-    stream.start_capture().map_err(|e| e.to_string())?;
+    if let Err(error) = stream.start_capture() {
+        let _ = stream.remove_recording_output(&output);
+        let _ = stream.stop_capture();
+        let _ = std::fs::remove_file(file);
+        return Err(error.to_string());
+    }
     let heard = Arc::new(Mutex::new(
         names.into_iter().collect::<std::collections::BTreeSet<_>>(),
     ));
@@ -710,7 +715,7 @@ pub fn start_reserved(
         .mode(0o600)
         .open(&timeline)
         .map_err(|e| format!("can't write {}: {e}", timeline.display()))?;
-    let mut partial = PartialFiles(vec![timeline.clone(), video.clone()]);
+    let mut partial = PartialFiles(vec![timeline.clone(), video.clone(), sound_file.clone()]);
     let mut writer = BufWriter::new(file);
     writeln!(
         writer,
@@ -727,7 +732,12 @@ pub fn start_reserved(
     )
     .map_err(|e| e.to_string())?;
     writer.flush().map_err(|e| e.to_string())?;
-    stream.start_capture().map_err(|e| e.to_string())?;
+    if let Err(error) = stream.start_capture() {
+        let _ = stream.remove_recording_output(&output);
+        let _ = stream.stop_capture();
+        drop(writer);
+        return Err(error.to_string());
+    }
     if ticket.0.is_cancelled() {
         // Stop video immediately without starting the blocking sound stream.
         let _ = stream.remove_recording_output(&output);
@@ -762,7 +772,7 @@ pub fn start_reserved(
         actions: 0,
     };
     if let Err(recording) = ticket.0.promote(recording) {
-        discard(recording);
+        discard(recording, &sound_file);
         partial.keep();
         return Err(CANCELLED.into());
     }
@@ -785,8 +795,10 @@ pub fn start_reserved(
 
 /// Tear down a recording that was cancelled before it became active: stop
 /// video and sound streams in parallel, then delete partial files nobody was
-/// told about. Runs while the `Ticket` still holds `in_flight > 0`.
-fn discard(recording: Recording) {
+/// told about (including `.sound.mov` even if `start_sound` returned `Err`
+/// after a native start timeout). Runs while the `Ticket` still holds
+/// `in_flight > 0`.
+fn discard(recording: Recording, sound_file: &Path) {
     let Recording {
         sound,
         stream,
@@ -817,6 +829,7 @@ fn discard(recording: Recording) {
         }
     });
     drop(writer);
+    let _ = std::fs::remove_file(sound_file);
     let _ = std::fs::remove_file(&video);
     let _ = std::fs::remove_file(&timeline);
 }
@@ -892,18 +905,18 @@ pub fn pointer(
 
 /// Finish every recording before the app quits: refuse new ones, cancel
 /// those still starting, write out the active ones, and wait for any starts
-/// or finalizations already in flight on other threads (including audio mux
-/// export, which can take up to 60 s). Blocking, and safe to call again.
+/// or finalizations already in flight on other threads (covering up to two
+/// 30 s ScreenCaptureKit teardowns plus 60 s audio mux export). Blocking, and
+/// safe to call again.
 pub fn stop_all() {
     for active in RECORDINGS.begin_shutdown() {
         finish(active);
     }
-    // `mux::merge` allows up to 60 s for AVAssetExportSession plus up to 10 s
-    // for video/sound stream finish, and a cancelled start can wait on
-    // ScreenCaptureKit's 30 s completion timeout. Wait up to 75 s (returning
-    // immediately once `in_flight == 0`) so Quit/SIGTERM never truncates an
-    // active export or leaves partial files behind.
-    if !RECORDINGS.wait_idle(Duration::from_secs(75)) {
+    // Every in-flight ScreenCaptureKit call (30 s timeout each) and
+    // AVAssetExportSession audio merge (60 s timeout) is finite; wait up to
+    // 180 s (returning immediately once `in_flight == 0`) so Quit/SIGTERM
+    // never truncates an active finalizer. A second SIGTERM exits at once.
+    if !RECORDINGS.wait_idle(Duration::from_secs(180)) {
         log::warn!("a recording was still finishing when the app quit");
         for path in RECORDINGS.take_cancelled_partials() {
             let _ = std::fs::remove_file(path);
