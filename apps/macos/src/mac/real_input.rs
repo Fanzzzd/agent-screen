@@ -313,6 +313,13 @@ pub fn observer_tapped_idle(raw_hid_secs: f64) -> Option<f64> {
     OBSERVER.tapped_idle_at(raw_hid_secs, now_us())
 }
 
+/// Lock-free variant of `observer_tapped_idle` (no `CGEventTapIsEnabled` IPC)
+/// used by `ime::note_posted` right before `CGEvent::post` so key posting
+/// never inserts a live tap IPC after `send_keys`'s final touch check.
+pub fn cached_observer_tapped_idle(raw_hid_secs: f64) -> Option<f64> {
+    OBSERVER.tapped_idle_at(raw_hid_secs, now_us())
+}
+
 #[cfg(test)]
 fn observed_idle(watching: bool, last_us: u64, now_us: u64) -> Option<f64> {
     (watching && last_us > 0).then(|| now_us.saturating_sub(last_us) as f64 / 1e6)

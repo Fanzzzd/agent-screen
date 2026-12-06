@@ -143,13 +143,15 @@ fn untapped_hid_idle() -> f64 {
 
 /// Note an event Agent Screen is about to post. Posted events reset the HID
 /// idle timer as the user's do (ADR 0007), so `user_idle` tells them apart
-/// when the input observer isn't watching yet.
+/// when the input observer isn't watching yet. Uses lock-free
+/// `cached_observer_tapped_idle` so posting a key never inserts a live tap IPC
+/// after `send_keys`'s final user-touch check.
 pub fn note_posted() {
     let mut history = POSTED.lock().unwrap_or_else(|e| e.into_inner());
     let raw = raw_hid_idle();
     let now = Instant::now();
     let untapped = untapped_hid_idle();
-    let idle = match super::real_input::observer_tapped_idle(raw) {
+    let idle = match super::real_input::cached_observer_tapped_idle(raw) {
         Some(tapped) => tapped.min(untapped),
         None => {
             let (posts, n) = history.snapshot(now);
@@ -867,9 +869,13 @@ pub fn type_keys(
     };
     if let Some(why) = setup_stop() {
         let confirmed = handback_confirmed_now(saved, target);
-        if let Some(id) = hold_id {
-            super::armed_hold::finish_id(id, None, confirmed);
-        }
+        let confirmed = if let Some(id) = hold_id {
+            super::armed_hold::finish_id_checked(id, None, confirmed, || {
+                handback_confirmed_now(saved, target)
+            })
+        } else {
+            confirmed
+        };
         return Ok(BorrowOutcome {
             typed: Typed::stopped(why, 0),
             restored: confirmed,

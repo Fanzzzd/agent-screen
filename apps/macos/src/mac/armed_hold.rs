@@ -322,10 +322,11 @@ pub fn finish_id(id: u64, pointer: Option<(f64, f64)>, confirmed: bool) {
 }
 
 /// As `finish_id`, re-running `allow_key_down` right before every replayed
-/// `KeyDown` (including events queued while draining) so focus loss caused by
-/// a replayed click or concurrent switch immediately drops remaining key downs
-/// rather than sending them into the wrong window. Returns whether every key
-/// down stayed confirmed.
+/// `KeyDown` (including events queued while draining), dropping any `KeyDown`
+/// after a replayed `MouseDown` (whose async click routing could change focus
+/// before the key lands), and bounding checked replay to `MAX_HOLD_MS` from
+/// the first held event so per-key AX reads cannot extend the drain past the
+/// 3 s hold limit. Returns whether every key down stayed confirmed.
 pub fn finish_id_checked(
     id: u64,
     pointer: Option<(f64, f64)>,
@@ -346,7 +347,18 @@ fn finish_matching(
     only_id: Option<u64>,
     pointer: Option<(f64, f64)>,
     confirmed: bool,
+    allow_key_down: impl FnMut() -> bool,
+    post: impl FnMut(&CGEvent),
+) -> bool {
+    finish_matching_with_clock(only_id, pointer, confirmed, allow_key_down, millis, post)
+}
+
+fn finish_matching_with_clock(
+    only_id: Option<u64>,
+    pointer: Option<(f64, f64)>,
+    confirmed: bool,
     mut allow_key_down: impl FnMut() -> bool,
+    mut elapsed_ms: impl FnMut(Instant) -> u64,
     mut post: impl FnMut(&CGEvent),
 ) -> bool {
     let taken = {
@@ -385,11 +397,19 @@ fn finish_matching(
     let mut key_downs = held.iter().filter(|(k, _)| *k == Kind::KeyDown).count();
     let mut events = held.len();
     let mut still_confirmed = confirmed;
-    let now = millis(started);
+    let mut saw_mouse_down = false;
+    let now = elapsed_ms(started);
+    let deadline_ms = armed
+        .first()
+        .unwrap_or(now)
+        .saturating_add(agent_screen_model::key_hold::MAX_HOLD_MS);
+    let mut expired = || elapsed_ms(started) >= deadline_ms;
     let mut discarded = send_with(
         &held,
         pointer,
         &mut still_confirmed,
+        &mut saw_mouse_down,
+        &mut expired,
         &mut allow_key_down,
         &mut post,
     );
@@ -420,6 +440,8 @@ fn finish_matching(
             &more,
             pointer,
             &mut still_confirmed,
+            &mut saw_mouse_down,
+            &mut expired,
             &mut allow_key_down,
             &mut post,
         );
@@ -445,21 +467,30 @@ fn finish_matching(
 }
 
 /// Send on `held` in order, tagged so the tap lets it pass; re-verifies
-/// `allow_key_down` before every `KeyDown`, latching `still_confirmed = false`
-/// and dropping all subsequent key downs the moment confirmation is lost.
+/// `allow_key_down` before every `KeyDown`, drops any `KeyDown` after a
+/// replayed `MouseDown` (since `CGEvent::post` routes clicks asynchronously
+/// and could focus another window before the key arrives), and drops remaining
+/// key downs without running AX checks once `expired()` hits `MAX_HOLD_MS`.
 fn send_with(
     held: &[(Kind, Held)],
     pointer: Option<(f64, f64)>,
     still_confirmed: &mut bool,
+    saw_mouse_down: &mut bool,
+    expired: &mut impl FnMut() -> bool,
     allow_key_down: &mut impl FnMut() -> bool,
     post: &mut impl FnMut(&CGEvent),
 ) -> usize {
     let mut discarded = 0;
     for (kind, Held(event)) in held {
-        if !sent_on_discard(*kind) && (!*still_confirmed || !allow_key_down()) {
+        if !sent_on_discard(*kind)
+            && (!*still_confirmed || *saw_mouse_down || expired() || !allow_key_down())
+        {
             *still_confirmed = false;
             discarded += 1;
             continue;
+        }
+        if *kind == Kind::MouseDown {
+            *saw_mouse_down = true;
         }
         if matches!(kind, Kind::MouseDown | Kind::MouseUp | Kind::MouseDragged)
             && let Some((x, y)) = pointer
@@ -1156,7 +1187,7 @@ mod tests {
     }
 
     #[test]
-    fn replayed_click_losing_focus_drops_subsequent_and_draining_key_downs() {
+    fn replayed_click_drops_subsequent_and_draining_key_downs_even_while_focus_still_reads_ok() {
         let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_test_state();
         let id = arm(
@@ -1172,26 +1203,23 @@ mod tests {
             ],
         );
 
-        // Replaying the initial MouseDown simulates focus moving away from the
-        // saved window; the subsequent KeyDown and another KeyDown queued while
-        // draining MUST be dropped, while KeyUp still drains cleanly.
-        let focus_ok = std::cell::Cell::new(true);
+        // Even though `allow_key_down` STILL returns `true` synchronously
+        // (because `CGEvent::post` routes clicks asynchronously!), any KeyDown
+        // after a replayed MouseDown — in the initial batch or queued while
+        // draining — MUST be dropped, while KeyUp still drains cleanly.
         let queued_late = std::cell::Cell::new(false);
         let mut posted = Vec::new();
         let stayed_confirmed = finish_matching(
             Some(id),
             None,
             true,
-            || focus_ok.get(),
+            || true,
             |ev| {
                 let kind = CGEvent::r#type(Some(ev));
                 posted.push(kind);
-                if kind == CGEventType::LeftMouseDown {
-                    focus_ok.set(false);
-                    if !queued_late.replace(true) {
-                        let late = synthetic_event(CGEventType::KeyDown);
-                        assert!(handle_seen_with(CGEventType::KeyDown, &late, |_| {}));
-                    }
+                if kind == CGEventType::LeftMouseDown && !queued_late.replace(true) {
+                    let late = synthetic_event(CGEventType::KeyDown);
+                    assert!(handle_seen_with(CGEventType::KeyDown, &late, |_| {}));
                 }
             },
         );
@@ -1200,6 +1228,51 @@ mod tests {
         let stats = last().expect("stats recorded");
         assert!(!stats.sent);
         assert_eq!(stats.discarded, 2);
+        reset_test_state();
+    }
+
+    #[test]
+    fn drain_stops_ax_checks_and_drops_key_downs_once_max_hold_ms_elapses() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_test_state();
+        let mut armed = Armed::new();
+        assert_eq!(
+            armed.see(ArmedEvent::Input(Kind::KeyDown), Mode::Auto, 100),
+            ArmedVerdict::Hold
+        );
+        let id = arm(
+            Mode::Auto,
+            armed,
+            vec![
+                (Kind::KeyDown, Held(synthetic_event(CGEventType::KeyDown))),
+                (Kind::KeyDown, Held(synthetic_event(CGEventType::KeyDown))),
+                (Kind::KeyUp, Held(synthetic_event(CGEventType::KeyUp))),
+            ],
+        );
+
+        // Simulate `allow_key_down` advancing clock past `first + MAX_HOLD_MS`
+        // (100 + 3000 = 3100 ms) during key 1's AX check: key 2 MUST be dropped
+        // immediately without invoking `allow_key_down` again.
+        let now_ms = std::cell::Cell::new(2950u64);
+        let ax_calls = std::cell::Cell::new(0usize);
+        let mut posted = Vec::new();
+        let stayed_confirmed = finish_matching_with_clock(
+            Some(id),
+            None,
+            true,
+            || {
+                ax_calls.set(ax_calls.get() + 1);
+                now_ms.set(3200);
+                true
+            },
+            |_| now_ms.get(),
+            |ev| posted.push(CGEvent::r#type(Some(ev))),
+        );
+        assert!(!stayed_confirmed);
+        assert_eq!(ax_calls.get(), 1);
+        assert_eq!(posted, vec![CGEventType::KeyDown, CGEventType::KeyUp]);
+        let stats = last().expect("stats recorded");
+        assert_eq!(stats.discarded, 1);
         reset_test_state();
     }
 }
