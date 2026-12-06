@@ -150,6 +150,25 @@ pub fn string_attribute(element: &AXUIElement, name: &str) -> Option<String> {
     )
 }
 
+fn try_string_attribute(element: &AXUIElement, name: &str) -> Result<Option<String>, AXError> {
+    let name = CFString::from_str(name);
+    let mut value: *const CFType = std::ptr::null();
+    let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
+    if matches!(error, AXError::NoValue | AXError::AttributeUnsupported)
+        || (error == AXError::Success && value.is_null())
+    {
+        return Ok(None);
+    }
+    if error != AXError::Success {
+        return Err(error);
+    }
+    let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value as *mut CFType)) };
+    value
+        .downcast_ref::<CFString>()
+        .map(|s| Some(s.to_string()))
+        .ok_or(AXError::Failure)
+}
+
 /// Whether the app lets clients change the attribute.
 pub fn settable(element: &AXUIElement, name: &str) -> bool {
     let name = CFString::from_str(name);
@@ -495,7 +514,7 @@ fn resolve_focused_window_or_sheet(
 fn strict_owner_walk<T>(
     start: T,
     mut read_window_id: impl FnMut(&T) -> Option<u32>,
-    mut read_role: impl FnMut(&T) -> Option<String>,
+    mut read_role: impl FnMut(&T) -> Result<Option<String>, AXError>,
     mut read_parent: impl FnMut(&T) -> Result<Option<T>, AXError>,
 ) -> Option<u32> {
     let mut current = start;
@@ -503,8 +522,12 @@ fn strict_owner_walk<T>(
         if let Some(id) = read_window_id(&current) {
             return Some(id);
         }
-        if read_role(&current).as_deref() == Some("AXSheet") {
-            return None;
+        // Only climb past elements whose role is affirmatively read and not
+        // `AXSheet`. If `AXRole` fails or is absent, we cannot tell whether
+        // this node is a sheet, so stop instead of climbing to the host window.
+        match read_role(&current) {
+            Ok(Some(role)) if role != "AXSheet" => {}
+            _ => return None,
         }
         match read_parent(&current) {
             Ok(Some(parent)) => current = parent,
@@ -529,7 +552,7 @@ fn focused_element_owner(app: &AXUIElement) -> FocusedElementOwner {
                     is_first = false;
                     window_id(cur)
                 },
-                |cur| string_attribute(cur, "AXRole"),
+                |cur| try_string_attribute(cur, "AXRole"),
                 |cur| try_element_attribute(cur, "AXParent"),
             ) {
                 Some(id) => FocusedElementOwner::Window(id),
@@ -3056,7 +3079,7 @@ mod batch_tests {
     }
 
     #[test]
-    fn strict_owner_walk_stops_at_sheet_instead_of_returning_host_window() {
+    fn strict_owner_walk_stops_at_sheet_or_role_error_instead_of_returning_host_window() {
         // 0 (button) -> 1 (AXSheet, id 99) -> 2 (AXWindow host, id 10).
         let got = strict_owner_walk(
             0usize,
@@ -3065,10 +3088,15 @@ mod batch_tests {
                 2 => Some(10),
                 _ => None,
             },
-            |&n| match n {
-                1 => Some("AXSheet".into()),
-                2 => Some("AXWindow".into()),
-                _ => Some("AXButton".into()),
+            |&n| {
+                Ok(Some(
+                    match n {
+                        1 => "AXSheet",
+                        2 => "AXWindow",
+                        _ => "AXButton",
+                    }
+                    .into(),
+                ))
             },
             |&n| Ok((n < 2).then_some(n + 1)),
         );
@@ -3078,10 +3106,42 @@ mod batch_tests {
         let got = strict_owner_walk(
             0usize,
             |&n| (n == 2).then_some(10),
+            |&n| {
+                Ok(Some(
+                    match n {
+                        1 => "AXSheet",
+                        2 => "AXWindow",
+                        _ => "AXButton",
+                    }
+                    .into(),
+                ))
+            },
+            |&n| Ok((n < 2).then_some(n + 1)),
+        );
+        assert_eq!(got, None);
+
+        // Sheet whose CGWindowID AND AXRole reads fail while AXParent succeeds
+        // must stop and return None instead of climbing to host 10.
+        let got = strict_owner_walk(
+            0usize,
+            |&n| (n == 2).then_some(10),
             |&n| match n {
-                1 => Some("AXSheet".into()),
-                2 => Some("AXWindow".into()),
-                _ => Some("AXButton".into()),
+                1 => Err(AXError::CannotComplete),
+                2 => Ok(Some("AXWindow".into())),
+                _ => Ok(Some("AXButton".into())),
+            },
+            |&n| Ok((n < 2).then_some(n + 1)),
+        );
+        assert_eq!(got, None);
+
+        // Missing AXRole (Ok(None)) also stops rather than climbing to host 10.
+        let got = strict_owner_walk(
+            0usize,
+            |&n| (n == 2).then_some(10),
+            |&n| match n {
+                1 => Ok(None),
+                2 => Ok(Some("AXWindow".into())),
+                _ => Ok(Some("AXButton".into())),
             },
             |&n| Ok((n < 2).then_some(n + 1)),
         );
