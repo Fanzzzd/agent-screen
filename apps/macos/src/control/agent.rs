@@ -6868,7 +6868,7 @@ async fn transfer_window_inner(
         "window {w} ({app}) moved from display {from} ({label}) to display {to}, another session's ({})",
         why.as_str()
     );
-    guard_placed_with(core, target, to, auto_review_bundle, cx);
+    guard_placed_with(core, target, to, auto_review_bundle, None, cx);
     let mut reply = Map::from_iter([("takenFrom".into(), json!(label))]);
     if handed_over {
         reply.insert("handedOver".into(), Value::Bool(true));
@@ -7624,6 +7624,7 @@ async fn frame_window(
     ]))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn place_once_for_lifetime(
     core: &Entity<Core>,
     target: WindowTarget,
@@ -7631,6 +7632,7 @@ async fn place_once_for_lifetime(
     initial: Option<(crate::model::DisplayKind, u64)>,
     auto_review_bundle: Option<Option<String>>,
     must_be_on: Option<DisplayId>,
+    reopen_guard: Option<(i32, Instant)>,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
     let (forwarder, live_flag) = core.update(cx, |c, _| {
@@ -7647,6 +7649,11 @@ async fn place_once_for_lifetime(
                     && !forwarder.agent_stopped()
                     && auto_review_bundle.as_ref().is_none_or(|b| {
                         crate::autonomy::review_window_allowed_now(target.window_id, b.as_deref())
+                    })
+                    // A reopened window stays with the user once they
+                    // activate or use its app, checked in the move lane (#413).
+                    && reopen_guard.is_none_or(|(pid, since)| {
+                        app::frontmost_pid() != Some(pid) && !user_acted_in(pid, since)
                     })
             };
             if let Some(src) = must_be_on {
@@ -7688,6 +7695,7 @@ async fn place_and_hold_for_lifetime_with(
         initial,
         auto_review_bundle.clone(),
         must_be_on,
+        None,
         cx,
     )
     .await;
@@ -7740,6 +7748,7 @@ async fn place_and_hold_for_lifetime_with(
             id,
             initial,
             auto_review_bundle.clone(),
+            None,
             None,
             cx,
         )
@@ -11427,7 +11436,7 @@ async fn settle_following(
         };
         if let Some(placed) = off(cx, on_display).await {
             if aerospace_takes {
-                guard_placed(core, target, id, cx);
+                guard_placed_with(core, target, id, None, reopen_guard, cx);
             }
             // The new app's window takes the keys, not the last one clicked.
             let forwarder = core.update(cx, |c, _| c.forwarder(id));
@@ -11514,7 +11523,7 @@ async fn replacement(
 /// moves it again after that, so it would stay on the user's screen. Stops
 /// once the user takes the window back.
 fn guard_placed(core: &Entity<Core>, target: WindowTarget, id: DisplayId, cx: &mut AsyncApp) {
-    guard_placed_with(core, target, id, None, cx);
+    guard_placed_with(core, target, id, None, None, cx);
 }
 
 fn guard_placed_with(
@@ -11522,6 +11531,7 @@ fn guard_placed_with(
     target: WindowTarget,
     id: DisplayId,
     auto_review_bundle: Option<Option<String>>,
+    reopen_guard: Option<(i32, Instant)>,
     cx: &mut AsyncApp,
 ) {
     let Some(initial) = core.read_with(cx, |c, _| {
@@ -11621,6 +11631,20 @@ fn guard_placed_with(
                         continue;
                     }
                 }
+                // A reopened window the user has since activated or used
+                // stays with them (#413).
+                if let Some((pid, since)) = reopen_guard
+                    && off(cx, move || {
+                        app::frontmost_pid() == Some(pid) || user_acted_in(pid, since)
+                    })
+                    .await
+                {
+                    log::info!(
+                        "window {} left display {id} after placing; the user has used its app since the reopen, so it stays with them",
+                        target.window_id,
+                    );
+                    return;
+                }
                 log::info!(
                     "window {} left display {id} after placing, for {now:?}; placing again",
                     target.window_id,
@@ -11632,6 +11656,7 @@ fn guard_placed_with(
                     Some(initial),
                     auto_review_bundle.clone(),
                     None,
+                    reopen_guard,
                     cx,
                 )
                 .await;

@@ -1234,10 +1234,14 @@ pub fn on_virtual_display(window_id: u32) -> bool {
 }
 
 pub fn display_role(window: &Window) -> crate::model::DisplayRole {
-    let mid = window.bounds.mid();
-    cg::active_displays()
+    // The rule `physical_display_of` uses, so a window whose center is off
+    // every screen but which still overlaps a Review Display is that
+    // display's, not the user's, when place_window picks candidates (#414).
+    let displays: Vec<(DisplayId, Rect)> = cg::active_displays()
         .into_iter()
-        .find(|&id| cg::display_bounds(id).contains(mid))
+        .map(|id| (id, cg::display_bounds(id)))
+        .collect();
+    agent_screen_model::arrangement::display_holding(&window.bounds, &displays)
         .map(cg::window_display_role)
         .unwrap_or(crate::model::DisplayRole::User)
 }
