@@ -133,9 +133,16 @@ fn report_input(s: &mut State) {
 }
 
 /// The press the user holds on the picture changes: the watch hears it.
+/// Uses the current `Taken.epoch` when dispatching a private-tap event so a
+/// concurrent tap disable between `accept_taken` and `set_pressed` cannot
+/// stamp a pre-disable press with the post-disable epoch.
 fn set_pressed(s: &mut State, pressed: Option<Button>) {
     s.pressed = pressed;
-    s.pressed_epoch = pressed.map(|_| PRIVATE_GATE.lock().unwrap_or_else(|e| e.into_inner()).epoch);
+    s.pressed_epoch = pressed.map(|_| {
+        TAKEN_EPOCH
+            .with(Cell::get)
+            .unwrap_or_else(|| PRIVATE_GATE.lock().unwrap_or_else(|e| e.into_inner()).epoch)
+    });
     report_input(s);
 }
 
@@ -669,11 +676,23 @@ fn execute_release_plan(plan: ReleasePlan<Forwarder>, reason: &str) {
 
 /// Reset private-tap menu tracking after a synthetic mouse release.
 fn clear_menu_press() {
+    clear_menu_press_matching(None);
+}
+
+fn clear_menu_press_matching(only_button: Option<Button>) {
+    if let Some(wanted) = only_button
+        && MENU_BUTTON
+            .with(Cell::get)
+            .is_some_and(|held| held != wanted)
+    {
+        return;
+    }
     MENU.with(|m| {
         let mut menu = m.get();
         menu.lost_release();
         m.set(menu);
     });
+    MENU_BUTTON.with(|b| b.set(None));
 }
 
 fn plan_release_after_takeover<F: Clone>(s: &mut State<F>, display: u32) -> ReleasePlan<F> {
@@ -2369,6 +2388,12 @@ thread_local! {
     /// picture that closes it (`viewer_press::MenuPress`).
     static MENU: Cell<agent_screen_model::viewer_press::MenuPress> =
         Cell::new(Default::default());
+    /// Which mouse button started the active Give-menu dismissal press, so an
+    /// unrelated outside mouse-up in local-monitor fallback mode does not clear
+    /// a still-held dismissal press.
+    static MENU_BUTTON: Cell<Option<Button>> = const { Cell::new(None) };
+    /// Epoch of the `Taken` event currently being dispatched by `private_taken`.
+    static TAKEN_EPOCH: Cell<Option<u64>> = const { Cell::new(None) };
     /// Whether the Viewer was key right before the latest press on it,
     /// which makes it key: until the Give menu reads it.
     static KEY_AT_PRESS: Cell<Option<bool>> = const { Cell::new(None) };
@@ -2393,23 +2418,26 @@ pub fn key_before_press() -> Option<bool> {
 /// while it is open, which closes it, and that press's drags and release.
 fn menu_takes(event: &NSEvent, mtm: MainThreadMarker) -> bool {
     use agent_screen_model::viewer_press::{MenuTake, Phase};
-    let phase = match event.r#type() {
-        NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown => {
-            Phase::Down
-        }
-        NSEventType::LeftMouseDragged
-        | NSEventType::RightMouseDragged
-        | NSEventType::OtherMouseDragged => Phase::Drag,
-        NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp => {
-            Phase::Up
-        }
+    let (phase, button) = match event.r#type() {
+        NSEventType::LeftMouseDown => (Phase::Down, Button::Left),
+        NSEventType::RightMouseDown => (Phase::Down, Button::Right),
+        NSEventType::OtherMouseDown => (Phase::Down, Button::Middle),
+        NSEventType::LeftMouseDragged => (Phase::Drag, Button::Left),
+        NSEventType::RightMouseDragged => (Phase::Drag, Button::Right),
+        NSEventType::OtherMouseDragged => (Phase::Drag, Button::Middle),
+        NSEventType::LeftMouseUp => (Phase::Up, Button::Left),
+        NSEventType::RightMouseUp => (Phase::Up, Button::Right),
+        NSEventType::OtherMouseUp => (Phase::Up, Button::Middle),
         _ => return false,
     };
     let mut menu = MENU.with(Cell::get);
     let take = menu.take(phase, || pressed_viewer(event, mtm).is_some());
     MENU.with(|m| m.set(menu));
     if take == MenuTake::Close {
+        MENU_BUTTON.with(|b| b.set(Some(button)));
         native::send(native::Native::PressOutsideMenu);
+    } else if phase == Phase::Up && take != MenuTake::Pass {
+        MENU_BUTTON.with(|b| b.set(None));
     }
     take != MenuTake::Pass
 }
@@ -2608,10 +2636,11 @@ fn release_lost_press_inner(
     if had_mouse {
         log::info!("viewer: released the press the private tap missed");
     } else if !unrelated_press {
-        // Clears Give-menu dismissal press tracking when its outside release
-        // arrives (when `s.pressed` is `None`), without touching menu tracking
-        // on an unrelated button up during a live drag.
-        clear_menu_press();
+        // Clears Give-menu dismissal press tracking only when its matching
+        // outside release arrives (or unconditionally when `only_button` is
+        // None), leaving a still-held dismissal press intact on an unrelated
+        // button up.
+        clear_menu_press_matching(only_button);
     }
 }
 
@@ -2720,7 +2749,10 @@ fn private_taken(taken: Taken) {
         return;
     };
     super::native::report_mouse(&ns);
-    if !handle(&ns, mtm) {
+    TAKEN_EPOCH.with(|e| e.set(Some(taken.epoch)));
+    let handled = handle(&ns, mtm);
+    TAKEN_EPOCH.with(|e| e.set(None));
+    if !handled {
         window.sendEvent(&ns);
     }
 }
