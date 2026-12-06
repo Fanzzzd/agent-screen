@@ -609,10 +609,16 @@ impl Phones {
     }
 
     /// Whether `(session_key, connection)` was the last owner of `phone_id` in
-    /// this app run.
+    /// this app run. When both sides carry a non-empty `session_key`, session
+    /// identity takes precedence over `connection` because distinct sessions
+    /// can share one control connection (ADR 0016).
     pub fn was_owned_by(&self, phone_id: &str, session_key: &str, connection: u64) -> bool {
         self.last_owner.get(phone_id).is_some_and(|(key, conn)| {
-            (!session_key.is_empty() && key == session_key) || *conn == connection
+            if !session_key.is_empty() && !key.is_empty() {
+                key == session_key
+            } else {
+                *conn == connection
+            }
         })
     }
 
@@ -2413,5 +2419,32 @@ mod tests {
         assert!(!PhoneKey::VolumeUp.supported_on(PhonePlatform::IphoneMirroring));
         assert!(!PhoneKey::Lock.supported_on(PhonePlatform::IphoneMirroring));
         assert!(PhoneKey::Home.supported_on(PhonePlatform::IphoneMirroring));
+    }
+
+    #[test]
+    fn was_owned_by_prefers_session_key_over_shared_connection() {
+        let mut phones = Phones::default();
+        let info = android_phone("p1", true);
+        let id = info.id.clone();
+        phones.sync(vec![info]);
+        let owner_t = Owner {
+            session_key: "session-t".into(),
+            client: "Codex".into(),
+            title: "T".into(),
+            connection: 42,
+        };
+        phones.attach(&id, owner_t, None).unwrap();
+
+        // Detached by `end_display` or user: distinct session `s` sharing the
+        // SAME connection 42 must NOT match `was_owned_by`.
+        assert!(phones.detach(&id, false));
+        assert!(phones.was_owned_by(&id, "session-t", 42));
+        assert!(phones.was_owned_by(&id, "session-t", 99));
+        assert!(!phones.was_owned_by(&id, "session-s", 42));
+
+        // Same after unplug (`sync` removing the phone).
+        phones.sync(vec![]);
+        assert!(phones.was_owned_by(&id, "session-t", 42));
+        assert!(!phones.was_owned_by(&id, "session-s", 42));
     }
 }
