@@ -1194,16 +1194,23 @@ impl Forwarder {
                 return PopupTyped::Gone;
             }
             w.refused = None;
-            w.focus_waking(target, false);
+            w.focus_waking_checked(target, false, &is_stopped);
             if is_stopped() {
                 return PopupTyped::Stopped(0);
             }
-            if !w.keys_reach(target) {
-                return PopupTyped::Refused;
+            if !w.keys_reach_checked(target, &is_stopped) {
+                return if is_stopped() {
+                    PopupTyped::Stopped(0)
+                } else {
+                    PopupTyped::Refused
+                };
             }
             if !super::ax::is_window_or_sheet_focused(target) && !is_front(target.pid) {
+                if is_stopped() {
+                    return PopupTyped::Stopped(0);
+                }
                 let _ = super::ax::make_main(target);
-                w.send_focus(target);
+                w.send_focus_checked(target, &is_stopped);
             }
             if is_stopped() {
                 return PopupTyped::Stopped(0);
@@ -1556,14 +1563,27 @@ pub fn on_agent_display_at(bounds: Rect) -> bool {
 
 /// Where keys posted to `target`'s app go, asked up to `tries` times 40 ms
 /// apart until they stay on the Agent Displays, with the app's windows as
-/// last listed.
-fn key_window_now(target: WindowTarget, tries: usize) -> (KeyWindow, Vec<super::windows::Window>) {
+/// last listed. Stops early if `stopped()` turns true (Takeover).
+fn key_window_now_checked(
+    target: WindowTarget,
+    tries: usize,
+    stopped: &dyn Fn() -> bool,
+) -> (KeyWindow, Vec<super::windows::Window>) {
     let mut last = (KeyWindow::Elsewhere(None), Vec::new());
     for attempt in 0..tries {
+        if stopped() {
+            return (KeyWindow::Elsewhere(None), Vec::new());
+        }
         if attempt > 0 {
             thread::sleep(Duration::from_millis(40));
+            if stopped() {
+                return (KeyWindow::Elsewhere(None), Vec::new());
+            }
         }
         let focused = super::ax::focused_window_id(target.pid);
+        if stopped() {
+            return (KeyWindow::Elsewhere(None), Vec::new());
+        }
         if focused == Some(target.window_id) {
             return (KeyWindow::Target, Vec::new());
         }
@@ -1980,10 +2000,6 @@ impl Worker {
         } else {
             self.mark_focused(target);
         }
-    }
-
-    fn send_focus(&mut self, target: WindowTarget) {
-        self.send_focus_checked(target, &|| false);
     }
 
     fn send_focus_checked(&mut self, target: WindowTarget, stopped: &dyn Fn() -> bool) -> bool {
@@ -2611,13 +2627,32 @@ impl Worker {
         if stopped() {
             return false;
         }
-        self.woken = Some((target.window_id, activations()));
         let group = self.next_group();
         let none = CGEventFlags::empty();
         let left = Button::Left;
-        self.post(CGEventType::MouseMoved, at, target, left, 0, group, none);
-        self.post(left.down(), at, target, left, 1, group, none);
-        self.post(left.up(), at, target, left, 1, group, none);
+        // Build and route all three mouse events BEFORE checking `stopped()`
+        // so WindowServer routing queries cannot race Takeover ahead of
+        // mouse-down delivery, and once down is delivered it is always paired
+        // with its up.
+        let moved = self.mouse_event(CGEventType::MouseMoved, at, target, left, 0, group, none);
+        let down = self.mouse_event(left.down(), at, target, left, 1, group, none);
+        let up = self.mouse_event(left.up(), at, target, left, 1, group, none);
+        if stopped() {
+            return false;
+        }
+        self.woken = Some((target.window_id, activations()));
+        if let Some(ev) = moved {
+            deliver(&ev, target.pid, false);
+        }
+        if stopped() {
+            return false;
+        }
+        if let Some(ev) = down {
+            deliver(&ev, target.pid, false);
+            if let Some(ev) = up {
+                deliver(&ev, target.pid, false);
+            }
+        }
         for _ in 0..5 {
             if stopped() {
                 return true;
@@ -2687,7 +2722,7 @@ impl Worker {
             return None;
         }
         // Without the wake, as for `keys_target`, nothing goes out yet.
-        if wake && !self.keys_reach(target.target) {
+        if wake && !self.keys_reach_checked(target.target, stopped) {
             return None;
         }
         Some(())
@@ -2699,15 +2734,27 @@ impl Worker {
     /// take key focus from another window of an app in the background, and
     /// the wake click may not have found a spot (#120). AppKit may take a
     /// moment to report the click's change. Notes why when they don't.
-    fn keys_reach(&mut self, target: WindowTarget) -> bool {
-        let (mut reach, mut windows) = key_window_now(target, 5);
+    fn keys_reach_checked(&mut self, target: WindowTarget, stopped: &dyn Fn() -> bool) -> bool {
+        if stopped() {
+            return false;
+        }
+        let (mut reach, mut windows) = key_window_now_checked(target, 5, stopped);
+        if stopped() {
+            return false;
+        }
         // In the background the app makes a window its key window through
         // accessibility, as for its own main window, without coming to the
         // front; the window is on an Agent Display. Never in the user's
-        // front app, where it would take their keys.
-        if !reach.safe() && !is_front(target.pid) && super::ax::make_main(target) {
+        // front app, where it would take their keys, and never after Takeover.
+        if !reach.safe() && !is_front(target.pid) && !stopped() && super::ax::make_main(target) {
             log::debug!("input: made {target:?} main through accessibility");
-            (reach, windows) = key_window_now(target, 3);
+            if stopped() {
+                return false;
+            }
+            (reach, windows) = key_window_now_checked(target, 3, stopped);
+            if stopped() {
+                return false;
+            }
         }
         // Still another session's window, as behind its dialog: the keys
         // would reach it (ADR 0030, App Turn).

@@ -178,8 +178,8 @@ pub(super) const READ_SLICE: Duration = Duration::from_millis(100);
 /// `Unavailable` / timeout, and never after a readable value was seen) counts
 /// as an unreadable element succeeding.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn inserted(
-    before: Option<&str>,
+pub(super) fn inserted_read(
+    before: &crate::mac::ax::StringRead,
     value: &str,
     secure: bool,
     write_confirmed: bool,
@@ -209,7 +209,12 @@ pub(super) fn inserted(
             InsertOutcome::WriteUncertain
         };
     }
-    let before_known = before.is_some();
+    let (before_text, before_unavailable) = match before {
+        StringRead::Text(s) => (Some(s.as_str()), false),
+        StringRead::NoValue => (None, false),
+        StringRead::Unavailable => (None, true),
+    };
+    let before_known = before_text.is_some();
     let mut saw_readable = before_known;
     let mut saw_confirmed_change = false;
     let mut ran_read = false;
@@ -233,9 +238,10 @@ pub(super) fn inserted(
         } else if before_known && last_matched_before {
             InsertOutcome::Unchanged
         } else {
-            // Either `before` was unreadable while readback returned text, or
-            // a previously readable `before` disappeared into `NoValue`: we
-            // have no positive proof the field stayed unchanged.
+            // Either `before` was unreadable/unavailable while readback
+            // returned text, or a previously readable `before` disappeared
+            // into `NoValue`: we have no positive proof the field stayed
+            // unchanged.
             InsertOutcome::ChangedOther
         }
     };
@@ -258,7 +264,7 @@ pub(super) fn inserted(
             return InsertOutcome::Stopped;
         }
         match now {
-            StringRead::NoValue if !saw_readable => {
+            StringRead::NoValue if !saw_readable && !before_unavailable => {
                 if write_confirmed && !value.trim().is_empty() {
                     return InsertOutcome::Applied;
                 }
@@ -268,18 +274,24 @@ pub(super) fn inserted(
             StringRead::Text(ref text) => {
                 saw_readable = true;
                 last_unavailable = false;
-                let matched_before = before == Some(text.as_str());
+                let matched_before = before_text == Some(text.as_str());
                 last_matched_before = matched_before;
-                if before.is_some_and(|b| b != text.as_str()) {
+                if before_text.is_some_and(|b| b != text.as_str()) {
                     saw_confirmed_change = true;
                 }
-                let confirmed_present = match before {
+                let confirmed_present = match before_text {
                     Some(b) => {
                         // Require a strict increase in occurrences of `needle`
                         // against `before` (even on confirmed writes) so an
                         // unrelated edit next to preexisting text never reports
                         // Applied.
                         !matched_before && text.matches(needle).count() > b.matches(needle).count()
+                    }
+                    None if before_unavailable => {
+                        // Baseline read timed out or errored: we cannot rule
+                        // out that `needle` was already present before a
+                        // no-op write, so never claim Applied.
+                        false
                     }
                     None => write_confirmed && !value.trim().is_empty() && text.contains(needle),
                 };
@@ -307,6 +319,34 @@ pub(super) fn inserted(
         }
         pause(INSERT_POLL);
     }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn inserted(
+    before: Option<&str>,
+    value: &str,
+    secure: bool,
+    write_confirmed: bool,
+    read: impl FnMut(Duration) -> crate::mac::ax::StringRead,
+    pause: impl FnMut(Duration),
+    elapsed: impl Fn() -> Duration,
+    stopped: impl Fn() -> bool,
+) -> InsertOutcome {
+    let baseline = match before {
+        Some(s) => crate::mac::ax::StringRead::Text(s.to_string()),
+        None => crate::mac::ax::StringRead::NoValue,
+    };
+    inserted_read(
+        &baseline,
+        value,
+        secure,
+        write_confirmed,
+        read,
+        pause,
+        elapsed,
+        stopped,
+    )
 }
 
 /// `act`, unless the user took over since the caller looked.
@@ -1894,6 +1934,32 @@ mod tests {
             .0,
             InsertOutcome::Applied
         );
+        // Baseline read timeout (`StringRead::Unavailable`) must NEVER treat
+        // preexisting text or `NoValue` on readback as `Applied`.
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let out_unavail_text = inserted_read(
+            &crate::mac::ax::StringRead::Unavailable,
+            "world",
+            false,
+            true,
+            |_| crate::mac::ax::StringRead::Text("hello world".into()),
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+            || false,
+        );
+        assert_eq!(out_unavail_text, InsertOutcome::ChangedOther);
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let out_unavail_novalue = inserted_read(
+            &crate::mac::ax::StringRead::Unavailable,
+            "world",
+            false,
+            true,
+            |_| crate::mac::ax::StringRead::NoValue,
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+            || false,
+        );
+        assert_eq!(out_unavail_novalue, InsertOutcome::ChangedOther);
         // Budget exhausted before any read runs (even when `before` is None)
         // must return TimedOut, NEVER Unchanged recommending retyping.
         let out_no_read = inserted(

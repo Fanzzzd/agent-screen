@@ -1309,7 +1309,7 @@ async fn handle_one(
             let within = cg::display_bounds(id);
             // The app's turn from the press to the release (ADR 0030).
             let _turn = keys_turn(&core, id, &forwarder, within, cx).await?;
-            if let Err(e) = keys_allowed(&core, &forwarder, within, cx).await {
+            if let Err(e) = keys_allowed(&core, id, &forwarder, within, cx).await {
                 forwarder.keys_done().await;
                 return Err(e);
             }
@@ -2696,7 +2696,7 @@ async fn type_action(
         // the app mid-way stops the rest; the app coming to the
         // front stops a run at the next key.
         while done < total {
-            let gate = keys_gate(core, &forwarder, bounds, cx)
+            let gate = keys_gate(core, id, &forwarder, bounds, cx)
                 .await
                 .map_err(|e| partial(done, e))?;
             if let Gate::Beside(beside) = gate {
@@ -2810,7 +2810,7 @@ async fn key_action(
                     "the user took over display {id} after {pressed} of {total} keys. Call wait_for_control, then take a screenshot before you press the rest."
                 )));
             }
-            let gate = keys_gate(core, &forwarder, bounds, cx)
+            let gate = keys_gate(core, id, &forwarder, bounds, cx)
                 .await
                 .map_err(|e| partial(pressed, e))?;
             let name = names.get(pressed).copied().unwrap_or("key");
@@ -2867,7 +2867,7 @@ async fn key_action(
                 }
                 // The app came to the front partway through.
                 Some(sent) if sent < repeat.max(1) => {
-                    let why = match keys_gate(core, &forwarder, bounds, cx).await {
+                    let why = match keys_gate(core, id, &forwarder, bounds, cx).await {
                         Ok(Gate::Beside(beside)) => {
                             shared_app::refusal(beside, "the rest").message
                         }
@@ -7094,7 +7094,14 @@ async fn act(
                 if stopped.agent_stopped() {
                     return InsertAttempt::StoppedBeforeWrite;
                 }
-                let before = ax::string_attribute(e, "AXValue");
+                let before = ax::try_string_attribute_until(
+                    e,
+                    "AXValue",
+                    Instant::now() + Duration::from_millis(200),
+                );
+                if stopped.agent_stopped() {
+                    return InsertAttempt::StoppedBeforeWrite;
+                }
                 let secure = ax::is_secure_field(e);
                 if !ax::settable(e, "AXSelectedText") {
                     return InsertAttempt::Refused;
@@ -7210,8 +7217,8 @@ async fn act(
                 };
                 let started = Instant::now();
                 let readback_deadline = started + super::values::INSERT_BUDGET;
-                let outcome = super::values::inserted(
-                    before.as_deref(),
+                let outcome = super::values::inserted_read(
+                    &before,
                     &value,
                     secure,
                     write_confirmed,
@@ -10527,17 +10534,31 @@ enum Gate {
 
 async fn keys_gate(
     core: &Entity<Core>,
+    id: DisplayId,
     forwarder: &crate::mac::input::Forwarder,
     within: Rect,
     cx: &mut AsyncApp,
 ) -> Result<Gate, ControlError> {
+    if forwarder.agent_stopped() {
+        return Err(stopped_input(id, "the keys", false));
+    }
     let Some(target) = forwarder.keys_target(within).await else {
+        if forwarder.agent_stopped() {
+            return Err(stopped_input(id, "the keys", false));
+        }
         // Another display's App Turn kept the lookup out (ADR 0030).
         return Err(app_busy(core, forwarder, cx)
             .await
             .unwrap_or_else(no_keyboard_target));
     };
-    match shared_app::front(target, cx).await {
+    if forwarder.agent_stopped() {
+        return Err(stopped_input(id, "the keys", false));
+    }
+    let front = shared_app::front(target, cx).await;
+    if forwarder.agent_stopped() {
+        return Err(stopped_input(id, "the keys", false));
+    }
+    match front {
         // In front with the agent's window focused, as when an app it
         // started activates itself, keys go to that window: fine.
         (Front::No | Front::TargetFocused, _) => Ok(Gate::Post),
@@ -10553,11 +10574,12 @@ async fn keys_gate(
 /// method's: refused beside the user's window.
 async fn keys_allowed(
     core: &Entity<Core>,
+    id: DisplayId,
     forwarder: &crate::mac::input::Forwarder,
     within: Rect,
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
-    match keys_gate(core, forwarder, within, cx).await? {
+    match keys_gate(core, id, forwarder, within, cx).await? {
         Gate::Post => Ok(()),
         Gate::Beside(beside) => Err(shared_app::refusal(beside, "the keys")),
     }
@@ -10579,7 +10601,7 @@ async fn through_input_method(
 ) -> Result<Params, ControlError> {
     let forwarder = core.update(cx, |c, _| c.forwarder(id));
     let bounds = cg::display_bounds(id);
-    keys_allowed(core, &forwarder, bounds, cx).await?;
+    keys_allowed(core, id, &forwarder, bounds, cx).await?;
     let Some(target) = forwarder.keys_target(bounds).await else {
         // Busy first: every forwarder job, `keys_done` too, clears it.
         let busy = app_busy(core, &forwarder, cx).await;
@@ -10608,7 +10630,7 @@ async fn through_input_method(
                 "the user took over display {id} or it ended while the keys waited for their hands to rest. Call wait_for_control to wait until they hand it back."
             )));
         }
-        if let Err(refused) = keys_allowed(core, &forwarder, bounds, cx).await {
+        if let Err(refused) = keys_allowed(core, id, &forwarder, bounds, cx).await {
             forwarder.keys_done().await;
             return Err(refused);
         }
