@@ -358,110 +358,310 @@ fn current(field: &ax::Element, last: Option<&Selection>) -> Selection {
     Selection { value, range }
 }
 
-/// Failure from an accessibility edit beside the user's window: either
-/// Takeover stopped the display before/during an App Turn-guarded mutation,
-/// or the element refused the operation.
-pub enum BesideError {
+/// Outcome of an accessibility mutation beside the user's window.
+/// `Stopped` means Takeover stopped the display before or during the action;
+/// `Refused` means the app rejected the write before mutating (safe to retry);
+/// `Unverified` means the app accepted the write or returned an error after
+/// attempting it, so the caller must check focus and must not retry blindly.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WriteError {
     Stopped,
-    Failed(String),
+    Refused(String),
+    Unverified(String),
+}
+
+/// Run a write-then-poll cycle while checking focus immediately after the
+/// write succeeds (before any poll sleep) and again when polling ends or
+/// times out, so verification failures can never delay or bypass focus
+/// restoration. Stops immediately without touching Accessibility or restoring
+/// focus once `stopped()` becomes true (Takeover).
+fn poll_after_write_with<T, E>(
+    stopped: &dyn Fn() -> bool,
+    mut check_focus: impl FnMut() -> Result<(), E>,
+    mut poll_once: impl FnMut() -> Option<T>,
+    mut sleep: impl FnMut(Duration),
+    mut elapsed: impl FnMut() -> Duration,
+    timeout: Duration,
+    on_timeout: impl FnOnce() -> String,
+) -> Result<Result<T, WriteError>, E> {
+    if stopped() {
+        return Ok(Err(WriteError::Stopped));
+    }
+    check_focus()?;
+    loop {
+        if stopped() {
+            return Ok(Err(WriteError::Stopped));
+        }
+        if let Some(done) = poll_once() {
+            if stopped() {
+                return Ok(Err(WriteError::Stopped));
+            }
+            check_focus()?;
+            return Ok(Ok(done));
+        }
+        if elapsed() >= timeout {
+            if stopped() {
+                return Ok(Err(WriteError::Stopped));
+            }
+            check_focus()?;
+            return Ok(Err(WriteError::Unverified(on_timeout())));
+        }
+        sleep(Duration::from_millis(30));
+    }
+}
+
+/// Dispatch the outcome of an App Turn-guarded Accessibility write (`AXValue`,
+/// `AXFocused`, `AXCancel`) so Takeover aborts return `WriteError::Stopped`,
+/// definite refusals (`None` / `Action::NotTaken`) return
+/// `WriteError::Refused`, and uncertain errors (`Action::Unsure`, such as
+/// timeouts where the write may have run and moved focus) immediately run
+/// `check_focus` and return `WriteError::Unverified` (never queuing a replay).
+fn handle_write_result_with<T, E>(
+    result: Option<ax::Action>,
+    stopped: &dyn Fn() -> bool,
+    mut check_focus: impl FnMut() -> Result<(), E>,
+    on_refused: impl FnOnce() -> String,
+    on_unsure: impl FnOnce(objc2_application_services::AXError) -> String,
+    on_done: impl FnOnce(&mut dyn FnMut() -> Result<(), E>) -> Result<Result<T, WriteError>, E>,
+) -> Result<Result<T, WriteError>, E> {
+    match result {
+        None if stopped() => Ok(Err(WriteError::Stopped)),
+        None | Some(ax::Action::NotTaken) => Ok(Err(WriteError::Refused(on_refused()))),
+        Some(ax::Action::Unsure(err)) => {
+            if stopped() {
+                return Ok(Err(WriteError::Stopped));
+            }
+            check_focus()?;
+            Ok(Err(WriteError::Unverified(on_unsure(err))))
+        }
+        Some(ax::Action::Done) => {
+            if stopped() {
+                return Ok(Err(WriteError::Stopped));
+            }
+            on_done(&mut check_focus)
+        }
+    }
 }
 
 /// Put `wanted` in the field and read it back: an app may take the value
 /// late, as Chromium does, or change it. `typed` is what must show in it.
-fn set_value(
+/// Calls `check_focus` immediately after `AXValue` accepts or returns an
+/// uncertain error (before any 1.5 s readback poll or error return) and again
+/// when polling finishes or times out.
+#[allow(clippy::too_many_arguments)]
+fn set_value<E>(
     field: &ax::Element,
     before: &str,
     wanted: &str,
     typed: &str,
     stopped: &dyn Fn() -> bool,
-) -> Result<(), BesideError> {
-    match ax::set_attribute_if(field, "AXValue", &CFString::from_str(wanted), || !stopped()) {
-        None if stopped() => return Err(BesideError::Stopped),
-        None | Some(false) => {
-            return Err(BesideError::Failed("the field refused the new text".into()));
-        }
-        Some(true) => {}
+    before_write: impl FnOnce(),
+    check_focus: impl FnMut() -> Result<(), E>,
+) -> Result<Result<(), WriteError>, E> {
+    if stopped() {
+        return Ok(Err(WriteError::Stopped));
     }
-    let started = Instant::now();
-    let mut shown = before.to_string();
-    while started.elapsed() < Duration::from_millis(1500) {
+    let result = ax::set_attribute_result_if(field, "AXValue", &CFString::from_str(wanted), || {
         if stopped() {
-            return Err(BesideError::Stopped);
+            return false;
         }
-        shown = ax::string_attribute(field, "AXValue").unwrap_or_default();
-        if shown == wanted || (shown != before && landed(typed, &shown)) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(30));
+        before_write();
+        !stopped()
+    });
+    handle_write_result_with(
+        result,
+        stopped,
+        check_focus,
+        || "the field refused the new text".into(),
+        |err| {
+            format!(
+                "the field answered AXValue with an error ({err:?}); the text may already have changed"
+            )
+        },
+        |check_focus| {
+            let started = Instant::now();
+            let shown = std::cell::RefCell::new(before.to_string());
+            poll_after_write_with(
+                stopped,
+                check_focus,
+                || {
+                    let now = ax::string_attribute(field, "AXValue").unwrap_or_default();
+                    let ok = now == wanted || (now != before && landed(typed, &now));
+                    *shown.borrow_mut() = now;
+                    ok.then_some(())
+                },
+                std::thread::sleep,
+                || started.elapsed(),
+                Duration::from_millis(1500),
+                || {
+                    let clipped: String = shown.borrow().chars().take(300).collect();
+                    format!("the field holds {clipped:?}, not the text with {typed:?} in it")
+                },
+            )
+        },
+    )
+}
+
+/// Complete `insert` after `AXValue` lands: move the caret, check focus
+/// immediately, read back the final `AXValue`, and check focus again so
+/// asynchronous focus theft during the final `AXValue` read is always caught.
+fn finish_insert_with<E>(
+    stopped: &dyn Fn() -> bool,
+    set_caret: impl FnOnce() -> Option<bool>,
+    read_value: impl FnOnce() -> String,
+    mut check_focus: impl FnMut() -> Result<(), E>,
+    caret: usize,
+) -> Result<Result<Selection, WriteError>, E> {
+    if stopped() {
+        return Ok(Err(WriteError::Stopped));
+    }
+    if set_caret().is_none() && stopped() {
+        return Ok(Err(WriteError::Stopped));
     }
     if stopped() {
-        return Err(BesideError::Stopped);
+        return Ok(Err(WriteError::Stopped));
     }
-    let shown: String = shown.chars().take(300).collect();
-    Err(BesideError::Failed(format!(
-        "the field holds {shown:?}, not the text with {typed:?} in it"
-    )))
+    check_focus()?;
+    if stopped() {
+        return Ok(Err(WriteError::Stopped));
+    }
+    let value = read_value();
+    if stopped() {
+        return Ok(Err(WriteError::Stopped));
+    }
+    check_focus()?;
+    Ok(Ok(Selection {
+        value,
+        range: (caret, 0),
+    }))
 }
 
 /// Insert `text` at the agent's selection in `field`, without key events.
-pub fn insert(
+/// Calls `before_write` after acquiring the App Turn right before BOTH the
+/// `AXValue` write and the trailing `AXSelectedTextRange` caret write.
+pub fn insert<E>(
     field: &ax::Element,
     text: &str,
     last: Option<&Selection>,
     stopped: &dyn Fn() -> bool,
-) -> Result<Selection, BesideError> {
+    mut before_write: impl FnMut(),
+    mut check_focus: impl FnMut() -> Result<(), E>,
+) -> Result<Result<Selection, WriteError>, E> {
     if stopped() {
-        return Err(BesideError::Stopped);
+        return Ok(Err(WriteError::Stopped));
     }
     let now = current(field, last);
-    let (wanted, caret) = rules::insert(&now.value, Some(now.range), text);
-    set_value(field, &now.value, &wanted, text, stopped)?;
-    // So the app's own caret follows, where it lets a client move it.
-    if ax::set_selected_range_if(field, (caret, 0), || !stopped()).is_none() && stopped() {
-        return Err(BesideError::Stopped);
+    if stopped() {
+        return Ok(Err(WriteError::Stopped));
     }
-    Ok(Selection {
-        value: ax::string_attribute(field, "AXValue").unwrap_or(wanted),
-        range: (caret, 0),
-    })
+    let (wanted, caret) = rules::insert(&now.value, Some(now.range), text);
+    if let Err(err) = set_value(
+        field,
+        &now.value,
+        &wanted,
+        text,
+        stopped,
+        &mut before_write,
+        &mut check_focus,
+    )? {
+        return Ok(Err(err));
+    }
+    // So the app's own caret follows, where it lets a client move it.
+    finish_insert_with(
+        stopped,
+        || {
+            ax::set_selected_range_if(field, (caret, 0), || {
+                if stopped() {
+                    return false;
+                }
+                before_write();
+                !stopped()
+            })
+        },
+        || ax::string_attribute(field, "AXValue").unwrap_or(wanted),
+        check_focus,
+        caret,
+    )
 }
 
-/// Backspace at the agent's selection in `field`.
-pub fn delete_backward(
+/// Backspace at the agent's selection in `field`. Calls `before_write` after
+/// acquiring the App Turn right before BOTH `AXValue` and `AXSelectedTextRange`.
+pub fn delete_backward<E>(
     field: &ax::Element,
     last: Option<&Selection>,
     stopped: &dyn Fn() -> bool,
-) -> Result<Selection, BesideError> {
+    mut before_write: impl FnMut(),
+    mut check_focus: impl FnMut() -> Result<(), E>,
+) -> Result<Result<Selection, WriteError>, E> {
     if stopped() {
-        return Err(BesideError::Stopped);
+        return Ok(Err(WriteError::Stopped));
     }
     let now = current(field, last);
+    if stopped() {
+        return Ok(Err(WriteError::Stopped));
+    }
     let (wanted, caret) = rules::delete_backward(&now.value, Some(now.range));
     if wanted != now.value {
-        set_value(field, &now.value, &wanted, "", stopped)?;
-        if ax::set_selected_range_if(field, (caret, 0), || !stopped()).is_none() && stopped() {
-            return Err(BesideError::Stopped);
+        if let Err(err) = set_value(
+            field,
+            &now.value,
+            &wanted,
+            "",
+            stopped,
+            &mut before_write,
+            &mut check_focus,
+        )? {
+            return Ok(Err(err));
         }
+        if stopped() {
+            return Ok(Err(WriteError::Stopped));
+        }
+        let caret_res = ax::set_selected_range_if(field, (caret, 0), || {
+            if stopped() {
+                return false;
+            }
+            before_write();
+            !stopped()
+        });
+        if caret_res.is_none() && stopped() {
+            return Ok(Err(WriteError::Stopped));
+        }
+        if stopped() {
+            return Ok(Err(WriteError::Stopped));
+        }
+        check_focus()?;
     }
-    Ok(Selection {
+    Ok(Ok(Selection {
         value: wanted,
         range: (caret, 0),
-    })
+    }))
 }
 
 /// Select all of `field`'s text, for the next text or Backspace to
-/// replace.
+/// replace. Calls `before_write` after acquiring the App Turn right before
+/// writing `AXSelectedTextRange`.
 pub fn select_all(
     field: &ax::Element,
     stopped: &dyn Fn() -> bool,
-) -> Result<Selection, BesideError> {
+    before_write: impl FnOnce(),
+) -> Result<Selection, WriteError> {
     if stopped() {
-        return Err(BesideError::Stopped);
+        return Err(WriteError::Stopped);
     }
     let value = ax::string_attribute(field, "AXValue").unwrap_or_default();
+    if stopped() {
+        return Err(WriteError::Stopped);
+    }
     let length = value.encode_utf16().count();
-    if ax::set_selected_range_if(field, (0, length), || !stopped()).is_none() && stopped() {
-        return Err(BesideError::Stopped);
+    let res = ax::set_selected_range_if(field, (0, length), || {
+        if stopped() {
+            return false;
+        }
+        before_write();
+        !stopped()
+    });
+    if res.is_none() && stopped() {
+        return Err(WriteError::Stopped);
     }
     Ok(Selection {
         value,
@@ -471,17 +671,19 @@ pub fn select_all(
 
 /// Return: the element's confirm action, or its press. The action taken,
 /// and what the app answered: an error may come back from an action that
-/// ran. A control that opens a menu gets neither.
+/// ran. A control that opens a menu gets neither. Calls `before_write` after
+/// acquiring the App Turn right before each mutating AX action.
 pub fn confirm(
     element: &ax::Element,
     stopped: &dyn Fn() -> bool,
-) -> Result<(&'static str, ax::Action), BesideError> {
+    mut before_write: impl FnMut(),
+) -> Result<(&'static str, ax::Action), WriteError> {
     if stopped() {
-        return Err(BesideError::Stopped);
+        return Err(WriteError::Stopped);
     }
     let menu = opens_menu(element);
     if menu {
-        return Err(BesideError::Failed(menu_refusal(element)));
+        return Err(WriteError::Refused(menu_refusal(element)));
     }
     let actions = ax::actions(element);
     let field = rules::element_use(&role(element), &actions, menu) == ElementUse::Text;
@@ -489,16 +691,25 @@ pub fn confirm(
         if !allowed || !actions.iter().any(|a| a == name) {
             continue;
         }
-        match ax::action_result_if(element, name, || !stopped()) {
-            None if stopped() => return Err(BesideError::Stopped),
+        if stopped() {
+            return Err(WriteError::Stopped);
+        }
+        match ax::action_result_if(element, name, || {
+            if stopped() {
+                return false;
+            }
+            before_write();
+            !stopped()
+        }) {
+            None if stopped() => return Err(WriteError::Stopped),
             None | Some(ax::Action::NotTaken) => {}
             Some(answer) => return Ok((name, answer)),
         }
     }
     if field {
-        return Err(BesideError::Failed(no_submit(element)));
+        return Err(WriteError::Refused(no_submit(element)));
     }
-    Err(BesideError::Failed(format!(
+    Err(WriteError::Refused(format!(
         "\"{}\" has no confirm action, so Return can't reach it without a key event",
         label(element)
     )))
@@ -551,31 +762,38 @@ fn page_of(element: &ax::Element) -> Option<ax::Element> {
 /// Tab (`forward`) or shift+Tab in `target`'s page: focus the next or
 /// previous element that takes focus, from `from`, the element the agent
 /// last picked, or else the page's focused element. The element focused,
-/// and its label.
-pub fn tab(
+/// and its label. Calls `before_write` right before writing `AXFocused` (after
+/// the AX tree traversal finishes) so the caller captures live focus immediately
+/// before mutating.
+pub fn tab<E>(
     target: WindowTarget,
     from: Option<&ax::Element>,
     forward: bool,
     stopped: &dyn Fn() -> bool,
-) -> Result<(ax::Element, String), BesideError> {
+    before_write: impl FnOnce(),
+    check_focus: impl FnMut() -> Result<(), E>,
+) -> Result<Result<(ax::Element, String), WriteError>, E> {
     if stopped() {
-        return Err(BesideError::Stopped);
+        return Ok(Err(WriteError::Stopped));
     }
     ax::ensure_web_tree(target);
     if stopped() {
-        return Err(BesideError::Stopped);
+        return Ok(Err(WriteError::Stopped));
     }
-    let page = from
+    let page = match from
         .filter(|e| ax::window_of(e) == Some(target.window_id))
         .and_then(page_of)
         .or_else(|| ax::window_element(target).and_then(|w| ax::web_area(&w)))
-        .ok_or_else(|| {
-            BesideError::Failed(
+    {
+        Some(page) => page,
+        None => {
+            return Ok(Err(WriteError::Refused(
                 "your window shows no web page accessibility can reach, and Tab moves focus only within one".into(),
-            )
-        })?;
+            )));
+        }
+    };
     if stopped() {
-        return Err(BesideError::Stopped);
+        return Ok(Err(WriteError::Stopped));
     }
     let stops = descendants(&page, |e| {
         let role = role(e);
@@ -586,7 +804,7 @@ pub fn tab(
         ) && !(role == "AXMenuItem" && in_menu_control(e))
     });
     if stopped() {
-        return Err(BesideError::Stopped);
+        return Ok(Err(WriteError::Stopped));
     }
     let picked = from.and_then(|f| stops.iter().position(|s| **s == **f));
     let focused = || {
@@ -596,41 +814,45 @@ pub fn tab(
     };
     let at = picked.or_else(focused);
     let Some(next) = rules::next_stop(stops.len(), at, forward) else {
-        return Err(BesideError::Failed(match stops.is_empty() {
+        return Ok(Err(WriteError::Refused(match stops.is_empty() {
             true => "the page in your window has no element that takes focus".into(),
             false => format!(
                 "focus is on the page's {} element that takes focus, and past it a browser moves into its own controls, which have no route here",
                 if forward { "last" } else { "first" }
             ),
-        }));
+        })));
     };
     let element = stops[next].clone();
     let name = label(&element);
-    match ax::set_attribute_if(&element, "AXFocused", CFBoolean::new(true), || !stopped()) {
-        None if stopped() => return Err(BesideError::Stopped),
-        None | Some(false) => {
-            return Err(BesideError::Failed(format!(
-                "\"{name}\" refused focus through accessibility"
-            )));
-        }
-        Some(true) => {}
-    }
-    let started = Instant::now();
-    while flag(&element, "AXFocused") != Some(true) {
+    let result = ax::set_attribute_result_if(&element, "AXFocused", CFBoolean::new(true), || {
         if stopped() {
-            return Err(BesideError::Stopped);
+            return false;
         }
-        if started.elapsed() > Duration::from_millis(1000) {
-            return Err(BesideError::Failed(format!(
-                "\"{name}\" took no focus through accessibility"
-            )));
-        }
-        std::thread::sleep(Duration::from_millis(30));
-    }
-    if stopped() {
-        return Err(BesideError::Stopped);
-    }
-    Ok((element, name))
+        before_write();
+        !stopped()
+    });
+    let verified = handle_write_result_with(
+        result,
+        stopped,
+        check_focus,
+        || format!("\"{name}\" refused focus through accessibility"),
+        |err| {
+            format!("\"{name}\" answered AXFocused with an error ({err:?}); focus may have moved")
+        },
+        |check_focus| {
+            let started = Instant::now();
+            poll_after_write_with(
+                stopped,
+                check_focus,
+                || (flag(&element, "AXFocused") == Some(true)).then_some(()),
+                std::thread::sleep,
+                || started.elapsed(),
+                Duration::from_millis(1000),
+                || format!("\"{name}\" took no focus through accessibility"),
+            )
+        },
+    )?;
+    Ok(verified.map(|()| (element, name)))
 }
 
 /// Whether a menu item is an option of a closed control that opens a
@@ -643,20 +865,214 @@ fn in_menu_control(item: &ax::Element) -> bool {
         .any(|e| rules::may_open_menu(&role(e)))
 }
 
-/// Escape: the element's cancel action.
-pub fn cancel(element: &ax::Element, stopped: &dyn Fn() -> bool) -> Result<(), BesideError> {
+/// Escape: the element's cancel action. Calls `before_write` right before
+/// `AXCancel` (after reading `AXActions`), and uses the caller's pre-read
+/// `name` so no AX reads run between `AXCancel` and `check_focus`.
+pub fn cancel<E>(
+    element: &ax::Element,
+    name: &str,
+    stopped: &dyn Fn() -> bool,
+    before_write: impl FnOnce(),
+    check_focus: impl FnMut() -> Result<(), E>,
+) -> Result<Result<(), WriteError>, E> {
     if stopped() {
-        return Err(BesideError::Stopped);
+        return Ok(Err(WriteError::Stopped));
     }
-    if ax::actions(element).iter().any(|a| a == "AXCancel") {
-        match ax::try_action_if(element, "AXCancel", || !stopped()) {
-            None if stopped() => return Err(BesideError::Stopped),
-            Some(true) => return Ok(()),
-            None | Some(false) => {}
-        }
+    let result = if ax::actions(element).iter().any(|a| a == "AXCancel") {
+        ax::action_result_if(element, "AXCancel", || {
+            if stopped() {
+                return false;
+            }
+            before_write();
+            !stopped()
+        })
+    } else {
+        Some(ax::Action::NotTaken)
+    };
+    handle_write_result_with(
+        result,
+        stopped,
+        check_focus,
+        || format!("\"{name}\" has no cancel action, so Escape can't reach it without a key event"),
+        |err| format!("\"{name}\" answered AXCancel with an error ({err:?})"),
+        |check_focus| {
+            if stopped() {
+                return Ok(Err(WriteError::Stopped));
+            }
+            check_focus()?;
+            Ok(Ok(()))
+        },
+    )
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::{WriteError, finish_insert_with, handle_write_result_with, poll_after_write_with};
+    use crate::mac::ax;
+    use objc2_application_services::AXError;
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    #[test]
+    fn focus_theft_immediately_after_write_aborts_before_any_poll_or_sleep() {
+        let checks = Cell::new(0);
+        let polls = Cell::new(0);
+        let sleeps = Cell::new(0);
+        let got: Result<Result<(), WriteError>, &str> = poll_after_write_with(
+            &|| false,
+            || {
+                checks.set(checks.get() + 1);
+                Err("stolen")
+            },
+            || {
+                polls.set(polls.get() + 1);
+                None
+            },
+            |_| sleeps.set(sleeps.get() + 1),
+            || Duration::ZERO,
+            Duration::from_millis(1500),
+            || "timed out".into(),
+        );
+        assert_eq!(got, Err("stolen"));
+        assert_eq!(checks.get(), 1);
+        assert_eq!(polls.get(), 0);
+        assert_eq!(sleeps.get(), 0);
     }
-    Err(BesideError::Failed(format!(
-        "\"{}\" has no cancel action, so Escape can't reach it without a key event",
-        label(element)
-    )))
+
+    #[test]
+    fn poll_timeout_still_checks_focus_and_returns_unverified() {
+        let checks = Cell::new(0);
+        let ticks = Cell::new(0u64);
+        let got: Result<Result<(), WriteError>, &str> = poll_after_write_with(
+            &|| false,
+            || {
+                checks.set(checks.get() + 1);
+                Ok(())
+            },
+            || None,
+            |_| ticks.set(ticks.get() + 1),
+            || Duration::from_millis(ticks.get() * 500),
+            Duration::from_millis(1500),
+            || "timed out".into(),
+        );
+        assert_eq!(got, Ok(Err(WriteError::Unverified("timed out".into()))));
+        assert_eq!(checks.get(), 2);
+
+        // And if focus was stolen by the time polling timed out, theft wins.
+        let checks = Cell::new(0);
+        let ticks = Cell::new(0u64);
+        let got: Result<Result<(), WriteError>, &str> = poll_after_write_with(
+            &|| false,
+            || {
+                let n = checks.get() + 1;
+                checks.set(n);
+                if n == 2 { Err("stolen") } else { Ok(()) }
+            },
+            || None,
+            |_| ticks.set(ticks.get() + 1),
+            || Duration::from_millis(ticks.get() * 500),
+            Duration::from_millis(1500),
+            || "timed out".into(),
+        );
+        assert_eq!(got, Err("stolen"));
+    }
+
+    #[test]
+    fn unsure_ax_write_checks_focus_immediately_and_returns_unverified_not_refused() {
+        // Timed-out / CannotComplete write that did NOT steal focus -> Unverified (never Refused/replayed).
+        let checks = Cell::new(0);
+        let done_ran = Cell::new(false);
+        let got: Result<Result<(), WriteError>, &str> = handle_write_result_with(
+            Some(ax::Action::Unsure(AXError::CannotComplete)),
+            &|| false,
+            || {
+                checks.set(checks.get() + 1);
+                Ok(())
+            },
+            || "refused".into(),
+            |e| format!("unsure {e:?}"),
+            |_| {
+                done_ran.set(true);
+                Ok(Ok(()))
+            },
+        );
+        assert_eq!(checks.get(), 1);
+        assert!(!done_ran.get());
+        assert!(matches!(got, Ok(Err(WriteError::Unverified(_)))));
+
+        // Timed-out write that DID steal focus -> returns focus theft error immediately.
+        let got: Result<Result<(), WriteError>, &str> = handle_write_result_with(
+            Some(ax::Action::Unsure(AXError::CannotComplete)),
+            &|| false,
+            || Err("stolen"),
+            || "refused".into(),
+            |e| format!("unsure {e:?}"),
+            |_| Ok(Ok(())),
+        );
+        assert_eq!(got, Err("stolen"));
+
+        // Definite refusal (NotTaken) -> Refused without running poll or check_focus.
+        let checks = Cell::new(0);
+        let got: Result<Result<(), WriteError>, &str> = handle_write_result_with(
+            Some(ax::Action::NotTaken),
+            &|| false,
+            || {
+                checks.set(checks.get() + 1);
+                Ok(())
+            },
+            || "refused".into(),
+            |e| format!("unsure {e:?}"),
+            |_| Ok(Ok(())),
+        );
+        assert_eq!(checks.get(), 0);
+        assert_eq!(got, Ok(Err(WriteError::Refused("refused".into()))));
+
+        // Takeover abort (None + stopped) -> Stopped without calling check_focus.
+        let checks = Cell::new(0);
+        let got: Result<Result<(), WriteError>, &str> = handle_write_result_with(
+            None,
+            &|| true,
+            || {
+                checks.set(checks.get() + 1);
+                Ok(())
+            },
+            || "refused".into(),
+            |e| format!("unsure {e:?}"),
+            |_| Ok(Ok(())),
+        );
+        assert_eq!(checks.get(), 0);
+        assert_eq!(got, Ok(Err(WriteError::Stopped)));
+    }
+
+    #[test]
+    fn insert_checks_focus_again_after_final_ax_value_readback() {
+        let checks = Cell::new(0);
+        let read_ran = Cell::new(false);
+        let got: Result<Result<super::Selection, WriteError>, &str> = finish_insert_with(
+            &|| false,
+            || Some(true),
+            || {
+                assert_eq!(
+                    checks.get(),
+                    1,
+                    "must check focus immediately after caret write"
+                );
+                read_ran.set(true);
+                "hello".to_string()
+            },
+            || {
+                let n = checks.get() + 1;
+                checks.set(n);
+                if n == 2 {
+                    Err("stolen-during-final-read")
+                } else {
+                    Ok(())
+                }
+            },
+            5,
+        );
+        assert!(read_ran.get());
+        assert_eq!(checks.get(), 2);
+        assert_eq!(got, Err("stolen-during-final-read"));
+    }
 }
