@@ -25,10 +25,21 @@ impl AeroSpace {
             .map(|executable| AeroSpace { executable })
     }
 
-    pub fn move_to_monitor(&self, window: u32, monitor: &str) -> Result<(), String> {
+    pub fn move_to_monitor_if(
+        &self,
+        window: u32,
+        monitor: &str,
+        still_valid: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        if !still_valid() {
+            return Err("the display ended".into());
+        }
         let workspace = self
             .visible_workspace(monitor)?
             .ok_or_else(|| format!("no visible workspace on monitor {monitor}"))?;
+        if !still_valid() {
+            return Err("the display ended".into());
+        }
         log::debug!("aerospace: window {window} to workspace {workspace} on monitor {monitor}");
         self.move_window(window, &workspace)
     }

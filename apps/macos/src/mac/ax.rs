@@ -330,6 +330,25 @@ fn set_attribute_answer(element: &AXUIElement, name: &str, value: &CFType) -> AX
     unsafe { element.set_attribute_value(&name, value) }
 }
 
+/// Take the process's App Turn, re-check `allowed`, and set the attribute
+/// only if `allowed` still returns `true`, returning `None` when aborted
+/// before mutating Accessibility.
+fn set_attribute_answer_if(
+    element: &AXUIElement,
+    name: &str,
+    value: &CFType,
+    allowed: impl FnOnce() -> bool,
+) -> Option<AXError> {
+    if !input_turn(element) {
+        return Some(AXError::CannotComplete);
+    }
+    if !allowed() {
+        return None;
+    }
+    let name = CFString::from_str(name);
+    Some(unsafe { element.set_attribute_value(&name, value) })
+}
+
 pub fn perform(element: &AXUIElement, action: &str) -> bool {
     if !input_turn(element) {
         return false;
@@ -844,9 +863,29 @@ pub fn set_position(element: &AXUIElement, x: f64, y: f64) -> bool {
         .is_some_and(|v| set_attribute(element, "AXPosition", &v))
 }
 
+fn set_position_if(
+    element: &AXUIElement,
+    x: f64,
+    y: f64,
+    allowed: impl FnOnce() -> bool,
+) -> Option<bool> {
+    let v = ax_value(AXValueType::CGPoint, &CGPoint::new(x, y))?;
+    set_attribute_if(element, "AXPosition", &v, allowed)
+}
+
 pub fn set_size(element: &AXUIElement, width: f64, height: f64) -> bool {
     ax_value(AXValueType::CGSize, &CGSize::new(width, height))
         .is_some_and(|v| set_attribute(element, "AXSize", &v))
+}
+
+fn set_size_if(
+    element: &AXUIElement,
+    width: f64,
+    height: f64,
+    allowed: impl FnOnce() -> bool,
+) -> Option<bool> {
+    let v = ax_value(AXValueType::CGSize, &CGSize::new(width, height))?;
+    set_attribute_if(element, "AXSize", &v, allowed)
 }
 
 // MARK: Windows
@@ -855,6 +894,18 @@ pub fn set_size(element: &AXUIElement, width: f64, height: f64) -> bool {
 /// Unhide an app, whatever its activation policy, without activating it.
 pub fn show_app(pid: i32) {
     set_attribute(&application(pid), "AXHidden", CFBoolean::new(false));
+}
+
+/// Like `show_app`, re-checking `still_valid()` before and after waiting for
+/// the App Turn so an ended display or Takeover never writes `AXHidden` past
+/// cancellation.
+pub fn show_app_if(pid: i32, still_valid: impl Fn() -> bool) -> Option<bool> {
+    set_attribute_if(
+        &application(pid),
+        "AXHidden",
+        CFBoolean::new(false),
+        still_valid,
+    )
 }
 
 /// Whether a window is an ordinary one, not a panel, dialog or borderless
@@ -1319,6 +1370,52 @@ pub fn drag_slider(
     } else {
         Err("The slider's accessibility value change was not confirmed. Inspect its current value before retrying; no fallback drag was sent.".into())
     }
+}
+
+/// Like `with_moves_direct`, re-checking `still_valid()` before disabling
+/// `AXEnhancedUserInterface` (including inside the App Turn acquisition) so
+/// an ended display or Takeover never writes `AXEnhancedUserInterface` after
+/// cancellation. Restores `AXEnhancedUserInterface` only when this call
+/// actually cleared it.
+fn with_moves_direct_if<T>(
+    window: &AXUIElement,
+    timeout_secs: Option<f32>,
+    still_valid: &dyn Fn() -> bool,
+    f: impl FnOnce() -> Result<T, MoveError>,
+) -> Result<T, MoveError> {
+    if !still_valid() {
+        return Err(MoveError::Cancelled);
+    }
+    let mut pid = 0;
+    let app = (unsafe { window.pid(NonNull::from(&mut pid)) } == AXError::Success).then(|| {
+        let app = application(pid);
+        if let Some(timeout) = timeout_secs {
+            unsafe { app.set_messaging_timeout(timeout) };
+        }
+        app
+    });
+    let enhanced = app.as_ref().is_some_and(|app| {
+        attribute(app, "AXEnhancedUserInterface")
+            .and_then(|v| v.downcast_ref::<CFBoolean>().map(|b| b.as_bool()))
+            == Some(true)
+    });
+    let mut cleared = false;
+    if let (true, Some(app)) = (enhanced, app.as_ref()) {
+        let Some(ans) = set_attribute_answer_if(
+            app,
+            "AXEnhancedUserInterface",
+            CFBoolean::new(false),
+            still_valid,
+        ) else {
+            return Err(MoveError::Cancelled);
+        };
+        cleared = ans == AXError::Success;
+    }
+    let result = f();
+    if cleared && let Some(app) = app.as_ref() {
+        set_attribute(app, "AXEnhancedUserInterface", CFBoolean::new(true));
+    }
+    result
 }
 
 /// While VoiceOver's AXEnhancedUserInterface is on, Chromium animates
@@ -1993,6 +2090,8 @@ fn has_title_bar(window: &AXUIElement) -> bool {
 pub enum MoveError {
     NoWindow,
     Rejected,
+    /// The display ended or entered Takeover before the AX write ran.
+    Cancelled,
     /// Sent off the Agent Displays, the window is still on one. It stays
     /// claimed there.
     StillOnAgentDisplay,
@@ -2003,6 +2102,7 @@ impl std::fmt::Display for MoveError {
         f.write_str(match self {
             MoveError::NoWindow => "no such window",
             MoveError::Rejected => "the app rejected the change",
+            MoveError::Cancelled => "the display ended",
             MoveError::StillOnAgentDisplay => "the window is still on an Agent Display",
         })
     }
@@ -2074,14 +2174,47 @@ pub fn set_minimized(window: &AXUIElement, minimized: bool) -> bool {
     set_attribute(window, "AXMinimized", CFBoolean::new(minimized))
 }
 
+/// Like `set_minimized`, returning `None` if `still_valid()` turns false before
+/// or while waiting for the App Turn so no `AXMinimized` write fires past
+/// cancellation.
+pub fn set_minimized_if(
+    window: &AXUIElement,
+    minimized: bool,
+    still_valid: impl Fn() -> bool,
+) -> Option<bool> {
+    set_attribute_if(
+        window,
+        "AXMinimized",
+        CFBoolean::new(minimized),
+        still_valid,
+    )
+}
+
 pub fn move_into(target: WindowTarget, bounds: Rect) -> Result<(), MoveError> {
+    move_into_if(target, bounds, || true)
+}
+
+/// Like `move_into`, re-checking `still_valid()` after AX window lookup and
+/// after App Turn acquisition immediately before each `AXPosition`/`AXSize`
+/// mutation so an ended display or Takeover never moves a window.
+pub fn move_into_if(
+    target: WindowTarget,
+    bounds: Rect,
+    still_valid: impl Fn() -> bool,
+) -> Result<(), MoveError> {
     // A removed display has empty bounds; the window would land in a
     // corner of the main screen.
     if bounds.width <= 80.0 || bounds.height <= 80.0 {
         return Err(MoveError::Rejected);
     }
+    if !still_valid() {
+        return Err(MoveError::Cancelled);
+    }
     let window = window_element(target).ok_or(MoveError::NoWindow)?;
-    move_element_into(&window, bounds)
+    if !still_valid() {
+        return Err(MoveError::Cancelled);
+    }
+    move_element_into_if(&window, bounds, &still_valid)
 }
 
 /// Move every window of `pid` into `bounds`; how many there were.
@@ -2098,12 +2231,28 @@ pub fn move_all_into(pid: i32, bounds: Rect) -> usize {
 /// else keeps its claim until it is off every claimed display, and keeps it
 /// when it doesn't get off. Blocking.
 pub fn move_element_into(window: &AXUIElement, bounds: Rect) -> Result<(), MoveError> {
+    move_element_into_if(window, bounds, &|| true)
+}
+
+pub fn move_element_into_if(
+    window: &AXUIElement,
+    bounds: Rect,
+    still_valid: &dyn Fn() -> bool,
+) -> Result<(), MoveError> {
     if bounds.width <= 80.0 || bounds.height <= 80.0 {
         return Err(MoveError::Rejected);
     }
+    if !still_valid() {
+        return Err(MoveError::Cancelled);
+    }
     let id = window_id(window);
+    if !still_valid() {
+        return Err(MoveError::Cancelled);
+    }
     let onto_claimed = id.is_some_and(|id| super::claims::moving_into(id, bounds));
-    let moved = with_moves_direct(window, None, || fit_into(window, bounds));
+    let moved = with_moves_direct_if(window, None, still_valid, || {
+        fit_into_if(window, bounds, still_valid)
+    });
     match id {
         Some(id) if !onto_claimed && super::claims::display_of(id).is_some() => {
             let off = super::claims::release_once_off(id, moved.is_ok());
@@ -2117,18 +2266,32 @@ pub fn move_element_into(window: &AXUIElement, bounds: Rect) -> Result<(), MoveE
     }
 }
 
-fn fit_into(window: &AXUIElement, bounds: Rect) -> Result<(), MoveError> {
+fn fit_into_if(
+    window: &AXUIElement,
+    bounds: Rect,
+    still_valid: &dyn Fn() -> bool,
+) -> Result<(), MoveError> {
     let area = bounds.inset(40.0, 40.0);
     let size = attribute(window, "AXSize")
         .and_then(|v| size_value(&v))
         .unwrap_or(CGSize::new(800.0, 600.0));
     let fitted = (size.width.min(area.width), size.height.min(area.height));
     let (mid_x, mid_y) = area.mid();
-    if !set_position(window, mid_x - fitted.0 / 2.0, mid_y - fitted.1 / 2.0) {
-        return Err(MoveError::Rejected);
+    match set_position_if(
+        window,
+        mid_x - fitted.0 / 2.0,
+        mid_y - fitted.1 / 2.0,
+        still_valid,
+    ) {
+        None if !still_valid() => return Err(MoveError::Cancelled),
+        None | Some(false) => return Err(MoveError::Rejected),
+        Some(true) => {}
     }
-    if fitted != (size.width, size.height) {
-        set_size(window, fitted.0, fitted.1);
+    if fitted != (size.width, size.height)
+        && set_size_if(window, fitted.0, fitted.1, still_valid).is_none()
+        && !still_valid()
+    {
+        return Err(MoveError::Cancelled);
     }
     Ok(())
 }
@@ -2198,23 +2361,37 @@ pub fn set_frame_holding_gate(window: &AXUIElement, frame: Rect) -> bool {
 /// answers to the one before: Chromium answers with an error and takes the
 /// frame anyway (#167). An error means some write was refused, and only the
 /// frame the window has after says what happened.
-pub fn set_frame_asked(target: WindowTarget, frame: Rect) -> Result<(), MoveError> {
+/// Like `set_frame_asked`, re-checking `still_valid()` after AX window lookup
+/// and after App Turn acquisition immediately before each `AXPosition` and
+/// `AXSize` write so an ended display or Takeover never mutates the frame.
+pub fn set_frame_asked_if(
+    target: WindowTarget,
+    frame: Rect,
+    still_valid: impl Fn() -> bool,
+) -> Result<(), MoveError> {
+    if !still_valid() {
+        return Err(MoveError::Cancelled);
+    }
     let window = window_element(target).ok_or(MoveError::NoWindow)?;
-    let write = |name: &str, value: Option<CFRetained<AXValue>>| match value {
-        Some(value) => set_attribute_answer(&window, name, &value),
-        None => AXError::IllegalArgument,
+    if !still_valid() {
+        return Err(MoveError::Cancelled);
+    }
+    let write = |name: &str, value: Option<CFRetained<AXValue>>| -> Result<AXError, MoveError> {
+        let Some(value) = value else {
+            return Ok(AXError::IllegalArgument);
+        };
+        set_attribute_answer_if(&window, name, &value, &still_valid).ok_or(MoveError::Cancelled)
     };
     let at = || ax_value(AXValueType::CGPoint, &CGPoint::new(frame.x, frame.y));
-    let answers = with_moves_direct(&window, None, || {
-        [
-            write("AXPosition", at()),
-            write(
-                "AXSize",
-                ax_value(AXValueType::CGSize, &CGSize::new(frame.width, frame.height)),
-            ),
-            write("AXPosition", at()),
-        ]
-    });
+    let answers = with_moves_direct_if(&window, None, &still_valid, || {
+        let first = write("AXPosition", at())?;
+        let second = write(
+            "AXSize",
+            ax_value(AXValueType::CGSize, &CGSize::new(frame.width, frame.height)),
+        )?;
+        let third = write("AXPosition", at())?;
+        Ok([first, second, third])
+    })?;
     if answers.iter().all(|a| *a == AXError::Success) {
         Ok(())
     } else {

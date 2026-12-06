@@ -286,6 +286,8 @@ pub struct Ticket {
 pub struct Moved {
     pub from: DisplayId,
     pub to: DisplayId,
+    from_lifetime: u64,
+    to_lifetime: u64,
     pub target: WindowTarget,
     /// The source display's record of the window, if it had one.
     record: Option<Record>,
@@ -1152,6 +1154,17 @@ impl<H> Displays<H> {
         }
     }
 
+    /// Why display `(id, lifetime)` ended, even if handle `id` was later
+    /// reused by a newer lifetime (which clears `id` from `endings`).
+    pub fn ended_reason_for_lifetime(&self, id: DisplayId, lifetime: u64) -> Option<EndReason> {
+        if let Some(d) = self.get(id)
+            && d.lifetime == lifetime
+        {
+            return d.ended;
+        }
+        self.endings.reason_for_lifetime(lifetime)
+    }
+
     /// A task title none of the session's live displays has: "Book
     /// flights 2" beside "Book flights", so their Display Labels differ.
     pub fn distinct_title(&self, session_key: &str, title: &str) -> String {
@@ -1380,6 +1393,7 @@ impl<H> Displays<H> {
             return false;
         }
         let kind = display.kind;
+        let lifetime = display.lifetime;
         let tracks_windows = kind.capabilities().tracks_windows;
         let key = display.owner.as_ref().map(|o| o.session_key.clone());
         display.disconnected_at_ms = None;
@@ -1387,6 +1401,7 @@ impl<H> Displays<H> {
         display.takeover = false;
         display.pointer = None;
         self.endings.record(id, kind, reason, key.clone());
+        self.endings.record_lifetime(lifetime, reason);
         if tracks_windows && let Some(key) = key {
             self.sessions.leave(&key, id);
             // Only the agent's own end_display hands its apps on. A display
@@ -1981,6 +1996,8 @@ impl<H> Displays<H> {
             home: None,
             left: false,
         });
+        let from_lifetime = self.get(from).map_or(0, |d| d.lifetime);
+        let to_lifetime = self.get(to).map_or(0, |d| d.lifetime);
         if let Some(d) = self.get_mut(from) {
             d.forget(target.window_id);
         }
@@ -2002,6 +2019,8 @@ impl<H> Displays<H> {
         Ok(Moved {
             from,
             to,
+            from_lifetime,
+            to_lifetime,
             target,
             record,
             before_to,
@@ -2041,7 +2060,13 @@ impl<H> Displays<H> {
     pub fn undo_move(&mut self, moved: Moved) {
         let window = moved.target.window_id;
         let untouched = |d: &Display<H>| !d.returned.contains(&window);
-        if let Some(d) = self.get_mut(moved.to).filter(|d| untouched(d)) {
+        let to_same = self
+            .get(moved.to)
+            .is_some_and(|d| d.lifetime == moved.to_lifetime);
+        let from_same = self
+            .get(moved.from)
+            .is_some_and(|d| d.lifetime == moved.from_lifetime);
+        if to_same && let Some(d) = self.get_mut(moved.to).filter(|d| untouched(d)) {
             match moved.before_to {
                 Some(record) => {
                     d.records.insert(window, record);
@@ -2049,13 +2074,16 @@ impl<H> Displays<H> {
                 None => d.forget(window),
             }
         }
-        if let Some(record) = moved.record
+        if from_same
+            && let Some(record) = moved.record
             && let Some(d) = self.get_mut(moved.from).filter(|d| untouched(d))
             && !d.records.contains_key(&window)
         {
             d.records.insert(window, record);
         }
-        self.turns.moved_within(window, moved.to, moved.from);
+        if to_same && from_same {
+            self.turns.moved_within(window, moved.to, moved.from);
+        }
         self.publish_recorded_owners();
     }
 

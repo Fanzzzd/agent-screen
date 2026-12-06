@@ -49,15 +49,19 @@ pub enum Place {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Transfer {
     pub from: DisplayId,
+    /// Lifetime of `from` when the transfer began.
+    pub from_lifetime: u64,
     pub to: DisplayId,
+    /// Lifetime of `to` when the transfer began.
+    to_lifetime: u64,
     pub target: WindowTarget,
     /// The record `to` now has: a Handover from the user stays one, with
     /// its return location.
     pub record: Record,
-    /// The records the holder's side had, by display.
-    removed: Vec<(DisplayId, Record)>,
-    /// Whether each display marked as given away had it so before.
-    given_before: Vec<(DisplayId, bool)>,
+    /// The records the holder's side had, by `(display, lifetime)`.
+    removed: Vec<(DisplayId, u64, Record)>,
+    /// Whether each display marked as given away had it so before, by `(display, lifetime)`.
+    given_before: Vec<(DisplayId, u64, bool)>,
     /// `to`'s record of the window before, if it had one.
     before_to: Option<Record>,
     /// `to` had the window as one the user took back.
@@ -65,6 +69,9 @@ pub struct Transfer {
     /// The mark that keeps a second move of the window out until this one
     /// finishes or is undone.
     serial: u64,
+    /// Turn-slot move token owned by this transfer so stale cleanup never
+    /// clears a newer turn's `moving` flag after Take Back.
+    pub move_token: Option<u64>,
 }
 
 /// Whether the user's words, as the agent relayed them, name the app: one
@@ -297,17 +304,18 @@ impl<H> Displays<H> {
             .collect();
         for id in ids.iter().copied().chain(quiet) {
             let Some(d) = self.get_mut(id) else { continue };
+            let lt = d.lifetime;
             if let Some(record) = d.records.remove(&window) {
-                removed.push((id, record));
+                removed.push((id, lt, record));
             }
             let fresh = d.given.insert(window);
-            given_before.push((id, !fresh));
+            given_before.push((id, lt, !fresh));
         }
         let handover = removed
             .iter()
-            .find(|(id, _)| *id == from)
+            .find(|(id, _, _)| *id == from)
             .or(removed.first())
-            .map(|(_, r)| r)
+            .map(|(_, _, r)| r)
             .filter(|r| r.origin == Origin::HandedOver);
         let record = Record {
             target,
@@ -333,13 +341,16 @@ impl<H> Displays<H> {
             .map(|d| d.id)
             .collect();
         for id in mine {
-            if let Some(d) = self.get_mut(id)
-                && d.given.remove(&window)
-            {
-                given_before.push((id, true));
+            if let Some(d) = self.get_mut(id) {
+                let lt = d.lifetime;
+                if d.given.remove(&window) {
+                    given_before.push((id, lt, true));
+                }
             }
         }
+        let from_lifetime = self.get(from).map_or(0, |d| d.lifetime);
         let d = self.get_mut(to).expect("checked live");
+        let to_lifetime = d.lifetime;
         let before_to = d.records.insert(window, record.clone());
         let was_returned = d.returned.remove(&window);
         d.handover_serial += 1;
@@ -351,7 +362,9 @@ impl<H> Displays<H> {
         self.publish_recorded_owners();
         Ok(Transfer {
             from,
+            from_lifetime,
             to,
+            to_lifetime,
             target,
             record,
             removed,
@@ -359,6 +372,7 @@ impl<H> Displays<H> {
             before_to,
             was_returned,
             serial,
+            move_token: None,
         })
     }
 
@@ -366,6 +380,7 @@ impl<H> Displays<H> {
     pub fn finish_transfer(&mut self, transfer: &Transfer) {
         let window = transfer.target.window_id;
         if let Some(d) = self.get_mut(transfer.to)
+            && d.lifetime == transfer.to_lifetime
             && d.handing_over.get(&window) == Some(&transfer.serial)
         {
             d.handing_over.remove(&window);
@@ -373,14 +388,15 @@ impl<H> Displays<H> {
     }
 
     /// The window didn't reach display `to`: put the records back, unless
-    /// the user took the window back or it was placed again since. A
-    /// regather may have marked the record as left on its own meanwhile
-    /// (`mark_left_on`): that is still the transfer's record, and the mark
-    /// is kept.
+    /// the user took the window back, the display was replaced (lifetime
+    /// changed), or it was placed again since. A regather may have marked
+    /// the record as left on its own meanwhile (`mark_left_on`): that is
+    /// still the transfer's record, and the mark is kept.
     pub fn undo_transfer(&mut self, transfer: Transfer) {
         let window = transfer.target.window_id;
         self.finish_transfer(&transfer);
         if let Some(d) = self.get_mut(transfer.to)
+            && d.lifetime == transfer.to_lifetime
             && let Some(left) = d
                 .records
                 .get(&window)
@@ -404,8 +420,10 @@ impl<H> Displays<H> {
                 d.returned.insert(window);
             }
         }
-        for (id, before) in transfer.given_before {
-            if let Some(d) = self.get_mut(id) {
+        for (id, saved_lt, before) in transfer.given_before {
+            if let Some(d) = self.get_mut(id)
+                && d.lifetime == saved_lt
+            {
                 if before {
                     d.given.insert(window);
                 } else {
@@ -413,8 +431,9 @@ impl<H> Displays<H> {
                 }
             }
         }
-        for (id, record) in transfer.removed {
+        for (id, saved_lt, record) in transfer.removed {
             if let Some(d) = self.get_mut(id)
+                && d.lifetime == saved_lt
                 && !d.records.contains_key(&window)
                 && !d.returned.contains(&window)
             {

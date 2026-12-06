@@ -201,22 +201,8 @@ impl ServerHandler for Host {
         });
         let (outcome, turns) = control::SESSION_KEY.scope(session.key.clone(), run).await;
         let outcome = tools::with_turns(outcome, &turns).map_err(|error| {
-            // The restarted app doesn't know the display: whatever it
-            // says, "not_found", or "locked" before it looks, the
-            // display ended when the app quit. "unavailable": it
-            // hasn't restarted yet.
             let display = args.get("display_id").and_then(Value::as_i64);
-            if let Some(id) = display
-                && error.code != "unavailable"
-                && let Some(kind) = self
-                    .control
-                    .ledger()
-                    .ended_with_app(id as u64, &session.key)
-            {
-                tools::ended_with_app(id, kind)
-            } else {
-                error
-            }
+            map_ended_with_app(error, display, &session.key, self.control.ledger())
         });
         let result = match outcome {
             Ok(Output::Object(mut object)) => {
@@ -254,6 +240,30 @@ impl Host {
             }),
             None => json!({ "status": "none", "control_protocol_version": 1 }),
         }
+    }
+}
+
+/// Rewrite an error naming a display that ended when the app quit.
+///
+/// The restarted app doesn't know a prior run's display ("not_found", or
+/// "locked" before it looks), whereas `"ended"` means the current running app
+/// explicitly knows the display lived and ended in this run (e.g. detached by
+/// the user through another pipe) and already gave its authoritative reason.
+/// `"unavailable"` means the app hasn't restarted yet.
+fn map_ended_with_app(
+    error: control::ControlError,
+    display: Option<i64>,
+    session_key: &str,
+    ledger: &Ledger,
+) -> control::ControlError {
+    if let Some(id) = display
+        && error.code != "unavailable"
+        && !(error.code == "ended" && error.current_run)
+        && let Some(kind) = ledger.ended_with_app(id as u64, session_key)
+    {
+        tools::ended_with_app(id, kind)
+    } else {
+        error
     }
 }
 
@@ -323,5 +333,38 @@ mod tests {
         ] {
             assert!(instructions.contains(words), "{words}");
         }
+    }
+
+    #[test]
+    fn ended_error_from_current_app_is_not_rewritten_as_app_quit() {
+        use agent_screen_model::model::DisplayKind;
+
+        let ledger = Ledger::default();
+        ledger.connected();
+        ledger.made_display(1, DisplayKind::User, "s", false);
+        // App restarts; another pipe reattaches and the user detaches screen 1,
+        // so this surviving v1 host never saw the reattachment in its ledger.
+        ledger.connected();
+        assert_eq!(ledger.ended_with_app(1, "s"), Some(DisplayKind::User));
+
+        let detach_msg = "the user detached screen 1, so stop working on the user's screen; ask the user before you call use_display again";
+        let ended = control::ControlError::new("ended", detach_msg).with_current_run(true);
+        let mapped = map_ended_with_app(ended, Some(1), "s", &ledger);
+        assert_eq!(mapped.code, "ended");
+        assert_eq!(mapped.message, detach_msg);
+
+        // Another session's reuse + end_display (`current_run: false`) must NOT
+        // mask session `s`'s genuine app-quit error.
+        let other_ended = control::ControlError::new(
+            "ended",
+            "screen 1 has ended: the session that attached to it called end_display",
+        );
+        let mapped_other = map_ended_with_app(other_ended, Some(1), "s", &ledger);
+        assert!(mapped_other.message.contains("Agent Screen app quit"));
+
+        // By contrast, "not_found" from the restarted app still maps to app quit.
+        let missing = control::ControlError::new("not_found", "screen 1 is not attached");
+        let mapped_missing = map_ended_with_app(missing, Some(1), "s", &ledger);
+        assert!(mapped_missing.message.contains("Agent Screen app quit"));
     }
 }

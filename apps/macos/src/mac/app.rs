@@ -707,6 +707,22 @@ pub fn unhide(pid: i32) {
     super::ax::show_app(pid);
 }
 
+/// Like `unhide`, checking `still_valid()` immediately before `app.unhide()`
+/// and through `ax::show_app_if` so waiting for App Turn past cancellation
+/// never writes `AXHidden`.
+pub fn unhide_if(pid: i32, still_valid: impl Fn() -> bool) -> bool {
+    if !still_valid() {
+        return false;
+    }
+    if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
+        if !still_valid() {
+            return false;
+        }
+        app.unhide();
+    }
+    super::ax::show_app_if(pid, still_valid).is_some()
+}
+
 /// An app by bundle id or name, as an .app path.
 pub fn resolve(app: &str) -> Option<PathBuf> {
     let home = std::env::var("HOME").unwrap_or_default();

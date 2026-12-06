@@ -234,11 +234,17 @@ pub struct Waiter {
     /// it, so nothing arrives unasked.
     pub in_flight: bool,
     pub last_call_ms: u64,
+    /// Monotonic token assigned on `join` so stale cleanup from an earlier
+    /// transfer or wait call cannot mark a newer waiter inactive after Take Back.
+    pub call_token: u64,
 }
 
 /// One window that has a turn, a visit or a line.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Slot {
+    /// Monotonic identity for this turn slot (changes if forgotten by Take Back
+    /// and recreated later).
+    pub slot_id: u64,
     /// The display that has it.
     pub holder: DisplayId,
     pub pid: i32,
@@ -250,14 +256,18 @@ pub struct Slot {
     pub waiters: Vec<Waiter>,
     /// A move runs: one at a time per window.
     pub moving: bool,
+    /// Monotonic token for the active move so stale transfer cleanup cannot
+    /// clear a newer turn slot's `moving` flag after Take Back.
+    move_token: Option<u64>,
     /// After a restart, the session key of the session it goes back to,
     /// until that session has a live display again.
     pub from_key: Option<String>,
 }
 
 impl Slot {
-    fn new(holder: DisplayId, pid: i32, app: &str) -> Self {
+    fn new(slot_id: u64, holder: DisplayId, pid: i32, app: &str) -> Self {
         Slot {
+            slot_id,
             holder,
             pid,
             app: app.to_string(),
@@ -266,6 +276,7 @@ impl Slot {
             away: None,
             waiters: Vec::new(),
             moving: false,
+            move_token: None,
             from_key: None,
         }
     }
@@ -367,6 +378,9 @@ pub struct Turns {
     /// By display and window; window 0 for a display-wide call (rule 7).
     usage: BTreeMap<(DisplayId, WindowId), Usage>,
     events: Vec<Event>,
+    next_move_token: u64,
+    next_slot_id: u64,
+    next_call_token: u64,
 }
 
 /// One saved turn: the holder, the window, its state and the session key
@@ -478,10 +492,11 @@ impl Turns {
         app: &str,
         turn: Turn,
     ) -> bool {
-        let slot = self
-            .slots
-            .entry(window)
-            .or_insert_with(|| Slot::new(display, pid, app));
+        let next_slot_id = &mut self.next_slot_id;
+        let slot = self.slots.entry(window).or_insert_with(|| {
+            *next_slot_id += 1;
+            Slot::new(*next_slot_id, display, pid, app)
+        });
         if slot.app.is_empty() {
             slot.app = app.to_string();
         }
@@ -499,8 +514,28 @@ impl Turns {
         }
     }
 
+    /// Ensure a turn slot exists for `window` held by `holder` without touching
+    /// `waiters` or rotating any in-flight waiter's `call_token` (used when
+    /// `turn_transfer` starts a move for a waiter that already called `join`,
+    /// or for a return move where `to` is not a waiter).
+    pub fn ensure_slot(&mut self, window: WindowId, holder: DisplayId, pid: i32, app: &str) {
+        let next_slot_id = &mut self.next_slot_id;
+        let slot = self.slots.entry(window).or_insert_with(|| {
+            *next_slot_id += 1;
+            Slot::new(*next_slot_id, holder, pid, app)
+        });
+        if !slot.moving {
+            slot.holder = holder;
+        }
+        if slot.app.is_empty() {
+            slot.app = app.to_string();
+        }
+    }
+
     /// Display `waiter` asks for `window`, which `holder` has: a place in
-    /// line, first come first served, one per session (rule 8).
+    /// line, first come first served, one per session (rule 8). Returns a
+    /// monotonic call token so only this wait/transfer's cleanup can clear
+    /// its `in_flight` flag (`leave_call_token`).
     pub fn join(
         &mut self,
         window: WindowId,
@@ -509,29 +544,35 @@ impl Turns {
         app: &str,
         waiter: DisplayId,
         now_ms: u64,
-    ) {
-        let slot = self
-            .slots
-            .entry(window)
-            .or_insert_with(|| Slot::new(holder, pid, app));
+    ) -> u64 {
+        let next_slot_id = &mut self.next_slot_id;
+        let slot = self.slots.entry(window).or_insert_with(|| {
+            *next_slot_id += 1;
+            Slot::new(*next_slot_id, holder, pid, app)
+        });
         if !slot.moving {
             slot.holder = holder;
         }
         if slot.app.is_empty() {
             slot.app = app.to_string();
         }
+        self.next_call_token += 1;
+        let call_token = self.next_call_token;
         match slot.waiters.iter_mut().find(|w| w.display == waiter) {
             Some(w) => {
                 w.in_flight = true;
                 w.last_call_ms = now_ms;
+                w.call_token = call_token;
             }
             None => slot.waiters.push(Waiter {
                 display: waiter,
                 since_ms: now_ms,
                 in_flight: true,
                 last_call_ms: now_ms,
+                call_token,
             }),
         }
+        call_token
     }
 
     /// The waiter's call returned: its place is kept for [`PLACE_MS`].
@@ -544,6 +585,42 @@ impl Turns {
             w.in_flight = false;
             w.last_call_ms = now_ms;
         }
+    }
+
+    /// Mark `waiter` inactive ONLY if its active `call_token` still matches
+    /// `expected_token`, so stale cleanup after Take Back or a newer call
+    /// never clears a newer waiter's `in_flight` flag.
+    pub fn leave_call_token(
+        &mut self,
+        window: WindowId,
+        waiter: DisplayId,
+        expected_token: u64,
+        now_ms: u64,
+    ) -> bool {
+        if let Some(w) = self.slots.get_mut(&window).and_then(|s| {
+            s.waiters
+                .iter_mut()
+                .find(|w| w.display == waiter && w.call_token == expected_token)
+        }) {
+            w.in_flight = false;
+            w.last_call_ms = now_ms;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn waiter_token(&self, window: WindowId, waiter: DisplayId) -> Option<u64> {
+        self.slots
+            .get(&window)?
+            .waiters
+            .iter()
+            .find(|w| w.display == waiter)
+            .map(|w| w.call_token)
+    }
+
+    pub fn slot_id(&self, window: WindowId) -> Option<u64> {
+        self.slots.get(&window).map(|s| s.slot_id)
     }
 
     /// Places whose call ended more than [`PLACE_MS`] ago leave the line;
@@ -562,6 +639,39 @@ impl Turns {
     pub fn set_moving(&mut self, window: WindowId, moving: bool) {
         if let Some(slot) = self.slots.get_mut(&window) {
             slot.moving = moving;
+            if !moving {
+                slot.move_token = None;
+            }
+        }
+    }
+
+    /// Mark `window` as moving and return a unique token so only this transfer's
+    /// cleanup can clear its `moving` flag.
+    pub fn start_moving(&mut self, window: WindowId) -> Option<u64> {
+        let slot = self.slots.get_mut(&window)?;
+        self.next_move_token += 1;
+        let token = self.next_move_token;
+        slot.moving = true;
+        slot.move_token = Some(token);
+        Some(token)
+    }
+
+    /// Whether `window`'s current turn slot is still the exact in-flight move
+    /// identified by `token`.
+    pub fn is_moving_token(&self, window: WindowId, token: u64) -> bool {
+        self.slots
+            .get(&window)
+            .is_some_and(|slot| slot.moving && slot.move_token == Some(token))
+    }
+
+    /// Clear `moving` on `window` ONLY if its slot still holds `token` (never
+    /// clearing a newer turn created after Take Back).
+    pub fn stop_moving(&mut self, window: WindowId, token: u64) {
+        if let Some(slot) = self.slots.get_mut(&window)
+            && slot.move_token == Some(token)
+        {
+            slot.moving = false;
+            slot.move_token = None;
         }
     }
 
@@ -599,10 +709,14 @@ impl Turns {
     /// for it, so a new display that reuses its id inherits nothing.
     pub fn display_removed(&mut self, id: DisplayId) {
         self.display_ended(id);
+        // Leave an in-flight transfer's slot intact until `turn_moved_if` or
+        // transfer rollback settles it (both validate `from_lifetime` so a
+        // replacement display reusing `id` can never inherit ownership or a
+        // return destination).
         let held: Vec<WindowId> = self
             .slots
             .iter()
-            .filter(|(_, s)| s.holder == id)
+            .filter(|(_, s)| s.holder == id && !s.moving)
             .map(|(&w, _)| w)
             .collect();
         for w in held {
@@ -931,12 +1045,12 @@ impl<H> Displays<H> {
         to: DisplayId,
         target: WindowTarget,
         app: &str,
-        now_ms: u64,
+        _now_ms: u64,
     ) -> Result<Transfer, String> {
-        let moved = self.transfer(from, to, target)?;
+        let mut moved = self.transfer(from, to, target)?;
         let w = target.window_id;
-        self.turn_join(w, from, target.pid, app, to, now_ms);
-        self.turns.set_moving(w, true);
+        self.turns.ensure_slot(w, from, target.pid, app);
+        moved.move_token = self.turns.start_moving(w);
         Ok(moved)
     }
 
@@ -979,7 +1093,7 @@ impl<H> Displays<H> {
         app: &str,
         waiter: DisplayId,
         now_ms: u64,
-    ) {
+    ) -> u64 {
         let ours: Vec<DisplayId> = self
             .turns
             .slot(window)
@@ -1001,7 +1115,7 @@ impl<H> Displays<H> {
                 std::mem::replace(&mut first, false)
             });
         }
-        self.turns.join(window, holder, pid, app, waiter, now_ms);
+        self.turns.join(window, holder, pid, app, waiter, now_ms)
     }
 
     /// The non-default turns and returns, for the ledger: the session a
@@ -1047,11 +1161,11 @@ impl<H> Displays<H> {
             else {
                 continue;
             };
-            let slot = self
-                .turns
-                .slots
-                .entry(s.window)
-                .or_insert_with(|| Slot::new(holder, s.pid, &s.app));
+            let next_slot_id = &mut self.turns.next_slot_id;
+            let slot = self.turns.slots.entry(s.window).or_insert_with(|| {
+                *next_slot_id += 1;
+                Slot::new(*next_slot_id, holder, s.pid, &s.app)
+            });
             slot.holder = holder;
             slot.pid = s.pid;
             if slot.app.is_empty() {
@@ -1104,6 +1218,32 @@ impl<H> Displays<H> {
             .collect()
     }
 
+    /// Complete a turn move ONLY if `expected_token` (when provided) still
+    /// matches the slot's in-flight `move_token`, so an older transfer
+    /// continuation can never overwrite a newer turn created after Take Back.
+    /// When `from_lifetime` is provided, verifies the previous holder still
+    /// has that exact display lifetime before saving it as the visit return
+    /// destination or emitting departure events to it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn turn_moved_if(
+        &mut self,
+        window: WindowId,
+        to: DisplayId,
+        why: Why,
+        record: Option<Record>,
+        now_ms: u64,
+        expected_token: Option<u64>,
+        from_lifetime: Option<u64>,
+    ) -> bool {
+        if let Some(tok) = expected_token
+            && !self.turns.is_moving_token(window, tok)
+        {
+            return false;
+        }
+        self.turn_moved_inner(window, to, why, record, now_ms, from_lifetime);
+        true
+    }
+
     /// The window moved to `to` (rules 1, 9, 10, 11, 17): `to` has it at
     /// `use`, or at the turn it left with when it came back. A visit
     /// records the session it goes back to, once; `record` is that
@@ -1116,20 +1256,34 @@ impl<H> Displays<H> {
         record: Option<Record>,
         now_ms: u64,
     ) {
+        self.turn_moved_inner(window, to, why, record, now_ms, None);
+    }
+
+    fn turn_moved_inner(
+        &mut self,
+        window: WindowId,
+        to: DisplayId,
+        why: Why,
+        record: Option<Record>,
+        now_ms: u64,
+        from_lifetime: Option<u64>,
+    ) {
         let to_peer = self.peer_of(to);
         let Some(slot) = self.turns.slots.get(&window) else {
             return;
         };
         let prev = slot.holder;
-        let prev_peer = self.peer_of(prev);
-        let prev_live = self.get(prev).is_some_and(|d| d.is_live());
+        let prev_live = self
+            .get(prev)
+            .is_some_and(|d| d.is_live() && from_lifetime.is_none_or(|lt| d.lifetime == lt));
+        let prev_peer = prev_live.then(|| self.peer_of(prev)).flatten();
         let app = slot.app.clone();
         let prev_turn = slot.turn;
         let slot = self.turns.slots.get_mut(&window).expect("checked");
         let back = slot.away.take_if(|a| a.from == to);
         if why == Why::User {
             slot.away = None;
-        } else if why.visits() && slot.away.is_none() && back.is_none() {
+        } else if why.visits() && slot.away.is_none() && back.is_none() && prev_live {
             slot.away = Some(Away {
                 from: prev,
                 since_ms: now_ms,
@@ -1143,6 +1297,7 @@ impl<H> Displays<H> {
         slot.released = slot.turn == Turn::Free;
         slot.waiters.retain(|w| w.display != to);
         slot.moving = false;
+        slot.move_token = None;
         // A return saved across a restart whose session is not back: the
         // window counted as done with its holder, which gave it on.
         slot.from_key = None;
@@ -2245,5 +2400,171 @@ mod tests {
         assert_eq!(parsed["app"], "Say \"hi\"");
         assert_eq!(parsed["peer"], "Codex · 任务");
         assert_eq!(value(&[entry])[0]["st"], "held");
+    }
+
+    #[test]
+    fn stale_transfer_cleanup_never_mutates_replaced_source_or_newer_turn_moving() {
+        let mut d = sessions();
+        // Transfer `wecom` from display 7 to display 8.
+        let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 100).unwrap();
+        let old_tok = moved.move_token.expect("turn_transfer issues move token");
+        assert!(d.turns.slot(123).unwrap().moving);
+
+        // Display 7 is removed and replaced by a new display with the same id (new lifetime).
+        d.end(7, EndReason::Finished);
+        d.remove(7);
+        d.add(
+            7,
+            "Replacement 7".into(),
+            (1280.0, 800.0),
+            Some(owner("other", "Codex", "Fresh", 99)),
+            (),
+        );
+
+        // Take Back forgets the old turn slot; a new turn starts moving for the same window.
+        d.turns.forget(123);
+        d.turn_join(123, 8, 30, "WeCom", 7, 200);
+        let new_tok = d.turns.start_moving(123).unwrap();
+        assert_ne!(old_tok, new_tok);
+        assert!(d.turns.slot(123).unwrap().moving);
+
+        // Stale rollback + stale stop_moving + stale turn_moved_if must NOT
+        // restore `wecom` onto replaced display 7, must NOT clear the new
+        // turn's `moving` flag, and must NOT overwrite the newer turn's holder.
+        assert!(!d.turns.is_moving_token(123, old_tok));
+        assert!(d.turns.is_moving_token(123, new_tok));
+        assert!(
+            !d.turn_moved_if(123, 8, Why::User, None, 250, Some(old_tok), None),
+            "stale move token must not complete a newer turn"
+        );
+        d.undo_transfer(moved);
+        d.turns.stop_moving(123, old_tok);
+        assert!(
+            !d.get(7).unwrap().records.contains_key(&123),
+            "replacement source display must not be mutated by stale rollback"
+        );
+        assert!(
+            d.turns.slot(123).unwrap().moving,
+            "stale move token must not clear newer turn's moving flag"
+        );
+        assert!(d.turn_moved_if(123, 8, Why::User, None, 300, Some(new_tok), None));
+        assert!(!d.turns.slot(123).unwrap().moving);
+    }
+
+    #[test]
+    fn stale_waiter_token_and_replaced_source_display_are_never_mutated() {
+        let mut d = sessions();
+        let old_src_lt = d.get(7).unwrap().lifetime;
+        let saved_record = d.get(7).unwrap().records.get(&123).cloned();
+        let old_wait_tok = d.turn_join(123, 7, 30, "WeCom", 8, 100);
+        // Take Back replaces the turn slot and a fresh waiter joins for display 8.
+        d.turns.forget(123);
+        let new_wait_tok = d.turn_join(123, 7, 30, "WeCom", 8, 150);
+        assert_ne!(old_wait_tok, new_wait_tok);
+        assert!(
+            !d.turns.leave_call_token(123, 8, old_wait_tok, 160),
+            "stale waiter token must not mark a newer waiter inactive"
+        );
+        assert!(
+            d.turns
+                .slot(123)
+                .unwrap()
+                .waiters
+                .iter()
+                .find(|w| w.display == 8)
+                .unwrap()
+                .in_flight
+        );
+
+        // Start a visit transfer: `turn_transfer` must preserve `new_wait_tok`
+        // so rollback/mover failure cleanup with that token marks the waiter
+        // inactive instead of missing due to token rotation.
+        let moved = d
+            .turn_transfer(7, 8, wecom(), "WeCom", 200)
+            .expect("transfer starts");
+        assert_eq!(moved.from_lifetime, old_src_lt);
+        assert_eq!(
+            d.turns.waiter_token(123, 8),
+            Some(new_wait_tok),
+            "turn_transfer must not rotate an existing waiter's call_token"
+        );
+        // Simulate failure rollback with the captured token, then re-join and
+        // run the source-replacement completion check.
+        assert!(d.turns.leave_call_token(123, 8, new_wait_tok, 210));
+        assert!(
+            !d.turns
+                .slot(123)
+                .unwrap()
+                .waiters
+                .iter()
+                .find(|w| w.display == 8)
+                .unwrap()
+                .in_flight
+        );
+        d.undo_transfer(moved);
+        d.turns
+            .stop_moving(123, d.turns.slot(123).unwrap().move_token.unwrap());
+        let retry_tok = d.turn_join(123, 7, 30, "WeCom", 8, 220);
+        let moved = d
+            .turn_transfer(7, 8, wecom(), "WeCom", 230)
+            .expect("retry transfer starts");
+        assert_eq!(d.turns.waiter_token(123, 8), Some(retry_tok));
+        d.end(7, EndReason::Finished);
+        d.remove(7);
+        d.add(
+            7,
+            "Replacement 7".into(),
+            (1280.0, 800.0),
+            Some(owner("new-src", "Claude", "FreshSrc", 99)),
+            (),
+        );
+        assert_ne!(d.get(7).unwrap().lifetime, old_src_lt);
+        d.finish_transfer(&moved);
+        assert!(d.turn_moved_if(
+            123,
+            8,
+            Why::Free,
+            saved_record,
+            250,
+            moved.move_token,
+            Some(old_src_lt),
+        ));
+        assert!(
+            d.turns.slot(123).unwrap().away.is_none(),
+            "replacement display reusing source id must not become return destination"
+        );
+        assert!(
+            d.turns.events.iter().all(|e| e.to != 7),
+            "replacement display reusing source id must not receive departure events"
+        );
+
+        // If the destination also ends while the source was already removed,
+        // stopping the move and forgetting the dead-source slot leaves no
+        // stranded slot pointing at the removed source ID.
+        d.add(
+            9,
+            "Dest 9".into(),
+            (1280.0, 800.0),
+            Some(owner("dst9", "Codex", "Dest9", 3)),
+            (),
+        );
+        let src8_lt = d.get(8).unwrap().lifetime;
+        let tok9 = d.turn_join(123, 8, 30, "WeCom", 9, 300);
+        let moved9 = d
+            .turn_transfer(8, 9, wecom(), "WeCom", 310)
+            .expect("transfer to 9 starts");
+        assert_eq!(d.turns.waiter_token(123, 9), Some(tok9));
+        d.end(8, EndReason::Finished);
+        d.remove(8);
+        d.end(9, EndReason::Finished);
+        assert!(d.get(8).is_none_or(|disp| disp.lifetime != src8_lt));
+        if let Some(mtok) = moved9.move_token {
+            d.turns.stop_moving(123, mtok);
+        }
+        d.turns.forget(123);
+        assert!(
+            d.turns.slot(123).is_none(),
+            "dead source + ended destination cleanup must leave no stranded slot"
+        );
     }
 }
