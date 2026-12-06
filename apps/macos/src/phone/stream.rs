@@ -124,10 +124,12 @@ impl WindowCapture {
         let mut stream = SCStream::new_with_delegate(&filter, &config, delegate)
             .map_err(|e| format!("SCStream creation failed: {e}"))?;
 
+        let broken_out = broken.clone();
         stream
             .add_output_handler(
                 move |sample: CMSampleBuffer, kind: SCStreamOutputType| {
-                    if kind != SCStreamOutputType::Screen
+                    if broken_out.load(Ordering::Acquire)
+                        || kind != SCStreamOutputType::Screen
                         || sample.frame_status() != Some(SCFrameStatus::Complete)
                     {
                         return;
@@ -159,11 +161,11 @@ impl WindowCapture {
     }
 
     fn is_broken(&self) -> bool {
-        self.broken.load(Ordering::Relaxed)
+        self.broken.load(Ordering::Acquire)
     }
 
     fn stop(&mut self) {
-        self.broken.store(true, Ordering::Relaxed);
+        self.broken.store(true, Ordering::Release);
         let _ = self.stream.stop_capture();
     }
 
@@ -309,6 +311,7 @@ fn reconfigure_for(
             let fps = if is_viewer { 60 } else { 10 };
             if let Ok(mut guard) = cap.lock()
                 && seq.load(Ordering::SeqCst) == mine
+                && !guard.is_broken()
             {
                 if guard.window_id == wid {
                     let _ = guard.reconfigure(target_px, source_rect, fps);
@@ -353,6 +356,10 @@ struct ActiveTransport {
     push_active: Arc<AtomicBool>,
     /// Live `SCStream` handle when streaming a macOS window directly.
     window_capture: Option<Arc<Mutex<WindowCapture>>>,
+    /// Shared broken/stopped flag of `window_capture`, set synchronously on
+    /// `stop_now()` so output callbacks halt immediately even before the
+    /// background `stop_capture()` finishes or an in-flight refit drops its Arc.
+    window_broken: Option<Arc<AtomicBool>>,
     /// Live scrcpy session when streaming an Android phone.
     scrcpy: Option<scrcpy::Session>,
     /// Phone id owning `scrcpy`, so teardown drains queued Viewer lifts first.
@@ -385,9 +392,19 @@ impl ActiveTransport {
     fn stop_now(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.push_active.store(false, Ordering::Relaxed);
+        if let Some(broken) = self.window_broken.take() {
+            broken.store(true, Ordering::Release);
+        }
         if let Some(cap) = self.window_capture.take() {
-            // Drop `SCStream` off the main thread so `stop_capture` never blocks UI.
-            std::thread::spawn(move || drop(cap));
+            // Stop and drop `SCStream` off the main thread so `stop_capture`
+            // never blocks UI and halts immediately even if an in-flight refit
+            // still holds a clone of `cap`.
+            std::thread::spawn(move || {
+                if let Ok(mut guard) = cap.lock() {
+                    guard.stop();
+                }
+                drop(cap);
+            });
         }
         if let Some(session) = self.scrcpy.take() {
             // Teardown waits on adb: never on the main thread. Hand off via the
@@ -910,10 +927,12 @@ impl PhoneStreams {
                                         if let Some(mut old) = entry.transport.take() {
                                             old.stop_now();
                                         }
+                                        let window_broken = cap.broken.clone();
                                         entry.transport = Some(ActiveTransport {
                                             stop: Arc::new(AtomicBool::new(false)),
                                             push_active: Arc::new(AtomicBool::new(true)),
                                             window_capture: Some(Arc::new(Mutex::new(cap))),
+                                            window_broken: Some(window_broken),
                                             scrcpy: None,
                                             scrcpy_phone: None,
                                             mjpeg: None,
@@ -1011,6 +1030,7 @@ impl PhoneStreams {
                                     stop,
                                     push_active: push_arc,
                                     window_capture: None,
+                                    window_broken: None,
                                     scrcpy: None,
                                     scrcpy_phone: None,
                                     mjpeg: Some(MjpegState { max_dim, ended }),
@@ -1227,6 +1247,7 @@ async fn start_scrcpy(
                 stop: Arc::new(AtomicBool::new(false)),
                 push_active: push_active.clone(),
                 window_capture: None,
+                window_broken: None,
                 scrcpy: session_slot.take(),
                 scrcpy_phone: Some(id.to_string()),
                 mjpeg: None,

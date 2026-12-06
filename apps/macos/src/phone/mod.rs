@@ -794,9 +794,20 @@ mod tests {
         )
         .unwrap();
 
-        // Once released (or after disconnect cleanup + rediscovery), a stray
-        // late PointerUp/PointerDrag must NOT hit a replacement window, while a
-        // fresh PointerDown resolves live and refuses ambiguity.
+        // Once released (or after disconnect cleanup + rediscovery), stray
+        // late PointerDrag and PointerUp must NOT hit a replacement window,
+        // while a fresh PointerDown resolves live and refuses ambiguity.
+        dispatch_with_press_tracking(
+            &pressed,
+            "ios-sim:udid-1",
+            DirectInput::PointerDrag { x: 18.0, y: 28.0 },
+            || Ok(99u32),
+            |t, i| {
+                sent.push((t, tag(&i)));
+                Ok(())
+            },
+        )
+        .unwrap();
         dispatch_with_press_tracking(
             &pressed,
             "ios-sim:udid-1",

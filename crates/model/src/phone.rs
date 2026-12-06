@@ -1467,11 +1467,12 @@ fn parse_version_token(raw: &str) -> Option<(Vec<u32>, u8)> {
     }
     let head = tail[..i].trim_end_matches('.');
     let dotted = head.contains('.');
+    let mut known_os_prefix = false;
     if !dotted {
         if i < tb.len() {
             return None;
         }
-        let known_os_prefix = matches!(
+        known_os_prefix = matches!(
             prefix.to_ascii_lowercase().as_str(),
             "ios" | "ipados" | "watchos" | "tvos" | "visionos" | "xros" | "macos"
         );
@@ -1487,7 +1488,16 @@ fn parse_version_token(raw: &str) -> Option<(Vec<u32>, u8)> {
     while parts.len() > 1 && parts.last() == Some(&0) {
         parts.pop();
     }
-    Some((parts, if dotted { 3 } else { 2 }))
+    Some((
+        parts,
+        if dotted {
+            3
+        } else if known_os_prefix {
+            2
+        } else {
+            1
+        },
+    ))
 }
 
 fn parse_simulator_runtime(text: &str) -> Option<(RuntimeFamily, Vec<u32>)> {
@@ -2717,6 +2727,23 @@ mod tests {
             "iPhone 16 – Beta 2 (22C150) iOS18",
             "iPhone 16",
             Some("iOS 2")
+        ));
+        // A localized annotation carrying a trailing digit ("测试版2") must
+        // NOT outrank an earlier valid major OS version ("iOS 18").
+        assert!(simulator_title_matches_os(
+            "iPhone 16 – iOS 18 测试版2",
+            "iPhone 16",
+            Some("iOS 18.0")
+        ));
+        assert!(!simulator_title_matches_os(
+            "iPhone 16 – iOS 18 测试版2",
+            "iPhone 16",
+            Some("iOS 2")
+        ));
+        assert!(simulator_title_matches_os(
+            "iPhone 16 – 系统18",
+            "iPhone 16",
+            Some("iOS 18.0")
         ));
         assert!(!simulator_title_matches_os(
             "iPhone 16 – (22C150) iOS 17.5",
