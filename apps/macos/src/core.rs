@@ -217,10 +217,10 @@ fn dismissed_phones_path() -> std::path::PathBuf {
     agent_screen_mcp::endpoint::state_dir().join(format!("dismissed-phones-{instance}.json"))
 }
 
-fn load_dismissed_phones() -> std::collections::BTreeSet<PhoneId> {
-    std::fs::read_to_string(dismissed_phones_path())
-        .map(|text| Phones::dismissed_from_json(&text))
-        .unwrap_or_default()
+fn load_dismissed_phones_into(phones: &mut Phones) {
+    if let Ok(text) = std::fs::read_to_string(dismissed_phones_path()) {
+        phones.load_dismissed_json(&text);
+    }
 }
 
 fn save_dismissed_phones(phones: &Phones) {
@@ -245,7 +245,7 @@ impl Core {
         displays.bind_space_eligible(windows::space_eligible_handle());
         displays.transit = agent_screen_model::transit::Transit::new(crate::transit::load());
         let mut phones = Phones::default();
-        phones.load_dismissed(load_dismissed_phones());
+        load_dismissed_phones_into(&mut phones);
         Core {
             displays,
             phones,
@@ -2220,6 +2220,7 @@ impl Core {
         cx: &mut Context<Self>,
     ) -> Vec<PhoneId> {
         let dismissed_before = self.phones.dismissed.clone();
+        let persisted_before = self.phones.dismissed_to_json();
         let gone = self.phones.sync(discovered);
         let newly_dismissed: Vec<PhoneId> = self
             .phones
@@ -2227,7 +2228,7 @@ impl Core {
             .difference(&dismissed_before)
             .cloned()
             .collect();
-        if self.phones.dismissed != dismissed_before {
+        if self.phones.dismissed_to_json() != persisted_before {
             save_dismissed_phones(&self.phones);
         }
         for id in gone.iter().chain(newly_dismissed.iter()) {
