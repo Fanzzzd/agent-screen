@@ -900,37 +900,34 @@ pub async fn type_text(
     let target = b.target;
     let typed = text.to_string();
     let stop_check = forwarder.clone();
-    let (result, field, label, was_stopped) = off(cx, move || {
-        if stop_check.agent_stopped() {
-            return (Err(String::new()), field, String::new(), true);
+    let (result, field, label) = off(cx, move || {
+        let is_stopped = || stop_check.agent_stopped();
+        if is_stopped() {
+            return (Err(beside::BesideError::Stopped), field, String::new());
         }
         if !beside::takes_text(field.get(), target) {
             let label = beside::label(field.get());
             return (
-                Err(format!(
+                Err(beside::BesideError::Failed(format!(
                     "\"{label}\" is no text field that says what it holds, as a password field doesn't"
-                )),
+                ))),
                 field,
                 label,
-                false,
             );
         }
         let label = beside::label(field.get());
-        if stop_check.agent_stopped() {
-            return (Err(String::new()), field, label, true);
-        }
         (
-            beside::insert(field.get(), &typed, last.as_ref()),
+            beside::insert(field.get(), &typed, last.as_ref(), &is_stopped),
             field,
             label,
-            false,
         )
     })
     .await;
-    if was_stopped {
-        return Err(stopped_err());
-    }
-    let selection = result.map_err(fail)?;
+    let selection = match result {
+        Ok(selection) => selection,
+        Err(beside::BesideError::Stopped) => return Err(stopped_err()),
+        Err(beside::BesideError::Failed(why)) => return Err(fail(why)),
+    };
     keep_selection(id, &field, selection);
     check_focus(b, "The text", cx).await?;
     Ok(json!({
@@ -1012,38 +1009,39 @@ pub async fn key(
         return Err(stopped_err());
     }
     let stop_check = forwarder.clone();
-    let (done, element, was_stopped) = off(cx, move || {
-        if stop_check.agent_stopped() {
-            return (Err(String::new()), element, true);
+    let (done, element) = off(cx, move || {
+        let is_stopped = || stop_check.agent_stopped();
+        if is_stopped() {
+            return (Err(beside::BesideError::Stopped), element);
         }
         let e = element.get();
         let done = match route {
-            KeyRoute::Confirm => beside::confirm(e)
+            KeyRoute::Confirm => beside::confirm(e, &is_stopped)
                 .map(|(action, answer)| (format!("its {action} action"), None, Some(answer))),
-            KeyRoute::Cancel => {
-                beside::cancel(e).map(|()| ("its AXCancel action".to_string(), None, None))
-            }
+            KeyRoute::Cancel => beside::cancel(e, &is_stopped)
+                .map(|()| ("its AXCancel action".to_string(), None, None)),
             KeyRoute::SelectAll | KeyRoute::DeleteBackward if !beside::takes_text(e, target) => {
-                Err(format!("\"{}\" is no text field", beside::label(e)))
+                Err(beside::BesideError::Failed(format!(
+                    "\"{}\" is no text field",
+                    beside::label(e)
+                )))
             }
-            KeyRoute::SelectAll => Ok((
-                "selecting its text".into(),
-                Some(beside::select_all(e)),
-                None,
-            )),
-            KeyRoute::DeleteBackward => beside::delete_backward(e, last.as_ref())
+            KeyRoute::SelectAll => beside::select_all(e, &is_stopped)
+                .map(|s| ("selecting its text".into(), Some(s), None)),
+            KeyRoute::DeleteBackward => beside::delete_backward(e, last.as_ref(), &is_stopped)
                 .map(|s| ("deleting through its value".into(), Some(s), None)),
             KeyRoute::Post | KeyRoute::Refuse | KeyRoute::FocusNext | KeyRoute::FocusPrevious => {
-                Err("no route".into())
+                Err(beside::BesideError::Failed("no route".into()))
             }
         };
-        (done.map(|d| (d, beside::label(e))), element, false)
+        (done.map(|d| (d, beside::label(e))), element)
     })
     .await;
-    if was_stopped {
-        return Err(stopped_err());
-    }
-    let ((how, selection, answer), label) = done.map_err(fail)?;
+    let ((how, selection, answer), label) = match done {
+        Ok(v) => v,
+        Err(beside::BesideError::Stopped) => return Err(stopped_err()),
+        Err(beside::BesideError::Failed(why)) => return Err(fail(why)),
+    };
     if let Some(selection) = selection {
         keep_selection(id, &element, selection);
     }
@@ -1096,23 +1094,24 @@ async fn tab(
     let target = b.target;
     let stop_check = forwarder.clone();
     let moved = off(cx, move || {
-        if stop_check.agent_stopped() {
-            return Err(None);
+        let is_stopped = || stop_check.agent_stopped();
+        if is_stopped() {
+            return Err(beside::BesideError::Stopped);
         }
-        beside::tab(target, from.as_ref().map(|e| e.get()), forward)
-            .map(|(element, label)| {
+        beside::tab(target, from.as_ref().map(|e| e.get()), forward, &is_stopped).map(
+            |(element, label)| {
                 let point = ax::frame(&element)
                     .map(|f| (f.x + f.width / 2.0, f.y + f.height / 2.0))
                     .unwrap_or_default();
                 (ax::Sendable(element), label, point)
-            })
-            .map_err(Some)
+            },
+        )
     })
     .await;
     let (element, label, point) = match moved {
         Ok(v) => v,
-        Err(None) => return Err(stopped_err()),
-        Err(Some(why)) => return Err(Err(why)),
+        Err(beside::BesideError::Stopped) => return Err(stopped_err()),
+        Err(beside::BesideError::Failed(why)) => return Err(Err(why)),
     };
     PICKED.with(|p| {
         p.borrow_mut().insert(

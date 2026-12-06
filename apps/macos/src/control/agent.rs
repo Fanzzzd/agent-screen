@@ -3566,7 +3566,9 @@ async fn element_action(
     // to that window, as it would after a click there.
     if matches!(action.as_str(), "focus" | "set_value" | "press") {
         let forwarder = core.update(cx, |c, _| c.forwarder(id));
-        forwarder.focus(window.target).await;
+        if !forwarder.agent_stopped() {
+            forwarder.focus(window.target).await;
+        }
     }
     drop(menu_turn);
     if let Some(note) = menu_note.map(String::from).or(action_note) {
@@ -7097,44 +7099,9 @@ async fn act(
                 if stopped.agent_stopped() {
                     return InsertAttempt::StoppedBeforeWrite;
                 }
-                let before = ax::try_string_attribute_until(
-                    e,
-                    "AXValue",
-                    Instant::now() + Duration::from_millis(200),
-                );
-                if stopped.agent_stopped() {
-                    return InsertAttempt::StoppedBeforeWrite;
-                }
-                let secure = ax::is_secure_field(e);
-                if !ax::settable(e, "AXSelectedText") {
-                    return InsertAttempt::Refused;
-                }
-                if stopped.agent_stopped() {
-                    return InsertAttempt::StoppedBeforeWrite;
-                }
-                // Use `set_attribute_result_if` so Takeover during the App Turn
-                // wait aborts before touching Accessibility, while uncertain
-                // errors/timeouts still run readback and never report success
-                // without positive text confirmation.
-                let write_confirmed = match ax::set_attribute_result_if(
-                    e,
-                    "AXSelectedText",
-                    &objc2_core_foundation::CFString::from_str(&value),
-                    || !stopped.agent_stopped(),
-                ) {
-                    None if stopped.agent_stopped() => return InsertAttempt::StoppedBeforeWrite,
-                    None | Some(ax::Action::NotTaken) => return InsertAttempt::Refused,
-                    Some(ax::Action::Done) => true,
-                    Some(ax::Action::Unsure(_)) => {
-                        if stopped.agent_stopped() {
-                            return InsertAttempt::Polled(super::values::InsertOutcome::Stopped);
-                        }
-                        false
-                    }
-                };
                 // Keep ONE AX read in flight bounded strictly by the absolute
-                // `readback_deadline` (deducting worker setup and queue delay)
-                // while checking Takeover every `READ_SLICE`.
+                // deadline without mutating the shared element's messaging
+                // timeout, while checking Takeover every `READ_SLICE`.
                 struct InFlightAxRead {
                     item: ax::Sendable,
                     req_tx: Option<std::sync::mpsc::SyncSender<Instant>>,
@@ -7142,6 +7109,15 @@ async fn act(
                     poisoned: bool,
                 }
                 impl InFlightAxRead {
+                    fn new(e: &ax::Element) -> Self {
+                        Self {
+                            item: ax::Sendable(e.clone()),
+                            req_tx: None,
+                            resp_rx: None,
+                            poisoned: false,
+                        }
+                    }
+
                     fn read(
                         &mut self,
                         deadline: Instant,
@@ -7212,16 +7188,52 @@ async fn act(
                         }
                     }
                 }
-                let mut reader = InFlightAxRead {
-                    item: ax::Sendable(e.clone()),
-                    req_tx: None,
-                    resp_rx: None,
-                    poisoned: false,
+                let mut reader = InFlightAxRead::new(e);
+                let before = reader.read(Instant::now() + Duration::from_millis(200), &|| {
+                    stopped.agent_stopped()
+                });
+                if stopped.agent_stopped() {
+                    return InsertAttempt::StoppedBeforeWrite;
+                }
+                let before_selection = ax::selected_range(e);
+                if stopped.agent_stopped() {
+                    return InsertAttempt::StoppedBeforeWrite;
+                }
+                let secure = ax::is_secure_field(e);
+                if !ax::settable(e, "AXSelectedText") {
+                    return InsertAttempt::Refused;
+                }
+                if stopped.agent_stopped() {
+                    return InsertAttempt::StoppedBeforeWrite;
+                }
+                // Use `set_attribute_result_if` so Takeover during the App Turn
+                // wait aborts before touching Accessibility, while uncertain
+                // errors/timeouts still run readback and never report success
+                // without positive text confirmation.
+                let write_confirmed = match ax::set_attribute_result_if(
+                    e,
+                    "AXSelectedText",
+                    &objc2_core_foundation::CFString::from_str(&value),
+                    || !stopped.agent_stopped(),
+                ) {
+                    None if stopped.agent_stopped() => return InsertAttempt::StoppedBeforeWrite,
+                    None | Some(ax::Action::NotTaken) => return InsertAttempt::Refused,
+                    Some(ax::Action::Done) => true,
+                    Some(ax::Action::Unsure(_)) => {
+                        if stopped.agent_stopped() {
+                            return InsertAttempt::Polled(super::values::InsertOutcome::Stopped);
+                        }
+                        false
+                    }
                 };
+                if reader.poisoned {
+                    reader = InFlightAxRead::new(e);
+                }
                 let started = Instant::now();
                 let readback_deadline = started + super::values::INSERT_BUDGET;
                 let outcome = super::values::inserted_read(
                     &before,
+                    before_selection,
                     &value,
                     secure,
                     write_confirmed,
@@ -7592,20 +7604,21 @@ impl super::values::ValueAccess for AxValues<'_> {
     }
 
     async fn confirm(&mut self) -> super::values::Confirm {
-        use super::values::{Confirm, unless_stopped};
+        use super::values::Confirm;
         let item = ax::Sendable(self.element.clone());
         let forwarder = self.forwarder.clone();
         off(self.cx, move || {
+            if forwarder.agent_stopped() {
+                return Confirm::Stopped;
+            }
             if !ax::actions(item.get()).iter().any(|a| a == "AXConfirm") {
                 return Confirm::Unsupported;
             }
-            match unless_stopped(
-                || forwarder.agent_stopped(),
-                || ax::try_action(item.get(), "AXConfirm"),
-            ) {
+            match ax::try_action_if(item.get(), "AXConfirm", || !forwarder.agent_stopped()) {
                 Some(true) => Confirm::Done,
                 Some(false) => Confirm::Refused,
-                None => Confirm::Stopped,
+                None if forwarder.agent_stopped() => Confirm::Stopped,
+                None => Confirm::Refused,
             }
         })
         .await
@@ -10663,7 +10676,11 @@ async fn through_input_method(
         }
     };
     if forwarder.keys_target(bounds).await != Some(target) {
+        let was_stopped = forwarder.agent_stopped();
         forwarder.keys_done().await;
+        if was_stopped {
+            return Err(stopped_input(id, "the keys", false));
+        }
         return Err(ControlError::failed(
             "the window that would take the keys changed while they waited for the app's turn, so nothing was typed. Take a screenshot and try again",
         ));
@@ -10708,16 +10725,35 @@ async fn through_input_method(
         ));
     }
     let total = keys.len();
+    if forwarder.agent_stopped() {
+        drop(borrow);
+        drop(turn);
+        give_back(core, cx);
+        sync_glow(cx);
+        forwarder.keys_done().await;
+        return Err(stopped_input(id, "the keys", false));
+    }
     let waker = forwarder.clone();
     let wake = move || {
+        if waker.agent_stopped() {
+            return;
+        }
         if let Some(bounds) = cg::window_bounds(target.window_id) {
             futures::executor::block_on(waker.wake_now(target, bounds));
         }
     };
+    let stop_ime = forwarder.clone();
     let typed = cx
         .background_executor()
         .spawn(async move {
-            let typed = crate::mac::ime::type_keys(target, &keys, source.as_deref(), wake, mode);
+            let typed = crate::mac::ime::type_keys(
+                target,
+                &keys,
+                source.as_deref(),
+                wake,
+                mode,
+                move || stop_ime.agent_stopped(),
+            );
             drop(borrow);
             typed
         })
@@ -10728,6 +10764,10 @@ async fn through_input_method(
     forwarder.keys_done().await;
     match typed {
         Ok(crate::mac::ime::Typed::All) => Ok(Params::new()),
+        Ok(crate::mac::ime::Typed::Cancelled(0)) => Err(stopped_input(id, "the keys", false)),
+        Ok(crate::mac::ime::Typed::Cancelled(sent)) => Err(ControlError::takeover(format!(
+            "the user took over display {id} after {sent} of {total} keys, so the input method stopped and their app is in front again. Call wait_for_control, then take a screenshot before you type the rest."
+        ))),
         Ok(crate::mac::ime::Typed::Halted(sent)) => Err(ControlError::failed(format!(
             "the user pressed Stop after {sent} of {total} keys, so the input method stopped and their app is in front again. Take a screenshot, and don't send the rest unless they ask."
         ))),

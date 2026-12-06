@@ -194,11 +194,12 @@ pub enum StringRead {
 /// their deadline.
 pub const MIN_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(10);
 
-/// Read a string attribute bounded by an absolute `deadline`, computing the
-/// per-call Accessibility messaging timeout AFTER setup and right before the
-/// IPC call, and always restoring the element's default messaging timeout
-/// (`0.0`) before returning. Returns `StringRead::Unavailable` immediately
-/// without calling Accessibility when less than `MIN_READ_TIMEOUT` remains.
+/// Read a string attribute bounded by an absolute `deadline` without mutating
+/// the messaging timeout on `element` (which may be shared across overlapping
+/// calls via the numbered-element cache). Callers bound wall-clock latency
+/// off-thread via `deadline` while the global 1 s AX timeout caps any hung IPC.
+/// Returns `StringRead::Unavailable` immediately without calling Accessibility
+/// when less than `MIN_READ_TIMEOUT` remains.
 pub fn try_string_attribute_until(
     element: &AXUIElement,
     name: &str,
@@ -211,11 +212,6 @@ pub fn try_string_attribute_until(
     if remaining < MIN_READ_TIMEOUT {
         return StringRead::Unavailable;
     }
-    let secs = remaining.as_secs_f32();
-    unsafe { element.set_messaging_timeout(secs) };
-    let _reset = ResetOnDrop(|| {
-        unsafe { element.set_messaging_timeout(0.0) };
-    });
     if std::time::Instant::now() >= deadline {
         return StringRead::Unavailable;
     }
@@ -405,6 +401,31 @@ pub fn action_result(element: &AXUIElement, action: &str) -> Action {
         | AXError::NoValue => Action::NotTaken,
         error => Action::Unsure(error),
     }
+}
+
+/// Take the process's App Turn, re-check `allowed`, and perform `action` only
+/// if `allowed` still returns `true`. Returns `None` when aborted.
+pub fn action_result_if(
+    element: &AXUIElement,
+    action: &str,
+    allowed: impl FnOnce() -> bool,
+) -> Option<Action> {
+    if !input_turn(element) {
+        return None;
+    }
+    if !allowed() {
+        return None;
+    }
+    let action = CFString::from_str(action);
+    Some(match unsafe { element.perform_action(&action) } {
+        AXError::Success => Action::Done,
+        AXError::ActionUnsupported
+        | AXError::AttributeUnsupported
+        | AXError::IllegalArgument
+        | AXError::InvalidUIElement
+        | AXError::NoValue => Action::NotTaken,
+        error => Action::Unsure(error),
+    })
 }
 
 /// Make `target` its app's main window, as a click on it would, without
@@ -1687,10 +1708,23 @@ fn bounds_for_range(element: &AXUIElement, location: usize, length: usize) -> Op
     })
 }
 
-pub fn set_selected_range(element: &AXUIElement, (start, length): (usize, usize)) -> bool {
+pub fn selected_range(element: &AXUIElement) -> Option<(usize, usize)> {
+    let range = attribute(element, "AXSelectedTextRange").and_then(|v| range_value(&v))?;
+    let start = usize::try_from(range.location).ok()?;
+    let length = usize::try_from(range.length).ok()?;
+    Some((start, length))
+}
+
+/// Take the process's App Turn, re-check `allowed`, and update
+/// `AXSelectedTextRange` only if `allowed` still returns `true`.
+pub fn set_selected_range_if(
+    element: &AXUIElement,
+    (start, length): (usize, usize),
+    allowed: impl FnOnce() -> bool,
+) -> Option<bool> {
     let range = objc2_core_foundation::CFRange::new(start as isize, length as isize);
-    ax_value(AXValueType::CFRange, &range)
-        .is_some_and(|value| set_attribute(element, "AXSelectedTextRange", &value))
+    let value = ax_value(AXValueType::CFRange, &range)?;
+    set_attribute_if(element, "AXSelectedTextRange", &value, allowed)
 }
 
 use agent_screen_model::menu_press::{MenuWalkStep, menu_item_walk_step};
@@ -2579,9 +2613,30 @@ fn is_app_active(pid: i32) -> bool {
     focused_app_pid().is_none_or(|p| p == pid) || super::app::frontmost_pid() == Some(pid)
 }
 
-/// Select all the text in `pid`'s focused text element. Select All in a
-/// menu acts on the key window's first responder, which an app in the
-/// background doesn't have, so neither its menu item nor a posted cmd+a
+fn select_all_focus_state(target: WindowTarget, is_front: bool) -> (Option<Element>, FocusedState) {
+    // Distinguish genuine absence of a focused element from AX read failure,
+    // and resolve window ownership strictly via `AXParent` (no `AXWindow`
+    // fallback, which would misattribute a sheet's element to its host).
+    match try_element_attribute(&application(target.pid), "AXFocusedUIElement") {
+        Err(_) => (
+            None,
+            classify_select_all_focus(Err(()), None, target.window_id, is_front, false),
+        ),
+        Ok(None) => (
+            None,
+            classify_select_all_focus(Ok(false), None, target.window_id, is_front, false),
+        ),
+        Ok(Some(el)) => {
+            let owner = strict_enclosing_window_id(&el);
+            let has_text =
+                owner == Some(target.window_id) && string_attribute(&el, "AXValue").is_some();
+            let state =
+                classify_select_all_focus(Ok(true), owner, target.window_id, is_front, has_text);
+            (Some(el), state)
+        }
+    }
+}
+
 /// selects anything there.
 pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
     if stopped() {
@@ -2591,33 +2646,7 @@ pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
     if stopped() {
         return false;
     }
-    // Distinguish genuine absence of a focused element from AX read failure,
-    // and resolve window ownership strictly via `AXParent` (no `AXWindow`
-    // fallback, which would misattribute a sheet's element to its host).
-    let (focused_el, state) =
-        match try_element_attribute(&application(target.pid), "AXFocusedUIElement") {
-            Err(_) => (
-                None,
-                classify_select_all_focus(Err(()), None, target.window_id, is_front, false),
-            ),
-            Ok(None) => (
-                None,
-                classify_select_all_focus(Ok(false), None, target.window_id, is_front, false),
-            ),
-            Ok(Some(el)) => {
-                let owner = strict_enclosing_window_id(&el);
-                let has_text =
-                    owner == Some(target.window_id) && string_attribute(&el, "AXValue").is_some();
-                let state = classify_select_all_focus(
-                    Ok(true),
-                    owner,
-                    target.window_id,
-                    is_front,
-                    has_text,
-                );
-                (Some(el), state)
-            }
-        };
+    let (focused_el, state) = select_all_focus_state(target, is_front);
     if stopped() {
         return false;
     }
@@ -2628,8 +2657,10 @@ pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
         SelectAllTarget::Key => return false,
         // A background app with no focused element in this window: take the
         // window's first text field and focus it ONLY if Takeover has not
-        // started and the app is still in the background right before writing
-        // `AXFocused` (after AX lookup and App Turn wait).
+        // started, the app is still in the background, and focus has not moved
+        // to another element (e.g. a list or button) during the tree walk or
+        // App Turn wait. Require `Some(true)` so a refused focus write never
+        // suppresses the native Cmd+A chord.
         SelectAllTarget::FirstText => {
             let window = window_or_sheet(target);
             window.and_then(|window| {
@@ -2638,8 +2669,15 @@ pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
                 }
                 let field = first_text(&window, 0, &mut 0)?;
                 set_attribute_if(&field, "AXFocused", CFBoolean::new(true), || {
-                    !stopped() && !is_app_active(target.pid) && !stopped()
-                })?;
+                    !stopped()
+                        && !is_app_active(target.pid)
+                        && matches!(
+                            select_all_target(select_all_focus_state(target, false).1),
+                            SelectAllTarget::FirstText
+                        )
+                        && !stopped()
+                })
+                .filter(|&ok| ok)?;
                 Some(field)
             })
         }

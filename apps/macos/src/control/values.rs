@@ -177,9 +177,26 @@ pub(super) const READ_SLICE: Duration = Duration::from_millis(100);
 /// after every read. Only a confirmed `StringRead::NoValue` (never
 /// `Unavailable` / timeout, and never after a readable value was seen) counts
 /// as an unreadable element succeeding.
+/// Splice `insert` into `before` over the UTF-16 `(start, len)` selection range.
+fn replace_utf16_range(before: &str, start: usize, len: usize, insert: &str) -> Option<String> {
+    let units: Vec<u16> = before.encode_utf16().collect();
+    let end = start.checked_add(len)?;
+    if end > units.len() {
+        return None;
+    }
+    let prefix = String::from_utf16(&units[..start]).ok()?;
+    let suffix = String::from_utf16(&units[end..]).ok()?;
+    Some(format!("{prefix}{insert}{suffix}"))
+}
+
+fn normalize_newlines(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn inserted_read(
     before: &crate::mac::ax::StringRead,
+    before_selection: Option<(usize, usize)>,
     value: &str,
     secure: bool,
     write_confirmed: bool,
@@ -225,6 +242,11 @@ pub(super) fn inserted_read(
     } else {
         value.trim()
     };
+    let expected_replacement = match (before_text, before_selection) {
+        (Some(b), Some((start, len))) if len > 0 => replace_utf16_range(b, start, len, value),
+        _ => None,
+    };
+    let expected_replacement_norm = expected_replacement.as_deref().map(normalize_newlines);
     let finish_unmatched = |saw_confirmed_change: bool,
                             ran_read: bool,
                             last_matched_before: bool,
@@ -281,11 +303,19 @@ pub(super) fn inserted_read(
                 }
                 let confirmed_present = match before_text {
                     Some(b) => {
-                        // Require a strict increase in occurrences of `needle`
-                        // against `before` (even on confirmed writes) so an
-                        // unrelated edit next to preexisting text never reports
-                        // Applied.
-                        !matched_before && text.matches(needle).count() > b.matches(needle).count()
+                        // Accept an exact replacement of the pre-write selected
+                        // range (e.g. replacing selected `"old abc"` with `"abc"`
+                        // preserves the occurrence count), or a strict increase
+                        // in occurrences of `needle` against `before`.
+                        let matches_replacement = expected_replacement
+                            .as_deref()
+                            .is_some_and(|exp| text.as_str() == exp)
+                            || expected_replacement_norm
+                                .as_deref()
+                                .is_some_and(|exp| normalize_newlines(text) == exp);
+                        !matched_before
+                            && (matches_replacement
+                                || text.matches(needle).count() > b.matches(needle).count())
                     }
                     None if before_unavailable => {
                         // Baseline read timed out or errored: we cannot rule
@@ -339,6 +369,7 @@ pub(super) fn inserted(
     };
     inserted_read(
         &baseline,
+        None,
         value,
         secure,
         write_confirmed,
@@ -350,6 +381,7 @@ pub(super) fn inserted(
 }
 
 /// `act`, unless the user took over since the caller looked.
+#[cfg(test)]
 pub(super) fn unless_stopped<T>(stopped: impl Fn() -> bool, act: impl FnOnce() -> T) -> Option<T> {
     (!stopped()).then(act)
 }
@@ -1939,6 +1971,7 @@ mod tests {
         let clock = std::cell::Cell::new(Duration::ZERO);
         let out_unavail_text = inserted_read(
             &crate::mac::ax::StringRead::Unavailable,
+            None,
             "world",
             false,
             true,
@@ -1951,6 +1984,7 @@ mod tests {
         let clock = std::cell::Cell::new(Duration::ZERO);
         let out_unavail_novalue = inserted_read(
             &crate::mac::ax::StringRead::Unavailable,
+            None,
             "world",
             false,
             true,
@@ -1960,6 +1994,36 @@ mod tests {
             || false,
         );
         assert_eq!(out_unavail_novalue, InsertOutcome::ChangedOther);
+        // Replacing selected `"old abc"` with `"abc"` preserves the occurrence
+        // count (1 -> 1) yet matches the exact selected-range replacement.
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let out_replace_same_count = inserted_read(
+            &crate::mac::ax::StringRead::Text("old abc".into()),
+            Some((0, 7)),
+            "abc",
+            false,
+            true,
+            |_| crate::mac::ax::StringRead::Text("abc".into()),
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+            || false,
+        );
+        assert_eq!(out_replace_same_count, InsertOutcome::Applied);
+        // Unrelated edit `"old abc"` -> `"new abc"` with selection `(0, 7)`
+        // does not match expected `"abc"` and must NOT report Applied.
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let out_unrelated_replace = inserted_read(
+            &crate::mac::ax::StringRead::Text("old abc".into()),
+            Some((0, 7)),
+            "abc",
+            false,
+            true,
+            |_| crate::mac::ax::StringRead::Text("new abc".into()),
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+            || false,
+        );
+        assert_eq!(out_unrelated_replace, InsertOutcome::ChangedOther);
         // Budget exhausted before any read runs (even when `before` is None)
         // must return TimedOut, NEVER Unchanged recommending retyping.
         let out_no_read = inserted(

@@ -88,6 +88,8 @@ pub enum Typed {
     Stopped(usize),
     /// The user pressed Stop on the Input Bar after this many keys.
     Halted(usize),
+    /// The display entered Takeover or ended after this many keys.
+    Cancelled(usize),
 }
 
 /// The Input Bar's Stop during a Keyboard Borrow: `type_keys` reads it
@@ -275,17 +277,27 @@ pub fn type_keys(
     source: Option<&str>,
     wake: impl FnOnce(),
     mode: agent_screen_model::autonomy::Mode,
+    cancelled: impl Fn() -> bool,
 ) -> Result<Typed, String> {
+    if cancelled() {
+        return Ok(Typed::Cancelled(0));
+    }
     let _session = super::real_input::SESSION_INPUT.try_lock().map_err(|_| {
         "an operation is using the session's keyboard or pointer; try again after it ends"
             .to_string()
     })?;
+    if cancelled() {
+        return Ok(Typed::Cancelled(0));
+    }
     may_borrow(keys.len(), mode)?;
     // In Auto and YOLO an armed hold keeps the user's keys from the agent's
     // app; in Auto their first key stops the borrow, in YOLO it runs on
     // for `HELD_GRACE_MS` (ADR 0025). Not after a Stop, nor once the mode
     // the call was decided in has changed: the tap isn't armed then.
     if mode.acts() {
+        if cancelled() {
+            return Ok(Typed::Cancelled(0));
+        }
         if STOP.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(Typed::Halted(0));
         }
@@ -294,6 +306,9 @@ pub fn type_keys(
                 "the user changed the Autonomy Mode before the keys went, so nothing was typed; try again".into(),
             );
         }
+    }
+    if cancelled() {
+        return Ok(Typed::Cancelled(0));
     }
     let held = mode.acts() && super::armed_hold::start(mode);
     let yolo = held && mode == agent_screen_model::autonomy::Mode::Yolo;
@@ -313,25 +328,61 @@ pub fn type_keys(
         },
         None => None,
     };
+    if cancelled() {
+        release(None);
+        return Ok(Typed::Cancelled(0));
+    }
     let front = app::frontmost_pid();
     let before = current_source();
 
     // The source first: switching in the agent's app would commit what its
     // input method still holds from the last call.
     if let Some(wanted) = &wanted {
+        if cancelled() {
+            release(None);
+            return Ok(Typed::Cancelled(0));
+        }
         select(wanted);
     }
     // The agent's app comes to the front, its window key, the pointer
     // where it is.
     let application = ax::application(target.pid);
+    if cancelled() {
+        if wanted.is_some() {
+            select(&before);
+        }
+        release(None);
+        return Ok(Typed::Cancelled(0));
+    }
     HOLDING.store(target.pid, std::sync::atomic::Ordering::Relaxed);
     super::catch::note_ours(target.pid);
-    ax::set_attribute(&application, "AXFrontmost", CFBoolean::new(true));
-    ax::make_main(target);
+    if ax::set_attribute_if(&application, "AXFrontmost", CFBoolean::new(true), || {
+        !cancelled()
+    })
+    .is_none()
+        && cancelled()
+    {
+        HOLDING.store(0, std::sync::atomic::Ordering::Relaxed);
+        if wanted.is_some() {
+            select(&before);
+        }
+        release(None);
+        return Ok(Typed::Cancelled(0));
+    }
+    if !ax::make_main_if(target, || !cancelled()) && cancelled() {
+        give_back(front, target.pid, wanted.is_some().then_some(&before));
+        release(front);
+        return Ok(Typed::Cancelled(0));
+    }
     // Keys go to whichever app has keyboard focus. Unless it is the agent's,
     // send none: they would land in the user's app.
     let asked = Instant::now();
     while ax::focused_app_pid() != Some(target.pid) {
+        if cancelled() {
+            give_back(front, target.pid, wanted.is_some().then_some(&before));
+            release(front);
+            return Ok(Typed::Cancelled(0));
+        }
         if asked.elapsed() > Duration::from_secs(1) {
             let holder = ax::focused_app_pid();
             give_back(front, target.pid, wanted.is_some().then_some(&before));
@@ -345,6 +396,11 @@ pub fn type_keys(
         }
         thread::sleep(Duration::from_millis(20));
     }
+    if cancelled() {
+        give_back(front, target.pid, wanted.is_some().then_some(&before));
+        release(front);
+        return Ok(Typed::Cancelled(0));
+    }
     // The window lost key status when the user's app came back after an
     // earlier call, and keys reach it again only after a click.
     wake();
@@ -354,9 +410,19 @@ pub fn type_keys(
         let id = id_of(wanted);
         let asked = Instant::now();
         while id_of(&current_source()) != id && asked.elapsed() < Duration::from_secs(1) {
+            if cancelled() {
+                give_back(front, target.pid, Some(&before));
+                release(front);
+                return Ok(Typed::Cancelled(0));
+            }
             thread::sleep(Duration::from_millis(20));
         }
         thread::sleep(Duration::from_millis(250));
+    }
+    if cancelled() {
+        give_back(front, target.pid, wanted.is_some().then_some(&before));
+        release(front);
+        return Ok(Typed::Cancelled(0));
     }
     thread::sleep(Duration::from_millis(100));
     let started = Instant::now();
@@ -364,7 +430,12 @@ pub fn type_keys(
     let mut sent = 0;
     let mut stopped = false;
     let mut halted = false;
+    let mut cancelled_out = false;
     for chord in keys {
+        if cancelled() {
+            cancelled_out = true;
+            break;
+        }
         if STOP.load(std::sync::atomic::Ordering::SeqCst) {
             halted = true;
             break;
@@ -383,6 +454,10 @@ pub fn type_keys(
             || (!crate::autonomy::unrestricted() && secure_input())
         {
             stopped = true;
+            break;
+        }
+        if cancelled() {
+            cancelled_out = true;
             break;
         }
         for down in [true, false] {
@@ -414,7 +489,9 @@ pub fn type_keys(
         keys.len(),
         target.pid
     );
-    Ok(if halted {
+    Ok(if cancelled_out {
+        Typed::Cancelled(sent)
+    } else if halted {
         Typed::Halted(sent)
     } else if stopped {
         Typed::Stopped(sent)

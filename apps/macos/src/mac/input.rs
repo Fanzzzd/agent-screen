@@ -1402,27 +1402,42 @@ impl Forwarder {
     /// an empty spot asks the app, which takes a while just after it
     /// starts. Input sent after it on this display waits its turn.
     pub fn wake(&self, target: WindowTarget, bounds: Rect) {
+        let stopped = self.stopped.clone();
         self.send(move |w| {
-            if super::app_turn::take(target.pid, What::Pointer) {
-                w.wake(target, bounds);
+            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            if is_stopped() {
+                return;
+            }
+            if super::app_turn::take(target.pid, What::Pointer) && !is_stopped() {
+                w.wake_checked(target, bounds, &is_stopped);
             }
         });
     }
 
     /// `wake`, waiting for it, for input that doesn't pass through here.
     pub async fn wake_now(&self, target: WindowTarget, bounds: Rect) {
+        let stopped = self.stopped.clone();
         self.run(move |w| {
-            if super::app_turn::take(target.pid, What::Pointer) {
-                w.wake(target, bounds);
+            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            if is_stopped() {
+                return;
+            }
+            if super::app_turn::take(target.pid, What::Pointer) && !is_stopped() {
+                w.wake_checked(target, bounds, &is_stopped);
             }
         })
         .await;
     }
 
     pub async fn focus(&self, target: WindowTarget) {
+        let stopped = self.stopped.clone();
         self.run(move |w| {
-            if super::app_turn::take(target.pid, What::Pointer) {
-                w.focus(target)
+            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            if is_stopped() {
+                return;
+            }
+            if super::app_turn::take(target.pid, What::Pointer) && !is_stopped() {
+                w.focus_waking_checked(target, true, &is_stopped);
             }
         })
         .await;
@@ -2596,10 +2611,6 @@ impl Worker {
     /// window that no focus record makes key, such as a file panel or the
     /// first window of an app just started in the background, becomes key
     /// on a click, and drops that click.
-    fn wake(&mut self, target: WindowTarget, bounds: Rect) {
-        self.wake_checked(target, bounds, &|| false);
-    }
-
     fn wake_checked(
         &mut self,
         target: WindowTarget,

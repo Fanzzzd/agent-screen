@@ -358,25 +358,49 @@ fn current(field: &ax::Element, last: Option<&Selection>) -> Selection {
     Selection { value, range }
 }
 
+/// Failure from an accessibility edit beside the user's window: either
+/// Takeover stopped the display before/during an App Turn-guarded mutation,
+/// or the element refused the operation.
+pub enum BesideError {
+    Stopped,
+    Failed(String),
+}
+
 /// Put `wanted` in the field and read it back: an app may take the value
 /// late, as Chromium does, or change it. `typed` is what must show in it.
-fn set_value(field: &ax::Element, before: &str, wanted: &str, typed: &str) -> Result<(), String> {
-    if !ax::set_attribute(field, "AXValue", &CFString::from_str(wanted)) {
-        return Err("the field refused the new text".into());
+fn set_value(
+    field: &ax::Element,
+    before: &str,
+    wanted: &str,
+    typed: &str,
+    stopped: &dyn Fn() -> bool,
+) -> Result<(), BesideError> {
+    match ax::set_attribute_if(field, "AXValue", &CFString::from_str(wanted), || !stopped()) {
+        None if stopped() => return Err(BesideError::Stopped),
+        None | Some(false) => {
+            return Err(BesideError::Failed("the field refused the new text".into()));
+        }
+        Some(true) => {}
     }
     let started = Instant::now();
     let mut shown = before.to_string();
     while started.elapsed() < Duration::from_millis(1500) {
+        if stopped() {
+            return Err(BesideError::Stopped);
+        }
         shown = ax::string_attribute(field, "AXValue").unwrap_or_default();
         if shown == wanted || (shown != before && landed(typed, &shown)) {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(30));
     }
+    if stopped() {
+        return Err(BesideError::Stopped);
+    }
     let shown: String = shown.chars().take(300).collect();
-    Err(format!(
+    Err(BesideError::Failed(format!(
         "the field holds {shown:?}, not the text with {typed:?} in it"
-    ))
+    )))
 }
 
 /// Insert `text` at the agent's selection in `field`, without key events.
@@ -384,12 +408,18 @@ pub fn insert(
     field: &ax::Element,
     text: &str,
     last: Option<&Selection>,
-) -> Result<Selection, String> {
+    stopped: &dyn Fn() -> bool,
+) -> Result<Selection, BesideError> {
+    if stopped() {
+        return Err(BesideError::Stopped);
+    }
     let now = current(field, last);
     let (wanted, caret) = rules::insert(&now.value, Some(now.range), text);
-    set_value(field, &now.value, &wanted, text)?;
+    set_value(field, &now.value, &wanted, text, stopped)?;
     // So the app's own caret follows, where it lets a client move it.
-    ax::set_selected_range(field, (caret, 0));
+    if ax::set_selected_range_if(field, (caret, 0), || !stopped()).is_none() && stopped() {
+        return Err(BesideError::Stopped);
+    }
     Ok(Selection {
         value: ax::string_attribute(field, "AXValue").unwrap_or(wanted),
         range: (caret, 0),
@@ -397,12 +427,21 @@ pub fn insert(
 }
 
 /// Backspace at the agent's selection in `field`.
-pub fn delete_backward(field: &ax::Element, last: Option<&Selection>) -> Result<Selection, String> {
+pub fn delete_backward(
+    field: &ax::Element,
+    last: Option<&Selection>,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Selection, BesideError> {
+    if stopped() {
+        return Err(BesideError::Stopped);
+    }
     let now = current(field, last);
     let (wanted, caret) = rules::delete_backward(&now.value, Some(now.range));
     if wanted != now.value {
-        set_value(field, &now.value, &wanted, "")?;
-        ax::set_selected_range(field, (caret, 0));
+        set_value(field, &now.value, &wanted, "", stopped)?;
+        if ax::set_selected_range_if(field, (caret, 0), || !stopped()).is_none() && stopped() {
+            return Err(BesideError::Stopped);
+        }
     }
     Ok(Selection {
         value: wanted,
@@ -412,23 +451,37 @@ pub fn delete_backward(field: &ax::Element, last: Option<&Selection>) -> Result<
 
 /// Select all of `field`'s text, for the next text or Backspace to
 /// replace.
-pub fn select_all(field: &ax::Element) -> Selection {
+pub fn select_all(
+    field: &ax::Element,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Selection, BesideError> {
+    if stopped() {
+        return Err(BesideError::Stopped);
+    }
     let value = ax::string_attribute(field, "AXValue").unwrap_or_default();
     let length = value.encode_utf16().count();
-    ax::set_selected_range(field, (0, length));
-    Selection {
+    if ax::set_selected_range_if(field, (0, length), || !stopped()).is_none() && stopped() {
+        return Err(BesideError::Stopped);
+    }
+    Ok(Selection {
         value,
         range: (0, length),
-    }
+    })
 }
 
 /// Return: the element's confirm action, or its press. The action taken,
 /// and what the app answered: an error may come back from an action that
 /// ran. A control that opens a menu gets neither.
-pub fn confirm(element: &ax::Element) -> Result<(&'static str, ax::Action), String> {
+pub fn confirm(
+    element: &ax::Element,
+    stopped: &dyn Fn() -> bool,
+) -> Result<(&'static str, ax::Action), BesideError> {
+    if stopped() {
+        return Err(BesideError::Stopped);
+    }
     let menu = opens_menu(element);
     if menu {
-        return Err(menu_refusal(element));
+        return Err(BesideError::Failed(menu_refusal(element)));
     }
     let actions = ax::actions(element);
     let field = rules::element_use(&role(element), &actions, menu) == ElementUse::Text;
@@ -436,18 +489,19 @@ pub fn confirm(element: &ax::Element) -> Result<(&'static str, ax::Action), Stri
         if !allowed || !actions.iter().any(|a| a == name) {
             continue;
         }
-        match ax::action_result(element, name) {
-            ax::Action::NotTaken => {}
-            answer => return Ok((name, answer)),
+        match ax::action_result_if(element, name, || !stopped()) {
+            None if stopped() => return Err(BesideError::Stopped),
+            None | Some(ax::Action::NotTaken) => {}
+            Some(answer) => return Ok((name, answer)),
         }
     }
     if field {
-        return Err(no_submit(element));
+        return Err(BesideError::Failed(no_submit(element)));
     }
-    Err(format!(
+    Err(BesideError::Failed(format!(
         "\"{}\" has no confirm action, so Return can't reach it without a key event",
         label(element)
-    ))
+    )))
 }
 
 /// Why Return can't submit a web field's form. Chromium gives a field no
@@ -502,13 +556,27 @@ pub fn tab(
     target: WindowTarget,
     from: Option<&ax::Element>,
     forward: bool,
-) -> Result<(ax::Element, String), String> {
+    stopped: &dyn Fn() -> bool,
+) -> Result<(ax::Element, String), BesideError> {
+    if stopped() {
+        return Err(BesideError::Stopped);
+    }
     ax::ensure_web_tree(target);
+    if stopped() {
+        return Err(BesideError::Stopped);
+    }
     let page = from
         .filter(|e| ax::window_of(e) == Some(target.window_id))
         .and_then(page_of)
         .or_else(|| ax::window_element(target).and_then(|w| ax::web_area(&w)))
-        .ok_or("your window shows no web page accessibility can reach, and Tab moves focus only within one")?;
+        .ok_or_else(|| {
+            BesideError::Failed(
+                "your window shows no web page accessibility can reach, and Tab moves focus only within one".into(),
+            )
+        })?;
+    if stopped() {
+        return Err(BesideError::Stopped);
+    }
     let stops = descendants(&page, |e| {
         let role = role(e);
         rules::tab_stop(
@@ -517,6 +585,9 @@ pub fn tab(
             flag(e, "AXEnabled").unwrap_or(true),
         ) && !(role == "AXMenuItem" && in_menu_control(e))
     });
+    if stopped() {
+        return Err(BesideError::Stopped);
+    }
     let picked = from.and_then(|f| stops.iter().position(|s| **s == **f));
     let focused = || {
         stops
@@ -525,23 +596,34 @@ pub fn tab(
     };
     let at = picked.or_else(focused);
     let Some(next) = rules::next_stop(stops.len(), at, forward) else {
-        return Err(match stops.is_empty() {
+        return Err(BesideError::Failed(match stops.is_empty() {
             true => "the page in your window has no element that takes focus".into(),
             false => format!(
                 "focus is on the page's {} element that takes focus, and past it a browser moves into its own controls, which have no route here",
                 if forward { "last" } else { "first" }
             ),
-        });
+        }));
     };
     let element = stops[next].clone();
     let name = label(&element);
-    if !ax::set_attribute(&element, "AXFocused", CFBoolean::new(true)) {
-        return Err(format!("\"{name}\" refused focus through accessibility"));
+    match ax::set_attribute_if(&element, "AXFocused", CFBoolean::new(true), || !stopped()) {
+        None if stopped() => return Err(BesideError::Stopped),
+        None | Some(false) => {
+            return Err(BesideError::Failed(format!(
+                "\"{name}\" refused focus through accessibility"
+            )));
+        }
+        Some(true) => {}
     }
     let started = Instant::now();
     while flag(&element, "AXFocused") != Some(true) {
+        if stopped() {
+            return Err(BesideError::Stopped);
+        }
         if started.elapsed() > Duration::from_millis(1000) {
-            return Err(format!("\"{name}\" took no focus through accessibility"));
+            return Err(BesideError::Failed(format!(
+                "\"{name}\" took no focus through accessibility"
+            )));
         }
         std::thread::sleep(Duration::from_millis(30));
     }
@@ -559,12 +641,19 @@ fn in_menu_control(item: &ax::Element) -> bool {
 }
 
 /// Escape: the element's cancel action.
-pub fn cancel(element: &ax::Element) -> Result<(), String> {
-    if ax::actions(element).iter().any(|a| a == "AXCancel") && ax::try_action(element, "AXCancel") {
-        return Ok(());
+pub fn cancel(element: &ax::Element, stopped: &dyn Fn() -> bool) -> Result<(), BesideError> {
+    if stopped() {
+        return Err(BesideError::Stopped);
     }
-    Err(format!(
+    if ax::actions(element).iter().any(|a| a == "AXCancel") {
+        match ax::try_action_if(element, "AXCancel", || !stopped()) {
+            None if stopped() => return Err(BesideError::Stopped),
+            Some(true) => return Ok(()),
+            None | Some(false) => {}
+        }
+    }
+    Err(BesideError::Failed(format!(
         "\"{}\" has no cancel action, so Escape can't reach it without a key event",
         label(element)
-    ))
+    )))
 }
