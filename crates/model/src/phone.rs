@@ -508,8 +508,13 @@ pub struct Phones {
     dismiss_seq: u64,
     /// Sequence number at which each currently dismissed phone was dismissed.
     dismissed_seq: BTreeMap<PhoneId, u64>,
-    /// Sequence number at which each phone was last explicitly restored.
+    /// Sequence number at which each non-Mirroring phone ID was last explicitly
+    /// restored (unique per device ID).
     restored_seq: BTreeMap<PhoneId, u64>,
+    /// Sequence number at which iPhone Mirroring was last explicitly restored,
+    /// keyed by lowercased device name (since Mirroring reuses one shared ID
+    /// across different physical iPhones).
+    restored_mirroring_seq: BTreeMap<String, u64>,
     pub requests: VecDeque<PhoneAccessRequest>,
     next_request_id: u64,
     next_attachment_id: u64,
@@ -558,8 +563,9 @@ impl Phones {
             self.requests.retain(|r| &r.phone_id != id);
         }
         // Backfill device-name metadata for any already-dismissed device seen
-        // online (e.g. loaded from a legacy array file), so later offline
-        // restores still clear its paired opposite-transport dismissal.
+        // online without saved metadata (e.g. loaded from a legacy array file),
+        // without overwriting a previously recorded Mirroring device name if
+        // Mirroring later switches to a different iPhone.
         let dismissed_online: Vec<PhoneId> = self
             .devices
             .keys()
@@ -567,21 +573,30 @@ impl Phones {
             .cloned()
             .collect();
         for id in dismissed_online {
-            self.note_dismissed_name(&id);
+            self.note_dismissed_name_if_missing(&id);
         }
         // Propagate dismissal across an active, explicitly named iPhone
         // Mirroring + USB pair (never for unnamed "iPhone Mirroring" or iPads),
         // UNLESS the visible side was explicitly restored more recently than
-        // the hidden side was dismissed. That preserves both cold-start twin
-        // dismissal propagation and explicit restores made while a same-name
-        // USB peer kept the opposite transport ambiguous.
+        // the hidden side was dismissed (scoped by Mirroring device name so
+        // restoring Mirroring for iPhone A never suppresses propagation for
+        // iPhone B, and dismissing Mirroring for iPhone A never hides USB B).
         if let Some((mirroring_id, usb_id)) = self.active_named_mirroring_usb_pair() {
+            let m_name = self
+                .devices
+                .get(&mirroring_id)
+                .and_then(|p| Self::mirroring_device_name(&p.info));
             let m_dismissed = self.dismissed.contains(&mirroring_id);
             let u_dismissed = self.dismissed.contains(&usb_id);
             if m_dismissed && !u_dismissed {
+                let name_matches = m_name.as_ref().is_some_and(|cur| {
+                    self.dismissed_mirroring_names
+                        .get(&mirroring_id)
+                        .is_none_or(|recorded| recorded == cur)
+                });
                 let m_seq = self.dismissed_seq.get(&mirroring_id).copied().unwrap_or(0);
                 let u_restored = self.restored_seq.get(&usb_id).copied();
-                if !u_restored.is_some_and(|r| r > m_seq) {
+                if name_matches && !u_restored.is_some_and(|r| r > m_seq) {
                     self.dismissed.insert(usb_id.clone());
                     self.dismissed_seq.insert(usb_id.clone(), m_seq);
                     self.restored_seq.remove(&usb_id);
@@ -592,11 +607,15 @@ impl Phones {
                 }
             } else if u_dismissed && !m_dismissed {
                 let u_seq = self.dismissed_seq.get(&usb_id).copied().unwrap_or(0);
-                let m_restored = self.restored_seq.get(&mirroring_id).copied();
+                let m_restored = m_name
+                    .as_deref()
+                    .and_then(|name| self.restored_mirroring_seq.get(name).copied());
                 if !m_restored.is_some_and(|r| r > u_seq) {
                     self.dismissed.insert(mirroring_id.clone());
                     self.dismissed_seq.insert(mirroring_id.clone(), u_seq);
-                    self.restored_seq.remove(&mirroring_id);
+                    if let Some(name) = m_name {
+                        self.restored_mirroring_seq.remove(&name);
+                    }
                     self.note_dismissed_name(&mirroring_id);
                     self.note_dismissed_name(&usb_id);
                     self.detach(&mirroring_id, true);
@@ -654,6 +673,7 @@ impl Phones {
         self.dismiss_seq = 0;
         self.dismissed_seq.clear();
         self.restored_seq.clear();
+        self.restored_mirroring_seq.clear();
         let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
             return;
         };
@@ -729,6 +749,20 @@ impl Phones {
                 }
             }
         }
+        if let Some(map) = obj
+            .get("restoredMirroringSeq")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (k, v) in map {
+                let name = k.trim().to_lowercase();
+                if !name.is_empty()
+                    && let Some(seq) = v.as_u64()
+                {
+                    self.restored_mirroring_seq.insert(name, seq);
+                    max_seq = max_seq.max(seq);
+                }
+            }
+        }
         self.dismiss_seq = max_seq;
     }
 
@@ -741,6 +775,7 @@ impl Phones {
             "seq": self.dismiss_seq,
             "dismissedSeq": self.dismissed_seq,
             "restoredSeq": self.restored_seq,
+            "restoredMirroringSeq": self.restored_mirroring_seq,
         })
     }
 
@@ -792,6 +827,41 @@ impl Phones {
             self.dismissed_mirroring_names.insert(id.to_string(), name);
         } else if let Some(name) = Self::usb_iphone_name(info) {
             self.dismissed_usb_names.insert(id.to_string(), name);
+        }
+    }
+
+    fn note_dismissed_name_if_missing(&mut self, id: &str) {
+        let Some(info) = self.devices.get(id).map(|p| &p.info) else {
+            return;
+        };
+        if let Some(name) = Self::mirroring_device_name(info) {
+            self.dismissed_mirroring_names
+                .entry(id.to_string())
+                .or_insert(name);
+        } else if let Some(name) = Self::usb_iphone_name(info) {
+            self.dismissed_usb_names
+                .entry(id.to_string())
+                .or_insert(name);
+        }
+    }
+
+    fn record_restored_seq(&mut self, pid: &str, seq: u64) {
+        let is_mirroring = self
+            .devices
+            .get(pid)
+            .is_some_and(|p| p.info.platform == PhonePlatform::IphoneMirroring)
+            || self.dismissed_mirroring_names.contains_key(pid);
+        if is_mirroring {
+            let name = self
+                .devices
+                .get(pid)
+                .and_then(|p| Self::mirroring_device_name(&p.info))
+                .or_else(|| self.dismissed_mirroring_names.get(pid).cloned());
+            if let Some(name) = name {
+                self.restored_mirroring_seq.insert(name, seq);
+            }
+        } else {
+            self.restored_seq.insert(pid.to_string(), seq);
         }
     }
 
@@ -849,6 +919,13 @@ impl Phones {
             self.dismissed.insert(pid.clone());
             self.dismissed_seq.insert(pid.clone(), seq);
             self.restored_seq.remove(pid);
+            if let Some(name) = self
+                .devices
+                .get(pid)
+                .and_then(|p| Self::mirroring_device_name(&p.info))
+            {
+                self.restored_mirroring_seq.remove(&name);
+            }
             self.note_dismissed_name(pid);
             self.detach(pid, true);
             self.requests.retain(|r| r.phone_id != *pid);
@@ -910,7 +987,7 @@ impl Phones {
         for pid in to_restore {
             if self.dismissed.remove(&pid) {
                 restored = true;
-                self.restored_seq.insert(pid.clone(), next_seq);
+                self.record_restored_seq(&pid, next_seq);
             }
             self.dismissed_mirroring_names.remove(&pid);
             self.dismissed_usb_names.remove(&pid);
@@ -939,10 +1016,10 @@ impl Phones {
         let seq = self.dismiss_seq;
         for id in &offline {
             self.dismissed.remove(id);
+            self.record_restored_seq(id, seq);
             self.dismissed_mirroring_names.remove(id);
             self.dismissed_usb_names.remove(id);
             self.dismissed_seq.remove(id);
-            self.restored_seq.insert(id.clone(), seq);
         }
         offline.len()
     }
@@ -956,12 +1033,12 @@ impl Phones {
         self.dismiss_seq = self.dismiss_seq.saturating_add(1);
         let seq = self.dismiss_seq;
         self.dismissed.clear();
+        for id in &all {
+            self.record_restored_seq(id, seq);
+        }
         self.dismissed_mirroring_names.clear();
         self.dismissed_usb_names.clear();
         self.dismissed_seq.clear();
-        for id in &all {
-            self.restored_seq.insert(id.clone(), seq);
-        }
         all.len()
     }
 
@@ -3295,6 +3372,48 @@ mod tests {
         rev_amb.sync(vec![mirroring_open.clone(), usb.clone()]);
         assert!(!rev_amb.is_dismissed(&mirroring_open.id));
         assert!(rev_amb.is_dismissed(&usb.id));
+
+        // Switching iPhone Mirroring between two distinct iPhones (same shared
+        // Mirroring ID): restoring Mirroring while it shows iPhone A must NOT
+        // suppress dismissal propagation when Mirroring later shows dismissed
+        // USB iPhone B, and dismissing Mirroring for iPhone A must NOT hide B.
+        let mirroring_a = PhoneInfo {
+            name: "iPhone Mirroring (Phone A)".into(),
+            ..mirroring_open.clone()
+        };
+        let mirroring_b = PhoneInfo {
+            name: "iPhone Mirroring (Phone B)".into(),
+            ..mirroring_open.clone()
+        };
+        let usb_b = PhoneInfo {
+            id: "ios-usb:udid-b".into(),
+            name: "Phone B".into(),
+            serial: "udid-b".into(),
+            ..usb.clone()
+        };
+        let mut switched = Phones::default();
+        switched.sync(vec![usb_b.clone()]);
+        switched.dismiss(&usb_b.id);
+        switched.sync(vec![mirroring_a.clone()]);
+        switched.dismiss(&mirroring_a.id);
+        assert!(switched.restore(&mirroring_a.id));
+        let switched_saved = switched.dismissed_to_json().to_string();
+        let mut switched_reloaded = Phones::default();
+        switched_reloaded.load_dismissed_json(&switched_saved);
+        switched_reloaded.sync(vec![mirroring_b.clone(), usb_b.clone()]);
+        assert!(switched_reloaded.is_dismissed(&usb_b.id));
+        assert!(switched_reloaded.is_dismissed(&mirroring_b.id));
+        assert!(switched_reloaded.shown().is_empty());
+
+        // Dismissing Mirroring while it shows Phone A must not later dismiss
+        // unrelated USB Phone B if Mirroring switches to Phone B.
+        let mut cross_hide = Phones::default();
+        cross_hide.sync(vec![mirroring_a]);
+        cross_hide.dismiss(&mirroring_open.id);
+        cross_hide.sync(vec![mirroring_b, usb_b.clone()]);
+        assert!(!cross_hide.is_dismissed(&usb_b.id));
+        assert_eq!(cross_hide.shown().len(), 1);
+        assert_eq!(cross_hide.shown()[0].info.id, usb_b.id);
 
         // By contrast, a genuine persisted Mirroring dismissal (made while USB
         // was unplugged) MUST stay dismissed across restart when the first scan
