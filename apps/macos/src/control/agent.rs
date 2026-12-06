@@ -5674,13 +5674,7 @@ async fn wait_for_window(
         match answer.try_recv() {
             Ok(Some(crate::autonomy::WaitAnswer::HandOver)) => {
                 let physical_on = off(cx, move || windows::physical_display_of(target)).await;
-                let held_now = core.read_with(cx, |c, _| {
-                    let on = c
-                        .displays
-                        .recorded_display_of(target.window_id)
-                        .or(physical_on);
-                    c.displays.held_by(id, target, on)
-                });
+                let held_now = core.read_with(cx, |c, _| c.displays.held_by(id, target, physical_on));
                 let remaining = until
                     .saturating_duration_since(Instant::now())
                     .as_secs_f64();
@@ -6959,11 +6953,7 @@ async fn hand_over(
         if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
             return Err(ended_during_lifetime_in(c, id, initial));
         }
-        let on = c
-            .displays
-            .recorded_display_of(target.window_id)
-            .or(physical_on);
-        if let Some(other) = c.displays.held_by(id, target, on) {
+        if let Some(other) = c.displays.held_by(id, target, physical_on) {
             return Err(ControlError::failed(format!(
                 "the {app_name} window is now on {}; call place_window again",
                 other.label
@@ -10637,10 +10627,12 @@ async fn launch_now(
                         reason,
                         has_any_window,
                     ) {
-                        // Disarm the AX observer before `open -g` so it cannot
-                        // move a reopened window behind `reopen_guard`, and start
-                        // the user-activity window before sending `open -g` (#413).
-                        catch = None;
+                        // Disarm and await AX observer teardown before `open -g`
+                        // so it cannot move a reopened window behind `reopen_guard`,
+                        // and start the user-activity window before sending `open -g` (#413).
+                        if let Some(active_catch) = catch.take() {
+                            active_catch.stop().await;
+                        }
                         let started_reopen = Instant::now();
                         if let Some(outcome) =
                             open_in_background(path.clone(), None, false, &Start::default(), cx)
