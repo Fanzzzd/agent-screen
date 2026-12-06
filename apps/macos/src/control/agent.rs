@@ -7109,7 +7109,7 @@ async fn act(
                     before.as_deref(),
                     &value,
                     secure,
-                    |budget| ax::string_attribute_with_timeout(e, "AXValue", budget),
+                    |budget| ax::try_string_attribute_with_timeout(e, "AXValue", budget),
                     std::thread::sleep,
                     || started.elapsed(),
                     || stopped.agent_stopped(),
@@ -7401,21 +7401,39 @@ impl super::values::ValueAccess for AxValues<'_> {
         off(self.cx, move || ax::string_attribute(item.get(), "AXValue")).await
     }
 
-    async fn read_until(&mut self, deadline: Duration) -> Option<String> {
-        let remaining = deadline.checked_sub(self.started.elapsed())?;
-        if remaining < ax::MIN_READ_TIMEOUT {
-            return None;
+    async fn read_until(&mut self, deadline: Duration) -> ax::StringRead {
+        if self.stopped() {
+            return ax::StringRead::Unavailable;
         }
+        let Some(remaining) = deadline.checked_sub(self.started.elapsed()) else {
+            return ax::StringRead::Unavailable;
+        };
+        if remaining < ax::MIN_READ_TIMEOUT {
+            return ax::StringRead::Unavailable;
+        }
+        let slice = remaining.min(super::values::READ_SLICE);
         let item = ax::Sendable(self.element.clone());
         let started = self.started;
+        let forwarder = self.forwarder.clone();
         let read = off(self.cx, move || {
-            let left = deadline.checked_sub(started.elapsed())?;
-            ax::string_attribute_with_timeout(item.get(), "AXValue", left)
+            if forwarder.agent_stopped() {
+                return ax::StringRead::Unavailable;
+            }
+            let Some(left) = deadline.checked_sub(started.elapsed()) else {
+                return ax::StringRead::Unavailable;
+            };
+            ax::try_string_attribute_with_timeout(
+                item.get(),
+                "AXValue",
+                left.min(super::values::READ_SLICE),
+            )
         });
-        let timer = self.cx.background_executor().timer(remaining);
+        // Use a GCD high-priority timer instead of GPUI's background executor
+        // timer so executor queue congestion cannot delay the read deadline.
+        let timer = gcd_timer(slice);
         match futures::future::select(std::pin::pin!(read), std::pin::pin!(timer)).await {
             futures::future::Either::Left((value, _)) => value,
-            futures::future::Either::Right((_, _)) => None,
+            futures::future::Either::Right((_, _)) => ax::StringRead::Unavailable,
         }
     }
 
@@ -7440,8 +7458,25 @@ impl super::values::ValueAccess for AxValues<'_> {
     }
 
     async fn pause(&mut self, duration: Duration) {
-        self.cx.background_executor().timer(duration).await;
+        gcd_timer(duration).await;
     }
+}
+
+/// Schedule a timer on macOS's high-priority global GCD queue, independent of
+/// GPUI's background executor queue.
+async fn gcd_timer(delay: Duration) {
+    use dispatch2::{
+        DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier,
+    };
+    let (tx, rx) = futures::channel::oneshot::channel::<()>();
+    let when = DispatchTime::try_from(delay).unwrap_or(DispatchTime::NOW);
+    let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
+        DispatchQueueGlobalPriority::High,
+    ));
+    let _ = queue.after(when, move || {
+        let _ = tx.send(());
+    });
+    let _ = rx.await;
 }
 
 /// Open an app in the background and place its new window on a display.

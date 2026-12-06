@@ -172,6 +172,22 @@ fn try_string_attribute(element: &AXUIElement, name: &str) -> Result<Option<Stri
         .ok_or(AXError::Failure)
 }
 
+/// Outcome of reading a string Accessibility attribute with a bounded timeout.
+/// Distinguishes a confirmed absence (`NoValue`) from a timeout, AX error, or
+/// deadline cutoff (`Unavailable`) so a failed/timed-out first read can never
+/// be mistaken for an unreadable element and turn an unverified write into
+/// success.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StringRead {
+    Text(String),
+    /// Confirmed no string value (`AXError::NoValue`, `AttributeUnsupported`,
+    /// null, or non-string attribute).
+    NoValue,
+    /// Timeout, AX error (e.g. `CannotComplete`), or remaining budget below
+    /// `MIN_READ_TIMEOUT`.
+    Unavailable,
+}
+
 /// Shortest messaging timeout we ever pass to `AXUIElementSetMessagingTimeout`
 /// (since `0.0` resets to the 1 s global default). Callers check remaining
 /// budget against this floor and skip the read instead of rounding up past
@@ -180,23 +196,37 @@ pub const MIN_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_mill
 
 /// Read a string attribute with a per-call messaging timeout capped to
 /// `timeout`, always restoring the element's default messaging timeout (`0.0`)
-/// before returning. Returns `None` immediately without calling Accessibility
-/// when `timeout < MIN_READ_TIMEOUT` so a small remaining budget is never
-/// rounded up past a caller's deadline.
-pub fn string_attribute_with_timeout(
+/// before returning. Returns `StringRead::Unavailable` immediately without
+/// calling Accessibility when `timeout < MIN_READ_TIMEOUT`.
+pub fn try_string_attribute_with_timeout(
     element: &AXUIElement,
     name: &str,
     timeout: std::time::Duration,
-) -> Option<String> {
+) -> StringRead {
     if timeout < MIN_READ_TIMEOUT {
-        return None;
+        return StringRead::Unavailable;
     }
     let secs = timeout.as_secs_f32();
     unsafe { element.set_messaging_timeout(secs) };
     let _reset = ResetOnDrop(|| {
         unsafe { element.set_messaging_timeout(0.0) };
     });
-    string_attribute(element, name)
+    let name = CFString::from_str(name);
+    let mut value: *const CFType = std::ptr::null();
+    let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
+    if matches!(error, AXError::NoValue | AXError::AttributeUnsupported)
+        || (error == AXError::Success && value.is_null())
+    {
+        return StringRead::NoValue;
+    }
+    if error != AXError::Success {
+        return StringRead::Unavailable;
+    }
+    let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value as *mut CFType)) };
+    match value.downcast_ref::<CFString>() {
+        Some(s) => StringRead::Text(s.to_string()),
+        None => StringRead::NoValue,
+    }
 }
 
 /// Whether the app lets clients change the attribute.
@@ -2493,8 +2523,11 @@ fn classify_select_all_focus(
 
 /// Whether `pid` currently owns frontmost activation or global keyboard focus,
 /// queried live (not from cached NSWorkspace activation notifications).
+/// Queries AX global focus FIRST (failing closed if AX returns `None`), then
+/// checks fast NSWorkspace `frontmost_pid()` AFTER the AX query so an
+/// activation occurring during the AX query is never missed.
 fn is_app_active(pid: i32) -> bool {
-    super::app::frontmost_pid() == Some(pid) || focused_app_pid() == Some(pid)
+    focused_app_pid().is_none_or(|p| p == pid) || super::app::frontmost_pid() == Some(pid)
 }
 
 /// Select all the text in `pid`'s focused text element. Select All in a
