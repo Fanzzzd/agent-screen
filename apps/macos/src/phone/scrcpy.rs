@@ -14,6 +14,7 @@ use agent_screen_model::scrcpy::{
 };
 use core_foundation::base::TCFType;
 use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hash::{BuildHasher, Hasher};
@@ -146,11 +147,6 @@ pub struct Control {
 }
 
 impl Control {
-    /// The frame size the server streams now; touches must name it.
-    pub fn video_size(&self) -> (u32, u32) {
-        *self.video_size.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     fn set_video_size(&self, size: (u32, u32)) {
         *self.video_size.lock().unwrap_or_else(|e| e.into_inner()) = size;
     }
@@ -159,6 +155,15 @@ impl Control {
         self.alive.load(Ordering::Relaxed)
     }
 
+    /// Ask for a fresh config packet and key frame.
+    pub fn reset_video(&self) -> Result<(), String> {
+        self.send(&proto::reset_video())
+    }
+}
+
+impl Wire for Control {
+    /// Every failure leaves the session ended: it had ended already, or the
+    /// write failed and ends it here.
     fn send(&self, msg: &[u8]) -> Result<(), String> {
         if !self.is_alive() {
             return Err("the scrcpy session ended".into());
@@ -170,35 +175,42 @@ impl Control {
         })
     }
 
+    fn video_size(&self) -> (u32, u32) {
+        *self.video_size.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Where control messages go: a live session's socket, or one action's
+/// [`Tracked`] view of it. The gestures are written once here, over `send`.
+trait Wire {
+    /// Write one whole control message. An `Err` means the server did not
+    /// get this message.
+    fn send(&self, msg: &[u8]) -> Result<(), String>;
+
+    /// The frame size the server streams now; touches must name it.
+    fn video_size(&self) -> (u32, u32);
+
     fn position(&self, point: (f64, f64), source: (u32, u32)) -> Position {
         proto::to_video_position(point, source, self.video_size())
     }
 
     /// One finger event at `point`, in `source` pixels (the phone's screen).
-    pub fn touch(
+    fn touch(
         &self,
         action: TouchAction,
         point: (f64, f64),
         source: (u32, u32),
     ) -> Result<(), String> {
-        let pressure = if action == TouchAction::Up { 0.0 } else { 1.0 };
-        self.send(&proto::inject_touch(
-            action,
-            proto::POINTER_ID_GENERIC_FINGER,
-            self.position(point, source),
-            pressure,
-            0,
-            0,
-        ))
+        self.send(&touch_message(action, self.position(point, source)))
     }
 
-    pub fn tap(&self, point: (f64, f64), source: (u32, u32)) -> Result<(), String> {
+    fn tap(&self, point: (f64, f64), source: (u32, u32)) -> Result<(), String> {
         self.touch(TouchAction::Down, point, source)?;
         self.touch(TouchAction::Up, point, source)
     }
 
     /// Press at `point` for `hold`, then lift.
-    pub fn long_press(
+    fn long_press(
         &self,
         point: (f64, f64),
         hold: Duration,
@@ -210,7 +222,7 @@ impl Control {
     }
 
     /// A finger dragged from `from` to `to` over `duration_ms`, moving once a frame.
-    pub fn swipe(
+    fn swipe(
         &self,
         from: (f64, f64),
         to: (f64, f64),
@@ -228,33 +240,72 @@ impl Control {
     }
 
     /// A mouse wheel at `point`, in notches (positive `v` scrolls up).
-    pub fn scroll(
-        &self,
-        point: (f64, f64),
-        source: (u32, u32),
-        h: f32,
-        v: f32,
-    ) -> Result<(), String> {
+    fn scroll(&self, point: (f64, f64), source: (u32, u32), h: f32, v: f32) -> Result<(), String> {
         self.send(&proto::inject_scroll(self.position(point, source), h, v, 0))
     }
 
     /// Press and release Android key `keycode`.
-    pub fn key(&self, keycode: u32) -> Result<(), String> {
+    fn key(&self, keycode: u32) -> Result<(), String> {
         self.send(&proto::inject_keycode(KeyAction::Down, keycode, 0, 0))?;
         self.send(&proto::inject_keycode(KeyAction::Up, keycode, 0, 0))
     }
 
     /// Type ASCII `text` ([`proto::injectable_text`]).
-    pub fn text(&self, text: &str) -> Result<(), String> {
+    fn text(&self, text: &str) -> Result<(), String> {
         for chunk in proto::text_chunks(text) {
             self.send(&proto::inject_text(chunk))?;
         }
         Ok(())
     }
+}
 
-    /// Ask for a fresh config packet and key frame.
-    pub fn reset_video(&self) -> Result<(), String> {
-        self.send(&proto::reset_video())
+fn touch_message(action: TouchAction, position: Position) -> Vec<u8> {
+    let pressure = if action == TouchAction::Up { 0.0 } else { 1.0 };
+    proto::inject_touch(
+        action,
+        proto::POINTER_ID_GENERIC_FINGER,
+        position,
+        pressure,
+        0,
+        0,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct DownFinger {
+    point: (f64, f64),
+    source: (u32, u32),
+}
+
+/// One action's view of a wire: whether any of its messages got through, and
+/// where it left a finger down.
+struct Tracked<'a, W: Wire> {
+    wire: &'a W,
+    sent: Cell<bool>,
+    finger: Cell<Option<DownFinger>>,
+}
+
+impl<W: Wire> Wire for Tracked<'_, W> {
+    fn send(&self, msg: &[u8]) -> Result<(), String> {
+        self.wire.send(msg)?;
+        self.sent.set(true);
+        Ok(())
+    }
+
+    fn video_size(&self) -> (u32, u32) {
+        self.wire.video_size()
+    }
+
+    fn touch(
+        &self,
+        action: TouchAction,
+        point: (f64, f64),
+        source: (u32, u32),
+    ) -> Result<(), String> {
+        self.send(&touch_message(action, self.position(point, source)))?;
+        self.finger
+            .set((action != TouchAction::Up).then_some(DownFinger { point, source }));
+        Ok(())
     }
 }
 
@@ -318,70 +369,147 @@ fn wheel_notches(dx: f64, dy: f64) -> (f32, f32) {
     ((-dx / 24.0) as f32, (dy / 24.0) as f32)
 }
 
-/// Run `req` through the live session of `info`. `None` when there is no
-/// session or the action needs `adb` (launching apps, URLs, Unicode text).
-pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Option<Result<(), String>> {
-    let control = control(&info.serial)?;
-    let source = info.screen_size;
-    let at = |what: &str| {
-        req.coordinate
-            .ok_or_else(|| format!("coordinate is required for {what}"))
+/// How far an action got on the live session, which decides whether `adb`
+/// may still run it.
+#[derive(Debug, PartialEq)]
+pub enum PerformOutcome {
+    /// Nothing was tried: there is no live session, or the action needs
+    /// `adb` (launching apps, URLs, Unicode text, a key with no Android code).
+    Unavailable,
+    /// Every message was sent.
+    Done,
+    /// The session failed before the phone got any of the action. `adb` can
+    /// run all of it.
+    FailedBeforeSend(String),
+    /// The session failed after the phone got part of the action. Running it
+    /// again through `adb` would repeat that part.
+    PartialFailure(String),
+    /// The request lacks a parameter. No route can run it.
+    Invalid(String),
+}
+
+/// Run `req` through the live session of `info`.
+pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> PerformOutcome {
+    match control(&info.serial) {
+        Some(control) => perform_on(control.as_ref(), info.screen_size, req),
+        None => PerformOutcome::Unavailable,
+    }
+}
+
+fn perform_on(wire: &impl Wire, source: (u32, u32), req: &ActionRequest) -> PerformOutcome {
+    let gesture = match Gesture::of(req, source) {
+        Ok(Some(gesture)) => gesture,
+        Ok(None) => return PerformOutcome::Unavailable,
+        Err(e) => return PerformOutcome::Invalid(e),
     };
-    let run = || -> Result<(), String> {
-        match req.kind {
-            ActionKind::Tap => control.tap(at("tap")?, source),
-            ActionKind::DoubleTap => {
-                let p = at("double_tap")?;
-                control.tap(p, source)?;
-                std::thread::sleep(Duration::from_millis(60));
-                control.tap(p, source)
-            }
+    let tracked = Tracked {
+        wire,
+        sent: Cell::new(false),
+        finger: Cell::new(None),
+    };
+    let Err(e) = gesture.run(&tracked, source) else {
+        return PerformOutcome::Done;
+    };
+    if !tracked.sent.get() {
+        return PerformOutcome::FailedBeforeSend(e);
+    }
+    // Lift a finger the action left down. A session that ended takes no more
+    // messages, so this reaches the phone only when the failure left it alive.
+    if let Some(finger) = tracked.finger.get() {
+        let _ = wire.touch(TouchAction::Up, finger.point, finger.source);
+    }
+    PerformOutcome::PartialFailure(e)
+}
+
+/// What a request asks of the live session, with every parameter checked
+/// before the first message goes out.
+#[derive(Debug, PartialEq)]
+enum Gesture<'a> {
+    Tap((f64, f64)),
+    DoubleTap((f64, f64)),
+    LongPress((f64, f64), Duration),
+    Swipe {
+        from: (f64, f64),
+        to: (f64, f64),
+        duration_ms: u64,
+    },
+    Key(u32),
+    Text(&'a str),
+}
+
+impl<'a> Gesture<'a> {
+    /// `Ok(None)` when the action needs `adb`, `Err` when the request lacks
+    /// a parameter.
+    fn of(req: &'a ActionRequest, source: (u32, u32)) -> Result<Option<Self>, String> {
+        let at = |what: &str| {
+            req.coordinate
+                .ok_or_else(|| format!("coordinate is required for {what}"))
+        };
+        Ok(Some(match req.kind {
+            ActionKind::Tap => Self::Tap(at("tap")?),
+            ActionKind::DoubleTap => Self::DoubleTap(at("double_tap")?),
             ActionKind::LongPress => {
                 let hold = req.duration_ms.unwrap_or(700).clamp(300, 5000);
-                control.long_press(at("long_press")?, Duration::from_millis(hold), source)
+                Self::LongPress(at("long_press")?, Duration::from_millis(hold))
             }
             ActionKind::Swipe => {
                 let from = req
                     .start_coordinate
                     .ok_or("start_coordinate is required for swipe")?;
-                let dur = req.duration_ms.unwrap_or(300).clamp(50, 5000);
-                control.swipe(from, at("swipe")?, dur, source)
+                Self::Swipe {
+                    from,
+                    to: at("swipe")?,
+                    duration_ms: req.duration_ms.unwrap_or(300).clamp(50, 5000),
+                }
             }
             ActionKind::Scroll => {
                 let dir = req
                     .scroll_direction
                     .ok_or("scroll_direction is required for scroll")?;
                 let amount = req.scroll_amount.unwrap_or(5);
-                let (from, to, dur) = scroll_to_swipe(req.coordinate, dir, amount, source);
-                control.swipe(from, to, dur, source)
+                let (from, to, duration_ms) = scroll_to_swipe(req.coordinate, dir, amount, source);
+                Self::Swipe {
+                    from,
+                    to,
+                    duration_ms,
+                }
             }
             ActionKind::Key => {
-                let key_str = req.key.as_deref().ok_or("key is required for key")?;
-                let code = PhoneKey::parse(key_str)
-                    .and_then(|k| k.android_keycode())
-                    .ok_or_else(|| format!("key {key_str} has no Android keycode"))?;
-                control.key(code)
+                let key = req.key.as_deref().ok_or("key is required for key")?;
+                // `adb` names what is wrong with a key Android has no code for.
+                match PhoneKey::parse(key).and_then(|k| k.android_keycode()) {
+                    Some(code) => Self::Key(code),
+                    None => return Ok(None),
+                }
             }
-            ActionKind::Type => control.text(req.text.as_deref().unwrap_or_default()),
-            ActionKind::LaunchApp | ActionKind::OpenUrl | ActionKind::ListApps => {
-                unreachable!("filtered below")
+            ActionKind::Type => {
+                let text = req.text.as_deref().ok_or("text is required for type")?;
+                if !proto::injectable_text(text) {
+                    return Ok(None);
+                }
+                Self::Text(text)
             }
+            ActionKind::LaunchApp | ActionKind::OpenUrl | ActionKind::ListApps => return Ok(None),
+        }))
+    }
+
+    fn run(&self, wire: &impl Wire, source: (u32, u32)) -> Result<(), String> {
+        match *self {
+            Self::Tap(p) => wire.tap(p, source),
+            Self::DoubleTap(p) => {
+                wire.tap(p, source)?;
+                std::thread::sleep(Duration::from_millis(60));
+                wire.tap(p, source)
+            }
+            Self::LongPress(p, hold) => wire.long_press(p, hold, source),
+            Self::Swipe {
+                from,
+                to,
+                duration_ms,
+            } => wire.swipe(from, to, duration_ms, source),
+            Self::Key(code) => wire.key(code),
+            Self::Text(text) => wire.text(text),
         }
-    };
-    match req.kind {
-        ActionKind::LaunchApp | ActionKind::OpenUrl | ActionKind::ListApps => None,
-        ActionKind::Type if !req.text.as_deref().is_some_and(proto::injectable_text) => None,
-        ActionKind::Key
-            if req
-                .key
-                .as_deref()
-                .and_then(PhoneKey::parse)
-                .and_then(|k| k.android_keycode())
-                .is_none() =>
-        {
-            None
-        }
-        _ => Some(run()),
     }
 }
 
@@ -838,6 +966,324 @@ mod tests {
         for _ in 0..64 {
             assert!(random_scid() <= 0x7fff_ffff);
         }
+    }
+
+    const SCREEN: (u32, u32) = (1080, 2400);
+    const TOUCH_UP: u8 = TouchAction::Up as u8;
+
+    /// A wire that refuses its `fail_at`th message, counted from 1 (0 takes
+    /// them all). `ends` refuses every later one too, as a session that ended
+    /// does.
+    struct TestWire {
+        fail_at: usize,
+        ends: bool,
+        attempts: Cell<usize>,
+        sent: std::cell::RefCell<Vec<Vec<u8>>>,
+    }
+
+    impl TestWire {
+        fn failing_at(fail_at: usize) -> Self {
+            Self {
+                fail_at,
+                ends: true,
+                attempts: Cell::new(0),
+                sent: Default::default(),
+            }
+        }
+
+        fn sent(&self) -> usize {
+            self.sent.borrow().len()
+        }
+    }
+
+    impl Wire for TestWire {
+        fn send(&self, msg: &[u8]) -> Result<(), String> {
+            let n = self.attempts.get() + 1;
+            self.attempts.set(n);
+            if self.fail_at != 0 && (n == self.fail_at || (self.ends && n > self.fail_at)) {
+                return Err("test wire refused the message".into());
+            }
+            self.sent.borrow_mut().push(msg.to_vec());
+            Ok(())
+        }
+
+        fn video_size(&self) -> (u32, u32) {
+            SCREEN
+        }
+    }
+
+    fn request(kind: ActionKind) -> ActionRequest {
+        ActionRequest {
+            kind,
+            coordinate: None,
+            start_coordinate: None,
+            duration_ms: None,
+            scroll_direction: None,
+            scroll_amount: None,
+            text: None,
+            key: None,
+            app: None,
+            url: None,
+            screenshot: false,
+        }
+    }
+
+    /// One complete request of each kind the live session runs, with the
+    /// number of messages it takes.
+    fn complete_requests() -> Vec<(ActionRequest, usize)> {
+        use agent_screen_model::phone::ScrollDirection;
+        let at = Some((540.0, 1200.0));
+        let swipe_messages =
+            |ms| proto::swipe_points((0.0, 0.0), (1.0, 1.0), ms, SWIPE_STEP_MS).len() + 1;
+        let scroll_ms = scroll_to_swipe(at, ScrollDirection::Down, 1, SCREEN).2;
+        vec![
+            (
+                ActionRequest {
+                    coordinate: at,
+                    ..request(ActionKind::Tap)
+                },
+                2,
+            ),
+            (
+                ActionRequest {
+                    coordinate: at,
+                    ..request(ActionKind::DoubleTap)
+                },
+                4,
+            ),
+            (
+                ActionRequest {
+                    coordinate: at,
+                    duration_ms: Some(300),
+                    ..request(ActionKind::LongPress)
+                },
+                2,
+            ),
+            (
+                ActionRequest {
+                    start_coordinate: Some((540.0, 1800.0)),
+                    coordinate: at,
+                    duration_ms: Some(50),
+                    ..request(ActionKind::Swipe)
+                },
+                swipe_messages(50),
+            ),
+            (
+                ActionRequest {
+                    coordinate: at,
+                    scroll_direction: Some(ScrollDirection::Down),
+                    scroll_amount: Some(1),
+                    ..request(ActionKind::Scroll)
+                },
+                swipe_messages(scroll_ms),
+            ),
+            (
+                ActionRequest {
+                    key: Some("home".into()),
+                    ..request(ActionKind::Key)
+                },
+                2,
+            ),
+            (
+                ActionRequest {
+                    text: Some("x".repeat(650)),
+                    ..request(ActionKind::Type)
+                },
+                3,
+            ),
+        ]
+    }
+
+    #[test]
+    fn an_action_whose_messages_all_go_out_is_done() {
+        for (req, messages) in complete_requests() {
+            let wire = TestWire::failing_at(0);
+            assert_eq!(
+                perform_on(&wire, SCREEN, &req),
+                PerformOutcome::Done,
+                "{:?}",
+                req.kind
+            );
+            assert_eq!(wire.sent(), messages, "{:?}", req.kind);
+        }
+    }
+
+    #[test]
+    fn a_failure_on_the_first_message_leaves_the_action_to_adb() {
+        for (req, _) in complete_requests() {
+            let wire = TestWire::failing_at(1);
+            assert!(
+                matches!(
+                    perform_on(&wire, SCREEN, &req),
+                    PerformOutcome::FailedBeforeSend(_)
+                ),
+                "{:?}",
+                req.kind
+            );
+            assert_eq!(wire.sent(), 0, "{:?}", req.kind);
+        }
+    }
+
+    #[test]
+    fn a_failure_after_the_first_message_is_partial() {
+        for (req, messages) in complete_requests() {
+            for fail_at in [2, messages] {
+                let wire = TestWire::failing_at(fail_at);
+                assert!(
+                    matches!(
+                        perform_on(&wire, SCREEN, &req),
+                        PerformOutcome::PartialFailure(_)
+                    ),
+                    "{:?} failing at message {fail_at}",
+                    req.kind
+                );
+                assert_eq!(wire.sent(), fail_at - 1, "{:?}", req.kind);
+            }
+        }
+    }
+
+    #[test]
+    fn text_over_one_message_fails_partway_between_chunks() {
+        let req = ActionRequest {
+            text: Some("x".repeat(301)),
+            ..request(ActionKind::Type)
+        };
+        let wire = TestWire::failing_at(2);
+        assert!(matches!(
+            perform_on(&wire, SCREEN, &req),
+            PerformOutcome::PartialFailure(_)
+        ));
+        assert_eq!(
+            *wire.sent.borrow(),
+            vec![proto::inject_text(&"x".repeat(300))]
+        );
+    }
+
+    #[test]
+    fn a_request_missing_a_parameter_is_invalid_and_sends_nothing() {
+        use agent_screen_model::phone::ScrollDirection;
+        let cases = [
+            (request(ActionKind::Tap), "coordinate is required for tap"),
+            (
+                request(ActionKind::DoubleTap),
+                "coordinate is required for double_tap",
+            ),
+            (
+                request(ActionKind::LongPress),
+                "coordinate is required for long_press",
+            ),
+            (
+                ActionRequest {
+                    coordinate: Some((1.0, 1.0)),
+                    ..request(ActionKind::Swipe)
+                },
+                "start_coordinate is required for swipe",
+            ),
+            (
+                ActionRequest {
+                    start_coordinate: Some((1.0, 1.0)),
+                    ..request(ActionKind::Swipe)
+                },
+                "coordinate is required for swipe",
+            ),
+            (
+                ActionRequest {
+                    scroll_amount: Some(3),
+                    ..request(ActionKind::Scroll)
+                },
+                "scroll_direction is required for scroll",
+            ),
+            (request(ActionKind::Key), "key is required for key"),
+            (request(ActionKind::Type), "text is required for type"),
+        ];
+        for (req, why) in cases {
+            let wire = TestWire::failing_at(0);
+            assert_eq!(
+                perform_on(&wire, SCREEN, &req),
+                PerformOutcome::Invalid(why.into())
+            );
+            assert_eq!(wire.attempts.get(), 0, "{why}");
+        }
+        // Scroll takes the screen's middle when it has no coordinate.
+        let scroll = ActionRequest {
+            scroll_direction: Some(ScrollDirection::Up),
+            scroll_amount: Some(1),
+            ..request(ActionKind::Scroll)
+        };
+        assert_eq!(
+            perform_on(&TestWire::failing_at(0), SCREEN, &scroll),
+            PerformOutcome::Done
+        );
+    }
+
+    #[test]
+    fn actions_only_adb_runs_are_unavailable() {
+        let cases = [
+            request(ActionKind::LaunchApp),
+            request(ActionKind::OpenUrl),
+            request(ActionKind::ListApps),
+            ActionRequest {
+                text: Some("你好".into()),
+                ..request(ActionKind::Type)
+            },
+            ActionRequest {
+                key: Some("no_such_key".into()),
+                ..request(ActionKind::Key)
+            },
+        ];
+        for req in cases {
+            let wire = TestWire::failing_at(0);
+            assert_eq!(
+                perform_on(&wire, SCREEN, &req),
+                PerformOutcome::Unavailable,
+                "{:?}",
+                req.kind
+            );
+            assert_eq!(wire.attempts.get(), 0, "{:?}", req.kind);
+        }
+    }
+
+    #[test]
+    fn a_finger_left_down_lifts_when_the_wire_still_takes_messages() {
+        let long_press = ActionRequest {
+            coordinate: Some((540.0, 1200.0)),
+            duration_ms: Some(300),
+            ..request(ActionKind::LongPress)
+        };
+        // The lift fails once and the session lives: one more lift goes out.
+        let wire = TestWire {
+            ends: false,
+            ..TestWire::failing_at(2)
+        };
+        assert!(matches!(
+            perform_on(&wire, SCREEN, &long_press),
+            PerformOutcome::PartialFailure(_)
+        ));
+        let actions: Vec<u8> = wire.sent.borrow().iter().map(|m| m[1]).collect();
+        assert_eq!(actions, vec![TouchAction::Down as u8, TOUCH_UP]);
+
+        // A session that ended takes nothing more.
+        let wire = TestWire::failing_at(2);
+        assert!(matches!(
+            perform_on(&wire, SCREEN, &long_press),
+            PerformOutcome::PartialFailure(_)
+        ));
+        assert_eq!(wire.sent(), 1);
+
+        // Between a double tap's taps no finger is down: nothing to lift.
+        let double_tap = ActionRequest {
+            coordinate: Some((540.0, 1200.0)),
+            ..request(ActionKind::DoubleTap)
+        };
+        let wire = TestWire {
+            ends: false,
+            ..TestWire::failing_at(3)
+        };
+        assert!(matches!(
+            perform_on(&wire, SCREEN, &double_tap),
+            PerformOutcome::PartialFailure(_)
+        ));
+        assert_eq!(wire.sent(), 2);
     }
 
     /// Streams each phone in `AGENTSCREEN_SCRCPY_SERIALS` (comma-separated),
