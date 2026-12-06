@@ -19,7 +19,7 @@ use objc2_core_graphics::{
     CGScrollEventUnit,
 };
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -35,8 +35,6 @@ const STEP: f64 = 4.0;
 
 static ARMED: AtomicBool = AtomicBool::new(false);
 static TOUCHED: AtomicBool = AtomicBool::new(false);
-/// A missing or disabled observer prevents real input.
-static WATCHING: AtomicBool = AtomicBool::new(false);
 /// The user's mouse buttons as `UserButtons` packs them: a press macOS has
 /// takes precedence over releasing our synthetic button, and one the armed
 /// hold swallowed does not. Lock-free, as the observer tap's callback
@@ -45,6 +43,12 @@ static USER_DOWN: AtomicU16 = AtomicU16::new(0);
 const LEFT: u8 = UserButtons::LEFT;
 const RIGHT: u8 = UserButtons::RIGHT;
 const OTHER: u8 = UserButtons::OTHER;
+
+/// Whether `EventSourceUserData` marks an event Agent Screen itself posted
+/// or replayed (`real_input::TAG`, `key_hold::TAG`, or `armed_hold::TAG`).
+pub(crate) fn is_agent_screen_tag(mark: i64) -> bool {
+    mark == TAG || mark == super::key_hold::TAG || mark == super::armed_hold::TAG
+}
 
 fn update_buttons(change: impl Fn(&mut UserButtons)) {
     let _ = USER_DOWN.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |bits| {
@@ -62,6 +66,263 @@ fn buttons() -> UserButtons {
 /// swallowed it.
 pub fn user_button_down() -> bool {
     buttons().any_down()
+}
+
+/// A monotonic token representing one uninterrupted span of observer
+/// watching. Any tap disable, recovery, or debug-down transition produces a
+/// new token so callers comparing two tokens never miss an outage in between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObserverToken(u64, u64);
+
+#[cfg(test)]
+impl ObserverToken {
+    pub const fn for_test(epoch: u64) -> Self {
+        Self(epoch, 0)
+    }
+}
+
+/// Lock-free state for the input observer's liveness, epoch, and last
+/// observed user-event timestamp.
+///
+/// `state` packs `watching` in bit 0 (1 = watching, 0 = down) and a strictly
+/// monotonic epoch in the upper bits. `debug` packs `debug_down` in bit 0
+/// (1 = forced down) and its own epoch in the upper bits.
+struct ObserverState {
+    state: AtomicU64,
+    debug: AtomicU64,
+    last_us: AtomicU64,
+    /// When the current continuous-watching span became active (recorded AFTER
+    /// `tap_enable` succeeds and BEFORE `publish_enabled`), so `tapped_idle`
+    /// has a guaranteed lower bound even before the first user event arrives.
+    watching_since_us: AtomicU64,
+}
+
+impl ObserverState {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU64::new(0),
+            debug: AtomicU64::new(0),
+            last_us: AtomicU64::new(0),
+            watching_since_us: AtomicU64::new(0),
+        }
+    }
+
+    fn record_input(&self, at_us: u64) {
+        self.last_us.fetch_max(at_us, Ordering::SeqCst);
+    }
+
+    fn debug_is_down(&self) -> bool {
+        self.debug.load(Ordering::SeqCst) & 1 != 0
+    }
+
+    fn watching(&self) -> bool {
+        (self.state.load(Ordering::SeqCst) & 1 != 0) && !self.debug_is_down()
+    }
+
+    fn token(&self) -> Option<ObserverToken> {
+        loop {
+            let dbg1 = self.debug.load(Ordering::SeqCst);
+            if dbg1 & 1 != 0 {
+                return None;
+            }
+            let obs = self.state.load(Ordering::SeqCst);
+            if obs & 1 == 0 {
+                return None;
+            }
+            let dbg2 = self.debug.load(Ordering::SeqCst);
+            if dbg1 == dbg2 {
+                return Some(ObserverToken(obs, dbg1));
+            }
+        }
+    }
+
+    /// Prepare to enable the observer tap. Advances `state` to a fresh even
+    /// (disabled) epoch and clears `last_us` BEFORE `CGEvent::tap_enable`, so
+    /// any event delivered between `tap_enable` and `publish_enabled` is kept
+    /// rather than erased.
+    fn begin_enable(&self) -> u64 {
+        let preparing = self
+            .state
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
+                Some((s & !1).wrapping_add(2))
+            })
+            .map(|prev| (prev & !1).wrapping_add(2))
+            .unwrap();
+        self.last_us.store(0, Ordering::SeqCst);
+        preparing
+    }
+
+    /// Publish watching after `CGEvent::tap_enable` + `tap_is_enabled`. Uses
+    /// CAS from `preparing` so a concurrent `disable()` is never clobbered.
+    /// `enabled_at_us` is captured AFTER `tap_enable` returns so any event
+    /// before enabling predates `watching_since_us` and can never inflate idle.
+    fn publish_enabled(&self, preparing: u64, enabled: bool, enabled_at_us: u64) -> bool {
+        if !enabled {
+            return false;
+        }
+        self.watching_since_us
+            .store(enabled_at_us, Ordering::SeqCst);
+        self.state
+            .compare_exchange(preparing, preparing | 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// Mark the observer disabled and advance its epoch.
+    fn disable(&self) {
+        let _ = self
+            .state
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
+                Some((s & !1).wrapping_add(2))
+            });
+    }
+
+    /// Toggle `debugAutonomy observerDown`, advancing `debug`'s epoch on
+    /// every real transition and clearing `last_us` before re-enabling.
+    fn set_debug_down(&self, on: bool, at_us: u64) {
+        if on {
+            let _ = self
+                .debug
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
+                    (s & 1 == 0).then_some(s.wrapping_add(1))
+                });
+        } else if self.debug_is_down() {
+            self.last_us.store(0, Ordering::SeqCst);
+            self.watching_since_us.store(at_us, Ordering::SeqCst);
+            let _ = self
+                .debug
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
+                    (s & 1 != 0).then_some(s.wrapping_add(1))
+                });
+        }
+    }
+
+    #[cfg(test)]
+    fn idle_at(&self, now_us: u64) -> Option<f64> {
+        observed_idle(self.watching(), self.last_us.load(Ordering::SeqCst), now_us)
+    }
+
+    /// Exact idle seconds for all tapped input types while the observer is
+    /// watching, unaffected by Agent Screen posts.
+    ///
+    /// When an event has been observed (`last_us > 0`), returns the exact time
+    /// since it arrived. When no event has been observed yet since the tap
+    /// turned on, no tapped user input occurred in `[watching_since_us, now_us]`,
+    /// so `raw_hid_secs.max(now - watching_since)` is a guaranteed safe lower
+    /// bound that neither loses idle time to Agent Screen posts nor
+    /// overestimates idle from before the observer started.
+    fn tapped_idle_at(&self, raw_hid_secs: f64, now_us: u64) -> Option<f64> {
+        if !self.watching() {
+            return None;
+        }
+        let last = self.last_us.load(Ordering::SeqCst);
+        if last > 0 {
+            return Some(now_us.saturating_sub(last) as f64 / 1e6);
+        }
+        let since = self.watching_since_us.load(Ordering::SeqCst);
+        let watched_secs = if since > 0 {
+            now_us.saturating_sub(since) as f64 / 1e6
+        } else {
+            0.0
+        };
+        Some(raw_hid_secs.max(watched_secs))
+    }
+}
+
+/// A missing or disabled observer prevents real input and Keyboard Borrow.
+static OBSERVER: ObserverState = ObserverState::new();
+/// How many of the user's events were noted. Strictly monotonic; never resets.
+static USER_INPUT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Microseconds on a monotonic clock that starts at the first call, never 0.
+fn now_us() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    (EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as u64)
+        .max(1)
+}
+
+/// Note one event of the user's: when it came, and that it came. The
+/// observer calls it for every event it sees and the armed hold for every
+/// one it swallows, which the observer never sees. Lock-free, so the armed
+/// hold calls it inside its `STATE` critical section.
+pub fn note_user_input() {
+    OBSERVER.record_input(now_us());
+    USER_INPUT_SEQ.fetch_add(1, Ordering::SeqCst);
+    #[cfg(test)]
+    NOTED_HERE.with(|n| n.set(n.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Notes made on this thread: tests run side by side and share the count.
+    static NOTED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many events the calling test's thread noted.
+#[cfg(test)]
+pub fn noted_here() -> u64 {
+    NOTED_HERE.with(|n| n.get())
+}
+
+/// How many of the user's events were noted so far. A Keyboard Borrow
+/// compares two readings: any difference is the user's touch, whatever
+/// Agent Screen posted meanwhile.
+pub fn user_input_seq() -> u64 {
+    USER_INPUT_SEQ.load(Ordering::SeqCst)
+}
+
+/// The observer's current continuous-watching token, or None when it is not
+/// watching or its CGEventTap is currently disabled in WindowServer (even if
+/// a stalled tap thread has not yet processed `TapDisabledByTimeout`).
+/// Two equal tokens prove no disable or recovery occurred between the two reads.
+pub fn observer_token() -> Option<ObserverToken> {
+    observer_token_with(&OBSERVER, || {
+        TAP.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|tap| CGEvent::tap_is_enabled(&tap.0))
+    })
+}
+
+fn observer_token_with(
+    state: &ObserverState,
+    tap_enabled: impl FnOnce() -> bool,
+) -> Option<ObserverToken> {
+    let before = state.token()?;
+    if !tap_enabled() {
+        return None;
+    }
+    let after = state.token()?;
+    (after == before).then_some(after)
+}
+
+/// Seconds since the user's last noted event. None while the observer
+/// isn't watching, and until it has seen an event since it began.
+#[cfg(test)]
+pub fn observer_user_idle() -> Option<f64> {
+    OBSERVER.idle_at(now_us())
+}
+
+/// Idle seconds for all tapped input types while the observer is watching and
+/// its tap is live in WindowServer, unaffected by Agent Screen posts; None
+/// when the observer is not watching or disabled.
+pub fn observer_tapped_idle(raw_hid_secs: f64) -> Option<f64> {
+    observer_token()?;
+    OBSERVER.tapped_idle_at(raw_hid_secs, now_us())
+}
+
+/// Lock-free variant of `observer_tapped_idle` (no `CGEventTapIsEnabled` IPC)
+/// used by `ime::note_posted` right before `CGEvent::post` so key posting
+/// never inserts a live tap IPC after `send_keys`'s final touch check.
+pub fn cached_observer_tapped_idle(raw_hid_secs: f64) -> Option<f64> {
+    OBSERVER.tapped_idle_at(raw_hid_secs, now_us())
+}
+
+#[cfg(test)]
+fn observed_idle(watching: bool, last_us: u64, now_us: u64) -> Option<f64> {
+    (watching && last_us > 0).then(|| now_us.saturating_sub(last_us) as f64 / 1e6)
 }
 
 /// The app a loan is pressing in, 0 for none. The guard that gives the
@@ -91,19 +352,15 @@ pub fn arm(on: bool) {
 }
 
 pub fn watching() -> bool {
-    WATCHING.load(Ordering::SeqCst) && !DEBUG_DOWN.load(Ordering::SeqCst)
+    OBSERVER.watching()
 }
 
-/// `debugAutonomy observerDown`, the e2e instance only: the observer reads
-/// as not running, and recovery leaves it so until the switch clears.
-static DEBUG_DOWN: AtomicBool = AtomicBool::new(false);
-
 pub fn debug_down(on: bool) {
-    DEBUG_DOWN.store(on, Ordering::SeqCst);
+    OBSERVER.set_debug_down(on, now_us());
 }
 
 pub fn debug_is_down() -> bool {
-    DEBUG_DOWN.load(Ordering::SeqCst)
+    OBSERVER.debug_is_down()
 }
 
 pub fn armed() -> bool {
@@ -168,7 +425,7 @@ fn notify_user_took_input() {
 }
 
 fn observer_disabled() {
-    WATCHING.store(false, Ordering::SeqCst);
+    OBSERVER.disable();
     if ARMED.load(Ordering::SeqCst) && !TOUCHED.swap(true, Ordering::SeqCst) {
         notify_user_took_input();
     }
@@ -225,18 +482,19 @@ pub fn recover_observer() {
     let _ = thread::Builder::new()
         .name("agent-screen-tap-recover".into())
         .spawn(|| {
-            let enabled = {
+            let published = {
                 let tap = TAP.lock().unwrap_or_else(|e| e.into_inner());
                 match tap.as_ref() {
                     Some(p) => {
+                        let preparing = OBSERVER.begin_enable();
                         CGEvent::tap_enable(&p.0, true);
-                        CGEvent::tap_is_enabled(&p.0)
+                        let enabled = CGEvent::tap_is_enabled(&p.0);
+                        OBSERVER.publish_enabled(preparing, enabled, now_us())
                     }
                     None => false,
                 }
             };
-            WATCHING.store(enabled, Ordering::SeqCst);
-            if enabled {
+            if published {
                 log::info!("input queue: input observer recovered; a new approval is required");
             }
             RECOVERING.store(false, Ordering::Release);
@@ -252,10 +510,11 @@ pub fn debug_observer_timeout() {
     observer_disabled();
 }
 
-/// Note one event of the user's: the buttons they hold, and that they took
-/// input while a grant is armed. The Viewer's private press calls it for
-/// the presses it takes before this observer could see them.
+/// Note one event of the user's: that it came, the buttons they hold, and
+/// that they took input while a grant is armed. The Viewer's private press
+/// calls it for the presses it takes before this observer could see them.
 pub fn user_event(kind: CGEventType) {
+    note_user_input();
     user_buttons(kind);
     note_user_touch(kind);
 }
@@ -337,6 +596,15 @@ pub fn associate_mouse(connected: bool) -> bool {
 /// recovers it: only once Accessibility is on, so macOS doesn't ask for
 /// Input Monitoring, and one install at a time, so two observers never run.
 /// Waits until the tap is registered or refused.
+/// Process one non-disable event seen by the HID observer tap. Ignores all
+/// Agent Screen tags (synthetic posts and key/armed-hold replays) so delayed
+/// replays never count as fresh user input.
+fn observe_tap_event(kind: CGEventType, mark: i64) {
+    if !is_agent_screen_tag(mark) {
+        user_event(kind);
+    }
+}
+
 pub fn watch() {
     if !super::ax::is_trusted() {
         return;
@@ -360,13 +628,11 @@ pub fn watch() {
             observer_disabled();
             return event.as_ptr();
         }
-        let ours = CGEvent::integer_value_field(
+        let mark = CGEvent::integer_value_field(
             Some(unsafe { event.as_ref() }),
             CGEventField::EventSourceUserData,
-        ) == TAG;
-        if !ours {
-            user_event(kind);
-        }
+        );
+        observe_tap_event(kind, mark);
         // A listen-only callback never replaces the original event.
         event.as_ptr()
     }
@@ -387,6 +653,8 @@ pub fn watch() {
         CGEventType::FlagsChanged,
     ];
     let mask = kinds.iter().fold(0, |mask, kind| mask | (1_u64 << kind.0));
+    // The clock starts here, so the tap's callback only reads it.
+    now_us();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let spawned = thread::Builder::new()
         .name("agent-screen-input-watch".into())
@@ -417,10 +685,11 @@ pub fn watch() {
                 return;
             };
             run_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
+            let preparing = OBSERVER.begin_enable();
             CGEvent::tap_enable(&tap, true);
             let enabled = CGEvent::tap_is_enabled(&tap);
             *TAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(SendablePort(tap));
-            WATCHING.store(enabled, Ordering::SeqCst);
+            OBSERVER.publish_enabled(preparing, enabled, now_us());
             let _ = ready_tx.send(());
             CFRunLoop::run();
             drop(source);
@@ -2147,6 +2416,145 @@ pub fn direct_hold_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_user_event_is_counted() {
+        // Other tests note events too: the shared count only ever grows.
+        let seq = user_input_seq();
+        let here = noted_here();
+        note_user_input();
+        assert!(user_input_seq() > seq);
+        assert_eq!(noted_here(), here + 1);
+    }
+
+    #[test]
+    fn user_event_counts_every_kind() {
+        // A move changes no button and ends no grant, and still counts.
+        for kind in [CGEventType::MouseMoved, CGEventType::KeyDown] {
+            let seq = user_input_seq();
+            let here = noted_here();
+            user_event(kind);
+            assert!(user_input_seq() > seq);
+            assert_eq!(noted_here(), here + 1);
+        }
+    }
+
+    #[test]
+    fn the_clock_never_reads_zero_and_never_goes_back() {
+        let first = now_us();
+        assert!(first >= 1);
+        assert!(now_us() >= first);
+    }
+
+    #[test]
+    fn the_observer_reports_idle_only_while_it_watches() {
+        assert_eq!(observed_idle(false, 1_000_000, 1_002_000), None);
+        assert_eq!(observed_idle(true, 1_000_000, 1_002_000), Some(0.002));
+        assert_eq!(observed_idle(true, 1_000_000, 4_000_000), Some(3.0));
+        // Never negative, should the clock be read before the store.
+        assert_eq!(observed_idle(true, 2_000_000, 1_000_000), Some(0.0));
+        // The unit tests run no observer.
+        note_user_input();
+        assert_eq!(observer_user_idle(), None);
+    }
+
+    #[test]
+    fn a_new_observer_vouches_for_nothing_until_it_sees_an_event() {
+        assert_eq!(observed_idle(true, 0, 9_000_000), None);
+        assert_eq!(observed_idle(true, 8_999_000, 9_000_000), Some(0.001));
+    }
+
+    #[test]
+    fn observer_lifecycle_preserves_early_events_and_invalidates_tokens_across_outages() {
+        let obs = ObserverState::new();
+        assert!(!obs.watching());
+        assert_eq!(obs.token(), None);
+
+        // First enable: an event delivered between `begin_enable` (before
+        // `tap_enable`) and `publish_enabled` is NOT erased.
+        let prep1 = obs.begin_enable();
+        obs.record_input(1_000_000);
+        assert!(obs.publish_enabled(prep1, true, 1_001_000));
+        assert!(obs.watching());
+        assert_eq!(obs.idle_at(1_005_000), Some(0.005));
+        assert_eq!(obs.tapped_idle_at(0.001, 1_005_000), Some(0.005));
+        let tok1 = obs.token().expect("watching has token");
+
+        // Disable then recover: token strictly changes, so a borrow spanning
+        // the outage cannot mistake the recovered tap for uninterrupted observation.
+        obs.disable();
+        assert!(!obs.watching());
+        assert_eq!(obs.token(), None);
+        assert_eq!(obs.tapped_idle_at(5.0, 2_000_000), None);
+        let prep2 = obs.begin_enable();
+        // No event since recovery -> `idle_at` is None, while `tapped_idle_at`
+        // bounds idle from below by time watched uninterrupted (safe even if
+        // Agent Screen posts reset raw HID to 0).
+        assert!(obs.publish_enabled(prep2, true, 2_000_000));
+        assert_eq!(obs.idle_at(2_000_000), None);
+        assert_eq!(obs.tapped_idle_at(0.0, 5_000_000), Some(3.0));
+        assert_eq!(obs.tapped_idle_at(10.0, 5_000_000), Some(10.0));
+        let tok2 = obs.token().expect("recovered has token");
+        assert_ne!(tok1, tok2);
+
+        // Concurrent disable between `begin_enable` and `publish_enabled`:
+        // `publish_enabled` must fail and never clobber the disable.
+        let prep3 = obs.begin_enable();
+        obs.disable();
+        assert!(!obs.publish_enabled(prep3, true, 5_100_000));
+        assert!(!obs.watching());
+        assert_eq!(obs.token(), None);
+
+        // `debug_down` cycle also invalidates the token and clears `last_us`.
+        let prep4 = obs.begin_enable();
+        obs.record_input(3_000_000);
+        assert!(obs.publish_enabled(prep4, true, 3_001_000));
+        let tok4 = obs.token().expect("live before debug_down");
+        obs.set_debug_down(true, 3_050_000);
+        assert!(!obs.watching());
+        assert_eq!(obs.token(), None);
+        obs.set_debug_down(false, 3_100_000);
+        assert!(obs.watching());
+        assert_eq!(obs.idle_at(3_100_000), None);
+        assert_eq!(obs.tapped_idle_at(0.0, 3_600_000), Some(0.5));
+        let tok5 = obs.token().expect("live after debug_down clears");
+        assert_ne!(tok4, tok5);
+
+        // Live tap health check catches a tap macOS disabled even before a
+        // stalled tap thread processes `TapDisabledByTimeout`.
+        assert_eq!(observer_token_with(&obs, || true), Some(tok5));
+        assert_eq!(observer_token_with(&obs, || false), None);
+
+        // Disable + recovery occurring during `tap_enabled()` changes the
+        // epoch and must return None rather than a stale token.
+        let tok_raced = observer_token_with(&obs, || {
+            obs.disable();
+            let prep = obs.begin_enable();
+            assert!(obs.publish_enabled(prep, true, 4_000_000));
+            true
+        });
+        assert_eq!(tok_raced, None);
+    }
+
+    #[test]
+    fn observer_ignores_agent_screen_and_hold_replay_tags() {
+        for tag in [
+            TAG,
+            super::super::key_hold::TAG,
+            super::super::armed_hold::TAG,
+        ] {
+            let here = noted_here();
+            observe_tap_event(CGEventType::KeyDown, tag);
+            assert_eq!(
+                noted_here(),
+                here,
+                "tag {tag:#x} must not count as fresh user input"
+            );
+        }
+        let here = noted_here();
+        observe_tap_event(CGEventType::KeyDown, 0);
+        assert_eq!(noted_here(), here + 1, "untagged user event must count");
+    }
 
     #[test]
     fn a_loan_fences_only_its_own_process() {

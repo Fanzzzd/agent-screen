@@ -2691,7 +2691,7 @@ impl Shell {
     ) {
         let ended = self.core.update(cx, |core, cx| core.end_yolo(why, cx));
         if ended {
-            crate::mac::ime::stop_typing();
+            crate::mac::ime::stop_typing_revoked();
             if self.core.read(cx).input_queue.queue.mode_grant().is_some() {
                 self.revoke_input(cx);
             }

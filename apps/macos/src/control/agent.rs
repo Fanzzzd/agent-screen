@@ -11441,12 +11441,12 @@ async fn through_input_method(
         return Err(stopped_input(id, "the keys", false));
     }
     let waker = forwarder.clone();
-    let wake = move || {
-        if waker.agent_stopped() {
+    let wake = move |extra_stop: std::sync::Arc<dyn Fn() -> bool + Send + Sync>| {
+        if waker.agent_stopped() || extra_stop() {
             return;
         }
         if let Some(bounds) = cg::window_bounds(target.window_id) {
-            futures::executor::block_on(waker.wake_now(target, bounds));
+            futures::executor::block_on(waker.wake_now_if(target, bounds, extra_stop));
         }
     };
     let stop_ime = forwarder.clone();
@@ -11468,30 +11468,207 @@ async fn through_input_method(
     drop(turn);
     give_back(core, cx);
     sync_glow(cx);
-    if !forwarder.agent_stopped() && !matches!(typed, Ok(crate::mac::ime::Typed::Cancelled(_))) {
+    if !forwarder.agent_stopped()
+        && !matches!(
+            typed,
+            Ok(crate::mac::ime::BorrowOutcome {
+                typed: crate::mac::ime::Typed::Cancelled(_),
+                ..
+            })
+        )
+    {
         forwarder.keys_done().await;
     }
     match typed {
-        Ok(crate::mac::ime::Typed::All) => {
-            if forwarder.agent_stopped() {
-                Err(ControlError::takeover(format!(
-                    "the user took over display {id} as the {total} keys finished, so the input method stopped and their app is in front again. Call wait_for_control, then take a screenshot before continuing."
-                )))
+        Ok(crate::mac::ime::BorrowOutcome {
+            typed: crate::mac::ime::Typed::Cancelled(0),
+            ..
+        }) => Err(stopped_input(id, "the keys", false)),
+        Ok(crate::mac::ime::BorrowOutcome {
+            typed: crate::mac::ime::Typed::Cancelled(sent),
+            restored,
+        }) => {
+            let suffix = if restored {
+                " and their app is in front again"
             } else {
-                Ok(Params::new())
-            }
+                ""
+            };
+            Err(ControlError::takeover(format!(
+                "the user took over display {id} after {sent} of {total} keys, so the input method stopped{suffix}. Call wait_for_control, then take a screenshot before you type the rest."
+            )))
         }
-        Ok(crate::mac::ime::Typed::Cancelled(0)) => Err(stopped_input(id, "the keys", false)),
-        Ok(crate::mac::ime::Typed::Cancelled(sent)) => Err(ControlError::takeover(format!(
-            "the user took over display {id} after {sent} of {total} keys, so the input method stopped and their app is in front again. Call wait_for_control, then take a screenshot before you type the rest."
-        ))),
-        Ok(crate::mac::ime::Typed::Halted(sent)) => Err(ControlError::failed(format!(
-            "the user pressed Stop after {sent} of {total} keys, so the input method stopped and their app is in front again. Take a screenshot, and don't send the rest unless they ask."
-        ))),
-        Ok(crate::mac::ime::Typed::Stopped(sent)) => Err(ControlError::failed(format!(
-            "the user touched the keyboard or pointer after {sent} of {total} keys, so the input method stopped and their app is in front again. Take a screenshot, then send the rest once they've stopped."
-        ))),
+        Ok(outcome) => match borrow_stopped(outcome, total) {
+            None => {
+                if forwarder.agent_stopped() {
+                    let suffix = if outcome.restored {
+                        " and their app is in front again"
+                    } else {
+                        ""
+                    };
+                    Err(ControlError::takeover(format!(
+                        "the user took over display {id} as the {total} keys finished, so the input method stopped{suffix}. Call wait_for_control, then take a screenshot before continuing."
+                    )))
+                } else {
+                    let mut params = Params::new();
+                    if !outcome.restored {
+                        params.insert(
+                            "note".into(),
+                            json!("all keys were sent, though the user's previous app couldn't be confirmed back in front"),
+                        );
+                    }
+                    Ok(params)
+                }
+            }
+            Some(why) => Err(ControlError::failed(why)),
+        },
         Err(reason) => Err(ControlError::failed(reason)),
+    }
+}
+
+/// What the agent is told when a Keyboard Borrow ended before its last
+/// key, or None when every key went. Each reason says what happened: only
+/// a touch of the user's is reported as one, and front restoration is
+/// claimed only when confirmed.
+fn borrow_stopped(outcome: crate::mac::ime::BorrowOutcome, total: usize) -> Option<String> {
+    use crate::mac::ime::Typed;
+    let front_user = if outcome.restored {
+        "and their app is in front again"
+    } else {
+        "though their previous app couldn't be confirmed back in front"
+    };
+    let front_the_users = if outcome.restored {
+        "and the user's app is in front again"
+    } else {
+        "though the user's previous app couldn't be confirmed back in front"
+    };
+    Some(match outcome.typed {
+        Typed::All | Typed::Cancelled(_) => return None,
+        Typed::Halted(sent) => format!(
+            "the user pressed Stop after {sent} of {total} keys, so the input method stopped {front_user}. Take a screenshot, and don't send the rest unless they ask."
+        ),
+        Typed::Revoked(sent) => format!(
+            "YOLO ended (the Mac locked, slept, or switched sessions) after {sent} of {total} keys, so the input method stopped {front_the_users}. Take a screenshot before retrying."
+        ),
+        Typed::ModeChanged(sent) => format!(
+            "the user changed the Autonomy Mode after {sent} of {total} keys, so the input method stopped {front_user}. Take a screenshot before retrying."
+        ),
+        Typed::Stopped(sent) => format!(
+            "the user touched the keyboard or pointer after {sent} of {total} keys, so the input method stopped {front_user}. Take a screenshot, then send the rest once they've stopped."
+        ),
+        Typed::ObserverLost(sent) => format!(
+            "the input observer stopped watching after {sent} of {total} keys, so the input method stopped {front_the_users}. Take a screenshot before retrying."
+        ),
+        Typed::HoldLost(sent) => format!(
+            "the armed hold stopped protecting the user's keys after {sent} of {total} keys, so the input method stopped {front_the_users}. Take a screenshot before retrying."
+        ),
+        Typed::TimeLimit(sent) => format!(
+            "typing through the input method reached the time limit after {sent} of {total} keys, so the input method stopped {front_the_users}. Take a screenshot, then send the rest in a smaller batch."
+        ),
+        Typed::FocusLost(sent) => format!(
+            "another app or window took keyboard focus after {sent} of {total} keys, so the input method stopped {front_the_users}. Take a screenshot before retrying."
+        ),
+        Typed::SecureInput(sent) => format!(
+            "secure input turned on after {sent} of {total} keys, so the input method stopped {front_the_users}. Wait until password entry finishes before retrying."
+        ),
+    })
+}
+
+#[cfg(test)]
+mod borrow_stopped_tests {
+    use super::borrow_stopped;
+    use crate::mac::ime::{BorrowOutcome, Typed};
+
+    fn outcome(typed: Typed, restored: bool) -> BorrowOutcome {
+        BorrowOutcome { typed, restored }
+    }
+
+    #[test]
+    fn a_finished_borrow_reports_nothing() {
+        assert_eq!(borrow_stopped(outcome(Typed::All, true), 250), None);
+        assert_eq!(borrow_stopped(outcome(Typed::All, false), 250), None);
+    }
+
+    #[test]
+    fn only_a_touch_is_reported_as_the_users() {
+        let said = |typed| borrow_stopped(outcome(typed, true), 250).expect("it stopped");
+        assert!(said(Typed::Stopped(245)).starts_with("the user touched the keyboard or pointer"));
+        assert!(said(Typed::Halted(245)).starts_with("the user pressed Stop"));
+        for (typed, begins) in [
+            (
+                Typed::Revoked(245),
+                "YOLO ended (the Mac locked, slept, or switched sessions)",
+            ),
+            (
+                Typed::ModeChanged(245),
+                "the user changed the Autonomy Mode",
+            ),
+            (
+                Typed::ObserverLost(245),
+                "the input observer stopped watching",
+            ),
+            (
+                Typed::HoldLost(245),
+                "the armed hold stopped protecting the user's keys",
+            ),
+            (
+                Typed::TimeLimit(245),
+                "typing through the input method reached the time limit",
+            ),
+            (
+                Typed::FocusLost(245),
+                "another app or window took keyboard focus",
+            ),
+            (Typed::SecureInput(245), "secure input turned on"),
+        ] {
+            let said = said(typed);
+            assert!(said.starts_with(begins), "{said}");
+            assert!(!said.contains("touched"), "{said}");
+            assert!(!said.contains("the user pressed"), "{said}");
+        }
+    }
+
+    #[test]
+    fn failed_handback_never_claims_front_is_restored() {
+        for typed in [
+            Typed::Halted(7),
+            Typed::Revoked(7),
+            Typed::ModeChanged(7),
+            Typed::Stopped(7),
+            Typed::ObserverLost(7),
+            Typed::HoldLost(7),
+            Typed::TimeLimit(7),
+            Typed::FocusLost(7),
+            Typed::SecureInput(7),
+        ] {
+            let ok = borrow_stopped(outcome(typed, true), 250).expect("stopped");
+            assert!(ok.contains("in front again"), "{ok}");
+            let failed = borrow_stopped(outcome(typed, false), 250).expect("stopped");
+            assert!(!failed.contains("in front again"), "{failed}");
+            assert!(
+                failed.contains("couldn't be confirmed back in front"),
+                "{failed}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_reason_counts_the_keys_and_reads_differently() {
+        let all = [
+            Typed::Halted(7),
+            Typed::Revoked(7),
+            Typed::ModeChanged(7),
+            Typed::Stopped(7),
+            Typed::ObserverLost(7),
+            Typed::HoldLost(7),
+            Typed::TimeLimit(7),
+            Typed::FocusLost(7),
+            Typed::SecureInput(7),
+        ]
+        .map(|typed| borrow_stopped(outcome(typed, true), 250).expect("it stopped"));
+        for (n, said) in all.iter().enumerate() {
+            assert!(said.contains("after 7 of 250 keys"), "{said}");
+            assert!(all.iter().skip(n + 1).all(|other| other != said));
+        }
     }
 }
 

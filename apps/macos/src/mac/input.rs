@@ -1416,11 +1416,18 @@ impl Forwarder {
         });
     }
 
-    /// `wake`, waiting for it, for input that doesn't pass through here.
-    pub async fn wake_now(&self, target: WindowTarget, bounds: Rect) {
+    /// Like `wake`, waiting for it and also checking `extra_stop()` before and
+    /// after `app_turn::take` and inside `wake_checked` so a keyboard Stop,
+    /// mode change, or armed-hold expiry while queued cancels the wake click.
+    pub async fn wake_now_if(
+        &self,
+        target: WindowTarget,
+        bounds: Rect,
+        extra_stop: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    ) {
         let stopped = self.stopped.clone();
         self.run(move |w| {
-            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed) || extra_stop();
             if is_stopped() {
                 return;
             }
@@ -3813,7 +3820,16 @@ pub fn take_front(window: u32) -> bool {
 /// Make `pid` WindowServer's front process with its window `window` key,
 /// as the user's click on that window would: the front hold's hand-back.
 pub fn give_front(pid: i32, window: u32) -> bool {
+    give_front_if(pid, window, || true)
+}
+
+/// Like `give_front`, calling `catch::note_ours` BEFORE checking `allowed()`
+/// so mutex contention never delays `SSSetFrontProcess` past a hold budget.
+pub fn give_front_if(pid: i32, window: u32, allowed: impl FnOnce() -> bool) -> bool {
     super::catch::note_ours(pid);
+    if !allowed() {
+        return false;
+    }
     unsafe { SSSetFrontProcess(pid, window) }
 }
 
