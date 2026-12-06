@@ -74,12 +74,9 @@ enum State {
     Draining {
         id: u64,
         /// True when armed for Keyboard Borrow (where the agent window took
-        /// keyboard focus, so unconfirmed key downs must be dropped).
+        /// keyboard focus, so expired key downs must always be dropped rather
+        /// than relying on cached focus confirmation).
         borrow: bool,
-        /// True while hand-back focus confirmation still holds (cleared if
-        /// entry was unconfirmed/expired, a replayed `MouseDown` could move
-        /// focus, a focus recheck fails, or the tap fails to re-enable).
-        focus_safe: bool,
         deadline: Instant,
         expired: bool,
         /// Number of buffered releases/modifiers (`MouseUp`, `KeyUp`,
@@ -271,22 +268,65 @@ fn start_id_with(
     Some(id)
 }
 
-/// Fixed absolute `MAX_HOLD_MS` deadline of hold `id`, once the user's first
-/// event has been held. Callers such as Keyboard Borrow hand-back use this to
-/// bound AX restoration waits strictly before expiry.
-pub fn deadline(id: u64) -> Option<Instant> {
+/// Lifecycle budget of hold `id`, distinguishing an active unheld hold from
+/// a timed hold and from one that already expired, failed its tap, or returned
+/// to `Idle` (where hand-back must NOT invent a fresh focus-restore budget).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldBudget {
+    Unheld,
+    Until(Instant),
+    Ended,
+}
+
+/// Inspect hold `id`'s active hand-back budget under `STATE`.
+pub fn hold_budget(id: u64) -> HoldBudget {
     match &*state() {
         State::Armed {
             id: current,
-            deadline,
+            deadline: None,
+            tap_failed: false,
             ..
-        } if *current == id => *deadline,
+        } if *current == id => HoldBudget::Unheld,
+        State::Armed {
+            id: current,
+            deadline: Some(dl),
+            tap_failed: false,
+            ..
+        } if *current == id => {
+            if Instant::now() < *dl {
+                HoldBudget::Until(*dl)
+            } else {
+                HoldBudget::Ended
+            }
+        }
         State::Draining {
             id: current,
             deadline,
+            expired: false,
             ..
-        } if *current == id => Some(*deadline),
-        _ => None,
+        } if *current == id => {
+            if Instant::now() < *deadline {
+                HoldBudget::Until(*deadline)
+            } else {
+                HoldBudget::Ended
+            }
+        }
+        _ => HoldBudget::Ended,
+    }
+}
+
+/// Whether hold `id` is still allowed to execute focus-restoration writes
+/// before `fallback_deadline`. Returns `false` immediately once the hold
+/// expires, suffers a tap failure, or returns to `Idle`.
+pub fn within_hold_budget(id: u64, fallback_deadline: Instant) -> bool {
+    let now = Instant::now();
+    if now >= fallback_deadline {
+        return false;
+    }
+    match hold_budget(id) {
+        HoldBudget::Unheld => true,
+        HoldBudget::Until(dl) => now < dl,
+        HoldBudget::Ended => false,
     }
 }
 
@@ -548,7 +588,6 @@ fn finish_matching_with_hooks(
                     State::Draining {
                         id: drain_id,
                         borrow,
-                        focus_safe: confirmed && !already_expired,
                         deadline: drain_deadline,
                         expired: already_expired,
                         pending_tail,
@@ -745,14 +784,18 @@ fn send_with(
             if let State::Draining {
                 id,
                 borrow,
-                focus_safe,
                 expired,
                 pending_tail,
                 ..
             } = &mut *s
                 && *id == drain_id
             {
-                if *borrow && !*focus_safe && *kind == Kind::KeyDown {
+                // Once a Keyboard Borrow hold expires, we cannot run per-key
+                // AX focus verification past `MAX_HOLD_MS`; drop post-expiry
+                // `KeyDown` unconditionally instead of trusting stale cached
+                // focus confirmation. Non-borrow Input Grants keep full FIFO
+                // replay for both keys and clicks.
+                if *borrow && *kind == Kind::KeyDown {
                     *pending_tail = pending_tail.saturating_sub(1);
                     if *expired
                         && *pending_tail == 0
@@ -764,7 +807,6 @@ fn send_with(
                     false
                 } else {
                     if *kind == Kind::MouseDown {
-                        *focus_safe = false;
                         *saw_mouse_down = true;
                     }
                     if matches!(kind, Kind::MouseDown | Kind::MouseUp) {
@@ -797,7 +839,6 @@ fn send_with(
                 id,
                 deadline,
                 expired,
-                focus_safe,
                 pending_tail,
                 held: queued,
                 ..
@@ -805,13 +846,11 @@ fn send_with(
                 && *id == drain_id
             {
                 if !pre_ok {
-                    *focus_safe = false;
                     *still_confirmed = false;
                     discarded += 1;
                     false
-                } else if *expired || now() >= *deadline || !tap_enabled() {
+                } else if *expired || now() >= *deadline || !tap_enabled() || now() >= *deadline {
                     *expired = true;
-                    *focus_safe = false;
                     *still_confirmed = false;
                     queued.retain(|q| is_release(q.kind) || q.post_expiry_live);
                     if *pending_tail == 0
@@ -836,16 +875,14 @@ fn send_with(
                 id,
                 deadline,
                 expired,
-                focus_safe,
                 pending_tail,
                 held: queued,
                 ..
             } = &mut *s
                 && *id == drain_id
             {
-                if *expired || now() >= *deadline || !tap_enabled() {
+                if *expired || now() >= *deadline || !tap_enabled() || now() >= *deadline {
                     *expired = true;
-                    *focus_safe = false;
                     *still_confirmed = false;
                     queued.retain(|q| is_release(q.kind) || q.post_expiry_live);
                     if *pending_tail == 0
@@ -858,7 +895,6 @@ fn send_with(
                 } else {
                     if *kind == Kind::MouseDown {
                         *saw_mouse_down = true;
-                        *focus_safe = false;
                         super::real_input::replayed_user_buttons(CGEvent::r#type(Some(event)));
                     }
                     post_locked(event);
@@ -1101,7 +1137,6 @@ fn handle_tap_disabled_with(reenable_and_check: impl FnOnce() -> bool) -> Option
             Some(*id)
         }
         State::Draining {
-            focus_safe,
             expired,
             pending_tail,
             held,
@@ -1109,11 +1144,10 @@ fn handle_tap_disabled_with(reenable_and_check: impl FnOnce() -> bool) -> Option
         } => {
             if (!*expired || *pending_tail > 0 || !held.is_empty()) && !reenable_and_check() {
                 // Tap stayed disabled: live releases/events may pass through
-                // now, so expire the drain immediately, invalidate focus
-                // safety, and prune stale pre-expiry presses so an older
-                // buffered MouseDown/KeyDown can never replay after live input.
+                // now, so expire the drain immediately and prune stale
+                // pre-expiry presses so an older buffered MouseDown/KeyDown
+                // can never replay after live input.
                 *expired = true;
-                *focus_safe = false;
                 held.retain(|q| is_release(q.kind) || q.post_expiry_live);
             }
             None
@@ -1186,7 +1220,6 @@ fn handle_seen_with(
     let mut guard = state();
     if let State::Draining {
         borrow,
-        focus_safe,
         deadline,
         expired,
         pending_tail,
@@ -1200,7 +1233,7 @@ fn handle_seen_with(
             // they can never crowd out a fresh post-expiry live click/press
             // behind a pending release.
             held.retain(|q| is_release(q.kind) || q.post_expiry_live);
-            if *borrow && !*focus_safe && seen == ArmedEvent::Input(Kind::KeyDown) {
+            if *borrow && seen == ArmedEvent::Input(Kind::KeyDown) {
                 super::real_input::note_user_input();
                 drop(guard);
                 return true;
@@ -1212,9 +1245,6 @@ fn handle_seen_with(
             // fresh live events behind it as `post_expiry_live` so neither
             // clicks nor keystrokes disappear or overtake a buffered release.
             if let ArmedEvent::Input(input) = seen {
-                if input == Kind::MouseDown {
-                    *focus_safe = false;
-                }
                 if (held.len() < agent_screen_model::key_hold::MAX_EVENTS || is_release(input))
                     && let Some(copy) = CGEvent::new_copy(Some(cg))
                 {
@@ -2408,6 +2438,141 @@ mod tests {
             disabled_mid_posted,
             vec![CGEventType::LeftMouseUp],
             "dead tap detected under STATE right before post must abort pre-expiry MouseDown"
+        );
+
+        // 15. Expired Keyboard Borrow drops `post_expiry_live` `KeyDown`
+        // unconditionally (even with NO preceding `MouseDown` and initial
+        // `confirmed == true`), so stale cached focus can never route keys to
+        // an agent window after a shortcut or system panel moved focus.
+        let borrow_exp_id = arm_borrow(
+            Mode::Auto,
+            Armed::new(),
+            vec![(
+                Kind::MouseUp,
+                Held(synthetic_event(CGEventType::LeftMouseUp)),
+            )],
+        );
+        let mut borrow_exp_posted = Vec::new();
+        let mut injected_key_only = false;
+        finish_matching(Some(borrow_exp_id), None, true, None, |ev| {
+            let kind = CGEvent::r#type(Some(ev));
+            borrow_exp_posted.push(kind);
+            if kind == CGEventType::LeftMouseUp && !injected_key_only {
+                injected_key_only = true;
+                if let State::Draining {
+                    expired,
+                    pending_tail,
+                    held,
+                    ..
+                } = &mut *state()
+                {
+                    *expired = true;
+                    held.push(Queued::post_expiry(
+                        Kind::KeyDown,
+                        Held(synthetic_event(CGEventType::KeyDown)),
+                    ));
+                    *pending_tail += 1;
+                }
+            }
+        });
+        assert_eq!(
+            borrow_exp_posted,
+            vec![CGEventType::LeftMouseUp],
+            "expired Keyboard Borrow must drop post_expiry_live KeyDown unconditionally"
+        );
+
+        // 16. In an ordinary (non-borrow) Input Grant, a later arriving live
+        // `MouseDown` behind a buffered release must NEVER discard an earlier
+        // queued `post_expiry_live` `KeyDown`: all three replay in FIFO order.
+        let fifo_id = arm(
+            Mode::Auto,
+            Armed::new(),
+            vec![
+                (Kind::KeyUp, Held(synthetic_event(CGEventType::KeyUp))),
+                (
+                    Kind::MouseUp,
+                    Held(synthetic_event(CGEventType::LeftMouseUp)),
+                ),
+            ],
+        );
+        let mut fifo_posted = Vec::new();
+        let mut injected_key_then_click = false;
+        finish_matching(Some(fifo_id), None, true, None, |ev| {
+            let kind = CGEvent::r#type(Some(ev));
+            fifo_posted.push(kind);
+            if kind == CGEventType::KeyUp && !injected_key_then_click {
+                injected_key_then_click = true;
+                assert!(expire_draining_at_limit(fifo_id));
+                let live_key = synthetic_event(CGEventType::KeyDown);
+                assert!(handle_seen_with(CGEventType::KeyDown, &live_key, |_| {}));
+                let live_click = synthetic_event(CGEventType::LeftMouseDown);
+                assert!(handle_seen_with(
+                    CGEventType::LeftMouseDown,
+                    &live_click,
+                    |_| {}
+                ));
+            }
+        });
+        assert_eq!(
+            fifo_posted,
+            vec![
+                CGEventType::KeyUp,
+                CGEventType::LeftMouseUp,
+                CGEventType::KeyDown,
+                CGEventType::LeftMouseDown,
+            ],
+            "later live MouseDown must not discard an earlier queued post_expiry_live KeyDown"
+        );
+
+        // 17. A `tap_enabled()` IPC that returns `true` AFTER advancing past
+        // `deadline` must still abort the pre-expiry press on the post-IPC
+        // clock recheck, and `hold_budget(id)` returns `Ended` once `Idle`.
+        let clock_cross_id = arm(
+            Mode::Auto,
+            Armed::new(),
+            vec![
+                (
+                    Kind::MouseDown,
+                    Held(synthetic_event(CGEventType::LeftMouseDown)),
+                ),
+                (
+                    Kind::MouseUp,
+                    Held(synthetic_event(CGEventType::LeftMouseUp)),
+                ),
+            ],
+        );
+        assert_eq!(hold_budget(clock_cross_id), HoldBudget::Unheld);
+        let crossed = std::cell::Cell::new(false);
+        let mut clock_cross_posted = Vec::new();
+        finish_matching_with_hooks(
+            Some(clock_cross_id),
+            None,
+            true,
+            None,
+            |started| {
+                if crossed.get() {
+                    started + Duration::from_millis(agent_screen_model::key_hold::MAX_HOLD_MS + 10)
+                } else {
+                    started
+                }
+            },
+            || {
+                // Simulate tap-health IPC crossing `MAX_HOLD_MS` while returning true.
+                crossed.set(true);
+                true
+            },
+            |ev| clock_cross_posted.push(CGEvent::r#type(Some(ev))),
+            |_| {},
+        );
+        assert_eq!(
+            clock_cross_posted,
+            vec![CGEventType::LeftMouseUp],
+            "pre-expiry MouseDown must abort when tap_enabled() crosses drain_deadline"
+        );
+        assert_eq!(
+            hold_budget(clock_cross_id),
+            HoldBudget::Ended,
+            "hold_budget must report Ended once the hold returns to Idle"
         );
         reset_test_state();
     }

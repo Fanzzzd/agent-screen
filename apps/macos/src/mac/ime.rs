@@ -141,24 +141,35 @@ fn untapped_hid_idle() -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
-/// Note an event Agent Screen is about to post. Posted events reset the HID
-/// idle timer as the user's do (ADR 0007), so `user_idle` tells them apart
-/// when the input observer isn't watching yet. Uses lock-free
-/// `cached_observer_tapped_idle` so posting a key never inserts a live tap IPC
-/// after `send_keys`'s final user-touch check.
-pub fn note_posted() {
-    let mut history = POSTED.lock().unwrap_or_else(|e| e.into_inner());
+/// Compute the user's pre-post idle duration BEFORE a Keyboard Borrow key's
+/// final lock-free Stop / user-touch check so acquiring `POSTED` and reading
+/// CoreGraphics idle counters never run AFTER Stop was already checked.
+fn prepare_post_idle() -> f64 {
+    let history = POSTED.lock().unwrap_or_else(|e| e.into_inner());
     let raw = raw_hid_idle();
     let now = Instant::now();
     let untapped = untapped_hid_idle();
-    let idle = match super::real_input::cached_observer_tapped_idle(raw) {
+    match super::real_input::cached_observer_tapped_idle(raw) {
         Some(tapped) => tapped.min(untapped),
         None => {
             let (posts, n) = history.snapshot(now);
             resolve_user_idle(raw, None, &posts[..n]).min(untapped)
         }
-    };
-    history.push(now, idle);
+    }
+}
+
+/// Record a pre-computed pre-post idle value in `POSTED` after posting.
+fn commit_posted(idle: f64) {
+    let mut history = POSTED.lock().unwrap_or_else(|e| e.into_inner());
+    history.push(Instant::now(), idle);
+}
+
+/// Note an event Agent Screen is about to post. Posted events reset the HID
+/// idle timer as the user's do (ADR 0007), so `user_idle` tells them apart
+/// when the input observer isn't watching yet.
+pub fn note_posted() {
+    let idle = prepare_post_idle();
+    commit_posted(idle);
 }
 
 /// Seconds since the user last touched the keyboard, pointer, trackpad or
@@ -530,22 +541,33 @@ fn save_front() -> SavedFront {
     SavedFront { pid, window, main }
 }
 
-fn restore_saved_windows(front: i32, saved: SavedFront, target: WindowTarget, deadline: Instant) {
+fn restore_allowed(hold_id: Option<u64>, deadline: Instant) -> bool {
+    Instant::now() < deadline
+        && hold_id.is_none_or(|id| super::armed_hold::within_hold_budget(id, deadline))
+}
+
+fn restore_saved_windows(
+    front: i32,
+    saved: SavedFront,
+    target: WindowTarget,
+    deadline: Instant,
+    hold_id: Option<u64>,
+) {
     let make = |window_id| WindowTarget {
         pid: front,
         window_id,
     };
-    if Instant::now() >= deadline {
+    if !restore_allowed(hold_id, deadline) {
         return;
     }
     if let Some(main) = saved
         .main
         .filter(|&w| front != target.pid || w != target.window_id)
-        && !ax::make_main_if(make(main), || Instant::now() < deadline)
+        && !ax::make_main_if(make(main), || restore_allowed(hold_id, deadline))
     {
         log::info!("ime: window {main} of pid {front} could not be made main again");
     }
-    if Instant::now() >= deadline {
+    if !restore_allowed(hold_id, deadline) {
         return;
     }
     if let Some(focused) = saved
@@ -554,11 +576,11 @@ fn restore_saved_windows(front: i32, saved: SavedFront, target: WindowTarget, de
     {
         let focused_again = ax::window_element(make(focused)).is_some_and(|w| {
             ax::set_attribute_if(&w, "AXFocused", CFBoolean::new(true), || {
-                Instant::now() < deadline
+                restore_allowed(hold_id, deadline)
             })
             .unwrap_or(false)
                 || ax::set_attribute_if(&w, "AXMain", CFBoolean::new(true), || {
-                    Instant::now() < deadline
+                    restore_allowed(hold_id, deadline)
                 })
                 .unwrap_or(false)
         });
@@ -1143,8 +1165,18 @@ trait Desk {
     fn focused(&mut self) -> bool;
     /// Secure input is on, and the Autonomy Mode doesn't type past it.
     fn secure_input(&mut self) -> bool;
+    /// Prepare pre-post idle bookkeeping BEFORE the final lock-free Stop /
+    /// user-touch checks so posting never acquires `POSTED` or reads HID
+    /// counters after Stop has already been checked.
+    fn prepare_post(&mut self) -> f64 {
+        0.0
+    }
     /// Send one key event to the front app.
     fn post(&mut self, chord: &KeyChord, down: bool);
+    /// Send one key event using the pre-computed `idle` from `prepare_post`.
+    fn post_prepared(&mut self, chord: &KeyChord, down: bool, _idle: f64) {
+        self.post(chord, down);
+    }
     fn sleep(&mut self, time: Duration);
 }
 
@@ -1200,13 +1232,15 @@ fn send_keys(desk: &mut impl Desk, keys: &[KeyChord], watch: Watch) -> Typed {
     let started = desk.now();
     for (sent, chord) in keys.iter().enumerate() {
         let key_start = desk.now();
-        // Run all IPC checks (focus, secure input, live observer and hold tap
-        // health) BEFORE reading the lock-free user-input sequence and Stop
-        // flags so any touch arriving during those IPC checks stops this key.
+        // Run all IPC/mutex work (focus, secure input, live observer/hold tap
+        // health, and pre-post idle bookkeeping) BEFORE reading the lock-free
+        // user-input sequence and Stop flags so any Stop or touch arriving
+        // during that work stops this key before `CGEvent::post`.
         let focused = desk.focused();
         let secure_input = desk.secure_input();
         let observer_lost = desk.observer_token() != Some(watch.started_token);
         let hold_lost = watch.hold_id.is_some() && !desk.hold_active();
+        let post_idle = desk.prepare_post();
         let touched = user_touched(TouchSigns {
             grace_over: watch.yolo.then(|| desk.grace_over()),
             holding: watch.hold_id.is_some() && desk.holding(),
@@ -1229,7 +1263,7 @@ fn send_keys(desk: &mut impl Desk, keys: &[KeyChord], watch: Watch) -> Typed {
         if let Some(why) = check.stop() {
             return Typed::stopped(why, sent);
         }
-        desk.post(chord, true);
+        desk.post_prepared(chord, true, post_idle);
         desk.sleep(KEY_HELD);
         desk.post(chord, false);
         let into_key = desk.now().saturating_sub(key_start);
@@ -1305,7 +1339,16 @@ impl Desk for Mac {
         !crate::autonomy::unrestricted() && secure_input()
     }
 
+    fn prepare_post(&mut self) -> f64 {
+        prepare_post_idle()
+    }
+
     fn post(&mut self, chord: &KeyChord, down: bool) {
+        let idle = prepare_post_idle();
+        self.post_prepared(chord, down, idle);
+    }
+
+    fn post_prepared(&mut self, chord: &KeyChord, down: bool, idle: f64) {
         let Some(event): Option<CFRetained<CGEvent>> =
             CGEvent::new_keyboard_event(self.source.as_deref(), chord.code, down)
         else {
@@ -1318,8 +1361,8 @@ impl Desk for Mac {
             objc2_core_graphics::CGEventField::EventSourceUserData,
             super::real_input::TAG,
         );
-        note_posted();
         CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&event));
+        commit_posted(idle);
     }
 
     fn sleep(&mut self, time: Duration) {
@@ -1379,14 +1422,22 @@ fn give_back(
     let our_pid = std::process::id() as i32;
     let before_restore = app::frontmost_pid();
     let returned_at = std::cell::Cell::new(None);
-    // Keep hand-back AX waits strictly inside the armed hold's 3 s limit
-    // (`MAX_HOLD_MS`) so slow/hung AX IPC never lets expiry happen while the
-    // agent window is still focused.
-    let hold_budget = |margin_ms: u64| -> Option<Instant> {
-        hold_id.and_then(super::armed_hold::deadline).map(|dl| {
-            dl.checked_sub(Duration::from_millis(margin_ms))
-                .unwrap_or(dl)
-        })
+    // Keep hand-back focus writes strictly inside the armed hold's 3 s limit
+    // (`MAX_HOLD_MS`). Once the watchdog expires the hold back to `Idle` (or
+    // tap fails), `HoldBudget::Ended` returns `None` so hand-back never invents
+    // a fresh AX/activation budget after releasing the user's input.
+    let hold_deadline = |margin_ms: u64, fallback: Duration| -> Option<Instant> {
+        let Some(id) = hold_id else {
+            return Some(Instant::now() + fallback);
+        };
+        match super::armed_hold::hold_budget(id) {
+            super::armed_hold::HoldBudget::Unheld => Some(Instant::now() + fallback),
+            super::armed_hold::HoldBudget::Until(dl) => Some(
+                dl.checked_sub(Duration::from_millis(margin_ms))
+                    .unwrap_or(dl),
+            ),
+            super::armed_hold::HoldBudget::Ended => None,
+        }
     };
     let focus_reader = std::cell::RefCell::new(BoundedOp::new(move || {
         read_handback_focus_with(
@@ -1402,7 +1453,10 @@ fn give_back(
         target,
         hold_id.is_some(),
         |front, saved, target| {
-            if front != our_pid {
+            if front != our_pid
+                && let Some(ax_deadline) = hold_deadline(300, Duration::from_millis(400))
+                && restore_allowed(hold_id, ax_deadline)
+            {
                 // Non-blocking WindowServer focus restore first when we know
                 // the user's window (or non-blocking NSRunningApplication
                 // activation when the window is unknown or `give_front` didn't
@@ -1414,24 +1468,25 @@ fn give_back(
                 {
                     super::input::give_front(front, win);
                 }
-                if front != target.pid && app::frontmost_pid() != Some(front) {
+                if front != target.pid
+                    && app::frontmost_pid() != Some(front)
+                    && restore_allowed(hold_id, ax_deadline)
+                {
                     let _ = app::activate(front);
                 }
-                let ax_deadline =
-                    hold_budget(300).unwrap_or_else(|| Instant::now() + Duration::from_millis(400));
-                if Instant::now() < ax_deadline {
+                if restore_allowed(hold_id, ax_deadline) {
                     let mut restorer = BoundedOp::new(move || {
-                        restore_saved_windows(front, saved, target, ax_deadline)
+                        restore_saved_windows(front, saved, target, ax_deadline, hold_id)
                     });
                     let _ = restorer.run_until(ax_deadline);
                 }
             }
         },
         |front| {
-            if front != target.pid || app::frontmost_pid() != Some(front) {
-                let dl =
-                    hold_budget(250).unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
-                return_front_before(front, dl);
+            if (front != target.pid || app::frontmost_pid() != Some(front))
+                && let Some(dl) = hold_deadline(250, Duration::from_secs(1))
+            {
+                return_front_before(front, dl, hold_id);
                 if app::frontmost_pid() == Some(front) {
                     returned_at.set(Some(Instant::now()));
                 }
@@ -1443,33 +1498,37 @@ fn give_back(
                 saved,
                 target,
                 || {
-                    let dl = hold_budget(200)
-                        .unwrap_or_else(|| Instant::now() + Duration::from_millis(500));
+                    let Some(dl) = hold_deadline(200, Duration::from_millis(500)) else {
+                        return (None, None, None);
+                    };
                     focus_reader
                         .borrow_mut()
                         .run_until(dl)
                         .unwrap_or((None, None, None))
                 },
                 || {
-                    if let Some(front) = saved.pid.filter(|&p| p != our_pid) {
+                    if let Some(dl) = hold_deadline(200, Duration::from_millis(500))
+                        && restore_allowed(hold_id, dl)
+                        && let Some(front) = saved.pid.filter(|&p| p != our_pid)
+                    {
                         if let Some(win) = saved
                             .window
                             .filter(|&w| front != target.pid || w != target.window_id)
                         {
                             super::input::give_front(front, win);
                         }
-                        if front != target.pid && app::frontmost_pid() != Some(front) {
+                        if front != target.pid
+                            && app::frontmost_pid() != Some(front)
+                            && restore_allowed(hold_id, dl)
+                        {
                             let _ = app::activate(front);
                         }
                     }
                 },
                 thread::sleep,
-                || {
-                    if hold_budget(200).is_some_and(|dl| Instant::now() >= dl) {
-                        Duration::from_millis(500)
-                    } else {
-                        start.elapsed()
-                    }
+                || match hold_deadline(200, Duration::from_millis(500)) {
+                    Some(dl) if Instant::now() < dl => start.elapsed(),
+                    _ => Duration::from_millis(500),
                 },
             );
         },
@@ -1483,17 +1542,18 @@ fn give_back(
             if hold_id.is_some()
                 && let Some(at) = returned_at.get()
                 && before_restore != saved.pid
+                && let Some(dl) = hold_deadline(150, REPLAY_SETTLE)
             {
-                let mut left = REPLAY_SETTLE.saturating_sub(at.elapsed());
-                if let Some(dl) = hold_budget(150) {
-                    left = left.min(dl.saturating_duration_since(Instant::now()));
-                }
+                let left = REPLAY_SETTLE
+                    .saturating_sub(at.elapsed())
+                    .min(dl.saturating_duration_since(Instant::now()));
                 if !left.is_zero() {
                     thread::sleep(left);
                 }
             }
-            let dl =
-                hold_budget(100).unwrap_or_else(|| Instant::now() + Duration::from_millis(500));
+            let Some(dl) = hold_deadline(100, Duration::from_millis(500)) else {
+                return (None, None, None);
+            };
             focus_reader
                 .borrow_mut()
                 .run_until(dl)
@@ -1515,14 +1575,18 @@ fn give_back(
     confirmed
 }
 
-/// Bring the user's app `front` back to the front strictly before `deadline`,
-/// issuing non-blocking `app::activate` first and bounding the `AXFrontmost`
-/// write through `BoundedOp` so a hung AX IPC can never outlive the armed
-/// hold's 3 s watchdog.
-fn return_front_before(front: i32, deadline: Instant) {
+/// Bring the user's app `front` back to the front strictly before `deadline`
+/// (and while `hold_id` has not expired), issuing non-blocking `app::activate`
+/// first and bounding the `AXFrontmost` write through `BoundedOp` +
+/// `ax::set_attribute_if` so neither activation nor a delayed AX IPC can move
+/// focus after the armed hold releases the user's input.
+fn return_front_before(front: i32, deadline: Instant, hold_id: Option<u64>) {
+    if !restore_allowed(hold_id, deadline) {
+        return;
+    }
     super::catch::note_ours(front);
     let _ = app::activate(front);
-    if app::frontmost_pid() == Some(front) || Instant::now() >= deadline {
+    if app::frontmost_pid() == Some(front) || !restore_allowed(hold_id, deadline) {
         return;
     }
     let mut setter = BoundedOp::new(move || {
@@ -1530,17 +1594,17 @@ fn return_front_before(front: i32, deadline: Instant) {
             &ax::application(front),
             "AXFrontmost",
             CFBoolean::new(true),
-            move || Instant::now() < deadline,
+            move || restore_allowed(hold_id, deadline),
         )
         .unwrap_or(false)
     });
     let _ = setter.run_until(deadline);
     let asked = Instant::now();
     let mut retried = false;
-    while app::frontmost_pid() != Some(front) && Instant::now() < deadline {
+    while app::frontmost_pid() != Some(front) && restore_allowed(hold_id, deadline) {
         if !retried && asked.elapsed() > Duration::from_millis(120) {
             retried = true;
-            if !app::activate(front) {
+            if !restore_allowed(hold_id, deadline) || !app::activate(front) {
                 break;
             }
         }
@@ -2706,6 +2770,80 @@ mod tests {
         assert_eq!(
             refused,
             "at most 250 keys go through the input method in one call; split the text"
+        );
+    }
+
+    #[test]
+    fn stop_during_prepare_post_halts_before_posting_key_down() {
+        struct StopInPrepare {
+            stopped: bool,
+            posted: usize,
+        }
+        impl Desk for StopInPrepare {
+            fn now(&mut self) -> Duration {
+                Duration::ZERO
+            }
+            fn stop_pressed(&mut self) -> bool {
+                self.stopped
+            }
+            fn revoked(&mut self) -> bool {
+                false
+            }
+            fn mode_changed(&mut self) -> bool {
+                false
+            }
+            fn grace_over(&mut self) -> bool {
+                false
+            }
+            fn holding(&mut self) -> bool {
+                false
+            }
+            fn hold_active(&mut self) -> bool {
+                true
+            }
+            fn observer_token(&mut self) -> Option<ObserverToken> {
+                Some(ObserverToken::for_test(1))
+            }
+            fn user_input_seq(&mut self) -> u64 {
+                0
+            }
+            fn untapped_hid_counter(&mut self) -> u64 {
+                0
+            }
+            fn focused(&mut self) -> bool {
+                true
+            }
+            fn secure_input(&mut self) -> bool {
+                false
+            }
+            fn prepare_post(&mut self) -> f64 {
+                self.stopped = true;
+                0.0
+            }
+            fn post(&mut self, _chord: &KeyChord, _down: bool) {
+                self.posted += 1;
+            }
+            fn sleep(&mut self, _time: Duration) {}
+        }
+        let mut desk = StopInPrepare {
+            stopped: false,
+            posted: 0,
+        };
+        let keys = vec![KeyChord {
+            code: 0,
+            modifiers: Default::default(),
+        }];
+        let watch = Watch {
+            yolo: false,
+            hold_id: None,
+            started_token: ObserverToken::for_test(1),
+            started_seq: 0,
+            started_untapped: 0,
+        };
+        assert_eq!(send_keys(&mut desk, &keys, watch), Typed::Halted(0));
+        assert_eq!(
+            desk.posted, 0,
+            "Stop during prepare_post must post zero keys"
         );
     }
 }
