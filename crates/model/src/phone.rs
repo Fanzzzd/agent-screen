@@ -541,6 +541,25 @@ impl Phones {
             self.devices.remove(id);
             self.requests.retain(|r| &r.phone_id != id);
         }
+        // Propagate dismissal across paired iPhone Mirroring + USB transports
+        // when the second transport appears later so a dismissed iPhone never
+        // leaks back into Peek or MCP over the newly connected transport.
+        let paired_dismissed: Vec<PhoneId> = self
+            .devices
+            .keys()
+            .filter(|id| {
+                !self.dismissed.contains(*id)
+                    && self
+                        .same_phone(id)
+                        .is_some_and(|twin| self.dismissed.contains(twin))
+            })
+            .cloned()
+            .collect();
+        for id in paired_dismissed {
+            self.dismissed.insert(id.clone());
+            self.detach(&id, true);
+            self.requests.retain(|r| r.phone_id != id);
+        }
         gone
     }
 
@@ -588,6 +607,9 @@ impl Phones {
 
     pub fn is_dismissed(&self, id: &str) -> bool {
         self.dismissed.contains(id)
+            || self
+                .same_phone(id)
+                .is_some_and(|twin| self.dismissed.contains(twin))
     }
 
     /// Remove `id` (and its mirrored/USB twin for the same physical phone, if
@@ -618,6 +640,15 @@ impl Phones {
             restored |= self.dismissed.remove(&twin);
         }
         restored
+    }
+
+    /// Restore only removed phone IDs that are currently offline (not in
+    /// `self.devices`), keeping connected devices that the user chose to hide.
+    /// Returns the number of restored offline IDs.
+    pub fn restore_offline(&mut self) -> usize {
+        let before = self.dismissed.len();
+        self.dismissed.retain(|id| self.devices.contains_key(id));
+        before - self.dismissed.len()
     }
 
     /// Restore every removed phone ID. Returns the number restored.
@@ -741,6 +772,9 @@ impl Phones {
         owner: Owner,
         user_instruction: Option<String>,
     ) -> Result<u64, &'static str> {
+        if self.is_dismissed(phone_id) {
+            return Err("phone has been removed");
+        }
         let Some(phone) = self.devices.get_mut(phone_id) else {
             return Err("phone not found");
         };
@@ -2698,5 +2732,64 @@ mod tests {
         assert!(!phones.is_dismissed(&usb.id));
         assert!(!phones.is_dismissed(&mirroring.id));
         assert_eq!(phones.shown().len(), 1);
+    }
+
+    #[test]
+    fn dismiss_propagates_to_later_usb_twin_blocks_attach_and_restore_offline_keeps_connected() {
+        let mut phones = Phones::default();
+        let mirroring = PhoneInfo {
+            id: "ios-mirroring:1".into(),
+            platform: PhonePlatform::IphoneMirroring,
+            name: "My iPhone".into(),
+            serial: "1".into(),
+            os_version: Some("18.0".into()),
+            screen_size: (1179, 2556),
+            available: true,
+            status_note: None,
+            is_physical: true,
+        };
+        let usb = PhoneInfo {
+            id: "ios-usb:udid-1".into(),
+            platform: PhonePlatform::IosUsb,
+            name: "My iPhone".into(),
+            serial: "udid-1".into(),
+            os_version: Some("18.0".into()),
+            screen_size: (1179, 2556),
+            available: true,
+            status_note: None,
+            is_physical: true,
+        };
+        let offline_android = android_phone("offline-1", true);
+
+        // Dismiss over Mirroring while USB is absent, plus dismiss an offline Android.
+        phones.sync(vec![mirroring.clone(), offline_android.clone()]);
+        phones.dismiss(&mirroring.id);
+        phones.dismiss(&offline_android.id);
+        // Android unplugs while Mirroring stays connected and USB plugs in.
+        phones.sync(vec![mirroring.clone(), usb.clone()]);
+
+        // USB twin is automatically dismissed and cannot be attached or shown.
+        assert!(phones.is_dismissed(&usb.id));
+        assert!(phones.ordered().is_empty());
+        assert!(phones.shown().is_empty());
+        let owner = Owner {
+            session_key: "s1".into(),
+            client: "Codex".into(),
+            title: "T".into(),
+            connection: 1,
+        };
+        assert_eq!(
+            phones.attach(&usb.id, owner, None),
+            Err("phone has been removed")
+        );
+
+        // Restoring offline removed devices clears only the offline Android,
+        // preserving the connected dismissed iPhone pair.
+        assert_eq!(phones.dismissed_offline_count(), 1);
+        assert_eq!(phones.restore_offline(), 1);
+        assert_eq!(phones.dismissed_offline_count(), 0);
+        assert!(!phones.is_dismissed(&offline_android.id));
+        assert!(phones.is_dismissed(&mirroring.id));
+        assert!(phones.is_dismissed(&usb.id));
     }
 }

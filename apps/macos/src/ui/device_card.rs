@@ -28,11 +28,19 @@ pub fn height(removed: usize, active: usize, has_offline_removed: bool) -> f32 {
     let mut h = PADDING * 2. + TITLE + BUTTONS + GAP;
     let shown_removed = removed.min(MAX_ROWS);
     if shown_removed > 0 {
-        h += GAP + SECTION_HEADER + 4. + shown_removed as f32 * DEVICE_ROW;
+        h += GAP
+            + SECTION_HEADER
+            + 4.
+            + shown_removed as f32 * DEVICE_ROW
+            + shown_removed.saturating_sub(1) as f32 * 4.;
     }
     let shown_active = active.min(MAX_ROWS);
     if shown_active > 0 {
-        h += GAP + SECTION_HEADER + 4. + shown_active as f32 * DEVICE_ROW;
+        h += GAP
+            + SECTION_HEADER
+            + 4.
+            + shown_active as f32 * DEVICE_ROW
+            + shown_active.saturating_sub(1) as f32 * 4.;
     }
     // Three concise platform connection tips (iPhone, Android, Simulator).
     h += GAP + SECTION_HEADER + 4. + 3. * GUIDE_ROW + 12.;
@@ -68,16 +76,16 @@ impl DeviceCard {
             .phones
             .dismissed_shown()
             .into_iter()
-            .take(MAX_ROWS)
             .map(PhoneRowData::from_session)
             .collect();
         let active: Vec<PhoneRowData> = core
             .phones
             .shown()
             .into_iter()
-            .take(MAX_ROWS)
             .map(PhoneRowData::from_session)
             .collect();
+        let removed_count = removed.len();
+        let active_count = active.len();
         let offline_removed = core.phones.dismissed_offline_count();
 
         let scan_shell = self.shell.clone();
@@ -115,10 +123,23 @@ impl DeviceCard {
                             t("Removed devices detected", "已移除但仍连接的设备"),
                             &theme,
                         ))
-                        .children(
-                            removed
-                                .into_iter()
-                                .map(|row| removed_device_row(row, &theme, &self.shell)),
+                        .child(
+                            div()
+                                .id("device-removed-list")
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .when(removed_count > MAX_ROWS, |list| {
+                                    list.h(px(
+                                        MAX_ROWS as f32 * DEVICE_ROW + (MAX_ROWS - 1) as f32 * 4.
+                                    ))
+                                    .overflow_y_scroll()
+                                })
+                                .children(
+                                    removed
+                                        .into_iter()
+                                        .map(|row| removed_device_row(row, &theme, &self.shell)),
+                                ),
                         ),
                 )
             })
@@ -129,10 +150,23 @@ impl DeviceCard {
                         .flex_col()
                         .gap(px(4.))
                         .child(section_label(t("Connected now", "当前已连接"), &theme))
-                        .children(
-                            active
-                                .into_iter()
-                                .map(|row| active_device_row(row, &theme, &self.shell)),
+                        .child(
+                            div()
+                                .id("device-active-list")
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .when(active_count > MAX_ROWS, |list| {
+                                    list.h(px(
+                                        MAX_ROWS as f32 * DEVICE_ROW + (MAX_ROWS - 1) as f32 * 4.
+                                    ))
+                                    .overflow_y_scroll()
+                                })
+                                .children(
+                                    active
+                                        .into_iter()
+                                        .map(|row| active_device_row(row, &theme, &self.shell)),
+                                ),
                         ),
                 )
             })
@@ -190,7 +224,7 @@ impl DeviceCard {
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             tell(&restore_all_shell, cx, |shell, cx| {
-                                shell.restore_all_phones(cx)
+                                shell.restore_offline_phones(cx)
                             });
                         })
                         .child(tf!(

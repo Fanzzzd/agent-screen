@@ -1954,7 +1954,13 @@ impl Shell {
         let Some((_, window)) = self.device_card.clone() else {
             return;
         };
-        let want = self.device_card_wanted && self.card_shown.is_none() && !self.peek_shown;
+        let want = self.device_card_wanted
+            && self.card_shown.is_none()
+            && !self.resumed_card_shown
+            && self.report_shown.is_none()
+            && !self.crash_card_shown
+            && !self.update_card_shown
+            && !self.peek_shown;
         if !want {
             if self.device_card_shown {
                 self.device_card_shown = false;
@@ -5280,9 +5286,12 @@ impl Shell {
         }
     }
 
-    /// Re-add all previously removed phones/devices.
-    pub fn restore_all_phones(&mut self, cx: &mut Context<Self>) {
-        let count = self.core.update(cx, |core, cx| core.restore_all_phones(cx));
+    /// Re-add currently offline removed phones/devices without touching
+    /// connected devices the user chose to keep removed.
+    pub fn restore_offline_phones(&mut self, cx: &mut Context<Self>) {
+        let count = self
+            .core
+            .update(cx, |core, cx| core.restore_offline_phones(cx));
         if count > 0 {
             if self.peek_shown {
                 self.show_peek(cx);

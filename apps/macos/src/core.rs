@@ -228,7 +228,10 @@ fn save_dismissed_phones(phones: &Phones) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Err(err) = std::fs::write(&path, phones.dismissed_to_json().to_string()) {
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let body = phones.dismissed_to_json().to_string();
+    if let Err(err) = std::fs::write(&tmp, body).and_then(|()| std::fs::rename(&tmp, &path)) {
+        let _ = std::fs::remove_file(&tmp);
         log::warn!("phones: {}: {err}", path.display());
     }
 }
@@ -2216,7 +2219,11 @@ impl Core {
         discovered: Vec<PhoneInfo>,
         cx: &mut Context<Self>,
     ) -> Vec<PhoneId> {
+        let dismissed_before = self.phones.dismissed.len();
         let gone = self.phones.sync(discovered);
+        if self.phones.dismissed.len() != dismissed_before {
+            save_dismissed_phones(&self.phones);
+        }
         for id in &gone {
             crate::phone::released(id);
             self.phone_trees.remove(id);
@@ -2388,9 +2395,10 @@ impl Core {
         restored
     }
 
-    /// Restore every previously removed phone ID.
-    pub fn restore_all_phones(&mut self, cx: &mut Context<Self>) -> usize {
-        let count = self.phones.restore_all();
+    /// Restore only currently offline removed phone IDs, leaving connected
+    /// dismissed devices hidden.
+    pub fn restore_offline_phones(&mut self, cx: &mut Context<Self>) -> usize {
+        let count = self.phones.restore_offline();
         if count > 0 {
             save_dismissed_phones(&self.phones);
             cx.notify();
