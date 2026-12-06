@@ -268,21 +268,29 @@ const STOP_REVOKED: u8 = 2;
 /// and before each key.
 static STOP: AtomicU8 = AtomicU8::new(STOP_NONE);
 
-/// The user pressed Stop: no key goes after the one going now.
+/// The user pressed Stop: no key goes after the one going now. Serializes
+/// under `armed_hold::STATE` so Stop can never land between a key-down
+/// authorization read and `CGEvent::post`.
 pub fn stop_typing() {
-    STOP.store(STOP_USER, Ordering::SeqCst);
+    super::armed_hold::with_state_lock(|| {
+        STOP.store(STOP_USER, Ordering::SeqCst);
+    });
 }
 
 /// YOLO ended (lock, sleep, or session switch): stop the borrow without
 /// blaming it on a user Stop press. Never overwrites a user Stop press.
 pub fn stop_typing_revoked() {
-    let _ = STOP.compare_exchange(STOP_NONE, STOP_REVOKED, Ordering::SeqCst, Ordering::SeqCst);
+    super::armed_hold::with_state_lock(|| {
+        let _ = STOP.compare_exchange(STOP_NONE, STOP_REVOKED, Ordering::SeqCst, Ordering::SeqCst);
+    });
 }
 
 /// A borrow begins, before the bar shows its Stop: a Stop from an earlier
 /// one doesn't stop it.
 pub fn clear_stop() {
-    STOP.store(STOP_NONE, Ordering::SeqCst);
+    super::armed_hold::with_state_lock(|| {
+        STOP.store(STOP_NONE, Ordering::SeqCst);
+    });
 }
 
 fn stop_signal() -> Option<BorrowStop> {
@@ -391,48 +399,107 @@ enum SourceSwitch {
     Cancelled,
     Unchanged,
     Switched { before: Source, wanted_id: String },
+    Failed(String),
 }
 
-/// Snapshot the current input source, check `allowed()`, and switch to `wanted`
-/// in ONE main-queue turn so the user selecting `wanted` between snapshot and
-/// switch is treated as a no-op (`Unchanged`) and a non-zero
-/// `TISSelectInputSource` status is never recorded as a switch.
+fn switch_source_with<S>(
+    wanted_id: String,
+    read_current: impl FnOnce() -> Option<(S, String)>,
+    allowed: impl FnOnce() -> bool,
+    select_wanted: impl FnOnce() -> i32,
+) -> Result<Option<(S, String)>, Result<(), String>> {
+    // Snapshot current source FIRST, then check `allowed()` immediately before
+    // mutating TIS state, and propagate non-zero TIS selection status as an
+    // explicit failure (never as a no-op `Unchanged`).
+    let Some((before, current_id)) = read_current() else {
+        return Err(Err("couldn't read the current macOS input source".into()));
+    };
+    if !allowed() {
+        return Err(Ok(()));
+    }
+    if current_id == wanted_id {
+        return Ok(None);
+    }
+    let status = select_wanted();
+    if status != 0 {
+        return Err(Err(format!(
+            "macOS failed to switch to input source {wanted_id} (status {status})"
+        )));
+    }
+    Ok(Some((before, wanted_id)))
+}
+
+fn restore_source_with(
+    wanted_id: &str,
+    read_current_id: impl FnOnce() -> Option<String>,
+    select_before: impl FnOnce() -> i32,
+) -> Result<(), String> {
+    let Some(current_id) = read_current_id() else {
+        return Err("couldn't read the active macOS input source during restore".into());
+    };
+    if current_id == wanted_id {
+        let status = select_before();
+        if status != 0 {
+            return Err(format!(
+                "macOS failed to restore the prior input source after {wanted_id} (status {status})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Snapshot the current input source, re-check `allowed()` immediately before
+/// `TISSelectInputSource`, and switch to `wanted` in ONE main-queue turn so
+/// the user selecting `wanted` between snapshot and switch is a no-op
+/// (`Unchanged`) while any TIS read/select failure returns `Failed` instead of
+/// silently typing under the wrong source.
 fn switch_source_if(wanted: &Source, allowed: &(impl Fn() -> bool + Sync)) -> SourceSwitch {
     on_main(|| {
-        if !allowed() {
-            return SourceSwitch::Cancelled;
-        }
-        let now = unsafe { TISCopyCurrentKeyboardInputSource() };
-        if now.is_null() {
-            return SourceSwitch::Unchanged;
-        }
-        let before = Source(now);
         let wanted_id = source_id(wanted.0);
-        if source_id(before.0) == wanted_id {
-            return SourceSwitch::Unchanged;
+        match switch_source_with(
+            wanted_id,
+            || {
+                let now = unsafe { TISCopyCurrentKeyboardInputSource() };
+                if now.is_null() {
+                    return None;
+                }
+                let before = Source(now);
+                let id = source_id(before.0);
+                Some((before, id))
+            },
+            allowed,
+            || unsafe { TISSelectInputSource(wanted.0) },
+        ) {
+            Ok(Some((before, wanted_id))) => SourceSwitch::Switched { before, wanted_id },
+            Ok(None) => SourceSwitch::Unchanged,
+            Err(Ok(())) => SourceSwitch::Cancelled,
+            Err(Err(reason)) => SourceSwitch::Failed(reason),
         }
-        if unsafe { TISSelectInputSource(wanted.0) } != 0 {
-            return SourceSwitch::Unchanged;
-        }
-        SourceSwitch::Switched { before, wanted_id }
     })
 }
 
 /// Restore `before` on the main queue ONLY if our temporary `wanted_id` is
-/// still the active input source, so Takeover never leaves the agent's
-/// temporary IME active in the user's app AND never overwrites a source the
-/// user chose themselves.
-fn restore_source_if_still(before: &Source, wanted_id: &str) {
-    on_main(|| {
-        let now = unsafe { TISCopyCurrentKeyboardInputSource() };
-        if now.is_null() {
-            return;
-        }
-        let now = Source(now);
-        if source_id(now.0) == wanted_id {
-            unsafe { TISSelectInputSource(before.0) };
-        }
+/// still the active input source, logging any TIS read/selection failure so
+/// non-zero `TISSelectInputSource` results are never silently ignored.
+fn restore_source_if_still(before: &Source, wanted_id: &str) -> bool {
+    let result = on_main(|| {
+        restore_source_with(
+            wanted_id,
+            || {
+                let now = unsafe { TISCopyCurrentKeyboardInputSource() };
+                if now.is_null() {
+                    return None;
+                }
+                let now = Source(now);
+                Some(source_id(now.0))
+            },
+            || unsafe { TISSelectInputSource(before.0) },
+        )
     });
+    if let Err(why) = &result {
+        log::warn!("ime: {why}");
+    }
+    result.is_ok()
 }
 
 fn id_of(source: &Source) -> String {
@@ -989,7 +1056,7 @@ pub fn type_keys(
     target: WindowTarget,
     keys: &[KeyChord],
     source: Option<&str>,
-    wake: impl FnOnce(),
+    wake: impl FnOnce(std::sync::Arc<dyn Fn() -> bool + Send + Sync>),
     mode: agent_screen_model::autonomy::Mode,
     cancelled: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Result<BorrowOutcome, String> {
@@ -1124,6 +1191,11 @@ pub fn type_keys(
                     restored: confirmed,
                 });
             }
+            SourceSwitch::Failed(reason) => {
+                let confirmed = release_early(false);
+                let suffix = unconfirmed_handback_suffix(confirmed);
+                return Err(format!("{reason}, so nothing was typed{suffix}"));
+            }
             SourceSwitch::Unchanged => None,
             SourceSwitch::Switched { before, wanted_id } => Some((before, wanted_id)),
         }
@@ -1133,7 +1205,7 @@ pub fn type_keys(
     let source_ref = || switched_to.as_ref().map(|(b, id)| (b, id.as_str()));
     if let Some(why) = setup_stop() {
         if let Some((before, wanted_id)) = source_ref() {
-            restore_source_if_still(before, wanted_id);
+            let _ = restore_source_if_still(before, wanted_id);
         }
         let confirmed = release_early(matches!(why, SetupStop::Cancelled));
         return Ok(BorrowOutcome {
@@ -1154,7 +1226,7 @@ pub fn type_keys(
     {
         HOLDING.store(0, Ordering::Relaxed);
         if let Some((before, wanted_id)) = source_ref() {
-            restore_source_if_still(before, wanted_id);
+            let _ = restore_source_if_still(before, wanted_id);
         }
         let confirmed = release_early(matches!(why, SetupStop::Cancelled));
         return Ok(BorrowOutcome {
@@ -1172,15 +1244,31 @@ pub fn type_keys(
         });
     }
     // Keys go to whichever app and window have keyboard focus. Wait for the
-    // app to take global focus first, run `wake()` so windows that need a
-    // titlebar click to become key (file panels, background windows, windows
-    // returning from a prior hand-back) can become key, then require the
-    // exact target window (both PID and window) to own focus before sending
-    // any key.
+    // app to take global focus first, run `wake()` (with live stop/hold
+    // cancellation) so windows that need a titlebar click to become key (file
+    // panels, background windows, windows returning from a prior hand-back)
+    // can become key, then require the exact target window (both PID and
+    // window) to own focus before sending any key.
+    let wake_cancelled = std::sync::Arc::clone(&cancelled);
+    let wake_stop: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
+        std::sync::Arc::new(move || {
+            if wake_cancelled() {
+                return true;
+            }
+            let mut mac = Mac {
+                clock,
+                target,
+                hold_id,
+                enforced_mode,
+                cancelled: std::sync::Arc::clone(&wake_cancelled),
+                source: None,
+            };
+            check_setup_stop(&mut mac, watch).is_some()
+        });
     let asked = Instant::now();
     match acquire_target_focus_with(
         || ax::focused_app_pid() == Some(target.pid),
-        wake,
+        || wake(std::sync::Arc::clone(&wake_stop)),
         || {
             target_focused_with(
                 ax::focused_app_pid,
@@ -1667,11 +1755,24 @@ impl Desk for Mac {
             }
             return Ok(());
         }
-        if let Some(stop) = authorize(self, true, false, false) {
+        // Even without an armed hold (Ask mode), hold `armed_hold::STATE`
+        // across `authorize` + `CGEvent::post` so `stop_typing()` /
+        // `stop_typing_revoked()` can never race between loading `STOP` and
+        // posting the key-down event.
+        let mut stop_out = None;
+        super::armed_hold::with_state_lock(|| {
+            if let Some(stop) = authorize(self, true, false, false) {
+                stop_out = Some(stop);
+                return;
+            }
+            if let Some(ev) = &event {
+                CGEvent::post(CGEventTapLocation::SessionEventTap, Some(ev));
+            }
+        });
+        if let Some(stop) = stop_out {
             return Err(stop);
         }
-        if let Some(ev) = &event {
-            CGEvent::post(CGEventTapLocation::SessionEventTap, Some(ev));
+        if event.is_some() {
             commit_posted(idle);
         }
         Ok(())
@@ -1908,7 +2009,7 @@ fn give_back(
                 return;
             }
             let start = Instant::now();
-            wait_for_handback_with(
+            let ready = wait_for_handback_with(
                 saved,
                 target,
                 || {
@@ -1958,11 +2059,23 @@ fn give_back(
                     }
                 },
             );
+            // If focus was still unconfirmed when the hold expired during the
+            // final wait, attempt non-blocking emergency handback before
+            // finishing so the agent app isn't left in front.
+            if !ready
+                && !cancelled()
+                && hold_id.is_some()
+                && let Some(front) = saved.pid
+                && hold_deadline(200, Duration::from_millis(500))
+                    .is_none_or(|dl| !restore_allowed(hold_id, dl))
+            {
+                emergency_handback(front, saved, target, &**cancelled);
+            }
         },
         || HOLDING.store(0, Ordering::Relaxed),
         || {
             if let Some((before, wanted_id)) = source {
-                restore_source_if_still(before, wanted_id);
+                let _ = restore_source_if_still(before, wanted_id);
             }
         },
         |_pid| {
@@ -1985,6 +2098,9 @@ fn give_back(
                 return (None, None, None);
             }
             let Some(dl) = hold_deadline(100, Duration::from_millis(500)) else {
+                if let Some(front) = saved.pid {
+                    emergency_handback(front, saved, target, &**cancelled);
+                }
                 return (None, None, None);
             };
             focus_reader
@@ -3479,5 +3595,64 @@ mod tests {
             },
         );
         assert!(!activated_on_takeover);
+    }
+
+    #[test]
+    fn source_switch_checks_permission_after_snapshot_and_reports_tis_failures() {
+        let order = std::cell::RefCell::new(Vec::new());
+        let cancelled = switch_source_with(
+            "com.apple.inputmethod.SCIM.ITABC".into(),
+            || {
+                order.borrow_mut().push("read");
+                Some(("prev", "com.apple.keylayout.ABC".to_string()))
+            },
+            || {
+                order.borrow_mut().push("allowed");
+                false
+            },
+            || {
+                order.borrow_mut().push("select");
+                0
+            },
+        );
+        assert_eq!(*order.borrow(), vec!["read", "allowed"]);
+        assert_eq!(cancelled, Err(Ok(())));
+
+        let failed = switch_source_with(
+            "com.apple.inputmethod.SCIM.ITABC".into(),
+            || Some(("prev", "com.apple.keylayout.ABC".to_string())),
+            || true,
+            || -50,
+        );
+        assert!(
+            matches!(failed, Err(Err(_))),
+            "non-zero TISSelectInputSource must fail instead of returning Unchanged"
+        );
+
+        let missing = switch_source_with::<&str>(
+            "com.apple.inputmethod.SCIM.ITABC".into(),
+            || None,
+            || true,
+            || 0,
+        );
+        assert!(matches!(missing, Err(Err(_))));
+
+        assert!(
+            restore_source_with(
+                "com.apple.inputmethod.SCIM.ITABC",
+                || Some("com.apple.inputmethod.SCIM.ITABC".into()),
+                || -50,
+            )
+            .is_err(),
+            "restore_source_with must surface non-zero TISSelectInputSource errors"
+        );
+        assert!(
+            restore_source_with(
+                "com.apple.inputmethod.SCIM.ITABC",
+                || Some("com.apple.keylayout.US".into()),
+                || panic!("must not overwrite user-selected input source"),
+            )
+            .is_ok()
+        );
     }
 }

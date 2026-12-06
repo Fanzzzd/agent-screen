@@ -1416,11 +1416,18 @@ impl Forwarder {
         });
     }
 
-    /// `wake`, waiting for it, for input that doesn't pass through here.
-    pub async fn wake_now(&self, target: WindowTarget, bounds: Rect) {
+    /// Like `wake`, waiting for it and also checking `extra_stop()` before and
+    /// after `app_turn::take` and inside `wake_checked` so a keyboard Stop,
+    /// mode change, or armed-hold expiry while queued cancels the wake click.
+    pub async fn wake_now_if(
+        &self,
+        target: WindowTarget,
+        bounds: Rect,
+        extra_stop: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    ) {
         let stopped = self.stopped.clone();
         self.run(move |w| {
-            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed) || extra_stop();
             if is_stopped() {
                 return;
             }

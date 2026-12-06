@@ -380,9 +380,18 @@ fn hold_active_with(id: u64, tap_enabled: impl FnOnce() -> bool) -> bool {
         State::Armed {
             id: current,
             tap_failed: false,
+            tap_broken: false,
             ..
         } if *current == id
     ) && tap_enabled()
+}
+
+/// Run `f` while holding `armed_hold::STATE` so `ime::STOP` writers serialize
+/// atomically against `post_while_armed` / `Mac::try_post_key_down` key-down
+/// authorization and `CGEvent::post`.
+pub fn with_state_lock<R>(f: impl FnOnce() -> R) -> R {
+    let _s = state();
+    f()
 }
 
 /// Atomically inspect `(hold_active, grace_over, holding)` for hold `id` under
@@ -405,9 +414,10 @@ fn hold_status_with(id: u64, tap_enabled: impl FnOnce() -> bool) -> (bool, bool,
             armed,
             started,
             tap_failed,
+            tap_broken,
             ..
         } if *current == id => {
-            let active = !*tap_failed && tap_enabled();
+            let active = !*tap_failed && !*tap_broken && tap_enabled();
             let grace = armed
                 .deadline(*mode)
                 .is_some_and(|deadline| millis(*started) >= deadline);
@@ -449,9 +459,10 @@ fn post_while_armed_with(
             armed,
             started,
             tap_failed,
+            tap_broken,
             ..
         } if *current == id => {
-            let active = !*tap_failed && tap_enabled();
+            let active = !*tap_failed && !*tap_broken && tap_enabled();
             let grace = armed
                 .deadline(*mode)
                 .is_some_and(|deadline| millis(*started) >= deadline);
@@ -1852,7 +1863,10 @@ mod tests {
             "hold_active_with must hold STATE across tap_enabled() so draining cannot interleave"
         );
 
-        // Successful re-enable runs under STATE lock and keeps the hold active.
+        // Successful re-enable runs under STATE lock, keeps the tap armed for
+        // teardown without returning a failed id, and marks sticky `tap_broken`
+        // so `hold_active_with` immediately stops authorizing further typing
+        // after the observation gap.
         let mut reenable_under_lock = false;
         assert_eq!(
             handle_tap_disabled_with(|| {
@@ -1865,7 +1879,10 @@ mod tests {
             reenable_under_lock,
             "handle_tap_disabled_with must hold STATE across re-enable so a replacement hold cannot be marked failed"
         );
-        assert!(hold_active_with(id, || true));
+        assert!(
+            !hold_active_with(id, || true),
+            "even a recovered tap outage leaves an observation gap and must stop authorizing typing"
+        );
 
         // Failed re-enable marks `tap_failed` immediately and returns the hold id;
         // a duplicate disable callback for the same already-failed hold is ignored.
@@ -2914,7 +2931,9 @@ mod tests {
         assert_eq!(prune_posts, 2);
 
         // 20. A tap outage that recovers while `Armed` sets sticky `tap_broken`
-        // so the subsequent drain drops held presses and only drains releases.
+        // so `hold_active_with`, `hold_status_with`, and `post_while_armed_with`
+        // immediately reject further key authorization AND the subsequent drain
+        // drops held presses and only drains releases.
         let armed_recover_id = arm(
             Mode::Auto,
             Armed::new(),
@@ -2930,6 +2949,26 @@ mod tests {
             ],
         );
         assert_eq!(handle_tap_disabled_with(|| true), None);
+        assert!(
+            !hold_active_with(armed_recover_id, || true),
+            "recovered tap outage while Armed must mark hold inactive"
+        );
+        assert!(
+            !hold_status_with(armed_recover_id, || true).0,
+            "recovered tap outage while Armed must report active == false"
+        );
+        let mut posted_after_recover = false;
+        assert!(
+            post_while_armed_with(
+                armed_recover_id,
+                || true,
+                |active, _, _| active,
+                || posted_after_recover = true,
+            )
+            .is_err(),
+            "recovered tap outage while Armed must reject key authorization"
+        );
+        assert!(!posted_after_recover);
         let mut armed_recover_posted = Vec::new();
         finish_matching(Some(armed_recover_id), None, true, None, |ev| {
             armed_recover_posted.push(CGEvent::r#type(Some(ev)));

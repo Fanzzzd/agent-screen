@@ -10925,12 +10925,12 @@ async fn through_input_method(
         return Err(stopped_input(id, "the keys", false));
     }
     let waker = forwarder.clone();
-    let wake = move || {
-        if waker.agent_stopped() {
+    let wake = move |extra_stop: std::sync::Arc<dyn Fn() -> bool + Send + Sync>| {
+        if waker.agent_stopped() || extra_stop() {
             return;
         }
         if let Some(bounds) = cg::window_bounds(target.window_id) {
-            futures::executor::block_on(waker.wake_now(target, bounds));
+            futures::executor::block_on(waker.wake_now_if(target, bounds, extra_stop));
         }
     };
     let stop_ime = forwarder.clone();
@@ -10970,15 +10970,27 @@ async fn through_input_method(
         }) => Err(stopped_input(id, "the keys", false)),
         Ok(crate::mac::ime::BorrowOutcome {
             typed: crate::mac::ime::Typed::Cancelled(sent),
-            ..
-        }) => Err(ControlError::takeover(format!(
-            "the user took over display {id} after {sent} of {total} keys, so the input method stopped and their app is in front again. Call wait_for_control, then take a screenshot before you type the rest."
-        ))),
+            restored,
+        }) => {
+            let suffix = if restored {
+                " and their app is in front again"
+            } else {
+                ""
+            };
+            Err(ControlError::takeover(format!(
+                "the user took over display {id} after {sent} of {total} keys, so the input method stopped{suffix}. Call wait_for_control, then take a screenshot before you type the rest."
+            )))
+        }
         Ok(outcome) => match borrow_stopped(outcome, total) {
             None => {
                 if forwarder.agent_stopped() {
+                    let suffix = if outcome.restored {
+                        " and their app is in front again"
+                    } else {
+                        ""
+                    };
                     Err(ControlError::takeover(format!(
-                        "the user took over display {id} as the {total} keys finished, so the input method stopped and their app is in front again. Call wait_for_control, then take a screenshot before continuing."
+                        "the user took over display {id} as the {total} keys finished, so the input method stopped{suffix}. Call wait_for_control, then take a screenshot before continuing."
                     )))
                 } else {
                     let mut params = Params::new();
