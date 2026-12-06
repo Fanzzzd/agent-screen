@@ -669,6 +669,8 @@ impl Phones {
             .retain(|id, _| self.dismissed.contains(id));
         self.restored_seq
             .retain(|id, _| !self.dismissed.contains(id));
+        self.legacy_dismissed
+            .retain(|id| self.dismissed.contains(id));
     }
 
     /// Load persisted dismissal state (both IDs and device-name pairing maps)
@@ -772,6 +774,15 @@ impl Phones {
                 }
             }
         }
+        if let Some(arr) = obj.get("legacyIds").and_then(serde_json::Value::as_array) {
+            for item in arr {
+                if let Some(id) = item.as_str().filter(|s| !s.is_empty())
+                    && self.dismissed.contains(id)
+                {
+                    self.legacy_dismissed.insert(id.to_string());
+                }
+            }
+        }
         self.dismiss_seq = max_seq;
     }
 
@@ -785,6 +796,7 @@ impl Phones {
             "dismissedSeq": self.dismissed_seq,
             "restoredSeq": self.restored_seq,
             "restoredMirroringSeq": self.restored_mirroring_seq,
+            "legacyIds": self.legacy_dismissed.iter().collect::<Vec<_>>(),
         })
     }
 
@@ -3317,20 +3329,27 @@ mod tests {
         assert!(!restarted_after_restore.is_dismissed(&mirroring_open.id));
         assert_eq!(restarted_after_restore.shown().len(), 1);
 
-        // Legacy array JSON (both IDs without saved names): once both active
-        // twins are scanned, sync backfills their names so closing Mirroring,
-        // restoring USB, and reopening Mirroring after restart keeps USB visible.
+        // Legacy array JSON (both IDs without saved names): even if USB is
+        // backfilled first while Mirroring is closed and saved across a restart,
+        // Mirroring keeps its pending legacy backfill marker so opening
+        // Mirroring later backfills its name and closing + restoring USB clears
+        // both transports cleanly.
         let mut legacy = Phones::default();
         legacy.load_dismissed_json(&serde_json::json!([mirroring_open.id, usb.id]).to_string());
-        legacy.sync(vec![mirroring_open.clone(), usb.clone()]);
         legacy.sync(vec![mirroring_closed.clone(), usb.clone()]);
-        assert!(legacy.restore(&usb.id));
-        assert!(!legacy.is_dismissed(&mirroring_open.id));
-        let legacy_saved = legacy.dismissed_to_json().to_string();
+        let legacy_partial = legacy.dismissed_to_json().to_string();
+        let mut legacy_mid = Phones::default();
+        legacy_mid.load_dismissed_json(&legacy_partial);
+        legacy_mid.sync(vec![mirroring_open.clone(), usb.clone()]);
+        legacy_mid.sync(vec![mirroring_closed.clone(), usb.clone()]);
+        assert!(legacy_mid.restore(&usb.id));
+        assert!(!legacy_mid.is_dismissed(&mirroring_open.id));
+        let legacy_saved = legacy_mid.dismissed_to_json().to_string();
         let mut legacy_restarted = Phones::default();
         legacy_restarted.load_dismissed_json(&legacy_saved);
         legacy_restarted.sync(vec![mirroring_open.clone(), usb.clone()]);
         assert!(!legacy_restarted.is_dismissed(&usb.id));
+        assert!(!legacy_restarted.is_dismissed(&mirroring_open.id));
         assert_eq!(legacy_restarted.shown().len(), 1);
 
         // Two USB iPhones sharing the same name with Mirroring closed: restoring
