@@ -789,6 +789,93 @@ fn stop_and_detach(
     )
 }
 
+fn run_deferred_unlink(
+    finished: mpsc::Receiver<Result<(), String>>,
+    file: PathBuf,
+    cb_handle: CallbackHandle,
+    mut guard: InFlightGuard<'static, Recording>,
+) {
+    let cap = Instant::now() + DEFERRED_CLEANUP_WAIT;
+    let outcome = loop {
+        let outcome = match wait_for_deferred_with(&finished, DEFERRED_CLEANUP_WAIT, || {
+            RECORDINGS.shutdown_deadline()
+        }) {
+            Err(mpsc::RecvTimeoutError::Timeout) => match finished.try_recv() {
+                Ok(v) => Ok(v),
+                Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
+                Err(mpsc::TryRecvError::Empty) => Err(mpsc::RecvTimeoutError::Timeout),
+            },
+            other => other,
+        };
+        if matches!(outcome, Err(mpsc::RecvTimeoutError::Timeout)) {
+            match guard.finish_unless_shutting_down() {
+                Ok(()) => {
+                    cb_handle.release_sender();
+                    log::warn!(
+                        "recording deferred cleanup timed out after {} s without delegate callback for {}; releasing wait guard (any late callback or delegate drop will still unlink it)",
+                        DEFERRED_CLEANUP_WAIT.as_secs(),
+                        file.display()
+                    );
+                    return;
+                }
+                Err((kept, _)) => {
+                    guard = kept;
+                    continue;
+                }
+            }
+        }
+        break outcome;
+    };
+    match outcome {
+        Ok(_) => {
+            // `CallbackSink::complete` unlinked `file` before sending.
+            cb_handle.release_sender();
+            drop(guard);
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            if let Some(path) = cb_handle.take_armed_delete() {
+                // Run `remove_file` on a detached helper so a stalled
+                // filesystem can never hold `guard` past `cap` (or
+                // `shutdown_deadline`), while still waiting for the
+                // unlink to finish within the active shutdown budget.
+                let (done_tx, done_rx) = mpsc::channel();
+                let fallback_path = path.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("recording-unlink".into())
+                    .spawn(move || {
+                        let _ = std::fs::remove_file(path);
+                        let _ = done_tx.send(());
+                    });
+                if spawned.is_ok() {
+                    loop {
+                        if done_rx.try_recv().is_ok() {
+                            break;
+                        }
+                        let deadline = RECORDINGS.shutdown_deadline().unwrap_or(cap);
+                        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                            match guard.finish_unless_shutting_down() {
+                                Ok(()) => return,
+                                Err((kept, _)) => {
+                                    guard = kept;
+                                    continue;
+                                }
+                            }
+                        };
+                        match done_rx.recv_timeout(left.min(Duration::from_millis(50))) {
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            _ => break,
+                        }
+                    }
+                } else {
+                    let _ = std::fs::remove_file(fallback_path);
+                }
+            }
+            drop(guard);
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => unreachable!("handled in loop"),
+    }
+}
+
 /// Hand an unconfirmed partial file to a strictly bounded background watcher
 /// tracked in `in_flight` (holding NO `SCStream` / `SCRecordingOutput` and
 /// making NO blocking native calls). On terminal callback, `CallbackSink::complete`
@@ -810,81 +897,27 @@ fn defer_unlink_after_terminal(
         DEFERRED_CLEANUP_WAIT.as_secs()
     );
     let in_flight = RECORDINGS.track_in_flight();
-    let _ = std::thread::Builder::new()
+    let payload = Arc::new(Mutex::new(Some((finished, file, cb_handle, in_flight))));
+    let worker_payload = payload.clone();
+    let spawned = std::thread::Builder::new()
         .name("recording-deferred-cleanup".into())
         .spawn(move || {
-            let mut guard = in_flight;
-            let cap = Instant::now() + DEFERRED_CLEANUP_WAIT;
-            let outcome = match wait_for_deferred_with(&finished, DEFERRED_CLEANUP_WAIT, || {
-                RECORDINGS.shutdown_deadline()
-            }) {
-                Err(mpsc::RecvTimeoutError::Timeout) => match finished.try_recv() {
-                    Ok(v) => Ok(v),
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        Err(mpsc::RecvTimeoutError::Disconnected)
-                    }
-                    Err(mpsc::TryRecvError::Empty) => Err(mpsc::RecvTimeoutError::Timeout),
-                },
-                other => other,
-            };
-            match outcome {
-                Ok(_) => {
-                    // `CallbackSink::complete` unlinked `file` before sending.
-                    cb_handle.release_sender();
-                    drop(guard);
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    if let Some(path) = cb_handle.take_armed_delete() {
-                        // Run `remove_file` on a detached helper so a stalled
-                        // filesystem can never hold `guard` past `cap` (or
-                        // `shutdown_deadline`), while still waiting for the
-                        // unlink to finish within the active shutdown budget.
-                        let (done_tx, done_rx) = mpsc::channel();
-                        let fallback_path = path.clone();
-                        let spawned = std::thread::Builder::new()
-                            .name("recording-unlink".into())
-                            .spawn(move || {
-                                let _ = std::fs::remove_file(path);
-                                let _ = done_tx.send(());
-                            });
-                        if spawned.is_ok() {
-                            loop {
-                                if done_rx.try_recv().is_ok() {
-                                    break;
-                                }
-                                let deadline = RECORDINGS.shutdown_deadline().unwrap_or(cap);
-                                let Some(left) = deadline.checked_duration_since(Instant::now())
-                                else {
-                                    match guard.finish_unless_shutting_down() {
-                                        Ok(()) => return,
-                                        Err((kept, _)) => {
-                                            guard = kept;
-                                            continue;
-                                        }
-                                    }
-                                };
-                                match done_rx.recv_timeout(left.min(Duration::from_millis(50))) {
-                                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                                    _ => break,
-                                }
-                            }
-                        } else {
-                            let _ = std::fs::remove_file(fallback_path);
-                        }
-                    }
-                    drop(guard);
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    cb_handle.release_sender();
-                    drop(guard);
-                    log::warn!(
-                        "recording deferred cleanup timed out after {} s without delegate callback for {}; releasing wait guard (any late callback will still unlink it)",
-                        DEFERRED_CLEANUP_WAIT.as_secs(),
-                        file.display()
-                    );
-                }
+            if let Some((finished, file, cb_handle, guard)) = worker_payload
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                run_deferred_unlink(finished, file, cb_handle, guard);
             }
         });
+    if spawned.is_err() {
+        log::warn!("recording: failed to spawn deferred cleanup watcher; waiting inline");
+        if let Some((finished, file, cb_handle, guard)) =
+            payload.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            run_deferred_unlink(finished, file, cb_handle, guard);
+        }
+    }
 }
 
 /// Shared handoff between `finish()` / `defer_wait_after_terminal` and the
@@ -1718,40 +1751,19 @@ fn finish(mut active: Finishing<'_, Recording>) -> Done {
                 drop(stop_guard);
             });
         if spawned.is_err() {
-            let (lock, cv) = &*slot;
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = SoundHandoff::Abandoned;
-            cv.notify_all();
             if let Some((sound, stop_guard)) =
                 sound_box.lock().unwrap_or_else(|e| e.into_inner()).take()
             {
-                // Detach and wait inline (bounded by `FINISH_WAIT` / active
-                // `shutdown_deadline`) BEFORE releasing `stop_guard`, so Quit
-                // never exits early leaving `.sound.mov` behind.
-                let already_terminal = sound.cb_handle.arm_delete(sound.file.clone());
-                let _ = sound.stream.remove_recording_output(&sound.output);
-                let _ = sound.stream.stop_capture();
-                drop(sound.output);
-                drop(sound.stream);
-                if !already_terminal {
-                    match wait_for_terminal_with(&sound.finished, FINISH_WAIT, || {
-                        RECORDINGS.shutdown_deadline()
-                    }) {
-                        Ok(_) => {
-                            sound.cb_handle.release_sender();
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            if let Some(path) = sound.cb_handle.take_armed_delete() {
-                                let _ = std::fs::remove_file(path);
-                            }
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            sound.cb_handle.release_sender();
-                        }
-                    }
-                }
+                // Detach and drop `sound` immediately (no wait before video
+                // teardown!) and publish `Ready(stopped)` so video finishes
+                // first and `finish_sound` still muxes or unlinks cleanly.
+                let stopped = stop_sound_stream(sound);
+                let (lock, cv) = &*slot;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = SoundHandoff::Ready(stopped);
+                cv.notify_all();
                 drop(stop_guard);
             }
-            log::warn!("recording: failed to spawn background sound stop thread");
+            log::warn!("recording: failed to spawn background sound stop thread; detached inline");
         }
         slot
     });
