@@ -79,10 +79,21 @@ fn first_track(asset: &AnyObject, kind: &str) -> Option<Retained<AnyObject>> {
     tracks.firstObject()
 }
 
-/// Write `video` with `audio`'s sound into `out`. `offset` is how many
-/// seconds after the video the audio began; the audio is cut to the
-/// video's length. False when the audio file holds no sound.
-pub fn merge(video: &Path, audio: &Path, offset: f64, out: &Path) -> Result<bool, String> {
+/// Write `video` with `audio`'s sound into `out`, waiting at most `timeout`
+/// for AVFoundation's passthrough export. `offset` is how many seconds after
+/// the video the audio began; the audio is cut to the video's length. False
+/// when the audio file holds no sound. Cleans up any partial `out` on failure
+/// or timeout.
+pub fn merge(
+    video: &Path,
+    audio: &Path,
+    offset: f64,
+    out: &Path,
+    timeout: Duration,
+) -> Result<bool, String> {
+    if timeout.is_zero() {
+        return Err("no shutdown time left to join sound".into());
+    }
     let video_asset = asset(video)?;
     let audio_asset = asset(audio)?;
     let video_track = first_track(&video_asset, "vide").ok_or("the video has no picture")?;
@@ -148,11 +159,16 @@ pub fn merge(video: &Path, audio: &Path, offset: f64, out: &Path) -> Result<bool
     unsafe {
         let _: () = msg_send![&session, exportAsynchronouslyWithCompletionHandler: &*block];
     }
-    if wait.recv_timeout(Duration::from_secs(60)).is_err() {
+    if wait.recv_timeout(timeout).is_err() {
         unsafe {
             let _: () = msg_send![&session, cancelExport];
         }
-        return Err("joining the sound took over 60 s".into());
+        let _ = wait.recv_timeout(Duration::from_millis(500).min(timeout));
+        let _ = std::fs::remove_file(out);
+        return Err(format!(
+            "joining the sound took over {} s",
+            timeout.as_secs()
+        ));
     }
     // AVAssetExportSessionStatusCompleted.
     let status: isize = unsafe { msg_send![&session, status] };
@@ -164,6 +180,7 @@ pub fn merge(video: &Path, audio: &Path, offset: f64, out: &Path) -> Result<bool
                 d.to_string()
             })
             .unwrap_or_else(|| format!("status {status}"));
+        let _ = std::fs::remove_file(out);
         return Err(format!("joining the sound failed: {text}"));
     }
     Ok(true)
