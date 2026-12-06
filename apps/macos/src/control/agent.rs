@@ -10423,8 +10423,17 @@ async fn through_input_method(
     sync_glow(cx);
     forwarder.keys_done().await;
     match typed {
-        Ok(typed) => match borrow_stopped(typed, total) {
-            None => Ok(Params::new()),
+        Ok(outcome) => match borrow_stopped(outcome, total) {
+            None => {
+                let mut params = Params::new();
+                if !outcome.restored {
+                    params.insert(
+                        "note".into(),
+                        json!("all keys were sent, though the user's previous app couldn't be confirmed back in front"),
+                    );
+                }
+                Ok(params)
+            }
             Some(why) => Err(ControlError::failed(why)),
         },
         Err(reason) => Err(ControlError::failed(reason)),
@@ -10433,25 +10442,42 @@ async fn through_input_method(
 
 /// What the agent is told when a Keyboard Borrow ended before its last
 /// key, or None when every key went. Each reason says what happened: only
-/// a touch of the user's is reported as one.
-fn borrow_stopped(typed: crate::mac::ime::Typed, total: usize) -> Option<String> {
+/// a touch of the user's is reported as one, and front restoration is
+/// claimed only when confirmed.
+fn borrow_stopped(outcome: crate::mac::ime::BorrowOutcome, total: usize) -> Option<String> {
     use crate::mac::ime::Typed;
-    Some(match typed {
+    let front_user = if outcome.restored {
+        "and their app is in front again"
+    } else {
+        "though their previous app couldn't be confirmed back in front"
+    };
+    let front_the_users = if outcome.restored {
+        "and the user's app is in front again"
+    } else {
+        "though the user's previous app couldn't be confirmed back in front"
+    };
+    Some(match outcome.typed {
         Typed::All => return None,
         Typed::Halted(sent) => format!(
-            "the user pressed Stop after {sent} of {total} keys, so the input method stopped and their app is in front again. Take a screenshot, and don't send the rest unless they ask."
+            "the user pressed Stop after {sent} of {total} keys, so the input method stopped {front_user}. Take a screenshot, and don't send the rest unless they ask."
+        ),
+        Typed::Revoked(sent) => format!(
+            "YOLO ended (the Mac locked, slept, or switched sessions) after {sent} of {total} keys, so the input method stopped {front_the_users}. Take a screenshot before retrying."
         ),
         Typed::Stopped(sent) => format!(
-            "the user touched the keyboard or pointer after {sent} of {total} keys, so the input method stopped and their app is in front again. Take a screenshot, then send the rest once they've stopped."
+            "the user touched the keyboard or pointer after {sent} of {total} keys, so the input method stopped {front_user}. Take a screenshot, then send the rest once they've stopped."
+        ),
+        Typed::ObserverLost(sent) => format!(
+            "the input observer stopped watching after {sent} of {total} keys, so the input method stopped {front_the_users}. Take a screenshot before retrying."
         ),
         Typed::TimeLimit(sent) => format!(
-            "typing through the input method reached the time limit after {sent} of {total} keys, so the user's app is in front again. Take a screenshot, then send the rest in a smaller batch."
+            "typing through the input method reached the time limit after {sent} of {total} keys, so the input method stopped {front_the_users}. Take a screenshot, then send the rest in a smaller batch."
         ),
         Typed::FocusLost(sent) => format!(
-            "another app took keyboard focus after {sent} of {total} keys, so the input method stopped and the user's app is in front again. Take a screenshot before retrying."
+            "another app took keyboard focus after {sent} of {total} keys, so the input method stopped {front_the_users}. Take a screenshot before retrying."
         ),
         Typed::SecureInput(sent) => format!(
-            "secure input turned on after {sent} of {total} keys, so the input method stopped and the user's app is in front again. Wait until password entry finishes before retrying."
+            "secure input turned on after {sent} of {total} keys, so the input method stopped {front_the_users}. Wait until password entry finishes before retrying."
         ),
     })
 }
@@ -10459,19 +10485,32 @@ fn borrow_stopped(typed: crate::mac::ime::Typed, total: usize) -> Option<String>
 #[cfg(test)]
 mod borrow_stopped_tests {
     use super::borrow_stopped;
-    use crate::mac::ime::Typed;
+    use crate::mac::ime::{BorrowOutcome, Typed};
+
+    fn outcome(typed: Typed, restored: bool) -> BorrowOutcome {
+        BorrowOutcome { typed, restored }
+    }
 
     #[test]
     fn a_finished_borrow_reports_nothing() {
-        assert_eq!(borrow_stopped(Typed::All, 250), None);
+        assert_eq!(borrow_stopped(outcome(Typed::All, true), 250), None);
+        assert_eq!(borrow_stopped(outcome(Typed::All, false), 250), None);
     }
 
     #[test]
     fn only_a_touch_is_reported_as_the_users() {
-        let said = |typed| borrow_stopped(typed, 250).expect("it stopped");
+        let said = |typed| borrow_stopped(outcome(typed, true), 250).expect("it stopped");
         assert!(said(Typed::Stopped(245)).starts_with("the user touched the keyboard or pointer"));
         assert!(said(Typed::Halted(245)).starts_with("the user pressed Stop"));
         for (typed, begins) in [
+            (
+                Typed::Revoked(245),
+                "YOLO ended (the Mac locked, slept, or switched sessions)",
+            ),
+            (
+                Typed::ObserverLost(245),
+                "the input observer stopped watching",
+            ),
             (
                 Typed::TimeLimit(245),
                 "typing through the input method reached the time limit",
@@ -10487,15 +10526,39 @@ mod borrow_stopped_tests {
     }
 
     #[test]
+    fn failed_handback_never_claims_front_is_restored() {
+        for typed in [
+            Typed::Halted(7),
+            Typed::Revoked(7),
+            Typed::Stopped(7),
+            Typed::ObserverLost(7),
+            Typed::TimeLimit(7),
+            Typed::FocusLost(7),
+            Typed::SecureInput(7),
+        ] {
+            let ok = borrow_stopped(outcome(typed, true), 250).expect("stopped");
+            assert!(ok.contains("in front again"), "{ok}");
+            let failed = borrow_stopped(outcome(typed, false), 250).expect("stopped");
+            assert!(!failed.contains("in front again"), "{failed}");
+            assert!(
+                failed.contains("couldn't be confirmed back in front"),
+                "{failed}"
+            );
+        }
+    }
+
+    #[test]
     fn every_reason_counts_the_keys_and_reads_differently() {
         let all = [
             Typed::Halted(7),
+            Typed::Revoked(7),
             Typed::Stopped(7),
+            Typed::ObserverLost(7),
             Typed::TimeLimit(7),
             Typed::FocusLost(7),
             Typed::SecureInput(7),
         ]
-        .map(|typed| borrow_stopped(typed, 250).expect("it stopped"));
+        .map(|typed| borrow_stopped(outcome(typed, true), 250).expect("it stopped"));
         for (n, said) in all.iter().enumerate() {
             assert!(said.contains("after 7 of 250 keys"), "{said}");
             assert!(all.iter().skip(n + 1).all(|other| other != said));

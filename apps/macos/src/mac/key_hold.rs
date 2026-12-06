@@ -25,7 +25,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Marks the keys this module sends on: "ASKH".
-const TAG: i64 = 0x4153_4b48;
+pub const TAG: i64 = 0x4153_4b48;
 
 /// After a hold, keys still on their way to the tap are sent on behind
 /// the held ones for this long, so none passes ahead of them.
@@ -286,6 +286,10 @@ fn send_on(held: Vec<(Kind, Held)>, why: End, started: Instant, to: Destination)
     for (kind, Held(event)) in &held {
         if sent || sent_on_discard(*kind) {
             CGEvent::set_integer_value_field(Some(event), CGEventField::EventSourceUserData, TAG);
+            if matches!(kind, Kind::MouseDown | Kind::MouseUp) {
+                super::real_input::user_buttons(CGEvent::r#type(Some(event)));
+            }
+            super::ime::note_posted();
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(event));
         }
     }
@@ -398,7 +402,7 @@ unsafe extern "C-unwind" fn seen(
     }
     let cg = unsafe { event.as_ref() };
     let mark = CGEvent::integer_value_field(Some(cg), CGEventField::EventSourceUserData);
-    let ours = mark == TAG || mark == super::real_input::TAG;
+    let ours = super::real_input::is_agent_screen_tag(mark);
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     match &mut *state {
         State::Idle => event.as_ptr(),
@@ -406,10 +410,13 @@ unsafe extern "C-unwind" fn seen(
             if ours || Instant::now() >= *until {
                 return event.as_ptr();
             }
-            // Behind the held keys, which went out before it.
+            // Behind the held keys, which went out before it. The observer
+            // ignores our replay tag so delayed replays never count as fresh
+            // input; record this fresh user event now before re-tagging it.
             let Some(copy) = CGEvent::new_copy(Some(cg)) else {
                 return event.as_ptr();
             };
+            super::real_input::user_event(kind);
             CGEvent::set_integer_value_field(Some(&copy), CGEventField::EventSourceUserData, TAG);
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&copy));
             std::ptr::null_mut()
@@ -476,11 +483,20 @@ unsafe extern "C-unwind" fn seen(
             };
             let why = match hold.see(seen, Held(copy)) {
                 (Verdict::Pass, _) => return event.as_ptr(),
-                (Verdict::Hold, _) if kind != Kind::MouseDown => return std::ptr::null_mut(),
+                (Verdict::Hold, _) if kind != Kind::MouseDown => {
+                    super::real_input::note_user_input();
+                    return std::ptr::null_mut();
+                }
                 // A press means the user moved on: end the hold now, and
                 // the press goes out after the keys before it.
-                (Verdict::Hold, _) => End::Pressed,
-                (Verdict::HoldAndEnd, _) => End::Full,
+                (Verdict::Hold, _) => {
+                    super::real_input::note_user_input();
+                    End::Pressed
+                }
+                (Verdict::HoldAndEnd, _) => {
+                    super::real_input::note_user_input();
+                    End::Full
+                }
             };
             if *owned {
                 asked.get_or_insert(why);

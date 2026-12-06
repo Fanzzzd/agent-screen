@@ -27,9 +27,6 @@ use std::time::{Duration, Instant};
 /// Marks the user's events this module sends on: "ASAH".
 pub const TAG: i64 = 0x4153_4148;
 
-/// The key-hold tag, which passes too.
-const KEY_HOLD_TAG: i64 = 0x4153_4b48;
-
 struct Held(CFRetained<CGEvent>);
 // A CGEvent is a CF object, used from one thread at a time here.
 unsafe impl Send for Held {}
@@ -507,7 +504,7 @@ fn handle_seen_with(
     mut account_held: impl FnMut(CGEventType),
 ) -> bool {
     let mark = CGEvent::integer_value_field(Some(cg), CGEventField::EventSourceUserData);
-    let ours = mark == super::real_input::TAG || mark == KEY_HOLD_TAG || mark == TAG;
+    let ours = super::real_input::is_agent_screen_tag(mark);
     let chord = kind == CGEventType::KeyDown
         && stop_chord(
             CGEvent::integer_value_field(Some(cg), CGEventField::KeyboardEventKeycode) as u16,

@@ -45,57 +45,59 @@ pub fn key_up_wait(key_elapsed: Duration) -> Duration {
     key_sleep_remaining(key_elapsed, BORROW_PER_KEY).max(KEY_UP_SETTLE)
 }
 
-/// Without the input observer, a reset of the idle timer this soon after
-/// Agent Screen noted a post is that post's. Below `KEY_HELD`, the gap
-/// between a borrow's posts, so one post's reset is never taken for the
-/// next one's.
+/// A reset of the HID idle timer this soon after Agent Screen noted a post
+/// is attributed to that post. Below `KEY_HELD`, the gap between a borrow's
+/// posts, so one post's reset is never taken for the next one's, and tight
+/// enough that untapped HID input (such as a trackpad gesture 10 ms later)
+/// is never masked.
 pub const POST_DISPATCH_SLACK_SECS: f64 = 0.005;
-/// The same while the input observer watches. It reports the user's keys,
-/// presses, moves and scrolls itself, so a late reset can be given to the
-/// post without missing them.
-pub const OBSERVED_POST_SLACK_SECS: f64 = 0.05;
 
 const _: () = assert!(POST_DISPATCH_SLACK_SECS * 1000.0 < KEY_HELD.as_millis() as f64);
-const _: () = assert!(POST_DISPATCH_SLACK_SECS < OBSERVED_POST_SLACK_SECS);
 
 /// Seconds since the user last touched their input.
 ///
 /// `raw_hid_secs` is the system's idle timer, which Agent Screen's own
 /// posts reset as the user's events do. `observer_idle_secs` is the time
 /// since the input observer last saw an event of the user's, None while it
-/// isn't watching. `last_posted` is Agent Screen's last post: how long ago
-/// it was noted, and the user's idle time just before.
+/// isn't watching or before it has seen one. `recent_posts` is Agent
+/// Screen's recent posts in chronological order (oldest first): for each,
+/// how long ago it was noted and the user's idle time just before.
 ///
-/// A reset that came with that post leaves the user's idle time running
-/// from before it. Any later reset is the user's, and so is whatever the
-/// observer saw.
+/// A HID reset at `now - raw_hid_secs` can be explained by a post noted at
+/// `now - elapsed` only when the reset occurred at or after the note
+/// (`raw_hid_secs <= elapsed`) and within `POST_DISPATCH_SLACK_SECS` of it.
+/// A reset that predates a post (`raw_hid_secs > elapsed`) is never
+/// inflated to that post's `before + elapsed`; older posts in
+/// `recent_posts` are still checked, and if none matches, `raw_hid_secs`
+/// stands. Whatever the observer saw always bounds the answer from above.
 pub fn resolve_user_idle(
     raw_hid_secs: f64,
     observer_idle_secs: Option<f64>,
-    last_posted: Option<(f64, f64)>,
+    recent_posts: &[(f64, f64)],
 ) -> f64 {
-    let slack = if observer_idle_secs.is_some() {
-        OBSERVED_POST_SLACK_SECS
-    } else {
-        POST_DISPATCH_SLACK_SECS
-    };
-    let hid = match last_posted {
-        // Nothing has reset the timer since the note: the post hasn't
-        // landed, or resets no timer. The user's idle time ran on.
-        Some((elapsed, before)) if raw_hid_secs > elapsed => (before + elapsed).max(raw_hid_secs),
-        Some((elapsed, before)) if elapsed - raw_hid_secs <= slack => before + elapsed,
-        _ => raw_hid_secs,
-    };
+    let hid = recent_posts
+        .iter()
+        .rev()
+        .find(|&&(elapsed, _)| {
+            raw_hid_secs >= 0.0
+                && raw_hid_secs <= elapsed
+                && elapsed - raw_hid_secs <= POST_DISPATCH_SLACK_SECS
+        })
+        .map_or(raw_hid_secs, |&(elapsed, before)| before + elapsed);
     observer_idle_secs.map_or(hid, |seen| seen.min(hid))
 }
 
 /// Why a borrow ended before its last key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BorrowStop {
-    /// The user pressed Stop on the Input Bar.
+    /// The user pressed Stop on the Input Bar, menu, or Stop chord.
     Halted,
+    /// YOLO ended because the Mac locked, slept, or switched sessions.
+    Revoked,
     /// The user touched the keyboard or pointer.
     UserTouched,
+    /// The input observer stopped watching or restarted during the borrow.
+    ObserverLost,
     /// Another app took keyboard focus.
     FocusLost,
     /// A password field took the keyboard.
@@ -113,12 +115,14 @@ pub struct TouchSigns {
     /// The armed hold holds a key or press of the user's.
     pub holding: bool,
     /// The input observer's count of the user's events when the borrow
-    /// was allowed, and now. None unless it watched then and watches now.
-    pub observed: Option<(u64, u64)>,
-    /// The user's idle time, for when the observer can't say.
+    /// was allowed.
+    pub seq_at_start: u64,
+    /// Its count now. Always compared even if the observer later went down.
+    pub seq_now: u64,
+    /// The user's resolved idle time, catching HID-only touches outside
+    /// the observer's tap mask (such as trackpad gestures).
     pub idle_secs: f64,
-    /// Since the borrow's first key: its checks start there without the
-    /// observer.
+    /// Since the borrow was allowed.
     pub elapsed_secs: f64,
 }
 
@@ -127,18 +131,19 @@ pub fn user_touched(signs: TouchSigns) -> bool {
     if let Some(over) = signs.grace_over {
         return over;
     }
-    signs.holding
-        || match signs.observed {
-            Some((at_start, now)) => now != at_start,
-            None => signs.idle_secs < signs.elapsed_secs,
-        }
+    signs.holding || signs.seq_now != signs.seq_at_start || signs.idle_secs < signs.elapsed_secs
 }
 
 /// What a borrow reads before each key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BorrowCheck {
     pub stop_pressed: bool,
+    /// YOLO ended on lock, sleep, or session switch.
+    pub revoked: bool,
     pub touched: bool,
+    /// The input observer stopped watching or restarted since the borrow
+    /// began, leaving an unobserved gap.
+    pub observer_lost: bool,
     /// The agent's app still has keyboard focus.
     pub focused: bool,
     /// Secure input is on, and the Autonomy Mode doesn't type past it.
@@ -149,12 +154,17 @@ pub struct BorrowCheck {
 
 impl BorrowCheck {
     /// Why no further key goes, or None. One reason, the user's own acts
-    /// first: a Stop or a touch is never reported as a time limit.
+    /// first: a Stop or a touch is never reported as an observer outage or
+    /// a time limit.
     pub fn stop(&self) -> Option<BorrowStop> {
         if self.stop_pressed {
             Some(BorrowStop::Halted)
+        } else if self.revoked {
+            Some(BorrowStop::Revoked)
         } else if self.touched {
             Some(BorrowStop::UserTouched)
+        } else if self.observer_lost {
+            Some(BorrowStop::ObserverLost)
         } else if !self.focused {
             Some(BorrowStop::FocusLost)
         } else if self.secure_input {
@@ -164,6 +174,34 @@ impl BorrowCheck {
         } else {
             None
         }
+    }
+}
+
+/// Whether the user's saved front app and window are confirmed back in front
+/// after hand-back, so held keys may replay instead of dropping and replies
+/// may state that their app is in front again.
+///
+/// When the saved front app shares the agent window's PID, the saved window
+/// must be known, distinct from `agent_window`, and confirmed focused again;
+/// otherwise held keys could replay into the agent's window.
+pub fn handback_confirmed(
+    saved_front: Option<i32>,
+    saved_window: Option<u32>,
+    agent_pid: i32,
+    agent_window: u32,
+    front_now: Option<i32>,
+    focused_now: Option<u32>,
+) -> bool {
+    let Some(front) = saved_front else {
+        return false;
+    };
+    if front_now != Some(front) {
+        return false;
+    }
+    if front == agent_pid {
+        saved_window.is_some_and(|w| w != agent_window && focused_now == Some(w))
+    } else {
+        saved_window.is_none_or(|w| focused_now == Some(w))
     }
 }
 
@@ -179,102 +217,113 @@ mod tests {
 
     #[test]
     fn with_no_post_the_timer_is_the_users() {
-        assert!(close(resolve_user_idle(3.0, None, None), 3.0));
-        assert!(close(resolve_user_idle(3.0, Some(3.0), None), 3.0));
+        assert!(close(resolve_user_idle(3.0, None, &[]), 3.0));
+        assert!(close(resolve_user_idle(3.0, Some(3.0), &[]), 3.0));
     }
 
     #[test]
     fn the_observer_reports_a_key_2_ms_after_a_post() {
         // Posted at 0 after 5 s idle; the user's key at 2 ms; read at 10 ms.
-        // The timer alone reads as the post's reset.
-        let idle = resolve_user_idle(8.0 * MS, Some(8.0 * MS), Some((10.0 * MS, 5.0)));
+        // The timer alone reads as the post's reset, while the observer saw it.
+        let idle = resolve_user_idle(8.0 * MS, Some(8.0 * MS), &[(10.0 * MS, 5.0)]);
         assert!(close(idle, 8.0 * MS));
         // Read 2 ms after the post, the instant the key lands.
-        let idle = resolve_user_idle(0.0, Some(0.0), Some((2.0 * MS, 5.0)));
+        let idle = resolve_user_idle(0.0, Some(0.0), &[(2.0 * MS, 5.0)]);
         assert!(close(idle, 0.0));
     }
 
     #[test]
-    fn the_observer_keeps_a_post_from_reading_as_the_user() {
-        // The post's reset landed at once: 3 s idle runs on.
-        let idle = resolve_user_idle(9.0 * MS, Some(3.01), Some((10.0 * MS, 3.0)));
+    fn a_posts_reset_within_slack_keeps_idle_running() {
+        let idle = resolve_user_idle(9.0 * MS, Some(3.01), &[(10.0 * MS, 3.0)]);
         assert!(close(idle, 3.01));
-        // It landed 8 ms late, and is read then, and again much later.
-        let idle = resolve_user_idle(2.0 * MS, Some(3.01), Some((10.0 * MS, 3.0)));
+        let idle = resolve_user_idle(5.0 * MS, Some(3.01), &[(10.0 * MS, 3.0)]);
         assert!(close(idle, 3.01));
-        let idle = resolve_user_idle(0.192, Some(3.2), Some((0.2, 3.0)));
-        assert!(close(idle, 3.2));
-    }
-
-    #[test]
-    fn what_the_observer_cant_see_still_counts_through_the_timer() {
-        // A trackpad pinch 100 ms after the post: the observer's mask
-        // leaves gestures out, the timer doesn't.
-        let idle = resolve_user_idle(0.1, Some(3.2), Some((0.2, 3.0)));
-        assert!(close(idle, 0.1));
-        // And with no post at all.
-        assert!(close(resolve_user_idle(0.1, Some(3.2), None), 0.1));
-    }
-
-    #[test]
-    fn without_the_observer_a_reset_10_ms_after_the_post_is_the_users() {
-        let idle = resolve_user_idle(1.0 * MS, None, Some((10.0 * MS, 5.0)));
-        assert!(close(idle, 1.0 * MS));
-        // Just past the slack, too.
-        let idle = resolve_user_idle(4.0 * MS, None, Some((10.0 * MS, 5.0)));
-        assert!(close(idle, 4.0 * MS));
-    }
-
-    #[test]
-    fn without_the_observer_the_posts_own_reset_is_discounted() {
-        let idle = resolve_user_idle(9.0 * MS, None, Some((10.0 * MS, 5.0)));
-        assert!(close(idle, 5.01));
-        // At the slack's edge.
-        let idle = resolve_user_idle(5.0 * MS, None, Some((10.0 * MS, 5.0)));
-        assert!(close(idle, 5.01));
-        // However long ago the post was.
-        let idle = resolve_user_idle(1.999, None, Some((2.0, 5.0)));
+        let idle = resolve_user_idle(1.999, None, &[(2.0, 5.0)]);
         assert!(close(idle, 7.0));
+    }
+
+    #[test]
+    fn untapped_trackpad_input_10_ms_after_post_is_never_masked() {
+        // Post at 0 (3 s idle), untapped trackpad gesture at 10 ms, read at 200 ms.
+        // Observer didn't see the gesture, so it reports 3.2 s; raw HID is 190 ms.
+        // With tight 5 ms slack, 200 - 190 = 10 ms > 5 ms, so it reads as 190 ms.
+        let idle = resolve_user_idle(0.190, Some(3.2), &[(0.200, 3.0)]);
+        assert!(close(idle, 0.190));
+        // And 100 ms after the post, read at 200 ms.
+        let idle = resolve_user_idle(0.100, Some(3.2), &[(0.200, 3.0)]);
+        assert!(close(idle, 0.100));
+        // And with no post at all.
+        assert!(close(resolve_user_idle(0.1, Some(3.2), &[]), 0.1));
+    }
+
+    #[test]
+    fn raw_greater_than_elapsed_never_inflates_past_real_input() {
+        // Post sampled 5 s idle, user acted 1 ms later, post was stored at 2 ms;
+        // read at 10 ms sees raw = 9 ms > elapsed = 8 ms. Must return 9 ms, not 5.008 s.
+        let idle = resolve_user_idle(9.0 * MS, None, &[(8.0 * MS, 5.0)]);
+        assert!(close(idle, 9.0 * MS));
+        // Even with observer saying 5.01 s (untapped event), raw 9 ms wins.
+        let idle = resolve_user_idle(9.0 * MS, Some(5.01), &[(8.0 * MS, 5.0)]);
+        assert!(close(idle, 9.0 * MS));
     }
 
     #[test]
     fn a_post_that_reset_nothing_leaves_the_timer_as_it_was() {
         // 4.99 s idle at the note; 10 ms on the timer still reads 5 s.
-        let idle = resolve_user_idle(5.0, None, Some((10.0 * MS, 4.99)));
+        let idle = resolve_user_idle(5.0, None, &[(10.0 * MS, 4.99)]);
         assert!(close(idle, 5.0));
-        let idle = resolve_user_idle(5.0, Some(5.0), Some((10.0 * MS, 4.99)));
+        let idle = resolve_user_idle(5.0, Some(5.0), &[(10.0 * MS, 4.99)]);
         assert!(close(idle, 5.0));
-        // Never less than the timer, whatever the note said.
-        let idle = resolve_user_idle(5.0, None, Some((10.0 * MS, 1.0)));
+        let idle = resolve_user_idle(5.0, None, &[(10.0 * MS, 1.0)]);
         assert!(close(idle, 5.0));
     }
 
     #[test]
-    fn a_note_between_two_posts_doesnt_read_as_the_first_posts_reset() {
-        // A post reset the timer 10 ms ago, 5 s into the user's idle time.
-        // The next is noted and hasn't landed: the timer reads 10 ms, the
-        // note is 0.1 ms old.
-        let idle = resolve_user_idle(10.0 * MS, None, Some((0.1 * MS, 5.01)));
+    fn a_note_between_two_posts_matches_the_first_posts_reset() {
+        // Post 1 reset the timer 10.1 ms ago (5 s idle before). Post 2 was
+        // noted 0.1 ms ago and hasn't landed yet: raw is 10.1 ms, which
+        // doesn't match Post 2 (raw > 0.1 ms) and matches Post 1 cleanly.
+        let idle = resolve_user_idle(10.1 * MS, None, &[(10.1 * MS, 5.0), (0.1 * MS, 5.01)]);
         assert!(close(idle, 5.0101));
+    }
+
+    #[test]
+    fn newest_matching_post_wins_when_two_posts_are_within_slack() {
+        // Post 1 at 0 ms (5 s idle), user touched at 1 ms (seen), Post 2 at
+        // 2 ms (1 ms idle before) reset HID at 3 ms; read at 10 ms (raw 7 ms).
+        // Both posts are within 5 ms of the reset, so newest (Post 2) wins.
+        let idle = resolve_user_idle(7.0 * MS, None, &[(10.0 * MS, 5.0), (8.0 * MS, 1.0 * MS)]);
+        assert!(close(idle, 9.0 * MS));
+    }
+
+    #[test]
+    fn a_reset_past_slack_is_the_users() {
+        let idle = resolve_user_idle(1.0 * MS, None, &[(10.0 * MS, 5.0)]);
+        assert!(close(idle, 1.0 * MS));
+        let idle = resolve_user_idle(4.0 * MS, None, &[(10.0 * MS, 5.0)]);
+        assert!(close(idle, 4.0 * MS));
     }
 
     /// A borrow's posts with nobody at the keyboard: one every 10 ms, each
     /// landing `late` after its note. The idle time read before each note.
     fn idle_through_posts(observer: bool, late: f64) -> Vec<f64> {
         let base = 3.0;
-        let mut last: Option<(f64, f64)> = None;
+        let mut recent: Vec<(f64, f64)> = Vec::new();
         let mut reset_at: Option<f64> = None;
         let mut read = Vec::new();
         for n in 0..500 {
             let now = n as f64 * 10.0 * MS;
             let raw = reset_at.map_or(base + now, |at| now - at);
-            let idle = resolve_user_idle(
-                raw,
-                observer.then_some(base + now),
-                last.map(|(at, before)| (now - at, before)),
-            );
+            let posts: Vec<(f64, f64)> = recent
+                .iter()
+                .map(|&(at, before)| (now - at, before))
+                .collect();
+            let idle = resolve_user_idle(raw, observer.then_some(base + now), &posts);
             read.push(idle);
-            last = Some((now, idle));
+            recent.push((now, idle));
+            if recent.len() > 8 {
+                recent.remove(0);
+            }
             reset_at = Some(now + late);
         }
         read
@@ -286,7 +335,7 @@ mod tests {
             (false, 0.0),
             (false, 4.0 * MS),
             (true, 0.0),
-            (true, 8.0 * MS),
+            (true, 4.0 * MS),
         ] {
             let read = idle_through_posts(observer, late);
             for (n, idle) in read.iter().enumerate() {
@@ -297,33 +346,6 @@ mod tests {
                 );
             }
             assert!(read.windows(2).all(|pair| pair[1] > pair[0]));
-        }
-    }
-
-    #[test]
-    fn a_touch_between_posts_stays_read_through_later_posts() {
-        // No observer. Posts every 10 ms; the user's key 7 ms after the
-        // third. It is read at the next note and at every one after.
-        let base = 3.0;
-        let touch = 27.0 * MS;
-        let mut last: Option<(f64, f64)> = None;
-        let mut reset_at: Option<f64> = None;
-        for n in 0..50 {
-            let now = n as f64 * 10.0 * MS;
-            if now > touch && reset_at.is_some_and(|at| at < touch) {
-                reset_at = Some(touch);
-            }
-            let raw = reset_at.map_or(base + now, |at| now - at);
-            let idle = resolve_user_idle(raw, None, last.map(|(at, before)| (now - at, before)));
-            if now > touch {
-                assert!(
-                    (idle - (now - touch)).abs() < 1e-6,
-                    "post {n} read {idle}, not {}",
-                    now - touch
-                );
-            }
-            last = Some((now, idle));
-            reset_at = Some(now);
         }
     }
 
@@ -357,18 +379,14 @@ mod tests {
 
     #[test]
     fn a_full_borrow_with_slow_focus_reads_ends_before_the_deadline() {
-        // Each key: a 3 ms focus read, down, 10 ms, up, then the wait.
         let mut clock = Duration::ZERO;
         for _ in 0..MAX_BORROW_KEYS {
-            // The check before the key reads this much.
             assert!(clock <= BORROW_DEADLINE);
             let key_start = clock;
             clock += Duration::from_millis(3) + KEY_HELD;
             clock += key_up_wait(clock - key_start);
         }
         assert_eq!(clock, BORROW_LONGEST);
-        // Sleeping 40 ms on top of the read, as before, overran 10 s at
-        // key 233.
         let unpaced = (Duration::from_millis(3) + BORROW_PER_KEY) * MAX_BORROW_KEYS as u32;
         assert!(unpaced > BORROW_LONGEST);
     }
@@ -377,34 +395,23 @@ mod tests {
         TouchSigns {
             grace_over: None,
             holding: false,
-            observed: None,
+            seq_at_start: 7,
+            seq_now: 7,
             idle_secs: 5.0,
             elapsed_secs: 1.0,
         }
     }
 
     #[test]
-    fn the_observers_count_says_the_user_touched() {
-        let quiet = TouchSigns {
-            observed: Some((7, 7)),
-            ..signs()
-        };
-        assert!(!user_touched(quiet));
-        assert!(user_touched(TouchSigns {
-            observed: Some((7, 8)),
-            ..quiet
-        }));
-        // The count decides, not a timer one of the borrow's own posts
-        // reset late.
-        assert!(!user_touched(TouchSigns {
-            idle_secs: 0.002,
-            ..quiet
-        }));
-    }
-
-    #[test]
-    fn without_the_observer_idle_time_says_the_user_touched() {
+    fn observer_count_or_hid_idle_both_detect_a_touch() {
         assert!(!user_touched(signs()));
+        // Tapped input raises the observer count even if idle_secs looks large.
+        assert!(user_touched(TouchSigns {
+            seq_now: 8,
+            ..signs()
+        }));
+        // Untapped HID input (such as a trackpad gesture) drops idle_secs
+        // below elapsed_secs even when the observer count did not move.
         assert!(user_touched(TouchSigns {
             idle_secs: 0.3,
             ..signs()
@@ -415,7 +422,6 @@ mod tests {
     fn a_held_key_says_the_user_touched() {
         assert!(user_touched(TouchSigns {
             holding: true,
-            observed: Some((7, 7)),
             ..signs()
         }));
     }
@@ -425,7 +431,7 @@ mod tests {
         let typing = TouchSigns {
             grace_over: Some(false),
             holding: true,
-            observed: Some((7, 9)),
+            seq_now: 9,
             idle_secs: 0.0,
             ..signs()
         };
@@ -439,7 +445,9 @@ mod tests {
     fn check() -> BorrowCheck {
         BorrowCheck {
             stop_pressed: false,
+            revoked: false,
             touched: false,
+            observer_lost: false,
             focused: true,
             secure_input: false,
             elapsed: Duration::from_secs(1),
@@ -449,68 +457,177 @@ mod tests {
     #[test]
     fn each_stop_has_its_own_reason() {
         assert_eq!(check().stop(), None);
-        let stop_pressed = BorrowCheck {
-            stop_pressed: true,
-            ..check()
-        };
-        assert_eq!(stop_pressed.stop(), Some(BorrowStop::Halted));
-        let touched = BorrowCheck {
-            touched: true,
-            ..check()
-        };
-        assert_eq!(touched.stop(), Some(BorrowStop::UserTouched));
-        let unfocused = BorrowCheck {
-            focused: false,
-            ..check()
-        };
-        assert_eq!(unfocused.stop(), Some(BorrowStop::FocusLost));
-        let secure = BorrowCheck {
-            secure_input: true,
-            ..check()
-        };
-        assert_eq!(secure.stop(), Some(BorrowStop::SecureInput));
-        let late = BorrowCheck {
-            elapsed: BORROW_DEADLINE + Duration::from_millis(1),
-            ..check()
-        };
-        assert_eq!(late.stop(), Some(BorrowStop::TimeLimit));
-        // At the deadline itself a key still goes.
-        let on_time = BorrowCheck {
-            elapsed: BORROW_DEADLINE,
-            ..check()
-        };
-        assert_eq!(on_time.stop(), None);
+        assert_eq!(
+            BorrowCheck {
+                stop_pressed: true,
+                ..check()
+            }
+            .stop(),
+            Some(BorrowStop::Halted)
+        );
+        assert_eq!(
+            BorrowCheck {
+                revoked: true,
+                ..check()
+            }
+            .stop(),
+            Some(BorrowStop::Revoked)
+        );
+        assert_eq!(
+            BorrowCheck {
+                touched: true,
+                ..check()
+            }
+            .stop(),
+            Some(BorrowStop::UserTouched)
+        );
+        assert_eq!(
+            BorrowCheck {
+                observer_lost: true,
+                ..check()
+            }
+            .stop(),
+            Some(BorrowStop::ObserverLost)
+        );
+        assert_eq!(
+            BorrowCheck {
+                focused: false,
+                ..check()
+            }
+            .stop(),
+            Some(BorrowStop::FocusLost)
+        );
+        assert_eq!(
+            BorrowCheck {
+                secure_input: true,
+                ..check()
+            }
+            .stop(),
+            Some(BorrowStop::SecureInput)
+        );
+        assert_eq!(
+            BorrowCheck {
+                elapsed: BORROW_DEADLINE + Duration::from_millis(1),
+                ..check()
+            }
+            .stop(),
+            Some(BorrowStop::TimeLimit)
+        );
+        assert_eq!(
+            BorrowCheck {
+                elapsed: BORROW_DEADLINE,
+                ..check()
+            }
+            .stop(),
+            None
+        );
     }
 
     #[test]
-    fn the_users_own_acts_are_reported_first() {
-        let everything = BorrowCheck {
+    fn stop_priority_reports_user_acts_before_outage_or_limits() {
+        let mut c = BorrowCheck {
             stop_pressed: true,
+            revoked: true,
             touched: true,
+            observer_lost: true,
             focused: false,
             secure_input: true,
             elapsed: BORROW_DEADLINE * 2,
         };
-        assert_eq!(everything.stop(), Some(BorrowStop::Halted));
-        let no_stop = BorrowCheck {
-            stop_pressed: false,
-            ..everything
-        };
-        assert_eq!(no_stop.stop(), Some(BorrowStop::UserTouched));
-        let untouched = BorrowCheck {
-            touched: false,
-            ..no_stop
-        };
-        assert_eq!(untouched.stop(), Some(BorrowStop::FocusLost));
-        let focused = BorrowCheck {
-            focused: true,
-            ..untouched
-        };
-        assert_eq!(focused.stop(), Some(BorrowStop::SecureInput));
-        let plain = BorrowCheck {
-            secure_input: false,
-            ..focused
-        };
-        assert_eq!(plain.stop(), Some(BorrowStop::TimeLimit));
+        assert_eq!(c.stop(), Some(BorrowStop::Halted));
+        c.stop_pressed = false;
+        assert_eq!(c.stop(), Some(BorrowStop::Revoked));
+        c.revoked = false;
+        assert_eq!(c.stop(), Some(BorrowStop::UserTouched));
+        c.touched = false;
+        assert_eq!(c.stop(), Some(BorrowStop::ObserverLost));
+        c.observer_lost = false;
+        assert_eq!(c.stop(), Some(BorrowStop::FocusLost));
+        c.focused = true;
+        assert_eq!(c.stop(), Some(BorrowStop::SecureInput));
+        c.secure_input = false;
+        assert_eq!(c.stop(), Some(BorrowStop::TimeLimit));
+    }
+
+    #[test]
+    fn handback_confirmed_requires_distinct_user_window_for_same_pid() {
+        // Different PID: confirmed when front matches and saved window matches (or was None).
+        assert!(handback_confirmed(
+            Some(100),
+            Some(10),
+            200,
+            20,
+            Some(100),
+            Some(10)
+        ));
+        assert!(handback_confirmed(
+            Some(100),
+            None,
+            200,
+            20,
+            Some(100),
+            None
+        ));
+        assert!(!handback_confirmed(
+            Some(100),
+            Some(10),
+            200,
+            20,
+            Some(200),
+            Some(20)
+        ));
+        assert!(!handback_confirmed(
+            Some(100),
+            Some(10),
+            200,
+            20,
+            Some(100),
+            Some(99)
+        ));
+        // Same PID: only confirmed when a distinct user window is known and focused again.
+        assert!(handback_confirmed(
+            Some(200),
+            Some(10),
+            200,
+            20,
+            Some(200),
+            Some(10)
+        ));
+        // Agent window still focused -> must NOT confirm replay.
+        assert!(!handback_confirmed(
+            Some(200),
+            Some(10),
+            200,
+            20,
+            Some(200),
+            Some(20)
+        ));
+        // Unknown saved window for same PID -> must NOT confirm replay.
+        assert!(!handback_confirmed(
+            Some(200),
+            None,
+            200,
+            20,
+            Some(200),
+            Some(10)
+        ));
+        // Saved window was the agent's own window -> must NOT confirm replay.
+        assert!(!handback_confirmed(
+            Some(200),
+            Some(20),
+            200,
+            20,
+            Some(200),
+            Some(20)
+        ));
+        // No saved front app -> never confirmed.
+        assert!(!handback_confirmed(
+            None,
+            None,
+            200,
+            20,
+            Some(100),
+            Some(10)
+        ));
     }
 }
