@@ -1461,18 +1461,19 @@ impl<W: DragWire> Drag<W> {
         let _ = self.let_go();
     }
 
-    /// Cancel the page's drag if it has one, lift the button and stop
+    /// Cancel the page's drag if it has one (including one intercepted during
+    /// a timed-out move or racing cancellation), lift the button and stop
     /// intercepting, each step whatever the one before did. Runs once.
     fn let_go(&mut self) -> Result<(), String> {
         if std::mem::replace(&mut self.finished, true) {
             return Ok(());
         }
-        if let Some(data) = self.data.take() {
+        if let Some(data) = self.data.take().or_else(|| self.wire.take_intercepted()) {
             let _ = self.drag_event("dragCancel", self.at, &data);
         }
         let released = self.mouse("mouseReleased", self.at, 0);
-        let _ = self.wire.intercept_drags(false);
-        released
+        let intercept_off = self.wire.intercept_drags(false);
+        released.and(intercept_off)
     }
 
     pub fn at(&self) -> (f64, f64) {
@@ -1880,5 +1881,26 @@ mod drag_tests {
         drag.move_to(AT).expect("the move");
         drop(drag);
         assert_eq!(steps(&log), ["mouseMoved", "mouseReleased", "interceptOff"]);
+    }
+
+    #[test]
+    fn a_failed_move_with_queued_interception_cancels_the_drag_on_cleanup() {
+        let (mut drag, log) = pressed(&["mouseMoved"], true);
+        assert_eq!(drag.move_to(AT).err().as_deref(), Some("mouseMoved failed"));
+        drop(drag);
+        assert_eq!(
+            steps(&log),
+            ["mouseMoved", "dragCancel", "mouseReleased", "interceptOff"]
+        );
+    }
+
+    #[test]
+    fn release_surfaces_error_when_disabling_drag_interception_fails() {
+        let (drag, log) = pressed(&["interceptOff"], false);
+        assert_eq!(
+            drag.release(AT).err().as_deref(),
+            Some("interceptOff failed")
+        );
+        assert_eq!(steps(&log), ["mouseReleased", "interceptOff"]);
     }
 }
