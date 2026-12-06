@@ -245,10 +245,27 @@ async fn resolve(
 
 /// The front app moved focus to the agent's window during an
 /// accessibility action: give it back, as the user's click would, and say
-/// so.
-async fn check_focus(b: Beside, what: &str, cx: &AsyncApp) -> Result<(), ControlError> {
+/// so. Never restores focus once Takeover has started on `id`.
+async fn check_focus(
+    id: DisplayId,
+    b: Beside,
+    what: &str,
+    forwarder: &crate::mac::input::Forwarder,
+    cx: &AsyncApp,
+) -> Result<(), ControlError> {
+    let stopped_err = || {
+        ControlError::takeover(format!(
+            "the user took over display {id}; nothing more was sent. Call wait_for_control to wait until they hand it back."
+        ))
+    };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let pid = b.target.pid;
     let now = off(cx, move || ax::focused_window_id(pid)).await;
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     if now.is_none_or(|now| now == b.focused) {
         return Ok(());
     }
@@ -256,7 +273,17 @@ async fn check_focus(b: Beside, what: &str, cx: &AsyncApp) -> Result<(), Control
         pid,
         window_id: b.focused,
     };
-    off(cx, move || ax::make_main(user)).await;
+    let stop_check = forwarder.clone();
+    off(cx, move || {
+        if stop_check.agent_stopped() {
+            return;
+        }
+        let _ = ax::make_main_if(user, || !stop_check.agent_stopped());
+    })
+    .await;
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let n = names(b);
     let now = now.unwrap_or_default();
     let took = match now == b.target.window_id {
@@ -283,6 +310,7 @@ pub async fn click(
     left: bool,
     count: i64,
     modifiers: bool,
+    forwarder: &crate::mac::input::Forwarder,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let n = names(b);
@@ -300,7 +328,18 @@ pub async fn click(
             ),
         ));
     }
-    press_at(core, id, initial, point, b.target, why, Some(b), cx).await
+    press_at(
+        core,
+        id,
+        initial,
+        point,
+        b.target,
+        why,
+        Some(b),
+        forwarder,
+        cx,
+    )
+    .await
 }
 
 /// Why nothing is posted to a window of the user's front app whose
@@ -439,6 +478,7 @@ pub async fn click_unverified(
     left: bool,
     count: i64,
     modifiers: bool,
+    forwarder: &crate::mac::input::Forwarder,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let why = unverified(target, "click");
@@ -450,7 +490,7 @@ pub async fn click_unverified(
             ),
         ));
     }
-    press_at(core, id, initial, point, target, why, None, cx).await
+    press_at(core, id, initial, point, target, why, None, forwarder, cx).await
 }
 
 /// A posted press, drag or click on `at` that would reach a window of the
@@ -560,30 +600,41 @@ async fn press_at(
     target: WindowTarget,
     why: String,
     check: Option<Beside>,
+    forwarder: &crate::mac::input::Forwarder,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let (forwarder, live_flag) = core.update(cx, |c, _| {
+    let live_flag = core.update(cx, |c, _| {
         let Some(lt) = initial.map(|(_, lt)| lt) else {
             return Err(super::agent::ended_during_lifetime_in(c, id, initial));
         };
-        let Some(flag) = c.live_flag(id, lt) else {
-            return Err(super::agent::ended_during_lifetime_in(c, id, initial));
-        };
-        Ok((c.forwarder(id), flag))
+        c.live_flag(id, lt)
+            .ok_or_else(|| super::agent::ended_during_lifetime_in(c, id, initial))
     })?;
+    let stopped_before = || {
+        ControlError::takeover(format!(
+            "the user took over display {id} during the click, and nothing was sent. Call wait_for_control to wait until they hand it back."
+        ))
+    };
+    let stopped_after = || {
+        ControlError::takeover(format!(
+            "the user took over display {id} during the click, and nothing more was sent; the press may already have landed. Call wait_for_control to wait until they hand it back."
+        ))
+    };
     let ensure_live = |cx: &AsyncApp| -> Result<(), ControlError> {
         core.read_with(cx, |c, _| {
             if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
                 return Err(super::agent::ended_during_lifetime_in(c, id, initial));
             }
             if c.displays.get(id).is_some_and(|d| d.takeover) {
-                return Err(ControlError::takeover(
-                    "the user took over the display; call wait_for_control to wait until they hand it back",
-                ));
+                return Err(stopped_before());
             }
             Ok(())
         })
     };
+    ensure_live(cx)?;
+    if forwarder.agent_stopped() {
+        return Err(stopped_before());
+    }
     let hit = off(cx, move || {
         let hit = beside::hit(target, point);
         match hit {
@@ -622,6 +673,9 @@ async fn press_at(
             ));
         }
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_before());
+    }
     PICKED.with(|p| {
         p.borrow_mut().insert(
             id,
@@ -674,29 +728,50 @@ async fn press_at(
         ));
     }
     let started = Instant::now();
+    if forwarder.agent_stopped() {
+        return Err(stopped_before());
+    }
     let watcher = match press_check() {
         true => Some(Watcher::new(id, target, &element, cx).await),
         false => None,
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_before());
+    }
     let before = match &watcher {
         Some(w) => Some(w.read(true, true, cx).await),
         None => None,
     };
     ensure_live(cx)?;
+    if forwarder.agent_stopped() {
+        return Err(stopped_before());
+    }
     let read = started.elapsed();
+    let stop_check = forwarder.clone();
+    let live_check = live_flag.clone();
     let pressed = off(cx, move || {
-        if !live_flag.load(Ordering::Acquire) || forwarder.agent_stopped() {
+        if !live_check.load(Ordering::Acquire) || stop_check.agent_stopped() {
             return None;
         }
-        Some(ax::action_result(element.get(), "AXPress"))
+        ax::action_result_if(element.get(), "AXPress", || {
+            live_check.load(Ordering::Acquire) && !stop_check.agent_stopped()
+        })
     })
     .await;
-    let Some(pressed) = pressed else {
-        return Err(ensure_live(cx).err().unwrap_or_else(|| {
-            core.read_with(cx, |c, _| {
-                super::agent::ended_during_lifetime_in(c, id, initial)
-            })
-        }));
+    let pressed = match pressed {
+        Some(action) => action,
+        None => {
+            ensure_live(cx)?;
+            if forwarder.agent_stopped() {
+                return Err(stopped_before());
+            }
+            if !live_flag.load(Ordering::Acquire) {
+                return Err(core.read_with(cx, |c, _| {
+                    super::agent::ended_during_lifetime_in(c, id, initial)
+                }));
+            }
+            ax::Action::NotTaken
+        }
     };
     if pressed == ax::Action::NotTaken {
         return Err(blocked(
@@ -707,16 +782,22 @@ async fn press_at(
         ));
     }
     let seen = match (&watcher, before) {
-        (Some(w), Some(before)) => w.after(before, cx).await,
+        (Some(w), Some(before)) => match w.after(before, forwarder, cx).await {
+            Ok(seen) => seen,
+            Err(()) => return Err(stopped_after()),
+        },
         _ => Effect::Unknown,
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_after());
+    }
     log::info!(
         "shared app: press on {label:?}: {seen:?}, before {} ms, all {} ms",
         read.as_millis(),
         started.elapsed().as_millis()
     );
     if let Some(b) = check {
-        check_focus(b, &format!("The press on \"{label}\""), cx).await?;
+        check_focus(id, b, &format!("The press on \"{label}\""), forwarder, cx).await?;
     }
     let what = format!(
         "{why}, so the click went to \"{label}\" as an accessibility press, not a posted click"
@@ -832,18 +913,30 @@ impl Watcher {
     }
 
     /// Watch for the press's effect, up to `EFFECT_WAIT`: the cheap
-    /// signals every 50 ms, the whole page once at the end.
-    async fn after(&self, before: Watch, cx: &AsyncApp) -> Effect {
+    /// signals every 50 ms, the whole page once at the end. Returns `Err(())`
+    /// if Takeover starts while polling.
+    async fn after(
+        &self,
+        before: Watch,
+        forwarder: &crate::mac::input::Forwarder,
+        cx: &AsyncApp,
+    ) -> Result<Effect, ()> {
         let started = Instant::now();
         loop {
+            if forwarder.agent_stopped() {
+                return Err(());
+            }
             let last = started.elapsed() >= EFFECT_WAIT;
             let now = self.read(false, last, cx).await;
+            if forwarder.agent_stopped() {
+                return Err(());
+            }
             let seen = effect(before, now);
             if seen == Effect::Seen {
                 log::info!("shared app: a press changed {before:?} to {now:?}");
             }
             if seen == Effect::Seen || last {
-                return seen;
+                return Ok(seen);
             }
             cx.background_executor()
                 .timer(Duration::from_millis(50))
@@ -906,8 +999,17 @@ pub async fn type_text(
     b: Beside,
     text: &str,
     posted: usize,
+    forwarder: &crate::mac::input::Forwarder,
     cx: &AsyncApp,
 ) -> Result<Value, ControlError> {
+    let stopped_err = || {
+        ControlError::takeover(format!(
+            "the user took over display {id}; nothing more was sent. Call wait_for_control to wait until they hand it back."
+        ))
+    };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let n = names(b);
     let before = match posted {
         0 => String::new(),
@@ -934,20 +1036,45 @@ pub async fn type_text(
         ))
     };
     let (field, last) = resolve(id, b, cx).await.map_err(&fail)?;
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let target = b.target;
     let typed = text.to_string();
+    let stop_check = forwarder.clone();
     let (result, field, label) = off(cx, move || {
+        let is_stopped = || stop_check.agent_stopped();
+        if is_stopped() {
+            return (Err(beside::BesideError::Stopped), field, String::new());
+        }
         if !beside::takes_text(field.get(), target) {
             let label = beside::label(field.get());
-            return (Err(format!("\"{label}\" is no text field that says what it holds, as a password field doesn't")), field, label);
+            return (
+                Err(beside::BesideError::Failed(format!(
+                    "\"{label}\" is no text field that says what it holds, as a password field doesn't"
+                ))),
+                field,
+                label,
+            );
         }
         let label = beside::label(field.get());
-        (beside::insert(field.get(), &typed, last.as_ref()), field, label)
+        (
+            beside::insert(field.get(), &typed, last.as_ref(), &is_stopped),
+            field,
+            label,
+        )
     })
     .await;
-    let selection = result.map_err(fail)?;
+    let selection = match result {
+        Ok(selection) => selection,
+        Err(beside::BesideError::Stopped) => return Err(stopped_err()),
+        Err(beside::BesideError::Failed(why)) => return Err(fail(why)),
+    };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     keep_selection(id, &field, selection);
-    check_focus(b, "The text", cx).await?;
+    check_focus(id, b, "The text", forwarder, cx).await?;
     Ok(json!({
         "route": "accessibility",
         "note": format!(
@@ -967,8 +1094,17 @@ pub async fn key(
     b: Beside,
     chord: KeyChord,
     name: &str,
+    forwarder: &crate::mac::input::Forwarder,
     cx: &AsyncApp,
 ) -> Result<(String, Option<bool>), ControlError> {
+    let stopped_err = || {
+        ControlError::takeover(format!(
+            "the user took over display {id}; nothing more was sent. Call wait_for_control to wait until they hand it back."
+        ))
+    };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let route = key_route(Front::OtherFocused, chord);
     if route == KeyRoute::Refuse {
         return Err(refusal(b, &format!("the key {name}")));
@@ -985,63 +1121,92 @@ pub async fn key(
         )
     };
     if let KeyRoute::FocusNext | KeyRoute::FocusPrevious = route {
-        return tab(id, b, route == KeyRoute::FocusNext, name, cx)
+        return tab(id, b, route == KeyRoute::FocusNext, name, forwarder, cx)
             .await
             .map(|note| (note, None))
             .map_err(|e| e.unwrap_or_else(fail));
     }
     let (element, last) = resolve(id, b, cx).await.map_err(&fail)?;
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let target = b.target;
     // Return that will press: its effect is watched.
     let presses = route == KeyRoute::Confirm && press_check() && {
         let e = ax::Sendable(element.get().clone());
         off(cx, move || beside::confirm_acts(e.get())).await
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let watcher = match presses {
         true => Some(Watcher::new(id, target, &element, cx).await),
         false => None,
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let before = match &watcher {
         Some(w) => Some(w.read(true, true, cx).await),
         None => None,
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
+    let stop_check = forwarder.clone();
     let (done, element) = off(cx, move || {
+        let is_stopped = || stop_check.agent_stopped();
+        if is_stopped() {
+            return (Err(beside::BesideError::Stopped), element);
+        }
         let e = element.get();
         let done = match route {
-            KeyRoute::Confirm => beside::confirm(e)
+            KeyRoute::Confirm => beside::confirm(e, &is_stopped)
                 .map(|(action, answer)| (format!("its {action} action"), None, Some(answer))),
-            KeyRoute::Cancel => {
-                beside::cancel(e).map(|()| ("its AXCancel action".to_string(), None, None))
-            }
+            KeyRoute::Cancel => beside::cancel(e, &is_stopped)
+                .map(|()| ("its AXCancel action".to_string(), None, None)),
             KeyRoute::SelectAll | KeyRoute::DeleteBackward if !beside::takes_text(e, target) => {
-                Err(format!("\"{}\" is no text field", beside::label(e)))
+                Err(beside::BesideError::Failed(format!(
+                    "\"{}\" is no text field",
+                    beside::label(e)
+                )))
             }
-            KeyRoute::SelectAll => Ok((
-                "selecting its text".into(),
-                Some(beside::select_all(e)),
-                None,
-            )),
-            KeyRoute::DeleteBackward => beside::delete_backward(e, last.as_ref())
+            KeyRoute::SelectAll => beside::select_all(e, &is_stopped)
+                .map(|s| ("selecting its text".into(), Some(s), None)),
+            KeyRoute::DeleteBackward => beside::delete_backward(e, last.as_ref(), &is_stopped)
                 .map(|s| ("deleting through its value".into(), Some(s), None)),
             KeyRoute::Post | KeyRoute::Refuse | KeyRoute::FocusNext | KeyRoute::FocusPrevious => {
-                Err("no route".into())
+                Err(beside::BesideError::Failed("no route".into()))
             }
         };
         (done.map(|d| (d, beside::label(e))), element)
     })
     .await;
-    let ((how, selection, answer), label) = done.map_err(fail)?;
+    let ((how, selection, answer), label) = match done {
+        Ok(v) => v,
+        Err(beside::BesideError::Stopped) => return Err(stopped_err()),
+        Err(beside::BesideError::Failed(why)) => return Err(fail(why)),
+    };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     if let Some(selection) = selection {
         keep_selection(id, &element, selection);
     }
     let seen = match (before, answer) {
         (Some(before), Some(_)) => match &watcher {
-            Some(w) => Some(w.after(before, cx).await),
+            Some(w) => match w.after(before, forwarder, cx).await {
+                Ok(seen) => Some(seen),
+                Err(()) => return Err(stopped_err()),
+            },
             None => None,
         },
         _ => None,
     };
-    check_focus(b, &format!("The key {name}"), cx).await?;
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
+    check_focus(id, b, &format!("The key {name}"), forwarder, cx).await?;
     let what = format!(
         "{app} is the user's front app with their window {user} focused, so {name} was not posted: it went to \"{label}\" in your window through accessibility, by {how}",
         app = n.app,
@@ -1063,22 +1228,48 @@ async fn tab(
     b: Beside,
     forward: bool,
     name: &str,
+    forwarder: &crate::mac::input::Forwarder,
     cx: &AsyncApp,
 ) -> Result<String, Result<ControlError, String>> {
+    let stopped_err = || {
+        Ok(ControlError::takeover(format!(
+            "the user took over display {id}; nothing more was sent. Call wait_for_control to wait until they hand it back."
+        )))
+    };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     // From what the last click or Tab picked; with nothing picked, from
     // the page's focused element or its start.
     let from = resolve(id, b, cx).await.ok().map(|(e, _)| e);
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let target = b.target;
+    let stop_check = forwarder.clone();
     let moved = off(cx, move || {
-        beside::tab(target, from.as_ref().map(|e| e.get()), forward).map(|(element, label)| {
-            let point = ax::frame(&element)
-                .map(|f| (f.x + f.width / 2.0, f.y + f.height / 2.0))
-                .unwrap_or_default();
-            (ax::Sendable(element), label, point)
-        })
+        let is_stopped = || stop_check.agent_stopped();
+        if is_stopped() {
+            return Err(beside::BesideError::Stopped);
+        }
+        beside::tab(target, from.as_ref().map(|e| e.get()), forward, &is_stopped).map(
+            |(element, label)| {
+                let point = ax::frame(&element)
+                    .map(|f| (f.x + f.width / 2.0, f.y + f.height / 2.0))
+                    .unwrap_or_default();
+                (ax::Sendable(element), label, point)
+            },
+        )
     })
     .await;
-    let (element, label, point) = moved.map_err(Err)?;
+    let (element, label, point) = match moved {
+        Ok(v) => v,
+        Err(beside::BesideError::Stopped) => return Err(stopped_err()),
+        Err(beside::BesideError::Failed(why)) => return Err(Err(why)),
+    };
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     PICKED.with(|p| {
         p.borrow_mut().insert(
             id,
@@ -1090,9 +1281,12 @@ async fn tab(
             },
         )
     });
-    check_focus(b, &format!("The key {name}"), cx)
+    check_focus(id, b, &format!("The key {name}"), forwarder, cx)
         .await
         .map_err(Ok)?;
+    if forwarder.agent_stopped() {
+        return Err(stopped_err());
+    }
     let n = names(b);
     Ok(format!(
         "{app} is the user's front app with their window {user} focused, so {name} was not posted: focus moved to \"{label}\", the {which} element of the page in your window that takes focus, through accessibility, and it is picked for the keys and text after. This order is an approximation of the page's tab order: elements in accessibility tree order whose focus can be set, so a page's tabindex order, and elements it keeps out of the order, can differ. The page saw no Tab key event.",

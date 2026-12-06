@@ -47,7 +47,7 @@ fn main() -> ExitCode {
 fn test(dir: &Path) -> Result<()> {
     let control = Control::connect()?;
     let pid = debug_pid().context("no test app")?;
-    let window = || -> Option<Frame> { windows_of(pid).into_iter().find(|w| w.width == 520.0) };
+    let window = || -> Option<Frame> { windows_of(pid).into_iter().find(|w| w.width == 760.0) };
     let shot = |name: &str| {
         sleep_ms(700);
         match window() {

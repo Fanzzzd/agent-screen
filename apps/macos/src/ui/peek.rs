@@ -915,7 +915,7 @@ fn phone_tile(
     } else if phone.help_reason.is_some() || !phone.info.available {
         theme.orange
     } else {
-        gpui::rgb(0x30d158).into()
+        theme.green
     };
     let select = shell.clone();
     let select_id = phone_id.clone();
