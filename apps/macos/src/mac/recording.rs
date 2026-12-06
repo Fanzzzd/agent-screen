@@ -46,7 +46,6 @@ struct Sound {
 
 struct Recording {
     sound: Option<Sound>,
-    sound_file: PathBuf,
     stream: SCStream,
     output: SCRecordingOutput,
     video: PathBuf,
@@ -63,18 +62,31 @@ struct Recording {
 
 /// One display's place in the registry. A recording holds its `Starting`
 /// slot while ScreenCaptureKit sets up, so a second start, a stop or a quit
-/// during that setup finds it.
+/// during that setup finds it. Active recordings live behind their own mutex
+/// so `with_active` never holds the registry lock across native duration reads
+/// or buffered timeline writes.
 enum Slot<R> {
-    Starting { token: u64, cancelled: bool },
-    Active { token: u64, recording: R },
+    Starting {
+        token: u64,
+        cancelled: bool,
+    },
+    Active {
+        token: u64,
+        recording: Arc<Mutex<Option<R>>>,
+    },
 }
 
 struct Registry<R> {
     slots: BTreeMap<DisplayId, Slot<R>>,
     shutting_down: bool,
+    /// Single shared deadline initialized on the first `stop_all()` call so
+    /// repeat shutdown calls (e.g. `on_app_quit` after `applicationShouldTerminate`)
+    /// never wait a second full 180 s budget when a finalizer is stalled.
+    shutdown_deadline: Option<Instant>,
     next_token: u64,
-    /// Starts holding a `Ticket` plus active recordings currently in `finish()`.
-    /// `any_active()` stays true and `stop_all()` waits until this reaches 0.
+    /// Starts holding a `Ticket`, active recordings in `finish()`, plus any
+    /// deferred partial-file cleanup watchers. `any_active()` stays true and
+    /// `stop_all()` waits (up to `shutdown_deadline`) until this reaches 0.
     in_flight: usize,
 }
 
@@ -101,7 +113,21 @@ struct Ticket<'a, R> {
 struct Finishing<'a, R> {
     shared: &'a Shared<R>,
     id: DisplayId,
-    recording: Option<R>,
+    recording: Option<Arc<Mutex<Option<R>>>>,
+}
+
+/// Tracks a detached background cleanup task (such as a deferred partial-file
+/// watcher waiting on a late ScreenCaptureKit delegate callback) in
+/// `in_flight` so `stop_all()` waits for it within the shared shutdown budget.
+struct InFlightGuard<'a, R>(&'a Shared<R>);
+
+impl<R> Drop for InFlightGuard<'_, R> {
+    fn drop(&mut self) {
+        let mut all = self.0.lock();
+        all.in_flight -= 1;
+        drop(all);
+        self.0.idle.notify_all();
+    }
 }
 
 /// Main-thread reservation for `start_reserved`, ensuring `end_display`
@@ -126,11 +152,18 @@ impl<R> Shared<R> {
             state: Mutex::new(Registry {
                 slots: BTreeMap::new(),
                 shutting_down: false,
+                shutdown_deadline: None,
                 next_token: 1,
                 in_flight: 0,
             }),
             idle: Condvar::new(),
         }
+    }
+
+    fn track_in_flight(&self) -> InFlightGuard<'_, R> {
+        let mut all = self.lock();
+        all.in_flight += 1;
+        InFlightGuard(self)
     }
 
     fn lock(&self) -> MutexGuard<'_, Registry<R>> {
@@ -173,10 +206,12 @@ impl<R> Shared<R> {
     }
 
     fn with_active<T>(&self, id: DisplayId, f: impl FnOnce(&mut R) -> T) -> Option<T> {
-        match self.lock().slots.get_mut(&id) {
-            Some(Slot::Active { recording, .. }) => Some(f(recording)),
-            _ => None,
-        }
+        let handle = match self.lock().slots.get(&id) {
+            Some(Slot::Active { recording, .. }) => recording.clone(),
+            _ => return None,
+        };
+        let mut guard = handle.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_mut().map(f)
     }
 
     /// Take the active recording of `id` out wrapped in a `Finishing` guard,
@@ -226,12 +261,17 @@ impl<R> Shared<R> {
         }
     }
 
-    /// Refuse new starts, cancel those in flight and take out every active
-    /// recording wrapped in `Finishing`. Repeating it finds nothing new while
-    /// `wait_idle` still blocks until every in-flight finish or cancel ends.
-    fn begin_shutdown(&self) -> Vec<Finishing<'_, R>> {
+    /// Refuse new starts, cancel those in flight, initialize the shared
+    /// shutdown deadline on the first call, and take out every active
+    /// recording wrapped in `Finishing`. Repeating it finds nothing new and
+    /// returns the same shared deadline so `on_app_quit` never waits a second
+    /// full budget after `applicationShouldTerminate` already timed out.
+    fn begin_shutdown_with(&self, budget: Duration) -> (Vec<Finishing<'_, R>>, Instant) {
         let mut all = self.lock();
         all.shutting_down = true;
+        let deadline = *all
+            .shutdown_deadline
+            .get_or_insert_with(|| Instant::now() + budget);
         let mut taken = Vec::new();
         let ids: Vec<DisplayId> = all.slots.keys().copied().collect();
         for id in ids {
@@ -256,17 +296,35 @@ impl<R> Shared<R> {
                 None => {}
             }
         }
-        taken
+        (taken, deadline)
+    }
+
+    #[cfg(test)]
+    fn begin_shutdown(&self) -> Vec<Finishing<'_, R>> {
+        self.begin_shutdown_with(SHUTDOWN_WAIT).0
+    }
+
+    /// Wait until no start, finalization, or deferred cleanup is in flight, at
+    /// most until `deadline`. Returns immediately if `deadline` already passed.
+    fn wait_idle_until(&self, deadline: Instant) -> bool {
+        let mut all = self.lock();
+        while all.in_flight > 0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (next, _) = self
+                .idle
+                .wait_timeout(all, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            all = next;
+        }
+        true
     }
 
     /// Wait until no start or finalization is in flight, at most `limit`.
+    #[cfg(test)]
     fn wait_idle(&self, limit: Duration) -> bool {
-        let all = self.lock();
-        let (all, _) = self
-            .idle
-            .wait_timeout_while(all, limit, |all| all.in_flight > 0)
-            .unwrap_or_else(|e| e.into_inner());
-        all.in_flight == 0
+        self.wait_idle_until(Instant::now() + limit)
     }
 }
 
@@ -296,7 +354,7 @@ impl<R> Ticket<'_, R> {
             self.id,
             Slot::Active {
                 token: self.token,
-                recording,
+                recording: Arc::new(Mutex::new(Some(recording))),
             },
         );
         Ok(())
@@ -320,7 +378,13 @@ impl<R> Drop for Ticket<'_, R> {
 
 impl<R> Finishing<'_, R> {
     fn take_recording(&mut self) -> R {
-        self.recording.take().expect("Finishing consumed once")
+        self.recording
+            .take()
+            .expect("Finishing consumed once")
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .expect("Active recording consumed once")
     }
 }
 
@@ -454,9 +518,11 @@ fn cleanup_partial_output(
         "recording teardown did not confirm detach or delegate completion for {}; deferring partial cleanup",
         file.display()
     );
+    let in_flight = RECORDINGS.track_in_flight();
     let _ = std::thread::Builder::new()
         .name("recording-deferred-cleanup".into())
         .spawn(move || {
+            let _guard = in_flight;
             let _ = finished.recv();
             let _ = stream.stop_capture();
             let _ = stream.remove_recording_output(&output);
@@ -771,7 +837,6 @@ pub fn start_reserved(
     );
     let recording = Recording {
         sound,
-        sound_file,
         stream,
         output,
         video: video.clone(),
@@ -814,7 +879,6 @@ pub fn start_reserved(
 fn discard(recording: Recording) {
     let Recording {
         sound,
-        sound_file: _,
         stream,
         output,
         video,
@@ -926,13 +990,13 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(180);
 /// and wait up to `SHUTDOWN_WAIT` for all in-flight starts and finalizers to
 /// settle. Blocking, and safe to call again.
 pub fn stop_all() {
-    let active = RECORDINGS.begin_shutdown();
+    let (active, deadline) = RECORDINGS.begin_shutdown_with(SHUTDOWN_WAIT);
     for rec in active {
         std::thread::spawn(move || {
             finish(rec);
         });
     }
-    if !RECORDINGS.wait_idle(SHUTDOWN_WAIT) {
+    if !RECORDINGS.wait_idle_until(deadline) {
         log::warn!(
             "recording shutdown reached {} s with finalizers still in flight; quitting anyway",
             SHUTDOWN_WAIT.as_secs()
@@ -968,16 +1032,11 @@ fn finish(mut active: Finishing<'_, Recording>) -> Done {
     let video_began = *recording.began.lock().unwrap_or_else(|e| e.into_inner());
     let (heard, left_out, sound_problem) = match recording.sound {
         Some(sound) => finish_sound(sound, &recording.video, video_began, problem.is_none()),
-        None => {
-            // Remove any late `.sound.mov` a timed-out sound start may have
-            // recreated after `start_sound` returned an error.
-            let _ = std::fs::remove_file(&recording.sound_file);
-            (
-                Vec::new(),
-                Vec::new(),
-                Some("the sound stream didn't start".into()),
-            )
-        }
+        None => (
+            Vec::new(),
+            Vec::new(),
+            Some("the sound stream didn't start".into()),
+        ),
     };
     log::info!(
         "recorded display {id}: {:.1} s, {} actions, sound of {heard:?}, {}",
@@ -1279,5 +1338,54 @@ mod tests {
         assert_eq!(taken_new.take_recording(), "new");
         drop(taken_new);
         assert!(!all.is_recording(1));
+    }
+
+    #[test]
+    fn shutdown_deadline_is_shared_and_never_blocked_by_active_io_or_deferred_cleanup() {
+        let all: Shared<&str> = Shared::new();
+        let t = all.reserve(1).unwrap();
+        t.promote("one").unwrap();
+        drop(t);
+
+        // 1. A stalled `with_active` callback (e.g. native duration read or
+        // buffered timeline write) must NOT hold the registry lock or block
+        // `begin_shutdown_with` / `wait_idle_until`.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let all_ref = &all;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                all_ref.with_active(1, |_| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                });
+            });
+            entered_rx.recv().unwrap();
+            let (taken, deadline) = all.begin_shutdown_with(Duration::from_millis(40));
+            assert_eq!(taken.len(), 1);
+            // First shutdown wait times out cleanly while the recording is held.
+            assert!(!all.wait_idle_until(deadline));
+            // Second shutdown call (e.g. `on_app_quit` after terminate timed out)
+            // shares the exact same expired deadline and returns immediately.
+            let second_start = Instant::now();
+            let (taken2, deadline2) = all.begin_shutdown_with(Duration::from_secs(180));
+            assert!(taken2.is_empty());
+            assert_eq!(deadline2, deadline);
+            assert!(!all.wait_idle_until(deadline2));
+            assert!(second_start.elapsed() < Duration::from_millis(50));
+
+            let _ = release_tx.send(());
+            drop(taken);
+        });
+        assert!(all.wait_idle(Duration::from_millis(50)));
+
+        // 2. A deferred cleanup watcher's `InFlightGuard` keeps `any_active()`
+        // true and holds `wait_idle` until it finishes.
+        let guard = all.track_in_flight();
+        assert!(all.any_active());
+        assert!(!all.wait_idle(Duration::from_millis(15)));
+        drop(guard);
+        assert!(!all.any_active());
+        assert!(all.wait_idle(Duration::from_millis(15)));
     }
 }
