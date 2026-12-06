@@ -441,7 +441,7 @@ impl FocusGuard {
         let read_live = || {
             let read_started = Instant::now();
             let focused =
-                ax::focused_window_or_sheet_id(b.target.pid).filter(|&w| is_user_window(w));
+                ax::strict_focused_window_or_sheet_id(b.target.pid).filter(|&w| is_user_window(w));
             let acted = user_key_or_click_since(read_started);
             (focused, acted, read_started)
         };
@@ -517,7 +517,7 @@ impl FocusGuard {
                 let prev = *last_read_started.lock().unwrap_or_else(|e| e.into_inner());
                 let acted_before = user_key_or_click_since(activity_since);
                 let acted_since_prev = user_key_or_click_since(prev);
-                let window = ax::focused_window_or_sheet_id(pid);
+                let window = ax::strict_focused_window_or_sheet_id(pid);
                 let acted_during_read = user_key_or_click_since(read_started);
                 {
                     let mut slot = last_read_started.lock().unwrap_or_else(|e| e.into_inner());
@@ -567,7 +567,7 @@ impl FocusGuard {
                     if stopped() {
                         return false;
                     }
-                    if ax::focused_window_or_sheet_id(pid) == Some(target_user) {
+                    if ax::strict_focused_window_or_sheet_id(pid) == Some(target_user) {
                         return true;
                     }
                     if start.elapsed() >= Duration::from_millis(100) {

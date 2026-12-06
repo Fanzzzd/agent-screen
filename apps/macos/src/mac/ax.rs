@@ -727,10 +727,11 @@ fn focused_element_owner(app: &AXUIElement) -> FocusedElementOwner {
     }
 }
 
-/// The ID of `pid`'s focused window or modal sheet. Inspects
-/// `AXFocusedUIElement` BEFORE `AXFocusedWindow` so a sheet taking keyboard
-/// input over a host window is never hidden behind the host's window ID.
-pub(crate) fn focused_window_or_sheet_id(pid: i32) -> Option<u32> {
+/// The ID of `pid`'s focused window or modal sheet for `FocusGuard`. Inspects
+/// `AXFocusedUIElement` BEFORE `AXFocusedWindow` (strict owner lookup) so a
+/// sheet taking keyboard input over a host window is never hidden behind the
+/// host's window ID.
+pub(crate) fn strict_focused_window_or_sheet_id(pid: i32) -> Option<u32> {
     let app = application(pid);
     unsafe { app.set_messaging_timeout(0.1) };
     let element_owner = focused_element_owner(&app);
@@ -752,6 +753,18 @@ pub(crate) fn focused_window_or_sheet_id(pid: i32) -> Option<u32> {
     };
     let focused_id = enclosing_window_id_with_timeout(&window, 0.1);
     resolve_focused_window_or_sheet(FocusedElementOwner::Absent, focused_id, sheet)
+}
+
+fn focused_window_or_sheet_id(pid: i32) -> Option<u32> {
+    let app = application(pid);
+    unsafe { app.set_messaging_timeout(0.1) };
+    if let Some(window) = element_attribute(&app, "AXFocusedWindow")
+        .and_then(|w| enclosing_window_id_with_timeout(&w, 0.1))
+    {
+        return Some(window);
+    }
+    element_attribute(&app, "AXFocusedUIElement")
+        .and_then(|el| enclosing_window_id_with_timeout(&el, 0.1))
 }
 
 /// The enclosing host `AXWindow` ID when `target` is a modal sheet, or
