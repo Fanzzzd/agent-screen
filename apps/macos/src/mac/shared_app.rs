@@ -462,14 +462,18 @@ fn set_value<E>(
 }
 
 /// Insert `text` at the agent's selection in `field`, without key events.
+/// Calls `before_write` right before writing `AXValue` (after reading the
+/// current value) so live focus is captured immediately before mutating.
 pub fn insert<E>(
     field: &ax::Element,
     text: &str,
     last: Option<&Selection>,
+    before_write: impl FnOnce(),
     mut check_focus: impl FnMut() -> Result<(), E>,
 ) -> Result<Result<Selection, WriteError>, E> {
     let now = current(field, last);
     let (wanted, caret) = rules::insert(&now.value, Some(now.range), text);
+    before_write();
     if let Err(err) = set_value(field, &now.value, &wanted, text, &mut check_focus)? {
         return Ok(Err(err));
     }
@@ -482,15 +486,18 @@ pub fn insert<E>(
     }))
 }
 
-/// Backspace at the agent's selection in `field`.
+/// Backspace at the agent's selection in `field`. Calls `before_write` right
+/// before writing `AXValue` (after reading the current value).
 pub fn delete_backward<E>(
     field: &ax::Element,
     last: Option<&Selection>,
+    before_write: impl FnOnce(),
     mut check_focus: impl FnMut() -> Result<(), E>,
 ) -> Result<Result<Selection, WriteError>, E> {
     let now = current(field, last);
     let (wanted, caret) = rules::delete_backward(&now.value, Some(now.range));
     if wanted != now.value {
+        before_write();
         if let Err(err) = set_value(field, &now.value, &wanted, "", &mut check_focus)? {
             return Ok(Err(err));
         }
@@ -504,10 +511,11 @@ pub fn delete_backward<E>(
 }
 
 /// Select all of `field`'s text, for the next text or Backspace to
-/// replace.
-pub fn select_all(field: &ax::Element) -> Selection {
+/// replace. Calls `before_write` right before writing `AXSelectedTextRange`.
+pub fn select_all(field: &ax::Element, before_write: impl FnOnce()) -> Selection {
     let value = ax::string_attribute(field, "AXValue").unwrap_or_default();
     let length = value.encode_utf16().count();
+    before_write();
     ax::set_selected_range(field, (0, length));
     Selection {
         value,
@@ -517,8 +525,12 @@ pub fn select_all(field: &ax::Element) -> Selection {
 
 /// Return: the element's confirm action, or its press. The action taken,
 /// and what the app answered: an error may come back from an action that
-/// ran. A control that opens a menu gets neither.
-pub fn confirm(element: &ax::Element) -> Result<(&'static str, ax::Action), String> {
+/// ran. A control that opens a menu gets neither. Calls `before_write` right
+/// before each mutating AX action (after menu/actions/role reads).
+pub fn confirm(
+    element: &ax::Element,
+    mut before_write: impl FnMut(),
+) -> Result<(&'static str, ax::Action), String> {
     let menu = opens_menu(element);
     if menu {
         return Err(menu_refusal(element));
@@ -529,6 +541,7 @@ pub fn confirm(element: &ax::Element) -> Result<(&'static str, ax::Action), Stri
         if !allowed || !actions.iter().any(|a| a == name) {
             continue;
         }
+        before_write();
         match ax::action_result(element, name) {
             ax::Action::NotTaken => {}
             answer => return Ok((name, answer)),
@@ -673,15 +686,17 @@ fn in_menu_control(item: &ax::Element) -> bool {
         .any(|e| rules::may_open_menu(&role(e)))
 }
 
-/// Escape: the element's cancel action. Uses the caller's pre-read `name` so
-/// no AX reads run between `AXCancel` and `check_focus`, even when `AXCancel`
-/// returns an uncertain error.
+/// Escape: the element's cancel action. Calls `before_write` right before
+/// `AXCancel` (after reading `AXActions`), and uses the caller's pre-read
+/// `name` so no AX reads run between `AXCancel` and `check_focus`.
 pub fn cancel<E>(
     element: &ax::Element,
     name: &str,
+    before_write: impl FnOnce(),
     check_focus: impl FnMut() -> Result<(), E>,
 ) -> Result<Result<(), WriteError>, E> {
     let result = if ax::actions(element).iter().any(|a| a == "AXCancel") {
+        before_write();
         ax::action_result(element, "AXCancel")
     } else {
         ax::Action::NotTaken

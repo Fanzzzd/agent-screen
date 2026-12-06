@@ -684,15 +684,26 @@ pub fn show_app(pid: i32) {
 /// Asked on the input thread before a click: a busy app gets 0.15 s, as in
 /// `on_title_bar`, not the usual 1 s.
 pub fn is_standard_window(target: WindowTarget) -> bool {
+    window_is_standard(target) == Some(true)
+}
+
+/// Like [`is_standard_window`], but distinguishes an AX query timeout/failure
+/// or missing window (`None`) from a confirmed non-standard subrole
+/// (`Some(false)`) so focus checks never treat an AX timeout on a user-opened
+/// Cmd+N window as a confirmed modal dialog.
+pub fn window_is_standard(target: WindowTarget) -> Option<bool> {
     let app = application(target.pid);
     unsafe { app.set_messaging_timeout(0.15) };
-    elements_attribute(&app, "AXWindows")
+    let windows = try_elements_attribute(&app, "AXWindows").ok()?;
+    let w = windows
         .into_iter()
-        .find(|w| window_id(w) == Some(target.window_id))
-        .is_some_and(|w| {
-            unsafe { w.set_messaging_timeout(0.15) };
-            string_attribute(&w, "AXSubrole").as_deref() == Some("AXStandardWindow")
-        })
+        .find(|w| window_id(w) == Some(target.window_id))?;
+    unsafe { w.set_messaging_timeout(0.15) };
+    match try_string_attribute(&w, "AXSubrole") {
+        Ok(Some(subrole)) => Some(subrole == "AXStandardWindow"),
+        Ok(None) => Some(false),
+        Err(_) => None,
+    }
 }
 
 /// A window as [`windows_quick`] lists it.

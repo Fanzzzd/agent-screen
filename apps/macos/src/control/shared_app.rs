@@ -261,11 +261,22 @@ enum FocusStatus {
 enum WindowPlacement {
     /// Bounds intersect an Agent Display.
     AgentDisplay,
-    /// Confirmed on a User Display (not an Agent Display), and whether it is a
-    /// standard user document window (not a modal dialog/sheet/alert).
-    UserDisplay { standard: bool },
+    /// Confirmed on a User Display (not an Agent Display), and whether AX
+    /// confirmed it is a standard user document window (`Some(true)`),
+    /// confirmed non-standard (`Some(false)`, e.g. dialog/sheet), or failed
+    /// to read AX metadata (`None`).
+    UserDisplay { standard: Option<bool> },
     /// Unlisted or bounds unavailable (e.g. sheet/modal/remote panel).
     Unlisted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FocusedSample {
+    window: Option<u32>,
+    /// User pressed a key or clicked between capture and the start of this read.
+    acted_before: bool,
+    /// User pressed a key or clicked WHILE this focus read was running.
+    acted_during_read: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,11 +326,15 @@ struct FocusGuard {
 impl FocusGuard {
     fn capture(b: Beside) -> Self {
         let agent_host = ax::host_window_id(b.target);
+        // Record `captured_at` BEFORE reading `windows_of` and live focus so
+        // any Cmd+N opened during capture is either adopted as `live_user` or
+        // falls after `captured_at` (never misclassified as an idle theft).
+        let captured_at = Instant::now();
         // Snapshot ALL existing windows of `pid` (including Dock-minimized,
         // other-Space, small, and non-layer-0 utility windows via
         // `cg::windows_of`), excluding only the agent's window, its host, and
         // windows currently on an Agent Display.
-        let user_windows_before: Vec<u32> = crate::mac::cg::windows_of(b.target.pid)
+        let mut user_windows_before: Vec<u32> = crate::mac::cg::windows_of(b.target.pid)
             .into_iter()
             .filter(|w| {
                 w.target.window_id != b.target.window_id
@@ -329,11 +344,26 @@ impl FocusGuard {
             .map(|w| w.target.window_id)
             .collect();
         // Refresh the user's live focused window right before the AX action
-        // (after any pre-action Watcher setup/read) so a user switch A -> B
-        // during watch setup is adopted before mutating, never raising stale A.
+        // (after any pre-action Watcher/tree/value reads) so a user switch
+        // A -> B or Cmd+N during setup is adopted before mutating, never
+        // raising stale A.
         let live_user = ax::focused_window_or_sheet_id(b.target.pid)
-            .filter(|&w| user_windows_before.contains(&w))
+            .filter(|&w| {
+                w != b.target.window_id
+                    && agent_host != Some(w)
+                    && (user_windows_before.contains(&w)
+                        || (!crate::mac::input::on_agent_display(w)
+                            && crate::mac::cg::window_bounds(w).is_some_and(|bounds| {
+                                !crate::mac::input::on_agent_display_at(bounds)
+                            })))
+            })
             .unwrap_or(b.focused);
+        if live_user != b.target.window_id
+            && agent_host != Some(live_user)
+            && !user_windows_before.contains(&live_user)
+        {
+            user_windows_before.push(live_user);
+        }
         Self {
             beside: Beside {
                 focused: live_user,
@@ -342,7 +372,7 @@ impl FocusGuard {
             current_user_window: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(live_user)),
             agent_host,
             user_windows_before,
-            captured_at: Instant::now(),
+            captured_at,
         }
     }
 
@@ -360,7 +390,17 @@ impl FocusGuard {
             self.beside.target.window_id,
             self.agent_host,
             &self.user_windows_before,
-            || ax::focused_window_or_sheet_id(pid),
+            || {
+                let acted_before = user_key_or_click_since(captured_at);
+                let read_started = Instant::now();
+                let window = ax::focused_window_or_sheet_id(pid);
+                let acted_during_read = user_key_or_click_since(read_started);
+                FocusedSample {
+                    window,
+                    acted_before,
+                    acted_during_read,
+                }
+            },
             |w| {
                 if crate::mac::input::on_agent_display(w) {
                     return WindowPlacement::AgentDisplay;
@@ -370,12 +410,11 @@ impl FocusGuard {
                         WindowPlacement::AgentDisplay
                     }
                     Some(_) => WindowPlacement::UserDisplay {
-                        standard: ax::is_standard_window(WindowTarget { pid, window_id: w }),
+                        standard: ax::window_is_standard(WindowTarget { pid, window_id: w }),
                     },
                     None => WindowPlacement::Unlisted,
                 }
             },
-            || user_key_or_click_since(captured_at),
             |target_user, allowed| {
                 let _ = ax::make_main_if(
                     WindowTarget {
@@ -489,14 +528,17 @@ fn classify_focus(
         WindowPlacement::UserDisplay { standard } => {
             if now_in_user_windows_before {
                 FocusStatus::UserSwitched(now)
-            } else if standard {
-                match user_activity {
-                    UserActivity::ActedBefore => FocusStatus::UserSwitched(now),
-                    UserActivity::IdleThroughout => FocusStatus::Stolen(now),
-                    UserActivity::ActedDuringRead => FocusStatus::Unknown,
-                }
             } else {
-                FocusStatus::Stolen(now)
+                match (standard, user_activity) {
+                    (Some(true), UserActivity::ActedBefore) => FocusStatus::UserSwitched(now),
+                    (Some(true), UserActivity::IdleThroughout) => FocusStatus::Stolen(now),
+                    (Some(true), UserActivity::ActedDuringRead) => FocusStatus::Unknown,
+                    (Some(false), _) => FocusStatus::Stolen(now),
+                    (None, UserActivity::IdleThroughout) => FocusStatus::Stolen(now),
+                    (None, UserActivity::ActedBefore | UserActivity::ActedDuringRead) => {
+                        FocusStatus::Unknown
+                    }
+                }
             }
         }
         WindowPlacement::Unlisted => {
@@ -518,13 +560,12 @@ struct ResolvedFocus {
 }
 
 /// Inspect focus, re-check inside `make_main_if` (AFTER host window resolution
-/// and App Turn wait), re-read focus after EVERY slow placement lookup in both
-/// the initial check and the pre-write check, bracket every `read_focused()`
-/// with user-input samples (before and after) so input during the read is
-/// neither misclassified as a user switch nor raises over a user-opened Cmd+N
-/// window, persist all discovered thefts across passes, and retarget
-/// restoration if the user switched windows before a second theft so an
-/// abandoned window is never raised.
+/// and App Turn wait), re-read focus after EVERY slow placement lookup or
+/// read-time user input (including on the known-agent branch so a user switch
+/// during the AX parent walk never raises a stale window), persist all
+/// discovered thefts across passes, and retarget restoration if the user
+/// switched windows before a second theft so an abandoned window is never
+/// raised.
 ///
 /// Returns `Ok(Some(new_user_window))` when the user switched to another of
 /// their own windows so the caller updates its restoration target for any
@@ -535,37 +576,21 @@ fn check_and_restore_with(
     agent_target: u32,
     agent_host: Option<u32>,
     user_windows_before: &[u32],
-    mut read_focused: impl FnMut() -> Option<u32>,
+    mut sample_focus: impl FnMut() -> FocusedSample,
     mut window_placement: impl FnMut(u32) -> WindowPlacement,
-    mut user_acted: impl FnMut() -> bool,
     mut make_main_if: impl FnMut(u32, &mut dyn FnMut() -> bool),
     mut confirm_restored: impl FnMut(u32) -> bool,
 ) -> Result<Option<u32>, FocusOutcome> {
     let resolve_focus = |active_user_init: u32,
                          known_stolen: &mut Vec<u32>,
-                         read_focused: &mut dyn FnMut() -> Option<u32>,
-                         placement_fn: &mut dyn FnMut(u32) -> WindowPlacement,
-                         acted_fn: &mut dyn FnMut() -> bool|
+                         sample_focus: &mut dyn FnMut() -> FocusedSample,
+                         placement_fn: &mut dyn FnMut(u32) -> WindowPlacement|
      -> ResolvedFocus {
         let mut active_user = active_user_init;
         let mut switched: Option<u32> = None;
-        let sample_focus = |read_focused: &mut dyn FnMut() -> Option<u32>,
-                            acted_fn: &mut dyn FnMut() -> bool|
-         -> (Option<u32>, UserActivity) {
-            let before = acted_fn();
-            let focused = read_focused();
-            let activity = if before {
-                UserActivity::ActedBefore
-            } else if acted_fn() {
-                UserActivity::ActedDuringRead
-            } else {
-                UserActivity::IdleThroughout
-            };
-            (focused, activity)
-        };
-        let (mut candidate, mut activity) = sample_focus(read_focused, acted_fn);
+        let mut sample = sample_focus();
         for _ in 0..2 {
-            match candidate {
+            match sample.window {
                 None => {
                     return ResolvedFocus {
                         status: FocusStatus::Unknown,
@@ -581,6 +606,14 @@ fn check_and_restore_with(
                 Some(w)
                     if w == agent_target || agent_host == Some(w) || known_stolen.contains(&w) =>
                 {
+                    if sample.acted_during_read {
+                        // A user key/click landed while `read_focused()` was
+                        // walking AX parents: focus may have switched to a user
+                        // window before the read returned, so re-sample before
+                        // authorizing a restoration write.
+                        sample = sample_focus();
+                        continue;
+                    }
                     return ResolvedFocus {
                         status: FocusStatus::Stolen(w),
                         switched_user_window: switched,
@@ -589,6 +622,13 @@ fn check_and_restore_with(
                 Some(w) => {
                     let in_before = user_windows_before.contains(&w);
                     let placement = placement_fn(w);
+                    let activity = if sample.acted_before {
+                        UserActivity::ActedBefore
+                    } else if sample.acted_during_read {
+                        UserActivity::ActedDuringRead
+                    } else {
+                        UserActivity::IdleThroughout
+                    };
                     let looked_up = classify_focus(
                         active_user,
                         agent_target,
@@ -606,8 +646,10 @@ fn check_and_restore_with(
                         // a second theft or bounce (X -> Y -> X) cannot erase X.
                         known_stolen.push(w);
                     }
-                    let (after, next_activity) = sample_focus(read_focused, acted_fn);
-                    if after == Some(w) {
+                    let after = sample_focus();
+                    if after.window == Some(w)
+                        && !(matches!(looked_up, FocusStatus::Stolen(_)) && after.acted_during_read)
+                    {
                         return ResolvedFocus {
                             status: looked_up,
                             switched_user_window: switched,
@@ -619,15 +661,17 @@ fn check_and_restore_with(
                         active_user = new_user;
                         switched = Some(new_user);
                     }
-                    candidate = after;
-                    activity = next_activity;
+                    sample = after;
                 }
             }
         }
-        let final_status = match candidate {
+        let final_status = match sample.window {
             None => FocusStatus::Unknown,
             Some(w) if w == active_user => FocusStatus::Kept,
-            Some(w) if w == agent_target || agent_host == Some(w) || known_stolen.contains(&w) => {
+            Some(w)
+                if (w == agent_target || agent_host == Some(w) || known_stolen.contains(&w))
+                    && !sample.acted_during_read =>
+            {
                 FocusStatus::Stolen(w)
             }
             Some(_) => FocusStatus::Unknown,
@@ -643,9 +687,8 @@ fn check_and_restore_with(
     let initial = resolve_focus(
         restore_target,
         &mut known_stolen_new,
-        &mut read_focused,
+        &mut sample_focus,
         &mut window_placement,
-        &mut user_acted,
     );
     if let Some(new_user) = initial.switched_user_window {
         restore_target = new_user;
@@ -676,9 +719,8 @@ fn check_and_restore_with(
             let res = resolve_focus(
                 restore_target,
                 &mut known_stolen_new,
-                &mut read_focused,
+                &mut sample_focus,
                 &mut window_placement,
-                &mut user_acted,
             );
             resolved = Some(res);
             if let Some(new_user) = res.switched_user_window
@@ -1432,10 +1474,22 @@ pub async fn type_text(
             );
         }
         let label = beside::label(field.get());
-        let guard = FocusGuard::capture(b);
-        let outcome = beside::insert(field.get(), &typed, last.as_ref(), || {
-            guard.check_sync("The text")
-        });
+        let guard = std::cell::RefCell::new(None::<FocusGuard>);
+        let outcome = beside::insert(
+            field.get(),
+            &typed,
+            last.as_ref(),
+            || {
+                *guard.borrow_mut() = Some(FocusGuard::capture(b));
+            },
+            || {
+                guard
+                    .borrow()
+                    .as_ref()
+                    .expect("before_write captures FocusGuard before check_focus")
+                    .check_sync("The text")
+            },
+        );
         (outcome, field, label)
     })
     .await;
@@ -1512,18 +1566,26 @@ pub async fn key(
     let what_for_worker = what_key.clone();
     let (done, element, guard, already_checked) = off(cx, move || {
         let e = element.get();
-        // Read label and capture pre-action windows BEFORE mutating so no AX
-        // reads sit between the action and the first focus check.
         let label = beside::label(e);
-        let guard = FocusGuard::capture(b);
+        let guard = std::cell::RefCell::new(None::<FocusGuard>);
+        let capture = || {
+            *guard.borrow_mut() = Some(FocusGuard::capture(b));
+        };
+        let check_now = || {
+            guard
+                .borrow()
+                .as_ref()
+                .expect("before_write captures FocusGuard before check_focus")
+                .check_sync(&what_for_worker)
+        };
         let mut already_checked = false;
         let done = match route {
-            KeyRoute::Confirm => Ok(beside::confirm(e)
+            KeyRoute::Confirm => Ok(beside::confirm(e, capture)
                 .map(|(action, answer)| (format!("its {action} action"), None, Some(answer)))
                 .map_err(WriteError::Refused)),
             KeyRoute::Cancel => {
                 already_checked = true;
-                beside::cancel(e, &label, || guard.check_sync(&what_for_worker))
+                beside::cancel(e, &label, capture, check_now)
                     .map(|res| res.map(|()| ("its AXCancel action".to_string(), None, None)))
             }
             KeyRoute::SelectAll | KeyRoute::DeleteBackward if !beside::takes_text(e, target) => Ok(
@@ -1531,12 +1593,12 @@ pub async fn key(
             ),
             KeyRoute::SelectAll => Ok(Ok((
                 "selecting its text".into(),
-                Some(beside::select_all(e)),
+                Some(beside::select_all(e, capture)),
                 None,
             ))),
             KeyRoute::DeleteBackward => {
                 already_checked = true;
-                beside::delete_backward(e, last.as_ref(), || guard.check_sync(&what_for_worker))
+                beside::delete_backward(e, last.as_ref(), capture, check_now)
                     .map(|res| res.map(|s| ("deleting through its value".into(), Some(s), None)))
             }
             KeyRoute::Post | KeyRoute::Refuse | KeyRoute::FocusNext | KeyRoute::FocusPrevious => {
@@ -1546,7 +1608,7 @@ pub async fn key(
         (
             done.map(|res| res.map(|d| (d, label))),
             element,
-            guard,
+            guard.into_inner(),
             already_checked,
         )
     })
@@ -1572,7 +1634,16 @@ pub async fn key(
     let seen = if already_checked && watch.is_none() {
         None
     } else {
-        check_around(|| check_focus(&guard, &what_key, cx), watch).await?
+        check_around(
+            || async {
+                match &guard {
+                    Some(g) => check_focus(g, &what_key, cx).await,
+                    None => Ok(()),
+                }
+            },
+            watch,
+        )
+        .await?
     };
     let what = format!(
         "{app} is the user's front app with their window {user} focused, so {name} was not posted: it went to \"{label}\" in your window through accessibility, by {how}",
@@ -1664,8 +1735,9 @@ async fn tab(
 #[cfg(test)]
 mod tests {
     use super::{
-        FocusOutcome, FocusStatus, UserActivity, WindowPlacement, check_and_restore_with,
-        check_around, classify_focus, focus_stolen_message, focus_unknown_message,
+        FocusOutcome, FocusStatus, FocusedSample, UserActivity, WindowPlacement,
+        check_and_restore_with, check_around, classify_focus, focus_stolen_message,
+        focus_unknown_message,
     };
     use std::cell::{Cell, RefCell};
     use std::future::Future;
@@ -1690,10 +1762,23 @@ mod tests {
     const NEW_DIALOG: u32 = 30;
     const NEW_DIALOG_2: u32 = 31;
 
+    fn sample(window: Option<u32>, acted_before: bool, acted_during_read: bool) -> FocusedSample {
+        FocusedSample {
+            window,
+            acted_before,
+            acted_during_read,
+        }
+    }
+
     #[test]
     fn classify_focus_distinguishes_kept_user_switch_stolen_and_unknown() {
-        let user_std = WindowPlacement::UserDisplay { standard: true };
-        let user_dialog = WindowPlacement::UserDisplay { standard: false };
+        let user_std = WindowPlacement::UserDisplay {
+            standard: Some(true),
+        };
+        let user_dialog = WindowPlacement::UserDisplay {
+            standard: Some(false),
+        };
+        let user_unknown_subrole = WindowPlacement::UserDisplay { standard: None };
         assert_eq!(
             classify_focus(
                 USER,
@@ -1757,6 +1842,32 @@ mod tests {
                 UserActivity::ActedDuringRead
             ),
             FocusStatus::Unknown
+        );
+        // AX metadata timeout (`standard: None`) on a brand-new window when user acted -> Unknown (never raises stale focus).
+        assert_eq!(
+            classify_focus(
+                USER,
+                AGENT,
+                None,
+                Some(NEW_DIALOG),
+                false,
+                user_unknown_subrole,
+                UserActivity::ActedBefore
+            ),
+            FocusStatus::Unknown
+        );
+        // AX metadata timeout (`standard: None`) while user was completely idle -> Stolen.
+        assert_eq!(
+            classify_focus(
+                USER,
+                AGENT,
+                None,
+                Some(NEW_DIALOG),
+                false,
+                user_unknown_subrole,
+                UserActivity::IdleThroughout
+            ),
+            FocusStatus::Stolen(NEW_DIALOG)
         );
         // Brand-new standard window on User Display while user did NOT act -> Stolen.
         assert_eq!(
@@ -1840,7 +1951,10 @@ mod tests {
 
     #[test]
     fn restoration_verifies_keyboard_focus_by_readback_and_rechecks_inside_make_main_if() {
-        let user_std = WindowPlacement::UserDisplay { standard: true };
+        let user_std = WindowPlacement::UserDisplay {
+            standard: Some(true),
+        };
+        let user_unknown_subrole = WindowPlacement::UserDisplay { standard: None };
         // Case 1: `make_main_if` runs `allowed()` right before write, sees AGENT,
         // writes AXMain to USER, and readback confirms USER -> restored = true.
         let wrote = RefCell::new(Vec::new());
@@ -1849,9 +1963,8 @@ mod tests {
             AGENT,
             None,
             &[USER, USER_OTHER],
-            || Some(AGENT),
+            || sample(Some(AGENT), false, false),
             |_| WindowPlacement::AgentDisplay,
-            || false,
             |target, allowed| {
                 if allowed() {
                     wrote.borrow_mut().push(target);
@@ -1877,9 +1990,8 @@ mod tests {
             AGENT,
             None,
             &[USER, USER_OTHER],
-            || Some(NEW_DIALOG),
+            || sample(Some(NEW_DIALOG), false, false),
             |_| WindowPlacement::Unlisted,
-            || false,
             |target, allowed| {
                 if allowed() {
                     wrote.borrow_mut().push(target);
@@ -1911,9 +2023,9 @@ mod tests {
                 let n = reads.get();
                 reads.set(n + 1);
                 if n == 0 {
-                    Some(AGENT)
+                    sample(Some(AGENT), false, false)
                 } else {
-                    Some(USER_OTHER)
+                    sample(Some(USER_OTHER), true, false)
                 }
             },
             |w| {
@@ -1923,7 +2035,6 @@ mod tests {
                     user_std
                 }
             },
-            || true,
             |target, allowed| {
                 if allowed() {
                     wrote.borrow_mut().push(target);
@@ -1932,6 +2043,66 @@ mod tests {
             |_| true,
         );
         assert_eq!(out, Ok(Some(USER_OTHER)));
+        assert!(wrote.borrow().is_empty());
+
+        // Case 3b: Inside `allowed()`, `read_focused()` returns stale AGENT
+        // while the user clicks/Cmd+` switches to USER_OTHER during the AX
+        // parent walk (`acted_during_read == true`) -> MUST re-sample instead
+        // of authorizing raising USER!
+        let reads = Cell::new(0);
+        let wrote = RefCell::new(Vec::new());
+        let out = check_and_restore_with(
+            USER,
+            AGENT,
+            None,
+            &[USER, USER_OTHER],
+            || {
+                let n = reads.get();
+                reads.set(n + 1);
+                match n {
+                    0 => sample(Some(AGENT), false, false),     // initial check
+                    1 => sample(Some(AGENT), true, true),       // user switched during AX walk
+                    _ => sample(Some(USER_OTHER), true, false), // re-sample sees USER_OTHER
+                }
+            },
+            |_| user_std,
+            |target, allowed| {
+                if allowed() {
+                    wrote.borrow_mut().push(target);
+                }
+            },
+            |_| true,
+        );
+        assert_eq!(out, Ok(Some(USER_OTHER)));
+        assert!(wrote.borrow().is_empty());
+
+        // Case 3c: Persistent `acted_during_read == true` on known-agent reads
+        // -> refuses restoration (`Unknown`) rather than risking a stale write.
+        let reads = Cell::new(0);
+        let wrote = RefCell::new(Vec::new());
+        let out = check_and_restore_with(
+            USER,
+            AGENT,
+            None,
+            &[USER, USER_OTHER],
+            || {
+                let n = reads.get();
+                reads.set(n + 1);
+                if n == 0 {
+                    sample(Some(AGENT), false, false)
+                } else {
+                    sample(Some(AGENT), true, true)
+                }
+            },
+            |_| WindowPlacement::AgentDisplay,
+            |target, allowed| {
+                if allowed() {
+                    wrote.borrow_mut().push(target);
+                }
+            },
+            |_| true,
+        );
+        assert_eq!(out, Err(FocusOutcome::Unknown { user_window: USER }));
         assert!(wrote.borrow().is_empty());
 
         // Case 4: User switches away during a positive display lookup inside
@@ -1948,8 +2119,8 @@ mod tests {
                 let n = reads.get();
                 reads.set(n + 1);
                 match n {
-                    0..=2 => Some(moved_user_win),
-                    _ => Some(USER_OTHER),
+                    0..=2 => sample(Some(moved_user_win), true, false),
+                    _ => sample(Some(USER_OTHER), true, false),
                 }
             },
             |w| {
@@ -1959,7 +2130,6 @@ mod tests {
                     user_std
                 }
             },
-            || true,
             |target, allowed| {
                 if allowed() {
                     wrote.borrow_mut().push(target);
@@ -1985,9 +2155,9 @@ mod tests {
                 let n = reads.get();
                 reads.set(n + 1);
                 match n {
-                    0 => Some(AGENT),      // initial check sees theft
-                    1 => Some(USER_OTHER), // allowed() for USER sees user switched to USER_OTHER
-                    _ => Some(AGENT),      // app steals focus back during placement(USER_OTHER)
+                    0 => sample(Some(AGENT), false, false),
+                    1 => sample(Some(USER_OTHER), false, false),
+                    _ => sample(Some(AGENT), false, false),
                 }
             },
             |w| {
@@ -1997,7 +2167,6 @@ mod tests {
                     user_std
                 }
             },
-            || false,
             |target, allowed| {
                 if allowed() {
                     wrote.borrow_mut().push(target);
@@ -2036,9 +2205,9 @@ mod tests {
                 let n = reads.get();
                 reads.set(n + 1);
                 if n == 0 {
-                    Some(USER_OTHER)
+                    sample(Some(USER_OTHER), false, false)
                 } else {
-                    Some(AGENT) // stolen during initial placement(USER_OTHER) lookup
+                    sample(Some(AGENT), false, false)
                 }
             },
             |w| {
@@ -2048,7 +2217,6 @@ mod tests {
                     user_std
                 }
             },
-            || false,
             |target, allowed| {
                 if allowed() {
                     wrote.borrow_mut().push(target);
@@ -2069,19 +2237,35 @@ mod tests {
         // Case 7a: Input arriving DURING `read_focused()` of a brand-new standard
         // window is ambiguous (Cmd+N vs typing into theft) -> returns Unknown and
         // MUST NOT raise stale USER over a possibly user-opened window.
-        let user_keyed_during_read = Cell::new(false);
         let wrote = RefCell::new(Vec::new());
         let out = check_and_restore_with(
             USER,
             AGENT,
             None,
             &[USER],
-            || {
-                user_keyed_during_read.set(true);
-                Some(NEW_DIALOG)
-            },
+            || sample(Some(NEW_DIALOG), false, true),
             |_| user_std,
-            || user_keyed_during_read.get(),
+            |target, allowed| {
+                if allowed() {
+                    wrote.borrow_mut().push(target);
+                }
+            },
+            |target| target == USER,
+        );
+        assert!(wrote.borrow().is_empty());
+        assert_eq!(out, Err(FocusOutcome::Unknown { user_window: USER }));
+
+        // Case 7a-meta: Cmd+N opens a brand-new window with observed user input,
+        // and AX metadata (`AXWindows`/`AXSubrole`) times out (`standard: None`)
+        // -> returns Unknown and MUST NOT classify as stolen or raise stale USER.
+        let wrote = RefCell::new(Vec::new());
+        let out = check_and_restore_with(
+            USER,
+            AGENT,
+            None,
+            &[USER],
+            || sample(Some(NEW_DIALOG), true, false),
+            |_| user_unknown_subrole,
             |target, allowed| {
                 if allowed() {
                     wrote.borrow_mut().push(target);
@@ -2102,12 +2286,11 @@ mod tests {
             AGENT,
             None,
             &[USER],
-            || Some(NEW_DIALOG),
+            || sample(Some(NEW_DIALOG), user_keyed_during_lookup.get(), false),
             |_| {
                 user_keyed_during_lookup.set(true);
                 user_std
             },
-            || user_keyed_during_lookup.get(),
             |target, allowed| {
                 if allowed() {
                     wrote.borrow_mut().push(target);
@@ -2139,13 +2322,12 @@ mod tests {
                 let n = reads.get();
                 reads.set(n + 1);
                 match n {
-                    0 => Some(NEW_DIALOG),
-                    1 => Some(USER_OTHER),
-                    _ => Some(NEW_DIALOG),
+                    0 => sample(Some(NEW_DIALOG), false, false),
+                    1 => sample(Some(USER_OTHER), false, false),
+                    _ => sample(Some(NEW_DIALOG), false, false),
                 }
             },
             |_| user_std,
-            || false,
             |target, allowed| {
                 if allowed() {
                     wrote.borrow_mut().push(target);
@@ -2177,13 +2359,12 @@ mod tests {
                 let n = reads.get();
                 reads.set(n + 1);
                 match n {
-                    0 => Some(NEW_DIALOG),
-                    1 => Some(NEW_DIALOG_2),
-                    _ => Some(NEW_DIALOG),
+                    0 => sample(Some(NEW_DIALOG), false, false),
+                    1 => sample(Some(NEW_DIALOG_2), false, false),
+                    _ => sample(Some(NEW_DIALOG), false, false),
                 }
             },
             |_| user_std,
-            || false,
             |target, allowed| {
                 if allowed() {
                     wrote.borrow_mut().push(target);
@@ -2210,9 +2391,8 @@ mod tests {
             AGENT,
             None,
             &[USER, USER_OTHER],
-            || Some(USER_OTHER),
+            || sample(Some(USER_OTHER), true, false),
             |_| user_std,
-            || true,
             |_, _| panic!("should not restore on user switch"),
             |_| false,
         );
@@ -2227,9 +2407,8 @@ mod tests {
             AGENT,
             None,
             &[USER, USER_OTHER],
-            || Some(AGENT),
+            || sample(Some(AGENT), true, false),
             |_| WindowPlacement::AgentDisplay,
-            || true,
             |target, allowed| {
                 if allowed() {
                     restored_target.set(target);
@@ -2254,9 +2433,8 @@ mod tests {
             AGENT,
             None,
             &[USER, USER_OTHER],
-            || None,
+            || sample(None, false, false),
             |_| WindowPlacement::Unlisted,
-            || false,
             |_, _| called.set(true),
             |_| true,
         );
