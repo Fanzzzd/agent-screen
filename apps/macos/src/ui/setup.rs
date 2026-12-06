@@ -1198,10 +1198,7 @@ impl Setup {
                 "Built-in picture. Not in screenshots",
                 "内置图片，截图中不含",
             ),
-            Choice::Custom => t(
-                "Your picture. Not in agents' screenshots",
-                "你选的图片，agent 截图中不含",
-            ),
+            Choice::Custom => t("Your picture. Not in screenshots", "你选的图片，截图中不含"),
         };
         let choose = key_button(
             "setup-wallpaper",

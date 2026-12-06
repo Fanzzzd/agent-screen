@@ -880,8 +880,10 @@ pub fn choose_wallpaper(choice: Choice) -> Result<(), String> {
 }
 
 /// The copy of built-in picture `id` that `setDesktopImageURL` takes, in
-/// the support folder, named by its content (`wallpaper::file_name`).
-/// Written the first time, when older copies of it go.
+/// this instance's folder, named by its content (`wallpaper::file_name`).
+/// Written the first time, when older copies of it go. Each instance has
+/// its own folder, so a build with other artwork, or a test, never removes
+/// the copy another instance's displays show.
 fn built_in_picture(id: &str) -> Option<std::path::PathBuf> {
     use agent_screen_model::wallpaper;
     static NAMES: std::sync::OnceLock<Vec<(&'static str, String)>> = std::sync::OnceLock::new();
@@ -892,7 +894,10 @@ fn built_in_picture(id: &str) -> Option<std::path::PathBuf> {
             .collect()
     });
     let (_, name) = names.iter().find(|(i, _)| *i == id)?;
-    let folder = support_folder()?.join("Wallpapers");
+    let folder = support_folder()?.join(match agent_screen_mcp::endpoint::instance() {
+        Some(instance) => format!("Wallpapers {instance}"),
+        None => "Wallpapers".into(),
+    });
     let path = folder.join(name);
     if path.exists() {
         return Some(path);
@@ -1238,6 +1243,21 @@ pub fn pids_named(name: &str) -> Vec<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Settings shows `wallpaper::BUILT_IN`; each needs its picture here.
+    #[test]
+    fn every_built_in_wallpaper_has_its_picture() {
+        let ids: Vec<&str> = BUILT_IN_PICTURES.iter().map(|(id, _, _)| *id).collect();
+        let listed: Vec<&str> = agent_screen_model::wallpaper::BUILT_IN
+            .iter()
+            .map(|b| b.id)
+            .collect();
+        assert_eq!(ids, listed);
+        for (id, picture, thumb) in BUILT_IN_PICTURES {
+            assert!(picture.starts_with(b"\x89PNG"), "{id}");
+            assert!(thumb.starts_with(b"\x89PNG"), "{id}");
+        }
+    }
 
     /// Finder lives in /System/Library/CoreServices (#168).
     #[test]

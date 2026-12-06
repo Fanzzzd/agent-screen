@@ -1,6 +1,6 @@
 //! The Settings window opens, fits its content, and closes with Done.
-//! Captures it under target/e2e, at its top and scrolled to its end. It shows on the user's screen and takes
-//! the keyboard for a few seconds.
+//! Captures it under target/e2e, at its top and scrolled to its end. It
+//! shows on the user's screen and takes the keyboard for a few seconds.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e E2E_NOW=1 cargo e2e settings
 

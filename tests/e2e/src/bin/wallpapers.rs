@@ -83,8 +83,9 @@ fn test() -> Result<()> {
         format!("display {id} shows {own:?}"),
     );
 
-    // An older copy of Paper, as an earlier version's artwork left it.
-    let copies = support().join("Wallpapers");
+    // An older copy of Paper, as an earlier version's artwork left it, in
+    // the e2e instance's own folder: the user's app has another.
+    let copies = support().join("Wallpapers e2e");
     std::fs::create_dir_all(&copies)?;
     for entry in std::fs::read_dir(&copies)?.flatten() {
         if entry.file_name().to_string_lossy().starts_with("paper-") {
@@ -95,10 +96,10 @@ fn test() -> Result<()> {
     std::fs::write(&stale, b"old artwork")?;
 
     show("wallpaper-paper")?;
-    let paper = picture_when(id, |p| p.contains("/Wallpapers/paper-"));
+    let paper = picture_when(id, |p| p.contains("/Wallpapers e2e/paper-"));
     check(
         "Paper becomes the display's desktop picture",
-        paper.contains("/Wallpapers/paper-"),
+        paper.contains("/Wallpapers e2e/paper-"),
         format!("display {id} shows {paper:?}"),
     );
     let same = std::fs::read(&paper).ok() == std::fs::read(asset("paper")).ok();
@@ -118,10 +119,10 @@ fn test() -> Result<()> {
         show(surface)?;
         sleep_ms(60);
     }
-    let sky = picture_when(id, |p| p.contains("/Wallpapers/sky-"));
+    let sky = picture_when(id, |p| p.contains("/Wallpapers e2e/sky-"));
     check(
         "after quick picks the display wears the last one",
-        sky.contains("/Wallpapers/sky-"),
+        sky.contains("/Wallpapers e2e/sky-"),
         format!("display {id} shows {sky:?}"),
     );
     sleep_ms(1000);
@@ -139,14 +140,16 @@ fn test() -> Result<()> {
         back.contains("/Display Pictures/"),
         format!("display {id} shows {back:?}"),
     );
-    let refused = show("wallpaper-nonesuch").is_ok();
+    show("wallpaper-mist")?;
+    let accepted = show("wallpaper-nonesuch").is_ok();
     let stored =
         std::fs::read_to_string(support().join("desktop-picture-e2e.txt")).unwrap_or_default();
     check(
-        "an unknown picture changes nothing",
-        stored.trim() == "default",
-        format!("debugShow accepted it: {refused}; stored {stored:?}"),
+        "an unknown picture is refused and changes nothing",
+        !accepted && stored.trim() == "mist",
+        format!("debugShow accepted it: {accepted}; stored {stored:?}"),
     );
+    show("wallpaper-default")?;
     control.call(
         "endDisplay",
         json!({ "sessionKey": "wallpapers", "displayId": id }),
