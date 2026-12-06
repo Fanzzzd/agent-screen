@@ -277,6 +277,10 @@ struct FocusedSample {
     acted_before: bool,
     /// User pressed a key or clicked WHILE this focus read was running.
     acted_during_read: bool,
+    /// User pressed a key or clicked between the start of the previous focus
+    /// read (e.g. during `window_placement` or `make_main_if` wait) and the
+    /// start of this read.
+    acted_since_prev: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -332,6 +336,24 @@ struct FocusGuard {
     /// immediate and post-watch checks (and guard refreshes) so a later calm
     /// check never loses overlap history and adopts an ambiguous window.
     known_ambiguous_new: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
+}
+
+/// Whether `w` may be treated as a candidate user window when capturing or
+/// refreshing a `FocusGuard`. Excludes the agent's window, its host window,
+/// and any window previously marked stolen or ambiguous in this action so a
+/// refresh before a trailing write (e.g. `AXSelectedTextRange`) never adopts
+/// an ambiguous window.
+fn capture_candidate_allowed(
+    w: u32,
+    agent_target: u32,
+    agent_host: Option<u32>,
+    prev_stolen: &[u32],
+    prev_ambiguous_new: &[u32],
+) -> bool {
+    w != agent_target
+        && agent_host != Some(w)
+        && !prev_stolen.contains(&w)
+        && !prev_ambiguous_new.contains(&w)
 }
 
 /// Resolve the pre-write user window and ambiguity flag from a live focus read
@@ -416,9 +438,13 @@ impl FocusGuard {
         let mut user_windows_before: Vec<u32> = crate::mac::cg::windows_of(b.target.pid)
             .into_iter()
             .filter(|w| {
-                w.target.window_id != b.target.window_id
-                    && agent_host != Some(w.target.window_id)
-                    && !crate::mac::input::on_agent_display_at(w.bounds)
+                capture_candidate_allowed(
+                    w.target.window_id,
+                    b.target.window_id,
+                    agent_host,
+                    &prev_stolen,
+                    &prev_ambiguous_new,
+                ) && !crate::mac::input::on_agent_display_at(w.bounds)
             })
             .map(|w| w.target.window_id)
             .collect();
@@ -427,12 +453,16 @@ impl FocusGuard {
         // if user input landed during the AX parent walk so a switch A -> B
         // during capture is adopted rather than keeping stale A.
         let is_user_window = |w: u32| {
-            w != b.target.window_id
-                && agent_host != Some(w)
-                && (user_windows_before.contains(&w)
-                    || (!crate::mac::input::on_agent_display(w)
-                        && crate::mac::cg::window_bounds(w)
-                            .is_some_and(|bounds| !crate::mac::input::on_agent_display_at(bounds))))
+            capture_candidate_allowed(
+                w,
+                b.target.window_id,
+                agent_host,
+                &prev_stolen,
+                &prev_ambiguous_new,
+            ) && (user_windows_before.contains(&w)
+                || (!crate::mac::input::on_agent_display(w)
+                    && crate::mac::cg::window_bounds(w)
+                        .is_some_and(|bounds| !crate::mac::input::on_agent_display_at(bounds))))
         };
         let read_live = || {
             let read_started = Instant::now();
@@ -445,9 +475,13 @@ impl FocusGuard {
         let retry = first.1.then(read_live);
         let (live_user, capture_ambiguous) =
             resolve_capture_live(first, retry, fallback, prev_ambiguous);
-        if live_user != b.target.window_id
-            && agent_host != Some(live_user)
-            && !user_windows_before.contains(&live_user)
+        if capture_candidate_allowed(
+            live_user,
+            b.target.window_id,
+            agent_host,
+            &prev_stolen,
+            &prev_ambiguous_new,
+        ) && !user_windows_before.contains(&live_user)
         {
             user_windows_before.push(live_user);
         }
@@ -485,6 +519,7 @@ impl FocusGuard {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let prev_read_started = std::cell::Cell::new(None::<Instant>);
         let outcome = check_and_restore_with_history(
             current_user,
             self.beside.target.window_id,
@@ -495,13 +530,16 @@ impl FocusGuard {
             &mut known_ambiguous,
             || {
                 let acted_before = user_key_or_click_since(captured_at);
+                let acted_since_prev = prev_read_started.get().is_some_and(user_key_or_click_since);
                 let read_started = Instant::now();
+                prev_read_started.set(Some(read_started));
                 let window = ax::focused_window_or_sheet_id(pid);
                 let acted_during_read = user_key_or_click_since(read_started);
                 FocusedSample {
                     window,
                     acted_before,
                     acted_during_read,
+                    acted_since_prev,
                 }
             },
             |w| {
@@ -806,7 +844,7 @@ fn check_and_restore_with_history(
                     return ResolvedFocus {
                         status: FocusStatus::Stolen(w),
                         switched_user_window: switched,
-                        ambiguous_switch,
+                        ambiguous_switch: ambiguous_switch || sample.acted_since_prev,
                     };
                 }
                 Some(w) if known_ambiguous_new.contains(&w) => {
@@ -847,21 +885,12 @@ fn check_and_restore_with_history(
                         known_stolen.push(w);
                     }
                     if !in_before
-                        && sample.acted_during_read
                         && matches!(looked_up, FocusStatus::Unknown)
                         && !known_ambiguous_new.contains(&w)
                     {
                         known_ambiguous_new.push(w);
                     }
-                    if sample.acted_during_read
-                        && (in_before
-                            || matches!(
-                                placement,
-                                WindowPlacement::UserDisplay {
-                                    standard: Some(true) | None
-                                } | WindowPlacement::Unlisted
-                            ))
-                    {
+                    if matches!(looked_up, FocusStatus::Unknown) {
                         ambiguous_switch = true;
                     }
                     let after = sample_focus();
@@ -879,18 +908,27 @@ fn check_and_restore_with_history(
                             && matches!(looked_up, FocusStatus::Unknown)
                             && sample.acted_during_read);
                     if settled_on_w {
+                        let ambiguous = ambiguous_switch
+                            || (after.acted_since_prev
+                                && !matches!(looked_up, FocusStatus::UserSwitched(_)));
                         return ResolvedFocus {
                             status: looked_up,
                             switched_user_window: switched,
-                            ambiguous_switch: ambiguous_switch
+                            ambiguous_switch: ambiguous
                                 && !matches!(looked_up, FocusStatus::UserSwitched(_)),
                         };
                     }
-                    // Focus changed while checking `w`'s placement (and the
-                    // confirmation read itself did NOT overlap user input):
-                    // remember a confirmed user switch so any subsequent theft
-                    // restores `w`.
-                    if let FocusStatus::UserSwitched(new_user) = looked_up {
+                    if after.acted_since_prev {
+                        // User input landed while checking `w`'s placement (or
+                        // since the prior read started) and focus has already
+                        // left `w`: never commit `w` as `active_user` or clear
+                        // ambiguity, or a subsequent theft could raise an
+                        // abandoned window.
+                        ambiguous_switch = true;
+                    } else if let FocusStatus::UserSwitched(new_user) = looked_up {
+                        // Focus changed while checking `w`'s placement with no
+                        // user input between reads: remember the confirmed
+                        // user switch so any subsequent theft restores `w`.
                         active_user = new_user;
                         switched = Some(new_user);
                         ambiguous_switch = false;
@@ -913,7 +951,8 @@ fn check_and_restore_with_history(
         ResolvedFocus {
             status: final_status,
             switched_user_window: switched,
-            ambiguous_switch,
+            ambiguous_switch: ambiguous_switch
+                || (sample.acted_since_prev && matches!(final_status, FocusStatus::Stolen(_))),
         }
     };
 
@@ -2025,6 +2064,7 @@ mod tests {
             window,
             acted_before,
             acted_during_read,
+            acted_since_prev: false,
         }
     }
 
@@ -2880,11 +2920,13 @@ mod tests {
                     window: Some(20),
                     acted_before: true,
                     acted_during_read: true,
+                    acted_since_prev: false,
                 },
                 FocusedSample {
                     window: Some(99),
                     acted_before: true,
                     acted_during_read: false,
+                    acted_since_prev: false,
                 },
             ];
             let idx = Cell::new(0usize);
@@ -2925,16 +2967,19 @@ mod tests {
                 window: Some(20),
                 acted_before: true,
                 acted_during_read: true,
+                acted_since_prev: false,
             },
             FocusedSample {
                 window: Some(20),
                 acted_before: true,
                 acted_during_read: false,
+                acted_since_prev: false,
             },
             FocusedSample {
                 window: Some(20),
                 acted_before: true,
                 acted_during_read: false,
+                acted_since_prev: false,
             },
         ];
         let idx = Cell::new(0usize);
@@ -2964,16 +3009,19 @@ mod tests {
                 window: Some(20),
                 acted_before: true,
                 acted_during_read: false,
+                acted_since_prev: false,
             },
             FocusedSample {
                 window: Some(20),
                 acted_before: true,
                 acted_during_read: true,
+                acted_since_prev: false,
             },
             FocusedSample {
                 window: Some(99),
                 acted_before: true,
                 acted_during_read: false,
+                acted_since_prev: false,
             },
         ];
         let idx = Cell::new(0usize);
@@ -3010,16 +3058,19 @@ mod tests {
                 window: Some(77),
                 acted_before: false,
                 acted_during_read: true,
+                acted_since_prev: false,
             },
             FocusedSample {
                 window: Some(77),
                 acted_before: true,
                 acted_during_read: false,
+                acted_since_prev: false,
             },
             FocusedSample {
                 window: Some(77),
                 acted_before: true,
                 acted_during_read: false,
+                acted_since_prev: false,
             },
         ];
         let idx = Cell::new(0usize);
@@ -3050,16 +3101,19 @@ mod tests {
                 window: Some(10),
                 acted_before: false,
                 acted_during_read: true,
+                acted_since_prev: false,
             },
             FocusedSample {
                 window: Some(99),
                 acted_before: true,
                 acted_during_read: false,
+                acted_since_prev: false,
             },
             FocusedSample {
                 window: Some(99),
                 acted_before: true,
                 acted_during_read: false,
+                acted_since_prev: false,
             },
         ];
         let idx = Cell::new(0usize);
@@ -3095,16 +3149,19 @@ mod tests {
                 window: Some(20),
                 acted_before: true,
                 acted_during_read: false,
+                acted_since_prev: false,
             },
             FocusedSample {
                 window: Some(99),
                 acted_before: true,
                 acted_during_read: true,
+                acted_since_prev: false,
             },
             FocusedSample {
                 window: Some(99),
                 acted_before: true,
                 acted_during_read: false,
+                acted_since_prev: false,
             },
         ];
         let idx = Cell::new(0usize);
@@ -3142,21 +3199,25 @@ mod tests {
                 window: Some(77),
                 acted_before: false,
                 acted_during_read: true,
+                acted_since_prev: false,
             },
             FocusedSample {
                 window: Some(20),
                 acted_before: true,
                 acted_during_read: false,
+                acted_since_prev: false,
             },
             FocusedSample {
                 window: Some(99),
                 acted_before: true,
                 acted_during_read: false,
+                acted_since_prev: false,
             },
             FocusedSample {
                 window: Some(77),
                 acted_before: true,
                 acted_during_read: false,
+                acted_since_prev: false,
             },
         ];
         let idx = Cell::new(0usize);
@@ -3193,11 +3254,13 @@ mod tests {
                 window: Some(10),
                 acted_before: false,
                 acted_during_read: true,
+                acted_since_prev: false,
             },
             FocusedSample {
                 window: Some(99),
                 acted_before: true,
                 acted_during_read: false,
+                acted_since_prev: false,
             },
         ];
         let idx = Cell::new(0usize);
@@ -3235,11 +3298,13 @@ mod tests {
                 window: Some(77),
                 acted_before: false,
                 acted_during_read: true,
+                acted_since_prev: false,
             },
             FocusedSample {
                 window: Some(99),
                 acted_before: true,
                 acted_during_read: false,
+                acted_since_prev: false,
             },
         ];
         let idx = Cell::new(0usize);
@@ -3289,11 +3354,13 @@ mod tests {
                 window: Some(77),
                 acted_before: false,
                 acted_during_read: true,
+                acted_since_prev: false,
             },
             FocusedSample {
                 window: Some(10),
                 acted_before: true,
                 acted_during_read: false,
+                acted_since_prev: false,
             },
         ];
         let idx = Cell::new(0usize);
@@ -3324,11 +3391,13 @@ mod tests {
                 window: Some(77),
                 acted_before: true,
                 acted_during_read: false,
+                acted_since_prev: false,
             },
             FocusedSample {
                 window: Some(99),
                 acted_before: true,
                 acted_during_read: false,
+                acted_since_prev: false,
             },
         ];
         let idx = Cell::new(0usize);
@@ -3357,6 +3426,164 @@ mod tests {
             |_| true,
         );
         assert_eq!(out2, Err(FocusOutcome::Unknown { user_window: 10 }));
+        assert!(raised.is_empty());
+
+        // 7. Refresh capture (`capture_candidate_allowed`) excludes windows
+        // previously recorded in `prev_ambiguous_new` or `prev_stolen`, so a
+        // trailing caret-write refresh never adopts an ambiguous window and
+        // `resolve_capture_live` keeps `(fallback, true)` instead.
+        assert!(!super::capture_candidate_allowed(77, 99, None, &[], &[77]));
+        assert!(!super::capture_candidate_allowed(88, 99, None, &[88], &[]));
+        assert!(super::capture_candidate_allowed(20, 99, None, &[88], &[77]));
+        assert_eq!(
+            super::resolve_capture_live((None, false), None, 10, false),
+            (10, true)
+        );
+
+        // 8. New `Unlisted` (or `standard: None`) window X (77) opened after
+        // earlier user input (`ActedBefore`, `acted_during_read = false`) and
+        // classified `Unknown`, followed by agent window (99) on confirmation
+        // read: must record X in `known_ambiguous_new`, set ambiguity, and
+        // refuse restoration (`Unknown`) instead of raising stale A (10).
+        for placement in [
+            WindowPlacement::Unlisted,
+            WindowPlacement::UserDisplay { standard: None },
+        ] {
+            let mut stolen_u = Vec::new();
+            let mut ambiguous_u = Vec::new();
+            let samples_u = [
+                FocusedSample {
+                    window: Some(77),
+                    acted_before: true,
+                    acted_during_read: false,
+                    acted_since_prev: false,
+                },
+                FocusedSample {
+                    window: Some(99),
+                    acted_before: true,
+                    acted_during_read: false,
+                    acted_since_prev: false,
+                },
+            ];
+            let idx = Cell::new(0usize);
+            let mut raised = Vec::new();
+            let out_u = check_and_restore_with_history(
+                10,
+                99,
+                None,
+                &[10, 20],
+                false,
+                &mut stolen_u,
+                &mut ambiguous_u,
+                || {
+                    let i = idx.get().min(samples_u.len() - 1);
+                    idx.set(i + 1);
+                    samples_u[i]
+                },
+                |w| {
+                    if w == 77 {
+                        placement
+                    } else {
+                        WindowPlacement::AgentDisplay
+                    }
+                },
+                |w, allowed| {
+                    if allowed() {
+                        raised.push(w);
+                    }
+                },
+                |_| true,
+            );
+            assert_eq!(out_u, Err(FocusOutcome::Unknown { user_window: 10 }));
+            assert!(raised.is_empty());
+            assert!(ambiguous_u.contains(&77));
+        }
+
+        // 9. Calm read of existing B (20), then user input lands while checking
+        // B's placement and focus leaves B for agent window (99)
+        // (`acted_since_prev = true`, `acted_during_read = false`): must NOT
+        // commit B as `active_user` or raise abandoned B over a newer window C.
+        let placement_input = [
+            FocusedSample {
+                window: Some(20),
+                acted_before: true,
+                acted_during_read: false,
+                acted_since_prev: false,
+            },
+            FocusedSample {
+                window: Some(99),
+                acted_before: true,
+                acted_during_read: false,
+                acted_since_prev: true,
+            },
+        ];
+        let idx = Cell::new(0usize);
+        let mut raised = Vec::new();
+        let out_p = check_and_restore_with(
+            10,
+            99,
+            None,
+            &[10, 20],
+            false,
+            || {
+                let i = idx.get().min(placement_input.len() - 1);
+                idx.set(i + 1);
+                placement_input[i]
+            },
+            |_| WindowPlacement::UserDisplay {
+                standard: Some(true),
+            },
+            |w, allowed| {
+                if allowed() {
+                    raised.push(w);
+                }
+            },
+            |_| true,
+        );
+        assert_eq!(out_p, Err(FocusOutcome::Unknown { user_window: 10 }));
+        assert!(raised.is_empty());
+
+        // 10. Calm initial theft (99), then user input lands while waiting on
+        // `make_main_if` before `allowed()` reads (99) again
+        // (`acted_since_prev = true`): must refuse restoration (`Unknown`).
+        let wait_input = [
+            FocusedSample {
+                window: Some(99),
+                acted_before: false,
+                acted_during_read: false,
+                acted_since_prev: false,
+            },
+            FocusedSample {
+                window: Some(99),
+                acted_before: true,
+                acted_during_read: false,
+                acted_since_prev: true,
+            },
+        ];
+        let idx = Cell::new(0usize);
+        let mut raised = Vec::new();
+        let out_w = check_and_restore_with(
+            10,
+            99,
+            None,
+            &[10, 20],
+            false,
+            || {
+                let i = idx.get().min(wait_input.len() - 1);
+                idx.set(i + 1);
+                wait_input[i]
+            },
+            |_| WindowPlacement::UserDisplay {
+                standard: Some(true),
+            },
+            |w, allowed| {
+                if allowed() {
+                    raised.push(w);
+                }
+            },
+            |_| true,
+        );
+        assert_eq!(out_w, Err(FocusOutcome::Unknown { user_window: 10 }));
         assert!(raised.is_empty());
     }
 }
