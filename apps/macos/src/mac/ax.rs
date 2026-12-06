@@ -85,6 +85,28 @@ pub fn element_attribute(element: &AXUIElement, name: &str) -> Option<Element> {
     attribute(element, name)?.downcast::<AXUIElement>().ok()
 }
 
+/// Read an element attribute, distinguishing genuine absence (`Ok(None)` for
+/// `AXError::NoValue` / `AXError::AttributeUnsupported`) from AX read errors
+/// such as timeouts or `CannotComplete` (`Err(error)`).
+fn try_element_attribute(element: &AXUIElement, name: &str) -> Result<Option<Element>, AXError> {
+    let name = CFString::from_str(name);
+    let mut value: *const CFType = std::ptr::null();
+    let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
+    if matches!(error, AXError::NoValue | AXError::AttributeUnsupported)
+        || (error == AXError::Success && value.is_null())
+    {
+        return Ok(None);
+    }
+    if error != AXError::Success {
+        return Err(error);
+    }
+    let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value as *mut CFType)) };
+    value
+        .downcast::<AXUIElement>()
+        .map(Some)
+        .map_err(|_| AXError::Failure)
+}
+
 pub fn elements_attribute(element: &AXUIElement, name: &str) -> Vec<Element> {
     attribute(element, name)
         .map(|v| elements(&v))
@@ -247,6 +269,27 @@ pub enum Action {
     Unsure(AXError),
 }
 
+/// Set an attribute and classify the app's answer the same way `action_result`
+/// classifies actions: only definite refusals (unsupported, invalid argument,
+/// invalid element, no value, or refused App Turn) return `Action::NotTaken`;
+/// timeouts and `CannotComplete` return `Action::Unsure` because the write may
+/// still have run and moved focus.
+pub fn set_attribute_result(element: &AXUIElement, name: &str, value: &CFType) -> Action {
+    if !input_turn(element) {
+        return Action::NotTaken;
+    }
+    let name = CFString::from_str(name);
+    match unsafe { element.set_attribute_value(&name, value) } {
+        AXError::Success => Action::Done,
+        AXError::ActionUnsupported
+        | AXError::AttributeUnsupported
+        | AXError::IllegalArgument
+        | AXError::InvalidUIElement
+        | AXError::NoValue => Action::NotTaken,
+        error => Action::Unsure(error),
+    }
+}
+
 /// Perform an action and say what the app answered, for a caller that
 /// checks what the action did rather than trusting the answer.
 pub fn action_result(element: &AXUIElement, action: &str) -> Action {
@@ -357,6 +400,16 @@ pub fn make_main(target: WindowTarget) -> bool {
     host_window_element(target).is_some_and(|w| set_attribute(&w, "AXMain", CFBoolean::new(true)))
 }
 
+/// Resolve `target`'s host window and acquire the process's App Turn FIRST,
+/// then call `allowed()` right before writing `AXMain = true` so a user window
+/// switch during host resolution or App Turn wait is never overwritten.
+/// Returns `None` if the host window was missing, the App Turn was refused, or
+/// `allowed()` returned `false`.
+pub(crate) fn make_main_if(target: WindowTarget, allowed: impl FnOnce() -> bool) -> Option<bool> {
+    let w = host_window_element(target)?;
+    set_attribute_if(&w, "AXMain", CFBoolean::new(true), allowed)
+}
+
 pub fn enclosing_window_id(element: &AXUIElement) -> Option<u32> {
     enclosing_window_id_with_timeout(element, 0.1)
 }
@@ -409,16 +462,108 @@ pub fn focused_secure_field(pid: i32) -> bool {
     element_attribute(&app, "AXFocusedUIElement").is_some_and(|el| is_secure_field(&el))
 }
 
+/// What `AXFocusedUIElement` says about the currently focused window or sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusedElementOwner {
+    /// Confirmed no `AXFocusedUIElement` (`NoValue` / `AttributeUnsupported`).
+    Absent,
+    /// Resolved via `AXParent` walk to window or sheet ID `id`.
+    Window(u32),
+    /// Focused element sits inside a sheet whose CGWindowID is unreadable, or
+    /// the AX query failed: must not fall back to the host `AXFocusedWindow`,
+    /// which would hide an active modal sheet.
+    Unresolved,
+}
+
+fn resolve_focused_window_or_sheet(
+    element_owner: FocusedElementOwner,
+    focused_window_id: Option<u32>,
+    focused_window_sheet: Option<Option<u32>>,
+) -> Option<u32> {
+    match element_owner {
+        FocusedElementOwner::Window(id) => Some(id),
+        FocusedElementOwner::Unresolved => None,
+        FocusedElementOwner::Absent => match focused_window_sheet {
+            // If the focused window has an attached sheet, return the sheet's
+            // own ID (or None if unreadable) instead of hiding it behind the host.
+            Some(sheet_id) => sheet_id,
+            None => focused_window_id,
+        },
+    }
+}
+
+fn strict_owner_walk<T>(
+    start: T,
+    mut read_window_id: impl FnMut(&T) -> Option<u32>,
+    mut read_role: impl FnMut(&T) -> Option<String>,
+    mut read_parent: impl FnMut(&T) -> Result<Option<T>, AXError>,
+) -> Option<u32> {
+    let mut current = start;
+    for _ in 0..=64 {
+        if let Some(id) = read_window_id(&current) {
+            return Some(id);
+        }
+        if read_role(&current).as_deref() == Some("AXSheet") {
+            return None;
+        }
+        match read_parent(&current) {
+            Ok(Some(parent)) => current = parent,
+            Ok(None) | Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn focused_element_owner(app: &AXUIElement) -> FocusedElementOwner {
+    match try_element_attribute(app, "AXFocusedUIElement") {
+        Ok(None) => FocusedElementOwner::Absent,
+        Err(_) => FocusedElementOwner::Unresolved,
+        Ok(Some(el)) => {
+            let mut is_first = true;
+            match strict_owner_walk(
+                el,
+                |cur| {
+                    if !is_first {
+                        unsafe { cur.set_messaging_timeout(0.1) };
+                    }
+                    is_first = false;
+                    window_id(cur)
+                },
+                |cur| string_attribute(cur, "AXRole"),
+                |cur| try_element_attribute(cur, "AXParent"),
+            ) {
+                Some(id) => FocusedElementOwner::Window(id),
+                None => FocusedElementOwner::Unresolved,
+            }
+        }
+    }
+}
+
+/// The ID of `pid`'s focused window or modal sheet. Inspects
+/// `AXFocusedUIElement` BEFORE `AXFocusedWindow` so a sheet taking keyboard
+/// input over a host window is never hidden behind the host's window ID.
 pub(crate) fn focused_window_or_sheet_id(pid: i32) -> Option<u32> {
     let app = application(pid);
     unsafe { app.set_messaging_timeout(0.1) };
-    if let Some(window) = element_attribute(&app, "AXFocusedWindow")
-        .and_then(|w| enclosing_window_id_with_timeout(&w, 0.1))
-    {
-        return Some(window);
+    let element_owner = focused_element_owner(&app);
+    if !matches!(element_owner, FocusedElementOwner::Absent) {
+        return resolve_focused_window_or_sheet(element_owner, None, None);
     }
-    element_attribute(&app, "AXFocusedUIElement")
-        .and_then(|el| enclosing_window_id_with_timeout(&el, 0.1))
+    let window = element_attribute(&app, "AXFocusedWindow")?;
+    unsafe { window.set_messaging_timeout(0.1) };
+    let sheet = match try_elements_attribute(&window, "AXSheets") {
+        Ok(sheets) if !sheets.is_empty() => {
+            let sheet_id = sheets.iter().find_map(|s| {
+                unsafe { s.set_messaging_timeout(0.1) };
+                window_id(s)
+            });
+            Some(sheet_id)
+        }
+        Ok(_) | Err(AXError::AttributeUnsupported) => None,
+        Err(_) => Some(None),
+    };
+    let focused_id = enclosing_window_id_with_timeout(&window, 0.1);
+    resolve_focused_window_or_sheet(FocusedElementOwner::Absent, focused_id, sheet)
 }
 
 /// The enclosing host `AXWindow` ID when `target` is a modal sheet, or
@@ -2877,5 +3022,69 @@ mod batch_tests {
             id_reads,
             vec![Some(100), Some(10), Some(10), None, Some(20)]
         );
+    }
+
+    #[test]
+    fn focused_window_or_sheet_prefers_focused_element_sheet_over_host_window() {
+        // When AXFocusedWindow names host 10, but AXFocusedUIElement lives in
+        // sheet 99, the sheet ID wins instead of being hidden by host 10.
+        assert_eq!(
+            resolve_focused_window_or_sheet(FocusedElementOwner::Window(99), Some(10), None),
+            Some(99)
+        );
+        // When AXFocusedUIElement sits in an unreadable sheet (or AX errored),
+        // never fall back to host 10.
+        assert_eq!(
+            resolve_focused_window_or_sheet(FocusedElementOwner::Unresolved, Some(10), None),
+            None
+        );
+        // When no AXFocusedUIElement exists, an attached sheet on the focused
+        // window still takes precedence over the host window.
+        assert_eq!(
+            resolve_focused_window_or_sheet(FocusedElementOwner::Absent, Some(10), Some(Some(99))),
+            Some(99)
+        );
+        assert_eq!(
+            resolve_focused_window_or_sheet(FocusedElementOwner::Absent, Some(10), Some(None)),
+            None
+        );
+        // With no focused element and no attached sheet, return the focused window.
+        assert_eq!(
+            resolve_focused_window_or_sheet(FocusedElementOwner::Absent, Some(10), None),
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn strict_owner_walk_stops_at_sheet_instead_of_returning_host_window() {
+        // 0 (button) -> 1 (AXSheet, id 99) -> 2 (AXWindow host, id 10).
+        let got = strict_owner_walk(
+            0usize,
+            |&n| match n {
+                1 => Some(99),
+                2 => Some(10),
+                _ => None,
+            },
+            |&n| match n {
+                1 => Some("AXSheet".into()),
+                2 => Some("AXWindow".into()),
+                _ => Some("AXButton".into()),
+            },
+            |&n| Ok((n < 2).then_some(n + 1)),
+        );
+        assert_eq!(got, Some(99));
+
+        // Sheet without a CGWindowID returns None instead of climbing to host 10.
+        let got = strict_owner_walk(
+            0usize,
+            |&n| (n == 2).then_some(10),
+            |&n| match n {
+                1 => Some("AXSheet".into()),
+                2 => Some("AXWindow".into()),
+                _ => Some("AXButton".into()),
+            },
+            |&n| Ok((n < 2).then_some(n + 1)),
+        );
+        assert_eq!(got, None);
     }
 }

@@ -394,10 +394,33 @@ fn poll_after_write_with<T, E>(
     }
 }
 
+/// Dispatch the outcome of an Accessibility write (`AXValue`, `AXFocused`,
+/// `AXCancel`) so definite refusals (`Action::NotTaken`) return
+/// `WriteError::Refused`, while uncertain errors (`Action::Unsure`, such as
+/// timeouts where the write may have run and moved focus) immediately run
+/// `check_focus` and return `WriteError::Unverified` (never queuing a replay).
+fn handle_write_result_with<T, E>(
+    result: ax::Action,
+    mut check_focus: impl FnMut() -> Result<(), E>,
+    on_refused: impl FnOnce() -> String,
+    on_unsure: impl FnOnce(objc2_application_services::AXError) -> String,
+    on_done: impl FnOnce(&mut dyn FnMut() -> Result<(), E>) -> Result<Result<T, WriteError>, E>,
+) -> Result<Result<T, WriteError>, E> {
+    match result {
+        ax::Action::NotTaken => Ok(Err(WriteError::Refused(on_refused()))),
+        ax::Action::Unsure(err) => {
+            check_focus()?;
+            Ok(Err(WriteError::Unverified(on_unsure(err))))
+        }
+        ax::Action::Done => on_done(&mut check_focus),
+    }
+}
+
 /// Put `wanted` in the field and read it back: an app may take the value
 /// late, as Chromium does, or change it. `typed` is what must show in it.
-/// Calls `check_focus` immediately after `AXValue` accepts the write (before
-/// the 1.5 s readback poll) and again when polling finishes or times out.
+/// Calls `check_focus` immediately after `AXValue` accepts or returns an
+/// uncertain error (before any 1.5 s readback poll or error return) and again
+/// when polling finishes or times out.
 fn set_value<E>(
     field: &ax::Element,
     before: &str,
@@ -405,27 +428,35 @@ fn set_value<E>(
     typed: &str,
     check_focus: impl FnMut() -> Result<(), E>,
 ) -> Result<Result<(), WriteError>, E> {
-    if !ax::set_attribute(field, "AXValue", &CFString::from_str(wanted)) {
-        return Ok(Err(WriteError::Refused(
-            "the field refused the new text".into(),
-        )));
-    }
-    let started = Instant::now();
-    let shown = std::cell::RefCell::new(before.to_string());
-    poll_after_write_with(
+    let result = ax::set_attribute_result(field, "AXValue", &CFString::from_str(wanted));
+    handle_write_result_with(
+        result,
         check_focus,
-        || {
-            let now = ax::string_attribute(field, "AXValue").unwrap_or_default();
-            let ok = now == wanted || (now != before && landed(typed, &now));
-            *shown.borrow_mut() = now;
-            ok.then_some(())
+        || "the field refused the new text".into(),
+        |err| {
+            format!(
+                "the field answered AXValue with an error ({err:?}); the text may already have changed"
+            )
         },
-        std::thread::sleep,
-        || started.elapsed(),
-        Duration::from_millis(1500),
-        || {
-            let clipped: String = shown.borrow().chars().take(300).collect();
-            format!("the field holds {clipped:?}, not the text with {typed:?} in it")
+        |check_focus| {
+            let started = Instant::now();
+            let shown = std::cell::RefCell::new(before.to_string());
+            poll_after_write_with(
+                check_focus,
+                || {
+                    let now = ax::string_attribute(field, "AXValue").unwrap_or_default();
+                    let ok = now == wanted || (now != before && landed(typed, &now));
+                    *shown.borrow_mut() = now;
+                    ok.then_some(())
+                },
+                std::thread::sleep,
+                || started.elapsed(),
+                Duration::from_millis(1500),
+                || {
+                    let clipped: String = shown.borrow().chars().take(300).collect();
+                    format!("the field holds {clipped:?}, not the text with {typed:?} in it")
+                },
+            )
         },
     )
 }
@@ -605,19 +636,25 @@ pub fn tab<E>(
     };
     let element = stops[next].clone();
     let name = label(&element);
-    if !ax::set_attribute(&element, "AXFocused", CFBoolean::new(true)) {
-        return Ok(Err(WriteError::Refused(format!(
-            "\"{name}\" refused focus through accessibility"
-        ))));
-    }
-    let started = Instant::now();
-    let verified = poll_after_write_with(
+    let result = ax::set_attribute_result(&element, "AXFocused", CFBoolean::new(true));
+    let verified = handle_write_result_with(
+        result,
         check_focus,
-        || (flag(&element, "AXFocused") == Some(true)).then_some(()),
-        std::thread::sleep,
-        || started.elapsed(),
-        Duration::from_millis(1000),
-        || format!("\"{name}\" took no focus through accessibility"),
+        || format!("\"{name}\" refused focus through accessibility"),
+        |err| {
+            format!("\"{name}\" answered AXFocused with an error ({err:?}); focus may have moved")
+        },
+        |check_focus| {
+            let started = Instant::now();
+            poll_after_write_with(
+                check_focus,
+                || (flag(&element, "AXFocused") == Some(true)).then_some(()),
+                std::thread::sleep,
+                || started.elapsed(),
+                Duration::from_millis(1000),
+                || format!("\"{name}\" took no focus through accessibility"),
+            )
+        },
     )?;
     Ok(verified.map(|()| (element, name)))
 }
@@ -632,29 +669,36 @@ fn in_menu_control(item: &ax::Element) -> bool {
         .any(|e| rules::may_open_menu(&role(e)))
 }
 
-/// Escape: the element's cancel action.
-pub fn cancel(element: &ax::Element) -> Result<(), WriteError> {
-    if ax::actions(element).iter().any(|a| a == "AXCancel") {
-        match ax::action_result(element, "AXCancel") {
-            ax::Action::Done => return Ok(()),
-            ax::Action::Unsure(err) => {
-                return Err(WriteError::Unverified(format!(
-                    "\"{}\" answered AXCancel with an error ({err:?})",
-                    label(element)
-                )));
-            }
-            ax::Action::NotTaken => {}
-        }
-    }
-    Err(WriteError::Refused(format!(
-        "\"{}\" has no cancel action, so Escape can't reach it without a key event",
-        label(element)
-    )))
+/// Escape: the element's cancel action. Uses the caller's pre-read `name` so
+/// no AX reads run between `AXCancel` and `check_focus`, even when `AXCancel`
+/// returns an uncertain error.
+pub fn cancel<E>(
+    element: &ax::Element,
+    name: &str,
+    check_focus: impl FnMut() -> Result<(), E>,
+) -> Result<Result<(), WriteError>, E> {
+    let result = if ax::actions(element).iter().any(|a| a == "AXCancel") {
+        ax::action_result(element, "AXCancel")
+    } else {
+        ax::Action::NotTaken
+    };
+    handle_write_result_with(
+        result,
+        check_focus,
+        || format!("\"{name}\" has no cancel action, so Escape can't reach it without a key event"),
+        |err| format!("\"{name}\" answered AXCancel with an error ({err:?})"),
+        |check_focus| {
+            check_focus()?;
+            Ok(Ok(()))
+        },
+    )
 }
 
 #[cfg(test)]
 mod poll_tests {
-    use super::{WriteError, poll_after_write_with};
+    use super::{WriteError, handle_write_result_with, poll_after_write_with};
+    use crate::mac::ax;
+    use objc2_application_services::AXError;
     use std::cell::Cell;
     use std::time::Duration;
 
@@ -717,5 +761,53 @@ mod poll_tests {
             || "timed out".into(),
         );
         assert_eq!(got, Err("stolen"));
+    }
+
+    #[test]
+    fn unsure_ax_write_checks_focus_immediately_and_returns_unverified_not_refused() {
+        // Timed-out / CannotComplete write that did NOT steal focus -> Unverified (never Refused/replayed).
+        let checks = Cell::new(0);
+        let done_ran = Cell::new(false);
+        let got: Result<Result<(), WriteError>, &str> = handle_write_result_with(
+            ax::Action::Unsure(AXError::CannotComplete),
+            || {
+                checks.set(checks.get() + 1);
+                Ok(())
+            },
+            || "refused".into(),
+            |e| format!("unsure {e:?}"),
+            |_| {
+                done_ran.set(true);
+                Ok(Ok(()))
+            },
+        );
+        assert_eq!(checks.get(), 1);
+        assert!(!done_ran.get());
+        assert!(matches!(got, Ok(Err(WriteError::Unverified(_)))));
+
+        // Timed-out write that DID steal focus -> returns focus theft error immediately.
+        let got: Result<Result<(), WriteError>, &str> = handle_write_result_with(
+            ax::Action::Unsure(AXError::CannotComplete),
+            || Err("stolen"),
+            || "refused".into(),
+            |e| format!("unsure {e:?}"),
+            |_| Ok(Ok(())),
+        );
+        assert_eq!(got, Err("stolen"));
+
+        // Definite refusal (NotTaken) -> Refused without running poll or check_focus.
+        let checks = Cell::new(0);
+        let got: Result<Result<(), WriteError>, &str> = handle_write_result_with(
+            ax::Action::NotTaken,
+            || {
+                checks.set(checks.get() + 1);
+                Ok(())
+            },
+            || "refused".into(),
+            |e| format!("unsure {e:?}"),
+            |_| Ok(Ok(())),
+        );
+        assert_eq!(checks.get(), 0);
+        assert_eq!(got, Ok(Err(WriteError::Refused("refused".into()))));
     }
 }
