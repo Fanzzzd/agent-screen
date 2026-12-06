@@ -1422,6 +1422,58 @@ fn normalize_simulator_name(device_name: &str) -> &str {
         .trim()
 }
 
+fn parse_version_token(raw: &str) -> Option<(Vec<u32>, bool)> {
+    if raw.is_empty() {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    // Case 1: token starts with digits (e.g. "18.2", "18.2.1", "18", "18.2b1",
+    // rejecting build IDs like "22C150" where digits without '.' hit a letter).
+    if bytes[0].is_ascii_digit() {
+        let mut i = 0;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            i += 1;
+        }
+        let head = raw[..i].trim_end_matches('.');
+        let dotted = head.contains('.');
+        if !dotted && i < bytes.len() {
+            return None;
+        }
+        let parts: Option<Vec<u32>> = head.split('.').map(|p| p.parse::<u32>().ok()).collect();
+        let mut parts = parts?;
+        if parts.is_empty() {
+            return None;
+        }
+        while parts.len() > 1 && parts.last() == Some(&0) {
+            parts.pop();
+        }
+        return Some((parts, dotted));
+    }
+    // Case 2: non-digit prefix directly glued to a dotted version (e.g.
+    // "iOS18.2", "系统18.2"); never match a bare integer glued to letters
+    // (like "C150").
+    let digit_start = raw.find(|c: char| c.is_ascii_digit())?;
+    let tail = &raw[digit_start..];
+    let tb = tail.as_bytes();
+    let mut i = 0;
+    while i < tb.len() && (tb[i].is_ascii_digit() || tb[i] == b'.') {
+        i += 1;
+    }
+    let head = tail[..i].trim_end_matches('.');
+    if !head.contains('.') {
+        return None;
+    }
+    let parts: Option<Vec<u32>> = head.split('.').map(|p| p.parse::<u32>().ok()).collect();
+    let mut parts = parts?;
+    if parts.is_empty() {
+        return None;
+    }
+    while parts.len() > 1 && parts.last() == Some(&0) {
+        parts.pop();
+    }
+    Some((parts, true))
+}
+
 fn parse_simulator_runtime(text: &str) -> Option<(RuntimeFamily, Vec<u32>)> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -1442,35 +1494,23 @@ fn parse_simulator_runtime(text: &str) -> Option<(RuntimeFamily, Vec<u32>)> {
         RuntimeFamily::Other
     };
 
-    // Extract the first numeric OS version (e.g. "18.2", "18.2.1", "18") while
-    // ignoring build identifiers like "22C150" (digits without '.' directly
-    // followed by a letter).
-    let bytes = trimmed.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if !bytes[i].is_ascii_digit() {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-            i += 1;
-        }
-        let token = trimmed[start..i].trim_end_matches('.');
-        let followed_by_letter = i < bytes.len() && bytes[i].is_ascii_alphabetic();
-        if !token.is_empty() && (token.contains('.') || !followed_by_letter) {
-            let parts: Option<Vec<u32>> = token.split('.').map(|p| p.parse::<u32>().ok()).collect();
-            if let Some(mut parts) = parts
-                && !parts.is_empty()
-            {
-                while parts.len() > 1 && parts.last() == Some(&0) {
-                    parts.pop();
-                }
+    // Split on whitespace and wrapper punctuation so build annotations like
+    // "(22C150) iOS 18.2" or "Beta 2 (22C150) iOS 18.2" are parsed per token,
+    // preferring a dotted OS version ("18.2") over a bare integer ("2").
+    let mut fallback_single: Option<Vec<u32>> = None;
+    for tok in trimmed
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':'))
+    {
+        if let Some((parts, dotted)) = parse_version_token(tok) {
+            if dotted {
                 return Some((family, parts));
+            }
+            if fallback_single.is_none() {
+                fallback_single = Some(parts);
             }
         }
     }
-    None
+    fallback_single.map(|parts| (family, parts))
 }
 
 /// Whether a Simulator.app runtime suffix (e.g. `"iOS 18.2"`, `"iPadOS 18.2"`,
@@ -2624,7 +2664,22 @@ mod tests {
             Some("iOS 18.2")
         ));
         assert!(simulator_title_matches_os(
+            "iPhone 16 – (22C150) iOS 18.2",
+            "iPhone 16",
+            Some("iOS 18.2")
+        ));
+        assert!(simulator_title_matches_os(
+            "iPhone 16 – Beta 2 (22C150) iOS 18.2",
+            "iPhone 16",
+            Some("iOS 18.2")
+        ));
+        assert!(simulator_title_matches_os(
             "iPhone 16 – 系统 18.2",
+            "iPhone 16",
+            Some("iOS 18.2")
+        ));
+        assert!(!simulator_title_matches_os(
+            "iPhone 16 – (22C150) iOS 17.5",
             "iPhone 16",
             Some("iOS 18.2")
         ));

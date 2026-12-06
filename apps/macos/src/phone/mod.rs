@@ -399,26 +399,26 @@ type CachedWindow = (
     Instant,
 );
 
-fn direct_window(
-    info: &PhoneInfo,
-    refresh_peers: bool,
-) -> Result<
-    (
-        crate::model::WindowTarget,
-        crate::model::Rect,
-        crate::model::Rect,
-    ),
-    String,
-> {
+type DirectTarget = (
+    crate::model::WindowTarget,
+    crate::model::Rect,
+    crate::model::Rect,
+);
+
+fn pressed_targets() -> &'static Mutex<HashMap<PhoneId, DirectTarget>> {
+    static PRESSED: OnceLock<Mutex<HashMap<PhoneId, DirectTarget>>> = OnceLock::new();
+    PRESSED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn direct_window(info: &PhoneInfo) -> Result<DirectTarget, String> {
     if info.platform == PhonePlatform::IosSimulator {
-        // Resolve Simulator.app windows live (never reuse a stale 300 ms cache)
-        // so opening or booting a second same-name simulator refuses ambiguous
-        // Viewer input immediately instead of targeting the wrong simulator.
+        // Resolve Simulator.app windows and booted peers live (never reuse a
+        // stale cache) so opening or booting a second same-name simulator
+        // refuses new ambiguous Viewer input immediately.
         return ios_sim::window_and_content_checked(
             &info.serial,
             &info.name,
             info.os_version.as_deref(),
-            refresh_peers,
         )
         .map_err(|err| match err {
             ios_sim::SimulatorWindowError::NotFound => {
@@ -428,6 +428,9 @@ fn direct_window(
                 "refused to route input: {count} Simulator.app windows or booted simulators match {:?}",
                 info.name
             ),
+            ios_sim::SimulatorWindowError::PeersUnavailable => {
+                "refused to route input: could not verify booted simulators via simctl".into()
+            }
         });
     }
     static CACHE: OnceLock<Mutex<HashMap<PhoneId, CachedWindow>>> = OnceLock::new();
@@ -451,6 +454,44 @@ fn direct_window(
         .unwrap_or_else(|e| e.into_inner())
         .insert(info.id.clone(), (fresh.0, fresh.1, fresh.2, now));
     Ok(fresh)
+}
+
+/// Dispatch `input` using `resolve_live` for new presses/scrolls while keeping
+/// any in-progress drag and release bound to the exact target that received
+/// `PointerDown`, so mid-gesture ambiguity never leaves a mouse button pressed.
+fn dispatch_with_press_tracking<T: Copy>(
+    pressed: &mut HashMap<PhoneId, T>,
+    phone_id: &str,
+    input: DirectInput,
+    resolve_live: impl FnOnce() -> Result<T, String>,
+    send: impl FnOnce(T, DirectInput) -> Result<(), String>,
+) -> Result<(), String> {
+    match input {
+        DirectInput::PointerDown { .. } => {
+            let target = resolve_live()?;
+            send(target, input)?;
+            pressed.insert(phone_id.to_string(), target);
+            Ok(())
+        }
+        DirectInput::PointerDrag { .. } => {
+            let target = match pressed.get(phone_id).copied() {
+                Some(active) => active,
+                None => resolve_live()?,
+            };
+            send(target, input)
+        }
+        DirectInput::PointerUp { .. } => {
+            let target = match pressed.remove(phone_id) {
+                Some(active) => active,
+                None => resolve_live()?,
+            };
+            send(target, input)
+        }
+        DirectInput::Scroll { .. } => {
+            let target = resolve_live()?;
+            send(target, input)
+        }
+    }
 }
 
 /// Dispatch a real-time pointer/scroll event directly to a macOS-window-backed
@@ -483,33 +524,38 @@ pub fn dispatch_direct(info: &PhoneInfo, input: DirectInput) -> Result<(), Strin
     if info.platform == PhonePlatform::Android {
         return scrcpy::dispatch_direct(info, input);
     }
-    let (target, bounds, content) =
-        direct_window(info, matches!(input, DirectInput::PointerDown { .. }))?;
     let screen = info.screen_size;
-    match input {
-        DirectInput::PointerDown { x, y, click_count } => {
-            let pt = window_input::phone_to_window_point((x, y), screen, content);
-            window_input::pointer_down(target, bounds, pt, click_count)
-        }
-        DirectInput::PointerDrag { x, y } => {
-            let pt = window_input::phone_to_window_point((x, y), screen, content);
-            window_input::pointer_drag(target, bounds, pt)
-        }
-        DirectInput::PointerUp { x, y, click_count } => {
-            let pt = window_input::phone_to_window_point((x, y), screen, content);
-            window_input::pointer_up(target, bounds, pt, click_count)
-        }
-        DirectInput::Scroll {
-            x,
-            y,
-            dx,
-            dy,
-            phase,
-        } => {
-            let pt = window_input::phone_to_window_point((x, y), screen, content);
-            window_input::scroll_wheel(target, bounds, pt, dx, dy, phase)
-        }
-    }
+    let mut pressed = pressed_targets().lock().unwrap_or_else(|e| e.into_inner());
+    dispatch_with_press_tracking(
+        &mut pressed,
+        &info.id,
+        input,
+        || direct_window(info),
+        |(target, bounds, content), input| match input {
+            DirectInput::PointerDown { x, y, click_count } => {
+                let pt = window_input::phone_to_window_point((x, y), screen, content);
+                window_input::pointer_down(target, bounds, pt, click_count)
+            }
+            DirectInput::PointerDrag { x, y } => {
+                let pt = window_input::phone_to_window_point((x, y), screen, content);
+                window_input::pointer_drag(target, bounds, pt)
+            }
+            DirectInput::PointerUp { x, y, click_count } => {
+                let pt = window_input::phone_to_window_point((x, y), screen, content);
+                window_input::pointer_up(target, bounds, pt, click_count)
+            }
+            DirectInput::Scroll {
+                x,
+                y,
+                dx,
+                dy,
+                phase,
+            } => {
+                let pt = window_input::phone_to_window_point((x, y), screen, content);
+                window_input::scroll_wheel(target, bounds, pt, dx, dy, phase)
+            }
+        },
+    )
 }
 
 /// Queue a Viewer input job onto a dedicated FIFO worker thread per phone so
@@ -561,6 +607,10 @@ pub fn shown(id: &str, cx: &gpui::App) -> bool {
 /// uses it and nothing shows it ([`shown`]); using or showing it again
 /// starts them on demand.
 pub fn released(phone_id: &str) {
+    pressed_targets()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(phone_id);
     if let Some(udid) = phone_id.strip_prefix("ios-usb:") {
         ios_usb::stop_tunnels(udid);
     }
@@ -597,5 +647,82 @@ mod tests {
         .unwrap();
         assert!(out.status.success());
         assert_eq!(out.stdout.len(), 256 * 1024);
+    }
+
+    #[test]
+    fn direct_press_releases_original_target_even_if_lookup_becomes_ambiguous() {
+        let mut pressed = HashMap::new();
+        let mut sent: Vec<(u32, &'static str)> = Vec::new();
+        let tag = |i: &DirectInput| match i {
+            DirectInput::PointerDown { .. } => "down",
+            DirectInput::PointerDrag { .. } => "drag",
+            DirectInput::PointerUp { .. } => "up",
+            DirectInput::Scroll { .. } => "scroll",
+        };
+
+        // Press succeeds on window 77.
+        dispatch_with_press_tracking(
+            &mut pressed,
+            "ios-sim:udid-1",
+            DirectInput::PointerDown {
+                x: 10.0,
+                y: 20.0,
+                click_count: 1,
+            },
+            || Ok(77u32),
+            |t, i| {
+                sent.push((t, tag(&i)));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        // Ambiguity appears mid-gesture: drag and release STILL finish on 77.
+        dispatch_with_press_tracking(
+            &mut pressed,
+            "ios-sim:udid-1",
+            DirectInput::PointerDrag { x: 15.0, y: 25.0 },
+            || Err("ambiguous".into()),
+            |t, i| {
+                sent.push((t, tag(&i)));
+                Ok(())
+            },
+        )
+        .unwrap();
+        dispatch_with_press_tracking(
+            &mut pressed,
+            "ios-sim:udid-1",
+            DirectInput::PointerUp {
+                x: 15.0,
+                y: 25.0,
+                click_count: 1,
+            },
+            || Err("ambiguous".into()),
+            |t, i| {
+                sent.push((t, tag(&i)));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        // Once released, any new press or scroll is refused while ambiguous.
+        let err = dispatch_with_press_tracking(
+            &mut pressed,
+            "ios-sim:udid-1",
+            DirectInput::PointerDown {
+                x: 10.0,
+                y: 20.0,
+                click_count: 1,
+            },
+            || Err("ambiguous".into()),
+            |t, i| {
+                sent.push((t, tag(&i)));
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "ambiguous");
+        assert_eq!(sent, vec![(77, "down"), (77, "drag"), (77, "up")]);
+        assert!(pressed.is_empty());
     }
 }

@@ -275,7 +275,10 @@ fn lookup_stream_window(info: &PhoneInfo) -> StreamWindow {
                     )
                 }
                 Err(ios_sim::SimulatorWindowError::NotFound) => StreamWindow::NotFound,
-                Err(ios_sim::SimulatorWindowError::Ambiguous(_)) => StreamWindow::Ambiguous,
+                Err(
+                    ios_sim::SimulatorWindowError::Ambiguous(_)
+                    | ios_sim::SimulatorWindowError::PeersUnavailable,
+                ) => StreamWindow::Ambiguous,
             }
         }
         _ => StreamWindow::NotFound,
