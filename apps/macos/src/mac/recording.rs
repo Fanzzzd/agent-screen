@@ -259,20 +259,7 @@ impl<R> Shared<R> {
         taken
     }
 
-    /// Wait until every in-flight start and finalization has finished. Each
-    /// underlying ScreenCaptureKit call and mux export has its own bounded
-    /// timeout, so shutdown never truncates a legitimate finalizer; a second
-    /// SIGTERM still exits immediately.
-    fn wait_idle_forever(&self) {
-        let all = self.lock();
-        let _all = self
-            .idle
-            .wait_while(all, |all| all.in_flight > 0)
-            .unwrap_or_else(|e| e.into_inner());
-    }
-
     /// Wait until no start or finalization is in flight, at most `limit`.
-    #[cfg(test)]
     fn wait_idle(&self, limit: Duration) -> bool {
         let all = self.lock();
         let (all, _) = self
@@ -427,19 +414,54 @@ fn sound_filter(
 
 /// Stop a recording stream, detach its recording output (retrying detachment
 /// after a second stop if the first removal errored), and drain any delegate
-/// completion callback before unlinking partial files.
+/// completion callback. Returns `true` only when either output removal
+/// succeeded or the delegate confirmed termination, so callers never unlink a
+/// partial file while a timed-out native writer could still recreate it.
 fn stop_and_detach(
     stream: &SCStream,
     output: &SCRecordingOutput,
     finished: &mpsc::Receiver<Result<(), String>>,
     drain: Duration,
-) {
+) -> bool {
     let _ = stream.stop_capture();
-    if stream.remove_recording_output(output).is_err() {
+    let detached = if stream.remove_recording_output(output).is_ok() {
+        true
+    } else {
         let _ = stream.stop_capture();
-        let _ = stream.remove_recording_output(output);
+        stream.remove_recording_output(output).is_ok()
+    };
+    let completed = finished.recv_timeout(drain).is_ok();
+    detached || completed
+}
+
+/// Tear down an unpromoted stream/output and remove `file` once teardown or
+/// delegate completion is confirmed. If both detachment attempts fail and the
+/// delegate wait times out, defer unlinking to a background watcher waiting on
+/// the delegate so a late native writer cannot recreate an orphan file after
+/// premature removal.
+fn cleanup_partial_output(
+    stream: SCStream,
+    output: SCRecordingOutput,
+    finished: mpsc::Receiver<Result<(), String>>,
+    file: PathBuf,
+    drain: Duration,
+) {
+    if stop_and_detach(&stream, &output, &finished, drain) {
+        let _ = std::fs::remove_file(&file);
+        return;
     }
-    let _ = finished.recv_timeout(drain);
+    log::warn!(
+        "recording teardown did not confirm detach or delegate completion for {}; deferring partial cleanup",
+        file.display()
+    );
+    let _ = std::thread::Builder::new()
+        .name("recording-deferred-cleanup".into())
+        .spawn(move || {
+            let _ = finished.recv();
+            let _ = stream.stop_capture();
+            let _ = stream.remove_recording_output(&output);
+            let _ = std::fs::remove_file(&file);
+        });
 }
 
 /// Start the sound stream for display `id`, writing to `file`.
@@ -490,8 +512,13 @@ fn start_sound(id: DisplayId, file: &Path) -> Result<Sound, String> {
         .add_recording_output(&output)
         .map_err(|e| e.to_string())?;
     if let Err(error) = stream.start_capture() {
-        stop_and_detach(&stream, &output, &finished, Duration::from_secs(2));
-        let _ = std::fs::remove_file(file);
+        cleanup_partial_output(
+            stream,
+            output,
+            finished,
+            file.to_path_buf(),
+            Duration::from_secs(2),
+        );
         return Err(error.to_string());
     }
     let heard = Arc::new(Mutex::new(
@@ -699,7 +726,7 @@ pub fn start_reserved(
         .mode(0o600)
         .open(&timeline)
         .map_err(|e| format!("can't write {}: {e}", timeline.display()))?;
-    let mut partial = PartialFiles(vec![timeline.clone(), video.clone(), sound_file.clone()]);
+    let mut partial = PartialFiles(vec![timeline.clone(), video.clone()]);
     let mut writer = BufWriter::new(file);
     writeln!(
         writer,
@@ -717,14 +744,18 @@ pub fn start_reserved(
     .map_err(|e| e.to_string())?;
     writer.flush().map_err(|e| e.to_string())?;
     if let Err(error) = stream.start_capture() {
-        stop_and_detach(&stream, &output, &finished, Duration::from_secs(5));
         drop(writer);
+        partial.keep();
+        let _ = std::fs::remove_file(&timeline);
+        cleanup_partial_output(stream, output, finished, video, Duration::from_secs(5));
         return Err(error.to_string());
     }
     if ticket.0.is_cancelled() {
         // Stop video immediately without starting the blocking sound stream.
-        stop_and_detach(&stream, &output, &finished, Duration::from_secs(5));
         drop(writer);
+        partial.keep();
+        let _ = std::fs::remove_file(&timeline);
+        cleanup_partial_output(stream, output, finished, video, Duration::from_secs(5));
         return Err(CANCELLED.into());
     }
     let sound = match start_sound(id, &sound_file) {
@@ -783,7 +814,7 @@ pub fn start_reserved(
 fn discard(recording: Recording) {
     let Recording {
         sound,
-        sound_file,
+        sound_file: _,
         stream,
         output,
         video,
@@ -798,23 +829,21 @@ fn discard(recording: Recording) {
                 sound
                     .running
                     .store(false, std::sync::atomic::Ordering::Relaxed);
-                stop_and_detach(
-                    &sound.stream,
-                    &sound.output,
-                    &sound.finished,
+                cleanup_partial_output(
+                    sound.stream,
+                    sound.output,
+                    sound.finished,
+                    sound.file,
                     Duration::from_secs(5),
                 );
-                let _ = std::fs::remove_file(&sound.file);
             })
         });
-        stop_and_detach(&stream, &output, &finished, Duration::from_secs(5));
+        cleanup_partial_output(stream, output, finished, video, Duration::from_secs(5));
         if let Some(handle) = sound_handle {
             let _ = handle.join();
         }
     });
     drop(writer);
-    let _ = std::fs::remove_file(&sound_file);
-    let _ = std::fs::remove_file(&video);
     let _ = std::fs::remove_file(&timeline);
 }
 
@@ -887,21 +916,28 @@ pub fn pointer(
     });
 }
 
+/// Bounded shutdown budget for `stop_all()` so Quit and first-SIGTERM wait
+/// for parallel finalizers without hanging indefinitely on a stalled native
+/// call or filesystem operation. A second SIGTERM still exits immediately.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(180);
+
 /// Finish every recording before the app quits: refuse new ones, cancel
-/// those still starting, finalize active ones in parallel, and wait until
-/// every in-flight start or finalization finishes (each ScreenCaptureKit call
-/// and mux export has its own bounded timeout; a second SIGTERM exits at
-/// once). Blocking, and safe to call again.
+/// those still starting, finalize active ones in parallel on detached threads,
+/// and wait up to `SHUTDOWN_WAIT` for all in-flight starts and finalizers to
+/// settle. Blocking, and safe to call again.
 pub fn stop_all() {
     let active = RECORDINGS.begin_shutdown();
-    std::thread::scope(|scope| {
-        for rec in active {
-            scope.spawn(move || {
-                finish(rec);
-            });
-        }
-    });
-    RECORDINGS.wait_idle_forever();
+    for rec in active {
+        std::thread::spawn(move || {
+            finish(rec);
+        });
+    }
+    if !RECORDINGS.wait_idle(SHUTDOWN_WAIT) {
+        log::warn!(
+            "recording shutdown reached {} s with finalizers still in flight; quitting anyway",
+            SHUTDOWN_WAIT.as_secs()
+        );
+    }
 }
 
 fn finish(mut active: Finishing<'_, Recording>) -> Done {
