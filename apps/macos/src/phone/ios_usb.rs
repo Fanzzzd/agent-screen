@@ -28,8 +28,12 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(600);
 const DEVICECTL_TIMEOUT: Duration = Duration::from_secs(4);
 const IDEVICE_TIMEOUT: Duration = Duration::from_secs(3);
-const TUNNEL_BIND_TIMEOUT: Duration = Duration::from_millis(250);
+const TUNNEL_BIND_TIMEOUT: Duration = Duration::from_millis(400);
 const TUNNEL_BIND_ATTEMPTS: usize = 3;
+
+unsafe extern "C" {
+    fn SSPidListensOnTcpPort(pid: i32, port: u16) -> bool;
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ResolvedPort {
@@ -72,6 +76,11 @@ struct WdaState {
     /// Incremented on every `connected_udids` change so in-flight requests
     /// from an older topology cannot repopulate cleared caches.
     topology_epoch: u64,
+    /// Per-UDID generation bumped by [`stop_tunnels`] so a tunnel spawned
+    /// off-lock before release cannot be installed after release.
+    stop_gen: HashMap<String, u64>,
+    /// Global generation bumped by [`shutdown_tunnels`].
+    shutdown_gen: u64,
     /// Tunnels an earlier run's ledger listed, read before this run can
     /// start one, until [`reap_leftover_tunnels`] has checked them.
     leftovers: Vec<TunnelRecord>,
@@ -119,15 +128,32 @@ impl WdaState {
         true
     }
 
+    fn stop_token(&self, udid: &str) -> (u64, u64) {
+        (
+            self.shutdown_gen,
+            self.stop_gen.get(udid).copied().unwrap_or(0),
+        )
+    }
+
+    fn bump_stop_gen(&mut self, udid: &str) {
+        self.stop_gen
+            .entry(udid.to_string())
+            .and_modify(|g| *g = g.wrapping_add(1))
+            .or_insert(1);
+    }
+
+    fn route_is_valid(&self, udid: &str, route: ResolvedPort) -> bool {
+        if !route.shared {
+            return true;
+        }
+        self.topology_epoch == route.epoch && self.allows_shared_port_for(udid)
+    }
+
     fn can_cache(&self, udid: &str, route: ResolvedPort) -> bool {
         if self.topology_epoch != route.epoch {
             return false;
         }
-        if route.shared {
-            self.allows_shared_port_for(udid)
-        } else {
-            true
-        }
+        self.route_is_valid(udid, route)
     }
 
     fn record_session(&mut self, udid: &str, route: ResolvedPort, sid: String) {
@@ -515,24 +541,29 @@ fn resolve_existing_port(
     })
 }
 
+fn pid_listens_on_port(pid: u32, port: u16) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `SSPidListensOnTcpPort` queries macOS libproc for `pid`'s open
+    // socket descriptors using bounded buffers and takes no caller pointers.
+    unsafe { SSPidListensOnTcpPort(pid, port) }
+}
+
 fn wait_for_tunnel_bind(child: &mut Child, port: u16, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
+    let pid = child.id();
     loop {
         if child.try_wait().ok().flatten().is_some() {
             return false;
         }
-        match TcpListener::bind(("127.0.0.1", port)) {
-            // Port is now bound; confirm our child is still alive.
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                return child.try_wait().ok().flatten().is_none();
-            }
-            Ok(listener) => drop(listener),
-            Err(_) => {}
+        if pid_listens_on_port(pid, port) {
+            return child.try_wait().ok().flatten().is_none();
         }
         if Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(15));
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -599,6 +630,43 @@ fn spawn_verified_tunnel_with(
     None
 }
 
+/// Install a verified tunnel unless `stop_tunnels`/`shutdown_tunnels` ran while
+/// spawning or another thread already installed a live tunnel for `udid`.
+fn install_tunnel(
+    state_mutex: &Mutex<WdaState>,
+    udid: &str,
+    is_mjpeg: bool,
+    spawn_token: (u64, u64),
+    mut tunnel: Tunnel,
+    persist_ledger: bool,
+) -> Option<(u16, u64)> {
+    let port = tunnel.port;
+    let mut st = state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    st.pending_ports.remove(&port);
+    if st.stop_token(udid) != spawn_token {
+        drop(st);
+        let _ = tunnel.child.kill();
+        let _ = tunnel.child.wait();
+        return None;
+    }
+    if let Some(existing_port) = st.live_tunnel_port(udid, is_mjpeg) {
+        let epoch = st.topology_epoch;
+        drop(st);
+        let _ = tunnel.child.kill();
+        let _ = tunnel.child.wait();
+        return Some((existing_port, epoch));
+    }
+    if is_mjpeg {
+        st.mjpeg_tunnels.insert(udid.to_string(), tunnel);
+    } else {
+        st.tunnels.insert(udid.to_string(), tunnel);
+    }
+    if persist_ledger {
+        save_ledger(&st);
+    }
+    Some((port, st.topology_epoch))
+}
+
 /// Resolve a localhost port reaching WDA for `udid` while a session uses the
 /// phone, starting a verified per-UDID `iproxy` tunnel that lasts until
 /// [`stop_tunnels`].
@@ -606,26 +674,12 @@ fn resolve_wda_port(udid: &str) -> Option<ResolvedPort> {
     if let Some(route) = existing_wda_port(udid) {
         return Some(route);
     }
-    let mut tunnel = spawn_verified_tunnel(state(), udid, false)?;
-    let port = tunnel.port;
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    // Another thread may have installed a tunnel while we spawned.
-    if let Some(existing_port) = st.live_tunnel_port(udid, false) {
-        st.pending_ports.remove(&port);
-        let epoch = st.topology_epoch;
-        drop(st);
-        let _ = tunnel.child.kill();
-        let _ = tunnel.child.wait();
-        return Some(ResolvedPort {
-            port: existing_port,
-            epoch,
-            shared: false,
-        });
-    }
-    st.tunnels.insert(udid.to_string(), tunnel);
-    st.pending_ports.remove(&port);
-    save_ledger(&st);
-    let epoch = st.topology_epoch;
+    let spawn_token = state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stop_token(udid);
+    let tunnel = spawn_verified_tunnel(state(), udid, false)?;
+    let (port, epoch) = install_tunnel(state(), udid, false, spawn_token, tunnel, true)?;
     Some(ResolvedPort {
         port,
         epoch,
@@ -688,8 +742,48 @@ fn parse_local_port(url: &str) -> Option<u16> {
     port_str.parse().ok()
 }
 
+fn ensure_route_valid_in(
+    state_mutex: &Mutex<WdaState>,
+    udid: &str,
+    route: ResolvedPort,
+) -> Result<(), String> {
+    if !route.shared {
+        return Ok(());
+    }
+    let st = state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    if st.route_is_valid(udid, route) {
+        Ok(())
+    } else {
+        Err(
+            "USB iPhone topology changed while routing WebDriverAgent; retry on dedicated tunnel"
+                .to_string(),
+        )
+    }
+}
+
+fn wda_get_for(
+    udid: &str,
+    route: ResolvedPort,
+    path: &str,
+    timeout: Duration,
+) -> Result<Value, String> {
+    ensure_route_valid_in(state(), udid, route)?;
+    wda_get_json(route.port, path, timeout)
+}
+
+fn wda_post_for(
+    udid: &str,
+    route: ResolvedPort,
+    path: &str,
+    body: &Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    ensure_route_valid_in(state(), udid, route)?;
+    wda_post_json(route.port, path, body, timeout)
+}
+
 fn probe_wda(route: ResolvedPort, udid: &str) -> Option<(u32, u32)> {
-    let status = wda_get_json(route.port, "/status", PROBE_TIMEOUT).ok()?;
+    let status = wda_get_for(udid, route, "/status", PROBE_TIMEOUT).ok()?;
     if let Some(sid) = status.get("sessionId").and_then(Value::as_str)
         && !sid.is_empty()
     {
@@ -744,12 +838,12 @@ fn wda_session_get(
     timeout: Duration,
 ) -> Result<Value, String> {
     let sid = ensure_session(route, udid)?;
-    match wda_get_json(route.port, &format!("/session/{sid}{suffix}"), timeout) {
+    match wda_get_for(udid, route, &format!("/session/{sid}{suffix}"), timeout) {
         Ok(v) => Ok(v),
         Err(e) if is_stale_session_error(&e) => {
             invalidate_session(udid, route.port);
             let sid = ensure_session(route, udid)?;
-            wda_get_json(route.port, &format!("/session/{sid}{suffix}"), timeout)
+            wda_get_for(udid, route, &format!("/session/{sid}{suffix}"), timeout)
         }
         Err(e) => Err(e),
     }
@@ -763,8 +857,9 @@ fn wda_session_post(
     timeout: Duration,
 ) -> Result<Value, String> {
     let sid = ensure_session(route, udid)?;
-    match wda_post_json(
-        route.port,
+    match wda_post_for(
+        udid,
+        route,
         &format!("/session/{sid}{suffix}"),
         body,
         timeout,
@@ -773,8 +868,9 @@ fn wda_session_post(
         Err(e) if is_stale_session_error(&e) => {
             invalidate_session(udid, route.port);
             let sid = ensure_session(route, udid)?;
-            wda_post_json(
-                route.port,
+            wda_post_for(
+                udid,
+                route,
                 &format!("/session/{sid}{suffix}"),
                 body,
                 timeout,
@@ -814,6 +910,7 @@ fn query_wda_window_size(route: ResolvedPort, udid: &str, timeout: Duration) -> 
 }
 
 fn ensure_session(route: ResolvedPort, udid: &str) -> Result<String, String> {
+    ensure_route_valid_in(state(), udid, route)?;
     if let Some(existing) = state()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -823,7 +920,7 @@ fn ensure_session(route: ResolvedPort, udid: &str) -> Result<String, String> {
     {
         return Ok(existing);
     }
-    if let Ok(status) = wda_get_json(route.port, "/status", HTTP_TIMEOUT)
+    if let Ok(status) = wda_get_for(udid, route, "/status", HTTP_TIMEOUT)
         && let Some(sid) = status.get("sessionId").and_then(Value::as_str)
         && !sid.is_empty()
     {
@@ -834,7 +931,7 @@ fn ensure_session(route: ResolvedPort, udid: &str) -> Result<String, String> {
         return Ok(sid.to_string());
     }
     let body = json!({ "capabilities": {} });
-    let resp = wda_post_json(route.port, "/session", &body, HTTP_TIMEOUT)?;
+    let resp = wda_post_for(udid, route, "/session", &body, HTTP_TIMEOUT)?;
     let sid = resp
         .get("sessionId")
         .and_then(Value::as_str)
@@ -852,7 +949,7 @@ fn require_wda_port(udid: &str) -> Result<ResolvedPort, String> {
     let route = resolve_wda_port(udid).ok_or_else(|| {
         "WebDriverAgent is not reachable; start WDA on port 8100 or install iproxy (libimobiledevice).".to_string()
     })?;
-    wda_get_json(route.port, "/status", Duration::from_secs(2)).map_err(|e| {
+    wda_get_for(udid, route, "/status", Duration::from_secs(2)).map_err(|e| {
         format!(
             "WebDriverAgent not responding on 127.0.0.1:{} ({e}). Run WebDriverAgentRunner on the iPhone via Xcode or set AGENTSCREEN_WDA_URL.",
             route.port
@@ -890,7 +987,7 @@ fn scale_for(route: ResolvedPort, udid: &str, pixel_size: Option<(u32, u32)>) ->
 /// Capture a screenshot PNG via WDA `GET /screenshot`.
 pub fn capture(udid: &str) -> Result<PhoneShot, String> {
     let route = require_wda_port(udid)?;
-    let resp = wda_get_json(route.port, "/screenshot", HTTP_TIMEOUT)?;
+    let resp = wda_get_for(udid, route, "/screenshot", HTTP_TIMEOUT)?;
     let b64 = resp
         .get("value")
         .and_then(Value::as_str)
@@ -908,7 +1005,7 @@ pub fn capture(udid: &str) -> Result<PhoneShot, String> {
 pub fn ui_tree(udid: &str) -> Result<PhoneTree, String> {
     let route = require_wda_port(udid)?;
     let scale = scale_for(route, udid, None);
-    let resp = wda_get_json(route.port, "/source", HTTP_TIMEOUT)?;
+    let resp = wda_get_for(udid, route, "/source", HTTP_TIMEOUT)?;
     let xml = resp
         .get("value")
         .and_then(Value::as_str)
@@ -1025,7 +1122,7 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
                 .ok_or_else(|| format!("unsupported phone key: {key_str}"))?;
             match key {
                 PhoneKey::Home => {
-                    wda_post_json(route.port, "/wda/homescreen", &json!({}), HTTP_TIMEOUT)?;
+                    wda_post_for(udid, route, "/wda/homescreen", &json!({}), HTTP_TIMEOUT)?;
                 }
                 PhoneKey::Lock | PhoneKey::Power | PhoneKey::Sleep => {
                     wda_session_post(route, udid, "/wda/lock", &json!({}), HTTP_TIMEOUT)?;
@@ -1105,7 +1202,7 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
             wda_session_post(route, udid, "/url", &json!({ "url": url }), HTTP_TIMEOUT)?;
         }
         ActionKind::ListApps => {
-            if let Ok(resp) = wda_get_json(route.port, "/wda/activeAppInfo", HTTP_TIMEOUT)
+            if let Ok(resp) = wda_get_for(udid, route, "/wda/activeAppInfo", HTTP_TIMEOUT)
                 && let Some(bundle) = resp.pointer("/value/bundleId").and_then(Value::as_str)
             {
                 apps = Some(vec![bundle.to_string()]);
@@ -1132,6 +1229,9 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
 /// nothing when no tunnel is up, and waits for the exits on a thread.
 pub fn stop_tunnels(udid: &str) {
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    // Always bump `stop_gen` even if no tunnel is installed yet so an off-lock
+    // spawn in flight for `udid` is discarded rather than installed after release.
+    st.bump_stop_gen(udid);
     if !st.tunnels.contains_key(udid) && !st.mjpeg_tunnels.contains_key(udid) {
         return;
     }
@@ -1160,6 +1260,7 @@ pub fn stop_tunnels(udid: &str) {
 /// Tear down any spawned `iproxy` tunnels when Agent Screen quits.
 pub fn shutdown_tunnels() {
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    st.shutdown_gen = st.shutdown_gen.wrapping_add(1);
     for (_, mut tunnel) in st.tunnels.drain() {
         let _ = tunnel.child.kill();
         let _ = tunnel.child.wait();
@@ -1275,19 +1376,12 @@ pub fn resolve_mjpeg_port(udid: &str) -> Option<u16> {
     }) {
         return Some(route.port);
     }
-    let mut tunnel = spawn_verified_tunnel(state(), udid, true)?;
-    let port = tunnel.port;
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing_port) = st.live_tunnel_port(udid, true) {
-        st.pending_ports.remove(&port);
-        drop(st);
-        let _ = tunnel.child.kill();
-        let _ = tunnel.child.wait();
-        return Some(existing_port);
-    }
-    st.mjpeg_tunnels.insert(udid.to_string(), tunnel);
-    st.pending_ports.remove(&port);
-    save_ledger(&st);
+    let spawn_token = state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stop_token(udid);
+    let tunnel = spawn_verified_tunnel(state(), udid, true)?;
+    let (port, _) = install_tunnel(state(), udid, true, spawn_token, tunnel, true)?;
     Some(port)
 }
 
@@ -1565,10 +1659,15 @@ mod tests {
             "shared port must be rejected when a second phone connects during probe"
         );
 
-        // 1 -> 0: zero connected devices disables shared ports too.
+        // Expired shared route is rejected before any follow-up HTTP request.
+        assert!(ensure_route_valid_in(&st_mutex, "A", sole).is_err());
+
+        // 2 -> 1 -> 0: verify genuine 1 -> 0 transition disables shared ports.
         {
             let mut st = st_mutex.lock().unwrap();
-            st.publish_connected_udids(4, udids(&[]));
+            assert!(st.publish_connected_udids(4, udids(&["A"])));
+            assert!(st.allows_shared_port_for("A"));
+            assert!(st.publish_connected_udids(5, udids(&[])));
             assert!(!st.allows_shared_port_for("A"));
             assert!(!st.mjpeg_port_is_valid("A", DEFAULT_MJPEG_PORT));
         }
@@ -1579,7 +1678,7 @@ mod tests {
     }
 
     #[test]
-    fn tunnel_allocator_skips_occupied_ports_and_rejects_failed_bind() {
+    fn tunnel_allocator_skips_occupied_ports_verifies_pid_ownership_and_guards_release() {
         let st_mutex = Mutex::new(WdaState::new_with_leftovers(Vec::new()));
         // Hold 8101 externally to simulate another phone/override already using it.
         let occupied = TcpListener::bind(("127.0.0.1", 8101)).ok();
@@ -1596,17 +1695,62 @@ mod tests {
         assert!(st_mutex.lock().unwrap().pending_ports.contains(&picked));
         st_mutex.lock().unwrap().pending_ports.remove(&picked);
 
-        // A child that exits immediately (e.g. iproxy bind failure) must never
-        // return a port and must release pending_ports cleanly.
-        let failed = spawn_verified_tunnel_with(
+        // Ownership check: our own listener matches our PID, never another live child.
+        let probe_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral");
+        let probe_port = probe_listener.local_addr().unwrap().port();
+        assert!(pid_listens_on_port(std::process::id(), probe_port));
+        let mut live_impostor = dummy_tunnel(probe_port);
+        assert!(
+            !wait_for_tunnel_bind(
+                &mut live_impostor.child,
+                probe_port,
+                Duration::from_millis(60)
+            ),
+            "a live child that does not own the listener must be rejected"
+        );
+        let _ = live_impostor.child.kill();
+        let _ = live_impostor.child.wait();
+        drop(probe_listener);
+
+        // Live-child bind race: another process binds the reserved port while
+        // the child stays alive; verification must reject it and release pending_ports.
+        let race_holders: Mutex<Vec<TcpListener>> = Mutex::new(Vec::new());
+        let collided = spawn_verified_tunnel_with(
             &st_mutex,
             false,
             &env_ports,
             Duration::from_millis(60),
-            |_| Command::new("/usr/bin/false").spawn().ok(),
+            |port| {
+                if let Ok(l) = TcpListener::bind(("127.0.0.1", port)) {
+                    race_holders.lock().unwrap().push(l);
+                }
+                Command::new("sleep")
+                    .arg("30")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok()
+            },
         );
-        assert!(failed.is_none());
+        assert!(
+            collided.is_none(),
+            "must reject port owned by another process"
+        );
         assert!(st_mutex.lock().unwrap().pending_ports.is_empty());
+        drop(race_holders);
+
+        // Pending spawn race with stop_tunnels: bumping stop_gen while a spawn
+        // is in flight prevents installing the tunnel and cleans up pending_ports.
+        let spawn_token = st_mutex.lock().unwrap().stop_token("A");
+        let pending = dummy_tunnel(8150);
+        st_mutex.lock().unwrap().pending_ports.insert(8150);
+        st_mutex.lock().unwrap().bump_stop_gen("A");
+        let installed = install_tunnel(&st_mutex, "A", false, spawn_token, pending, false);
+        assert!(installed.is_none());
+        let st = st_mutex.lock().unwrap();
+        assert!(!st.tunnels.contains_key("A"));
+        assert!(!st.pending_ports.contains(&8150));
         drop(occupied);
     }
 

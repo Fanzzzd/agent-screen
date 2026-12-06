@@ -1220,7 +1220,12 @@ fn run_wda_mjpeg_loop(
                 break;
             }
             match stream.read(&mut chunk) {
-                Ok(0) => break,
+                Ok(0) => {
+                    if !ios_usb::mjpeg_port_is_valid(udid, port) {
+                        route_changed = true;
+                    }
+                    break;
+                }
                 Ok(n) => {
                     consecutive_timeouts = 0;
                     acc.extend_from_slice(&chunk[..n]);
@@ -1241,6 +1246,12 @@ fn run_wda_mjpeg_loop(
                     if let Some(jpg) = newest
                         && let Ok((pb, _, _)) = frame::decode_to_pixel_buffer(&jpg, Some(max_dim))
                     {
+                        // Re-check after decoding so a topology change during
+                        // decode never publishes a frame from a shared port.
+                        if !ios_usb::mjpeg_port_is_valid(udid, port) {
+                            route_changed = true;
+                            break;
+                        }
                         published_any = true;
                         empty_route_changes = 0;
                         push_active.store(true, Ordering::Relaxed);
@@ -1260,13 +1271,22 @@ fn run_wda_mjpeg_loop(
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) =>
                 {
+                    if !ios_usb::mjpeg_port_is_valid(udid, port) {
+                        route_changed = true;
+                        break;
+                    }
                     consecutive_timeouts += 1;
                     if consecutive_timeouts > 10 && !push_active.load(Ordering::Relaxed) {
                         break;
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(_) => {
+                    if !ios_usb::mjpeg_port_is_valid(udid, port) {
+                        route_changed = true;
+                    }
+                    break;
+                }
             }
         }
         push_active.store(false, Ordering::Relaxed);
