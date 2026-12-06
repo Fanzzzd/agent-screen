@@ -7401,10 +7401,12 @@ impl super::values::ValueAccess for AxValues<'_> {
         off(self.cx, move || ax::string_attribute(item.get(), "AXValue")).await
     }
 
-    async fn read_within(&mut self, budget: Duration) -> Option<String> {
+    async fn read_until(&mut self, deadline: Duration) -> Option<String> {
         let item = ax::Sendable(self.element.clone());
+        let started = self.started;
         off(self.cx, move || {
-            ax::string_attribute_with_timeout(item.get(), "AXValue", budget)
+            let remaining = deadline.checked_sub(started.elapsed())?;
+            ax::string_attribute_with_timeout(item.get(), "AXValue", remaining)
         })
         .await
     }

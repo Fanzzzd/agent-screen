@@ -113,9 +113,11 @@ pub(super) trait ValueAccess {
     async fn type_popup(&mut self, keys: &str) -> Typed;
     async fn set(&mut self, value: &str) -> Set;
     async fn read(&mut self) -> Option<String>;
-    /// Read `AXValue` with a per-call timeout bounded by `budget` so a slow
-    /// Accessibility IPC cannot overrun a settle budget.
-    async fn read_within(&mut self, budget: Duration) -> Option<String>;
+    /// Read `AXValue` only while `self.now() < deadline` (computing remaining
+    /// budget on the worker thread immediately before the AX call so executor
+    /// scheduling delay cannot start an IPC past `deadline`, and skipping the
+    /// IPC if remaining time is below `ax::MIN_READ_TIMEOUT`).
+    async fn read_until(&mut self, deadline: Duration) -> Option<String>;
     async fn confirm(&mut self) -> Confirm;
     async fn pause(&mut self, duration: Duration);
     /// Monotonic elapsed clock for settle budgets; fakes advance it
@@ -141,13 +143,18 @@ pub(super) enum InsertOutcome {
     Unchanged,
 }
 
+/// Shortest remaining budget worth starting an AX read for (matches
+/// `ax::MIN_READ_TIMEOUT` so a sub-10 ms remainder is never rounded up past
+/// the caller's deadline).
+const MIN_READ_BUDGET: Duration = crate::mac::ax::MIN_READ_TIMEOUT;
+
 /// Whether text inserted through `AXSelectedText` shows in `AXValue`. An
 /// app may show it a moment after the write returns, so poll strictly within
 /// `INSERT_BUDGET`: pass the remaining budget to every `read` call so slow AX
-/// IPCs cannot overrun the budget, never start a read at or past the deadline,
-/// and check Takeover before and after every read. Once a readable value has
-/// been seen (`before` or any poll), a subsequent `None` (AX timeout) never
-/// counts as success.
+/// IPCs cannot overrun the budget, never start a read with less than
+/// `MIN_READ_BUDGET` left, and check Takeover before and after every read.
+/// Once a readable value has been seen (`before` or any poll), a subsequent
+/// `None` (AX timeout) never counts as success.
 pub(super) fn inserted(
     before: Option<&str>,
     value: &str,
@@ -169,7 +176,7 @@ pub(super) fn inserted(
             return InsertOutcome::Stopped;
         }
         let remaining = INSERT_BUDGET.saturating_sub(elapsed());
-        if remaining.is_zero() {
+        if remaining < MIN_READ_BUDGET {
             return InsertOutcome::Unchanged;
         }
         let now = read(remaining);
@@ -187,7 +194,7 @@ pub(super) fn inserted(
             _ => {}
         }
         let remaining = INSERT_BUDGET.saturating_sub(elapsed());
-        if remaining <= INSERT_POLL {
+        if remaining < INSERT_POLL + MIN_READ_BUDGET {
             return InsertOutcome::Unchanged;
         }
         pause(INSERT_POLL);
@@ -512,17 +519,18 @@ async fn attribute(
     // Some elements, static text among them, report success and keep their
     // value; others report an error and change: read it back. An app may
     // apply the value a moment after the call returns, so keep reading strictly
-    // within `APPLY`, passing the remaining budget to every AX read and never
-    // starting a read at or past the deadline.
+    // within `APPLY`, passing the absolute deadline to `read_until` so the
+    // worker thread recomputes remaining budget right before the AX IPC and
+    // skips any read with less than `MIN_READ_BUDGET` left.
     let deadline = access.now() + APPLY;
     let mut saw_readable = false;
     let mut shown = None;
     loop {
         let remaining = deadline.saturating_sub(access.now());
-        if remaining.is_zero() {
+        if remaining < MIN_READ_BUDGET {
             break;
         }
-        shown = access.read_within(remaining).await;
+        shown = access.read_until(deadline).await;
         check(access, display)?;
         if shown.is_some() {
             saw_readable = true;
@@ -536,7 +544,7 @@ async fn attribute(
             _ => {}
         }
         let remaining = deadline.saturating_sub(access.now());
-        if remaining <= APPLY_POLL {
+        if remaining < APPLY_POLL + MIN_READ_BUDGET {
             break;
         }
         access.pause(APPLY_POLL).await;
@@ -614,6 +622,7 @@ mod tests {
         secure: bool,
         clock: Duration,
         read_cost: Duration,
+        hop_delay: Duration,
         read_budgets: Vec<Duration>,
         pauses: Vec<Duration>,
         facts: PopupFacts,
@@ -635,6 +644,7 @@ mod tests {
                 secure: false,
                 clock: Duration::ZERO,
                 read_cost: Duration::ZERO,
+                hop_delay: Duration::ZERO,
                 read_budgets: Vec::new(),
                 pauses: Vec::new(),
                 facts: PopupFacts {
@@ -699,17 +709,23 @@ mod tests {
             }
             next.map(Into::into)
         }
-        async fn read_within(&mut self, budget: Duration) -> Option<String> {
+        async fn read_until(&mut self, deadline: Duration) -> Option<String> {
             self.step("read");
-            self.read_budgets.push(budget);
-            let spent = self.read_cost.min(budget);
+            // Simulate executor hop delay BEFORE the worker computes remaining budget.
+            self.clock += self.hop_delay;
+            let remaining = deadline.saturating_sub(self.clock);
+            if remaining < MIN_READ_BUDGET {
+                return None;
+            }
+            self.read_budgets.push(remaining);
+            let spent = self.read_cost.min(remaining);
             self.clock += spent;
             let next = self.reads.pop_front().flatten();
             // The last answer holds.
             if self.reads.is_empty() {
                 self.reads.push_back(next);
             }
-            if self.read_cost > budget {
+            if self.read_cost > remaining {
                 // Simulated AX messaging timeout at the remaining budget.
                 return None;
             }
@@ -1253,8 +1269,7 @@ mod tests {
     fn slow_ax_reads_stay_strictly_within_set_value_budget() {
         // 550 ms reads: read 1 uses 550 ms (budget 1200 ms), pause 40 ms (590 ms),
         // read 2 uses 550 ms (budget 610 ms -> 1140 ms), pause 40 ms (1180 ms),
-        // read 3 gets budget 20 ms and times out at 1200 ms (never exceeding APPLY,
-        // and returning None after prior mismatch still fails).
+        // read 3 gets budget 20 ms (>= 10 ms floor) and times out at 1200 ms.
         let mut fake = field(&[Some("old")]);
         fake.read_cost = Duration::from_millis(550);
         let err = run(&mut fake, "new").unwrap_err();
@@ -1274,16 +1289,45 @@ mod tests {
                 Duration::from_millis(20),
             ]
         );
+        assert!(fake.read_budgets.iter().all(|&b| b >= MIN_READ_BUDGET));
 
-        // Near-budget read (1185 ms): remaining 15 ms <= APPLY_POLL, so no
-        // sleep and no second read at the deadline.
+        // 577 ms reads: after read 2 (1194 ms), remaining 6 ms < 10 ms floor,
+        // so NO third read is started (never rounded up to 10 ms past APPLY).
         let mut fake = field(&[Some("old")]);
-        fake.read_cost = Duration::from_millis(1185);
+        fake.read_cost = Duration::from_millis(577);
+        let err = run(&mut fake, "new").unwrap_err();
+        assert!(err.message.contains("shows \"old\""), "{}", err.message);
+        assert_eq!(reads(&fake), 2);
+        assert!(
+            fake.clock <= APPLY,
+            "elapsed {:?} > {:?}",
+            fake.clock,
+            APPLY
+        );
+
+        // Executor hop delay consuming the remaining margin skips the AX read
+        // instead of launching an IPC past the deadline.
+        let mut fake = field(&[Some("old")]);
+        fake.read_cost = Duration::from_millis(550);
+        fake.hop_delay = Duration::from_millis(15);
+        let _ = run(&mut fake, "new").unwrap_err();
+        assert!(fake.read_budgets.iter().all(|&b| b >= MIN_READ_BUDGET));
+        assert!(
+            fake.clock <= APPLY,
+            "elapsed {:?} > {:?}",
+            fake.clock,
+            APPLY
+        );
+
+        // Near-budget read (1155 ms): remaining 45 ms < APPLY_POLL + 10 ms, so
+        // no sleep and no second read at the deadline.
+        let mut fake = field(&[Some("old")]);
+        fake.read_cost = Duration::from_millis(1155);
         let err = run(&mut fake, "new").unwrap_err();
         assert!(err.message.contains("shows \"old\""), "{}", err.message);
         assert_eq!(reads(&fake), 1);
         assert!(fake.pauses.is_empty());
-        assert_eq!(fake.clock, Duration::from_millis(1185));
+        assert_eq!(fake.clock, Duration::from_millis(1155));
     }
 
     #[test]
@@ -1404,7 +1448,7 @@ mod tests {
             "elapsed {elapsed:?} > {INSERT_BUDGET:?}"
         );
         assert_eq!(reads, 20);
-        assert!(budgets.iter().all(|&b| !b.is_zero()));
+        assert!(budgets.iter().all(|&b| b >= MIN_READ_BUDGET));
 
         // Slow AX reads (350 ms each): read 1 uses 350 ms (budget 600 ms),
         // pause 30 ms (380 ms), read 2 gets remaining budget 220 ms and times
@@ -1425,6 +1469,22 @@ mod tests {
             budgets,
             vec![Duration::from_millis(600), Duration::from_millis(220)]
         );
+
+        // Near-budget read (565 ms): remaining 35 ms < INSERT_POLL + 10 ms,
+        // so no sleep and no sub-10 ms read rounded up past INSERT_BUDGET.
+        let (out, reads, elapsed, budgets) = insert_sim(
+            Some("a"),
+            "b",
+            false,
+            &[Some("a")],
+            Duration::from_millis(565),
+            usize::MAX,
+            None,
+        );
+        assert_eq!(out, InsertOutcome::Unchanged);
+        assert_eq!(reads, 1);
+        assert_eq!(elapsed, Duration::from_millis(565));
+        assert_eq!(budgets, vec![Duration::from_millis(600)]);
     }
 
     #[test]

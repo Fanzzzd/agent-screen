@@ -153,16 +153,45 @@ pub fn string_attribute(element: &AXUIElement, name: &str) -> Option<String> {
     )
 }
 
+fn try_string_attribute(element: &AXUIElement, name: &str) -> Result<Option<String>, AXError> {
+    let name = CFString::from_str(name);
+    let mut value: *const CFType = std::ptr::null();
+    let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
+    if matches!(error, AXError::NoValue | AXError::AttributeUnsupported)
+        || (error == AXError::Success && value.is_null())
+    {
+        return Ok(None);
+    }
+    if error != AXError::Success {
+        return Err(error);
+    }
+    let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value as *mut CFType)) };
+    value
+        .downcast_ref::<CFString>()
+        .map(|s| Some(s.to_string()))
+        .ok_or(AXError::Failure)
+}
+
+/// Shortest messaging timeout we ever pass to `AXUIElementSetMessagingTimeout`
+/// (since `0.0` resets to the 1 s global default). Callers check remaining
+/// budget against this floor and skip the read instead of rounding up past
+/// their deadline.
+pub const MIN_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// Read a string attribute with a per-call messaging timeout capped to
 /// `timeout`, always restoring the element's default messaging timeout (`0.0`)
-/// before returning. Clamps to at least 10 ms so `0.0` never silently resets to
-/// the system-wide 1 s timeout.
+/// before returning. Returns `None` immediately without calling Accessibility
+/// when `timeout < MIN_READ_TIMEOUT` so a small remaining budget is never
+/// rounded up past a caller's deadline.
 pub fn string_attribute_with_timeout(
     element: &AXUIElement,
     name: &str,
     timeout: std::time::Duration,
 ) -> Option<String> {
-    let secs = timeout.as_secs_f32().max(0.01);
+    if timeout < MIN_READ_TIMEOUT {
+        return None;
+    }
+    let secs = timeout.as_secs_f32();
     unsafe { element.set_messaging_timeout(secs) };
     let _reset = ResetOnDrop(|| {
         unsafe { element.set_messaging_timeout(0.0) };
@@ -440,12 +469,13 @@ fn enclosing_window_id_with_timeout(element: &AXUIElement, timeout: f32) -> Opti
 
 /// Strict enclosing-window walk without `AXWindow` fallback: walks `AXParent`
 /// up to 64 hops, stops immediately if it reaches an `AXSheet` whose window ID
-/// is unreadable (never climbing past a sheet into its host window), and
-/// returns `None` on any AX error or unresolved chain.
+/// is unreadable or any ancestor whose `AXRole` cannot be read (never climbing
+/// past an unverified sheet into its host window), and returns `None` on any
+/// AX error or unresolved chain.
 fn strict_enclosing_window_id_walk<T>(
     start: T,
     mut read_window_id: impl FnMut(&T) -> Option<u32>,
-    mut read_role: impl FnMut(&T) -> Option<String>,
+    mut read_role: impl FnMut(&T) -> Result<Option<String>, AXError>,
     mut read_parent: impl FnMut(&T) -> Result<Option<T>, AXError>,
 ) -> Option<u32> {
     let mut current = start;
@@ -453,8 +483,9 @@ fn strict_enclosing_window_id_walk<T>(
         if let Some(id) = read_window_id(&current) {
             return Some(id);
         }
-        if read_role(&current).as_deref() == Some("AXSheet") {
-            return None;
+        match read_role(&current) {
+            Ok(Some(role)) if role != "AXSheet" => {}
+            _ => return None,
         }
         match read_parent(&current) {
             Ok(Some(parent)) => current = parent,
@@ -480,7 +511,7 @@ fn strict_enclosing_window_id(element: &Element) -> Option<u32> {
             is_root = false;
             window_id(el)
         },
-        |el| string_attribute(el, "AXRole"),
+        |el| try_string_attribute(el, "AXRole"),
         |el| try_element_attribute(el, "AXParent"),
     )
 }
@@ -2499,12 +2530,16 @@ pub fn select_all(target: WindowTarget) -> bool {
         // window of a frontmost app holds focus: leave focus untouched.
         SelectAllTarget::Key => return false,
         // A background app with no focused element in this window: take the
-        // window's first text field and focus it.
+        // window's first text field and focus it ONLY if the app is still in
+        // the background right before writing `AXFocused` (after AX lookup and
+        // App Turn wait).
         SelectAllTarget::FirstText => {
             let window = window_or_sheet(target);
             window.and_then(|window| {
                 let field = first_text(&window, 0, &mut 0)?;
-                set_attribute(&field, "AXFocused", CFBoolean::new(true));
+                set_attribute_if(&field, "AXFocused", CFBoolean::new(true), || {
+                    super::input::front() != Some(target.pid)
+                })?;
                 Some(field)
             })
         }
@@ -3153,10 +3188,15 @@ mod focus_tests {
                 2 => Some(20),
                 _ => None,
             },
-            |&n| match n {
-                1 => Some("AXSheet".into()),
-                2 => Some("AXWindow".into()),
-                _ => Some("AXTextField".into()),
+            |&n| {
+                Ok(Some(
+                    match n {
+                        1 => "AXSheet",
+                        2 => "AXWindow",
+                        _ => "AXTextField",
+                    }
+                    .into(),
+                ))
             },
             |&n| Ok((n < 2).then_some(n + 1)),
         );
@@ -3167,10 +3207,29 @@ mod focus_tests {
         let got = strict_enclosing_window_id_walk(
             0usize,
             |&n| (n == 2).then_some(20),
+            |&n| {
+                Ok(Some(
+                    match n {
+                        1 => "AXSheet",
+                        2 => "AXWindow",
+                        _ => "AXTextField",
+                    }
+                    .into(),
+                ))
+            },
+            |&n| Ok((n < 2).then_some(n + 1)),
+        );
+        assert_eq!(got, None);
+
+        // Sheet whose AXRole read fails while AXParent succeeds stops instead
+        // of climbing to the host window (20).
+        let got = strict_enclosing_window_id_walk(
+            0usize,
+            |&n| (n == 2).then_some(20),
             |&n| match n {
-                1 => Some("AXSheet".into()),
-                2 => Some("AXWindow".into()),
-                _ => Some("AXTextField".into()),
+                1 => Err(AXError::CannotComplete),
+                2 => Ok(Some("AXWindow".into())),
+                _ => Ok(Some("AXTextField".into())),
             },
             |&n| Ok((n < 2).then_some(n + 1)),
         );
@@ -3180,7 +3239,7 @@ mod focus_tests {
         let got = strict_enclosing_window_id_walk(
             0usize,
             |_| None,
-            |_| Some("AXGroup".into()),
+            |_| Ok(Some("AXGroup".into())),
             |_| Err(AXError::CannotComplete),
         );
         assert_eq!(got, None);
@@ -3189,7 +3248,7 @@ mod focus_tests {
         let got = strict_enclosing_window_id_walk(
             0usize,
             |&n| (n == 24).then_some(77),
-            |&n| Some(if n == 24 { "AXWindow" } else { "AXGroup" }.into()),
+            |&n| Ok(Some(if n == 24 { "AXWindow" } else { "AXGroup" }.into())),
             |&n| Ok((n < 24).then_some(n + 1)),
         );
         assert_eq!(got, Some(77));
