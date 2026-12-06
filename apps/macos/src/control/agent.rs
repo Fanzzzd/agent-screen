@@ -2701,12 +2701,15 @@ async fn type_action(
                 .map_err(|e| partial(done, e))?;
             if let Gate::Beside(beside) = gate {
                 let rest: String = chars[done..].iter().collect();
-                return shared_app::type_text(id, beside, &rest, done, cx).await;
+                return shared_app::type_text(id, beside, &rest, done, &forwarder, cx).await;
             }
             let run: String = chars[done..].iter().take(20).collect();
             let length = run.chars().count();
             match forwarder.type_text(run, bounds).await {
                 Sent::Nowhere => {
+                    if forwarder.agent_stopped() {
+                        return Err(partial(done, stopped_input(id, "the text", false)));
+                    }
                     return Err(partial(done, keys_refused(core, &forwarder, id, cx).await));
                 }
                 Sent::Dropped(shown) => {
@@ -2821,7 +2824,7 @@ async fn key_action(
                         shared_app::refusal(beside, &format!("{name} with repeat")),
                     ));
                 }
-                let (note, after) = shared_app::key(id, beside, chord, name, cx)
+                let (note, after) = shared_app::key(id, beside, chord, name, &forwarder, cx)
                     .await
                     .map_err(|e| partial(pressed, e))?;
                 notes.push(note);
@@ -10603,6 +10606,10 @@ async fn through_input_method(
     let bounds = cg::display_bounds(id);
     keys_allowed(core, id, &forwarder, bounds, cx).await?;
     let Some(target) = forwarder.keys_target(bounds).await else {
+        if forwarder.agent_stopped() {
+            forwarder.keys_done().await;
+            return Err(stopped_input(id, "the keys", false));
+        }
         // Busy first: every forwarder job, `keys_done` too, clears it.
         let busy = app_busy(core, &forwarder, cx).await;
         forwarder.keys_done().await;
@@ -10635,6 +10642,10 @@ async fn through_input_method(
             return Err(refused);
         }
         if forwarder.keys_target(bounds).await != Some(target) {
+            if forwarder.agent_stopped() {
+                forwarder.keys_done().await;
+                return Err(stopped_input(id, "the keys", false));
+            }
             let busy = app_busy(core, &forwarder, cx).await;
             forwarder.keys_done().await;
             return Err(busy.unwrap_or_else(|| ControlError::failed(

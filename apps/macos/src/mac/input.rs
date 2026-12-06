@@ -1075,9 +1075,13 @@ impl Forwarder {
     pub async fn type_text(&self, text: String, within: Rect) -> Sent {
         let stopped = self.stopped.clone();
         self.run(move |w| {
-            let Some(()) = w.focus_something(within) else {
+            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            let Some(()) = w.focus_something_waking_checked(within, true, &is_stopped) else {
                 return Sent::Nowhere;
             };
+            if is_stopped() {
+                return Sent::Nowhere;
+            }
             let Some(target) = w.focused else {
                 return Sent::Nowhere;
             };
@@ -1209,7 +1213,7 @@ impl Forwarder {
                 if is_stopped() {
                     return PopupTyped::Stopped(0);
                 }
-                let _ = super::ax::make_main(target);
+                let _ = super::ax::make_main_if(target, || !is_stopped());
                 w.send_focus_checked(target, &is_stopped);
             }
             if is_stopped() {
@@ -1229,12 +1233,15 @@ impl Forwarder {
                     || (element_pid != target.pid
                         && super::ax::is_focused_element(element_pid, element.get()))
             };
-            if !super::ax::set_attribute(
+            match super::ax::set_attribute_result_if(
                 element.get(),
                 "AXFocused",
                 objc2_core_foundation::CFBoolean::new(true),
+                || !is_stopped(),
             ) {
-                return PopupTyped::Unfocused;
+                None if is_stopped() => return PopupTyped::Stopped(0),
+                Some(super::ax::Action::Done) => {}
+                _ => return PopupTyped::Unfocused,
             }
             // Chromium moves focus a moment after it answers: look for up
             // to 300 ms, and send nothing if it never arrives.
@@ -1429,10 +1436,14 @@ impl Forwarder {
         self.run(move |w| {
             // A takeover since the agent asked: no key goes down. The caller
             // reads `agent_stopped`.
-            if down && stopped.load(std::sync::atomic::Ordering::Relaxed) {
+            let is_stopped = || down && stopped.load(std::sync::atomic::Ordering::Relaxed);
+            if is_stopped() {
                 return None;
             }
-            w.focus_something(within)?;
+            w.focus_something_waking_checked(within, true, &is_stopped)?;
+            if is_stopped() {
+                return None;
+            }
             let target = w.focused?;
             w.key(chord.code, down, flags(chord.modifiers), true);
             Some(target)
@@ -2637,6 +2648,9 @@ impl Worker {
         let moved = self.mouse_event(CGEventType::MouseMoved, at, target, left, 0, group, none);
         let down = self.mouse_event(left.down(), at, target, left, 1, group, none);
         let up = self.mouse_event(left.up(), at, target, left, 1, group, none);
+        let (Some(down), Some(up)) = (down, up) else {
+            return false;
+        };
         if stopped() {
             return false;
         }
@@ -2647,12 +2661,8 @@ impl Worker {
         if stopped() {
             return false;
         }
-        if let Some(ev) = down {
-            deliver(&ev, target.pid, false);
-            if let Some(ev) = up {
-                deliver(&ev, target.pid, false);
-            }
-        }
+        deliver(&down, target.pid, false);
+        deliver(&up, target.pid, false);
         for _ in 0..5 {
             if stopped() {
                 return true;
@@ -2746,7 +2756,11 @@ impl Worker {
         // accessibility, as for its own main window, without coming to the
         // front; the window is on an Agent Display. Never in the user's
         // front app, where it would take their keys, and never after Takeover.
-        if !reach.safe() && !is_front(target.pid) && !stopped() && super::ax::make_main(target) {
+        if !reach.safe()
+            && !is_front(target.pid)
+            && !stopped()
+            && super::ax::make_main_if(target, || !stopped())
+        {
             log::debug!("input: made {target:?} main through accessibility");
             if stopped() {
                 return false;

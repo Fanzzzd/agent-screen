@@ -499,6 +499,14 @@ pub fn make_main(target: WindowTarget) -> bool {
     host_window_element(target).is_some_and(|w| set_attribute(&w, "AXMain", CFBoolean::new(true)))
 }
 
+/// As `make_main`, but re-checks `allowed()` after host window resolution and
+/// App Turn acquisition immediately before writing `AXMain`.
+pub fn make_main_if(target: WindowTarget, allowed: impl FnOnce() -> bool) -> bool {
+    host_window_element(target).is_some_and(|w| {
+        set_attribute_result_if(&w, "AXMain", CFBoolean::new(true), allowed) == Some(Action::Done)
+    })
+}
+
 pub fn enclosing_window_id(element: &AXUIElement) -> Option<u32> {
     enclosing_window_id_with_timeout(element, 0.1)
 }
