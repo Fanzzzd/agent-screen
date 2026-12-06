@@ -3647,16 +3647,20 @@ impl Shell {
     pub fn answer_window(
         &mut self,
         id: DisplayId,
+        lifetime: Option<u64>,
         request: Option<RequestId>,
         give: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         let answer = if give { Answer::Give } else { Answer::Keep };
-        self.core
-            .update(cx, |core, cx| {
-                core.answer(id, Kind::Window, request, answer, cx)
-            })
-            .is_ok()
+        self.core.update(cx, |core, cx| {
+            if let Some(lt) = lifetime
+                && !core.displays.get(id).is_some_and(|d| d.lifetime == lt)
+            {
+                return false;
+            }
+            core.answer(id, Kind::Window, request, answer, cx).is_ok()
+        })
     }
 
     /// The user answers a Control Request from the card: Continue hands
@@ -5901,10 +5905,10 @@ impl Shell {
             "card-take-over" => self.open_for_help(id, cx),
             "card-open" => self.card_open(id, cx),
             "card-give" => {
-                self.answer_window(id, None, true, cx);
+                self.answer_window(id, None, None, true, cx);
             }
             "card-keep" => {
-                self.answer_window(id, None, false, cx);
+                self.answer_window(id, None, None, false, cx);
             }
             "card-continue" => {
                 self.answer_control(id, true, cx);
@@ -7091,9 +7095,7 @@ impl Shell {
                     // on-screen list and still moves home.
                     if only_from_display
                         && windows::find(target.window_id).is_some()
-                        && !windows::on_display(id)
-                            .iter()
-                            .any(|w| w.target.window_id == target.window_id)
+                        && !windows::physically_on_display(id, target)
                     {
                         log::info!(
                             "display {id}: window {} already left the display; it stays where it is",

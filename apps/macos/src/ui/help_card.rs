@@ -459,6 +459,7 @@ impl HelpCard {
                         .flex()
                         .gap(px(8.))
                         .child({
+                            let lifetime = display.lifetime;
                             let request_id =
                                 display.requests.get(RequestKind::Window).map(|r| r.id);
                             card_button(
@@ -470,11 +471,12 @@ impl HelpCard {
                             .flex_1()
                             .on_click(move |_, _, cx| {
                                 tell(&give, cx, move |shell, cx| {
-                                    shell.answer_window(id, request_id, true, cx);
+                                    shell.answer_window(id, Some(lifetime), request_id, true, cx);
                                 })
                             })
                         })
                         .child({
+                            let lifetime = display.lifetime;
                             let request_id =
                                 display.requests.get(RequestKind::Window).map(|r| r.id);
                             card_button("window-keep", keep_label, Tone::Plain, &theme)
@@ -485,7 +487,13 @@ impl HelpCard {
                                 .whitespace_nowrap()
                                 .on_click(move |_, _, cx| {
                                     tell(&keep, cx, move |shell, cx| {
-                                        shell.answer_window(id, request_id, false, cx);
+                                        shell.answer_window(
+                                            id,
+                                            Some(lifetime),
+                                            request_id,
+                                            false,
+                                            cx,
+                                        );
                                     })
                                 })
                         }),

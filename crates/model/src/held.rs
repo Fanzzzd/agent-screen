@@ -67,6 +67,9 @@ pub struct Transfer {
     /// `from` had `target` marked returned when reclaiming a window still
     /// physically stranded on an ended Review Display (#414).
     from_returned_removed: bool,
+    /// Original record removed from `from.returned_records` during stranded
+    /// Review Display recovery, restored if the transfer is undone (#414).
+    from_returned_record: Option<Record>,
     /// `to` had the window as one the user took back.
     was_returned: bool,
     /// The mark that keeps a second move of the window out until this one
@@ -354,15 +357,22 @@ impl<H> Displays<H> {
             let fresh = d.given.insert(window);
             given_before.push((id, lt, !fresh));
         }
-        let handover = removed
+        let from_returned_record = if stranded_review {
+            self.get_mut(from)
+                .and_then(|d| d.returned_records.remove(&window))
+        } else {
+            None
+        };
+        let source_record = removed
             .iter()
             .find(|(id, _, _)| *id == from)
             .or(removed.first())
             .map(|(_, _, r)| r)
-            .filter(|r| r.origin == Origin::HandedOver);
+            .or(from_returned_record.as_ref());
+        let handover = source_record.filter(|r| r.origin == Origin::HandedOver);
         let record = Record {
             target,
-            origin: if handover.is_some() || (stranded_review && holder_was_returned) {
+            origin: if handover.is_some() {
                 Origin::HandedOver
             } else {
                 Origin::Placed
@@ -420,6 +430,7 @@ impl<H> Displays<H> {
             given_before,
             before_to,
             from_returned_removed,
+            from_returned_record,
             was_returned,
             serial,
             move_token: None,
@@ -495,6 +506,9 @@ impl<H> Displays<H> {
             && d.lifetime == transfer.from_lifetime
         {
             d.returned.insert(window);
+            if let Some(record) = transfer.from_returned_record {
+                d.returned_records.insert(window, record);
+            }
         }
         self.publish_recorded_owners();
     }
@@ -1497,7 +1511,8 @@ mod tests {
             pid: 42,
             window_id: 469635,
         };
-        d.claim_on(7, w, Origin::HandedOver, None);
+        let saved_home = home();
+        d.claim_on(7, w, Origin::HandedOver, Some(saved_home.clone()));
         assert!(d.end(7, EndReason::Finished));
         // Simulate a failed handover return that left `w` marked returned and
         // unrecorded while physically still parked on Review Display 7 (#414).
@@ -1509,21 +1524,45 @@ mod tests {
         assert!(d.transfer(7, 8, w).is_err());
 
         // Confirmed stranded Review Display transfer succeeds (even for the same
-        // session that ended display 7), clears returned, and preserves
-        // Origin::HandedOver because display 7 had marked it returned.
+        // session that ended display 7), clears returned, and preserves exact
+        // Origin::HandedOver AND original home from `returned_records`.
         let moved = d
             .transfer_stranded_on_review(7, 8, w)
             .expect("stranded review transfer");
         assert!(!d.get(7).unwrap().returned.contains(&w.window_id));
-        assert_eq!(
-            d.get(8).unwrap().records.get(&w.window_id).unwrap().origin,
-            Origin::HandedOver
-        );
+        let transferred = d.get(8).unwrap().records.get(&w.window_id).unwrap();
+        assert_eq!(transferred.origin, Origin::HandedOver);
+        assert_eq!(transferred.home.as_ref(), Some(&saved_home));
 
-        // Rolling back restores `7.returned` and removes the provisional record on 8.
+        // Rolling back restores `7.returned` and `7.returned_records`, and
+        // removes the provisional record on 8.
         d.undo_transfer(moved);
         assert!(d.get(7).unwrap().returned.contains(&w.window_id));
+        assert_eq!(
+            d.get(7)
+                .unwrap()
+                .returned_records
+                .get(&w.window_id)
+                .and_then(|r| r.home.as_ref()),
+            Some(&saved_home)
+        );
         assert!(!d.get(8).unwrap().records.contains_key(&w.window_id));
+
+        // A previously Placed window marked returned stays Origin::Placed with
+        // no fabricated HandedOver origin or home.
+        let placed_w = WindowTarget {
+            pid: 42,
+            window_id: 469636,
+        };
+        d.claim_on(7, placed_w, Origin::Placed, None);
+        let _ = d.give_back(7, placed_w);
+        let moved_placed = d
+            .transfer_stranded_on_review(7, 8, placed_w)
+            .expect("stranded placed transfer");
+        let rec_placed = d.get(8).unwrap().records.get(&placed_w.window_id).unwrap();
+        assert_eq!(rec_placed.origin, Origin::Placed);
+        assert!(rec_placed.home.is_none());
+        d.undo_transfer(moved_placed);
 
         // A live display with `returned` set is never bypassed even by the review helper.
         d.add(
