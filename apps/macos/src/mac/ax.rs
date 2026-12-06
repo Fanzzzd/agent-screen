@@ -361,8 +361,22 @@ pub fn enclosing_window_id(element: &AXUIElement) -> Option<u32> {
     enclosing_window_id_with_timeout(element, 0.1)
 }
 
+/// Runs `reset` when dropped, so every return path of a function runs it.
+struct ResetOnDrop<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for ResetOnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 fn enclosing_window_id_with_timeout(element: &AXUIElement, timeout: f32) -> Option<u32> {
     unsafe { element.set_messaging_timeout(timeout) };
+    // `element` may be one the caller stores (a numbered element): put its
+    // timeout back to the system default (0.0) on every way out.
+    let _reset = ResetOnDrop(|| {
+        unsafe { element.set_messaging_timeout(0.0) };
+    });
     if let Some(id) = window_id(element) {
         return Some(id);
     }
@@ -2290,28 +2304,59 @@ pub fn focused_text(target: WindowTarget) -> Option<Element> {
         })
 }
 
+/// Where `select_all` looks for the text to select.
+#[derive(Debug, PartialEq, Eq)]
+enum SelectAllTarget {
+    /// The focused element of the window, which holds text.
+    Focused,
+    /// The window has a focused element that holds no text: the caller posts
+    /// cmd+a to it, and focus stays where it is.
+    Key,
+    /// Nothing in the window has focus: take its first text field.
+    FirstText,
+}
+
+/// `in_window` is whether the focused element in the target window holds a
+/// string `AXValue`, None when no element of that window is focused.
+fn select_all_target(in_window: Option<bool>) -> SelectAllTarget {
+    match in_window {
+        Some(true) => SelectAllTarget::Focused,
+        Some(false) => SelectAllTarget::Key,
+        None => SelectAllTarget::FirstText,
+    }
+}
+
 /// Select all the text in `pid`'s focused text element. Select All in a
 /// menu acts on the key window's first responder, which an app in the
 /// background doesn't have, so neither its menu item nor a posted cmd+a
 /// selects anything there.
 pub fn select_all(target: WindowTarget) -> bool {
-    // An app that hasn't had a click yet may have no focused element: take
-    // the window's first text field and focus it.
     // The app's focused element may be in another of its windows, the
-    // user's: use it only when it is in this one.
-    let focused = element_attribute(&application(target.pid), "AXFocusedUIElement")
-        .filter(|e| string_attribute(e, "AXValue").is_some())
-        .filter(|e| {
-            element_attribute(e, "AXWindow")
-                .and_then(|w| window_id(&w))
-                .is_some_and(|id| id == target.window_id)
-        })
-        .or_else(|| {
-            let window = window_or_sheet(target)?;
-            let field = first_text(&window, 0, &mut 0)?;
-            set_attribute(&field, "AXFocused", CFBoolean::new(true));
-            Some(field)
-        });
+    // user's: it counts only when it is in this one.
+    let in_window = element_attribute(&application(target.pid), "AXFocusedUIElement").filter(|e| {
+        element_attribute(e, "AXWindow")
+            .and_then(|w| window_id(&w))
+            .is_some_and(|id| id == target.window_id)
+    });
+    let has_text = in_window
+        .as_ref()
+        .map(|e| string_attribute(e, "AXValue").is_some());
+    let focused = match select_all_target(has_text) {
+        SelectAllTarget::Focused => in_window,
+        // A list, table, button or canvas has focus: leave it there and let
+        // the caller post cmd+a to it.
+        SelectAllTarget::Key => return false,
+        // An app that hasn't had a click yet may have no focused element:
+        // take the window's first text field and focus it.
+        SelectAllTarget::FirstText => {
+            let window = window_or_sheet(target);
+            window.and_then(|window| {
+                let field = first_text(&window, 0, &mut 0)?;
+                set_attribute(&field, "AXFocused", CFBoolean::new(true));
+                Some(field)
+            })
+        }
+    };
     let Some(focused) = focused else {
         return false;
     };
@@ -2871,5 +2916,48 @@ mod batch_tests {
             id_reads,
             vec![Some(100), Some(10), Some(10), None, Some(20)]
         );
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn select_all_keeps_a_focused_element_without_text() {
+        assert_eq!(select_all_target(Some(true)), SelectAllTarget::Focused);
+        // A list, table or button has focus: cmd+a goes to it.
+        assert_eq!(select_all_target(Some(false)), SelectAllTarget::Key);
+        // Only a window with no focused element gets its first text field.
+        assert_eq!(select_all_target(None), SelectAllTarget::FirstText);
+    }
+
+    fn early(resets: &Cell<u32>, bail: bool) -> Option<u32> {
+        let _reset = ResetOnDrop(|| resets.set(resets.get() + 1));
+        if bail {
+            return None;
+        }
+        Some(1)
+    }
+
+    #[test]
+    fn timeout_guard_runs_on_every_return_path() {
+        let resets = Cell::new(0);
+        assert_eq!(early(&resets, true), None);
+        assert_eq!(resets.get(), 1);
+        assert_eq!(early(&resets, false), Some(1));
+        assert_eq!(resets.get(), 2);
+    }
+
+    #[test]
+    fn timeout_guard_runs_on_panic() {
+        let resets = Cell::new(0);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _reset = ResetOnDrop(|| resets.set(resets.get() + 1));
+            panic!("unwinds");
+        }));
+        assert!(caught.is_err());
+        assert_eq!(resets.get(), 1);
     }
 }

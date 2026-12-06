@@ -7050,6 +7050,7 @@ async fn act(
                 value.ok_or_else(|| ControlError::invalid("value is required for set_value"))?;
             let forwarder = core.update(cx, |c, _| c.forwarder(id));
             let mut access = AxValues {
+                secure: false,
                 core,
                 element,
                 window,
@@ -7065,6 +7066,8 @@ async fn act(
                 value.ok_or_else(|| ControlError::invalid("value is required for insert_text"))?;
             // Replacing the selection through accessibility is a paste that
             // needs no focus and no pasteboard.
+            let forwarder = core.update(cx, |c, _| c.forwarder(id));
+            let stopped = forwarder.clone();
             let set = off_main(
                 cx,
                 Box::new(move |e| {
@@ -7075,13 +7078,23 @@ async fn act(
                             "AXSelectedText",
                             &objc2_core_foundation::CFString::from_str(&value),
                         )
-                        && (value.is_empty()
-                            || ax::string_attribute(e, "AXValue").is_none_or(|now| {
-                                Some(&now) != before.as_ref() && now.contains(value.trim())
-                            }))
+                        && super::values::inserted(
+                            before.as_deref(),
+                            &value,
+                            ax::string_attribute(e, "AXRole").as_deref()
+                                == Some("AXSecureTextField"),
+                            || ax::string_attribute(e, "AXValue"),
+                            || std::thread::sleep(super::values::INSERT_POLL),
+                            || stopped.agent_stopped(),
+                        )
                 }),
             )
             .await;
+            if !set && forwarder.agent_stopped() {
+                return Err(ControlError::takeover(format!(
+                    "the user took over display {id} during insert_text, and nothing more was sent; the text may already be in. Call wait_for_control to wait until they hand it back."
+                )));
+            }
             if !set {
                 return Err(ControlError::failed(
                     "the element takes no inserted text; focus it and type instead",
@@ -7136,6 +7149,8 @@ fn popup_window(element: &ax::Element, fallback: WindowTarget) -> Option<WindowT
 /// set_value's AX and input calls on one element, each off the main
 /// thread, as an app may take up to the 1 s timeout to answer.
 struct AxValues<'a> {
+    /// Whether the element is a password field, known once `role` ran.
+    secure: bool,
     core: &'a Entity<Core>,
     element: &'a ax::Element,
     window: WindowTarget,
@@ -7148,7 +7163,13 @@ struct AxValues<'a> {
 impl super::values::ValueAccess for AxValues<'_> {
     async fn role(&mut self) -> Option<String> {
         let item = ax::Sendable(self.element.clone());
-        off(self.cx, move || ax::string_attribute(item.get(), "AXRole")).await
+        let role = off(self.cx, move || ax::string_attribute(item.get(), "AXRole")).await;
+        self.secure = role.as_deref() == Some("AXSecureTextField");
+        role
+    }
+
+    fn is_secure(&self) -> bool {
+        self.secure
     }
 
     fn stopped(&self) -> bool {

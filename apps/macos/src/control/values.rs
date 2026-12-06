@@ -115,6 +115,49 @@ pub(super) trait ValueAccess {
     async fn read(&mut self) -> Option<String>;
     async fn confirm(&mut self) -> Confirm;
     async fn pause(&mut self, duration: Duration);
+    /// Whether the element is a password field, whose `AXValue` reads back
+    /// masked, so a read can't confirm a value set.
+    fn is_secure(&self) -> bool {
+        false
+    }
+}
+
+/// How often `insert_text` reads `AXValue` while an app applies the text.
+pub(super) const INSERT_POLL: Duration = Duration::from_millis(30);
+const INSERT_POLLS: u32 = 20;
+
+/// Whether text inserted through `AXSelectedText` shows in `AXValue`. An
+/// app may show it a moment after the write returns, so read up to
+/// `INSERT_POLLS` times, `pause`ing between reads, and give up once the
+/// user takes over. A password field reads back masked, so its write is
+/// trusted, as an element with no readable value is.
+pub(super) fn inserted(
+    before: Option<&str>,
+    value: &str,
+    secure: bool,
+    mut read: impl FnMut() -> Option<String>,
+    mut pause: impl FnMut(),
+    stopped: impl Fn() -> bool,
+) -> bool {
+    if value.is_empty() || secure {
+        return true;
+    }
+    for poll in 0..=INSERT_POLLS {
+        if poll > 0 {
+            if stopped() {
+                return false;
+            }
+            pause();
+        }
+        match read() {
+            None => return true,
+            Some(now) if Some(now.as_str()) != before && now.contains(value.trim()) => {
+                return true;
+            }
+            Some(_) => {}
+        }
+    }
+    false
 }
 
 /// `act`, unless the user took over since the caller looked.
@@ -164,6 +207,10 @@ pub(super) async fn set_value(
 
 /// How long a pop-up gets to show its new item, and a combo its value.
 const SETTLE: Duration = Duration::from_secs(3);
+/// How long `attribute` waits for an app to show a value it took: Chromium
+/// applies `AXValue` a turn later.
+const APPLY: Duration = Duration::from_millis(1200);
+const APPLY_POLL: Duration = Duration::from_millis(40);
 
 /// What an agent can do about a pop-up Agent Screen won't type into.
 const INSTEAD: &str = "Call request_help for the user to choose it";
@@ -417,13 +464,35 @@ async fn attribute(
         Set::Refused => false,
         Set::Sent => true,
     };
+    // A password field reads back masked: the set is all there is to trust.
+    if sent && access.is_secure() {
+        return Ok(());
+    }
     // Some elements, static text among them, report success and keep their
-    // value; others report an error and change: read it back.
-    let shown = access.read().await;
+    // value; others report an error and change: read it back. An app may
+    // apply the value a moment after the call returns, so keep reading until
+    // it shows it or `APPLY` is over.
+    let deadline = Instant::now() + APPLY;
+    let polls = (APPLY.as_millis() / APPLY_POLL.as_millis()) as u32;
+    let mut shown = access.read().await;
     check(access, display)?;
+    for _ in 0..polls {
+        match &shown {
+            Some(now) if same(now, value) => return Ok(()),
+            // A combo box is confirmed only once it shows the value.
+            None if sent && !combo => return Ok(()),
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        access.pause(APPLY_POLL).await;
+        check(access, display)?;
+        shown = access.read().await;
+        check(access, display)?;
+    }
     match shown {
         Some(shown) if same(&shown, value) => Ok(()),
-        // A combo box is confirmed only once it shows the value.
         None if sent && !combo => Ok(()),
         shown if sent => Err(ControlError::failed(format!(
             "set the element's value to {value:?}, but it shows {}; the app may have changed or rejected it. Inspect it before retrying",
@@ -491,6 +560,7 @@ mod tests {
         reads: VecDeque<Option<&'static str>>,
         stop_at: Option<&'static str>,
         stopped: bool,
+        secure: bool,
         facts: PopupFacts,
         page: PageChoice,
         typed: Option<Typed>,
@@ -507,6 +577,7 @@ mod tests {
                 reads: VecDeque::from([Some("Cherry")]),
                 stop_at: None,
                 stopped: false,
+                secure: false,
                 facts: PopupFacts {
                     in_web_page: Some(false),
                     engine: Some(Engine::WebKit),
@@ -575,6 +646,9 @@ mod tests {
         }
         async fn pause(&mut self, _: Duration) {
             self.step("pause");
+        }
+        fn is_secure(&self) -> bool {
+            self.secure
         }
     }
 
@@ -1027,5 +1101,143 @@ mod tests {
         stopped.set(true);
         assert!(unless_stopped(|| stopped.get(), || acted.set(true)).is_none());
         assert!(!acted.get());
+    }
+
+    fn field(reads: &[Option<&'static str>]) -> Fake {
+        let mut fake = Fake::new("AXTextField");
+        fake.reads = reads.iter().copied().collect();
+        fake
+    }
+
+    fn reads(fake: &Fake) -> usize {
+        fake.trace.iter().filter(|s| **s == "read").count()
+    }
+
+    #[test]
+    fn a_value_the_app_applies_late_is_waited_for() {
+        let mut fake = field(&[Some("old"), Some("old"), Some("new")]);
+        run(&mut fake, "new").unwrap();
+        assert_eq!(reads(&fake), 3);
+    }
+
+    #[test]
+    fn a_value_shown_at_once_is_read_once() {
+        let mut fake = field(&[Some("new")]);
+        run(&mut fake, "new").unwrap();
+        assert_eq!(fake.trace, ["role", "set", "read"]);
+    }
+
+    #[test]
+    fn a_takeover_during_the_wait_ends_it() {
+        let mut fake = field(&[Some("old")]);
+        fake.stop_at = Some("pause");
+        let error = run(&mut fake, "new").unwrap_err();
+        assert!(error.message.contains("took over"), "{}", error.message);
+        assert_eq!(reads(&fake), 1);
+    }
+
+    #[test]
+    fn a_password_field_is_trusted_without_a_readback() {
+        let mut fake = field(&[Some("\u{2022}\u{2022}\u{2022}\u{2022}")]);
+        fake.role = Some("AXSecureTextField");
+        fake.secure = true;
+        run(&mut fake, "hunter2").unwrap();
+        assert_eq!(reads(&fake), 0);
+    }
+
+    #[test]
+    fn a_plain_field_that_never_changes_fails_after_the_wait() {
+        let mut fake = field(&[Some("old")]);
+        let error = run(&mut fake, "new").unwrap_err();
+        assert!(error.message.contains("shows \"old\""), "{}", error.message);
+        assert!(reads(&fake) > 2);
+    }
+
+    #[test]
+    fn a_refused_value_that_lands_late_is_accepted() {
+        let mut fake = field(&[Some("old"), Some("new")]);
+        fake.set = Set::Refused;
+        run(&mut fake, "new").unwrap();
+        let mut fake = field(&[Some("old")]);
+        fake.set = Set::Refused;
+        let error = run(&mut fake, "new").unwrap_err();
+        assert!(error.message.contains("refused"), "{}", error.message);
+    }
+
+    /// `inserted` over a field that shows `reads` in turn, the last one for
+    /// good; `stop_after` polls end with the user taking over.
+    fn insert(
+        before: Option<&str>,
+        value: &str,
+        secure: bool,
+        reads: &[Option<&str>],
+        stop_after: usize,
+    ) -> (bool, usize) {
+        let pauses = std::cell::Cell::new(0);
+        let at = std::cell::Cell::new(0);
+        let found = inserted(
+            before,
+            value,
+            secure,
+            || {
+                let i = at.get();
+                at.set(i + 1);
+                reads
+                    .get(i)
+                    .or(reads.last())
+                    .copied()
+                    .flatten()
+                    .map(Into::into)
+            },
+            || pauses.set(pauses.get() + 1),
+            || pauses.get() >= stop_after,
+        );
+        (found, at.get())
+    }
+
+    #[test]
+    fn inserted_text_shown_late_is_confirmed() {
+        let (ok, reads) = insert(
+            Some("a"),
+            "b",
+            false,
+            &[Some("a"), Some("a"), Some("ab")],
+            usize::MAX,
+        );
+        assert!(ok);
+        assert_eq!(reads, 3);
+    }
+
+    #[test]
+    fn inserted_text_in_a_password_field_is_trusted() {
+        let (ok, reads) = insert(
+            Some(""),
+            "pw",
+            true,
+            &[Some("\u{2022}\u{2022}")],
+            usize::MAX,
+        );
+        assert!(ok);
+        assert_eq!(reads, 0);
+    }
+
+    #[test]
+    fn inserted_text_that_never_shows_fails() {
+        let (ok, reads) = insert(Some("a"), "b", false, &[Some("a")], usize::MAX);
+        assert!(!ok);
+        assert_eq!(reads, INSERT_POLLS as usize + 1);
+    }
+
+    #[test]
+    fn an_element_with_no_readable_value_is_trusted() {
+        assert!(insert(Some("a"), "b", false, &[None], usize::MAX).0);
+        assert!(insert(None, "", false, &[Some("a")], usize::MAX).0);
+    }
+
+    #[test]
+    fn a_takeover_ends_the_insert_wait() {
+        let (ok, reads) = insert(Some("a"), "b", false, &[Some("a")], 1);
+        assert!(!ok);
+        assert_eq!(reads, 2);
     }
 }
