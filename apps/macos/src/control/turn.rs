@@ -387,6 +387,7 @@ pub(super) async fn user_move(
 ) -> Result<Map<String, Value>, ControlError> {
     let target = window.target;
     let w = target.window_id;
+    let to_initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
     core.update(cx, |c, _| {
         let now = c.elapsed_ms();
         c.displays
@@ -399,6 +400,7 @@ pub(super) async fn user_move(
                 held.display,
                 &held.label,
                 id,
+                to_initial,
                 target,
                 &window.app,
                 Why::User,
@@ -552,9 +554,20 @@ async fn move_window(
             message: "it has no turn any more".into(),
             blocked: None,
         })?;
-    super::agent::transfer_window(core, from, &label, to, target, &app, why, Some(next), cx)
-        .await
-        .map(|_| ())
+    super::agent::transfer_window(
+        core,
+        from,
+        &label,
+        to,
+        None,
+        target,
+        &app,
+        why,
+        Some(next),
+        cx,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Display `id` ended (rules 10, 13, 14, 19): its place in every line and

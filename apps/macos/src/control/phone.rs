@@ -391,6 +391,35 @@ pub(super) async fn use_phone(
     // Viewer have a frame.
     let target_clone = target.clone();
     let shot = off(cx, move || phone::capture(&target_clone)).await;
+    // Re-verify the phone is still attached to this session after the async
+    // capture; a detach or ownership change mid-capture must not return a
+    // stale attachment reply or overwrite the new owner's screen size.
+    core.read_with(cx, |c, _| {
+        let own = c.phones.was_owned_by(&target.id, &caller_key, connection);
+        let Some(phone) = c.phones.get(&target.id) else {
+            return Err(ended(handle, EndReason::Disconnected, own));
+        };
+        let Some(owner) = &phone.owner else {
+            let reason = if c.phones.kept.contains(&target.id) {
+                EndReason::ClosedByUser
+            } else {
+                EndReason::Finished
+            };
+            return Err(ended(handle, reason, own));
+        };
+        if !agent_screen_model::phone::owner_matches(
+            &owner.session_key,
+            owner.connection,
+            &caller_key,
+            connection,
+        ) {
+            return Err(ControlError::invalid(format!(
+                "phone {handle} is attached to another agent session ({}); call use_display with phone to ask the user for it",
+                owner.client
+            )));
+        }
+        Ok(())
+    })?;
     let (width, height) = match &shot {
         Ok(shot) => (shot.width, shot.height),
         Err(_) => target.screen_size,

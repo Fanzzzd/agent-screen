@@ -583,6 +583,26 @@ impl<H> Displays<H> {
             .is_some()
     }
 
+    /// Like `time_out_window`, but also requires display `id` to still belong
+    /// to `lifetime` so an expired timer from an ended display can never time
+    /// out a replacement display's request sharing the same handle and ID.
+    pub fn time_out_window_in_lifetime(
+        &mut self,
+        id: DisplayId,
+        lifetime: u64,
+        request: RequestId,
+    ) -> bool {
+        let Some(d) = self.get_mut(id) else {
+            return false;
+        };
+        if d.lifetime != lifetime || d.requests.get(Kind::Window).map(|r| r.id) != Some(request) {
+            return false;
+        }
+        d.requests
+            .resolve(Kind::Window, Resolution::TimedOut)
+            .is_some()
+    }
+
     /// During a Takeover, ask the user to hand the display back. One
     /// request per display: asking again while one is open changes
     /// nothing, so the user isn't notified twice, and the agent waits on.
@@ -1407,5 +1427,36 @@ mod tests {
         d.add_user(42, "Main Display".into(), (1440.0, 900.0), owner, ());
         assert!(d.begin_takeover(42).is_empty());
         assert!(!d.get(42).unwrap().takeover);
+    }
+
+    #[test]
+    fn old_window_request_timer_never_times_out_replacement_display() {
+        let mut d = displays();
+        let old_lifetime = d.get(7).unwrap().lifetime;
+        let (old_req, _rx1) = d.request_window(7, window(9), None).unwrap();
+        let _ = d.remove(7);
+        d.add(
+            7,
+            "Agent Screen 2".into(),
+            (1920.0, 1080.0),
+            Some(Owner {
+                session_key: "s2".into(),
+                client: "Codex".into(),
+                title: "Second run".into(),
+                connection: 2,
+            }),
+            (),
+        );
+        let new_lifetime = d.get(7).unwrap().lifetime;
+        assert_ne!(old_lifetime, new_lifetime);
+        let (new_req, mut rx2) = d.request_window(7, window(10), None).unwrap();
+        assert_eq!(old_req, new_req);
+        assert!(
+            !d.time_out_window_in_lifetime(7, old_lifetime, old_req),
+            "timer from ended display lifetime must not expire replacement request"
+        );
+        assert!(rx2.try_recv().unwrap().is_none());
+        assert!(d.time_out_window_in_lifetime(7, new_lifetime, new_req));
+        assert_eq!(rx2.try_recv().unwrap(), Some(Resolution::TimedOut));
     }
 }

@@ -387,8 +387,22 @@ async fn drive(
                 // switching back to the app lands them in their window.
                 let forwarder = core.update(cx, |c, _| c.forwarder(id));
                 forwarder.remember_user_window(front.pid).await;
+                let still_live = core.read_with(cx, |c, _| {
+                    initial
+                        .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
+                });
+                if !still_live {
+                    return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
+                }
                 let result = replay(core, connection, &front.method, &Args(&params), cx).await;
                 forwarder.keys_done().await;
+                let still_live = core.read_with(cx, |c, _| {
+                    initial
+                        .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
+                });
+                if !still_live {
+                    return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
+                }
                 match result {
                     // The app came back to the front first: wait on.
                     Err(e) if e.code == "front_blocked" => {

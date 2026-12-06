@@ -3125,7 +3125,7 @@ async fn place_window_action(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
         };
         let allowed = core.read_with(cx, |c, _| c.displays.may_hand_over(id, target, &authority));
         let mut reply = match allowed {
-            Ok(()) => hand_over(core, id, theirs, authority, words, cx).await?,
+            Ok(()) => hand_over(core, id, None, theirs, authority, words, cx).await?,
             // Not covered by the grant: the user answers on a card.
             Err(Refusal::NotGranted | Refusal::Excluded) if words.is_none() => {
                 core.update(cx, |c, _| match note {
@@ -5396,7 +5396,7 @@ async fn by_mode(
     if let Some(i) = decisions.iter().position(|d| *d == autonomy::Decision::Go) {
         let window = candidates[i].0.clone();
         let target = window.target;
-        return take_by_mode(core, id, window, mode, cx)
+        return take_by_mode(core, id, None, window, mode, cx)
             .await
             .map(|reply| ByMode::Took(reply, target));
     }
@@ -5426,6 +5426,7 @@ fn card_note(subject: &autonomy::Subject, app: &str) -> Option<crate::autonomy::
 async fn take_by_mode(
     core: &Entity<Core>,
     id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
     window: windows::Window,
     mode: autonomy::Mode,
     cx: &mut AsyncApp,
@@ -5435,7 +5436,7 @@ async fn take_by_mode(
     let unused = crate::mac::activity::unused_ms(target.window_id)
         .map(|ms| format!("unused {} s", ms / 1000))
         .unwrap_or_else(|| "unused".into());
-    let reply = hand_over(core, id, window, Authority::Mode(mode), None, cx).await?;
+    let reply = hand_over(core, id, initial, window, Authority::Mode(mode), None, cx).await?;
     let line = format!(
         "autonomy: took {app} window {} for display {id} ({}, {unused})",
         target.window_id,
@@ -5480,10 +5481,18 @@ async fn wait_for_window(
     let seconds = timeout.unwrap_or(120.0).clamp(1.0, 600.0);
     let until = Instant::now() + Duration::from_secs_f64(seconds);
     let _waiting = crate::mac::activity::Waiting::start();
+    let same_live = |cx: &AsyncApp| {
+        core.read_with(cx, |c, _| {
+            initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
+        })
+    };
     let outcome = loop {
+        if !same_live(cx) {
+            break Err(ended_during_lifetime(core, id, initial, cx));
+        }
         match answer.try_recv() {
             Ok(Some(crate::autonomy::WaitAnswer::HandOver)) => {
-                break hand_over(core, id, window.clone(), Authority::User, None, cx)
+                break hand_over(core, id, initial, window.clone(), Authority::User, None, cx)
                     .await
                     .map(|reply| ByMode::Took(reply, target));
             }
@@ -5501,14 +5510,6 @@ async fn wait_for_window(
                 )));
             }
         }
-        let same_live = |cx: &AsyncApp| {
-            core.read_with(cx, |c, _| {
-                initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
-            })
-        };
-        if !same_live(cx) {
-            break Err(ended_during_lifetime(core, id, initial, cx));
-        }
         let mode = crate::autonomy::mode();
         let subject = subjects(core, std::slice::from_ref(&candidates[index]), cx)
             .await
@@ -5519,7 +5520,7 @@ async fn wait_for_window(
         }
         match autonomy::decide(mode, autonomy::Crossing::UserWindow, subject, &hands) {
             autonomy::Decision::Go => {
-                break take_by_mode(core, id, window.clone(), mode, cx)
+                break take_by_mode(core, id, initial, window.clone(), mode, cx)
                     .await
                     .map(|reply| ByMode::Took(reply, target));
             }
@@ -5702,6 +5703,7 @@ async fn after_hand_over(
             now.display,
             &now.label,
             id,
+            initial,
             target,
             app,
             window_turn::Why::User,
@@ -5712,7 +5714,7 @@ async fn after_hand_over(
         .map(Asked::Done),
         held::HandOverAction::AskAgain(now) => Ok(Asked::Again(now)),
         held::HandOverAction::FromUser(window) => {
-            hand_over(core, id, window, Authority::User, None, cx)
+            hand_over(core, id, initial, window, Authority::User, None, cx)
                 .await
                 .map(Asked::Done)
         }
@@ -5758,11 +5760,13 @@ async fn ask_window(
         .background_executor()
         .timer(Duration::from_secs_f64(seconds));
     let mut answer = answer.fuse();
-    let resolution = futures::select! {
+    let resolution = futures::select_biased! {
         resolution = answer => resolution.unwrap_or(Resolution::Ended),
         _ = FutureExt::fuse(timer) => {
             let timed_out = core.update(cx, |c, cx| {
-                let timed_out = c.displays.time_out_window(id, request);
+                let timed_out = initial.is_some_and(|(_, lifetime)| {
+                    c.displays.time_out_window_in_lifetime(id, lifetime, request)
+                });
                 if timed_out {
                     cx.notify();
                 }
@@ -5968,6 +5972,7 @@ async fn take_held(
                 held.display,
                 &held.label,
                 id,
+                None,
                 target,
                 &app,
                 window_turn::Why::User,
@@ -6023,6 +6028,7 @@ pub(super) async fn transfer_window(
     from: DisplayId,
     label: &str,
     to: DisplayId,
+    to_initial: Option<(crate::model::DisplayKind, u64)>,
     target: WindowTarget,
     app: &str,
     why: window_turn::Why,
@@ -6030,12 +6036,17 @@ pub(super) async fn transfer_window(
     cx: &mut AsyncApp,
 ) -> Result<Map<String, Value>, ControlError> {
     let w = target.window_id;
+    let to_initial = to_initial
+        .or_else(|| core.read_with(cx, |c, _| c.displays.get(to).map(|d| (d.kind, d.lifetime))));
     // A move on the user's word waits for the holder's input to end; the
     // mover's waits for nothing, and its pick is checked below.
     if due.is_none() {
         super::turn::inputs_done(core, from, w, cx).await?;
     }
     let (moved, record, back) = core.update(cx, |c, cx| {
+        if !to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt)) {
+            return Err(ended_during_lifetime_in(c, to, to_initial));
+        }
         super::turn::settle(c);
         let now = c.elapsed_ms();
         // In the same step as the move: no input of the holder's runs,
@@ -6068,18 +6079,32 @@ pub(super) async fn transfer_window(
     })?;
     let handed_over = moved.record.origin == Origin::HandedOver;
     if let Err(e) = place_and_hold(target, to, cx).await {
-        core.update(cx, |c, cx| {
-            c.displays.undo_transfer(moved);
+        let ended_err = core.update(cx, |c, cx| {
+            let same_to = to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt));
+            if same_to {
+                c.displays.undo_transfer(moved);
+            }
             c.displays.turns.set_moving(w, false);
-            let now = c.elapsed_ms();
-            c.displays.turns.leave_call(w, to, now);
+            if same_to {
+                let now = c.elapsed_ms();
+                c.displays.turns.leave_call(w, to, now);
+            }
             cx.notify();
+            (!same_to).then(|| ended_during_lifetime_in(c, to, to_initial))
         });
+        if let Some(err) = ended_err {
+            return Err(err);
+        }
         return Err(ControlError::failed(format!(
             "the {app} window could not move from {label}: {e}"
         )));
     }
-    core.update(cx, |c, cx| {
+    let ended_err = core.update(cx, |c, cx| {
+        if !to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt)) {
+            c.displays.turns.set_moving(w, false);
+            cx.notify();
+            return Some(ended_during_lifetime_in(c, to, to_initial));
+        }
         c.displays.finish_transfer(&moved);
         if let Some(record) = back
             && let Some(d) = c.displays.get_mut(to)
@@ -6089,7 +6114,11 @@ pub(super) async fn transfer_window(
         let now = c.elapsed_ms();
         c.displays.turn_moved(w, to, why, record, now);
         cx.notify();
+        None
     });
+    if let Some(err) = ended_err {
+        return Err(err);
+    }
     // The window is the asker's now: the holder's drag in it, held or
     // queued, stops, as it would act on the window on the asker's display.
     release_hold_on(from, w);
@@ -6122,11 +6151,14 @@ pub(super) async fn transfer_window(
 async fn hand_over(
     core: &Entity<Core>,
     id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
     window: windows::Window,
     authority: Authority,
     words: Option<String>,
     cx: &mut AsyncApp,
 ) -> Result<Map<String, Value>, ControlError> {
+    let initial = initial
+        .or_else(|| core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime))));
     let target = window.target;
     let app_name = window.app.clone();
     let title = window.title.clone();
@@ -6177,38 +6209,47 @@ async fn hand_over(
         }
     }
     let from_dock = home.as_ref().is_some_and(|h| h.minimized);
-    let ticket = core
-        .update(cx, |c, cx| {
-            let ticket = c.displays.hand_over(id, target, &authority, home)?;
-            if let (Some(access), Some(text)) = (c.displays.access_mut(id), words.clone()) {
-                access.last = Some(Instruction {
-                    action: ChatAction::Place,
-                    text,
-                });
-            }
-            cx.notify();
-            Ok::<_, Refusal>(ticket)
-        })
-        .map_err(|r| ControlError::failed(r.message(&app_name)))?;
+    let ticket = core.update(cx, |c, cx| {
+        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
+            return Err(ended_during_lifetime_in(c, id, initial));
+        }
+        let ticket = c
+            .displays
+            .hand_over(id, target, &authority, home)
+            .map_err(|r| ControlError::failed(r.message(&app_name)))?;
+        if let (Some(access), Some(text)) = (c.displays.access_mut(id), words.clone()) {
+            access.last = Some(Instruction {
+                action: ChatAction::Place,
+                text,
+            });
+        }
+        cx.notify();
+        Ok(ticket)
+    })?;
     let screen = MainThreadMarker::new().and_then(|mtm| app::screen_name(id, mtm));
     // The last word before the move, on the main thread, where revokes,
     // Takeovers and Take Backs happen.
     let confirmed = core.update(cx, |c, _| {
-        let confirmed = c.displays.confirm_hand_over(id, target, &ticket);
-        if confirmed.is_err() {
-            c.displays.abandon_hand_over(id, &ticket);
+        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
+            return Err(ended_during_lifetime_in(c, id, initial));
         }
-        confirmed
+        match c.displays.confirm_hand_over(id, target, &ticket) {
+            Ok(()) => Ok(()),
+            Err(refusal) => {
+                c.displays.abandon_hand_over(id, &ticket);
+                Err(match refusal {
+                    Refusal::Takeover => ControlError::takeover(refusal.message(&app_name)),
+                    _ => ControlError::failed(refusal.message(&app_name)),
+                })
+            }
+        }
     });
     // Read with the confirmation: a Take Back after it bumps the count,
     // and the move then stays home.
     let seen = windows::times_returned(target.window_id);
-    if let Err(refusal) = confirmed {
+    if let Err(err) = confirmed {
         core.update(cx, |_, cx| cx.notify());
-        return Err(match refusal {
-            Refusal::Takeover => ControlError::takeover(refusal.message(&app_name)),
-            _ => ControlError::failed(refusal.message(&app_name)),
-        });
+        return Err(err);
     }
     log::info!(
         "display {id}: window {} ({app_name}) handed over by {by}{}",
@@ -6224,16 +6265,28 @@ async fn hand_over(
     .await;
     let docked = placed.as_ref().ok().copied().flatten();
     if let Err(e) = placed {
-        core.update(cx, |c, cx| {
-            c.displays.abandon_hand_over(id, &ticket);
-            cx.notify();
+        let ended_err = core.update(cx, |c, cx| {
+            let same = initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt));
+            if same {
+                c.displays.abandon_hand_over(id, &ticket);
+                cx.notify();
+                None
+            } else {
+                Some(ended_during_lifetime_in(c, id, initial))
+            }
         });
+        if let Some(err) = ended_err {
+            return Err(err);
+        }
         return Err(ControlError::failed(format!(
             "could not move the {app_name} window: {e}"
         )));
     }
     let from_dock = from_dock || docked.is_some();
     let landed = core.update(cx, |c, cx| {
+        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
+            return Err(ended_during_lifetime_in(c, id, initial));
+        }
         if let Some(frame) = docked {
             c.displays.note_docked(id, &ticket, frame);
         }
@@ -6252,8 +6305,8 @@ async fn hand_over(
             c.close_transit_if_empty(cx);
         }
         cx.notify();
-        landed
-    });
+        Ok(landed)
+    })?;
     if !landed {
         return Err(ControlError::failed(format!(
             "the user took the {app_name} window back while it moved; it stays theirs"
