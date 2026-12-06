@@ -9,7 +9,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2_foundation::{NSArray, NSString, NSURL};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[link(name = "AVFoundation", kind = "framework")]
 unsafe extern "C" {}
@@ -79,19 +79,22 @@ fn first_track(asset: &AnyObject, kind: &str) -> Option<Retained<AnyObject>> {
     tracks.firstObject()
 }
 
-/// Write `video` with `audio`'s sound into `out`, waiting at most `timeout`
-/// for AVFoundation's passthrough export. `offset` is how many seconds after
-/// the video the audio began; the audio is cut to the video's length. False
-/// when the audio file holds no sound. Cleans up any partial `out` on failure
-/// or timeout.
+/// Margin reserved inside `deadline` so `cancelExport`, completion settling,
+/// and partial `.joined.mp4` unlinking finish strictly BEFORE `deadline`.
+const CANCEL_MARGIN: Duration = Duration::from_millis(750);
+
+/// Write `video` with `audio`'s sound into `out`, completing or cancelling and
+/// removing any partial `out` strictly before `deadline`. `offset` is how many
+/// seconds after the video the audio began; the audio is cut to the video's
+/// length. False when the audio file holds no sound.
 pub fn merge(
     video: &Path,
     audio: &Path,
     offset: f64,
     out: &Path,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<bool, String> {
-    if timeout.is_zero() {
+    if Instant::now() + CANCEL_MARGIN >= deadline {
         return Err("no shutdown time left to join sound".into());
     }
     let video_asset = asset(video)?;
@@ -152,6 +155,12 @@ pub fn merge(
         let _: () = msg_send![&session, setOutputURL: &*url];
         let _: () = msg_send![&session, setOutputFileType: &*NSString::from_str("public.mpeg-4")];
     }
+    let Some(export_wait) = deadline
+        .checked_sub(CANCEL_MARGIN)
+        .and_then(|d| d.checked_duration_since(Instant::now()))
+    else {
+        return Err("no shutdown time left to join sound".into());
+    };
     let (done, wait) = std::sync::mpsc::channel::<()>();
     let block = RcBlock::new(move || {
         let _ = done.send(());
@@ -159,15 +168,24 @@ pub fn merge(
     unsafe {
         let _: () = msg_send![&session, exportAsynchronouslyWithCompletionHandler: &*block];
     }
-    if wait.recv_timeout(timeout).is_err() {
+    if wait.recv_timeout(export_wait).is_err() {
         unsafe {
             let _: () = msg_send![&session, cancelExport];
         }
-        let _ = wait.recv_timeout(Duration::from_millis(500).min(timeout));
+        // Keep cancellation wait strictly inside `deadline`, leaving ~250 ms
+        // for `remove_file(out)` so Quit never exits before partial cleanup.
+        let cancel_wait = deadline
+            .checked_sub(Duration::from_millis(250))
+            .and_then(|d| d.checked_duration_since(Instant::now()))
+            .unwrap_or(Duration::ZERO)
+            .min(Duration::from_millis(500));
+        if !cancel_wait.is_zero() {
+            let _ = wait.recv_timeout(cancel_wait);
+        }
         let _ = std::fs::remove_file(out);
         return Err(format!(
             "joining the sound took over {} s",
-            timeout.as_secs()
+            export_wait.as_secs().max(1)
         ));
     }
     // AVAssetExportSessionStatusCompleted.
