@@ -611,11 +611,15 @@ pub fn queue_view(core: &Core, display: Option<DisplayId>) -> QueueView {
     let fallback = display
         .or_else(|| input.card_display(&core.displays))
         .map_or_else(|| "Agent".to_string(), agent_of);
-    if input.queue.grant().is_none() {
+    let asking_beside_mode = input.queue.mode_grant().is_some() && input.approval_count() > 0;
+    if input.queue.grant().is_none() || asking_beside_mode {
         RUN_PREVIEW.with(|p| p.set(false));
         let mut can_approve = false;
         let mut items = Vec::new();
         for request in input.queue.waiting() {
+            if asking_beside_mode && !input.asks(request.id) {
+                continue;
+            }
             let Some(shown) = core.displays.get(request.owner.display) else {
                 continue;
             };
@@ -629,7 +633,9 @@ pub fn queue_view(core: &Core, display: Option<DisplayId>) -> QueueView {
                 takeover: shown.takeover,
             });
         }
-        items.extend(previewed(input, agent_of));
+        if !asking_beside_mode {
+            items.extend(previewed(input, agent_of));
+        }
         let (agent, agents) = one_agent(&items, fallback);
         return QueueView {
             phase: Phase::Asking { can_approve },
@@ -638,6 +644,21 @@ pub fn queue_view(core: &Core, display: Option<DisplayId>) -> QueueView {
             items,
         };
     }
+    running_view(core, display)
+}
+
+/// The running/waiting view of an open grant, used by the Input Bar even
+/// while the card asks about a Protected App request beside a mode grant.
+pub fn running_view(core: &Core, display: Option<DisplayId>) -> QueueView {
+    let input = &core.input_queue;
+    let agent_of = |id: DisplayId| {
+        core.displays
+            .get(id)
+            .map_or_else(|| "Agent".to_string(), |d| d.agent_name().to_string())
+    };
+    let fallback = display
+        .or_else(|| input.card_display(&core.displays))
+        .map_or_else(|| "Agent".to_string(), agent_of);
     let active = input.queue.active().map(|r| r.id);
     let mut items: Vec<Item> = input
         .ran()

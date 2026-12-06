@@ -32,7 +32,7 @@ const TICK: Duration = Duration::from_millis(20);
 /// window number `window`, which is key.
 pub fn press(core: Entity<Core>, display: DisplayId, window: u32, cx: &mut App) {
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let end = hold(&core, display, window, Initiator::User, cx).await;
+        let end = hold(&core, display, None, window, Initiator::User, cx).await;
         log::info!("front hold for display {display}: {end:?}");
     })
     .detach();
@@ -40,17 +40,32 @@ pub fn press(core: Entity<Core>, display: DisplayId, window: u32, cx: &mut App) 
 
 /// The Autonomy Mode starts display `display`'s front hold by itself: in
 /// Auto with the hands At Rest, in YOLO once the request is queued
-/// (ADR 0025). Agent Screen takes the front with `native::front_anchor`.
-pub fn by_mode(core: Entity<Core>, display: DisplayId, mode: Mode, cx: &mut App) {
+/// (ADR 0025). Agent Screen takes the front with `native::front_anchor`,
+/// verified against `expected_app` and re-checked for Protected App status.
+pub fn by_mode(
+    core: Entity<Core>,
+    display: DisplayId,
+    expected_app: i32,
+    mode: Mode,
+    cx: &mut App,
+) {
     let Some(window) = crate::mac::native::front_anchor() else {
         return;
     };
     log::info!(
-        "autonomy: {} starts the front hold for display {display}",
+        "autonomy: {} starts the front hold for display {display} (pid {expected_app})",
         mode.as_str()
     );
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let end = hold(&core, display, window, Initiator::Mode(mode), cx).await;
+        let end = hold(
+            &core,
+            display,
+            Some(expected_app),
+            window,
+            Initiator::Mode(mode),
+            cx,
+        )
+        .await;
         crate::mac::native::front_anchor_away();
         if let Some(end) = end {
             crate::mac::activity::hold_ended();
@@ -70,12 +85,20 @@ pub fn by_mode(core: Entity<Core>, display: DisplayId, mode: Mode, cx: &mut App)
 pub async fn hold(
     core: &Entity<Core>,
     display: DisplayId,
+    expected_app: Option<i32>,
     window: u32,
     initiator: Initiator,
     cx: &mut AsyncApp,
 ) -> Option<End> {
     let own = std::process::id() as i32;
     let app = core.read_with(cx, |c, _| c.input_queue.waits_on(display))?;
+    if expected_app.is_some_and(|want| want != app) {
+        log::info!(
+            "front hold: display {display} now waits on pid {app}, not approved pid {expected_app:?}; nothing runs"
+        );
+        return None;
+    }
+    let by_mode = matches!(initiator, Initiator::Mode(_));
     let start = front_hold::start(crate::mac::input::front(), own, app);
     if start == Start::NotNeeded {
         log::info!("front hold: pid {app} isn't in front; its actions run by themselves");
@@ -83,12 +106,24 @@ pub async fn hold(
     }
     // Where the front goes after: the app's focused window, unless it is
     // the agent's or accessibility can't name it (`front_hold::back`).
-    let back = off(cx, move || {
+    // For mode-initiated holds, re-verify `app` and the live front process
+    // before touching AX or taking front, so a newly foregrounded Protected
+    // App can never be displaced.
+    let (back, blocked_front) = off(cx, move || {
+        if by_mode && let Some(front) = mode_front_blocked(start, app, own) {
+            return (None, Some(front));
+        }
         let focused = crate::mac::ax::focused_window_id(app);
         let agents = focused.is_some_and(crate::mac::input::on_agent_display);
-        front_hold::back(focused, agents, initiator)
+        (front_hold::back(focused, agents, initiator), None)
     })
     .await;
+    if let Some(front) = blocked_front {
+        log::info!(
+            "front hold: pid {app} became protected or front changed to {front}; mode hold aborted"
+        );
+        return None;
+    }
     let Some(back) = back else {
         log::info!("front hold: pid {app} has no window of the user's focused; nothing runs");
         return None;
@@ -128,6 +163,14 @@ pub async fn hold(
     // The glow first: the front isn't taken without it.
     if !super::agent::sync_glow(cx) {
         log::warn!("front hold: the red glow didn't show; nothing runs");
+        core.update(cx, |c, _| c.input_queue.end_hold());
+        drop(keys);
+        return None;
+    }
+    if by_mode && let Some(front) = mode_front_blocked(start, app, own) {
+        log::info!(
+            "front hold: pid {app} became protected or front changed to {front} before taking front; mode hold aborted"
+        );
         core.update(cx, |c, _| c.input_queue.end_hold());
         drop(keys);
         return None;
@@ -212,6 +255,37 @@ pub async fn hold(
         }
     }
     Some(end)
+}
+
+/// Returns `Some(blocking_pid)` when a mode-initiated front hold must abort:
+/// `app` became protected, the live WindowServer front process is no longer
+/// what `start` expected (`app` for `Take`, `own` for `InFront`), or the
+/// current front app (live or last activation) is a Protected App. Re-reads
+/// `server_front()` AFTER all protection lookups so a Protected App gaining
+/// focus during those lookups cannot be displaced by `take_front`.
+fn mode_front_blocked(start: Start, app: i32, own: i32) -> Option<i32> {
+    let expected = match start {
+        Start::Take => app,
+        Start::InFront => own,
+        Start::NotNeeded => return Some(app),
+    };
+    if crate::autonomy::protected_pid(app) {
+        return Some(app);
+    }
+    let current = crate::mac::input::server_front();
+    if current != expected || (current > 0 && crate::autonomy::protected_pid(current)) {
+        return Some(current);
+    }
+    if let Some(front) = crate::mac::input::front()
+        && crate::autonomy::protected_pid(front)
+    {
+        return Some(front);
+    }
+    let final_front = crate::mac::input::server_front();
+    if final_front != expected {
+        return Some(final_front);
+    }
+    None
 }
 
 /// Clears the hold's record when the hold ends. After a panic the record
