@@ -1500,6 +1500,20 @@ pub fn is_leftover_tunnel(record: &TunnelRecord, ps_out: &str) -> bool {
     exe == "iproxy" || exe.ends_with("/iproxy")
 }
 
+/// Whether anonymous shared localhost WDA ports (8100, 9100 or a single-device
+/// env override) may be used without a per-UDID tunnel: only with at most one
+/// USB iOS device connected, since the port could belong to any other phone.
+pub fn allow_shared_wda_port(connected_usb_devices: usize) -> bool {
+    connected_usb_devices <= 1
+}
+
+/// Client timeout for one `/wda/keys` POST: 10 s plus 1 s per 10 characters,
+/// capped at 120 s, so long text isn't retried while WDA is still typing.
+pub fn wda_type_timeout(char_count: usize) -> std::time::Duration {
+    let secs = (10 + char_count / 10).min(120);
+    std::time::Duration::from_secs(secs as u64)
+}
+
 /// Longest side of an iPhone USB MJPEG frame for Peek and the cards.
 pub const MJPEG_PEEK_DIM: u32 = 420;
 /// Longest side of an iPhone USB MJPEG frame for the Viewer.
@@ -1553,6 +1567,24 @@ pub fn mjpeg_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_wda_port_only_with_at_most_one_usb_device() {
+        assert!(allow_shared_wda_port(0));
+        assert!(allow_shared_wda_port(1));
+        assert!(!allow_shared_wda_port(2));
+        assert!(!allow_shared_wda_port(3));
+    }
+
+    #[test]
+    fn wda_type_timeout_scales_with_text_and_caps() {
+        use std::time::Duration;
+        assert_eq!(wda_type_timeout(0), Duration::from_secs(10));
+        assert_eq!(wda_type_timeout(50), Duration::from_secs(15));
+        assert_eq!(wda_type_timeout(600), Duration::from_secs(70));
+        assert_eq!(wda_type_timeout(5000), Duration::from_secs(120));
+        assert!(wda_type_timeout(200) > wda_type_timeout(100));
+    }
 
     fn up_at(t: &'static str, p: (f64, f64), c: i64) -> PointerAction<&'static str> {
         PointerAction::Up {

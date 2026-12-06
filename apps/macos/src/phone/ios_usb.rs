@@ -6,8 +6,8 @@
 
 use super::{ActionKind, ActionOutput, ActionRequest, PhoneShot, frame};
 use agent_screen_model::phone::{
-    PhoneInfo, PhoneKey, PhonePlatform, TunnelRecord, ios_usb_id, is_leftover_tunnel,
-    parse_tunnel_ledger, scroll_to_swipe, wda_point_scale,
+    PhoneInfo, PhoneKey, PhonePlatform, TunnelRecord, allow_shared_wda_port, ios_usb_id,
+    is_leftover_tunnel, parse_tunnel_ledger, scroll_to_swipe, wda_point_scale, wda_type_timeout,
 };
 use agent_screen_model::phone_tree::{PhoneTree, parse_ios_xml};
 use base64::Engine;
@@ -49,9 +49,32 @@ struct WdaState {
     probes: HashMap<String, (Instant, Option<(u32, u32)>)>,
     next_port: u16,
     next_mjpeg_port: u16,
+    /// USB iOS devices the last discovery saw. With more than one, the
+    /// shared 8100/9100 ports could belong to any of them.
+    connected_usb_count: usize,
     /// Tunnels an earlier run's ledger listed, read before this run can
     /// start one, until [`reap_leftover_tunnels`] has checked them.
     leftovers: Vec<TunnelRecord>,
+}
+
+impl WdaState {
+    /// Records how many USB devices discovery saw. Going from at most one to
+    /// several drops the sessions, metrics and probes that a shared port may
+    /// have filled under the wrong UDID; live tunnels stay.
+    fn set_connected_usb_count(&mut self, count: usize) {
+        let was_shared = allow_shared_wda_port(self.connected_usb_count);
+        self.connected_usb_count = count;
+        if was_shared && !allow_shared_wda_port(count) {
+            self.sessions.clear();
+            self.metrics.clear();
+            self.probes.clear();
+        }
+    }
+}
+
+fn shared_ports_allowed() -> bool {
+    let st = state().lock().unwrap_or_else(|e| e.into_inner());
+    allow_shared_wda_port(st.connected_usb_count)
 }
 
 fn state() -> &'static Mutex<WdaState> {
@@ -108,6 +131,10 @@ pub fn discover() -> Vec<PhoneInfo> {
     if raw_devices.is_empty() {
         raw_devices = discover_via_idevice();
     }
+    state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_connected_usb_count(raw_devices.len());
     let mut out = Vec::new();
     let has_iproxy = iproxy_path().is_some();
     for (udid, name, os_version) in raw_devices {
@@ -289,14 +316,16 @@ fn query_idevice_key(udid: &str, key: &str) -> Option<String> {
 /// A port that reaches WDA for `udid` without starting anything: the
 /// `AGENTSCREEN_WDA_URL` override, a WDA already on 8100, or a live tunnel.
 fn existing_wda_port(udid: &str) -> Option<u16> {
-    if let Ok(url) = std::env::var("AGENTSCREEN_WDA_URL")
-        && let Some(port) = parse_local_port(&url)
-    {
-        return Some(port);
-    }
-    // Check if an existing WDA server is already listening on default 8100.
-    if wda_get_json(DEFAULT_WDA_PORT, "/status", PROBE_TIMEOUT).is_ok() {
-        return Some(DEFAULT_WDA_PORT);
+    if shared_ports_allowed() {
+        if let Ok(url) = std::env::var("AGENTSCREEN_WDA_URL")
+            && let Some(port) = parse_local_port(&url)
+        {
+            return Some(port);
+        }
+        // Check if an existing WDA server is already listening on default 8100.
+        if wda_get_json(DEFAULT_WDA_PORT, "/status", PROBE_TIMEOUT).is_ok() {
+            return Some(DEFAULT_WDA_PORT);
+        }
     }
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(tunnel) = st.tunnels.get_mut(udid) {
@@ -702,13 +731,8 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
         ActionKind::Type => {
             let text = req.text.as_deref().ok_or("text is required for type")?;
             let chars: Vec<String> = text.chars().map(|c| c.to_string()).collect();
-            wda_session_post(
-                port,
-                udid,
-                "/wda/keys",
-                &json!({ "value": chars }),
-                HTTP_TIMEOUT,
-            )?;
+            let timeout = wda_type_timeout(chars.len());
+            wda_session_post(port, udid, "/wda/keys", &json!({ "value": chars }), timeout)?;
         }
         ActionKind::Key => {
             let key_str = req.key.as_deref().ok_or("key is required for key")?;
@@ -951,14 +975,16 @@ pub fn reap_leftover_tunnels() {
 /// continuous JPEG frames over `multipart/x-mixed-replace` achieves 15–30 FPS
 /// instead of HTTP `/screenshot` PNG polling.
 pub fn resolve_mjpeg_port(udid: &str) -> Option<u16> {
-    if let Ok(url) = std::env::var("AGENTSCREEN_WDA_MJPEG_URL")
-        && let Some(port) = parse_local_port(&url)
-    {
-        return Some(port);
-    }
-    let addr = SocketAddr::from(([127, 0, 0, 1], DEFAULT_MJPEG_PORT));
-    if TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok() {
-        return Some(DEFAULT_MJPEG_PORT);
+    if shared_ports_allowed() {
+        if let Ok(url) = std::env::var("AGENTSCREEN_WDA_MJPEG_URL")
+            && let Some(port) = parse_local_port(&url)
+        {
+            return Some(port);
+        }
+        let addr = SocketAddr::from(([127, 0, 0, 1], DEFAULT_MJPEG_PORT));
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok() {
+            return Some(DEFAULT_MJPEG_PORT);
+        }
     }
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(tunnel) = st.mjpeg_tunnels.get_mut(udid) {
@@ -1109,6 +1135,73 @@ fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    fn dummy_tunnel(port: u16) -> Tunnel {
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        Tunnel { port, child }
+    }
+
+    fn seeded_state() -> WdaState {
+        let mut st = WdaState::default();
+        st.sessions.insert("A".into(), "sid".into());
+        st.metrics.insert("A".into(), (390.0, 844.0, 3.0));
+        st.probes.insert("A".into(), (Instant::now(), Some((1, 2))));
+        st.tunnels.insert("A".into(), dummy_tunnel(8101));
+        st.mjpeg_tunnels.insert("A".into(), dummy_tunnel(9101));
+        st
+    }
+
+    fn kill_tunnels(st: &mut WdaState) {
+        for t in st.tunnels.values_mut().chain(st.mjpeg_tunnels.values_mut()) {
+            let _ = t.child.kill();
+            let _ = t.child.wait();
+        }
+    }
+
+    #[test]
+    fn second_usb_device_clears_shared_caches_but_keeps_tunnels() {
+        let mut st = seeded_state();
+        st.set_connected_usb_count(1);
+        assert!(allow_shared_wda_port(st.connected_usb_count));
+        assert!(!st.sessions.is_empty());
+        st.set_connected_usb_count(2);
+        assert!(!allow_shared_wda_port(st.connected_usb_count));
+        assert!(st.sessions.is_empty());
+        assert!(st.metrics.is_empty());
+        assert!(st.probes.is_empty());
+        assert_eq!(st.tunnels.len(), 1);
+        assert_eq!(st.mjpeg_tunnels.len(), 1);
+        kill_tunnels(&mut st);
+    }
+
+    #[test]
+    fn repeated_multi_device_ticks_keep_caches() {
+        let mut st = WdaState::default();
+        st.set_connected_usb_count(2);
+        st.sessions.insert("A".into(), "sid".into());
+        st.metrics.insert("A".into(), (390.0, 844.0, 3.0));
+        st.probes.insert("A".into(), (Instant::now(), None));
+        st.set_connected_usb_count(2);
+        assert_eq!(st.sessions.len(), 1);
+        assert_eq!(st.metrics.len(), 1);
+        assert_eq!(st.probes.len(), 1);
+    }
+
+    #[test]
+    fn dropping_back_to_one_device_keeps_caches() {
+        let mut st = WdaState::default();
+        st.set_connected_usb_count(2);
+        st.sessions.insert("A".into(), "sid".into());
+        st.set_connected_usb_count(1);
+        assert_eq!(st.sessions.len(), 1);
+        assert!(allow_shared_wda_port(st.connected_usb_count));
+    }
 
     #[test]
     fn wda_session_post_recovers_from_stale_session_and_reads_screen_scale() {
