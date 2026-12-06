@@ -2227,7 +2227,7 @@ impl Core {
             .difference(&dismissed_before)
             .cloned()
             .collect();
-        if !newly_dismissed.is_empty() {
+        if self.phones.dismissed != dismissed_before {
             save_dismissed_phones(&self.phones);
         }
         for id in gone.iter().chain(newly_dismissed.iter()) {

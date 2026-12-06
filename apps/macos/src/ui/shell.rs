@@ -1535,10 +1535,9 @@ impl Shell {
             self.icon.set_working(working);
         }
         let viewer_phone_gone = self.viewer_open
-            && self
-                .viewer_phone
-                .as_ref()
-                .is_some_and(|pid| !core.phones.devices.contains_key(pid));
+            && self.viewer_phone.as_ref().is_some_and(|pid| {
+                !core.phones.devices.contains_key(pid) || core.phones.is_dismissed(pid)
+            });
         // Red while YOLO is on (ADR 0025); Settings follows the mode.
         let yolo = core.autonomy.mode() == agent_screen_model::autonomy::Mode::Yolo;
         if yolo != self.icon_yolo {
@@ -5003,7 +5002,13 @@ impl Shell {
         let Some((viewer, window)) = self.viewer.clone() else {
             return;
         };
-        let Some(info) = self.core.read(cx).phones.get(&id).map(|p| p.info.clone()) else {
+        let info = {
+            let core = self.core.read(cx);
+            (!core.phones.is_dismissed(&id))
+                .then(|| core.phones.get(&id).map(|p| p.info.clone()))
+                .flatten()
+        };
+        let Some(info) = info else {
             return;
         };
         if self.viewer_open && self.viewer_phone.as_deref() == Some(id.as_str()) {
@@ -5309,6 +5314,9 @@ impl Shell {
     ) {
         let is_up = matches!(input, phone::DirectInput::PointerUp { .. });
         let Some(info) = self.core.update(cx, |core, cx| {
+            if core.phones.is_dismissed(&id) {
+                return None;
+            }
             let info = core.phones.get(&id).map(|p| p.info.clone());
             if info.as_ref().is_some_and(|i| i.available) {
                 core.take_over_phone(&id, cx);
@@ -5514,6 +5522,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let Some(info) = self.core.update(cx, |core, cx| {
+            if core.phones.is_dismissed(&id) {
+                return None;
+            }
             // Interacting with an agent-controlled phone in the Viewer starts Takeover.
             core.take_over_phone(&id, cx);
             core.phones.get(&id).map(|p| p.info.clone())
