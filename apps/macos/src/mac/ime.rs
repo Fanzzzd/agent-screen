@@ -1008,14 +1008,49 @@ pub fn type_keys(
     // input method still holds from the last call.
     if let Some(wanted) = &wanted {
         select(wanted);
+        // Re-check Stop/hold expiry AFTER the main-queue source switch so a
+        // Stop or hold expiry during `on_main` never activates the agent app.
+        if let Some(why) = setup_stop() {
+            select(&before);
+            let confirmed = handback_confirmed_now(saved, target);
+            let confirmed = if let Some(id) = hold_id {
+                finish_borrow_hold(id, confirmed, saved, target)
+            } else {
+                confirmed
+            };
+            return Ok(BorrowOutcome {
+                typed: Typed::stopped(why, 0),
+                restored: confirmed,
+            });
+        }
     }
     // The agent's app comes to the front, its window key, the pointer
     // where it is.
     let application = ax::application(target.pid);
     HOLDING.store(target.pid, Ordering::Relaxed);
     super::catch::note_ours(target.pid);
-    ax::set_attribute(&application, "AXFrontmost", CFBoolean::new(true));
-    ax::make_main(target);
+    if ax::set_attribute_if(&application, "AXFrontmost", CFBoolean::new(true), || {
+        setup_stop().is_none()
+    })
+    .is_none()
+        && let Some(why) = setup_stop()
+    {
+        HOLDING.store(0, Ordering::Relaxed);
+        if wanted.is_some() {
+            select(&before);
+        }
+        let confirmed = handback_confirmed_now(saved, target);
+        let confirmed = if let Some(id) = hold_id {
+            finish_borrow_hold(id, confirmed, saved, target)
+        } else {
+            confirmed
+        };
+        return Ok(BorrowOutcome {
+            typed: Typed::stopped(why, 0),
+            restored: confirmed,
+        });
+    }
+    let _ = ax::make_main_if(target, || setup_stop().is_none());
     // Keys go to whichever app and window have keyboard focus. Wait for the
     // app to take global focus first, run `wake()` so windows that need a
     // titlebar click to become key (file panels, background windows, windows
@@ -1147,6 +1182,11 @@ trait Desk {
     fn stop_pressed(&mut self) -> bool;
     /// YOLO ended on lock, sleep, or session switch.
     fn revoked(&mut self) -> bool;
+    /// Read `(stop_pressed, revoked)` from one atomic load when available so a
+    /// `STOP_USER` transition arriving between two reads is never missed.
+    fn stop_flags(&mut self) -> (bool, bool) {
+        (self.stop_pressed(), self.revoked())
+    }
     /// The user changed Autonomy Mode away from the mode this borrow started under.
     fn mode_changed(&mut self) -> bool;
     /// YOLO's grace after the user's first held key is over.
@@ -1199,22 +1239,25 @@ struct Watch {
 
 fn check_setup_stop(desk: &mut impl Desk, watch: Watch) -> Option<BorrowStop> {
     // Run WindowServer IPC checks (secure input, live observer/hold tap
-    // health) BEFORE reading the lock-free user-input sequence so any touch
-    // arriving during those IPC checks is caught before proceeding.
+    // health, untapped HID counter) BEFORE reading lock-free atomics
+    // (`user_input_seq`, single-load `STOP`) so any touch or Stop arriving
+    // during those IPC checks is caught before proceeding.
     let secure_input = desk.secure_input();
     let observer_lost = desk.observer_token() != Some(watch.started_token);
     let hold_lost = watch.hold_id.is_some() && !desk.hold_active();
+    let untapped_now = desk.untapped_hid_counter();
     let touched = user_touched(TouchSigns {
         grace_over: watch.yolo.then(|| desk.grace_over()),
         holding: watch.hold_id.is_some() && desk.holding(),
         seq_at_start: watch.started_seq,
         seq_now: desk.user_input_seq(),
         untapped_at_start: watch.started_untapped,
-        untapped_now: desk.untapped_hid_counter(),
+        untapped_now,
     });
+    let (stop_pressed, revoked) = desk.stop_flags();
     BorrowCheck {
-        stop_pressed: desk.stop_pressed(),
-        revoked: desk.revoked(),
+        stop_pressed,
+        revoked,
         mode_changed: desk.mode_changed(),
         touched,
         observer_lost,
@@ -1232,26 +1275,28 @@ fn send_keys(desk: &mut impl Desk, keys: &[KeyChord], watch: Watch) -> Typed {
     let started = desk.now();
     for (sent, chord) in keys.iter().enumerate() {
         let key_start = desk.now();
-        // Run all IPC/mutex work (focus, secure input, live observer/hold tap
-        // health, and pre-post idle bookkeeping) BEFORE reading the lock-free
-        // user-input sequence and Stop flags so any Stop or touch arriving
-        // during that work stops this key before `CGEvent::post`.
+        // Run pre-post idle bookkeeping FIRST, then WindowServer IPC checks
+        // (focus, secure input, observer/hold tap health, untapped HID
+        // counter), and FINALLY lock-free atomics (`user_input_seq`, single
+        // atomic `STOP` load, mode, elapsed) right before `post_prepared`.
+        let post_idle = desk.prepare_post();
         let focused = desk.focused();
         let secure_input = desk.secure_input();
         let observer_lost = desk.observer_token() != Some(watch.started_token);
         let hold_lost = watch.hold_id.is_some() && !desk.hold_active();
-        let post_idle = desk.prepare_post();
+        let untapped_now = desk.untapped_hid_counter();
         let touched = user_touched(TouchSigns {
             grace_over: watch.yolo.then(|| desk.grace_over()),
             holding: watch.hold_id.is_some() && desk.holding(),
             seq_at_start: watch.started_seq,
             seq_now: desk.user_input_seq(),
             untapped_at_start: watch.started_untapped,
-            untapped_now: desk.untapped_hid_counter(),
+            untapped_now,
         });
+        let (stop_pressed, revoked) = desk.stop_flags();
         let check = BorrowCheck {
-            stop_pressed: desk.stop_pressed(),
-            revoked: desk.revoked(),
+            stop_pressed,
+            revoked,
             mode_changed: desk.mode_changed(),
             touched,
             observer_lost,
@@ -1295,6 +1340,14 @@ impl Desk for Mac {
 
     fn revoked(&mut self) -> bool {
         STOP.load(Ordering::SeqCst) == STOP_REVOKED
+    }
+
+    fn stop_flags(&mut self) -> (bool, bool) {
+        match STOP.load(Ordering::SeqCst) {
+            STOP_USER => (true, false),
+            STOP_REVOKED => (false, true),
+            _ => (false, false),
+        }
     }
 
     fn mode_changed(&mut self) -> bool {
@@ -1453,8 +1506,14 @@ fn give_back(
         target,
         hold_id.is_some(),
         |front, saved, target| {
-            if front != our_pid
-                && let Some(ax_deadline) = hold_deadline(300, Duration::from_millis(400))
+            if front == our_pid {
+                return;
+            }
+            // Register `front` with `catch::note_ours` BEFORE checking the
+            // hold budget so mutex contention never delays activation past the
+            // hold deadline.
+            super::catch::note_ours(front);
+            if let Some(ax_deadline) = hold_deadline(300, Duration::from_millis(400))
                 && restore_allowed(hold_id, ax_deadline)
             {
                 // Non-blocking WindowServer focus restore first when we know
@@ -1479,6 +1538,23 @@ fn give_back(
                         restore_saved_windows(front, saved, target, ax_deadline, hold_id)
                     });
                     let _ = restorer.run_until(ax_deadline);
+                }
+            } else if app::frontmost_pid() == Some(target.pid) {
+                // The hold already expired (watchdog or tap failure) while the
+                // agent's app STILL owns frontmost focus: issue one immediate
+                // non-blocking hand-off so live user keys do not land in the
+                // agent window (skip completely if the user already moved to
+                // another app).
+                if let Some(win) = saved
+                    .window
+                    .filter(|&w| front != target.pid || w != target.window_id)
+                    && (front != target.pid
+                        || ax::focused_window_id(target.pid) == Some(target.window_id))
+                {
+                    super::input::give_front(front, win);
+                }
+                if front != target.pid && app::frontmost_pid() == Some(target.pid) {
+                    let _ = app::activate(front);
                 }
             }
         },
@@ -1581,10 +1657,12 @@ fn give_back(
 /// `ax::set_attribute_if` so neither activation nor a delayed AX IPC can move
 /// focus after the armed hold releases the user's input.
 fn return_front_before(front: i32, deadline: Instant, hold_id: Option<u64>) {
+    // Register `front` BEFORE checking the hold budget so `catch::note_ours`
+    // mutex contention cannot push `app::activate` past the budget.
+    super::catch::note_ours(front);
     if !restore_allowed(hold_id, deadline) {
         return;
     }
-    super::catch::note_ours(front);
     let _ = app::activate(front);
     if app::frontmost_pid() == Some(front) || !restore_allowed(hold_id, deadline) {
         return;

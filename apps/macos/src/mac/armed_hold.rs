@@ -316,17 +316,36 @@ pub fn hold_budget(id: u64) -> HoldBudget {
 }
 
 /// Whether hold `id` is still allowed to execute focus-restoration writes
-/// before `fallback_deadline`. Returns `false` immediately once the hold
-/// expires, suffers a tap failure, or returns to `Idle`.
+/// before `fallback_deadline`. Samples `Instant::now()` INSIDE the `STATE`
+/// lock so lock contention can never let an expired hold pass on a stale clock
+/// sample. Returns `false` immediately once the hold expires, suffers a tap
+/// failure, or returns to `Idle`.
 pub fn within_hold_budget(id: u64, fallback_deadline: Instant) -> bool {
+    let s = state();
     let now = Instant::now();
     if now >= fallback_deadline {
         return false;
     }
-    match hold_budget(id) {
-        HoldBudget::Unheld => true,
-        HoldBudget::Until(dl) => now < dl,
-        HoldBudget::Ended => false,
+    match &*s {
+        State::Armed {
+            id: current,
+            deadline: None,
+            tap_failed: false,
+            ..
+        } if *current == id => true,
+        State::Armed {
+            id: current,
+            deadline: Some(dl),
+            tap_failed: false,
+            ..
+        }
+        | State::Draining {
+            id: current,
+            deadline: dl,
+            expired: false,
+            ..
+        } if *current == id => now < *dl,
+        _ => false,
     }
 }
 
@@ -786,6 +805,7 @@ fn send_with(
                 borrow,
                 expired,
                 pending_tail,
+                held: queued,
                 ..
             } = &mut *s
                 && *id == drain_id
@@ -794,8 +814,15 @@ fn send_with(
                 // AX focus verification past `MAX_HOLD_MS`; drop post-expiry
                 // `KeyDown` unconditionally instead of trusting stale cached
                 // focus confirmation. Non-borrow Input Grants keep full FIFO
-                // replay for both keys and clicks.
-                if *borrow && *kind == Kind::KeyDown {
+                // replay for both keys and clicks ONLY while the tap is still
+                // enabled (if the tap died, live releases may already have
+                // passed through macOS, so discard non-release presses/drags).
+                let tap_ok = is_release(*kind) || tap_enabled();
+                if (*borrow && *kind == Kind::KeyDown) || !tap_ok {
+                    if !tap_ok {
+                        *expired = true;
+                        queued.retain(|q| is_release(q.kind));
+                    }
                     *pending_tail = pending_tail.saturating_sub(1);
                     if *expired
                         && *pending_tail == 0
@@ -826,14 +853,17 @@ fn send_with(
                 false
             }
         } else if !sent_on_discard(*kind) {
-            let pre_ok =
-                if !*still_confirmed || now() >= drain_deadline || draining_expired(drain_id) {
-                    false
-                } else if let Some(check) = allow_key_down.as_deref_mut() {
-                    !*saw_mouse_down && check(drain_deadline)
-                } else {
-                    true
-                };
+            let pre_ok = if !*still_confirmed
+                || now() >= drain_deadline
+                || draining_expired(drain_id)
+                || !tap_enabled()
+            {
+                false
+            } else if let Some(check) = allow_key_down.as_deref_mut() {
+                !*saw_mouse_down && check(drain_deadline)
+            } else {
+                true
+            };
             let mut s = state();
             if let State::Draining {
                 id,
@@ -849,20 +879,31 @@ fn send_with(
                     *still_confirmed = false;
                     discarded += 1;
                     false
-                } else if *expired || now() >= *deadline || !tap_enabled() || now() >= *deadline {
-                    *expired = true;
-                    *still_confirmed = false;
-                    queued.retain(|q| is_release(q.kind) || q.post_expiry_live);
-                    if *pending_tail == 0
-                        && let Some(tap) = TAP.get()
-                    {
-                        CGEvent::tap_enable(&tap.0, false);
-                    }
-                    discarded += 1;
-                    false
                 } else {
-                    post_locked(event);
-                    true
+                    let tap_live = tap_enabled();
+                    if *expired || now() >= *deadline || !tap_live || now() >= *deadline {
+                        *expired = true;
+                        *still_confirmed = false;
+                        // If the tap is disabled, live releases may already
+                        // have passed through macOS: keep ONLY buffered
+                        // releases so a queued press never replays after its
+                        // live release.
+                        if tap_live {
+                            queued.retain(|q| is_release(q.kind) || q.post_expiry_live);
+                        } else {
+                            queued.retain(|q| is_release(q.kind));
+                        }
+                        if *pending_tail == 0
+                            && let Some(tap) = TAP.get()
+                        {
+                            CGEvent::tap_enable(&tap.0, false);
+                        }
+                        discarded += 1;
+                        false
+                    } else {
+                        post_locked(event);
+                        true
+                    }
                 }
             } else {
                 *still_confirmed = false;
@@ -881,10 +922,15 @@ fn send_with(
             } = &mut *s
                 && *id == drain_id
             {
-                if *expired || now() >= *deadline || !tap_enabled() || now() >= *deadline {
+                let tap_live = tap_enabled();
+                if *expired || now() >= *deadline || !tap_live || now() >= *deadline {
                     *expired = true;
                     *still_confirmed = false;
-                    queued.retain(|q| is_release(q.kind) || q.post_expiry_live);
+                    if tap_live {
+                        queued.retain(|q| is_release(q.kind) || q.post_expiry_live);
+                    } else {
+                        queued.retain(|q| is_release(q.kind));
+                    }
                     if *pending_tail == 0
                         && let Some(tap) = TAP.get()
                     {
@@ -1144,11 +1190,12 @@ fn handle_tap_disabled_with(reenable_and_check: impl FnOnce() -> bool) -> Option
         } => {
             if (!*expired || *pending_tail > 0 || !held.is_empty()) && !reenable_and_check() {
                 // Tap stayed disabled: live releases/events may pass through
-                // now, so expire the drain immediately and prune stale
-                // pre-expiry presses so an older buffered MouseDown/KeyDown
-                // can never replay after live input.
+                // now, so expire the drain immediately and keep ONLY buffered
+                // releases (never `post_expiry_live` presses) so an older
+                // buffered MouseDown/KeyDown can never replay after a live
+                // release.
                 *expired = true;
-                held.retain(|q| is_release(q.kind) || q.post_expiry_live);
+                held.retain(|q| is_release(q.kind));
             }
             None
         }
