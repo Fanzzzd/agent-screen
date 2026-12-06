@@ -44,14 +44,15 @@ enum State {
         deadline: Instant,
         expired: bool,
         /// True for the brief window while the draining thread is posting a
-        /// pre-expiry `KeyDown`, `MouseDown`, or `MouseDragged`, or a queued
-        /// `MouseUp` release; prevents live input from overtaking the in-flight
+        /// pre-expiry `KeyDown`, `MouseDown`, or `MouseDragged`, or a buffered
+        /// release/modifier; prevents live input from overtaking the in-flight
         /// post and defers tap disable until the post returns.
         posting: bool,
-        /// Number of buffered `MouseUp` events still waiting to be posted (in
-        /// either the drain thread's local batch or `held`); keeps any live
-        /// `MouseDown` from overtaking a buffered release after expiry.
-        pending_mouse_ups: usize,
+        /// Number of buffered releases/modifiers (`MouseUp`, `KeyUp`,
+        /// `Modifiers`) still waiting to be posted (in either the drain
+        /// thread's local batch or `held`); keeps any live press from
+        /// overtaking a buffered release after expiry.
+        pending_releases: usize,
         held: Vec<(Kind, Held)>,
     },
     Armed {
@@ -407,10 +408,10 @@ fn finish_matching_with_clock(
                     .saturating_add(agent_screen_model::key_hold::MAX_HOLD_MS);
                 let drain_deadline =
                     deadline.unwrap_or_else(|| *started + Duration::from_millis(deadline_ms));
-                let pending_mouse_ups = held.iter().filter(|(k, _)| *k == Kind::MouseUp).count();
+                let pending_releases = held.iter().filter(|(k, _)| is_release(*k)).count();
                 let already_expired = now_inst >= drain_deadline;
                 if already_expired
-                    && pending_mouse_ups == 0
+                    && pending_releases == 0
                     && let Some(tap) = TAP.get()
                 {
                     CGEvent::tap_enable(&tap.0, false);
@@ -422,7 +423,7 @@ fn finish_matching_with_clock(
                         deadline: drain_deadline,
                         expired: already_expired,
                         posting: false,
-                        pending_mouse_ups,
+                        pending_releases,
                         held: Vec::new(),
                     },
                 );
@@ -559,11 +560,14 @@ fn draining_expired(drain_id: u64) -> bool {
     )
 }
 
+fn is_release(kind: Kind) -> bool {
+    matches!(kind, Kind::MouseUp | Kind::KeyUp | Kind::Modifiers)
+}
+
 /// Begin an in-flight pre-expiry post for `KeyDown`, `MouseDown`, or
-/// `MouseDragged`: atomically verifies under `STATE` that the drain has not
-/// expired or passed `drain_deadline` and sets `posting = true` so the
-/// watchdog cannot disable the tap and live input cannot overtake the post.
-fn begin_pre_expiry_post(drain_id: u64, now: Instant) -> bool {
+/// `MouseDragged`: acquires `STATE` FIRST and samples `now()` INSIDE the lock
+/// so lock contention crossing `deadline` can never authorize a late post.
+fn begin_pre_expiry_post(drain_id: u64, now: &mut impl FnMut() -> Instant) -> bool {
     let mut s = state();
     match &mut *s {
         State::Draining {
@@ -572,7 +576,7 @@ fn begin_pre_expiry_post(drain_id: u64, now: Instant) -> bool {
             expired,
             posting,
             ..
-        } if *id == drain_id && !*expired && now < *deadline => {
+        } if *id == drain_id && !*expired && now() < *deadline => {
             *posting = true;
             true
         }
@@ -580,26 +584,26 @@ fn begin_pre_expiry_post(drain_id: u64, now: Instant) -> bool {
     }
 }
 
-/// Finish an in-flight post (and decrement `pending_mouse_ups` for a posted
-/// `MouseUp`), disabling the tap immediately if the drain expired and no
-/// further buffered `MouseUp` remains.
-fn end_post(drain_id: u64, posted_mouse_up: bool) {
+/// Finish an in-flight post (and decrement `pending_releases` for a posted
+/// release/modifier), disabling the tap immediately only when the drain
+/// expired and NO further buffered release/modifier remains.
+fn end_post(drain_id: u64, posted_release: bool) {
     let mut s = state();
     if let State::Draining {
         id,
         expired,
         posting,
-        pending_mouse_ups,
+        pending_releases,
         ..
     } = &mut *s
         && *id == drain_id
     {
         *posting = false;
-        if posted_mouse_up {
-            *pending_mouse_ups = pending_mouse_ups.saturating_sub(1);
+        if posted_release {
+            *pending_releases = pending_releases.saturating_sub(1);
         }
         if *expired
-            && *pending_mouse_ups == 0
+            && *pending_releases == 0
             && let Some(tap) = TAP.get()
         {
             CGEvent::tap_enable(&tap.0, false);
@@ -612,10 +616,10 @@ fn end_post(drain_id: u64, posted_mouse_up: bool) {
 /// Uses the single fixed `drain_deadline` clock for both Keyboard Borrow
 /// (`allow_key_down.is_some()`) and ordinary Auto/YOLO Input Grants (`None`):
 /// every pre-expiry `KeyDown`, `MouseDown`, and `MouseDragged` atomically
-/// checks `!expired && now() < drain_deadline` and marks `posting = true`
-/// before calling `post(event)`, so no live input can overtake an in-flight
-/// post and no stale press can post after expiry. Buffered `MouseUp` releases
-/// keep `pending_mouse_ups > 0` until posted so a second live `MouseDown`
+/// acquires `STATE`, samples `now()` inside the lock, verifies
+/// `!expired && now() < drain_deadline`, and marks `posting = true` before
+/// calling `post(event)`. Buffered releases/modifiers (`MouseUp`, `KeyUp`,
+/// `Modifiers`) keep `pending_releases > 0` until posted so a live press
 /// cannot overtake a queued release.
 #[allow(clippy::too_many_arguments)]
 fn send_with(
@@ -641,14 +645,14 @@ fn send_with(
                 } else {
                     true
                 };
-            if !pre_ok || !begin_pre_expiry_post(drain_id, now()) {
+            if !pre_ok || !begin_pre_expiry_post(drain_id, now) {
                 *still_confirmed = false;
                 discarded += 1;
                 continue;
             }
             guarded_post = true;
         } else if matches!(kind, Kind::MouseDown | Kind::MouseDragged) {
-            if !begin_pre_expiry_post(drain_id, now()) {
+            if !begin_pre_expiry_post(drain_id, now) {
                 *still_confirmed = false;
                 discarded += 1;
                 continue;
@@ -657,7 +661,7 @@ fn send_with(
             if *kind == Kind::MouseDown {
                 *saw_mouse_down = true;
             }
-        } else if *kind == Kind::MouseUp {
+        } else if is_release(*kind) {
             let mut s = state();
             if let State::Draining { id, posting, .. } = &mut *s
                 && *id == drain_id
@@ -678,8 +682,8 @@ fn send_with(
         // Past this hold's own tap, which stays on while it drains: sent
         // back through it at the HID level, they came in out of order.
         post(event);
-        if guarded_post || *kind == Kind::MouseUp {
-            end_post(drain_id, *kind == Kind::MouseUp);
+        if guarded_post || is_release(*kind) {
+            end_post(drain_id, is_release(*kind));
         }
     }
     discarded
@@ -691,15 +695,15 @@ fn millis(since: Instant) -> u64 {
 
 /// Mark a `State::Draining` hold expired at its 3 s hard limit and disable
 /// the tap immediately unless a post is currently in flight or a buffered
-/// `MouseUp` still needs to drain (in which case `end_post` disables the tap
-/// as soon as it finishes), without posting concurrently out of order.
+/// release/modifier still needs to drain (in which case `end_post` disables
+/// the tap as soon as it finishes), without posting concurrently out of order.
 fn expire_draining_at_limit(id: u64) -> bool {
     let mut s = state();
     let State::Draining {
         id: now,
         expired,
         posting,
-        pending_mouse_ups,
+        pending_releases,
         ..
     } = &mut *s
     else {
@@ -710,7 +714,7 @@ fn expire_draining_at_limit(id: u64) -> bool {
     }
     *expired = true;
     if !*posting
-        && *pending_mouse_ups == 0
+        && *pending_releases == 0
         && let Some(tap) = TAP.get()
     {
         CGEvent::tap_enable(&tap.0, false);
@@ -941,27 +945,25 @@ fn handle_seen_with(
         deadline,
         expired,
         posting,
-        pending_mouse_ups,
+        pending_releases,
         held,
         ..
     } = &mut *guard
     {
         if *expired || Instant::now() >= *deadline {
             *expired = true;
-            if !*posting && *pending_mouse_ups == 0 {
+            if !*posting && *pending_releases == 0 {
                 return false;
             }
-            // While an in-flight post or buffered MouseUp release is finishing
+            // While an in-flight post or buffered release/modifier is finishing
             // (microseconds, no AX checks), keep releases/modifiers queued
             // behind it and drop live presses/drags cleanly so nothing can
-            // overtake the in-flight post or a queued MouseUp release.
+            // overtake the in-flight post or a queued release.
             match seen {
-                ArmedEvent::Input(input @ (Kind::Modifiers | Kind::KeyUp | Kind::MouseUp)) => {
+                ArmedEvent::Input(input) if is_release(input) => {
                     if let Some(copy) = CGEvent::new_copy(Some(cg)) {
                         held.push((input, Held(copy)));
-                        if input == Kind::MouseUp {
-                            *pending_mouse_ups += 1;
-                        }
+                        *pending_releases += 1;
                         super::real_input::note_user_input();
                         account_held(kind);
                         drop(guard);
@@ -981,13 +983,12 @@ fn handle_seen_with(
         // A release or modifier change always queues, so it can't pass a
         // held press.
         if let ArmedEvent::Input(input) = seen
-            && (held.len() < agent_screen_model::key_hold::MAX_EVENTS
-                || matches!(input, Kind::Modifiers | Kind::KeyUp | Kind::MouseUp))
+            && (held.len() < agent_screen_model::key_hold::MAX_EVENTS || is_release(input))
             && let Some(copy) = CGEvent::new_copy(Some(cg))
         {
             held.push((input, Held(copy)));
-            if input == Kind::MouseUp {
-                *pending_mouse_ups += 1;
+            if is_release(input) {
+                *pending_releases += 1;
             }
             super::real_input::note_user_input();
             account_held(kind);
@@ -1011,8 +1012,33 @@ fn handle_seen_with(
     let now_instant = Instant::now();
     if seen != ArmedEvent::StopChord && deadline.is_some_and(|dl| now_instant >= dl) {
         // Hard 3 s limit reached while Armed (e.g. watchdog scheduling jitter):
-        // never swallow new input past MAX_HOLD_MS.
-        return false;
+        // if no buffered release/modifier is waiting in `held`, pass input
+        // straight through immediately. If `held` still contains a buffered
+        // release (e.g. MouseUp/KeyUp), apply the same post-expiry release
+        // ordering rule as Draining so a live MouseDown/KeyDown cannot overtake
+        // the held release before the watchdog finishes draining it.
+        if !held.iter().any(|(k, _)| is_release(*k)) {
+            return false;
+        }
+        return match seen {
+            ArmedEvent::Input(input) if is_release(input) => {
+                if let Some(copy) = CGEvent::new_copy(Some(cg)) {
+                    held.push((input, Held(copy)));
+                    super::real_input::note_user_input();
+                    account_held(kind);
+                    drop(guard);
+                    true
+                } else {
+                    false
+                }
+            }
+            ArmedEvent::Input(Kind::KeyDown | Kind::MouseDown | Kind::MouseDragged) => {
+                super::real_input::note_user_input();
+                drop(guard);
+                true
+            }
+            _ => false,
+        };
     }
     let was_holding = armed.first().is_some();
     let mode = *mode;
