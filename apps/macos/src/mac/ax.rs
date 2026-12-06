@@ -2629,7 +2629,15 @@ fn is_app_active(pid: i32) -> bool {
     focused_app_pid().is_none_or(|p| p == pid) || super::app::frontmost_pid() == Some(pid)
 }
 
-fn select_all_focus_state(target: WindowTarget) -> (Option<Element>, FocusedState) {
+fn same_optional_element(a: &Option<Element>, b: &Option<Element>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => **x == **y,
+        _ => false,
+    }
+}
+
+fn select_all_focus_state(target: WindowTarget) -> (Option<Element>, Option<String>, FocusedState) {
     // Sample app activation BOTH before and after the blocking AX lookup so
     // an app coming forward during `AXFocusedUIElement` or parent traversal
     // never slips through as a background app eligible for `FirstText`.
@@ -2641,6 +2649,7 @@ fn select_all_focus_state(target: WindowTarget) -> (Option<Element>, FocusedStat
         Err(_) => {
             let is_front = front_before || is_app_active(target.pid);
             (
+                None,
                 None,
                 classify_select_all_focus(Err(()), None, target.window_id, is_front, false),
             )
@@ -2657,18 +2666,24 @@ fn select_all_focus_state(target: WindowTarget) -> (Option<Element>, FocusedStat
             if !still_none {
                 return (
                     None,
+                    None,
                     classify_select_all_focus(Err(()), None, target.window_id, is_front, false),
                 );
             }
             (
+                None,
                 None,
                 classify_select_all_focus(Ok(false), None, target.window_id, is_front, false),
             )
         }
         Ok(Some(el)) => {
             let owner = strict_enclosing_window_id(&el);
-            let has_text =
-                owner == Some(target.window_id) && string_attribute(&el, "AXValue").is_some();
+            let live_text = if owner == Some(target.window_id) {
+                string_attribute(&el, "AXValue")
+            } else {
+                None
+            };
+            let has_text = live_text.is_some();
             let is_front = front_before || is_app_active(target.pid);
             // Re-read `AXFocusedUIElement` AFTER the blocking owner/value reads
             // so a same-app focus change (e.g. text field -> list) during those
@@ -2680,12 +2695,13 @@ fn select_all_focus_state(target: WindowTarget) -> (Option<Element>, FocusedStat
             if !still_same {
                 return (
                     None,
+                    None,
                     classify_select_all_focus(Err(()), None, target.window_id, is_front, false),
                 );
             }
             let state =
                 classify_select_all_focus(Ok(true), owner, target.window_id, is_front, has_text);
-            (Some(el), state)
+            (Some(el), live_text, state)
         }
     }
 }
@@ -2695,22 +2711,22 @@ pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
     if stopped() {
         return false;
     }
-    let (focused_el, state) = select_all_focus_state(target);
+    let (initial_focused_el, _initial_text, state) = select_all_focus_state(target);
     if stopped() {
         return false;
     }
     let mut from_first_text = false;
     let focused = match select_all_target(state) {
-        SelectAllTarget::Focused => focused_el,
+        SelectAllTarget::Focused => initial_focused_el.clone(),
         // A non-text element has focus, ownership is unreadable, or another
         // window of a frontmost app holds focus: leave focus untouched.
         SelectAllTarget::Key => return false,
         // A background app with no focused element in this window: take the
         // window's first text field and focus it ONLY if Takeover has not
         // started, the app is still in the background, and focus has not moved
-        // to another element (e.g. a list or button) during the tree walk or
-        // App Turn wait. Require `Some(true)` so a refused focus write never
-        // suppresses the native Cmd+A chord.
+        // to another element (including in another background window) during
+        // the tree walk or App Turn wait. Require `Some(true)` so a refused
+        // focus write never suppresses the native Cmd+A chord.
         SelectAllTarget::FirstText => {
             from_first_text = true;
             let window = window_or_sheet(target);
@@ -2720,12 +2736,13 @@ pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
                 }
                 let field = first_text(&window, 0, &mut 0)?;
                 set_attribute_if(&field, "AXFocused", CFBoolean::new(true), || {
+                    if stopped() {
+                        return false;
+                    }
+                    let (now_focused, _, now_state) = select_all_focus_state(target);
                     !stopped()
-                        && matches!(
-                            select_all_target(select_all_focus_state(target).1),
-                            SelectAllTarget::FirstText
-                        )
-                        && !stopped()
+                        && matches!(select_all_target(now_state), SelectAllTarget::FirstText)
+                        && same_optional_element(&initial_focused_el, &now_focused)
                 })
                 .filter(|&ok| ok)?;
                 Some(field)
@@ -2767,33 +2784,56 @@ pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
     if stopped() || !settable(&focused, "AXSelectedTextRange") {
         return false;
     }
-    // Acquire App Turn FIRST, verify live focus identity/eligibility BEFORE
-    // reading `AXValue`, read live `AXValue`, and re-verify live focus AFTER
-    // the blocking `AXValue` read so text appended during validation is
-    // included and focus moving to a list or another field during the read
-    // falls back to native Cmd+A instead of writing the old field's selection.
+    // Acquire App Turn FIRST, then verify live focus and obtain the matching
+    // live `AXValue` in one `select_all_focus_state` pass (for focused fields,
+    // using the exact string read right before its `AXFocusedUIElement`
+    // re-check so neither stale text nor post-read focus changes slip through).
+    // For the background `FirstText` fallback, require `now_focused` to still
+    // match the initial background focus element both before and after reading
+    // `AXValue`.
     set_computed_attribute_if(&focused, "AXSelectedTextRange", || {
-        let focus_matches = || {
-            if stopped() {
-                return false;
+        if stopped() {
+            return None;
+        }
+        let (now_focused, now_value, now_state) = select_all_focus_state(target);
+        if stopped() {
+            return None;
+        }
+        let live_text = match select_all_target(now_state) {
+            SelectAllTarget::Focused => {
+                if !now_focused.as_ref().is_some_and(|el| **el == *focused) {
+                    return None;
+                }
+                now_value?
             }
-            let (now_focused, now_state) = select_all_focus_state(target);
-            if stopped() {
-                return false;
+            SelectAllTarget::FirstText => {
+                if !from_first_text || !same_optional_element(&initial_focused_el, &now_focused) {
+                    return None;
+                }
+                let text = string_attribute(&focused, "AXValue")?;
+                if stopped() {
+                    return None;
+                }
+                let (after_focused, after_value, after_state) = select_all_focus_state(target);
+                if stopped() {
+                    return None;
+                }
+                match select_all_target(after_state) {
+                    SelectAllTarget::Focused
+                        if after_focused.as_ref().is_some_and(|el| **el == *focused) =>
+                    {
+                        after_value?
+                    }
+                    SelectAllTarget::FirstText
+                        if same_optional_element(&initial_focused_el, &after_focused) =>
+                    {
+                        text
+                    }
+                    _ => return None,
+                }
             }
-            match select_all_target(now_state) {
-                SelectAllTarget::Focused => now_focused.as_ref().is_some_and(|el| **el == *focused),
-                SelectAllTarget::FirstText => from_first_text,
-                SelectAllTarget::Key => false,
-            }
+            SelectAllTarget::Key => return None,
         };
-        if !focus_matches() {
-            return None;
-        }
-        let live_text = string_attribute(&focused, "AXValue")?;
-        if !focus_matches() {
-            return None;
-        }
         let range =
             objc2_core_foundation::CFRange::new(0, live_text.encode_utf16().count() as isize);
         unsafe { AXValue::new(AXValueType::CFRange, NonNull::from(&range).cast::<c_void>()) }

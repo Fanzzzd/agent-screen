@@ -214,6 +214,23 @@ fn select_if(source: &Source, allowed: &(impl Fn() -> bool + Sync)) -> bool {
     })
 }
 
+/// Restore `before` on the main queue ONLY if our temporary `wanted_id` is
+/// still the active input source, so Takeover never leaves the agent's
+/// temporary IME active in the user's app AND never overwrites a source the
+/// user chose themselves.
+fn restore_source_if_still(before: &Source, wanted_id: &str) {
+    on_main(|| {
+        let now = unsafe { TISCopyCurrentKeyboardInputSource() };
+        if now.is_null() {
+            return;
+        }
+        let now = Source(now);
+        if source_id(now.0) == wanted_id {
+            unsafe { TISSelectInputSource(before.0) };
+        }
+    });
+}
+
 fn id_of(source: &Source) -> String {
     on_main(|| source_id(source.0))
 }
@@ -346,16 +363,30 @@ pub fn type_keys(
 
     // The source first: switching in the agent's app would commit what its
     // input method still holds from the last call.
-    if let Some(wanted) = &wanted
-        && !select_if(wanted, &|| !cancelled())
-    {
-        release(None, false);
-        return Ok(Typed::Cancelled(0));
-    }
+    let switched_to = if let Some(wanted) = &wanted {
+        let wanted_id = id_of(wanted);
+        if id_of(&before) == wanted_id {
+            None
+        } else {
+            if !select_if(wanted, &|| !cancelled()) {
+                release(None, false);
+                return Ok(Typed::Cancelled(0));
+            }
+            Some(wanted_id)
+        }
+    } else {
+        None
+    };
+    let restore_source = || {
+        if let Some(wanted_id) = switched_to.as_deref() {
+            restore_source_if_still(&before, wanted_id);
+        }
+    };
     // The agent's app comes to the front, its window key, the pointer
     // where it is.
     let application = ax::application(target.pid);
     if cancelled() {
+        restore_source();
         release(None, false);
         return Ok(Typed::Cancelled(0));
     }
@@ -368,6 +399,7 @@ pub fn type_keys(
         && cancelled()
     {
         HOLDING.store(0, std::sync::atomic::Ordering::Relaxed);
+        restore_source();
         release(None, false);
         return Ok(Typed::Cancelled(0));
     }
@@ -376,7 +408,7 @@ pub fn type_keys(
         give_back_if(
             front,
             target.pid,
-            wanted.is_some().then_some(&before),
+            switched_to.as_deref().map(|id| (&before, id)),
             &allow_cleanup,
         );
         release(front, false);
@@ -390,7 +422,7 @@ pub fn type_keys(
             give_back_if(
                 front,
                 target.pid,
-                wanted.is_some().then_some(&before),
+                switched_to.as_deref().map(|id| (&before, id)),
                 &allow_cleanup,
             );
             release(front, false);
@@ -401,7 +433,7 @@ pub fn type_keys(
             give_back_if(
                 front,
                 target.pid,
-                wanted.is_some().then_some(&before),
+                switched_to.as_deref().map(|id| (&before, id)),
                 &allow_cleanup,
             );
             release(front, !cancelled());
@@ -418,7 +450,7 @@ pub fn type_keys(
         give_back_if(
             front,
             target.pid,
-            wanted.is_some().then_some(&before),
+            switched_to.as_deref().map(|id| (&before, id)),
             &allow_cleanup,
         );
         release(front, false);
@@ -429,12 +461,11 @@ pub fn type_keys(
     wake();
     // A source just selected takes the app's keys only once the input
     // method has set up there: until then, a first letter goes in raw.
-    if let Some(wanted) = &wanted {
-        let id = id_of(wanted);
+    if let Some(id) = switched_to.as_deref() {
         let asked = Instant::now();
         while id_of(&current_source()) != id && asked.elapsed() < Duration::from_secs(1) {
             if cancelled() {
-                give_back_if(front, target.pid, Some(&before), &allow_cleanup);
+                give_back_if(front, target.pid, Some((&before, id)), &allow_cleanup);
                 release(front, false);
                 return Ok(Typed::Cancelled(0));
             }
@@ -446,7 +477,7 @@ pub fn type_keys(
         give_back_if(
             front,
             target.pid,
-            wanted.is_some().then_some(&before),
+            switched_to.as_deref().map(|id| (&before, id)),
             &allow_cleanup,
         );
         release(front, false);
@@ -522,7 +553,7 @@ pub fn type_keys(
     give_back_if(
         front,
         target.pid,
-        wanted.is_some().then_some(&before),
+        switched_to.as_deref().map(|id| (&before, id)),
         &allow_cleanup,
     );
     release(front, !cancelled_out && !cancelled());
@@ -543,13 +574,14 @@ pub fn type_keys(
     })
 }
 
-/// Restore the user's front app and input source ONLY while `allow()` remains
-/// true, so Takeover starting before or during cleanup never has its focus or
-/// input source overwritten by the old saved app.
+/// Restore the user's front app ONLY while `allow()` remains true, and restore
+/// their saved input source whenever our temporary source is still active (so
+/// Takeover never leaves our temporary IME selected AND never overwrites a
+/// source the user switched to themselves).
 fn give_back_if(
     front: Option<i32>,
     agent: i32,
-    source: Option<&Source>,
+    source: Option<(&Source, &str)>,
     allow: &(impl Fn() -> bool + Sync),
 ) {
     if allow()
@@ -558,8 +590,8 @@ fn give_back_if(
         return_front_unless(front, || !allow());
     }
     HOLDING.store(0, std::sync::atomic::Ordering::Relaxed);
-    if let Some(source) = source {
-        let _ = select_if(source, allow);
+    if let Some((before, wanted_id)) = source {
+        restore_source_if_still(before, wanted_id);
     }
 }
 
