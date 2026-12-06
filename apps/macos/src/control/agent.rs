@@ -11632,24 +11632,37 @@ fn guard_placed_with(
                     }
                 }
                 // A reopened window the user has since activated or used
-                // stays with them (#413).
-                if let Some((pid, since)) = reopen_guard
-                    && off(cx, move || {
-                        app::frontmost_pid() == Some(pid) || user_acted_in(pid, since)
-                    })
-                    .await
-                {
+                // stays with them, and stops being this display's (#413).
+                let user_took = async |cx: &mut AsyncApp| match reopen_guard {
+                    Some((pid, since)) => {
+                        off(cx, move || {
+                            app::frontmost_pid() == Some(pid) || user_acted_in(pid, since)
+                        })
+                        .await
+                    }
+                    None => false,
+                };
+                let release = |cx: &mut AsyncApp| {
+                    core.update(cx, |c, cx| {
+                        if still_ours(c) {
+                            c.displays.forget_on(id, target.window_id);
+                            cx.notify();
+                        }
+                    });
                     log::info!(
                         "window {} left display {id} after placing; the user has used its app since the reopen, so it stays with them",
                         target.window_id,
                     );
+                };
+                if user_took(cx).await {
+                    release(cx);
                     return;
                 }
                 log::info!(
                     "window {} left display {id} after placing, for {now:?}; placing again",
                     target.window_id,
                 );
-                let _ = place_once_for_lifetime(
+                let placed = place_once_for_lifetime(
                     &core,
                     target,
                     id,
@@ -11660,6 +11673,11 @@ fn guard_placed_with(
                     cx,
                 )
                 .await;
+                // The move lane refused because the user stepped in meanwhile.
+                if placed.is_err() && user_took(cx).await {
+                    release(cx);
+                    return;
+                }
             }
         }
     })
