@@ -18,7 +18,7 @@
 use crate::process::{self, Identity};
 use agent_screen_model::model::DisplayKind;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -78,6 +78,10 @@ struct State {
     run: u64,
     /// By display id and the run it was made in.
     made: HashMap<(u64, u64), Made>,
+    /// The displays, with their session, seen in this run: made, or live in
+    /// the app's model at a sync. One that ended in this run didn't end with
+    /// the app, whatever an earlier run's entry for its id says.
+    seen_this_run: HashSet<(u64, String)>,
 }
 
 #[derive(Clone)]
@@ -165,7 +169,11 @@ impl Ledger {
             })
             .collect();
         let ledger = Self {
-            state: Mutex::new(State { run: 1, made }),
+            state: Mutex::new(State {
+                run: 1,
+                made,
+                seen_this_run: HashSet::new(),
+            }),
             file: Some(file),
             identify,
             kept_by_app: true,
@@ -178,7 +186,9 @@ impl Ledger {
     /// started anew. The app's own ledger has one run for its life.
     pub fn connected(&self) {
         if self.file.is_none() {
-            self.state.lock().unwrap().run += 1;
+            let mut state = self.state.lock().unwrap();
+            state.run += 1;
+            state.seen_this_run.clear();
         }
     }
 
@@ -192,6 +202,7 @@ impl Ledger {
         }
         let mut state = self.state.lock().unwrap();
         let run = state.run;
+        state.seen_this_run.insert((id, session.to_string()));
         let entry = state.made.entry((id, run)).or_default();
         if !reused || entry.session != session || entry.kind != kind {
             *entry = Made {
@@ -236,6 +247,7 @@ impl Ledger {
             }
         });
         for l in live {
+            state.seen_this_run.insert((l.display, l.session.clone()));
             let known = before.get(&l.display).filter(|m| m.session == l.session);
             let started = l
                 .apps
@@ -266,9 +278,14 @@ impl Ledger {
     /// Whether a display session `session` made ended when the app quit:
     /// made in an earlier run, and not made for it again under its id since.
     /// Returns the display's kind so the error copy matches virtual vs user
-    /// displays.
+    /// displays. Never for a display seen in this run: one the user detached
+    /// or that ended since the app started didn't end with the app, and an
+    /// earlier run's entry for its id is not its record.
     pub fn ended_with_app(&self, id: u64, session: &str) -> Option<DisplayKind> {
         let state = self.state.lock().unwrap();
+        if state.seen_this_run.contains(&(id, session.to_string())) {
+            return None;
+        }
         if state
             .made
             .get(&(id, state.run))
@@ -682,5 +699,95 @@ mod tests {
             Some(DisplayKind::Virtual)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_user_display_detached_in_this_run_did_not_end_with_the_app() {
+        let (file, dir) = file("detached");
+        let first = Ledger::persistent_with(file.clone(), identify, None);
+        first.sync(&[live_user(1, "s")]);
+        drop(first);
+
+        let second = Ledger::persistent_with(file, identify, None);
+        // Before the session reaches the display again, the app quit.
+        assert_eq!(second.ended_with_app(1, "s"), Some(DisplayKind::User));
+        second.sync(&[live_user(1, "s")]);
+        assert_eq!(second.ended_with_app(1, "s"), None);
+        // The user detaches it: the app's own error stands.
+        second.sync(&[]);
+        assert_eq!(second.ended_with_app(1, "s"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_virtual_display_ended_in_this_run_did_not_end_with_the_app() {
+        let (file, dir) = file("ended-virtual");
+        let first = Ledger::persistent_with(file.clone(), identify, None);
+        first.sync(&[live(3, "s", &[501])]);
+        drop(first);
+
+        let second = Ledger::persistent_with(file, identify, None);
+        second.sync(&[live(3, "s", &[])]);
+        second.sync(&[]);
+        assert_eq!(second.ended_with_app(3, "s"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphans_stay_until_adopted_when_the_id_ended_in_this_run() {
+        let (file, dir) = file("orphans-kept");
+        let first = Ledger::persistent_with(file.clone(), identify, None);
+        let turn = SavedTurn {
+            window: 9,
+            pid: 501,
+            app: "App".into(),
+            turn: "free".into(),
+            from: None,
+        };
+        let mut display = live(3, "s", &[501]);
+        display.turns = vec![turn.clone()];
+        first.sync(&[display]);
+        drop(first);
+
+        let second = Ledger::persistent_with(file, identify, None);
+        second.sync(&[live(3, "s", &[])]);
+        second.sync(&[]);
+        assert_eq!(second.ended_with_app(3, "s"), None);
+        assert_eq!(second.orphans("s"), Some(vec![(3, vec![501])]));
+        assert_eq!(second.orphan_turns("s"), vec![turn]);
+        second.adopted("s");
+        assert_eq!(second.orphans("s"), None);
+        assert!(second.orphan_turns("s").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn another_session_that_did_not_come_back_still_ended_with_the_app() {
+        let (file, dir) = file("other-session");
+        let first = Ledger::persistent_with(file.clone(), identify, None);
+        first.sync(&[live(3, "s", &[]), live(3, "t", &[])]);
+        drop(first);
+
+        let second = Ledger::persistent_with(file, identify, None);
+        second.sync(&[live(3, "s", &[])]);
+        second.sync(&[]);
+        assert_eq!(second.ended_with_app(3, "s"), None);
+        assert_eq!(second.ended_with_app(3, "t"), Some(DisplayKind::Virtual));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_v1_connection_forgets_what_the_last_run_saw() {
+        let ledger = ledger();
+        ledger.connected();
+        ledger.made_display(7, DisplayKind::Virtual, "a", false);
+        assert_eq!(ledger.ended_with_app(7, "a"), None);
+        ledger.connected();
+        assert_eq!(ledger.ended_with_app(7, "a"), Some(DisplayKind::Virtual));
+        // Seen again in the new run, then another restart.
+        ledger.made_display(7, DisplayKind::Virtual, "a", false);
+        assert_eq!(ledger.ended_with_app(7, "a"), None);
+        ledger.connected();
+        assert_eq!(ledger.ended_with_app(7, "a"), Some(DisplayKind::Virtual));
     }
 }
