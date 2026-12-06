@@ -5141,6 +5141,12 @@ impl Shell {
             }
             info
         }) else {
+            if let phone::DirectInput::PointerUp { x, y, click_count } = input {
+                let id_bg = id.clone();
+                phone::enqueue_viewer_job(&id, move || {
+                    phone::release_direct_press(&id_bg, x, y, click_count);
+                });
+            }
             return;
         };
         if !info.available {

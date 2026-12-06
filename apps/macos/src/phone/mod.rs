@@ -405,9 +405,24 @@ type DirectTarget = (
     crate::model::Rect,
 );
 
-fn pressed_targets() -> &'static Mutex<HashMap<PhoneId, DirectTarget>> {
-    static PRESSED: OnceLock<Mutex<HashMap<PhoneId, DirectTarget>>> = OnceLock::new();
+#[derive(Clone, Copy)]
+struct DirectScreenTarget {
+    target: DirectTarget,
+    screen: (u32, u32),
+}
+
+type PressMap<T> = HashMap<PhoneId, (T, (f64, f64))>;
+
+fn pressed_targets() -> &'static Mutex<PressMap<DirectScreenTarget>> {
+    static PRESSED: OnceLock<Mutex<PressMap<DirectScreenTarget>>> = OnceLock::new();
     PRESSED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+type ViewerQueueMap = HashMap<PhoneId, std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>;
+
+fn viewer_queues() -> &'static Mutex<ViewerQueueMap> {
+    static QUEUES: OnceLock<Mutex<ViewerQueueMap>> = OnceLock::new();
+    QUEUES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn direct_window(info: &PhoneInfo) -> Result<DirectTarget, String> {
@@ -459,29 +474,48 @@ fn direct_window(info: &PhoneInfo) -> Result<DirectTarget, String> {
 /// Dispatch `input` using `resolve_live` for new presses/scrolls while keeping
 /// any in-progress drag and release bound to the exact target that received
 /// `PointerDown`, so mid-gesture ambiguity never leaves a mouse button pressed.
+///
+/// The map lock is held ONLY for the short lookup/update, NEVER across
+/// `resolve_live` or `send`, so a slow `simctl` call on one phone never blocks
+/// the UI or other phones.
 fn dispatch_with_press_tracking<T: Copy>(
-    pressed: &mut HashMap<PhoneId, T>,
+    pressed: &Mutex<PressMap<T>>,
     phone_id: &str,
     input: DirectInput,
     resolve_live: impl FnOnce() -> Result<T, String>,
     send: impl FnOnce(T, DirectInput) -> Result<(), String>,
 ) -> Result<(), String> {
     match input {
-        DirectInput::PointerDown { .. } => {
+        DirectInput::PointerDown { x, y, .. } => {
             let target = resolve_live()?;
             send(target, input)?;
-            pressed.insert(phone_id.to_string(), target);
+            pressed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(phone_id.to_string(), (target, (x, y)));
             Ok(())
         }
-        DirectInput::PointerDrag { .. } => {
-            let target = match pressed.get(phone_id).copied() {
+        DirectInput::PointerDrag { x, y } => {
+            let active = {
+                let mut g = pressed.lock().unwrap_or_else(|e| e.into_inner());
+                g.get_mut(phone_id).map(|entry| {
+                    entry.1 = (x, y);
+                    entry.0
+                })
+            };
+            let target = match active {
                 Some(active) => active,
                 None => resolve_live()?,
             };
             send(target, input)
         }
         DirectInput::PointerUp { .. } => {
-            let target = match pressed.remove(phone_id) {
+            let active = pressed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(phone_id)
+                .map(|(target, _)| target);
+            let target = match active {
                 Some(active) => active,
                 None => resolve_live()?,
             };
@@ -491,6 +525,54 @@ fn dispatch_with_press_tracking<T: Copy>(
             let target = resolve_live()?;
             send(target, input)
         }
+    }
+}
+
+fn send_direct_to_target(
+    (target, bounds, content): DirectTarget,
+    screen: (u32, u32),
+    input: DirectInput,
+) -> Result<(), String> {
+    match input {
+        DirectInput::PointerDown { x, y, click_count } => {
+            let pt = window_input::phone_to_window_point((x, y), screen, content);
+            window_input::pointer_down(target, bounds, pt, click_count)
+        }
+        DirectInput::PointerDrag { x, y } => {
+            let pt = window_input::phone_to_window_point((x, y), screen, content);
+            window_input::pointer_drag(target, bounds, pt)
+        }
+        DirectInput::PointerUp { x, y, click_count } => {
+            let pt = window_input::phone_to_window_point((x, y), screen, content);
+            window_input::pointer_up(target, bounds, pt, click_count)
+        }
+        DirectInput::Scroll {
+            x,
+            y,
+            dx,
+            dy,
+            phase,
+        } => {
+            let pt = window_input::phone_to_window_point((x, y), screen, content);
+            window_input::scroll_wheel(target, bounds, pt, dx, dy, phase)
+        }
+    }
+}
+
+/// Best-effort release of an already-dispatched Viewer press when `phone_id`
+/// dropped out of `core.phones` before the user lifted the mouse button.
+/// Runs on the phone's FIFO input thread.
+pub fn release_direct_press(phone_id: &str, x: f64, y: f64, click_count: i64) {
+    let active = pressed_targets()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(phone_id);
+    if let Some((entry, _)) = active {
+        let _ = send_direct_to_target(
+            entry.target,
+            entry.screen,
+            DirectInput::PointerUp { x, y, click_count },
+        );
     }
 }
 
@@ -525,36 +607,12 @@ pub fn dispatch_direct(info: &PhoneInfo, input: DirectInput) -> Result<(), Strin
         return scrcpy::dispatch_direct(info, input);
     }
     let screen = info.screen_size;
-    let mut pressed = pressed_targets().lock().unwrap_or_else(|e| e.into_inner());
     dispatch_with_press_tracking(
-        &mut pressed,
+        pressed_targets(),
         &info.id,
         input,
-        || direct_window(info),
-        |(target, bounds, content), input| match input {
-            DirectInput::PointerDown { x, y, click_count } => {
-                let pt = window_input::phone_to_window_point((x, y), screen, content);
-                window_input::pointer_down(target, bounds, pt, click_count)
-            }
-            DirectInput::PointerDrag { x, y } => {
-                let pt = window_input::phone_to_window_point((x, y), screen, content);
-                window_input::pointer_drag(target, bounds, pt)
-            }
-            DirectInput::PointerUp { x, y, click_count } => {
-                let pt = window_input::phone_to_window_point((x, y), screen, content);
-                window_input::pointer_up(target, bounds, pt, click_count)
-            }
-            DirectInput::Scroll {
-                x,
-                y,
-                dx,
-                dy,
-                phase,
-            } => {
-                let pt = window_input::phone_to_window_point((x, y), screen, content);
-                window_input::scroll_wheel(target, bounds, pt, dx, dy, phase)
-            }
-        },
+        || direct_window(info).map(|target| DirectScreenTarget { target, screen }),
+        |entry, input| send_direct_to_target(entry.target, entry.screen, input),
     )
 }
 
@@ -564,11 +622,8 @@ pub fn dispatch_direct(info: &PhoneInfo, input: DirectInput) -> Result<(), Strin
 /// (`window_input::as_user`).
 pub fn enqueue_viewer_job(phone_id: &str, job: impl FnOnce() + Send + 'static) {
     use std::sync::mpsc;
-    type QueueMap = HashMap<PhoneId, mpsc::Sender<Box<dyn FnOnce() + Send>>>;
-    static QUEUES: OnceLock<Mutex<QueueMap>> = OnceLock::new();
-    let queues = QUEUES.get_or_init(|| Mutex::new(HashMap::new()));
     let tx = {
-        let mut map = queues.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = viewer_queues().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = map.get(phone_id) {
             existing.clone()
         } else {
@@ -607,10 +662,34 @@ pub fn shown(id: &str, cx: &gpui::App) -> bool {
 /// uses it and nothing shows it ([`shown`]); using or showing it again
 /// starts them on demand.
 pub fn released(phone_id: &str) {
-    pressed_targets()
+    // Never discard an active Viewer press synchronously outside the phone's
+    // FIFO input queue: if a PointerUp is already queued it must finish first;
+    // otherwise release any leftover held press on the same FIFO thread.
+    let existing_tx = viewer_queues()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(phone_id);
+        .get(phone_id)
+        .cloned();
+    if let Some(tx) = existing_tx {
+        let pid = phone_id.to_string();
+        let _ = tx.send(Box::new(move || {
+            let active = pressed_targets()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&pid);
+            if let Some((entry, (x, y))) = active {
+                let _ = send_direct_to_target(
+                    entry.target,
+                    entry.screen,
+                    DirectInput::PointerUp {
+                        x,
+                        y,
+                        click_count: 1,
+                    },
+                );
+            }
+        }));
+    }
     if let Some(udid) = phone_id.strip_prefix("ios-usb:") {
         ios_usb::stop_tunnels(udid);
     }
@@ -651,7 +730,7 @@ mod tests {
 
     #[test]
     fn direct_press_releases_original_target_even_if_lookup_becomes_ambiguous() {
-        let mut pressed = HashMap::new();
+        let pressed = Mutex::new(HashMap::new());
         let mut sent: Vec<(u32, &'static str)> = Vec::new();
         let tag = |i: &DirectInput| match i {
             DirectInput::PointerDown { .. } => "down",
@@ -660,17 +739,21 @@ mod tests {
             DirectInput::Scroll { .. } => "scroll",
         };
 
-        // Press succeeds on window 77.
+        // Press succeeds on window 77; lock is NOT held during resolve_live or send.
         dispatch_with_press_tracking(
-            &mut pressed,
+            &pressed,
             "ios-sim:udid-1",
             DirectInput::PointerDown {
                 x: 10.0,
                 y: 20.0,
                 click_count: 1,
             },
-            || Ok(77u32),
+            || {
+                assert!(pressed.try_lock().is_ok());
+                Ok(77u32)
+            },
             |t, i| {
+                assert!(pressed.try_lock().is_ok());
                 sent.push((t, tag(&i)));
                 Ok(())
             },
@@ -679,18 +762,19 @@ mod tests {
 
         // Ambiguity appears mid-gesture: drag and release STILL finish on 77.
         dispatch_with_press_tracking(
-            &mut pressed,
+            &pressed,
             "ios-sim:udid-1",
             DirectInput::PointerDrag { x: 15.0, y: 25.0 },
             || Err("ambiguous".into()),
             |t, i| {
+                assert!(pressed.try_lock().is_ok());
                 sent.push((t, tag(&i)));
                 Ok(())
             },
         )
         .unwrap();
         dispatch_with_press_tracking(
-            &mut pressed,
+            &pressed,
             "ios-sim:udid-1",
             DirectInput::PointerUp {
                 x: 15.0,
@@ -699,6 +783,7 @@ mod tests {
             },
             || Err("ambiguous".into()),
             |t, i| {
+                assert!(pressed.try_lock().is_ok());
                 sent.push((t, tag(&i)));
                 Ok(())
             },
@@ -707,7 +792,7 @@ mod tests {
 
         // Once released, any new press or scroll is refused while ambiguous.
         let err = dispatch_with_press_tracking(
-            &mut pressed,
+            &pressed,
             "ios-sim:udid-1",
             DirectInput::PointerDown {
                 x: 10.0,
@@ -723,6 +808,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, "ambiguous");
         assert_eq!(sent, vec![(77, "down"), (77, "drag"), (77, "up")]);
-        assert!(pressed.is_empty());
+        assert!(pressed.lock().unwrap().is_empty());
     }
 }

@@ -162,6 +162,11 @@ impl WindowCapture {
         self.broken.load(Ordering::Relaxed)
     }
 
+    fn stop(&mut self) {
+        self.broken.store(true, Ordering::Relaxed);
+        let _ = self.stream.stop_capture();
+    }
+
     fn reconfigure(
         &mut self,
         pixels: (u32, u32),
@@ -296,16 +301,28 @@ fn reconfigure_for(
     seq: &AtomicU64,
     mine: u64,
 ) {
-    let StreamWindow::Unique(wid, source_rect) = lookup_stream_window(info) else {
-        return;
-    };
-    let target_px = target_window_pixels(source_rect, is_viewer);
-    let fps = if is_viewer { 60 } else { 10 };
-    if let Ok(mut guard) = cap.lock()
-        && guard.window_id == wid
-        && seq.load(Ordering::SeqCst) == mine
-    {
-        let _ = guard.reconfigure(target_px, source_rect, fps);
+    match lookup_stream_window(info) {
+        StreamWindow::Unique(wid, source_rect) => {
+            let target_px = target_window_pixels(source_rect, is_viewer);
+            let fps = if is_viewer { 60 } else { 10 };
+            if let Ok(mut guard) = cap.lock()
+                && seq.load(Ordering::SeqCst) == mine
+            {
+                if guard.window_id == wid {
+                    let _ = guard.reconfigure(target_px, source_rect, fps);
+                } else {
+                    guard.stop();
+                }
+            }
+        }
+        StreamWindow::Ambiguous => {
+            // Stop the live SCStream immediately instead of leaving it running
+            // until the next supervisor tick.
+            if let Ok(mut guard) = cap.lock() {
+                guard.stop();
+            }
+        }
+        StreamWindow::NotFound => {}
     }
 }
 

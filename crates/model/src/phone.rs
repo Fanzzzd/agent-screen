@@ -1449,10 +1449,12 @@ fn parse_version_token(raw: &str) -> Option<(Vec<u32>, bool)> {
         }
         return Some((parts, dotted));
     }
-    // Case 2: non-digit prefix directly glued to a dotted version (e.g.
-    // "iOS18.2", "系统18.2"); never match a bare integer glued to letters
-    // (like "C150").
+    // Case 2: non-digit prefix directly glued to a version (e.g. "iOS18.2",
+    // "系统18.2", or compact major-only "iOS18" / "iPadOS18" / "系统18"). Never
+    // match a bare integer glued to an arbitrary ASCII identifier like "C150"
+    // or "Beta2".
     let digit_start = raw.find(|c: char| c.is_ascii_digit())?;
+    let prefix = &raw[..digit_start];
     let tail = &raw[digit_start..];
     let tb = tail.as_bytes();
     let mut i = 0;
@@ -1460,8 +1462,18 @@ fn parse_version_token(raw: &str) -> Option<(Vec<u32>, bool)> {
         i += 1;
     }
     let head = tail[..i].trim_end_matches('.');
-    if !head.contains('.') {
-        return None;
+    let dotted = head.contains('.');
+    if !dotted {
+        if i < tb.len() {
+            return None;
+        }
+        let known_os_prefix = matches!(
+            prefix.to_ascii_lowercase().as_str(),
+            "ios" | "ipados" | "watchos" | "tvos" | "visionos" | "xros" | "macos"
+        );
+        if !known_os_prefix && prefix.is_ascii() {
+            return None;
+        }
     }
     let parts: Option<Vec<u32>> = head.split('.').map(|p| p.parse::<u32>().ok()).collect();
     let mut parts = parts?;
@@ -1471,7 +1483,7 @@ fn parse_version_token(raw: &str) -> Option<(Vec<u32>, bool)> {
     while parts.len() > 1 && parts.last() == Some(&0) {
         parts.pop();
     }
-    Some((parts, true))
+    Some((parts, dotted))
 }
 
 fn parse_simulator_runtime(text: &str) -> Option<(RuntimeFamily, Vec<u32>)> {
@@ -1621,6 +1633,9 @@ pub fn lookup_simulator_window_for_device<'a, T>(
 ) -> SimulatorWindowLookup<'a, T> {
     let target_name = normalize_simulator_name(device_name);
     if target_name.is_empty() {
+        return SimulatorWindowLookup::NotFound;
+    }
+    if !udid.is_empty() && !booted.iter().any(|peer| peer.udid == udid) {
         return SimulatorWindowLookup::NotFound;
     }
 
@@ -2678,10 +2693,25 @@ mod tests {
             "iPhone 16",
             Some("iOS 18.2")
         ));
+        assert!(simulator_title_matches_os(
+            "iPhone 16 – iOS18",
+            "iPhone 16",
+            Some("iOS 18.0")
+        ));
+        assert!(simulator_title_matches_os(
+            "iPad Pro – iPadOS18",
+            "iPad Pro",
+            Some("iOS 18.0")
+        ));
         assert!(!simulator_title_matches_os(
             "iPhone 16 – (22C150) iOS 17.5",
             "iPhone 16",
             Some("iOS 18.2")
+        ));
+        assert!(!simulator_title_matches_os(
+            "iPhone 16 – C150",
+            "iPhone 16",
+            Some("iOS 150")
         ));
         // Mismatched patch version or incompatible Apple OS family is rejected.
         assert!(!simulator_title_matches_os(
@@ -2821,6 +2851,34 @@ mod tests {
                 "iPhone 16",
                 Some("iOS 18.2"),
                 &booted_same_os,
+            ),
+            SimulatorWindowLookup::NotFound
+        );
+
+        // If the requested UDID is NOT in the booted list (e.g. simulator just
+        // shut down), never authorize a lone window that happens to match.
+        let other_booted = vec![BootedSimulator {
+            udid: "udid-other".into(),
+            name: "iPhone 15".into(),
+            os_version: Some("iOS 17.5".into()),
+        }];
+        assert_eq!(
+            lookup_simulator_window_for_device(
+                &bare_only,
+                "udid-shutdown",
+                "iPhone 16",
+                Some("iOS 18.2"),
+                &other_booted,
+            ),
+            SimulatorWindowLookup::NotFound
+        );
+        assert_eq!(
+            lookup_simulator_window_for_device(
+                &exact_only,
+                "udid-shutdown",
+                "iPhone 16",
+                Some("iOS 18.2"),
+                &other_booted,
             ),
             SimulatorWindowLookup::NotFound
         );
