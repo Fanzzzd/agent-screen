@@ -406,7 +406,7 @@ pub const SCRIPTS: &[Script] = &[
     script("transit", &[WindowAccess, Windows, Displays], Full, Hook, 3),
     script("transitdock", &[WindowAccess, Windows, Displays], Full, Real, 3).hands_off(),
     script("typedrops", &[AgentInput, Browser], Full, Agent, 1),
-    script("unmirror", &[Displays], Full, Agent, 4),
+    script("unmirror", &[Displays], Full, Agent, 4).hands_off(),
     script("updatecard", &[Displays], Full, Hook, 1).hands_off(),
     script("updatechannel", &[Settings], Full, Hook, 0).hands_off(),
     script("updatewait", &[Displays], Full, Agent, 1),
@@ -582,13 +582,19 @@ mod tests {
     }
 
     /// Any script that moves the pointer/keyboard via `hid`, switches the user's
-    /// input source via `plain_keyboard`, or allows a window on the user's
-    /// screen via `allow_on_your_screen` must be marked `hands_off` so
+    /// input source via `plain_keyboard`, allows a window on the user's screen
+    /// via `allow_on_your_screen`, or can flash the main display via
+    /// `AGENTSCREEN_KEEP_CONNECT_POLICY` must be marked `hands_off` so
     /// `--while-you-work` skips it.
     #[test]
     fn hands_off_covers_scripts_that_touch_screen_or_input() {
         let bin_dir = crate::root().join("tests/e2e/src/bin");
-        let markers = ["allow_on_your_screen(", "hid(", "plain_keyboard("];
+        let markers = [
+            "allow_on_your_screen(",
+            "hid(",
+            "plain_keyboard(",
+            "AGENTSCREEN_KEEP_CONNECT_POLICY",
+        ];
         for s in SCRIPTS {
             if s.hands_off || s.name == "suite" {
                 continue;

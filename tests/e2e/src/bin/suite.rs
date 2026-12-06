@@ -80,10 +80,13 @@ fn suite(options: &Options) -> Result<bool> {
             "run with AGENTSCREEN_INSTANCE=e2e: without it the scripts use your own Agent Screen"
         );
     }
-    let prebuilt_app = order.iter().any(|s| s.app);
+    let mut prebuilt_app = order.iter().any(|s| s.app);
     if prebuilt_app {
         println!("\nBuilding Agent Screen Dev.app once for this suite run...");
-        build_debug_bundle()?;
+        if let Err(e) = build_debug_bundle() {
+            println!("note: upfront Dev.app build failed ({e:#}); scripts will build individually");
+            prebuilt_app = false;
+        }
     }
     prebuild_tools();
     // Several scripts start Field.app and fail without it.
