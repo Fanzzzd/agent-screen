@@ -29,9 +29,10 @@ type Dropped = (DisplayId, Option<u32>, Call, Instant);
 thread_local! {
     /// The mover runs.
     static MOVING: Cell<bool> = const { Cell::new(false) };
-    /// A move to a waiter that failed, by `(window, waiter, display_lifetime)`:
-    /// only the matching waiter lifetime's `place_window` call consumes it.
-    static FAILED: RefCell<HashMap<(u32, DisplayId, u64), String>> = RefCell::new(HashMap::new());
+    /// A move to a waiter that failed, by `(window, waiter, display_lifetime, wait_token)`:
+    /// only the exact matching `place_window` call consumes or clears it.
+    static FAILED: RefCell<HashMap<(u32, DisplayId, u64, u64), String>> =
+        RefCell::new(HashMap::new());
     /// Calls that ended without [`CallTurn::end`]: an early return or a
     /// cancelled call, with when. [`settle`] counts them as ended then.
     static ENDED: RefCell<Vec<Dropped>> = const { RefCell::new(Vec::new()) };
@@ -332,7 +333,7 @@ pub(super) async fn take_turn(
             break Ok(Map::from_iter([("takenFrom".into(), json!(held.label))]));
         }
         if let Some((_, lt)) = initial
-            && let Some(message) = FAILED.with(|f| f.borrow_mut().remove(&(w, id, lt)))
+            && let Some(message) = FAILED.with(|f| f.borrow_mut().remove(&(w, id, lt, wait_token)))
         {
             break Err(ControlError::failed(message));
         }
@@ -386,7 +387,7 @@ pub(super) async fn take_turn(
         }
     });
     if let Some((_, lt)) = initial {
-        FAILED.with(|f| f.borrow_mut().remove(&(w, id, lt)));
+        FAILED.with(|f| f.borrow_mut().remove(&(w, id, lt, wait_token)));
     }
     outcome
 }
@@ -548,14 +549,13 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
                             c.displays.turns.set_turn(to, window, 0, "", Turn::Done);
                         }
                     } else if let Some((_, lt)) = to_initial
+                        && let Some(tok) = expected_waiter_token
                         && same_to
-                        && expected_waiter_token.is_some_and(|tok| {
-                            c.displays
-                                .turns
-                                .leave_call_token(window, to, tok, c.elapsed_ms())
-                        })
+                        && c.displays
+                            .turns
+                            .leave_call_token(window, to, tok, c.elapsed_ms())
                     {
-                        FAILED.with(|f| f.borrow_mut().insert((window, to, lt), message));
+                        FAILED.with(|f| f.borrow_mut().insert((window, to, lt, tok), message));
                     }
                     cx.notify();
                 });

@@ -896,6 +896,18 @@ pub fn show_app(pid: i32) {
     set_attribute(&application(pid), "AXHidden", CFBoolean::new(false));
 }
 
+/// Like `show_app`, re-checking `still_valid()` before and after waiting for
+/// the App Turn so an ended display or Takeover never writes `AXHidden` past
+/// cancellation.
+pub fn show_app_if(pid: i32, still_valid: impl Fn() -> bool) -> Option<bool> {
+    set_attribute_if(
+        &application(pid),
+        "AXHidden",
+        CFBoolean::new(false),
+        still_valid,
+    )
+}
+
 /// Whether a window is an ordinary one, not a panel, dialog or borderless
 /// list: its Accessibility subrole is AXStandardWindow.
 /// Asked on the input thread before a click: a busy app gets 0.15 s, as in

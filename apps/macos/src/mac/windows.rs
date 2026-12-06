@@ -569,8 +569,10 @@ fn bring_out_steps_if(
     if !still_valid() {
         return Err("the display ended".into());
     }
-    super::app::unhide(pid);
     *reached = Some(Step::Shown);
+    if !super::app::unhide_if(pid, still_valid) {
+        return Err("the display ended".into());
+    }
     let on_screen = || cg::on_screen_ids().contains(&target.window_id);
     if !wait_for_ms_if(300, on_screen, still_valid) {
         if !still_valid() {

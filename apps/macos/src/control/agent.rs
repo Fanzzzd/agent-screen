@@ -6334,8 +6334,15 @@ pub(super) async fn transfer_window(
             c.displays.finish_transfer(&moved);
         }
         if !same_live {
+            let from_same_lt = c
+                .displays
+                .get(from)
+                .is_some_and(|d| d.lifetime == moved.from_lifetime);
             if let Some(tok) = move_token {
                 c.displays.turns.stop_moving(w, tok);
+            }
+            if same_move && !from_same_lt {
+                c.displays.turns.forget(w);
             }
             cx.notify();
             return Some(ended_during_lifetime_in(c, to, to_initial));
@@ -7208,6 +7215,17 @@ async fn place_and_hold_for_lifetime(
         moves += 1;
         stayed = 0;
         outcome = place_once_for_lifetime(core, target, id, initial, cx).await;
+    }
+    if outcome.is_ok() {
+        let still_live = core.read_with(cx, |c, _| {
+            initial.is_some_and(|(_, lt)| {
+                c.displays.is_same_live_display(id, lt)
+                    && !c.displays.get(id).is_some_and(|d| d.takeover)
+            })
+        });
+        if !still_live {
+            return Err("the display ended".into());
+        }
     }
     outcome
 }

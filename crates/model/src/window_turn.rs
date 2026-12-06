@@ -514,6 +514,24 @@ impl Turns {
         }
     }
 
+    /// Ensure a turn slot exists for `window` held by `holder` without touching
+    /// `waiters` or rotating any in-flight waiter's `call_token` (used when
+    /// `turn_transfer` starts a move for a waiter that already called `join`,
+    /// or for a return move where `to` is not a waiter).
+    pub fn ensure_slot(&mut self, window: WindowId, holder: DisplayId, pid: i32, app: &str) {
+        let next_slot_id = &mut self.next_slot_id;
+        let slot = self.slots.entry(window).or_insert_with(|| {
+            *next_slot_id += 1;
+            Slot::new(*next_slot_id, holder, pid, app)
+        });
+        if !slot.moving {
+            slot.holder = holder;
+        }
+        if slot.app.is_empty() {
+            slot.app = app.to_string();
+        }
+    }
+
     /// Display `waiter` asks for `window`, which `holder` has: a place in
     /// line, first come first served, one per session (rule 8). Returns a
     /// monotonic call token so only this wait/transfer's cleanup can clear
@@ -1027,11 +1045,11 @@ impl<H> Displays<H> {
         to: DisplayId,
         target: WindowTarget,
         app: &str,
-        now_ms: u64,
+        _now_ms: u64,
     ) -> Result<Transfer, String> {
         let mut moved = self.transfer(from, to, target)?;
         let w = target.window_id;
-        self.turn_join(w, from, target.pid, app, to, now_ms);
+        self.turns.ensure_slot(w, from, target.pid, app);
         moved.move_token = self.turns.start_moving(w);
         Ok(moved)
     }
@@ -2458,11 +2476,39 @@ mod tests {
                 .in_flight
         );
 
-        // Start a visit transfer, then end and reuse source display ID 7 with a new lifetime.
+        // Start a visit transfer: `turn_transfer` must preserve `new_wait_tok`
+        // so rollback/mover failure cleanup with that token marks the waiter
+        // inactive instead of missing due to token rotation.
         let moved = d
             .turn_transfer(7, 8, wecom(), "WeCom", 200)
             .expect("transfer starts");
         assert_eq!(moved.from_lifetime, old_src_lt);
+        assert_eq!(
+            d.turns.waiter_token(123, 8),
+            Some(new_wait_tok),
+            "turn_transfer must not rotate an existing waiter's call_token"
+        );
+        // Simulate failure rollback with the captured token, then re-join and
+        // run the source-replacement completion check.
+        assert!(d.turns.leave_call_token(123, 8, new_wait_tok, 210));
+        assert!(
+            !d.turns
+                .slot(123)
+                .unwrap()
+                .waiters
+                .iter()
+                .find(|w| w.display == 8)
+                .unwrap()
+                .in_flight
+        );
+        d.undo_transfer(moved);
+        d.turns
+            .stop_moving(123, d.turns.slot(123).unwrap().move_token.unwrap());
+        let retry_tok = d.turn_join(123, 7, 30, "WeCom", 8, 220);
+        let moved = d
+            .turn_transfer(7, 8, wecom(), "WeCom", 230)
+            .expect("retry transfer starts");
+        assert_eq!(d.turns.waiter_token(123, 8), Some(retry_tok));
         d.end(7, EndReason::Finished);
         d.remove(7);
         d.add(
@@ -2473,6 +2519,7 @@ mod tests {
             (),
         );
         assert_ne!(d.get(7).unwrap().lifetime, old_src_lt);
+        d.finish_transfer(&moved);
         assert!(d.turn_moved_if(
             123,
             8,
@@ -2489,6 +2536,35 @@ mod tests {
         assert!(
             d.turns.events.iter().all(|e| e.to != 7),
             "replacement display reusing source id must not receive departure events"
+        );
+
+        // If the destination also ends while the source was already removed,
+        // stopping the move and forgetting the dead-source slot leaves no
+        // stranded slot pointing at the removed source ID.
+        d.add(
+            9,
+            "Dest 9".into(),
+            (1280.0, 800.0),
+            Some(owner("dst9", "Codex", "Dest9", 3)),
+            (),
+        );
+        let src8_lt = d.get(8).unwrap().lifetime;
+        let tok9 = d.turn_join(123, 8, 30, "WeCom", 9, 300);
+        let moved9 = d
+            .turn_transfer(8, 9, wecom(), "WeCom", 310)
+            .expect("transfer to 9 starts");
+        assert_eq!(d.turns.waiter_token(123, 9), Some(tok9));
+        d.end(8, EndReason::Finished);
+        d.remove(8);
+        d.end(9, EndReason::Finished);
+        assert!(d.get(8).is_none_or(|disp| disp.lifetime != src8_lt));
+        if let Some(mtok) = moved9.move_token {
+            d.turns.stop_moving(123, mtok);
+        }
+        d.turns.forget(123);
+        assert!(
+            d.turns.slot(123).is_none(),
+            "dead source + ended destination cleanup must leave no stranded slot"
         );
     }
 }
