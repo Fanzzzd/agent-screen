@@ -1,5 +1,5 @@
 //! The Settings window opens, fits its content, and closes with Done.
-//! Captures it under target/e2e. It shows on the user's screen and takes
+//! Captures it under target/e2e, at its top and scrolled to its end. It shows on the user's screen and takes
 //! the keyboard for a few seconds.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e E2E_NOW=1 cargo e2e settings
@@ -44,6 +44,11 @@ fn test() -> Result<()> {
         );
         let file = capture("settings", [w.x, w.y, w.width, w.height])?;
         println!("     window: {}", file.display());
+        // The rows under the fold: Displays, with the wallpapers.
+        control.call("debugShow", json!({ "surface": "setup-scroll-end" }))?;
+        sleep_ms(400);
+        let file = capture("settings-end", [w.x, w.y, w.width, w.height])?;
+        println!("     scrolled: {}", file.display());
     }
     control.call("debugShow", json!({ "surface": "setup-close" }))?;
     sleep_ms(400);

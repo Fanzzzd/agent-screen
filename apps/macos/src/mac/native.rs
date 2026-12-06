@@ -159,7 +159,6 @@ pub enum MenuAction {
     IgnoreInAeroSpace,
     ConnectAgents,
     ChooseWallpaper,
-    DefaultWallpaper,
     Quit,
     OpenDisplay {
         display: u32,

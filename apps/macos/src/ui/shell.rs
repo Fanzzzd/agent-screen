@@ -38,6 +38,7 @@ use agent_screen_model::request::{
     Answer, Ask, Kind, NamedWindow, REPLY_CHARS, RequestId, Unanswered,
 };
 use agent_screen_model::takeover_end::{Notice, Notices};
+use agent_screen_model::wallpaper::Choice;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
@@ -351,6 +352,9 @@ pub struct Shell {
     spaces_wanted: bool,
     /// The card is a preview: Not Now marks nothing as seen.
     spaces_preview: bool,
+    /// Counts wallpaper picks, so a pick made while the displays still get
+    /// the last one stops that (`show_wallpaper`).
+    wallpaper_turn: u64,
     /// The crash card (issue #379), the crash it offers and whether it
     /// shows. A preview's crash is not on disk: Report… and Dismiss leave
     /// the real one alone.
@@ -1206,6 +1210,7 @@ impl Shell {
             spaces_shared: false,
             spaces_wanted: false,
             spaces_preview: false,
+            wallpaper_turn: 0,
             crash_card: None,
             crash: crate::crash::pending(),
             crash_card_shown: false,
@@ -5390,6 +5395,15 @@ impl Shell {
             }
             return Ok(());
         }
+        // Settings' wallpaper pictures, as a click picks them:
+        // wallpaper-default, wallpaper-<built-in id>, wallpaper-custom.
+        if let Some(choice) = surface.strip_prefix("wallpaper-").and_then(Choice::parse) {
+            if choice == Choice::Custom && crate::mac::app::custom_wallpaper().is_none() {
+                return Err("no picture of the user's: Choose… one first".into());
+            }
+            self.pick_wallpaper(choice, cx);
+            return Ok(());
+        }
         // The Give menu's search, typed as the user would.
         if let Some(query) = surface.strip_prefix("give-search:") {
             let (picker, _) = self.picker.clone().ok_or("no Give menu")?;
@@ -5499,6 +5513,16 @@ impl Shell {
             }
             "setup" | "settings" => self.open_setup(cx),
             "setup-close" => self.close_setup(cx),
+            // Settings scrolled to its end, as the user's scroll does: the
+            // rows under the fold, such as the wallpapers, in a capture.
+            "setup-scroll-end" => {
+                if let Some(handle) = self.setup {
+                    let _ = handle.update(cx, |setup, _, cx| {
+                        setup.scroll.scroll_to_bottom();
+                        cx.notify();
+                    });
+                }
+            }
             // Tab in Settings, as the user's key moves the keyboard to the
             // next button and shows its ring.
             "setup-tab" => {
@@ -6377,7 +6401,6 @@ impl Shell {
                 }
             }
             MenuAction::ChooseWallpaper => self.choose_wallpaper(cx),
-            MenuAction::DefaultWallpaper => self.set_wallpaper(None, cx),
             MenuAction::Quit => self.quit(cx),
             MenuAction::OpenDisplay { display } => self.select(display, cx),
             MenuAction::CopyWebLink { display } => {
@@ -7775,27 +7798,62 @@ impl Shell {
         let Some(path) = panel.URL().and_then(|url| url.path()) else {
             return;
         };
-        self.set_wallpaper(Some(std::path::PathBuf::from(path.to_string())), cx);
-    }
-
-    /// Keep `picture` for Agent Displays, or Agent Screen's own with None,
-    /// and show it on the displays there are.
-    pub fn set_wallpaper(&mut self, picture: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
-        if let Err(error) = crate::mac::app::set_wallpaper(picture.as_deref()) {
+        let picture = std::path::PathBuf::from(path.to_string());
+        if let Err(error) = crate::mac::app::set_custom_wallpaper(&picture) {
             log::warn!("wallpaper: {error}");
             return;
         }
-        let ids = self.core.read(cx).virtual_ids();
-        if let Some(mtm) = objc2::MainThreadMarker::new() {
-            for id in ids {
-                crate::mac::app::label_display(id, mtm);
-            }
+        log::info!("Agent Display wallpaper: {}", picture.display());
+        self.show_wallpaper(cx);
+    }
+
+    /// Settings' wallpaper pictures: keep `choice` for Agent Displays and
+    /// show it on the displays there are.
+    pub fn pick_wallpaper(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        if let Err(error) = crate::mac::app::choose_wallpaper(choice) {
+            log::warn!("wallpaper: {error}");
+            return;
         }
-        log::info!(
-            "Agent Display wallpaper: {}",
-            picture.map_or("Agent Screen's".into(), |p| p.display().to_string())
-        );
+        log::info!("Agent Display wallpaper: {}", choice.as_str());
+        self.show_wallpaper(cx);
+    }
+
+    /// Settings shows the choice now; the displays get it once the user
+    /// stops clicking through pictures, one display per main-thread turn,
+    /// as macOS can take a while to set each (`label_display`).
+    fn show_wallpaper(&mut self, cx: &mut Context<Self>) {
         self.push_setup(cx);
+        self.wallpaper_turn = self.wallpaper_turn.wrapping_add(1);
+        let turn = self.wallpaper_turn;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let Ok(ids) = this.update(cx, |shell, cx| {
+                (shell.wallpaper_turn == turn).then(|| shell.core.read(cx).virtual_ids())
+            }) else {
+                return;
+            };
+            for id in ids.into_iter().flatten() {
+                let current = this.update(cx, |shell, _| {
+                    if shell.wallpaper_turn != turn {
+                        return false;
+                    }
+                    if let Some(mtm) = objc2::MainThreadMarker::new() {
+                        let shown = crate::mac::app::label_display(id, mtm);
+                        log::debug!("display {id}: desktop picture {shown}");
+                    }
+                    true
+                });
+                if !matches!(current, Ok(true)) {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(16))
+                    .await;
+            }
+        })
+        .detach();
     }
 
     /// The setup window's button for the ColorSync helper: macOS's
@@ -8220,7 +8278,10 @@ impl Shell {
         );
         let aerospace = self.aerospace;
         let pinned: Vec<String> = self.conflicts.iter().map(|(w, _)| w.clone()).collect();
-        let wallpaper = crate::mac::app::custom_wallpaper();
+        let wallpaper = (
+            crate::mac::app::custom_wallpaper(),
+            crate::mac::app::wallpaper_choice(),
+        );
         let park = self.park_state(cx);
         let update_channel = update::channel();
         let reports_on = self.reports.automatic;
@@ -8258,7 +8319,7 @@ impl Shell {
                 setup.glow_caption = glow_caption;
                 setup.aerospace = aerospace;
                 setup.pinned = pinned;
-                setup.wallpaper = wallpaper;
+                (setup.wallpaper, setup.wallpaper_choice) = wallpaper;
                 (setup.park, setup.uc_recommended) = park;
                 setup.update_channel = update_channel;
                 setup.reports_on = reports_on;
@@ -8777,7 +8838,7 @@ impl Shell {
                 // it meanwhile. A list of windows takes a few ms, for at
                 // most 10 s after a key typed into a launcher.
                 cx.background_executor()
-                    .timer(Duration::from_millis(16))
+                    .timer(std::time::Duration::from_millis(16))
                     .await;
                 let Ok(Some((d, until))) = this.read_with(cx, |shell, _| shell.launch_here) else {
                     return;
