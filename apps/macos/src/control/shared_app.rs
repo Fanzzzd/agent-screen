@@ -325,6 +325,13 @@ struct FocusGuard {
     /// (even after one re-read), so `current_user_window` may be stale and
     /// restoration must refuse (`Unknown`) rather than raising an abandoned window.
     capture_ambiguous: bool,
+    /// Newly opened agent/stolen windows persisted across immediate and
+    /// post-watch checks on this guard.
+    known_stolen_new: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
+    /// New windows first observed overlapping user input, persisted across
+    /// immediate and post-watch checks (and guard refreshes) so a later calm
+    /// check never loses overlap history and adopts an ambiguous window.
+    known_ambiguous_new: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
 }
 
 /// Resolve the pre-write user window and ambiguity flag from a live focus read
@@ -355,7 +362,7 @@ fn resolve_capture_live(
 
 impl FocusGuard {
     fn capture(b: Beside) -> Self {
-        Self::capture_from(b, b.focused, false)
+        Self::capture_from(b, b.focused, false, Vec::new(), Vec::new())
     }
 
     /// Refresh an existing guard before a subsequent write in the same action
@@ -363,20 +370,40 @@ impl FocusGuard {
     /// `AXValue`), preserving any user window switch already confirmed by the
     /// prior check instead of falling back to the initial `b.focused`.
     fn refresh(slot: &mut Option<Self>, b: Beside) {
-        let (fallback, prev_ambiguous) = slot
+        let (fallback, prev_ambiguous, prev_stolen, prev_ambiguous_new) = slot
             .as_ref()
             .map(|g| {
                 (
                     g.current_user_window
                         .load(std::sync::atomic::Ordering::Relaxed),
                     g.capture_ambiguous,
+                    g.known_stolen_new
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone(),
+                    g.known_ambiguous_new
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone(),
                 )
             })
-            .unwrap_or((b.focused, false));
-        *slot = Some(Self::capture_from(b, fallback, prev_ambiguous));
+            .unwrap_or((b.focused, false, Vec::new(), Vec::new()));
+        *slot = Some(Self::capture_from(
+            b,
+            fallback,
+            prev_ambiguous,
+            prev_stolen,
+            prev_ambiguous_new,
+        ));
     }
 
-    fn capture_from(b: Beside, fallback: u32, prev_ambiguous: bool) -> Self {
+    fn capture_from(
+        b: Beside,
+        fallback: u32,
+        prev_ambiguous: bool,
+        prev_stolen: Vec<u32>,
+        prev_ambiguous_new: Vec<u32>,
+    ) -> Self {
         let agent_host = ax::host_window_id(b.target);
         // Record `captured_at` BEFORE reading `windows_of` and live focus so
         // any Cmd+N opened during capture is either adopted as `live_user` or
@@ -434,6 +461,8 @@ impl FocusGuard {
             user_windows_before,
             captured_at,
             capture_ambiguous,
+            known_stolen_new: std::sync::Arc::new(std::sync::Mutex::new(prev_stolen)),
+            known_ambiguous_new: std::sync::Arc::new(std::sync::Mutex::new(prev_ambiguous_new)),
         }
     }
 
@@ -446,12 +475,24 @@ impl FocusGuard {
             .current_user_window
             .load(std::sync::atomic::Ordering::Relaxed);
         let captured_at = self.captured_at;
-        let outcome = check_and_restore_with(
+        let mut known_stolen = self
+            .known_stolen_new
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut known_ambiguous = self
+            .known_ambiguous_new
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let outcome = check_and_restore_with_history(
             current_user,
             self.beside.target.window_id,
             self.agent_host,
             &self.user_windows_before,
             self.capture_ambiguous,
+            &mut known_stolen,
+            &mut known_ambiguous,
             || {
                 let acted_before = user_key_or_click_since(captured_at);
                 let read_started = Instant::now();
@@ -499,6 +540,26 @@ impl FocusGuard {
                 }
             },
         );
+        {
+            let mut stolen = self
+                .known_stolen_new
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for w in known_stolen {
+                if !stolen.contains(&w) {
+                    stolen.push(w);
+                }
+            }
+            let mut ambiguous = self
+                .known_ambiguous_new
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for w in known_ambiguous {
+                if !ambiguous.contains(&w) {
+                    ambiguous.push(w);
+                }
+            }
+        }
         match outcome {
             Ok(Some(new_user_window)) => {
                 self.current_user_window
@@ -617,7 +678,12 @@ fn classify_focus(
                     }
                 }
             } else {
-                FocusStatus::Stolen(now)
+                match user_activity {
+                    UserActivity::IdleThroughout => FocusStatus::Stolen(now),
+                    UserActivity::ActedBefore | UserActivity::ActedDuringRead => {
+                        FocusStatus::Unknown
+                    }
+                }
             }
         }
     }
@@ -646,6 +712,7 @@ struct ResolvedFocus {
 /// Returns `Ok(Some(new_user_window))` when the user switched to another of
 /// their own windows so the caller updates its restoration target for any
 /// subsequent post-watch check.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn check_and_restore_with(
     user_focused: u32,
@@ -653,6 +720,37 @@ fn check_and_restore_with(
     agent_host: Option<u32>,
     user_windows_before: &[u32],
     capture_ambiguous: bool,
+    sample_focus: impl FnMut() -> FocusedSample,
+    window_placement: impl FnMut(u32) -> WindowPlacement,
+    make_main_if: impl FnMut(u32, &mut dyn FnMut() -> bool),
+    confirm_restored: impl FnMut(u32) -> bool,
+) -> Result<Option<u32>, FocusOutcome> {
+    let mut known_stolen_new = Vec::new();
+    let mut known_ambiguous_new = Vec::new();
+    check_and_restore_with_history(
+        user_focused,
+        agent_target,
+        agent_host,
+        user_windows_before,
+        capture_ambiguous,
+        &mut known_stolen_new,
+        &mut known_ambiguous_new,
+        sample_focus,
+        window_placement,
+        make_main_if,
+        confirm_restored,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_and_restore_with_history(
+    user_focused: u32,
+    agent_target: u32,
+    agent_host: Option<u32>,
+    user_windows_before: &[u32],
+    capture_ambiguous: bool,
+    known_stolen_new: &mut Vec<u32>,
+    known_ambiguous_new: &mut Vec<u32>,
     mut sample_focus: impl FnMut() -> FocusedSample,
     mut window_placement: impl FnMut(u32) -> WindowPlacement,
     mut make_main_if: impl FnMut(u32, &mut dyn FnMut() -> bool),
@@ -679,9 +777,11 @@ fn check_and_restore_with(
                 }
                 Some(w) if w == active_user => {
                     if sample.acted_during_read {
-                        // A read starting on `active_user` can overlap user
-                        // input and an async theft; re-sample before returning
-                        // `Kept`.
+                        // A read starting on `active_user` can overlap a user
+                        // switch to B and an async theft before the next read:
+                        // mark ambiguous and re-sample so a subsequent agent
+                        // sample never raises stale `active_user` over B.
+                        ambiguous_switch = true;
                         sample = sample_focus();
                         continue;
                     }
@@ -697,8 +797,9 @@ fn check_and_restore_with(
                     if sample.acted_during_read {
                         // A user key/click landed while `read_focused()` was
                         // walking AX parents: focus may have switched to a user
-                        // window before the read returned, so re-sample before
-                        // authorizing a restoration write.
+                        // window before the read returned, so mark ambiguous
+                        // and re-sample before authorizing a restoration write.
+                        ambiguous_switch = true;
                         sample = sample_focus();
                         continue;
                     }
@@ -758,7 +859,7 @@ fn check_and_restore_with(
                                 placement,
                                 WindowPlacement::UserDisplay {
                                     standard: Some(true) | None
-                                }
+                                } | WindowPlacement::Unlisted
                             ))
                     {
                         ambiguous_switch = true;
@@ -817,12 +918,10 @@ fn check_and_restore_with(
     };
 
     let mut restore_target = user_focused;
-    let mut known_stolen_new: Vec<u32> = Vec::new();
-    let mut known_ambiguous_new: Vec<u32> = Vec::new();
     let initial = resolve_focus(
         restore_target,
-        &mut known_stolen_new,
-        &mut known_ambiguous_new,
+        known_stolen_new,
+        known_ambiguous_new,
         &mut sample_focus,
         &mut window_placement,
     );
@@ -866,8 +965,8 @@ fn check_and_restore_with(
         let mut allowed = || {
             let res = resolve_focus(
                 restore_target,
-                &mut known_stolen_new,
-                &mut known_ambiguous_new,
+                known_stolen_new,
+                known_ambiguous_new,
                 &mut sample_focus,
                 &mut window_placement,
             );
@@ -1895,8 +1994,8 @@ async fn tab(
 mod tests {
     use super::{
         FocusOutcome, FocusStatus, FocusedSample, UserActivity, WindowPlacement,
-        check_and_restore_with, check_around, classify_focus, focus_stolen_message,
-        focus_unknown_message,
+        check_and_restore_with, check_and_restore_with_history, check_around, classify_focus,
+        focus_stolen_message, focus_unknown_message,
     };
     use std::cell::{Cell, RefCell};
     use std::future::Future;
@@ -2054,7 +2153,20 @@ mod tests {
             ),
             FocusStatus::Stolen(NEW_DIALOG)
         );
-        // Brand-new unlisted dialog/sheet -> Stolen.
+        // Brand-new unlisted dialog/sheet when user stayed idle -> Stolen;
+        // when user acted before/during read (bounds may not be exposed yet) -> Unknown.
+        assert_eq!(
+            classify_focus(
+                USER,
+                AGENT,
+                None,
+                Some(NEW_DIALOG),
+                false,
+                WindowPlacement::Unlisted,
+                UserActivity::IdleThroughout
+            ),
+            FocusStatus::Stolen(NEW_DIALOG)
+        );
         assert_eq!(
             classify_focus(
                 USER,
@@ -2065,7 +2177,7 @@ mod tests {
                 WindowPlacement::Unlisted,
                 UserActivity::ActedBefore
             ),
-            FocusStatus::Stolen(NEW_DIALOG)
+            FocusStatus::Unknown
         );
         // Moved to the agent's window -> Stolen.
         assert_eq!(
@@ -2931,7 +3043,8 @@ mod tests {
         assert_eq!(out, Err(FocusOutcome::Unknown { user_window: 10 }));
 
         // 1. Overlapping read of `active_user` (10) followed by agent theft (99)
-        // must re-sample instead of returning `Kept` immediately.
+        // must re-sample instead of returning `Kept`, and refuse restoration
+        // (`Unknown`) rather than raising stale 10 over a possible switch to B.
         let kept_overlap = [
             FocusedSample {
                 window: Some(10),
@@ -2972,15 +3085,8 @@ mod tests {
             },
             |_| true,
         );
-        assert_eq!(
-            out,
-            Err(FocusOutcome::Stolen {
-                took: 99,
-                restored: true,
-                user_window: 10,
-            })
-        );
-        assert_eq!(raised, vec![10]);
+        assert_eq!(out, Err(FocusOutcome::Unknown { user_window: 10 }));
+        assert!(raised.is_empty());
 
         // 2. Calm read of B followed by overlapping confirmation reporting the
         // agent window (99) must NOT record B and later raise B over C.
@@ -3077,6 +3183,180 @@ mod tests {
             |_| true,
         );
         assert_eq!(out, Err(FocusOutcome::Unknown { user_window: 20 }));
+        assert!(raised.is_empty());
+
+        // 4. Overlapping read of active user window A (10) followed by calm
+        // agent window (99) must NOT authorize raising stale A (user could have
+        // switched to B during the overlapping read before the theft).
+        let active_overlap_then_agent = [
+            FocusedSample {
+                window: Some(10),
+                acted_before: false,
+                acted_during_read: true,
+            },
+            FocusedSample {
+                window: Some(99),
+                acted_before: true,
+                acted_during_read: false,
+            },
+        ];
+        let idx = Cell::new(0usize);
+        let mut raised = Vec::new();
+        let out = check_and_restore_with(
+            10,
+            99,
+            None,
+            &[10, 20],
+            false,
+            || {
+                let i = idx.get().min(active_overlap_then_agent.len() - 1);
+                idx.set(i + 1);
+                active_overlap_then_agent[i]
+            },
+            |_| WindowPlacement::UserDisplay {
+                standard: Some(true),
+            },
+            |w, allowed| {
+                if allowed() {
+                    raised.push(w);
+                }
+            },
+            |_| true,
+        );
+        assert_eq!(out, Err(FocusOutcome::Unknown { user_window: 10 }));
+        assert!(raised.is_empty());
+
+        // 5. New window X (77) whose CG bounds are not yet listed (`Unlisted`)
+        // during input overlap must NOT be recorded in `known_stolen`: when
+        // seen again on restore recheck it must return `Unknown` rather than
+        // raising stale A (10) over X.
+        let unlisted_overlap = [
+            FocusedSample {
+                window: Some(77),
+                acted_before: false,
+                acted_during_read: true,
+            },
+            FocusedSample {
+                window: Some(99),
+                acted_before: true,
+                acted_during_read: false,
+            },
+        ];
+        let idx = Cell::new(0usize);
+        let mut raised = Vec::new();
+        let mut stolen_hist = Vec::new();
+        let mut ambiguous_hist = Vec::new();
+        let out = check_and_restore_with_history(
+            10,
+            99,
+            None,
+            &[10, 20],
+            false,
+            &mut stolen_hist,
+            &mut ambiguous_hist,
+            || {
+                let i = idx.get().min(unlisted_overlap.len() - 1);
+                idx.set(i + 1);
+                unlisted_overlap[i]
+            },
+            |w| {
+                if w == 77 {
+                    WindowPlacement::Unlisted
+                } else {
+                    WindowPlacement::AgentDisplay
+                }
+            },
+            |w, allowed| {
+                if allowed() {
+                    raised.push(w);
+                }
+            },
+            |_| true,
+        );
+        assert_eq!(out, Err(FocusOutcome::Unknown { user_window: 10 }));
+        assert!(raised.is_empty());
+        assert!(!stolen_hist.contains(&77));
+        assert!(ambiguous_hist.contains(&77));
+
+        // 6. Ambiguous new window X (77) observed overlapping input during the
+        // immediate check (which settles calmly back on A -> Kept) persists its
+        // ambiguity into the post-watch check, so the post-watch check cannot
+        // adopt X as UserSwitched(77) or raise X after a later theft.
+        let mut stolen_across = Vec::new();
+        let mut ambiguous_across = Vec::new();
+        let immediate_samples = [
+            FocusedSample {
+                window: Some(77),
+                acted_before: false,
+                acted_during_read: true,
+            },
+            FocusedSample {
+                window: Some(10),
+                acted_before: true,
+                acted_during_read: false,
+            },
+        ];
+        let idx = Cell::new(0usize);
+        let out1 = check_and_restore_with_history(
+            10,
+            99,
+            None,
+            &[10, 20],
+            false,
+            &mut stolen_across,
+            &mut ambiguous_across,
+            || {
+                let i = idx.get().min(immediate_samples.len() - 1);
+                idx.set(i + 1);
+                immediate_samples[i]
+            },
+            |_| WindowPlacement::UserDisplay {
+                standard: Some(true),
+            },
+            |_, _| {},
+            |_| true,
+        );
+        assert_eq!(out1, Ok(None));
+        assert!(ambiguous_across.contains(&77));
+
+        let post_watch_samples = [
+            FocusedSample {
+                window: Some(77),
+                acted_before: true,
+                acted_during_read: false,
+            },
+            FocusedSample {
+                window: Some(99),
+                acted_before: true,
+                acted_during_read: false,
+            },
+        ];
+        let idx = Cell::new(0usize);
+        let mut raised = Vec::new();
+        let out2 = check_and_restore_with_history(
+            10,
+            99,
+            None,
+            &[10, 20],
+            false,
+            &mut stolen_across,
+            &mut ambiguous_across,
+            || {
+                let i = idx.get().min(post_watch_samples.len() - 1);
+                idx.set(i + 1);
+                post_watch_samples[i]
+            },
+            |_| WindowPlacement::UserDisplay {
+                standard: Some(true),
+            },
+            |w, allowed| {
+                if allowed() {
+                    raised.push(w);
+                }
+            },
+            |_| true,
+        );
+        assert_eq!(out2, Err(FocusOutcome::Unknown { user_window: 10 }));
         assert!(raised.is_empty());
     }
 }
