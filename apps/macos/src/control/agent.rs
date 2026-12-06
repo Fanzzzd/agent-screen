@@ -710,23 +710,27 @@ async fn handle_one(
         if let Some((id, binding)) = &initial_binding {
             match binding {
                 Some(binding) => {
-                    let unchanged = core.read_with(cx, |c, _| {
-                        c.displays.get(binding.id).is_some_and(|d| {
+                    let named = p.string("sessionKey").filter(|k| !k.is_empty());
+                    let (unchanged, own) = core.read_with(cx, |c, _| {
+                        let mine = named.as_ref().or_else(|| c.sessions.get(&connection));
+                        let own = mine.is_some() && binding.session.as_ref() == mine;
+                        let unchanged = c.displays.get(binding.id).is_some_and(|d| {
                             d.kind == binding.kind
                                 && d.lifetime == binding.lifetime
                                 && binding
                                     .session
                                     .as_deref()
                                     .is_none_or(|s| d.session() == Some(s))
-                        })
+                        });
+                        (unchanged, own)
                     });
                     if !unchanged {
                         let reason = core
                             .read_with(cx, |c, _| c.displays.ended_reason(binding.id))
                             .unwrap_or(EndReason::Finished);
-                        return Err(ended_error(binding.id, binding.kind, reason, true));
+                        return Err(ended_error(binding.id, binding.kind, reason, own));
                     }
-                    if binding.kind == crate::model::DisplayKind::User {
+                    if own && binding.kind == crate::model::DisplayKind::User {
                         live_user_display_guard(&core, binding, cx)?;
                     }
                 }
@@ -12041,7 +12045,7 @@ fn ended_error(
 ) -> ControlError {
     ControlError::ended_for(
         agent_screen_model::ended::ended_message(id, kind, reason, own),
-        own || reason == EndReason::ClosedByUser,
+        own,
     )
 }
 
