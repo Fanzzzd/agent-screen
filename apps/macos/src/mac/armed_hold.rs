@@ -498,7 +498,9 @@ unsafe extern "C-unwind" fn seen(
 /// Process one tap event; returns `true` when swallowed, `false` to pass on.
 /// `account_held` records a swallowed button change (in production
 /// `real_input::held_user_buttons`) and MUST run while `STATE` is still locked
-/// alongside `held.push`.
+/// alongside `held.push`. An event of the user's swallowed here never reaches
+/// the observer, so it is noted here (`real_input::note_user_input`,
+/// lock-free), before `account_held` and inside the same critical section.
 fn handle_seen_with(
     kind: CGEventType,
     cg: &CGEvent,
@@ -531,6 +533,7 @@ fn handle_seen_with(
             && let Some(copy) = CGEvent::new_copy(Some(cg))
         {
             held.push((input, Held(copy)));
+            super::real_input::note_user_input();
             account_held(kind);
             drop(guard);
             return true;
@@ -569,7 +572,11 @@ fn handle_seen_with(
             true
         }
         ArmedVerdict::Pass | ArmedVerdict::Touched => false,
-        ArmedVerdict::Drop => true,
+        ArmedVerdict::Drop => {
+            // Not kept, and the user's all the same.
+            super::real_input::note_user_input();
+            true
+        }
         verdict @ (ArmedVerdict::Hold | ArmedVerdict::HoldAndEnd) => {
             let Some(copy) = CGEvent::new_copy(Some(cg)) else {
                 return false;
@@ -578,6 +585,7 @@ fn handle_seen_with(
                 return false;
             };
             held.push((input, Held(copy)));
+            super::real_input::note_user_input();
             account_held(kind);
             let id = *id;
             drop(guard);
@@ -646,10 +654,14 @@ mod tests {
 
         let ev = synthetic_event(CGEventType::LeftMouseDown);
         let mut called_under_lock = false;
+        let seq = super::super::real_input::user_input_seq();
+        let noted = super::super::real_input::noted_here();
+        let mut noted_under_lock = 0;
         let swallowed = handle_seen_with(CGEventType::LeftMouseDown, &ev, |k| {
             // `STATE` is non-reentrant: `WouldBlock` proves `account_held`
             // ran strictly inside the `STATE` critical section.
             called_under_lock = matches!(STATE.try_lock(), Err(TryLockError::WouldBlock));
+            noted_under_lock = super::super::real_input::noted_here();
             super::super::real_input::held_user_buttons(k);
         });
         assert!(swallowed);
@@ -657,6 +669,13 @@ mod tests {
             called_under_lock,
             "held_user_buttons must run while STATE is still locked in State::Armed"
         );
+        assert_eq!(
+            noted_under_lock,
+            noted + 1,
+            "a held event must be noted as the user's before STATE unlocks"
+        );
+        assert_eq!(super::super::real_input::noted_here(), noted + 1);
+        assert!(super::super::real_input::user_input_seq() > seq);
         assert!(super::super::real_input::user_button_down());
 
         let mut replayed = Vec::new();
@@ -692,6 +711,9 @@ mod tests {
         let mut triggered = false;
         let mut swallowed = false;
         let mut called_under_lock = false;
+        let seq = super::super::real_input::user_input_seq();
+        let noted = super::super::real_input::noted_here();
+        let mut noted_under_lock = 0;
         finish_with(None, true, |ev| {
             let kind = CGEvent::r#type(Some(ev));
             replayed.push(kind);
@@ -701,6 +723,7 @@ mod tests {
                 let mouse_ev = synthetic_event(CGEventType::LeftMouseDown);
                 swallowed = handle_seen_with(CGEventType::LeftMouseDown, &mouse_ev, |k| {
                     called_under_lock = matches!(STATE.try_lock(), Err(TryLockError::WouldBlock));
+                    noted_under_lock = super::super::real_input::noted_here();
                     super::super::real_input::held_user_buttons(k);
                 });
             }
@@ -708,6 +731,13 @@ mod tests {
         super::super::real_input::user_buttons(CGEventType::LeftMouseUp);
 
         assert!(swallowed);
+        assert_eq!(
+            noted_under_lock,
+            noted + 1,
+            "an event queued while draining must be noted as the user's before STATE unlocks"
+        );
+        assert_eq!(super::super::real_input::noted_here(), noted + 1);
+        assert!(super::super::real_input::user_input_seq() > seq);
         assert!(
             called_under_lock,
             "held_user_buttons must run while STATE is still locked in State::Draining"
@@ -720,5 +750,76 @@ mod tests {
             !super::super::real_input::user_button_down(),
             "held mouse-down from State::Draining must not survive finish() + physical mouse-up"
         );
+    }
+
+    fn arm(mode: Mode, armed: Armed, held: Vec<(Kind, Held)>) {
+        *state() = State::Armed {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            mode,
+            armed,
+            started: Instant::now(),
+            held,
+        };
+    }
+
+    #[test]
+    fn a_held_key_counts_as_the_users_input() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_test_state();
+        // The observer never sees a key the hold swallows: a Keyboard
+        // Borrow reads the count to know the user came back.
+        for mode in [Mode::Auto, Mode::Yolo] {
+            arm(mode, Armed::new(), Vec::new());
+            let seq = super::super::real_input::user_input_seq();
+            let noted = super::super::real_input::noted_here();
+            let ev = synthetic_event(CGEventType::KeyDown);
+            assert!(handle_seen_with(CGEventType::KeyDown, &ev, |_| {}));
+            assert_eq!(super::super::real_input::noted_here(), noted + 1);
+            assert!(super::super::real_input::user_input_seq() > seq);
+            assert!(holding());
+            reset_test_state();
+        }
+    }
+
+    #[test]
+    fn a_key_dropped_from_a_full_hold_counts_as_the_users_input() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_test_state();
+        let mut armed = Armed::new();
+        let mut at = 0;
+        while armed.see(ArmedEvent::Input(Kind::KeyDown), Mode::Yolo, at) != ArmedVerdict::Drop {
+            at += 1;
+            assert!(at < 10_000, "the hold never filled");
+        }
+        arm(Mode::Yolo, armed, Vec::new());
+        let noted = super::super::real_input::noted_here();
+        let ev = synthetic_event(CGEventType::KeyDown);
+        assert!(handle_seen_with(CGEventType::KeyDown, &ev, |_| {}));
+        assert_eq!(super::super::real_input::noted_here(), noted + 1);
+        assert_eq!(held(), 0);
+        reset_test_state();
+    }
+
+    #[test]
+    fn agent_screens_own_event_is_not_the_users_input() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_test_state();
+        arm(Mode::Auto, Armed::new(), Vec::new());
+        let noted = super::super::real_input::noted_here();
+        // A Keyboard Borrow's own key, tagged as `ime::type_keys` tags it.
+        let ev = synthetic_event(CGEventType::KeyDown);
+        CGEvent::set_integer_value_field(
+            Some(&ev),
+            CGEventField::EventSourceUserData,
+            super::super::real_input::TAG,
+        );
+        assert!(!handle_seen_with(CGEventType::KeyDown, &ev, |_| {}));
+        assert_eq!(super::super::real_input::noted_here(), noted);
+        assert!(!holding());
+        // With no hold armed nothing is swallowed, and the observer notes it.
+        reset_test_state();
+        let ev = synthetic_event(CGEventType::KeyDown);
+        assert!(!handle_seen_with(CGEventType::KeyDown, &ev, |_| {}));
+        assert_eq!(super::super::real_input::noted_here(), noted);
     }
 }

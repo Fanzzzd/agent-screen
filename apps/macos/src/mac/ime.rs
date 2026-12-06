@@ -6,11 +6,16 @@
 //! While it lasts the user's keyboard belongs to the agent: keys the user
 //! types reach the agent's app. So it runs only after the user has left
 //! the keyboard and pointer alone for a moment, stops the moment they touch
-//! either, and lasts at most `LONGEST`.
+//! either, and gives up at `BORROW_DEADLINE`. Its rules are
+//! `agent_screen_model::ime`.
 
 use super::{app, ax};
 use crate::keychord::KeyChord;
 use crate::model::WindowTarget;
+use agent_screen_model::ime::{
+    BorrowCheck, BorrowStop, KEY_HELD, TouchSigns, fits_one_borrow, key_up_wait, resolve_user_idle,
+    user_touched,
+};
 use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString};
 use objc2_core_graphics::{CGEvent, CGEventSource, CGEventSourceStateID, CGEventTapLocation};
 use std::thread;
@@ -18,10 +23,6 @@ use std::time::{Duration, Instant};
 
 /// The user must have left the keyboard and pointer alone this long.
 pub const QUIET: Duration = Duration::from_secs(2);
-/// The longest an agent holds the keyboard in one call.
-pub const LONGEST: Duration = Duration::from_secs(10);
-/// Per key: down, up, and time for the input method to update.
-const PER_KEY: Duration = Duration::from_millis(40);
 
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
@@ -69,25 +70,57 @@ pub fn note_posted() {
 
 /// Seconds since the user last touched the keyboard, pointer or trackpad.
 /// When the idle timer was last reset by an event Agent Screen posted, the
-/// user's idle time runs from before it.
+/// user's idle time runs from before it; what the input observer saw of
+/// the user counts whatever Agent Screen posted (`resolve_user_idle`).
 pub fn user_idle() -> f64 {
     let raw =
         unsafe { CGEventSourceSecondsSinceLastEventType(CGEventSourceStateID::HIDSystemState, !0) };
-    match *POSTED.lock().unwrap_or_else(|e| e.into_inner()) {
-        Some((at, before)) if raw + 0.05 >= at.elapsed().as_secs_f64() => {
-            before + at.elapsed().as_secs_f64()
-        }
-        _ => raw,
-    }
+    let posted = *POSTED.lock().unwrap_or_else(|e| e.into_inner());
+    resolve_user_idle(
+        raw,
+        super::real_input::observer_user_idle(),
+        posted.map(|(at, before)| (at.elapsed().as_secs_f64(), before)),
+    )
 }
 
 /// How a borrow ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Typed {
     All,
-    /// The user touched the keyboard or pointer after this many keys.
-    Stopped(usize),
     /// The user pressed Stop on the Input Bar after this many keys.
     Halted(usize),
+    /// The user touched the keyboard or pointer after this many keys.
+    Stopped(usize),
+    /// `BORROW_DEADLINE` passed after this many keys.
+    TimeLimit(usize),
+    /// Another app took keyboard focus after this many keys.
+    FocusLost(usize),
+    /// Secure input came on after this many keys.
+    SecureInput(usize),
+}
+
+impl Typed {
+    /// How many of `total` keys went.
+    fn sent(self, total: usize) -> usize {
+        match self {
+            Self::All => total,
+            Self::Halted(sent)
+            | Self::Stopped(sent)
+            | Self::TimeLimit(sent)
+            | Self::FocusLost(sent)
+            | Self::SecureInput(sent) => sent,
+        }
+    }
+
+    fn stopped(why: BorrowStop, sent: usize) -> Self {
+        match why {
+            BorrowStop::Halted => Self::Halted(sent),
+            BorrowStop::UserTouched => Self::Stopped(sent),
+            BorrowStop::TimeLimit => Self::TimeLimit(sent),
+            BorrowStop::FocusLost => Self::FocusLost(sent),
+            BorrowStop::SecureInput => Self::SecureInput(sent),
+        }
+    }
 }
 
 /// The Input Bar's Stop during a Keyboard Borrow: `type_keys` reads it
@@ -239,10 +272,10 @@ fn find_source(id: &str) -> Option<Source> {
 /// Ok. Checked before the Red Glow shows, and again by `type_keys`.
 /// `mode` is the one the borrow runs under: Ask for a Protected App.
 pub fn may_borrow(count: usize, mode: agent_screen_model::autonomy::Mode) -> Result<(), String> {
-    if PER_KEY * count as u32 > LONGEST {
+    if !fits_one_borrow(count) {
         return Err(format!(
             "at most {} keys go through the input method in one call; split the text",
-            LONGEST.as_millis() / PER_KEY.as_millis()
+            agent_screen_model::ime::MAX_BORROW_KEYS
         ));
     }
     // A password field has the keyboard, and keys would land in it.
@@ -281,6 +314,12 @@ pub fn type_keys(
             .to_string()
     })?;
     may_borrow(keys.len(), mode)?;
+    // From here any event of the user's the observer counts ends the
+    // borrow, one that comes while the agent's app is still coming to the
+    // front too. Nothing below reaches the observer: the wake goes to the
+    // app's pid and the keys go in at the session level.
+    let observer_live = super::real_input::watching();
+    let started_seq = super::real_input::user_input_seq();
     // In Auto and YOLO an armed hold keeps the user's keys from the agent's
     // app; in Auto their first key stops the borrow, in YOLO it runs on
     // for `HELD_GRACE_MS` (ADR 0025). Not after a Stop, nor once the mode
@@ -359,68 +398,180 @@ pub fn type_keys(
         thread::sleep(Duration::from_millis(250));
     }
     thread::sleep(Duration::from_millis(100));
-    let started = Instant::now();
-    let source_state = CGEventSource::new(CGEventSourceStateID::Private);
-    let mut sent = 0;
-    let mut stopped = false;
-    let mut halted = false;
-    for chord in keys {
-        if STOP.load(std::sync::atomic::Ordering::SeqCst) {
-            halted = true;
-            break;
-        }
-        // The user came back: their keys must not reach the agent's app.
-        // In YOLO a touch doesn't stop it; the grace after their first
-        // held key does.
-        let touched = if yolo {
-            super::armed_hold::grace_over()
-        } else {
-            user_idle() < started.elapsed().as_secs_f64() || (held && super::armed_hold::holding())
-        };
-        if touched
-            || started.elapsed() > LONGEST
-            || ax::focused_app_pid() != Some(target.pid)
-            || (!crate::autonomy::unrestricted() && secure_input())
-        {
-            stopped = true;
-            break;
-        }
-        for down in [true, false] {
-            let Some(event): Option<CFRetained<CGEvent>> =
-                CGEvent::new_keyboard_event(source_state.as_deref(), chord.code, down)
-            else {
-                continue;
-            };
-            CGEvent::set_flags(Some(&event), super::input::flags(chord.modifiers));
-            // Agent Screen's own: an armed hold lets it pass.
-            CGEvent::set_integer_value_field(
-                Some(&event),
-                objc2_core_graphics::CGEventField::EventSourceUserData,
-                super::real_input::TAG,
-            );
-            note_posted();
-            CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&event));
-            thread::sleep(Duration::from_millis(10));
-        }
-        sent += 1;
-        thread::sleep(PER_KEY - Duration::from_millis(20));
-    }
+    let typed = send_keys(
+        &mut Mac {
+            clock: Instant::now(),
+            pid: target.pid,
+            source: CGEventSource::new(CGEventSourceStateID::Private),
+        },
+        keys,
+        Watch {
+            yolo,
+            held,
+            observer_live,
+            started_seq,
+        },
+    );
     thread::sleep(Duration::from_millis(100));
 
     give_back(front, target.pid, wanted.is_some().then_some(&before));
     release(front);
     log::info!(
-        "typed {sent} of {} keys through the input method into pid {}; front app back to {front:?}",
+        "typed {} of {} keys through the input method into pid {} ({typed:?}); front app back to {front:?}",
+        typed.sent(keys.len()),
         keys.len(),
         target.pid
     );
-    Ok(if halted {
-        Typed::Halted(sent)
-    } else if stopped {
-        Typed::Stopped(sent)
-    } else {
-        Typed::All
-    })
+    Ok(typed)
+}
+
+/// What a borrow's keys read and do: macOS in the app, a script in tests.
+trait Desk {
+    /// On a monotonic clock.
+    fn now(&mut self) -> Duration;
+    /// The user pressed the Input Bar's Stop.
+    fn stop_pressed(&mut self) -> bool;
+    /// YOLO's grace after the user's first held key is over.
+    fn grace_over(&mut self) -> bool;
+    /// The armed hold holds a key or press of the user's.
+    fn holding(&mut self) -> bool;
+    /// The input observer watches.
+    fn watching(&mut self) -> bool;
+    /// The observer's count of the user's events.
+    fn user_input_seq(&mut self) -> u64;
+    /// `user_idle`.
+    fn user_idle(&mut self) -> f64;
+    /// The agent's app has keyboard focus.
+    fn focused(&mut self) -> bool;
+    /// Secure input is on, and the Autonomy Mode doesn't type past it.
+    fn secure_input(&mut self) -> bool;
+    /// Send one key event to the front app.
+    fn post(&mut self, chord: &KeyChord, down: bool);
+    fn sleep(&mut self, time: Duration);
+}
+
+/// How a borrow watches for the user, fixed when it was allowed.
+#[derive(Clone, Copy)]
+struct Watch {
+    /// YOLO with the hold armed: the user's keys are held and the grace
+    /// ends the borrow.
+    yolo: bool,
+    /// Auto or YOLO armed the hold.
+    held: bool,
+    /// The input observer watched when the borrow was allowed.
+    observer_live: bool,
+    /// Its count of the user's events then.
+    started_seq: u64,
+}
+
+/// Send `keys` one by one, each paced to `BORROW_PER_KEY`, and stop before
+/// the next the moment `BorrowCheck` says why.
+fn send_keys(desk: &mut impl Desk, keys: &[KeyChord], watch: Watch) -> Typed {
+    let started = desk.now();
+    for (sent, chord) in keys.iter().enumerate() {
+        let key_start = desk.now();
+        // The focus read is the slow one. The touch is read after it, so
+        // one that came meanwhile stops this key too.
+        let focused = desk.focused();
+        let secure_input = desk.secure_input();
+        // The user came back: their keys must not reach the agent's app.
+        // In YOLO a touch doesn't stop it; the grace after their first
+        // held key does. Agent Screen's own keys never read as a touch:
+        // the observer counts the user's events alone.
+        let touched = user_touched(TouchSigns {
+            grace_over: watch.yolo.then(|| desk.grace_over()),
+            holding: watch.held && desk.holding(),
+            observed: (watch.observer_live && desk.watching())
+                .then(|| (watch.started_seq, desk.user_input_seq())),
+            // Without the observer, the idle timer since the first key:
+            // the wake's own events reset it before then.
+            idle_secs: desk.user_idle(),
+            elapsed_secs: desk.now().saturating_sub(started).as_secs_f64(),
+        });
+        let check = BorrowCheck {
+            stop_pressed: desk.stop_pressed(),
+            touched,
+            focused,
+            secure_input,
+            elapsed: desk.now().saturating_sub(started),
+        };
+        if let Some(why) = check.stop() {
+            return Typed::stopped(why, sent);
+        }
+        desk.post(chord, true);
+        desk.sleep(KEY_HELD);
+        desk.post(chord, false);
+        let into_key = desk.now().saturating_sub(key_start);
+        desk.sleep(key_up_wait(into_key));
+    }
+    Typed::All
+}
+
+/// The user's Mac during a borrow.
+struct Mac {
+    clock: Instant,
+    /// The agent's app.
+    pid: i32,
+    source: Option<CFRetained<CGEventSource>>,
+}
+
+impl Desk for Mac {
+    fn now(&mut self) -> Duration {
+        self.clock.elapsed()
+    }
+
+    fn stop_pressed(&mut self) -> bool {
+        STOP.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn grace_over(&mut self) -> bool {
+        super::armed_hold::grace_over()
+    }
+
+    fn holding(&mut self) -> bool {
+        super::armed_hold::holding()
+    }
+
+    fn watching(&mut self) -> bool {
+        super::real_input::watching()
+    }
+
+    fn user_input_seq(&mut self) -> u64 {
+        super::real_input::user_input_seq()
+    }
+
+    fn user_idle(&mut self) -> f64 {
+        user_idle()
+    }
+
+    fn focused(&mut self) -> bool {
+        ax::focused_app_pid() == Some(self.pid)
+    }
+
+    fn secure_input(&mut self) -> bool {
+        !crate::autonomy::unrestricted() && secure_input()
+    }
+
+    fn post(&mut self, chord: &KeyChord, down: bool) {
+        let Some(event): Option<CFRetained<CGEvent>> =
+            CGEvent::new_keyboard_event(self.source.as_deref(), chord.code, down)
+        else {
+            return;
+        };
+        CGEvent::set_flags(Some(&event), super::input::flags(chord.modifiers));
+        // Agent Screen's own: an armed hold lets it pass.
+        CGEvent::set_integer_value_field(
+            Some(&event),
+            objc2_core_graphics::CGEventField::EventSourceUserData,
+            super::real_input::TAG,
+        );
+        note_posted();
+        CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&event));
+    }
+
+    fn sleep(&mut self, time: Duration) {
+        thread::sleep(time);
+    }
 }
 
 /// The user's front app, then their input source if the call changed it.
@@ -467,5 +618,466 @@ pub fn return_front_unless(front: i32, stop: impl Fn() -> bool) {
     }
     if app::frontmost_pid() != Some(front) && !stop() {
         log::warn!("front: pid {front} didn't come back to the front");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_screen_model::ime::{
+        BORROW_DEADLINE, BORROW_LONGEST, BORROW_PER_KEY, KEY_UP_SETTLE, MAX_BORROW_KEYS,
+    };
+
+    const fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// How long the user had been idle when the script's clock started.
+    const QUIET_BEFORE: f64 = 5.0;
+
+    /// A scripted Mac. Its clock moves only when the borrow sleeps or reads
+    /// the focus; the user's keys and other agents' posts come at set times
+    /// on it. The idle timer and `POSTED` work as the real ones do.
+    #[derive(Default)]
+    struct Script {
+        clock: Duration,
+        /// What one focus read costs.
+        focus_read: Duration,
+        /// The idle timer's last reset.
+        reset_at: Option<Duration>,
+        /// `POSTED`: Agent Screen's last post, and the user's idle time
+        /// just before.
+        posted: Option<(Duration, f64)>,
+        /// The input observer watches, until `observer_dies_at`.
+        watching: bool,
+        observer_dies_at: Option<Duration>,
+        /// `real_input::user_input_seq` and when the last event was noted.
+        seq: u64,
+        seen_at: Option<Duration>,
+        /// When the user presses or releases a key.
+        user_keys: Vec<Duration>,
+        /// Auto or YOLO armed the hold: it swallows the user's keys.
+        hold: bool,
+        held_since: Option<Duration>,
+        /// Other agents post to their apps this often, noting each post.
+        others_post_every: Option<Duration>,
+        others_next: Duration,
+        stop_at: Option<Duration>,
+        focus_lost_at: Option<Duration>,
+        secure_at: Option<Duration>,
+        /// The borrow's own posts: when, and down or up.
+        posts: Vec<(Duration, bool)>,
+    }
+
+    impl Script {
+        fn observer_runs(&self) -> bool {
+            self.watching && self.observer_dies_at.is_none_or(|at| self.clock < at)
+        }
+
+        /// `ime::user_idle` over the script's timer, observer and posts.
+        fn idle(&self) -> f64 {
+            let now = self.clock.as_secs_f64();
+            let since = |at: Option<Duration>| match at {
+                Some(at) => now - at.as_secs_f64(),
+                None => QUIET_BEFORE + now,
+            };
+            resolve_user_idle(
+                since(self.reset_at),
+                self.observer_runs().then(|| since(self.seen_at)),
+                self.posted
+                    .map(|(at, before)| (now - at.as_secs_f64(), before)),
+            )
+        }
+
+        /// `ime::note_posted`, then the post's reset of the idle timer.
+        fn note_and_post(&mut self) {
+            self.posted = Some((self.clock, self.idle()));
+            self.reset_at = Some(self.clock);
+        }
+
+        /// One event of the user's, now.
+        fn user_key(&mut self) {
+            self.reset_at = Some(self.clock);
+            if self.hold {
+                // Swallowed: the observer never sees it, the hold notes it.
+                self.held_since.get_or_insert(self.clock);
+            } else if !self.observer_runs() {
+                return;
+            }
+            self.seq += 1;
+            self.seen_at = Some(self.clock);
+        }
+
+        /// Move the clock, with what happens meanwhile in its order.
+        fn advance(&mut self, by: Duration) {
+            let to = self.clock + by;
+            loop {
+                let user = self.user_keys.first().copied().filter(|at| *at <= to);
+                let other = self
+                    .others_post_every
+                    .map(|_| self.others_next)
+                    .filter(|at| *at <= to);
+                if let Some(at) = user.filter(|at| other.is_none_or(|o| *at <= o)) {
+                    self.clock = at;
+                    self.user_keys.remove(0);
+                    self.user_key();
+                } else if let Some(at) = other {
+                    self.clock = at;
+                    self.note_and_post();
+                    self.others_next = at + self.others_post_every.unwrap_or_default();
+                } else {
+                    break;
+                }
+            }
+            self.clock = to;
+        }
+
+        /// The borrow's `Watch`, read as `type_keys` reads it.
+        fn watch(&self, mode: agent_screen_model::autonomy::Mode) -> Watch {
+            let held = mode.acts() && self.hold;
+            Watch {
+                yolo: held && mode == agent_screen_model::autonomy::Mode::Yolo,
+                held,
+                observer_live: self.observer_runs(),
+                started_seq: self.seq,
+            }
+        }
+
+        fn downs(&self) -> Vec<Duration> {
+            let downs = self.posts.iter().filter(|(_, down)| *down);
+            downs.map(|(at, _)| *at).collect()
+        }
+    }
+
+    impl Desk for Script {
+        fn now(&mut self) -> Duration {
+            self.clock
+        }
+
+        fn stop_pressed(&mut self) -> bool {
+            self.stop_at.is_some_and(|at| self.clock >= at)
+        }
+
+        fn grace_over(&mut self) -> bool {
+            let grace = ms(agent_screen_model::user_activity::HELD_GRACE_MS);
+            self.held_since
+                .is_some_and(|since| self.clock >= since + grace)
+        }
+
+        fn holding(&mut self) -> bool {
+            self.held_since.is_some()
+        }
+
+        fn watching(&mut self) -> bool {
+            self.observer_runs()
+        }
+
+        fn user_input_seq(&mut self) -> u64 {
+            self.seq
+        }
+
+        fn user_idle(&mut self) -> f64 {
+            self.idle()
+        }
+
+        fn focused(&mut self) -> bool {
+            self.advance(self.focus_read);
+            self.focus_lost_at.is_none_or(|at| self.clock < at)
+        }
+
+        fn secure_input(&mut self) -> bool {
+            self.secure_at.is_some_and(|at| self.clock >= at)
+        }
+
+        fn post(&mut self, _chord: &KeyChord, down: bool) {
+            self.note_and_post();
+            self.posts.push((self.clock, down));
+        }
+
+        fn sleep(&mut self, time: Duration) {
+            self.advance(time);
+        }
+    }
+
+    fn keys(count: usize) -> Vec<KeyChord> {
+        let key = KeyChord {
+            code: 0,
+            modifiers: Default::default(),
+        };
+        vec![key; count]
+    }
+
+    use agent_screen_model::autonomy::Mode;
+
+    fn run(script: &mut Script, count: usize, mode: Mode) -> Typed {
+        let watch = script.watch(mode);
+        send_keys(script, &keys(count), watch)
+    }
+
+    /// The observer watches, and other agents note a post every 10 ms.
+    fn watched() -> Script {
+        Script {
+            watching: true,
+            others_post_every: Some(ms(10)),
+            ..Script::default()
+        }
+    }
+
+    #[test]
+    fn a_users_key_stops_an_ask_borrow_before_the_next_key() {
+        // 2 ms after the sixth key went down, with a post noted every
+        // 10 ms: where the idle timer alone read every reset as a post's.
+        let mut script = watched();
+        script.user_keys = vec![ms(202)];
+        assert_eq!(run(&mut script, 250, Mode::Ask), Typed::Stopped(6));
+        // The sixth key came up, and nothing went after it.
+        assert_eq!(script.posts.len(), 12);
+        assert_eq!(script.posts.last(), Some(&(ms(210), false)));
+        assert_eq!(script.clock, ms(240));
+    }
+
+    #[test]
+    fn a_users_pointer_move_stops_it_whenever_it_comes() {
+        // Right after a post, at the instant of one, and during the wait.
+        for at in [201, 210, 225, 239] {
+            let mut script = watched();
+            script.user_keys = vec![ms(at)];
+            assert_eq!(
+                run(&mut script, 250, Mode::Ask),
+                Typed::Stopped(6),
+                "at {at} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn a_touch_during_the_focus_read_stops_that_key() {
+        let mut script = watched();
+        script.focus_read = ms(3);
+        // The seventh key's read runs from 240 to 243 ms.
+        script.user_keys = vec![ms(241)];
+        assert_eq!(run(&mut script, 250, Mode::Ask), Typed::Stopped(6));
+        assert_eq!(script.posts.len(), 12);
+    }
+
+    #[test]
+    fn a_touch_while_the_app_comes_forward_sends_no_key() {
+        let mut script = watched();
+        let watch = script.watch(Mode::Ask);
+        // The borrow was allowed; the app takes 300 ms to come forward
+        // and the user types meanwhile.
+        script.user_keys = vec![ms(120)];
+        script.advance(ms(300));
+        assert_eq!(send_keys(&mut script, &keys(10), watch), Typed::Stopped(0));
+        assert!(script.posts.is_empty());
+    }
+
+    #[test]
+    fn without_the_observer_a_users_key_stops_it_through_the_idle_timer() {
+        for others_post_every in [None, Some(ms(10))] {
+            let mut script = Script {
+                others_post_every,
+                ..Script::default()
+            };
+            // 7 ms after the sixth key went down, 3 ms before it comes up.
+            script.user_keys = vec![ms(207)];
+            assert_eq!(run(&mut script, 250, Mode::Ask), Typed::Stopped(6));
+            assert_eq!(script.posts.len(), 12);
+        }
+    }
+
+    #[test]
+    fn without_the_observer_a_key_inside_the_slack_is_read_at_its_release() {
+        // Down 2 ms after a post, which the timer can't tell from the
+        // post's own reset; up 95 ms later.
+        let mut script = Script {
+            user_keys: vec![ms(202), ms(297)],
+            ..Script::default()
+        };
+        assert_eq!(run(&mut script, 250, Mode::Ask), Typed::Stopped(8));
+    }
+
+    #[test]
+    fn its_own_keys_and_other_agents_posts_never_stop_a_borrow() {
+        for watching in [false, true] {
+            for others_post_every in [None, Some(ms(10)), Some(ms(7))] {
+                let mut script = Script {
+                    watching,
+                    others_post_every,
+                    focus_read: ms(3),
+                    ..Script::default()
+                };
+                assert_eq!(
+                    run(&mut script, MAX_BORROW_KEYS, Mode::Ask),
+                    Typed::All,
+                    "observer {watching}, others every {others_post_every:?}"
+                );
+                assert_eq!(script.posts.len(), 2 * MAX_BORROW_KEYS);
+                // The user's idle time ran on through 500 posts.
+                assert!((script.idle() - (QUIET_BEFORE + 10.0)).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_borrow_with_slow_focus_reads_takes_10_s() {
+        let mut script = watched();
+        script.focus_read = ms(3);
+        assert_eq!(run(&mut script, MAX_BORROW_KEYS, Mode::Ask), Typed::All);
+        // Paced to 40 ms a key, the read included: inside the deadline,
+        // where 43 ms a key ran past 10 s some 17 keys short.
+        assert_eq!(script.clock, BORROW_LONGEST);
+        assert!(script.clock < BORROW_DEADLINE);
+    }
+
+    #[test]
+    fn a_key_goes_down_every_40_ms_and_stays_down_10() {
+        let mut script = watched();
+        script.focus_read = ms(3);
+        assert_eq!(run(&mut script, 4, Mode::Ask), Typed::All);
+        assert_eq!(
+            script.posts,
+            vec![
+                (ms(3), true),
+                (ms(13), false),
+                (ms(43), true),
+                (ms(53), false),
+                (ms(83), true),
+                (ms(93), false),
+                (ms(123), true),
+                (ms(133), false),
+            ]
+        );
+        assert_eq!(script.clock, BORROW_PER_KEY * 4);
+    }
+
+    #[test]
+    fn a_key_that_ran_late_still_leaves_the_input_method_its_settle() {
+        let mut script = watched();
+        script.focus_read = ms(35);
+        assert_eq!(run(&mut script, 3, Mode::Ask), Typed::All);
+        // Down at 35, up at 45, and 10 ms more before the next key's read.
+        assert_eq!(script.downs(), vec![ms(35), ms(90), ms(145)]);
+        assert_eq!(script.clock, (ms(45) + KEY_UP_SETTLE) * 3);
+    }
+
+    #[test]
+    fn a_borrow_that_runs_past_the_deadline_reports_the_time_limit() {
+        // A focus read of 60 ms makes each key take 80.
+        let mut script = watched();
+        script.focus_read = ms(60);
+        assert_eq!(
+            run(&mut script, MAX_BORROW_KEYS, Mode::Ask),
+            Typed::TimeLimit(150)
+        );
+        assert_eq!(script.posts.len(), 300);
+        assert!(script.clock > BORROW_DEADLINE);
+    }
+
+    #[test]
+    fn another_app_taking_focus_reports_focus_lost() {
+        let mut script = watched();
+        script.focus_lost_at = Some(ms(1_010));
+        assert_eq!(run(&mut script, 250, Mode::Ask), Typed::FocusLost(26));
+        assert_eq!(script.posts.len(), 52);
+    }
+
+    #[test]
+    fn a_password_field_reports_secure_input() {
+        let mut script = watched();
+        script.secure_at = Some(ms(1_010));
+        assert_eq!(run(&mut script, 250, Mode::Ask), Typed::SecureInput(26));
+        assert_eq!(script.posts.len(), 52);
+    }
+
+    #[test]
+    fn stop_reports_halted() {
+        let mut script = watched();
+        script.stop_at = Some(ms(1_010));
+        assert_eq!(run(&mut script, 250, Mode::Ask), Typed::Halted(26));
+        // Before the first key, too.
+        let mut script = watched();
+        script.stop_at = Some(Duration::ZERO);
+        assert_eq!(run(&mut script, 250, Mode::Ask), Typed::Halted(0));
+        assert!(script.posts.is_empty());
+    }
+
+    #[test]
+    fn the_users_own_act_is_the_reason_when_several_hold() {
+        let mut script = watched();
+        script.user_keys = vec![ms(1_005)];
+        script.focus_lost_at = Some(ms(1_010));
+        script.secure_at = Some(ms(1_010));
+        assert_eq!(run(&mut script, 250, Mode::Ask), Typed::Stopped(26));
+        let mut script = watched();
+        script.user_keys = vec![ms(1_005)];
+        script.stop_at = Some(ms(1_010));
+        assert_eq!(run(&mut script, 250, Mode::Ask), Typed::Halted(26));
+    }
+
+    #[test]
+    fn in_auto_a_key_the_hold_swallowed_stops_it() {
+        for watching in [true, false] {
+            let mut script = Script {
+                watching,
+                hold: true,
+                others_post_every: Some(ms(10)),
+                ..Script::default()
+            };
+            script.user_keys = vec![ms(202)];
+            assert_eq!(run(&mut script, 250, Mode::Auto), Typed::Stopped(6));
+        }
+    }
+
+    #[test]
+    fn in_yolo_it_runs_on_until_the_grace_is_over() {
+        let mut script = watched();
+        script.hold = true;
+        script.user_keys = vec![ms(202), ms(260), ms(300)];
+        // Held from 202 ms; the grace ends at 1702, before the key at 1720.
+        assert_eq!(run(&mut script, 250, Mode::Yolo), Typed::Stopped(43));
+        // Within the grace a borrow finishes.
+        let mut script = watched();
+        script.hold = true;
+        script.user_keys = vec![ms(202)];
+        assert_eq!(run(&mut script, 30, Mode::Yolo), Typed::All);
+    }
+
+    #[test]
+    fn an_observer_that_dies_mid_borrow_hands_over_to_the_idle_timer() {
+        let mut script = watched();
+        script.observer_dies_at = Some(ms(500));
+        assert_eq!(run(&mut script, MAX_BORROW_KEYS, Mode::Ask), Typed::All);
+        let mut script = watched();
+        script.observer_dies_at = Some(ms(500));
+        script.user_keys = vec![ms(1_007)];
+        assert_eq!(
+            run(&mut script, MAX_BORROW_KEYS, Mode::Ask),
+            Typed::Stopped(26)
+        );
+    }
+
+    #[test]
+    fn each_stop_keeps_its_count_of_keys_sent() {
+        assert_eq!(Typed::All.sent(9), 9);
+        for (why, typed) in [
+            (BorrowStop::Halted, Typed::Halted(4)),
+            (BorrowStop::UserTouched, Typed::Stopped(4)),
+            (BorrowStop::TimeLimit, Typed::TimeLimit(4)),
+            (BorrowStop::FocusLost, Typed::FocusLost(4)),
+            (BorrowStop::SecureInput, Typed::SecureInput(4)),
+        ] {
+            assert_eq!(Typed::stopped(why, 4), typed);
+            assert_eq!(typed.sent(9), 4);
+        }
+    }
+
+    #[test]
+    fn may_borrow_refuses_more_than_250_keys() {
+        let refused = may_borrow(MAX_BORROW_KEYS + 1, Mode::Ask).unwrap_err();
+        assert_eq!(
+            refused,
+            "at most 250 keys go through the input method in one call; split the text"
+        );
     }
 }

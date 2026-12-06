@@ -10423,14 +10423,83 @@ async fn through_input_method(
     sync_glow(cx);
     forwarder.keys_done().await;
     match typed {
-        Ok(crate::mac::ime::Typed::All) => Ok(Params::new()),
-        Ok(crate::mac::ime::Typed::Halted(sent)) => Err(ControlError::failed(format!(
-            "the user pressed Stop after {sent} of {total} keys, so the input method stopped and their app is in front again. Take a screenshot, and don't send the rest unless they ask."
-        ))),
-        Ok(crate::mac::ime::Typed::Stopped(sent)) => Err(ControlError::failed(format!(
-            "the user touched the keyboard or pointer after {sent} of {total} keys, so the input method stopped and their app is in front again. Take a screenshot, then send the rest once they've stopped."
-        ))),
+        Ok(typed) => match borrow_stopped(typed, total) {
+            None => Ok(Params::new()),
+            Some(why) => Err(ControlError::failed(why)),
+        },
         Err(reason) => Err(ControlError::failed(reason)),
+    }
+}
+
+/// What the agent is told when a Keyboard Borrow ended before its last
+/// key, or None when every key went. Each reason says what happened: only
+/// a touch of the user's is reported as one.
+fn borrow_stopped(typed: crate::mac::ime::Typed, total: usize) -> Option<String> {
+    use crate::mac::ime::Typed;
+    Some(match typed {
+        Typed::All => return None,
+        Typed::Halted(sent) => format!(
+            "the user pressed Stop after {sent} of {total} keys, so the input method stopped and their app is in front again. Take a screenshot, and don't send the rest unless they ask."
+        ),
+        Typed::Stopped(sent) => format!(
+            "the user touched the keyboard or pointer after {sent} of {total} keys, so the input method stopped and their app is in front again. Take a screenshot, then send the rest once they've stopped."
+        ),
+        Typed::TimeLimit(sent) => format!(
+            "typing through the input method reached the time limit after {sent} of {total} keys, so the user's app is in front again. Take a screenshot, then send the rest in a smaller batch."
+        ),
+        Typed::FocusLost(sent) => format!(
+            "another app took keyboard focus after {sent} of {total} keys, so the input method stopped and the user's app is in front again. Take a screenshot before retrying."
+        ),
+        Typed::SecureInput(sent) => format!(
+            "secure input turned on after {sent} of {total} keys, so the input method stopped and the user's app is in front again. Wait until password entry finishes before retrying."
+        ),
+    })
+}
+
+#[cfg(test)]
+mod borrow_stopped_tests {
+    use super::borrow_stopped;
+    use crate::mac::ime::Typed;
+
+    #[test]
+    fn a_finished_borrow_reports_nothing() {
+        assert_eq!(borrow_stopped(Typed::All, 250), None);
+    }
+
+    #[test]
+    fn only_a_touch_is_reported_as_the_users() {
+        let said = |typed| borrow_stopped(typed, 250).expect("it stopped");
+        assert!(said(Typed::Stopped(245)).starts_with("the user touched the keyboard or pointer"));
+        assert!(said(Typed::Halted(245)).starts_with("the user pressed Stop"));
+        for (typed, begins) in [
+            (
+                Typed::TimeLimit(245),
+                "typing through the input method reached the time limit",
+            ),
+            (Typed::FocusLost(245), "another app took keyboard focus"),
+            (Typed::SecureInput(245), "secure input turned on"),
+        ] {
+            let said = said(typed);
+            assert!(said.starts_with(begins), "{said}");
+            assert!(!said.contains("touched"), "{said}");
+            assert!(!said.contains("the user pressed"), "{said}");
+        }
+    }
+
+    #[test]
+    fn every_reason_counts_the_keys_and_reads_differently() {
+        let all = [
+            Typed::Halted(7),
+            Typed::Stopped(7),
+            Typed::TimeLimit(7),
+            Typed::FocusLost(7),
+            Typed::SecureInput(7),
+        ]
+        .map(|typed| borrow_stopped(typed, 250).expect("it stopped"));
+        for (n, said) in all.iter().enumerate() {
+            assert!(said.contains("after 7 of 250 keys"), "{said}");
+            assert!(all.iter().skip(n + 1).all(|other| other != said));
+        }
     }
 }
 

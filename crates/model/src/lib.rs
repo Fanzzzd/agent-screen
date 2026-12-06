@@ -25,6 +25,7 @@ pub mod front_hold;
 pub mod give_list;
 pub mod glow;
 pub mod held;
+pub mod ime;
 pub mod input_queue;
 pub mod inventory;
 pub mod key_hold;

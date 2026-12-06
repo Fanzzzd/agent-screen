@@ -14,6 +14,8 @@ This breaks ADR 0001's rule on purpose. For the call, the user's keys reach the 
 
 Amended 2026-11-27 ([ADR 0025](0025-autonomy-modes.md)): in Auto the call waits up to 10 s for that quiet and for an open composition to end, and in YOLO it starts at once behind a hold of the user's keys.
 
+Amended 2026-12-06: "stops at the next touch" never happened in Ask or for a Protected App. The idle timer was the only sign of a touch, each key the borrow posted reset it, and every reset within 50 ms of a post was taken for the post's, so the user's keys went into the agent's app for up to 10 s. A borrow now reads the input observer's count of the user's events, which Agent Screen's own posts never raise, from the moment it is allowed; the armed hold raises it for the events it swallows. Without the observer the idle timer decides, and a reset counts as a post's only within 5 ms of it, less than the 10 ms between two posts (`agent_screen_model::ime`). Each key is paced to 40 ms with its checks included, and the borrow gives up at 12 s, so 250 keys finish. The agent is told which of five things ended a borrow early: Stop, the user's touch, lost focus, secure input or the time limit.
+
 We tried a session-level post without the focus check while a keychain prompt was in front. The keys went into its password field. The checks above came from that.
 
 Superseded by [ADR 0029](0029-the-users-pointer-goes-through-the-viewer.md) from here to the end: with Viewer Passthrough the user's keys and input method reach the app on the display natively, so the Viewer routes no keys. The paragraphs below describe the Viewer until that ships. The agent's `via_input_method` above is unchanged.

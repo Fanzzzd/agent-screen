@@ -19,7 +19,7 @@ use objc2_core_graphics::{
     CGScrollEventUnit,
 };
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -64,6 +64,83 @@ pub fn user_button_down() -> bool {
     buttons().any_down()
 }
 
+/// When the user's last event was noted, in microseconds on `now_us`'s
+/// clock, 0 for none since the observer began. Lock-free, as the taps'
+/// callbacks write it.
+static LAST_USER_INPUT_US: AtomicU64 = AtomicU64::new(0);
+/// How many of the user's events were noted.
+static USER_INPUT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Microseconds on a monotonic clock that starts at the first call, never 0.
+fn now_us() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    (EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as u64)
+        .max(1)
+}
+
+/// Note one event of the user's: when it came, and that it came. The
+/// observer calls it for every event it sees and the armed hold for every
+/// one it swallows, which the observer never sees. Lock-free, so the armed
+/// hold calls it inside its `STATE` critical section.
+pub fn note_user_input() {
+    LAST_USER_INPUT_US.fetch_max(now_us(), Ordering::SeqCst);
+    USER_INPUT_SEQ.fetch_add(1, Ordering::SeqCst);
+    #[cfg(test)]
+    NOTED_HERE.with(|n| n.set(n.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Notes made on this thread: tests run side by side and share the count.
+    static NOTED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many events the calling test's thread noted.
+#[cfg(test)]
+pub fn noted_here() -> u64 {
+    NOTED_HERE.with(|n| n.get())
+}
+
+/// How many of the user's events were noted so far. A Keyboard Borrow
+/// compares two readings: any difference is the user's touch, whatever
+/// Agent Screen posted meanwhile.
+pub fn user_input_seq() -> u64 {
+    USER_INPUT_SEQ.load(Ordering::SeqCst)
+}
+
+/// Seconds since the user's last noted event. None while the observer
+/// isn't watching, and until it has seen an event since it began.
+pub fn observer_user_idle() -> Option<f64> {
+    observed_idle(
+        watching(),
+        LAST_USER_INPUT_US.load(Ordering::SeqCst),
+        now_us(),
+    )
+}
+
+fn observed_idle(watching: bool, last_us: u64, now_us: u64) -> Option<f64> {
+    (watching && last_us > 0).then(|| now_us.saturating_sub(last_us) as f64 / 1e6)
+}
+
+/// The observer begins to watch. What the user did while it didn't is
+/// unknown: it vouches for no idle time until it sees an event of theirs,
+/// and the idle timer decides meanwhile. Not one of their events: the
+/// count stays.
+fn observer_began() {
+    LAST_USER_INPUT_US.store(0, Ordering::SeqCst);
+}
+
+/// The observer runs or not.
+fn set_watching(enabled: bool) {
+    if enabled {
+        observer_began();
+    }
+    WATCHING.store(enabled, Ordering::SeqCst);
+}
+
 /// The app a loan is pressing in, 0 for none. The guard that gives the
 /// front back to the user's app and the reminder leave it alone.
 static HOLDING: AtomicI32 = AtomicI32::new(0);
@@ -92,6 +169,9 @@ pub fn watching() -> bool {
 static DEBUG_DOWN: AtomicBool = AtomicBool::new(false);
 
 pub fn debug_down(on: bool) {
+    if !on {
+        observer_began();
+    }
     DEBUG_DOWN.store(on, Ordering::SeqCst);
 }
 
@@ -205,7 +285,7 @@ pub fn recover_observer() {
                     None => false,
                 }
             };
-            WATCHING.store(enabled, Ordering::SeqCst);
+            set_watching(enabled);
             if enabled {
                 log::info!("input queue: input observer recovered; a new approval is required");
             }
@@ -222,10 +302,11 @@ pub fn debug_observer_timeout() {
     observer_disabled();
 }
 
-/// Note one event of the user's: the buttons they hold, and that they took
-/// input while a grant is armed. The Viewer's private press calls it for
-/// the presses it takes before this observer could see them.
+/// Note one event of the user's: that it came, the buttons they hold, and
+/// that they took input while a grant is armed. The Viewer's private press
+/// calls it for the presses it takes before this observer could see them.
 pub fn user_event(kind: CGEventType) {
+    note_user_input();
     user_buttons(kind);
     note_user_touch(kind);
 }
@@ -350,6 +431,8 @@ pub fn watch() {
         CGEventType::FlagsChanged,
     ];
     let mask = kinds.iter().fold(0, |mask, kind| mask | (1_u64 << kind.0));
+    // The clock starts here, so the tap's callback only reads it.
+    now_us();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let spawned = thread::Builder::new()
         .name("agent-screen-input-watch".into())
@@ -383,7 +466,7 @@ pub fn watch() {
             CGEvent::tap_enable(&tap, true);
             let enabled = CGEvent::tap_is_enabled(&tap);
             *TAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(SendablePort(tap));
-            WATCHING.store(enabled, Ordering::SeqCst);
+            set_watching(enabled);
             let _ = ready_tx.send(());
             CFRunLoop::run();
             drop(source);
@@ -1965,6 +2048,54 @@ pub fn direct_hold_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_user_event_is_counted() {
+        // Other tests note events too: the shared count only ever grows.
+        let seq = user_input_seq();
+        let here = noted_here();
+        note_user_input();
+        assert!(user_input_seq() > seq);
+        assert_eq!(noted_here(), here + 1);
+    }
+
+    #[test]
+    fn user_event_counts_every_kind() {
+        // A move changes no button and ends no grant, and still counts.
+        for kind in [CGEventType::MouseMoved, CGEventType::KeyDown] {
+            let seq = user_input_seq();
+            let here = noted_here();
+            user_event(kind);
+            assert!(user_input_seq() > seq);
+            assert_eq!(noted_here(), here + 1);
+        }
+    }
+
+    #[test]
+    fn the_clock_never_reads_zero_and_never_goes_back() {
+        let first = now_us();
+        assert!(first >= 1);
+        assert!(now_us() >= first);
+    }
+
+    #[test]
+    fn the_observer_reports_idle_only_while_it_watches() {
+        assert_eq!(observed_idle(false, 1_000_000, 1_002_000), None);
+        assert_eq!(observed_idle(true, 1_000_000, 1_002_000), Some(0.002));
+        assert_eq!(observed_idle(true, 1_000_000, 4_000_000), Some(3.0));
+        // Never negative, should the clock be read before the store.
+        assert_eq!(observed_idle(true, 2_000_000, 1_000_000), Some(0.0));
+        // The unit tests run no observer.
+        note_user_input();
+        assert_eq!(observer_user_idle(), None);
+    }
+
+    #[test]
+    fn a_new_observer_vouches_for_nothing_until_it_sees_an_event() {
+        // `observer_began` leaves 0: what the user did before is unknown.
+        assert_eq!(observed_idle(true, 0, 9_000_000), None);
+        assert_eq!(observed_idle(true, 8_999_000, 9_000_000), Some(0.001));
+    }
 
     #[test]
     fn a_loan_fences_only_its_own_process() {
