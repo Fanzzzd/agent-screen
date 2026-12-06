@@ -327,8 +327,56 @@ struct FocusGuard {
     capture_ambiguous: bool,
 }
 
+/// Resolve the pre-write user window and ambiguity flag from a live focus read
+/// (and optional retry when user input landed during the first walk).
+///
+/// Never clears ambiguity when a retry fails to resolve a live user window,
+/// and never treats an unreadable live focus read as a fresh confirmation of
+/// `fallback`.
+fn resolve_capture_live(
+    first: (Option<u32>, bool),
+    retry: Option<(Option<u32>, bool)>,
+    fallback: u32,
+    prev_ambiguous: bool,
+) -> (u32, bool) {
+    if first.1 {
+        match retry {
+            Some((Some(w), false)) => (w, false),
+            Some((Some(w), true)) => (w, true),
+            Some((None, _)) | None => (fallback, true),
+        }
+    } else {
+        match first.0 {
+            Some(w) => (w, false),
+            None => (fallback, true || prev_ambiguous),
+        }
+    }
+}
+
 impl FocusGuard {
     fn capture(b: Beside) -> Self {
+        Self::capture_from(b, b.focused, false)
+    }
+
+    /// Refresh an existing guard before a subsequent write in the same action
+    /// (such as the trailing `AXSelectedTextRange` caret write after
+    /// `AXValue`), preserving any user window switch already confirmed by the
+    /// prior check instead of falling back to the initial `b.focused`.
+    fn refresh(slot: &mut Option<Self>, b: Beside) {
+        let (fallback, prev_ambiguous) = slot
+            .as_ref()
+            .map(|g| {
+                (
+                    g.current_user_window
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    g.capture_ambiguous,
+                )
+            })
+            .unwrap_or((b.focused, false));
+        *slot = Some(Self::capture_from(b, fallback, prev_ambiguous));
+    }
+
+    fn capture_from(b: Beside, fallback: u32, prev_ambiguous: bool) -> Self {
         let agent_host = ax::host_window_id(b.target);
         // Record `captured_at` BEFORE reading `windows_of` and live focus so
         // any Cmd+N opened during capture is either adopted as `live_user` or
@@ -351,29 +399,25 @@ impl FocusGuard {
         // (after App Turn acquisition and all pre-action reads). Re-read once
         // if user input landed during the AX parent walk so a switch A -> B
         // during capture is adopted rather than keeping stale A.
+        let is_user_window = |w: u32| {
+            w != b.target.window_id
+                && agent_host != Some(w)
+                && (user_windows_before.contains(&w)
+                    || (!crate::mac::input::on_agent_display(w)
+                        && crate::mac::cg::window_bounds(w)
+                            .is_some_and(|bounds| !crate::mac::input::on_agent_display_at(bounds))))
+        };
         let read_live = || {
             let read_started = Instant::now();
-            let focused = ax::focused_window_or_sheet_id(b.target.pid);
+            let focused =
+                ax::focused_window_or_sheet_id(b.target.pid).filter(|&w| is_user_window(w));
             let acted = user_key_or_click_since(read_started);
             (focused, acted)
         };
-        let (mut live, mut capture_ambiguous) = read_live();
-        if capture_ambiguous {
-            let (retry, retry_acted) = read_live();
-            live = retry;
-            capture_ambiguous = retry_acted;
-        }
-        let live_user = live
-            .filter(|&w| {
-                w != b.target.window_id
-                    && agent_host != Some(w)
-                    && (user_windows_before.contains(&w)
-                        || (!crate::mac::input::on_agent_display(w)
-                            && crate::mac::cg::window_bounds(w).is_some_and(|bounds| {
-                                !crate::mac::input::on_agent_display_at(bounds)
-                            })))
-            })
-            .unwrap_or(b.focused);
+        let first = read_live();
+        let retry = first.1.then(read_live);
+        let (live_user, capture_ambiguous) =
+            resolve_capture_live(first, retry, fallback, prev_ambiguous);
         if live_user != b.target.window_id
             && agent_host != Some(live_user)
             && !user_windows_before.contains(&live_user)
@@ -545,7 +589,12 @@ fn classify_focus(
         WindowPlacement::AgentDisplay => FocusStatus::Stolen(now),
         WindowPlacement::UserDisplay { standard } => {
             if now_in_user_windows_before {
-                FocusStatus::UserSwitched(now)
+                match user_activity {
+                    UserActivity::ActedDuringRead => FocusStatus::Unknown,
+                    UserActivity::IdleThroughout | UserActivity::ActedBefore => {
+                        FocusStatus::UserSwitched(now)
+                    }
+                }
             } else {
                 match (standard, user_activity) {
                     (Some(true), UserActivity::ActedBefore) => FocusStatus::UserSwitched(now),
@@ -561,7 +610,12 @@ fn classify_focus(
         }
         WindowPlacement::Unlisted => {
             if now_in_user_windows_before {
-                FocusStatus::UserSwitched(now)
+                match user_activity {
+                    UserActivity::ActedDuringRead => FocusStatus::Unknown,
+                    UserActivity::IdleThroughout | UserActivity::ActedBefore => {
+                        FocusStatus::UserSwitched(now)
+                    }
+                }
             } else {
                 FocusStatus::Stolen(now)
             }
@@ -575,6 +629,10 @@ struct ResolvedFocus {
     /// Latest user window if the user switched from the previous window before
     /// a subsequent theft happened during placement lookup.
     switched_user_window: Option<u32>,
+    /// True when a read-time user input overlapped reading a user window and
+    /// no subsequent calm read confirmed which user window settled before a
+    /// theft, so neither the old nor the overlapping window may be raised.
+    ambiguous_switch: bool,
 }
 
 /// Inspect focus, re-check inside `make_main_if` (AFTER host window resolution
@@ -607,6 +665,7 @@ fn check_and_restore_with(
      -> ResolvedFocus {
         let mut active_user = active_user_init;
         let mut switched: Option<u32> = None;
+        let mut ambiguous_switch = false;
         let mut sample = sample_focus();
         for _ in 0..2 {
             match sample.window {
@@ -614,12 +673,14 @@ fn check_and_restore_with(
                     return ResolvedFocus {
                         status: FocusStatus::Unknown,
                         switched_user_window: switched,
+                        ambiguous_switch,
                     };
                 }
                 Some(w) if w == active_user => {
                     return ResolvedFocus {
                         status: FocusStatus::Kept,
                         switched_user_window: switched,
+                        ambiguous_switch: false,
                     };
                 }
                 Some(w)
@@ -636,6 +697,7 @@ fn check_and_restore_with(
                     return ResolvedFocus {
                         status: FocusStatus::Stolen(w),
                         switched_user_window: switched,
+                        ambiguous_switch,
                     };
                 }
                 Some(w) => {
@@ -665,20 +727,39 @@ fn check_and_restore_with(
                         // a second theft or bounce (X -> Y -> X) cannot erase X.
                         known_stolen.push(w);
                     }
-                    let after = sample_focus();
-                    if after.window == Some(w)
-                        && !(matches!(looked_up, FocusStatus::Stolen(_)) && after.acted_during_read)
+                    if sample.acted_during_read
+                        && (in_before
+                            || matches!(
+                                placement,
+                                WindowPlacement::UserDisplay {
+                                    standard: Some(true) | None
+                                }
+                            ))
                     {
+                        ambiguous_switch = true;
+                    }
+                    let after = sample_focus();
+                    let settled_on_w = after.window == Some(w)
+                        && !(matches!(looked_up, FocusStatus::Stolen(_))
+                            && after.acted_during_read)
+                        && !(matches!(looked_up, FocusStatus::Unknown)
+                            && sample.acted_during_read
+                            && !after.acted_during_read);
+                    if settled_on_w {
                         return ResolvedFocus {
                             status: looked_up,
                             switched_user_window: switched,
+                            ambiguous_switch: ambiguous_switch
+                                && !matches!(looked_up, FocusStatus::UserSwitched(_)),
                         };
                     }
                     // Focus changed while checking `w`'s placement: remember a
-                    // confirmed user switch so any subsequent theft restores `w`.
+                    // confirmed (non-overlapping) user switch so any subsequent
+                    // theft restores `w`.
                     if let FocusStatus::UserSwitched(new_user) = looked_up {
                         active_user = new_user;
                         switched = Some(new_user);
+                        ambiguous_switch = false;
                     }
                     sample = after;
                 }
@@ -698,6 +779,7 @@ fn check_and_restore_with(
         ResolvedFocus {
             status: final_status,
             switched_user_window: switched,
+            ambiguous_switch,
         }
     };
 
@@ -723,10 +805,12 @@ fn check_and_restore_with(
             });
         }
         FocusStatus::Stolen(now) => {
-            // If user input raced capture itself and no confirmed user switch
-            // updated `restore_target`, we cannot be sure `user_focused` wasn't
-            // left just before the action: refuse to raise it (`Unknown`).
-            if capture_ambiguous && initial.switched_user_window.is_none() {
+            // If user input raced capture (with no later confirmed user switch)
+            // or overlapped a post-write read of a user window, we cannot be
+            // sure which user window was active: refuse to raise it (`Unknown`).
+            if (capture_ambiguous && initial.switched_user_window.is_none())
+                || initial.ambiguous_switch
+            {
                 return Err(FocusOutcome::Unknown {
                     user_window: restore_target,
                 });
@@ -752,6 +836,9 @@ fn check_and_restore_with(
                 &mut window_placement,
             );
             resolved = Some(res);
+            if res.ambiguous_switch {
+                return false;
+            }
             if let Some(new_user) = res.switched_user_window
                 && new_user != restore_target
             {
@@ -773,6 +860,11 @@ fn check_and_restore_with(
         };
         if let Some(new_user) = res.switched_user_window {
             restore_target = new_user;
+        }
+        if res.ambiguous_switch && matches!(res.status, FocusStatus::Stolen(_)) {
+            return Err(FocusOutcome::Unknown {
+                user_window: restore_target,
+            });
         }
         match res.status {
             FocusStatus::Kept => {
@@ -1511,7 +1603,7 @@ pub async fn type_text(
             &typed,
             last.as_ref(),
             || {
-                *guard.borrow_mut() = Some(FocusGuard::capture(b));
+                FocusGuard::refresh(&mut guard.borrow_mut(), b);
             },
             || {
                 guard
@@ -1600,7 +1692,7 @@ pub async fn key(
         let label = beside::label(e);
         let guard = std::cell::RefCell::new(None::<FocusGuard>);
         let capture = || {
-            *guard.borrow_mut() = Some(FocusGuard::capture(b));
+            FocusGuard::refresh(&mut guard.borrow_mut(), b);
         };
         let check_now = || {
             guard
@@ -1711,7 +1803,7 @@ async fn tab(
             from.as_ref().map(|e| e.get()),
             forward,
             || {
-                *guard.borrow_mut() = Some(FocusGuard::capture(b));
+                FocusGuard::refresh(&mut guard.borrow_mut(), b);
             },
             || {
                 guard
@@ -2606,5 +2698,115 @@ mod tests {
         assert!(unknown.contains("Accessibility could not verify"));
         assert!(unknown.contains("User idleness does not make this routing safe"));
         assert!(!unknown.contains("user is working"));
+    }
+
+    #[test]
+    fn unresolved_capture_retry_keeps_ambiguity_and_preserves_prior_user_window() {
+        // Retry fails (`None`) without new input: ambiguity MUST stay true so
+        // stale fallback A is never raised.
+        assert_eq!(
+            super::resolve_capture_live((Some(10), true), Some((None, false)), 10, false),
+            (10, true)
+        );
+        // Trailing caret capture after AXValue confirmed B (fallback = 20):
+        // failing live read keeps B (never falls back to A) and stays ambiguous.
+        assert_eq!(
+            super::resolve_capture_live((None, false), None, 20, false),
+            (20, true)
+        );
+        // Clean retry resolving B clears ambiguity and adopts B.
+        assert_eq!(
+            super::resolve_capture_live((Some(10), true), Some((Some(20), false)), 10, false),
+            (20, false)
+        );
+    }
+
+    #[test]
+    fn post_write_read_overlapping_user_input_never_raises_stale_switch_target() {
+        // User was on A (10); existing window B (20) is read WHILE user input
+        // lands (e.g. switching B -> C), then follow-up sees agent window (99).
+        // Neither A nor B may be raised, regardless of `capture_ambiguous`.
+        for capture_ambiguous in [false, true] {
+            let samples = [
+                FocusedSample {
+                    window: Some(20),
+                    acted_before: true,
+                    acted_during_read: true,
+                },
+                FocusedSample {
+                    window: Some(99),
+                    acted_before: true,
+                    acted_during_read: false,
+                },
+            ];
+            let idx = Cell::new(0usize);
+            let mut raised = Vec::new();
+            let out = check_and_restore_with(
+                10,
+                99,
+                None,
+                &[10, 20],
+                capture_ambiguous,
+                || {
+                    let i = idx.get().min(samples.len() - 1);
+                    idx.set(i + 1);
+                    samples[i]
+                },
+                |_| WindowPlacement::UserDisplay {
+                    standard: Some(true),
+                },
+                |w, allowed| {
+                    if allowed() {
+                        raised.push(w);
+                    }
+                },
+                |_| true,
+            );
+            assert_eq!(
+                out,
+                Err(FocusOutcome::Unknown { user_window: 10 }),
+                "capture_ambiguous={capture_ambiguous}"
+            );
+            assert!(raised.is_empty(), "must never raise stale A or B");
+        }
+
+        // If the follow-up read calmly confirms B (no input during read),
+        // focus still resolves to UserSwitched(20).
+        let calm_samples = [
+            FocusedSample {
+                window: Some(20),
+                acted_before: true,
+                acted_during_read: true,
+            },
+            FocusedSample {
+                window: Some(20),
+                acted_before: true,
+                acted_during_read: false,
+            },
+            FocusedSample {
+                window: Some(20),
+                acted_before: true,
+                acted_during_read: false,
+            },
+        ];
+        let idx = Cell::new(0usize);
+        let out = check_and_restore_with(
+            10,
+            99,
+            None,
+            &[10, 20],
+            true,
+            || {
+                let i = idx.get().min(calm_samples.len() - 1);
+                idx.set(i + 1);
+                calm_samples[i]
+            },
+            |_| WindowPlacement::UserDisplay {
+                standard: Some(true),
+            },
+            |_, _| panic!("must not restore on confirmed user switch"),
+            |_| true,
+        );
+        assert_eq!(out, Ok(Some(20)));
     }
 }
