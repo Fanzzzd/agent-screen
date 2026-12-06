@@ -549,6 +549,18 @@ impl Phones {
             self.devices.remove(id);
             self.requests.retain(|r| &r.phone_id != id);
         }
+        // Backfill device-name metadata for any already-dismissed device seen
+        // online (e.g. loaded from a legacy array file), so later offline
+        // restores still clear its paired opposite-transport dismissal.
+        let dismissed_online: Vec<PhoneId> = self
+            .devices
+            .keys()
+            .filter(|id| self.dismissed.contains(*id))
+            .cloned()
+            .collect();
+        for id in dismissed_online {
+            self.note_dismissed_name(&id);
+        }
         // Propagate dismissal across an active, explicitly named iPhone
         // Mirroring + USB pair (never for unnamed "iPhone Mirroring" or iPads).
         // Explicit `restore()` already clears the opposite transport's saved
@@ -791,9 +803,21 @@ impl Phones {
         }
         if let Some(info) = self.devices.get(id).map(|p| &p.info) {
             if let Some(name) = Self::usb_iphone_name(info) {
-                for (m_id, m_name) in &self.dismissed_mirroring_names {
-                    if m_name == &name && !to_restore.contains(m_id) {
-                        to_restore.push(m_id.clone());
+                let unique_connected_usb = self
+                    .devices
+                    .values()
+                    .filter(|p| Self::usb_iphone_name(&p.info).as_deref() == Some(name.as_str()))
+                    .count()
+                    == 1;
+                let other_dismissed_usb_same_name = self
+                    .dismissed_usb_names
+                    .iter()
+                    .any(|(u_id, u_name)| u_id != id && u_name == &name);
+                if unique_connected_usb && !other_dismissed_usb_same_name {
+                    for (m_id, m_name) in &self.dismissed_mirroring_names {
+                        if m_name == &name && !to_restore.contains(m_id) {
+                            to_restore.push(m_id.clone());
+                        }
                     }
                 }
             } else if let Some(name) = Self::mirroring_device_name(info) {
@@ -3051,27 +3075,59 @@ mod tests {
             is_physical: true,
         };
 
-        // Dismiss the active named pair, close Mirroring, then restore USB.
+        // Dismiss the active named pair, reload from JSON before restoring (so
+        // persisted name maps are exercised end-to-end), close Mirroring, then
+        // restore USB and restart again.
         phones.sync(vec![mirroring_open.clone(), usb.clone()]);
         phones.dismiss(&usb.id);
         assert!(phones.is_dismissed(&usb.id));
         assert!(phones.is_dismissed(&mirroring_open.id));
 
-        phones.sync(vec![mirroring_closed, usb.clone()]);
-        assert!(phones.restore(&usb.id));
-        assert!(!phones.is_dismissed(&usb.id));
-        assert!(!phones.is_dismissed(&mirroring_open.id));
-        assert_eq!(phones.shown().len(), 1);
+        let saved_dismissed = phones.dismissed_to_json().to_string();
+        let mut reloaded_before_restore = Phones::default();
+        reloaded_before_restore.load_dismissed_json(&saved_dismissed);
+        reloaded_before_restore.sync(vec![mirroring_closed.clone(), usb.clone()]);
+        assert!(reloaded_before_restore.restore(&usb.id));
+        assert!(!reloaded_before_restore.is_dismissed(&usb.id));
+        assert!(!reloaded_before_restore.is_dismissed(&mirroring_open.id));
+        assert_eq!(reloaded_before_restore.shown().len(), 1);
 
-        // Persisting and restarting after restoring USB while Mirroring was
-        // closed keeps USB visible when the first scan sees both transports.
-        let saved_after_restore = phones.dismissed_to_json().to_string();
+        let saved_after_restore = reloaded_before_restore.dismissed_to_json().to_string();
         let mut restarted_after_restore = Phones::default();
         restarted_after_restore.load_dismissed_json(&saved_after_restore);
         restarted_after_restore.sync(vec![mirroring_open.clone(), usb.clone()]);
         assert!(!restarted_after_restore.is_dismissed(&usb.id));
         assert!(!restarted_after_restore.is_dismissed(&mirroring_open.id));
         assert_eq!(restarted_after_restore.shown().len(), 1);
+
+        // Legacy array JSON (both IDs without saved names): once both active
+        // twins are scanned, sync backfills their names so closing Mirroring,
+        // restoring USB, and reopening Mirroring after restart keeps USB visible.
+        let mut legacy = Phones::default();
+        legacy.load_dismissed_json(&serde_json::json!([mirroring_open.id, usb.id]).to_string());
+        legacy.sync(vec![mirroring_open.clone(), usb.clone()]);
+        legacy.sync(vec![mirroring_closed.clone(), usb.clone()]);
+        assert!(legacy.restore(&usb.id));
+        assert!(!legacy.is_dismissed(&mirroring_open.id));
+        let legacy_saved = legacy.dismissed_to_json().to_string();
+        let mut legacy_restarted = Phones::default();
+        legacy_restarted.load_dismissed_json(&legacy_saved);
+        legacy_restarted.sync(vec![mirroring_open.clone(), usb.clone()]);
+        assert!(!legacy_restarted.is_dismissed(&usb.id));
+        assert_eq!(legacy_restarted.shown().len(), 1);
+
+        // Two USB iPhones sharing the same name with Mirroring closed: restoring
+        // one USB iPhone must NOT clear a saved Mirroring dismissal (ambiguous).
+        let mut dup_usb = usb.clone();
+        dup_usb.id = "ios-usb:udid-2".into();
+        dup_usb.serial = "udid-2".into();
+        let mut ambiguous = Phones::default();
+        ambiguous.sync(vec![mirroring_open.clone()]);
+        ambiguous.dismiss(&mirroring_open.id);
+        ambiguous.sync(vec![mirroring_closed.clone(), usb.clone(), dup_usb.clone()]);
+        ambiguous.dismiss(&usb.id);
+        assert!(ambiguous.restore(&usb.id));
+        assert!(ambiguous.is_dismissed(&mirroring_open.id));
 
         // By contrast, a genuine persisted Mirroring dismissal (made while USB
         // was unplugged) MUST stay dismissed across restart when the first scan
@@ -3087,14 +3143,18 @@ mod tests {
         assert!(restarted_genuine.is_dismissed(&usb.id));
         assert!(restarted_genuine.shown().is_empty());
 
-        // Symmetric case: dismissing the active pair, unplugging USB, restoring
-        // Mirroring, and restarting keeps both transports visible.
+        // Symmetric case with reload between dismiss and restore: dismissing
+        // the active pair, reloading, unplugging USB, restoring Mirroring, and
+        // restarting keeps both transports visible.
         let mut symmetric = Phones::default();
         symmetric.sync(vec![mirroring_open.clone(), usb.clone()]);
         symmetric.dismiss(&mirroring_open.id);
-        symmetric.sync(vec![mirroring_open.clone()]);
-        assert!(symmetric.restore(&mirroring_open.id));
-        let saved_sym = symmetric.dismissed_to_json().to_string();
+        let sym_dismissed = symmetric.dismissed_to_json().to_string();
+        let mut sym_reloaded = Phones::default();
+        sym_reloaded.load_dismissed_json(&sym_dismissed);
+        sym_reloaded.sync(vec![mirroring_open.clone()]);
+        assert!(sym_reloaded.restore(&mirroring_open.id));
+        let saved_sym = sym_reloaded.dismissed_to_json().to_string();
         let mut restarted_sym = Phones::default();
         restarted_sym.load_dismissed_json(&saved_sym);
         restarted_sym.sync(vec![mirroring_open.clone(), usb.clone()]);
