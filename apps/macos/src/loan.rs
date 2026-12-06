@@ -251,11 +251,17 @@ const DROP_BUSY: &str =
 /// lifts the Protected App and macOS prompt blocks for a direct action on
 /// a User Display (ADR 0032).
 pub fn execute(display: DisplayId, plan: Plan, ok: &AtomicBool, user_allowed: bool) -> Outcome {
+    if !user_allowed
+        && !matches!(plan, Plan::Direct(_))
+        && plan.involves_pid(crate::autonomy::protected_pid)
+    {
+        return Outcome::Refused("a target app is protected and requires per-request approval");
+    }
     let area = cg::display_bounds(display);
     match plan {
-        Plan::Click(click) => execute_click(display, area, click, ok),
-        Plan::MenuItem(item) => execute_menu_item(display, area, item, ok),
-        Plan::Drag(drag) => execute_drag(display, area, drag, ok),
+        Plan::Click(click) => execute_click(display, area, click, ok, user_allowed),
+        Plan::MenuItem(item) => execute_menu_item(display, area, item, ok, user_allowed),
+        Plan::Drag(drag) => execute_drag(display, area, drag, ok, user_allowed),
         Plan::Direct(direct) => execute_direct(display, area, direct, ok, user_allowed),
     }
 }
@@ -749,7 +755,13 @@ fn execute_direct_element(
     }
 }
 
-fn execute_click(display: DisplayId, area: Rect, click: Click, ok: &AtomicBool) -> Outcome {
+fn execute_click(
+    display: DisplayId,
+    area: Rect,
+    click: Click,
+    ok: &AtomicBool,
+    user_allowed: bool,
+) -> Outcome {
     // A click aimed at a pop-up goes only onto it: the pop-up may have
     // closed while the request waited, and the window that hosts it is
     // still there (#348).
@@ -834,12 +846,40 @@ fn execute_click(display: DisplayId, area: Rect, click: Click, ok: &AtomicBool) 
                     && cg::window_bounds(mt.window_id) != Some(mf)
                 {
                     Some("the menu closed or moved")
-                } else if !input::real_click_still_under(at, click.target, menu_target) {
-                    Some("the window was covered or left the screen")
                 } else if !input::aimed_press_reaches(click.aim, at) {
                     Some(AIM_GONE)
                 } else {
-                    None
+                    match input::real_click_hit_pid(at, click.target, menu_target) {
+                        None => Some("the window was covered or left the screen"),
+                        Some(live_pid) => {
+                            let expected_pid = menu_target.map_or(click.ax_pid, |mt| {
+                                if click.ax_pid > 0 {
+                                    click.ax_pid
+                                } else {
+                                    mt.pid
+                                }
+                            });
+                            if expected_pid > 0
+                                && live_pid != expected_pid
+                                && live_pid != click.target.pid
+                            {
+                                Some("the hosted view under the click changed")
+                            } else if !user_allowed
+                                && (crate::autonomy::protected_pid(live_pid)
+                                    || (live_pid != click.target.pid
+                                        && crate::autonomy::protected_pid(click.target.pid))
+                                    || menu_target.is_some_and(|mt| {
+                                        mt.pid != live_pid
+                                            && mt.pid != click.target.pid
+                                            && crate::autonomy::protected_pid(mt.pid)
+                                    }))
+                            {
+                                Some("a protected app is under the click")
+                            } else {
+                                None
+                            }
+                        }
+                    }
                 }
             })
         },
@@ -847,7 +887,13 @@ fn execute_click(display: DisplayId, area: Rect, click: Click, ok: &AtomicBool) 
     )
 }
 
-fn execute_menu_item(display: DisplayId, area: Rect, item: MenuItem, ok: &AtomicBool) -> Outcome {
+fn execute_menu_item(
+    display: DisplayId,
+    area: Rect,
+    item: MenuItem,
+    ok: &AtomicBool,
+    user_allowed: bool,
+) -> Outcome {
     if area != item.area
         || !windows::on_display(display)
             .iter()
@@ -857,12 +903,24 @@ fn execute_menu_item(display: DisplayId, area: Rect, item: MenuItem, ok: &Atomic
     }
     real_input::pick_menu_item(item.target, area, &item.path, |at| {
         containment_ok(display, area, ok, || {
-            (!area.contains(at)).then_some("the display geometry changed")
+            if !area.contains(at) {
+                Some("the display geometry changed")
+            } else if !user_allowed && crate::autonomy::protected_pid(item.target.pid) {
+                Some("the app is protected and requires per-request approval")
+            } else {
+                None
+            }
         })
     })
 }
 
-fn execute_drag(display: DisplayId, area: Rect, plan: Drag, ok: &AtomicBool) -> Outcome {
+fn execute_drag(
+    display: DisplayId,
+    area: Rect,
+    plan: Drag,
+    ok: &AtomicBool,
+    user_allowed: bool,
+) -> Outcome {
     // As for a click: a drag aimed at a pop-up presses only that pop-up.
     if !input::aimed_press_reaches(plan.aim, plan.from) {
         return Outcome::Refused(AIM_GONE);
@@ -928,13 +986,34 @@ fn execute_drag(display: DisplayId, area: Rect, plan: Drag, ok: &AtomicBool) -> 
                     Some("the drop window's geometry changed")
                 } else {
                     let under = |p| scene.under(p);
-                    real_drag::refusal(&path, at, under(at), &windows).or_else(|| {
-                        // At the press, the end must lie uncovered too: the
-                        // source coming forward may cover it.
-                        (at == plan.from && plan.to != plan.from)
-                            .then(|| real_drag::refusal(&path, plan.to, under(plan.to), &windows))
-                            .flatten()
-                    })
+                    let protected_under = |p| {
+                        !user_allowed
+                            && scene.raw_hit_pids(p).is_some_and(|(tp, hp)| {
+                                crate::autonomy::protected_pid(tp)
+                                    || (hp != tp && crate::autonomy::protected_pid(hp))
+                            })
+                    };
+                    if !user_allowed
+                        && (crate::autonomy::protected_pid(plan.target.pid)
+                            || (plan.drop.pid != plan.target.pid
+                                && crate::autonomy::protected_pid(plan.drop.pid)))
+                    {
+                        Some("a drag target app is protected and requires per-request approval")
+                    } else if protected_under(at)
+                        || (at == plan.from && plan.to != plan.from && protected_under(plan.to))
+                    {
+                        Some("a protected app lies under the drag path")
+                    } else {
+                        real_drag::refusal(&path, at, under(at), &windows).or_else(|| {
+                            // At the press, the end must lie uncovered too: the
+                            // source coming forward may cover it.
+                            (at == plan.from && plan.to != plan.from)
+                                .then(|| {
+                                    real_drag::refusal(&path, plan.to, under(plan.to), &windows)
+                                })
+                                .flatten()
+                        })
+                    }
                 }
             })
         },

@@ -425,20 +425,21 @@ impl InputQueue {
             ));
         }
         let now = self.now();
-        // Real input into a Protected App's window asks the user in every
-        // mode (ADR 0025), unless Unrestricted is on (ADR 0032).
-        let ask_only = plan
+        // Real input targeting a Protected App or a Direct User Display action
+        // needing explicit Allow runs only on the user's own Allow for that
+        // specific request (`each = true`, `ask_only = true`): never under a
+        // mode grant and never piggybacking on an earlier user grant
+        // (ADR 0025, ADR 0032).
+        let protected = plan
             .as_ref()
             .is_some_and(|p| p.involves_pid(crate::autonomy::protected_pid));
-        // Direct input on a User Display aimed at a Protected App or a
-        // macOS prompt runs only on the user's own Allow for it (ADR 0032).
-        let each = matches!(&plan, Some(Plan::Direct(d)) if d.needs_allow);
+        let each = protected || matches!(&plan, Some(Plan::Direct(d)) if d.needs_allow);
         let enqueued = if each {
             self.queue
                 .enqueue_each(owner, operation, reason.into(), now)
         } else {
             self.queue
-                .enqueue_for(owner, operation, reason.into(), ask_only, now)
+                .enqueue_for(owner, operation, reason.into(), false, now)
         };
         let id = enqueued.map_err(|why| {
             match why {
@@ -1100,7 +1101,7 @@ impl InputQueue {
         self.approved.retain(|id| {
             queue
                 .request(*id)
-                .is_some_and(|r| r.status == Status::Queued)
+                .is_some_and(|r| r.status == Status::Queued && (!r.each || r.approved))
         });
         let requests = &self.queue;
         let retired = &mut self.retired_element_tokens;
@@ -1192,12 +1193,16 @@ impl InputQueue {
 
     /// A waiting request the user has not allowed yet. Status stays queued
     /// for the agent either way; this only decides the card and the
-    /// notification.
+    /// notification. Beside an open mode grant, an uncovered `ask_only`
+    /// request (such as a Protected App action) still asks for Allow.
     pub fn asks(&self, id: RequestId) -> bool {
-        self.queue.grant().is_none()
+        let mode_grant = self.queue.mode_grant().is_some();
+        (self.queue.grant().is_none() || mode_grant)
             && !self.approved.contains(&id)
             && self.queue.request(id).is_some_and(|r| {
-                r.status == Status::Queued && (r.ask_only || !crate::autonomy::mode().acts())
+                r.status == Status::Queued
+                    && !self.queue.grant_covers(r)
+                    && (r.ask_only || !crate::autonomy::mode().acts())
             })
     }
 
@@ -1270,7 +1275,9 @@ impl InputQueue {
     pub fn card_display<H>(&self, displays: &Displays<H>) -> Option<DisplayId> {
         let id = if self.queue.grant().is_some() {
             self.queue
-                .active()
+                .waiting()
+                .find(|r| self.asks(r.id))
+                .or_else(|| self.queue.active())
                 .or_else(|| self.queue.waiting().next())
                 .map(|r| r.owner.display)
                 .or_else(|| {

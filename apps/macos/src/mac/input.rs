@@ -3058,6 +3058,18 @@ impl DragScene {
             at,
         )
     }
+
+    /// Raw `(target_pid, host_pid)` of the topmost non-drag-image window under
+    /// `at`, before collapsing hosted views to their host or pop-up menus to
+    /// `drop`, so execution can reject paths or endpoints over Protected Apps.
+    pub fn raw_hit_pids(&self, at: (f64, f64)) -> Option<(i32, i32)> {
+        let dragging = CGWindowLevelForKey(CGWindowLevelKey::DraggingWindowLevelKey) as i64;
+        self.hits
+            .iter()
+            .filter(|h| !(h.layer == dragging && h.target.pid == self.source.pid))
+            .find(|h| h.bounds.contains(at))
+            .map(|h| (h.target.pid, h.host.pid))
+    }
 }
 
 fn resolve_drag_under(
@@ -3411,20 +3423,32 @@ pub fn real_click_at(at: (f64, f64), display_windows: &[WindowTarget]) -> Option
 }
 
 /// Whether `at` is still directly over `expected` (`menu` when clicking an
+/// open pop-up menu, else `window`), returning the live hit's raw receiving
+/// PID (`hit.target.pid`) so hosted view replacements and live Protected App
+/// checks cannot bypass containment.
+pub fn real_click_hit_pid(
+    at: (f64, f64),
+    window: WindowTarget,
+    menu: Option<WindowTarget>,
+) -> Option<i32> {
+    let popup_menu = CGWindowLevelForKey(CGWindowLevelKey::PopUpMenuWindowLevelKey) as i64;
+    let hit = hits().into_iter().find(|h| h.bounds.contains(at))?;
+    let matches = match menu {
+        Some(menu) => hit.layer == popup_menu && hit.host == menu,
+        None => (0..=8).contains(&hit.layer) && hit.host == window,
+    };
+    matches.then_some(hit.target.pid)
+}
+
+/// Whether `at` is still directly over `expected` (`menu` when clicking an
 /// open pop-up menu, else `window`).
+#[allow(dead_code)]
 pub fn real_click_still_under(
     at: (f64, f64),
     window: WindowTarget,
     menu: Option<WindowTarget>,
 ) -> bool {
-    let popup_menu = CGWindowLevelForKey(CGWindowLevelKey::PopUpMenuWindowLevelKey) as i64;
-    let Some(hit) = hits().into_iter().find(|h| h.bounds.contains(at)) else {
-        return false;
-    };
-    match menu {
-        Some(menu) => hit.layer == popup_menu && hit.host == menu,
-        None => (0..=8).contains(&hit.layer) && hit.host == window,
-    }
+    real_click_hit_pid(at, window, menu).is_some()
 }
 
 fn resolve_real_click(

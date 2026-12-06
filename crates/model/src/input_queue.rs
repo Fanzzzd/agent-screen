@@ -508,8 +508,32 @@ impl Queue {
             // Expire first: a retry at or after the idle deadline must not
             // make the old grant busy again.
             self.tick(now);
+            let mode_grant = self.mode_grant().is_some();
             if let Some(r) = self.requests.get_mut(&id) {
                 r.waiters += 1;
+                // Never weaken protection on retry: attaching a protected or
+                // per-request `each` plan to an earlier unprotected/planless
+                // request upgrades its flags, invalidates stale approval state,
+                // and updates the shown reason.
+                if r.status == Status::Queued {
+                    let upgraded = (ask_only && !r.ask_only) || (each && !r.each);
+                    if ask_only {
+                        r.ask_only = true;
+                    }
+                    if each && !r.each {
+                        r.each = true;
+                        r.approved = false;
+                    }
+                    if upgraded {
+                        if !reason.trim().is_empty() {
+                            r.reason = reason;
+                        }
+                        self.approval = self.approval.saturating_add(1);
+                    }
+                    if (r.each && !r.approved) || (r.ask_only && mode_grant) {
+                        r.times.allowed = None;
+                    }
+                }
             }
             self.refresh_idle(now);
             return Ok(id);
@@ -3131,5 +3155,78 @@ mod tests {
         // Closed connection is refused.
         q.disconnect(30, 250);
         assert_eq!(q.rebind_owner("sess-a", 30, 1, 260), None);
+    }
+
+    #[test]
+    fn retrying_with_a_protected_or_each_request_upgrades_flags_and_clears_allowance() {
+        let mut q = queue();
+        let a = owner("a", 1);
+        let id = q
+            .enqueue(a.clone(), "drag".into(), "Wait for mouse".into(), 0)
+            .unwrap();
+        q.detach(id, 0);
+        let card = q.approval();
+        assert!(!q.request(id).unwrap().ask_only);
+        assert!(!q.request(id).unwrap().each);
+
+        // User approves the unprotected request, then the grant idles out
+        // leaving it queued with `approved = true`.
+        assert!(q.allow(card, 1));
+        assert!(q.request(id).unwrap().approved);
+        assert!(!q.tick(1));
+        assert!(q.tick(1 + IDLE_MS));
+        restored(&mut q);
+
+        // Retrying the same operation with a protected `each` request must
+        // upgrade `ask_only` + `each`, revoke the earlier approval/allowance,
+        // bump the approval token, and refresh the shown reason.
+        let before_upgrade_card = q.approval();
+        let retry = q
+            .enqueue_each(
+                a.clone(),
+                "drag".into(),
+                "Drag into Keychain".into(),
+                50_000,
+            )
+            .unwrap();
+        assert_eq!(retry, id);
+        let r = q.request(id).unwrap();
+        assert!(r.ask_only);
+        assert!(r.each);
+        assert!(!r.approved);
+        assert_eq!(r.times.allowed, None);
+        assert_eq!(r.reason, "Drag into Keychain");
+        assert_ne!(q.approval(), before_upgrade_card);
+        assert!(!q.open_by_mode(Mode::Auto, 50_001));
+        assert!(!q.open_by_mode(Mode::Yolo, 50_002));
+    }
+
+    #[test]
+    fn a_protected_each_request_does_not_piggyback_on_an_open_user_grant() {
+        let mut q = queue();
+        let a = owner("a", 1);
+        let b = owner("b", 2);
+        let plain = q
+            .enqueue(a.clone(), "drag-a".into(), "Drag A".into(), 0)
+            .unwrap();
+        assert!(q.allow(q.approval(), 1));
+        assert_eq!(q.start(1), Some(plain));
+        assert!(q.finish(plain, 2));
+
+        // While the user's grant is still open, a protected `each` request
+        // must not be admitted or started without its own Allow.
+        let bank = q
+            .enqueue_each(b.clone(), "drag-b".into(), "Drag into Bank".into(), 3)
+            .unwrap();
+        assert!(!q.grant_covers(q.request(bank).unwrap()));
+        assert_eq!(q.start(3), None);
+        assert!(!q.request(bank).unwrap().approved);
+
+        // Once the user grant ends, a fresh Allow admits and runs it.
+        assert!(q.tick(3 + IDLE_MS));
+        restored(&mut q);
+        assert!(q.allow(q.approval(), 40_000));
+        assert!(q.request(bank).unwrap().approved);
+        assert_eq!(q.start(40_000), Some(bank));
     }
 }

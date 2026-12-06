@@ -2688,7 +2688,7 @@ impl Shell {
                     granted
                 });
                 if granted {
-                    shell.real_saved = Some(saved);
+                    shell.real_saved.get_or_insert(saved);
                 }
                 shell.drive_queue(cx);
                 shell.sync_card(cx);
@@ -3363,7 +3363,7 @@ impl Shell {
                 if shell.core.read(cx).input_queue.hold().is_some() {
                     return;
                 }
-                crate::control::front_hold::by_mode(shell.core.clone(), display, mode, cx);
+                crate::control::front_hold::by_mode(shell.core.clone(), display, app, mode, cx);
             });
         })
         .detach();

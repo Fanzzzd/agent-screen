@@ -1279,23 +1279,50 @@ fn a_protected_menu_item_asks_in_every_mode() {
     autonomy::protect(&[]);
 }
 
-/// A request that only the user may allow keeps its card after a mode
-/// grant for another request on the same display ends.
+/// A request that only the user may allow keeps its card both during and
+/// after a mode grant for another request owned by the same session.
 #[test]
-fn an_ask_only_request_waiting_through_a_mode_grant_still_asks_after_it() {
+fn an_ask_only_request_waiting_through_a_mode_grant_still_asks_during_and_after_it() {
     use agent_screen_model::autonomy::Mode;
     autonomy::set_mode(Mode::Auto);
     autonomy::protect(&[2]);
     let mut input = InputQueue::default();
-    let protected = submit_plan(&mut input, drag_between(1, 2));
-    let plain = submit_as(&mut input, 2, drag_between(1, 3));
+    let shared = owner(1);
+    input.register(1, &shared);
+    input.register(2, &shared);
+    let on_1 = input.owner(1, 1).unwrap();
+    let on_2 = input.owner(2, 1).unwrap();
+    let protected = input
+        .submit(
+            on_1,
+            "prot".into(),
+            "Protected drag".into(),
+            Some(drag_between(1, 2)),
+        )
+        .unwrap();
+    let plain = input
+        .submit(
+            on_2,
+            "plain".into(),
+            "Plain drag".into(),
+            Some(drag_between(1, 3)),
+        )
+        .unwrap();
+    let both = displays(&[1, 2]);
     assert!(input.queue.request(protected).unwrap().ask_only);
+    assert!(input.queue.request(protected).unwrap().each);
     assert!(!input.queue.request(plain).unwrap().ask_only);
     assert!(input.open_by_mode(Mode::Auto));
     assert!(
         !input.approved.contains(&protected),
         "a mode grant never approves it"
     );
+    // Even while the mode grant is open for the same session's unprotected
+    // display, the protected request stays asking and claims the card.
+    assert!(input.asks(protected), "the card asks during the mode grant");
+    assert!(!input.asks(plain));
+    assert_eq!(input.approval_count(), 1);
+    assert_eq!(input.card_display(&both), Some(1));
     let (loan, _) = input.start_loan().expect("the plain drag runs");
     assert_eq!(loan, plain);
     input.finish_loan(plain, None, true);
@@ -1308,10 +1335,76 @@ fn an_ask_only_request_waiting_through_a_mode_grant_still_asks_after_it() {
         input.queue.request(protected).unwrap().status,
         agent_screen_model::input_queue::Status::Queued
     );
-    assert!(input.asks(protected), "the user is still asked");
-    assert!(input.approval_count() > 0);
-    let displays = displays(&[1]);
-    assert_eq!(input.card_display(&displays), Some(1));
+    assert!(input.asks(protected), "the user is still asked after it");
+    assert_eq!(input.approval_count(), 1);
+    assert_eq!(input.card_display(&both), Some(1));
     autonomy::set_mode(Mode::Ask);
+    autonomy::protect(&[]);
+}
+
+#[test]
+fn retrying_a_planless_request_with_a_protected_plan_asks_and_blocks_mode_grants() {
+    use agent_screen_model::autonomy::Mode;
+    autonomy::set_mode(Mode::Auto);
+    autonomy::protect(&[2]);
+    let mut input = InputQueue::default();
+    input.register(1, &owner(1));
+    let a = input.owner(1, 1).unwrap();
+    let id = input
+        .submit(a.clone(), "shared-op".into(), "Need mouse".into(), None)
+        .unwrap();
+    assert!(!input.queue.request(id).unwrap().ask_only);
+    // Suppose the planless request was approved and lapsed before a protected
+    // plan attaches under the same operation key.
+    assert!(input.approve(input.queue.approval()));
+    expire(&mut input);
+    assert!(input.approved.contains(&id));
+
+    let retry = input
+        .submit(
+            a,
+            "shared-op".into(),
+            "Drag into protected app".into(),
+            Some(drag_between(1, 2)),
+        )
+        .unwrap();
+    assert_eq!(retry, id);
+    let r = input.queue.request(id).unwrap();
+    assert!(r.ask_only);
+    assert!(r.each);
+    assert!(!r.approved);
+    assert!(!input.approved.contains(&id));
+    assert!(input.asks(id));
+    assert!(!input.open_by_mode(Mode::Auto));
+    assert!(input.start_loan().is_none());
+    autonomy::set_mode(Mode::Ask);
+    autonomy::protect(&[]);
+}
+
+#[test]
+fn a_protected_request_does_not_piggyback_on_an_open_user_grant() {
+    use agent_screen_model::autonomy::Mode;
+    autonomy::set_mode(Mode::Ask);
+    autonomy::protect(&[2]);
+    let mut input = InputQueue::default();
+    let plain = submit_as(&mut input, 1, drag_between(1, 3));
+    assert!(input.approve(input.queue.approval()));
+    let (loan, _) = input.start_loan().unwrap();
+    assert_eq!(loan, plain);
+    input.finish_loan(plain, None, true);
+
+    // While the user's grant is open, a protected request on another display
+    // must not run without its own Allow.
+    let protected = submit_as(&mut input, 2, drag_between(1, 2));
+    assert!(input.queue.request(protected).unwrap().each);
+    assert!(!input.queue.request(protected).unwrap().approved);
+    assert!(!input.approved.contains(&protected));
+    assert!(input.start_loan().is_none());
+
+    // After the user grant ends, the card asks for the protected request.
+    expire(&mut input);
+    assert!(input.asks(protected));
+    assert!(input.approve(input.queue.approval()));
+    assert_eq!(input.start_loan().map(|(id, _)| id), Some(protected));
     autonomy::protect(&[]);
 }
