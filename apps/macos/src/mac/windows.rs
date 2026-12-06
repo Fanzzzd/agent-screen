@@ -1195,8 +1195,18 @@ pub fn kept_on(displays: &[DisplayId]) -> std::collections::HashSet<u32> {
 /// move for a window it hasn't registered yet, then lay the window out in
 /// the user's workspace once it does: the window must sit in the workspace
 /// AeroSpace shows on the display, not just inside the display's bounds.
+/// Whether a window placed on a display physically stays there. Checks actual
+/// CG window geometry (never trusting pre-installed logical owner records in
+/// `RECORDED_OWNERS`) and, when AeroSpace manages the display, verifies the
+/// window sits in the visible workspace shown on that display.
 pub fn held(target: WindowTarget, display: DisplayId, screen_name: Option<&str>) -> bool {
-    if !on_display(display).iter().any(|w| w.target == target) {
+    let windows = all();
+    let online = online_display_areas();
+    let physical_only = HashMap::new();
+    if !filter_on_display(display, &windows, &online, &physical_only)
+        .iter()
+        .any(|w| w.target == target)
+    {
         return false;
     }
     if super::aerospace::ignores_now() {
@@ -1527,16 +1537,31 @@ pub fn write_frame_unless_returned<T>(
 /// `Raise`: never for a window off the display, one whose app is the
 /// user's front app or a front app that can't be read. The step it ended
 /// at: `Front` once it is in front of its app's windows there. Blocking.
-pub fn raise_on_display(target: WindowTarget, display: DisplayId, seen: u64) -> RaiseStep {
+pub fn raise_on_display_if(
+    target: WindowTarget,
+    display: DisplayId,
+    seen: u64,
+    still_valid: impl Fn() -> bool,
+) -> RaiseStep {
     LANES
         .unless_returned_since(target.window_id, seen, false, || {
-            Ok(raise_in_lane(target, display))
+            if !still_valid() {
+                return Ok(RaiseStep::Returned);
+            }
+            Ok(raise_in_lane_if(target, display, &still_valid))
         })
         .unwrap_or(RaiseStep::Returned)
 }
 
-fn raise_in_lane(target: WindowTarget, display: DisplayId) -> RaiseStep {
+fn raise_in_lane_if(
+    target: WindowTarget,
+    display: DisplayId,
+    still_valid: &dyn Fn() -> bool,
+) -> RaiseStep {
     let step = || {
+        if !still_valid() {
+            return RaiseStep::Returned;
+        }
         if cg::window_display_role(display) != crate::model::DisplayRole::Agent {
             return RaiseStep::NotOnDisplay;
         }
@@ -1567,7 +1592,9 @@ fn raise_in_lane(target: WindowTarget, display: DisplayId) -> RaiseStep {
         if now != RaiseStep::Raise {
             return now;
         }
-        ax::perform(&element, "AXRaise");
+        if ax::perform_if(&element, "AXRaise", still_valid).is_none() && !still_valid() {
+            return RaiseStep::Returned;
+        }
         for _ in 0..5 {
             std::thread::sleep(std::time::Duration::from_millis(20));
             now = step();
@@ -1613,13 +1640,13 @@ pub fn place_if(
         if !still_valid() {
             return Err("the display ended".into());
         }
-        return ax::move_into(target, cg::display_bounds(display))
+        return ax::move_into_if(target, cg::display_bounds(display), &still_valid)
             .map_err(|e| format!("AeroSpace refused ({refused}) and Accessibility refused ({e})"));
     }
     if !still_valid() {
         return Err("the display ended".into());
     }
-    ax::move_into(target, cg::display_bounds(display))
+    ax::move_into_if(target, cg::display_bounds(display), &still_valid)
         .map_err(|e| format!("Accessibility refused: {e}"))
 }
 

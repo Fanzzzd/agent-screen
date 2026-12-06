@@ -463,6 +463,51 @@ impl PhoneStreams {
         serde_json::Value::Object(map)
     }
 
+    /// Store an already-decoded pixel buffer into the live UI frame cache
+    /// synchronously on the main thread, so callers that already verified the
+    /// phone's `attachment_id` cannot race an async PNG decode against a
+    /// detach and reattach.
+    pub fn push_pixel_buffer(
+        &mut self,
+        id: PhoneId,
+        pb: objc2_core_video::CFRetained<objc2_core_video::CVPixelBuffer>,
+        cx: &mut Context<Self>,
+    ) {
+        let tx = self.ensure_wake_pump(cx);
+        let latest = self
+            .entries
+            .entry(id.clone())
+            .or_insert_with(|| PhoneEntry {
+                info: PhoneInfo {
+                    id: id.clone(),
+                    platform: PhonePlatform::Android,
+                    name: id.clone(),
+                    serial: String::new(),
+                    os_version: None,
+                    screen_size: (390, 844),
+                    available: true,
+                    status_note: None,
+                    is_physical: true,
+                },
+                wants: HashMap::new(),
+                latest: Arc::new(LatestPhoneFrame::new()),
+                transport: None,
+                running: false,
+                generation: 0,
+                refits: Arc::default(),
+            })
+            .latest
+            .clone();
+        latest.store(pb);
+        if latest
+            .wake_pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            let _ = tx.unbounded_send(id);
+        }
+    }
+
     /// Push a freshly captured PNG (e.g. from an agent tool call) into the
     /// live UI frame cache immediately, off the main thread.
     pub fn push_png(&mut self, id: PhoneId, png: Vec<u8>, cx: &mut Context<Self>) {

@@ -4020,28 +4020,20 @@ fn display_binding(core: &Entity<Core>, id: DisplayId, cx: &AsyncApp) -> Display
     })
 }
 
-fn live_user_display_guard(
-    core: &Entity<Core>,
-    binding: &DisplayBinding,
-    cx: &AsyncApp,
-) -> Result<(), ControlError> {
-    let still_live = core.read_with(cx, |c, _| {
-        c.displays.get(binding.id).is_some_and(|d| {
-            d.is_user_display()
-                && d.is_live()
-                && d.lifetime == binding.lifetime
-                && binding
-                    .session
-                    .as_deref()
-                    .is_none_or(|s| d.session() == Some(s))
-        })
+fn live_user_display_guard_in(c: &Core, binding: &DisplayBinding) -> Result<(), ControlError> {
+    let still_live = c.displays.get(binding.id).is_some_and(|d| {
+        d.is_user_display()
+            && d.is_live()
+            && d.lifetime == binding.lifetime
+            && binding
+                .session
+                .as_deref()
+                .is_none_or(|s| d.session() == Some(s))
     });
     if !still_live {
-        let reason = core
-            .read_with(cx, |c, _| {
-                c.displays
-                    .ended_reason_for_lifetime(binding.id, binding.lifetime)
-            })
+        let reason = c
+            .displays
+            .ended_reason_for_lifetime(binding.id, binding.lifetime)
             .unwrap_or(EndReason::Finished);
         return Err(ended_error(
             binding.id,
@@ -4058,6 +4050,14 @@ fn live_user_display_guard(
         });
     }
     Ok(())
+}
+
+fn live_user_display_guard(
+    core: &Entity<Core>,
+    binding: &DisplayBinding,
+    cx: &AsyncApp,
+) -> Result<(), ControlError> {
+    core.read_with(cx, |c, _| live_user_display_guard_in(c, binding))
 }
 
 /// Re-verify that a physical User Display attachment is still live and that
@@ -4369,13 +4369,6 @@ async fn queued_direct_input(
         )
     })
     .await;
-    let owner = match core.read_with(cx, |c, _| c.input_queue.owner(id, connection)) {
-        Ok(owner) => owner,
-        Err(err) => {
-            release_on_err(element_token);
-            return Err(ControlError::invalid(err));
-        }
-    };
     let plan = crate::input_queue::Plan::Direct(crate::input_queue::Direct {
         area,
         display_name,
@@ -4383,20 +4376,26 @@ async fn queued_direct_input(
         action,
         needs_allow,
     });
-    let request = match core.update(cx, |c, cx| {
-        let result = c
+    let (owner, request) = match core.update(cx, |c, cx| {
+        live_user_display_guard_in(c, binding)?;
+        let owner = c
             .input_queue
-            .submit(owner.clone(), operation, reason, Some(plan));
+            .owner(id, connection)
+            .map_err(ControlError::invalid)?;
+        let req = c
+            .input_queue
+            .submit(owner.clone(), operation, reason, Some(plan))
+            .map_err(ControlError::invalid)?;
         for tok in c.input_queue.drain_retired_element_tokens() {
             crate::loan::release_direct_element(tok);
         }
         cx.notify();
-        result
+        Ok((owner, req))
     }) {
-        Ok(req) => req,
+        Ok(pair) => pair,
         Err(err) => {
             release_on_err(element_token);
-            return Err(ControlError::invalid(err));
+            return Err(err);
         }
     };
     let params = json!({ "displayId": id, "action": "wait", "requestId": request, "timeout": 60 });
@@ -6270,17 +6269,20 @@ pub(super) async fn transfer_window(
             let same_lt = same_lifetime_in(c, to, to_initial);
             let same_live =
                 to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt));
+            let same_move = move_token.is_none_or(|tok| c.displays.turns.is_moving_token(w, tok));
             if landed_on_review {
                 // Window physically landed on `to` before `to` entered Review:
                 // keep Review Display ownership and only clear `handing_over`.
                 c.displays.finish_transfer(&moved);
-            } else if same_lt || still_on_from {
+            } else if same_move && (same_lt || still_on_from) {
                 c.displays.undo_transfer(moved);
+            } else if same_lt {
+                c.displays.finish_transfer(&moved);
             }
             if let Some(tok) = move_token {
                 c.displays.turns.stop_moving(w, tok);
             }
-            if same_lt {
+            if same_move && same_lt {
                 let now = c.elapsed_ms();
                 c.displays.turns.leave_call(w, to, now);
             }
@@ -6297,6 +6299,7 @@ pub(super) async fn transfer_window(
     let ended_err = core.update(cx, |c, cx| {
         let same_lt = same_lifetime_in(c, to, to_initial);
         let same_live = to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt));
+        let same_move = move_token.is_none_or(|tok| c.displays.turns.is_moving_token(w, tok));
         if same_lt {
             // Always clear the pending transfer marker on the same display
             // lifetime (even if it entered Review Display) so later transfers
@@ -6310,13 +6313,21 @@ pub(super) async fn transfer_window(
             cx.notify();
             return Some(ended_during_lifetime_in(c, to, to_initial));
         }
+        if !same_move {
+            cx.notify();
+            return Some(ControlError::failed(format!(
+                "the {app} window was taken back or moved by a newer turn before the transfer completed"
+            )));
+        }
         if let Some(record) = back
             && let Some(d) = c.displays.get_mut(to)
         {
             d.records.insert(w, record);
         }
         let now = c.elapsed_ms();
-        c.displays.turn_moved(w, to, why, record, now);
+        let _ = c
+            .displays
+            .turn_moved_if(w, to, why, record, now, move_token);
         cx.notify();
         None
     });
@@ -6955,6 +6966,8 @@ async fn frame_window(
     // Use the same main-thread policy as outside_menu_bar, not a second
     // hard-coded strip height. Empty frame requests still leave it unchanged.
     let reserved_top = crate::mac::menubar_height(id);
+    let frame_live = live_flag.clone();
+    let frame_forwarder = forwarder.clone();
     let frame = off(cx, move || {
         let area = cg::display_bounds(id);
         let now = || windows::find(target.window_id).map(|w| w.bounds);
@@ -6965,13 +6978,16 @@ async fn frame_window(
         let mut refused = None;
         let constrained = apply_frame_request(asked, bounds, area, scale, reserved_top, |frame| {
             windows::write_frame_unless_returned(target.window_id, seen, || {
-                if !live_flag.load(std::sync::atomic::Ordering::Acquire)
-                    || forwarder.agent_stopped()
-                {
+                let still_valid = || {
+                    frame_live.load(std::sync::atomic::Ordering::Acquire)
+                        && !frame_forwarder.agent_stopped()
+                };
+                if !still_valid() {
                     return Err("the display ended".to_string());
                 }
-                match ax::set_frame_asked(target, frame) {
+                match ax::set_frame_asked_if(target, frame, still_valid) {
                     Err(ax::MoveError::Rejected) => refused = Some(frame),
+                    Err(ax::MoveError::Cancelled) => return Err("the display ended".to_string()),
                     Err(e) => return Err(format!("could not set the window's frame: {e}")),
                     Ok(()) => {}
                 }
@@ -7030,12 +7046,31 @@ async fn frame_window(
     })
     .await;
     let (frame, constrained) = frame.map_err(ControlError::failed)?;
+    core.read_with(cx, |c, _| {
+        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
+            return Err(ended_during_lifetime_in(c, id, initial));
+        }
+        Ok(())
+    })?;
+    if forwarder.agent_stopped() {
+        return Err(ControlError::takeover(format!(
+            "the user took over display {id}; the window was not raised. Call wait_for_control to wait until they hand it back."
+        )));
+    }
     // A window the agent placed goes above its app's other windows on the
     // display, as a click on it would put it (#342): a child window an app
     // opened behind its main window, or one moved here from the user's
     // screen, is otherwise only in get_window_state, not in a screenshot.
     if !taken_back {
-        let raised = off(cx, move || windows::raise_on_display(target, id, seen)).await;
+        let raise_live = live_flag.clone();
+        let raise_forwarder = forwarder.clone();
+        let raised = off(cx, move || {
+            windows::raise_on_display_if(target, id, seen, || {
+                raise_live.load(std::sync::atomic::Ordering::Acquire)
+                    && !raise_forwarder.agent_stopped()
+            })
+        })
+        .await;
         if raised != agent_screen_model::placement::RaiseStep::Front {
             log::info!(
                 "window {}: placed on display {id}, not raised: {raised:?}",

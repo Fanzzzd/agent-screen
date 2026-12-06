@@ -29,10 +29,14 @@ use std::time::Duration;
 /// id, and `windowState` and `elementAction` take it.
 const SCREEN_WINDOW: i64 = 1;
 
-fn push_frame_to_ui(phone_id: String, png: Vec<u8>, cx: &mut AsyncApp) {
+fn push_decoded_frame_to_ui(
+    phone_id: String,
+    pb: objc2_core_video::CFRetained<objc2_core_video::CVPixelBuffer>,
+    cx: &mut AsyncApp,
+) {
     cx.update(|cx| {
         if let Some(streams) = phone::stream::global() {
-            streams.update(cx, |s, cx| s.push_png(phone_id, png, cx));
+            streams.update(cx, |s, cx| s.push_pixel_buffer(phone_id, pb, cx));
         }
     });
 }
@@ -392,7 +396,14 @@ pub(super) async fn use_phone(
     // A first screenshot, so the agent sees the screen and Peek and the
     // Viewer have a frame.
     let target_clone = target.clone();
-    let shot = off(cx, move || phone::capture(&target_clone)).await;
+    let shot = off(cx, move || {
+        let shot = phone::capture(&target_clone)?;
+        let decoded = phone::frame::decode_to_pixel_buffer(&shot.png, Some(1080))
+            .ok()
+            .map(|(pb, _, _)| pb);
+        Ok::<_, String>((shot, decoded))
+    })
+    .await;
     // Re-verify the phone is still on the exact same attachment generation
     // after the async capture; a detach (even followed by a same-session
     // reattach) or ownership change mid-capture must not return a stale
@@ -427,7 +438,7 @@ pub(super) async fn use_phone(
         Ok(())
     })?;
     let (width, height) = match &shot {
-        Ok(shot) => (shot.width, shot.height),
+        Ok((shot, _)) => (shot.width, shot.height),
         Err(_) => target.screen_size,
     };
     let mut out = json!({
@@ -446,7 +457,7 @@ pub(super) async fn use_phone(
         "note": "Attached to a connected phone. Coordinates are screenshot pixels. computer's left_click taps, double_click double-taps, right_click long-presses, left_click_drag swipes, scroll swipes the content, type enters text, and key presses phone keys (home, back, recents, power, lock, volume_up, volume_down, mute, enter, backspace). get_window_state with window_id 1 reads the screen's numbered element tree; act_on_element presses, long-presses (show_menu), sets text or reads an element. launch_app opens an app by package or bundle id, or a URL with open. list_windows lists the phone's apps. Input goes straight to the phone and never touches the Mac's pointer or keyboard. If the user takes the phone over in the Viewer, input fails with a takeover error: call wait_for_control. Call end_display to detach.",
     });
     match shot {
-        Ok(shot) => {
+        Ok((shot, decoded)) => {
             core.update(cx, |c, cx| {
                 c.phones
                     .update_screen_size(&target.id, (shot.width, shot.height));
@@ -454,7 +465,9 @@ pub(super) async fn use_phone(
             });
             out["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&shot.png));
             out["mimeType"] = json!("image/png");
-            push_frame_to_ui(target.id.clone(), shot.png, cx);
+            if let Some(pb) = decoded {
+                push_decoded_frame_to_ui(target.id.clone(), pb, cx);
+            }
         }
         Err(err) => out["screenshotError"] = json!(err),
     }
@@ -524,9 +537,15 @@ async fn screenshot(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let target = info.clone();
-    let shot = off(cx, move || phone::capture(&target))
-        .await
-        .map_err(ControlError::failed)?;
+    let (shot, decoded) = off(cx, move || {
+        let shot = phone::capture(&target)?;
+        let decoded = phone::frame::decode_to_pixel_buffer(&shot.png, Some(1080))
+            .ok()
+            .map(|(pb, _, _)| pb);
+        Ok::<_, String>((shot, decoded))
+    })
+    .await
+    .map_err(ControlError::failed)?;
     let (_, now_att) = owned_phone(core, connection, p, handle, &info.id, false, cx)?;
     if now_att != attachment_id {
         return Err(ended(handle, EndReason::Finished, true));
@@ -538,7 +557,9 @@ async fn screenshot(
     });
     let data = base64::engine::general_purpose::STANDARD.encode(&shot.png);
     let (width, height) = (shot.width, shot.height);
-    push_frame_to_ui(info.id.clone(), shot.png, cx);
+    if let Some(pb) = decoded {
+        push_decoded_frame_to_ui(info.id.clone(), pb, cx);
+    }
     Ok(json!({
         "data": data,
         "mimeType": "image/png",

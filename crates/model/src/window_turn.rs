@@ -584,6 +584,14 @@ impl Turns {
         Some(token)
     }
 
+    /// Whether `window`'s current turn slot is still the exact in-flight move
+    /// identified by `token`.
+    pub fn is_moving_token(&self, window: WindowId, token: u64) -> bool {
+        self.slots
+            .get(&window)
+            .is_some_and(|slot| slot.moving && slot.move_token == Some(token))
+    }
+
     /// Clear `moving` on `window` ONLY if its slot still holds `token` (never
     /// clearing a newer turn created after Take Back).
     pub fn stop_moving(&mut self, window: WindowId, token: u64) {
@@ -1132,6 +1140,27 @@ impl<H> Displays<H> {
             .map(|(&w, s)| (w, s.holder, self.turn_next(w, now_ms)))
             .filter(|(_, _, next)| *next != Next::Stay)
             .collect()
+    }
+
+    /// Complete a turn move ONLY if `expected_token` (when provided) still
+    /// matches the slot's in-flight `move_token`, so an older transfer
+    /// continuation can never overwrite a newer turn created after Take Back.
+    pub fn turn_moved_if(
+        &mut self,
+        window: WindowId,
+        to: DisplayId,
+        why: Why,
+        record: Option<Record>,
+        now_ms: u64,
+        expected_token: Option<u64>,
+    ) -> bool {
+        if let Some(tok) = expected_token
+            && !self.turns.is_moving_token(window, tok)
+        {
+            return false;
+        }
+        self.turn_moved(window, to, why, record, now_ms);
+        true
     }
 
     /// The window moved to `to` (rules 1, 9, 10, 11, 17): `to` has it at
@@ -2304,8 +2333,15 @@ mod tests {
         assert_ne!(old_tok, new_tok);
         assert!(d.turns.slot(123).unwrap().moving);
 
-        // Stale rollback + stale stop_moving must NOT restore `wecom` onto replaced display 7
-        // and must NOT clear the new turn's `moving` flag.
+        // Stale rollback + stale stop_moving + stale turn_moved_if must NOT
+        // restore `wecom` onto replaced display 7, must NOT clear the new
+        // turn's `moving` flag, and must NOT overwrite the newer turn's holder.
+        assert!(!d.turns.is_moving_token(123, old_tok));
+        assert!(d.turns.is_moving_token(123, new_tok));
+        assert!(
+            !d.turn_moved_if(123, 8, Why::Ask, None, 250, Some(old_tok)),
+            "stale move token must not complete a newer turn"
+        );
         d.undo_transfer(moved);
         d.turns.stop_moving(123, old_tok);
         assert!(
@@ -2316,7 +2352,7 @@ mod tests {
             d.turns.slot(123).unwrap().moving,
             "stale move token must not clear newer turn's moving flag"
         );
-        d.turns.stop_moving(123, new_tok);
+        assert!(d.turn_moved_if(123, 8, Why::Ask, None, 300, Some(new_tok)));
         assert!(!d.turns.slot(123).unwrap().moving);
     }
 }
