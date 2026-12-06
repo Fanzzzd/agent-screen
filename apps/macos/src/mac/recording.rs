@@ -425,6 +425,23 @@ fn sound_filter(
         .map_err(|e| e.to_string())
 }
 
+/// Stop a recording stream, detach its recording output (retrying detachment
+/// after a second stop if the first removal errored), and drain any delegate
+/// completion callback before unlinking partial files.
+fn stop_and_detach(
+    stream: &SCStream,
+    output: &SCRecordingOutput,
+    finished: &mpsc::Receiver<Result<(), String>>,
+    drain: Duration,
+) {
+    let _ = stream.stop_capture();
+    if stream.remove_recording_output(output).is_err() {
+        let _ = stream.stop_capture();
+        let _ = stream.remove_recording_output(output);
+    }
+    let _ = finished.recv_timeout(drain);
+}
+
 /// Start the sound stream for display `id`, writing to `file`.
 fn start_sound(id: DisplayId, file: &Path) -> Result<Sound, String> {
     let content = SCShareableContent::get().map_err(|e| e.to_string())?;
@@ -473,15 +490,7 @@ fn start_sound(id: DisplayId, file: &Path) -> Result<Sound, String> {
         .add_recording_output(&output)
         .map_err(|e| e.to_string())?;
     if let Err(error) = stream.start_capture() {
-        // Stop first so any late async start cancels before detaching the
-        // output, retry detachment on error, drain any delegate callback,
-        // and unlink any partial `.sound.mov`.
-        let _ = stream.stop_capture();
-        if stream.remove_recording_output(&output).is_err() {
-            let _ = stream.stop_capture();
-            let _ = stream.remove_recording_output(&output);
-        }
-        let _ = finished.recv_timeout(Duration::from_secs(2));
+        stop_and_detach(&stream, &output, &finished, Duration::from_secs(2));
         let _ = std::fs::remove_file(file);
         return Err(error.to_string());
     }
@@ -708,16 +717,13 @@ pub fn start_reserved(
     .map_err(|e| e.to_string())?;
     writer.flush().map_err(|e| e.to_string())?;
     if let Err(error) = stream.start_capture() {
-        let _ = stream.remove_recording_output(&output);
-        let _ = stream.stop_capture();
+        stop_and_detach(&stream, &output, &finished, Duration::from_secs(5));
         drop(writer);
         return Err(error.to_string());
     }
     if ticket.0.is_cancelled() {
         // Stop video immediately without starting the blocking sound stream.
-        let _ = stream.remove_recording_output(&output);
-        let _ = stream.stop_capture();
-        let _ = finished.recv_timeout(Duration::from_secs(5));
+        stop_and_detach(&stream, &output, &finished, Duration::from_secs(5));
         drop(writer);
         return Err(CANCELLED.into());
     }
@@ -792,15 +798,16 @@ fn discard(recording: Recording) {
                 sound
                     .running
                     .store(false, std::sync::atomic::Ordering::Relaxed);
-                let _ = sound.stream.remove_recording_output(&sound.output);
-                let _ = sound.stream.stop_capture();
-                let _ = sound.finished.recv_timeout(Duration::from_secs(5));
+                stop_and_detach(
+                    &sound.stream,
+                    &sound.output,
+                    &sound.finished,
+                    Duration::from_secs(5),
+                );
                 let _ = std::fs::remove_file(&sound.file);
             })
         });
-        let _ = stream.remove_recording_output(&output);
-        let _ = stream.stop_capture();
-        let _ = finished.recv_timeout(Duration::from_secs(5));
+        stop_and_detach(&stream, &output, &finished, Duration::from_secs(5));
         if let Some(handle) = sound_handle {
             let _ = handle.join();
         }
