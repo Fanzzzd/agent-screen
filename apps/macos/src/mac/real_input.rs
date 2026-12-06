@@ -91,6 +91,10 @@ struct ObserverState {
     state: AtomicU64,
     debug: AtomicU64,
     last_us: AtomicU64,
+    /// When the current continuous-watching span became active (recorded AFTER
+    /// `tap_enable` succeeds and BEFORE `publish_enabled`), so `tapped_idle`
+    /// has a guaranteed lower bound even before the first user event arrives.
+    watching_since_us: AtomicU64,
 }
 
 impl ObserverState {
@@ -99,6 +103,7 @@ impl ObserverState {
             state: AtomicU64::new(0),
             debug: AtomicU64::new(0),
             last_us: AtomicU64::new(0),
+            watching_since_us: AtomicU64::new(0),
         }
     }
 
@@ -149,12 +154,17 @@ impl ObserverState {
 
     /// Publish watching after `CGEvent::tap_enable` + `tap_is_enabled`. Uses
     /// CAS from `preparing` so a concurrent `disable()` is never clobbered.
-    fn publish_enabled(&self, preparing: u64, enabled: bool) -> bool {
-        enabled
-            && self
-                .state
-                .compare_exchange(preparing, preparing | 1, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
+    /// `enabled_at_us` is captured AFTER `tap_enable` returns so any event
+    /// before enabling predates `watching_since_us` and can never inflate idle.
+    fn publish_enabled(&self, preparing: u64, enabled: bool, enabled_at_us: u64) -> bool {
+        if !enabled {
+            return false;
+        }
+        self.watching_since_us
+            .store(enabled_at_us, Ordering::SeqCst);
+        self.state
+            .compare_exchange(preparing, preparing | 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
     }
 
     /// Mark the observer disabled and advance its epoch.
@@ -168,7 +178,7 @@ impl ObserverState {
 
     /// Toggle `debugAutonomy observerDown`, advancing `debug`'s epoch on
     /// every real transition and clearing `last_us` before re-enabling.
-    fn set_debug_down(&self, on: bool) {
+    fn set_debug_down(&self, on: bool, at_us: u64) {
         if on {
             let _ = self
                 .debug
@@ -177,6 +187,7 @@ impl ObserverState {
                 });
         } else if self.debug_is_down() {
             self.last_us.store(0, Ordering::SeqCst);
+            self.watching_since_us.store(at_us, Ordering::SeqCst);
             let _ = self
                 .debug
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
@@ -185,8 +196,35 @@ impl ObserverState {
         }
     }
 
+    #[cfg(test)]
     fn idle_at(&self, now_us: u64) -> Option<f64> {
         observed_idle(self.watching(), self.last_us.load(Ordering::SeqCst), now_us)
+    }
+
+    /// Exact idle seconds for all tapped input types while the observer is
+    /// watching, unaffected by Agent Screen posts.
+    ///
+    /// When an event has been observed (`last_us > 0`), returns the exact time
+    /// since it arrived. When no event has been observed yet since the tap
+    /// turned on, no tapped user input occurred in `[watching_since_us, now_us]`,
+    /// so `raw_hid_secs.max(now - watching_since)` is a guaranteed safe lower
+    /// bound that neither loses idle time to Agent Screen posts nor
+    /// overestimates idle from before the observer started.
+    fn tapped_idle_at(&self, raw_hid_secs: f64, now_us: u64) -> Option<f64> {
+        if !self.watching() {
+            return None;
+        }
+        let last = self.last_us.load(Ordering::SeqCst);
+        if last > 0 {
+            return Some(now_us.saturating_sub(last) as f64 / 1e6);
+        }
+        let since = self.watching_since_us.load(Ordering::SeqCst);
+        let watched_secs = if since > 0 {
+            now_us.saturating_sub(since) as f64 / 1e6
+        } else {
+            0.0
+        };
+        Some(raw_hid_secs.max(watched_secs))
     }
 }
 
@@ -244,10 +282,18 @@ pub fn observer_token() -> Option<ObserverToken> {
 
 /// Seconds since the user's last noted event. None while the observer
 /// isn't watching, and until it has seen an event since it began.
+#[cfg(test)]
 pub fn observer_user_idle() -> Option<f64> {
     OBSERVER.idle_at(now_us())
 }
 
+/// Idle seconds for all tapped input types while the observer is watching,
+/// unaffected by Agent Screen posts; None when the observer is not watching.
+pub fn observer_tapped_idle(raw_hid_secs: f64) -> Option<f64> {
+    OBSERVER.tapped_idle_at(raw_hid_secs, now_us())
+}
+
+#[cfg(test)]
 fn observed_idle(watching: bool, last_us: u64, now_us: u64) -> Option<f64> {
     (watching && last_us > 0).then(|| now_us.saturating_sub(last_us) as f64 / 1e6)
 }
@@ -276,7 +322,7 @@ pub fn watching() -> bool {
 }
 
 pub fn debug_down(on: bool) {
-    OBSERVER.set_debug_down(on);
+    OBSERVER.set_debug_down(on, now_us());
 }
 
 pub fn debug_is_down() -> bool {
@@ -386,7 +432,7 @@ pub fn recover_observer() {
                         let preparing = OBSERVER.begin_enable();
                         CGEvent::tap_enable(&p.0, true);
                         let enabled = CGEvent::tap_is_enabled(&p.0);
-                        OBSERVER.publish_enabled(preparing, enabled)
+                        OBSERVER.publish_enabled(preparing, enabled, now_us())
                     }
                     None => false,
                 }
@@ -579,7 +625,7 @@ pub fn watch() {
             CGEvent::tap_enable(&tap, true);
             let enabled = CGEvent::tap_is_enabled(&tap);
             *TAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(SendablePort(tap));
-            OBSERVER.publish_enabled(preparing, enabled);
+            OBSERVER.publish_enabled(preparing, enabled, now_us());
             let _ = ready_tx.send(());
             CFRunLoop::run();
             drop(source);
@@ -2219,9 +2265,10 @@ mod tests {
         // `tap_enable`) and `publish_enabled` is NOT erased.
         let prep1 = obs.begin_enable();
         obs.record_input(1_000_000);
-        assert!(obs.publish_enabled(prep1, true));
+        assert!(obs.publish_enabled(prep1, true, 1_001_000));
         assert!(obs.watching());
         assert_eq!(obs.idle_at(1_005_000), Some(0.005));
+        assert_eq!(obs.tapped_idle_at(0.001, 1_005_000), Some(0.005));
         let tok1 = obs.token().expect("watching has token");
 
         // Disable then recover: token strictly changes, so a borrow spanning
@@ -2229,10 +2276,15 @@ mod tests {
         obs.disable();
         assert!(!obs.watching());
         assert_eq!(obs.token(), None);
+        assert_eq!(obs.tapped_idle_at(5.0, 2_000_000), None);
         let prep2 = obs.begin_enable();
-        // No event since recovery -> idle is None until a fresh event arrives.
-        assert!(obs.publish_enabled(prep2, true));
+        // No event since recovery -> `idle_at` is None, while `tapped_idle_at`
+        // bounds idle from below by time watched uninterrupted (safe even if
+        // Agent Screen posts reset raw HID to 0).
+        assert!(obs.publish_enabled(prep2, true, 2_000_000));
         assert_eq!(obs.idle_at(2_000_000), None);
+        assert_eq!(obs.tapped_idle_at(0.0, 5_000_000), Some(3.0));
+        assert_eq!(obs.tapped_idle_at(10.0, 5_000_000), Some(10.0));
         let tok2 = obs.token().expect("recovered has token");
         assert_ne!(tok1, tok2);
 
@@ -2240,21 +2292,22 @@ mod tests {
         // `publish_enabled` must fail and never clobber the disable.
         let prep3 = obs.begin_enable();
         obs.disable();
-        assert!(!obs.publish_enabled(prep3, true));
+        assert!(!obs.publish_enabled(prep3, true, 5_100_000));
         assert!(!obs.watching());
         assert_eq!(obs.token(), None);
 
         // `debug_down` cycle also invalidates the token and clears `last_us`.
         let prep4 = obs.begin_enable();
         obs.record_input(3_000_000);
-        assert!(obs.publish_enabled(prep4, true));
+        assert!(obs.publish_enabled(prep4, true, 3_001_000));
         let tok4 = obs.token().expect("live before debug_down");
-        obs.set_debug_down(true);
+        obs.set_debug_down(true, 3_050_000);
         assert!(!obs.watching());
         assert_eq!(obs.token(), None);
-        obs.set_debug_down(false);
+        obs.set_debug_down(false, 3_100_000);
         assert!(obs.watching());
         assert_eq!(obs.idle_at(3_100_000), None);
+        assert_eq!(obs.tapped_idle_at(0.0, 3_600_000), Some(0.5));
         let tok5 = obs.token().expect("live after debug_down clears");
         assert_ne!(tok4, tok5);
     }

@@ -15,7 +15,7 @@ use crate::keychord::KeyChord;
 use crate::model::WindowTarget;
 use agent_screen_model::ime::{
     BorrowCheck, BorrowStop, KEY_HELD, TouchSigns, fits_one_borrow, handback_confirmed,
-    key_up_wait, resolve_user_idle, user_touched,
+    key_up_wait, resolve_user_idle, target_focused, user_touched,
 };
 use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString};
 use objc2_core_graphics::{CGEvent, CGEventSource, CGEventSourceStateID, CGEventTapLocation};
@@ -28,15 +28,23 @@ pub const QUIET: Duration = Duration::from_secs(2);
 /// After the user's app comes back to the front, wait this long before
 /// replaying keys an armed hold kept, so the caret is back.
 const REPLAY_SETTLE: Duration = Duration::from_millis(200);
-/// Recent Agent Screen posts kept so a newly noted post that hasn't landed
-/// yet doesn't hide the previous post's reset of the HID idle timer.
-const RECENT_POSTS: usize = 8;
+/// Recent Agent Screen posts kept as fallback when the input observer isn't
+/// watching yet (e.g. before Accessibility is granted). Large enough that a
+/// burst of notes cannot evict an active HID reset.
+const RECENT_POSTS: usize = 64;
+/// Hardware HID gesture and tablet event types outside `real_input::watch`'s
+/// tap mask (Rotate=18, BeginGesture=19, EndGesture=20, TabletPoint=23,
+/// TabletProximity=24, Gesture=29, Magnify=30, Swipe=31). Agent Screen never
+/// posts any of these, so their CoreGraphics per-type counters and idle
+/// timers are completely immune to Agent Screen's own events.
+const UNTAPPED_HID_TYPES: [u32; 8] = [18, 19, 20, 23, 24, 29, 30, 31];
 const OBSERVER_UNAVAILABLE: &str = "the input observer isn't running, so Agent Screen can't tell when the user touches the keyboard or pointer; keys can't go through the input method now";
 const HOLD_UNAVAILABLE: &str = "the armed hold couldn't start, so Agent Screen can't protect the user's keys; keys can't go through the input method in this Autonomy Mode now";
 
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
     fn CGEventSourceSecondsSinceLastEventType(state: CGEventSourceStateID, kind: u32) -> f64;
+    fn CGEventSourceCounterForEventType(state: CGEventSourceStateID, kind: u32) -> u32;
     fn TISCopyCurrentKeyboardInputSource() -> *mut std::ffi::c_void;
     fn TISCreateInputSourceList(
         properties: *const std::ffi::c_void,
@@ -111,30 +119,62 @@ fn raw_hid_idle() -> f64 {
     unsafe { CGEventSourceSecondsSinceLastEventType(CGEventSourceStateID::HIDSystemState, !0) }
 }
 
+/// Wrapping sum of CoreGraphics hardware event counters for untapped gesture
+/// and tablet types. Agent Screen never posts these types, so any change is
+/// genuine user input even 1 ms after an Agent Screen post.
+fn untapped_hid_counter() -> u64 {
+    UNTAPPED_HID_TYPES.iter().fold(0u64, |acc, &kind| {
+        let count =
+            unsafe { CGEventSourceCounterForEventType(CGEventSourceStateID::HIDSystemState, kind) };
+        acc.wrapping_add(u64::from(count))
+    })
+}
+
+/// Exact seconds since the user's last untapped trackpad gesture or tablet
+/// event, completely unaffected by Agent Screen posts.
+fn untapped_hid_idle() -> f64 {
+    UNTAPPED_HID_TYPES
+        .iter()
+        .map(|&kind| unsafe {
+            CGEventSourceSecondsSinceLastEventType(CGEventSourceStateID::HIDSystemState, kind)
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
 /// Note an event Agent Screen is about to post. Posted events reset the HID
-/// idle timer as the user's do (ADR 0007), so `user_idle` tells them apart.
-/// Samples the HID timer and monotonic clock inside `POSTED`'s mutex so a
-/// user event arriving between sampling and storing can never make `raw >
-/// elapsed` carry stale idle time forward.
+/// idle timer as the user's do (ADR 0007), so `user_idle` tells them apart
+/// when the input observer isn't watching yet.
 pub fn note_posted() {
     let mut history = POSTED.lock().unwrap_or_else(|e| e.into_inner());
     let raw = raw_hid_idle();
     let now = Instant::now();
-    let (posts, n) = history.snapshot(now);
-    let idle = resolve_user_idle(raw, super::real_input::observer_user_idle(), &posts[..n]);
+    let untapped = untapped_hid_idle();
+    let idle = match super::real_input::observer_tapped_idle(raw) {
+        Some(tapped) => tapped.min(untapped),
+        None => {
+            let (posts, n) = history.snapshot(now);
+            resolve_user_idle(raw, None, &posts[..n]).min(untapped)
+        }
+    };
     history.push(now, idle);
 }
 
-/// Seconds since the user last touched the keyboard, pointer or trackpad.
-/// When the idle timer was last reset by an event Agent Screen posted, the
-/// user's idle time runs from before it; what the input observer saw of
-/// the user counts whatever Agent Screen posted (`resolve_user_idle`).
+/// Seconds since the user last touched the keyboard, pointer, trackpad or
+/// tablet. While the input observer watches, combines the observer's exact
+/// tapped-input idle with CoreGraphics's contamination-free untapped gesture
+/// and tablet idle, with zero post-dispatch heuristic. Only falls back to
+/// `POSTED` when the observer isn't watching yet.
 pub fn user_idle() -> f64 {
+    let raw = raw_hid_idle();
+    let untapped = untapped_hid_idle();
+    if let Some(tapped) = super::real_input::observer_tapped_idle(raw) {
+        return tapped.min(untapped);
+    }
     let history = POSTED.lock().unwrap_or_else(|e| e.into_inner());
     let raw = raw_hid_idle();
     let now = Instant::now();
     let (posts, n) = history.snapshot(now);
-    resolve_user_idle(raw, super::real_input::observer_user_idle(), &posts[..n])
+    resolve_user_idle(raw, None, &posts[..n]).min(untapped)
 }
 
 /// How a borrow ended.
@@ -145,13 +185,17 @@ pub enum Typed {
     Halted(usize),
     /// YOLO ended because the Mac locked, slept, or switched sessions.
     Revoked(usize),
-    /// The user touched the keyboard or pointer after this many keys.
+    /// The user changed the Autonomy Mode after this many keys.
+    ModeChanged(usize),
+    /// The user touched the keyboard, pointer, trackpad or tablet.
     Stopped(usize),
     /// The input observer stopped watching or restarted after this many keys.
     ObserverLost(usize),
+    /// The armed hold stopped protecting the user's input after this many keys.
+    HoldLost(usize),
     /// `BORROW_DEADLINE` passed after this many keys.
     TimeLimit(usize),
-    /// Another app took keyboard focus after this many keys.
+    /// Another app or window took keyboard focus after this many keys.
     FocusLost(usize),
     /// Secure input came on after this many keys.
     SecureInput(usize),
@@ -173,8 +217,10 @@ impl Typed {
             Self::All => total,
             Self::Halted(sent)
             | Self::Revoked(sent)
+            | Self::ModeChanged(sent)
             | Self::Stopped(sent)
             | Self::ObserverLost(sent)
+            | Self::HoldLost(sent)
             | Self::TimeLimit(sent)
             | Self::FocusLost(sent)
             | Self::SecureInput(sent) => sent,
@@ -185,8 +231,10 @@ impl Typed {
         match why {
             BorrowStop::Halted => Self::Halted(sent),
             BorrowStop::Revoked => Self::Revoked(sent),
+            BorrowStop::ModeChanged => Self::ModeChanged(sent),
             BorrowStop::UserTouched => Self::Stopped(sent),
             BorrowStop::ObserverLost => Self::ObserverLost(sent),
+            BorrowStop::HoldLost => Self::HoldLost(sent),
             BorrowStop::TimeLimit => Self::TimeLimit(sent),
             BorrowStop::FocusLost => Self::FocusLost(sent),
             BorrowStop::SecureInput => Self::SecureInput(sent),
@@ -416,18 +464,47 @@ fn may_borrow_with(
 
 /// Start the armed hold required by Auto and YOLO (ADR 0025). Refuses to
 /// proceed without a working hold when `mode.acts()`, so YOLO can never take
-/// focus without holding the user's keys.
+/// focus without holding the user's keys. Returns the active hold id.
 fn start_hold_for_borrow(
     mode: agent_screen_model::autonomy::Mode,
-    start_hold: impl FnOnce(agent_screen_model::autonomy::Mode) -> bool,
-) -> Result<bool, String> {
+    start_hold: impl FnOnce(agent_screen_model::autonomy::Mode) -> Option<u64>,
+) -> Result<Option<u64>, String> {
     if !mode.acts() {
-        return Ok(false);
+        return Ok(None);
     }
-    if !start_hold(mode) {
-        return Err(HOLD_UNAVAILABLE.into());
-    }
-    Ok(true)
+    start_hold(mode)
+        .map(Some)
+        .ok_or_else(|| HOLD_UNAVAILABLE.into())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BorrowBaseline {
+    seq: u64,
+    untapped: u64,
+    token: ObserverToken,
+}
+
+/// Capture the input baseline BEFORE calling the quiet/admission check so
+/// any touch or observer outage during or after the quiet check is caught
+/// against the pre-check baseline rather than absorbed into a newer one.
+fn capture_baseline_and_admit(
+    read_seq: impl FnOnce() -> u64,
+    read_untapped: impl FnOnce() -> u64,
+    read_token: impl FnOnce() -> Option<ObserverToken>,
+    admit: impl FnOnce() -> Result<(), String>,
+) -> Result<BorrowBaseline, String> {
+    let seq = read_seq();
+    let untapped = read_untapped();
+    let token = read_token();
+    admit()?;
+    let Some(token) = token else {
+        return Err(OBSERVER_UNAVAILABLE.into());
+    };
+    Ok(BorrowBaseline {
+        seq,
+        untapped,
+        token,
+    })
 }
 
 /// The user's front app and focused/main window saved before a borrow takes
@@ -479,7 +556,8 @@ fn restore_saved_windows(front: i32, saved: SavedFront, target: WindowTarget) {
 
 fn handback_confirmed_now(saved: SavedFront, target: WindowTarget) -> bool {
     let front_now = app::frontmost_pid();
-    let focused_now = saved
+    let focused_app_now = ax::focused_app_pid();
+    let focused_window_now = saved
         .pid
         .filter(|&p| p != std::process::id() as i32)
         .and_then(ax::focused_window_id);
@@ -489,19 +567,20 @@ fn handback_confirmed_now(saved: SavedFront, target: WindowTarget) -> bool {
         target.pid,
         target.window_id,
         front_now,
-        focused_now,
+        focused_app_now,
+        focused_window_now,
     );
     if !confirmed {
         log::warn!(
-            "ime: hand-back couldn't confirm saved front {saved:?} (front_now={front_now:?}, focused_now={focused_now:?}, target={target:?})"
+            "ime: hand-back couldn't confirm saved front {saved:?} (front_now={front_now:?}, focused_app_now={focused_app_now:?}, focused_window_now={focused_window_now:?}, target={target:?})"
         );
     }
     confirmed
 }
 
 /// Core hand-back and armed-hold release choreography, separated from OS
-/// calls so same-PID window restoration and failed-confirmation key dropping
-/// are unit-tested directly.
+/// calls so same-PID window restoration, global focus-owner verification,
+/// and failed-confirmation key dropping are unit-tested directly.
 #[allow(clippy::too_many_arguments)]
 fn complete_handback_with(
     saved: SavedFront,
@@ -509,32 +588,31 @@ fn complete_handback_with(
     held: bool,
     mut restore_windows: impl FnMut(i32, SavedFront, WindowTarget),
     mut bring_front: impl FnMut(i32),
-    mut wait_for_window: impl FnMut(i32, u32),
+    mut wait_for_focus_back: impl FnMut(i32, Option<u32>),
     mut clear_holding: impl FnMut(),
     mut restore_source: impl FnMut(),
-    mut read_front_and_focused: impl FnMut(Option<i32>) -> (Option<i32>, Option<u32>),
+    mut read_front_and_focused: impl FnMut(Option<i32>) -> (Option<i32>, Option<i32>, Option<u32>),
     mut finish_hold: impl FnMut(bool),
 ) -> bool {
     if let Some(front) = saved.pid {
         restore_windows(front, saved, target);
         bring_front(front);
-        if let Some(want) = saved
+        let want_window = saved
             .window
-            .filter(|&w| front != target.pid || w != target.window_id)
-        {
-            wait_for_window(front, want);
-        }
+            .filter(|&w| front != target.pid || w != target.window_id);
+        wait_for_focus_back(front, want_window);
     }
     clear_holding();
     restore_source();
-    let (front_now, focused_now) = read_front_and_focused(saved.pid);
+    let (front_now, focused_app_now, focused_window_now) = read_front_and_focused(saved.pid);
     let confirmed = handback_confirmed(
         saved.pid,
         saved.window,
         target.pid,
         target.window_id,
         front_now,
-        focused_now,
+        focused_app_now,
+        focused_window_now,
     );
     if held {
         finish_hold(confirmed);
@@ -551,6 +629,7 @@ enum FocusWait {
 
 fn wait_for_focus_with(
     mut focused: impl FnMut() -> bool,
+    mut retry_window: impl FnMut(),
     mut stop_check: impl FnMut() -> Option<BorrowStop>,
     mut sleep: impl FnMut(Duration),
     mut elapsed: impl FnMut() -> Duration,
@@ -562,12 +641,49 @@ fn wait_for_focus_with(
         if elapsed() > Duration::from_secs(1) {
             return FocusWait::TimedOut;
         }
+        retry_window();
         sleep(Duration::from_millis(20));
     }
     if let Some(why) = stop_check() {
         return FocusWait::Stopped(why);
     }
     FocusWait::Focused
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceWait {
+    Ready,
+    Stopped(BorrowStop),
+    TimedOut,
+}
+
+fn wait_for_source_with(
+    mut ready: impl FnMut() -> bool,
+    mut stop_check: impl FnMut() -> Option<BorrowStop>,
+    mut sleep: impl FnMut(Duration),
+    mut elapsed: impl FnMut() -> Duration,
+) -> SourceWait {
+    while !ready() {
+        if let Some(why) = stop_check() {
+            return SourceWait::Stopped(why);
+        }
+        if elapsed() >= Duration::from_secs(1) {
+            return SourceWait::TimedOut;
+        }
+        sleep(Duration::from_millis(20));
+    }
+    if let Some(why) = stop_check() {
+        return SourceWait::Stopped(why);
+    }
+    SourceWait::Ready
+}
+
+fn unconfirmed_handback_suffix(restored: bool) -> &'static str {
+    if restored {
+        ""
+    } else {
+        "; the user's previous app couldn't be confirmed back in front"
+    }
 }
 
 fn sleep_watching(
@@ -599,13 +715,12 @@ pub fn type_keys(
         "an operation is using the session's keyboard or pointer; try again after it ends"
             .to_string()
     })?;
-    may_borrow(keys.len(), mode)?;
-    // Capture `started_seq` before `observer_token()` so any event arriving
-    // between the two reads increases the count and stops the borrow.
-    let started_seq = super::real_input::user_input_seq();
-    let Some(started_token) = super::real_input::observer_token() else {
-        return Err(OBSERVER_UNAVAILABLE.into());
-    };
+    let baseline = capture_baseline_and_admit(
+        super::real_input::user_input_seq,
+        untapped_hid_counter,
+        super::real_input::observer_token,
+        || may_borrow(keys.len(), mode),
+    )?;
     let clock = Instant::now();
     // Respect Stop / YOLO revocation before touching focus or arming a hold.
     if let Some(why) = stop_signal() {
@@ -628,31 +743,47 @@ pub fn type_keys(
         },
         None => None,
     };
+    // Re-check Stop and Autonomy Mode after source lookup (which hopped to
+    // the main thread) so a mode downgrade during lookup never arms a hold.
+    if let Some(why) = stop_signal() {
+        return Ok(BorrowOutcome {
+            typed: Typed::stopped(why, 0),
+            restored: true,
+        });
+    }
+    if mode.acts() && crate::autonomy::mode() != mode {
+        return Err(
+            "the user changed the Autonomy Mode before the keys went, so nothing was typed; try again".into(),
+        );
+    }
     // In Auto and YOLO an armed hold is required (ADR 0025): without it the
     // borrow refuses before touching focus.
-    let held = start_hold_for_borrow(mode, super::armed_hold::start)?;
-    let yolo = held && mode == agent_screen_model::autonomy::Mode::Yolo;
+    let hold_id = start_hold_for_borrow(mode, super::armed_hold::start_id)?;
+    let yolo = hold_id.is_some() && mode == agent_screen_model::autonomy::Mode::Yolo;
+    let enforced_mode = mode.acts().then_some(mode);
     let saved = save_front();
     let before = current_source();
     let watch = Watch {
         yolo,
-        held,
-        started_token,
-        started_seq,
-        allowed_at: Duration::ZERO,
+        hold_id,
+        started_token: baseline.token,
+        started_seq: baseline.seq,
+        started_untapped: baseline.untapped,
     };
     let setup_stop = || {
         let mut mac = Mac {
             clock,
-            pid: target.pid,
+            target,
+            hold_id,
+            enforced_mode,
             source: None,
         };
         check_setup_stop(&mut mac, watch)
     };
     if let Some(why) = setup_stop() {
         let confirmed = handback_confirmed_now(saved, target);
-        if held {
-            super::armed_hold::finish(None, confirmed);
+        if let Some(id) = hold_id {
+            super::armed_hold::finish_id(id, None, confirmed);
         }
         return Ok(BorrowOutcome {
             typed: Typed::stopped(why, 0),
@@ -672,18 +803,30 @@ pub fn type_keys(
     super::catch::note_ours(target.pid);
     ax::set_attribute(&application, "AXFrontmost", CFBoolean::new(true));
     ax::make_main(target);
-    // Keys go to whichever app has keyboard focus. Unless it is the agent's,
-    // send none: they would land in the user's app.
+    // Keys go to whichever app and window have keyboard focus. Unless it is
+    // `target` itself (both PID and window), send none.
     let asked = Instant::now();
     match wait_for_focus_with(
-        || ax::focused_app_pid() == Some(target.pid),
+        || {
+            target_focused(
+                ax::focused_app_pid(),
+                ax::focused_window_id(target.pid),
+                target.pid,
+                target.window_id,
+            )
+        },
+        || {
+            if ax::focused_app_pid() == Some(target.pid) {
+                ax::make_main(target);
+            }
+        },
         setup_stop,
         thread::sleep,
         || asked.elapsed(),
     ) {
         FocusWait::Focused => {}
         FocusWait::Stopped(why) => {
-            let restored = give_back(saved, target, wanted.is_some().then_some(&before), held);
+            let restored = give_back(saved, target, wanted.is_some().then_some(&before), hold_id);
             return Ok(BorrowOutcome {
                 typed: Typed::stopped(why, 0),
                 restored,
@@ -691,12 +834,20 @@ pub fn type_keys(
         }
         FocusWait::TimedOut => {
             let holder = ax::focused_app_pid();
-            let _ = give_back(saved, target, wanted.is_some().then_some(&before), held);
+            let restored = give_back(saved, target, wanted.is_some().then_some(&before), hold_id);
+            let suffix = unconfirmed_handback_suffix(restored);
+            let why_holder = if holder == Some(target.pid) {
+                "another window of the same app keeps keyboard focus".to_string()
+            } else {
+                format!(
+                    "{} keeps it",
+                    holder
+                        .and_then(app::name)
+                        .unwrap_or_else(|| "another app".into())
+                )
+            };
             return Err(format!(
-                "the app couldn't take keyboard focus: {} keeps it, so nothing was typed",
-                holder
-                    .and_then(app::name)
-                    .unwrap_or_else(|| "another app".into())
+                "the window couldn't take keyboard focus: {why_holder}, so nothing was typed{suffix}"
             ));
         }
     }
@@ -708,18 +859,30 @@ pub fn type_keys(
     if let Some(wanted) = &wanted {
         let id = id_of(wanted);
         let asked = Instant::now();
-        while id_of(&current_source()) != id && asked.elapsed() < Duration::from_secs(1) {
-            if let Some(why) = setup_stop() {
-                let restored = give_back(saved, target, Some(&before), held);
+        match wait_for_source_with(
+            || id_of(&current_source()) == id,
+            setup_stop,
+            thread::sleep,
+            || asked.elapsed(),
+        ) {
+            SourceWait::Ready => {}
+            SourceWait::Stopped(why) => {
+                let restored = give_back(saved, target, Some(&before), hold_id);
                 return Ok(BorrowOutcome {
                     typed: Typed::stopped(why, 0),
                     restored,
                 });
             }
-            thread::sleep(Duration::from_millis(20));
+            SourceWait::TimedOut => {
+                let restored = give_back(saved, target, Some(&before), hold_id);
+                let suffix = unconfirmed_handback_suffix(restored);
+                return Err(format!(
+                    "macOS didn't switch to input source {id} within 1 s, so nothing was typed{suffix}"
+                ));
+            }
         }
         if let Some(why) = sleep_watching(Duration::from_millis(250), setup_stop) {
-            let restored = give_back(saved, target, Some(&before), held);
+            let restored = give_back(saved, target, Some(&before), hold_id);
             return Ok(BorrowOutcome {
                 typed: Typed::stopped(why, 0),
                 restored,
@@ -727,7 +890,7 @@ pub fn type_keys(
         }
     }
     if let Some(why) = sleep_watching(Duration::from_millis(100), setup_stop) {
-        let restored = give_back(saved, target, wanted.is_some().then_some(&before), held);
+        let restored = give_back(saved, target, wanted.is_some().then_some(&before), hold_id);
         return Ok(BorrowOutcome {
             typed: Typed::stopped(why, 0),
             restored,
@@ -736,7 +899,9 @@ pub fn type_keys(
     let typed = send_keys(
         &mut Mac {
             clock,
-            pid: target.pid,
+            target,
+            hold_id,
+            enforced_mode,
             source: CGEventSource::new(CGEventSourceStateID::Private),
         },
         keys,
@@ -746,12 +911,13 @@ pub fn type_keys(
         thread::sleep(Duration::from_millis(100));
     }
 
-    let restored = give_back(saved, target, wanted.is_some().then_some(&before), held);
+    let restored = give_back(saved, target, wanted.is_some().then_some(&before), hold_id);
     log::info!(
-        "typed {} of {} keys through the input method into pid {} ({typed:?}); front app back to {:?} (confirmed={restored})",
+        "typed {} of {} keys through the input method into pid {} window {} ({typed:?}); front app back to {:?} (confirmed={restored})",
         typed.sent(keys.len()),
         keys.len(),
         target.pid,
+        target.window_id,
         saved.pid
     );
     Ok(BorrowOutcome { typed, restored })
@@ -765,17 +931,21 @@ trait Desk {
     fn stop_pressed(&mut self) -> bool;
     /// YOLO ended on lock, sleep, or session switch.
     fn revoked(&mut self) -> bool;
+    /// The user changed Autonomy Mode away from the mode this borrow started under.
+    fn mode_changed(&mut self) -> bool;
     /// YOLO's grace after the user's first held key is over.
     fn grace_over(&mut self) -> bool;
     /// The armed hold holds a key or press of the user's.
     fn holding(&mut self) -> bool;
+    /// The armed hold (when required) is still armed and enabled.
+    fn hold_active(&mut self) -> bool;
     /// The observer's continuous-watching token, or None when down.
     fn observer_token(&mut self) -> Option<ObserverToken>;
-    /// The observer's count of the user's events.
+    /// The observer's count of the user's tapped events.
     fn user_input_seq(&mut self) -> u64;
-    /// `user_idle`.
-    fn user_idle(&mut self) -> f64;
-    /// The agent's app has keyboard focus.
+    /// Contamination-free counter of untapped HID gesture/tablet events.
+    fn untapped_hid_counter(&mut self) -> u64;
+    /// The agent's target window (both PID and window) has keyboard focus.
     fn focused(&mut self) -> bool;
     /// Secure input is on, and the Autonomy Mode doesn't type past it.
     fn secure_input(&mut self) -> bool;
@@ -784,38 +954,41 @@ trait Desk {
     fn sleep(&mut self, time: Duration);
 }
 
-/// How a borrow watches for the user, fixed when it was allowed.
+/// How a borrow watches for the user, fixed before admission.
 #[derive(Clone, Copy)]
 struct Watch {
     /// YOLO with the hold armed: the user's keys are held and the grace
     /// ends the borrow.
     yolo: bool,
-    /// Auto or YOLO armed the hold.
-    held: bool,
-    /// The input observer's token when the borrow was allowed. Any change
+    /// Auto or YOLO armed the hold with this id.
+    hold_id: Option<u64>,
+    /// The input observer's token captured before admission. Any change
     /// (disable, timeout, or recovery) means an observation gap occurred.
     started_token: ObserverToken,
-    /// Its count of the user's events then.
+    /// Its count of the user's tapped events then.
     started_seq: u64,
-    /// When the borrow was allowed on `Desk`'s clock.
-    allowed_at: Duration,
+    /// CoreGraphics counter of untapped HID gesture/tablet events then.
+    started_untapped: u64,
 }
 
 fn check_setup_stop(desk: &mut impl Desk, watch: Watch) -> Option<BorrowStop> {
     let touched = user_touched(TouchSigns {
         grace_over: watch.yolo.then(|| desk.grace_over()),
-        holding: watch.held && desk.holding(),
+        holding: watch.hold_id.is_some() && desk.holding(),
         seq_at_start: watch.started_seq,
         seq_now: desk.user_input_seq(),
-        idle_secs: desk.user_idle(),
-        elapsed_secs: desk.now().saturating_sub(watch.allowed_at).as_secs_f64(),
+        untapped_at_start: watch.started_untapped,
+        untapped_now: desk.untapped_hid_counter(),
     });
     let observer_lost = desk.observer_token() != Some(watch.started_token);
+    let hold_lost = watch.hold_id.is_some() && !desk.hold_active();
     BorrowCheck {
         stop_pressed: desk.stop_pressed(),
         revoked: desk.revoked(),
+        mode_changed: desk.mode_changed(),
         touched,
         observer_lost,
+        hold_lost,
         focused: true,
         secure_input: desk.secure_input(),
         elapsed: Duration::ZERO,
@@ -829,30 +1002,27 @@ fn send_keys(desk: &mut impl Desk, keys: &[KeyChord], watch: Watch) -> Typed {
     let started = desk.now();
     for (sent, chord) in keys.iter().enumerate() {
         let key_start = desk.now();
-        // The focus read is the slow one. The touch and observer token are
-        // read after it, so anything arriving meanwhile stops this key too.
+        // The focus read is the slow one. Touch, observer, hold, and mode
+        // checks run after it so anything arriving meanwhile stops this key.
         let focused = desk.focused();
         let secure_input = desk.secure_input();
-        // The user came back: their keys must not reach the agent's app.
-        // In YOLO a touch doesn't stop it; the grace after their first
-        // held key does. Both the observer's event count (even if the
-        // observer later went down) and `user_idle` (for untapped trackpad
-        // gestures) are checked; an observer outage or restart stops the
-        // borrow rather than falling back to a lossy timer.
         let touched = user_touched(TouchSigns {
             grace_over: watch.yolo.then(|| desk.grace_over()),
-            holding: watch.held && desk.holding(),
+            holding: watch.hold_id.is_some() && desk.holding(),
             seq_at_start: watch.started_seq,
             seq_now: desk.user_input_seq(),
-            idle_secs: desk.user_idle(),
-            elapsed_secs: desk.now().saturating_sub(watch.allowed_at).as_secs_f64(),
+            untapped_at_start: watch.started_untapped,
+            untapped_now: desk.untapped_hid_counter(),
         });
         let observer_lost = desk.observer_token() != Some(watch.started_token);
+        let hold_lost = watch.hold_id.is_some() && !desk.hold_active();
         let check = BorrowCheck {
             stop_pressed: desk.stop_pressed(),
             revoked: desk.revoked(),
+            mode_changed: desk.mode_changed(),
             touched,
             observer_lost,
+            hold_lost,
             focused,
             secure_input,
             elapsed: desk.now().saturating_sub(started),
@@ -872,8 +1042,12 @@ fn send_keys(desk: &mut impl Desk, keys: &[KeyChord], watch: Watch) -> Typed {
 /// The user's Mac during a borrow.
 struct Mac {
     clock: Instant,
-    /// The agent's app.
-    pid: i32,
+    /// The agent's target window.
+    target: WindowTarget,
+    /// Active armed-hold id when running under Auto or YOLO.
+    hold_id: Option<u64>,
+    /// Autonomy Mode that authorized this borrow (Auto or YOLO); None for Ask.
+    enforced_mode: Option<agent_screen_model::autonomy::Mode>,
     source: Option<CFRetained<CGEventSource>>,
 }
 
@@ -890,12 +1064,21 @@ impl Desk for Mac {
         STOP.load(Ordering::SeqCst) == STOP_REVOKED
     }
 
+    fn mode_changed(&mut self) -> bool {
+        self.enforced_mode
+            .is_some_and(|mode| crate::autonomy::mode() != mode)
+    }
+
     fn grace_over(&mut self) -> bool {
         super::armed_hold::grace_over()
     }
 
     fn holding(&mut self) -> bool {
         super::armed_hold::holding()
+    }
+
+    fn hold_active(&mut self) -> bool {
+        self.hold_id.is_none_or(super::armed_hold::hold_active)
     }
 
     fn observer_token(&mut self) -> Option<ObserverToken> {
@@ -906,12 +1089,17 @@ impl Desk for Mac {
         super::real_input::user_input_seq()
     }
 
-    fn user_idle(&mut self) -> f64 {
-        user_idle()
+    fn untapped_hid_counter(&mut self) -> u64 {
+        untapped_hid_counter()
     }
 
     fn focused(&mut self) -> bool {
-        ax::focused_app_pid() == Some(self.pid)
+        target_focused(
+            ax::focused_app_pid(),
+            ax::focused_window_id(self.target.pid),
+            self.target.pid,
+            self.target.window_id,
+        )
     }
 
     fn secure_input(&mut self) -> bool {
@@ -941,17 +1129,22 @@ impl Desk for Mac {
 }
 
 /// Put the user's front app and window back, restore their input source if
-/// the call changed it, and release any armed hold only once the target is
-/// confirmed. Returns whether the user's saved front app and window were
-/// confirmed back in front.
-fn give_back(saved: SavedFront, target: WindowTarget, source: Option<&Source>, held: bool) -> bool {
+/// the call changed it, and release any armed hold only once global keyboard
+/// focus and window ownership are confirmed. Returns whether hand-back was
+/// confirmed.
+fn give_back(
+    saved: SavedFront,
+    target: WindowTarget,
+    source: Option<&Source>,
+    hold_id: Option<u64>,
+) -> bool {
     let our_pid = std::process::id() as i32;
     let before_restore = app::frontmost_pid();
     let returned_at = std::cell::Cell::new(None);
     let confirmed = complete_handback_with(
         saved,
         target,
-        held,
+        hold_id.is_some(),
         |front, saved, target| {
             if front != our_pid {
                 restore_saved_windows(front, saved, target);
@@ -966,17 +1159,22 @@ fn give_back(saved: SavedFront, target: WindowTarget, source: Option<&Source>, h
             }
         },
         |front, want| {
-            if front == our_pid {
-                return;
-            }
             let start = Instant::now();
             let mut retried = false;
-            while ax::focused_window_id(front) != Some(want)
-                && start.elapsed() < Duration::from_millis(500)
-            {
+            while start.elapsed() < Duration::from_millis(500) {
+                let app_focused = ax::focused_app_pid() == Some(front);
+                let win_focused = match want {
+                    Some(w) if front != our_pid => ax::focused_window_id(front) == Some(w),
+                    _ => true,
+                };
+                if app_focused && win_focused {
+                    break;
+                }
                 if !retried && start.elapsed() >= Duration::from_millis(200) {
                     retried = true;
-                    restore_saved_windows(front, saved, target);
+                    if front != our_pid {
+                        restore_saved_windows(front, saved, target);
+                    }
                 }
                 thread::sleep(Duration::from_millis(20));
             }
@@ -988,7 +1186,7 @@ fn give_back(saved: SavedFront, target: WindowTarget, source: Option<&Source>, h
             }
         },
         |pid| {
-            if held
+            if hold_id.is_some()
                 && let Some(at) = returned_at.get()
                 && before_restore != pid
             {
@@ -998,12 +1196,17 @@ fn give_back(saved: SavedFront, target: WindowTarget, source: Option<&Source>, h
                 }
             }
             let front_now = app::frontmost_pid();
-            let focused_now = pid
+            let focused_app_now = ax::focused_app_pid();
+            let focused_window_now = pid
                 .filter(|&p| p != our_pid)
                 .and_then(ax::focused_window_id);
-            (front_now, focused_now)
+            (front_now, focused_app_now, focused_window_now)
         },
-        |confirmed| super::armed_hold::finish(None, confirmed),
+        |confirmed| {
+            if let Some(id) = hold_id {
+                super::armed_hold::finish_id(id, None, confirmed);
+            }
+        },
     );
     if !confirmed {
         log::warn!(
@@ -1062,8 +1265,7 @@ mod tests {
 
     /// A scripted Mac. Its clock moves only when the borrow sleeps or reads
     /// the focus; the user's keys, untapped HID gestures, and other agents'
-    /// posts come at set times on it. The idle timer and `POSTED` ring work as
-    /// the real ones do.
+    /// posts come at set times on it.
     #[derive(Default)]
     struct Script {
         clock: Duration,
@@ -1080,19 +1282,23 @@ mod tests {
         /// `real_input::user_input_seq` and when the last event was noted.
         seq: u64,
         seen_at: Option<Duration>,
+        /// Contamination-free counter for untapped gesture/tablet HID events.
+        untapped_counter: u64,
         /// When the user presses or releases a key (tapped by observer/hold).
         user_keys: Vec<Duration>,
         /// When the user makes an untapped HID gesture (such as a trackpad
-        /// pinch): resets HID idle without touching `seq` or `seen_at`.
+        /// pinch): increments `untapped_counter` without touching `seq`.
         untapped_hid: Vec<Duration>,
         /// Auto or YOLO armed the hold: it swallows the user's keys.
         hold: bool,
+        hold_dies_at: Option<Duration>,
         held_since: Option<Duration>,
         /// Other agents post to their apps this often, noting each post.
         others_post_every: Option<Duration>,
         others_next: Duration,
         stop_at: Option<Duration>,
         revoked_at: Option<Duration>,
+        mode_changed_at: Option<Duration>,
         focus_lost_at: Option<Duration>,
         secure_at: Option<Duration>,
         /// The borrow's own posts: when, and down or up.
@@ -1116,6 +1322,10 @@ mod tests {
 
         fn observer_runs(&self) -> bool {
             self.observer_state().is_some()
+        }
+
+        fn hold_runs(&self) -> bool {
+            self.hold && self.hold_dies_at.is_none_or(|at| self.clock < at)
         }
 
         /// `ime::user_idle` over the script's timer, observer and posts.
@@ -1150,7 +1360,7 @@ mod tests {
         /// One tapped event of the user's, now.
         fn user_key(&mut self) {
             self.reset_at = Some(self.clock);
-            if self.hold {
+            if self.hold_runs() {
                 // Swallowed: the observer never sees it, the hold notes it.
                 self.held_since.get_or_insert(self.clock);
             } else if !self.observer_runs() {
@@ -1163,6 +1373,7 @@ mod tests {
         /// One untapped HID event (trackpad gesture), now.
         fn untapped(&mut self) {
             self.reset_at = Some(self.clock);
+            self.untapped_counter += 1;
         }
 
         /// Move the clock, with what happens meanwhile in its order.
@@ -1196,15 +1407,15 @@ mod tests {
 
         /// The borrow's `Watch`, read as `type_keys` reads it.
         fn watch(&self, mode: agent_screen_model::autonomy::Mode) -> Watch {
-            let held = mode.acts() && self.hold;
+            let hold_id = (mode.acts() && self.hold).then_some(1);
             Watch {
-                yolo: held && mode == agent_screen_model::autonomy::Mode::Yolo,
-                held,
+                yolo: hold_id.is_some() && mode == agent_screen_model::autonomy::Mode::Yolo,
+                hold_id,
                 started_token: self
                     .observer_state()
                     .expect("a borrow starts only while the observer watches"),
                 started_seq: self.seq,
-                allowed_at: self.clock,
+                started_untapped: self.untapped_counter,
             }
         }
 
@@ -1227,14 +1438,26 @@ mod tests {
             self.revoked_at.is_some_and(|at| self.clock >= at)
         }
 
+        fn mode_changed(&mut self) -> bool {
+            self.mode_changed_at.is_some_and(|at| self.clock >= at)
+        }
+
         fn grace_over(&mut self) -> bool {
+            if !self.hold_runs() {
+                // Simulate hard-timeout releasing the hold and clearing grace state.
+                return false;
+            }
             let grace = ms(agent_screen_model::user_activity::HELD_GRACE_MS);
             self.held_since
                 .is_some_and(|since| self.clock >= since + grace)
         }
 
         fn holding(&mut self) -> bool {
-            self.held_since.is_some()
+            self.hold_runs() && self.held_since.is_some()
+        }
+
+        fn hold_active(&mut self) -> bool {
+            self.hold_runs()
         }
 
         fn observer_token(&mut self) -> Option<ObserverToken> {
@@ -1245,8 +1468,8 @@ mod tests {
             self.seq
         }
 
-        fn user_idle(&mut self) -> f64 {
-            self.idle()
+        fn untapped_hid_counter(&mut self) -> u64 {
+            self.untapped_counter
         }
 
         fn focused(&mut self) -> bool {
@@ -1336,29 +1559,90 @@ mod tests {
     }
 
     #[test]
-    fn untapped_trackpad_gesture_stops_a_live_borrow() {
-        // Observer stays healthy and `seq` never moves, yet an untapped
-        // trackpad gesture resets HID 7 ms after the sixth key's up (outside
-        // the 5 ms post slack). Both `resolve_user_idle` and `user_touched`
-        // must detect it and stop before the seventh key.
-        let mut script = Script {
-            watching: true,
-            untapped_hid: vec![ms(217)],
-            ..Script::default()
-        };
+    fn untapped_trackpad_gesture_2_ms_after_post_stops_a_live_borrow() {
+        // Even 2 ms after key 6's down (202 ms, inside the old 5 ms HID slack)
+        // with background posts every 10 ms and `seq` unchanged, the dedicated
+        // untapped HID counter catches the trackpad gesture immediately.
+        let mut script = watched();
+        script.untapped_hid = vec![ms(202)];
         assert_eq!(run(&mut script, 250, Mode::Ask), Typed::Stopped(6));
         assert_eq!(script.posts.len(), 12);
 
         // And while the app is coming forward before key 0.
-        let mut script = Script {
-            watching: true,
-            untapped_hid: vec![ms(120)],
-            ..Script::default()
-        };
+        let mut script = watched();
         let watch = script.watch(Mode::Ask);
+        script.untapped_hid = vec![ms(120)];
         script.advance(ms(300));
         assert_eq!(send_keys(&mut script, &keys(10), watch), Typed::Stopped(0));
         assert!(script.posts.is_empty());
+    }
+
+    #[test]
+    fn burst_of_posts_never_causes_a_false_stop_during_live_borrow() {
+        // Other agents post every 1 ms (exceeding any small post ring): live
+        // borrows use observer seq + untapped HID counter, never the post ring.
+        let mut script = Script {
+            watching: true,
+            others_post_every: Some(ms(1)),
+            focus_read: ms(3),
+            ..Script::default()
+        };
+        assert_eq!(run(&mut script, MAX_BORROW_KEYS, Mode::Ask), Typed::All);
+        assert_eq!(script.posts.len(), 2 * MAX_BORROW_KEYS);
+    }
+
+    #[test]
+    fn armed_hold_loss_or_timeout_stops_auto_and_yolo_borrow() {
+        // YOLO hold tap fails or hard-timeout releases it (clearing grace_over)
+        // at 500 ms: borrow stops immediately at key 13 with HoldLost rather
+        // than continuing unprotected.
+        for mode in [Mode::Auto, Mode::Yolo] {
+            let mut script = watched();
+            script.hold = true;
+            script.hold_dies_at = Some(ms(500));
+            assert_eq!(run(&mut script, 250, mode), Typed::HoldLost(13));
+            assert_eq!(script.posts.len(), 26);
+        }
+    }
+
+    #[test]
+    fn mid_borrow_mode_change_stops_yolo_and_auto_borrow() {
+        for mode in [Mode::Auto, Mode::Yolo] {
+            let mut script = watched();
+            script.hold = true;
+            script.mode_changed_at = Some(ms(215));
+            assert_eq!(run(&mut script, 250, mode), Typed::ModeChanged(6));
+            assert_eq!(script.posts.len(), 12);
+        }
+    }
+
+    #[test]
+    fn baseline_captured_before_admit_catches_mid_admission_touch_and_outage() {
+        let seq = std::cell::Cell::new(10u64);
+        let untapped = std::cell::Cell::new(5u64);
+        let token = std::cell::Cell::new(Some(ObserverToken::for_test(1)));
+
+        // Touch + observer outage/recovery occur DURING `admit`: baseline
+        // keeps the pre-admit values so setup_stop catches both immediately.
+        let base = capture_baseline_and_admit(
+            || seq.get(),
+            || untapped.get(),
+            || token.get(),
+            || {
+                seq.set(11);
+                token.set(Some(ObserverToken::for_test(3)));
+                Ok(())
+            },
+        )
+        .expect("admit succeeded");
+        assert_eq!(base.seq, 10);
+        assert_eq!(base.token, ObserverToken::for_test(1));
+        assert_ne!(seq.get(), base.seq);
+        assert_ne!(token.get(), Some(base.token));
+
+        // If observer was down before admit and recovered during admit, still refused.
+        let err = capture_baseline_and_admit(|| 10, || 5, || None, || Ok(())).unwrap_err();
+        assert_eq!(err, OBSERVER_UNAVAILABLE);
     }
 
     #[test]
@@ -1553,19 +1837,19 @@ mod tests {
     #[test]
     fn auto_and_yolo_refuse_borrow_when_armed_hold_fails() {
         assert_eq!(
-            start_hold_for_borrow(Mode::Yolo, |_| false),
+            start_hold_for_borrow(Mode::Yolo, |_| None),
             Err(HOLD_UNAVAILABLE.into())
         );
         assert_eq!(
-            start_hold_for_borrow(Mode::Auto, |_| false),
+            start_hold_for_borrow(Mode::Auto, |_| None),
             Err(HOLD_UNAVAILABLE.into())
         );
-        assert_eq!(start_hold_for_borrow(Mode::Yolo, |_| true), Ok(true));
-        assert_eq!(start_hold_for_borrow(Mode::Ask, |_| false), Ok(false));
+        assert_eq!(start_hold_for_borrow(Mode::Yolo, |_| Some(7)), Ok(Some(7)));
+        assert_eq!(start_hold_for_borrow(Mode::Ask, |_| None), Ok(None));
     }
 
     #[test]
-    fn same_pid_handback_restores_window_and_drops_held_keys_if_agent_window_stays_focused() {
+    fn handback_confirms_window_and_global_focus_and_drops_keys_otherwise() {
         let target = WindowTarget {
             pid: 500,
             window_id: 20,
@@ -1576,7 +1860,7 @@ mod tests {
             main: Some(10),
         };
 
-        // Case 1: same PID, distinct user window restored -> confirmed = true.
+        // Case 1: same PID, distinct user window restored and globally focused -> confirmed = true.
         let mut restored_windows = false;
         let mut finish_arg = None;
         let ok = complete_handback_with(
@@ -1589,11 +1873,11 @@ mod tests {
             },
             |_| {},
             |front, want| {
-                assert_eq!((front, want), (500, 10));
+                assert_eq!((front, want), (500, Some(10)));
             },
             || {},
             || {},
-            |_| (Some(500), Some(10)),
+            |_| (Some(500), Some(500), Some(10)),
             |confirmed| finish_arg = Some(confirmed),
         );
         assert!(restored_windows);
@@ -1601,8 +1885,8 @@ mod tests {
         assert_eq!(finish_arg, Some(true));
 
         // Case 2: same PID, agent window 20 stayed focused -> confirmed = false
-        // so `armed_hold::finish` drops held key downs instead of replaying into
-        // the agent's window.
+        // so `armed_hold::finish_id` drops held key downs instead of replaying
+        // into the agent's window.
         let mut finish_arg = None;
         let ok = complete_handback_with(
             saved,
@@ -1613,34 +1897,15 @@ mod tests {
             |_, _| {},
             || {},
             || {},
-            |_| (Some(500), Some(20)),
+            |_| (Some(500), Some(500), Some(20)),
             |confirmed| finish_arg = Some(confirmed),
         );
         assert!(!ok);
         assert_eq!(finish_arg, Some(false));
 
-        // Case 3: same PID, saved window unknown -> confirmed = false.
-        let mut finish_arg = None;
-        let ok = complete_handback_with(
-            SavedFront {
-                pid: Some(500),
-                window: None,
-                main: None,
-            },
-            target,
-            true,
-            |_, _, _| {},
-            |_| {},
-            |_, _| {},
-            || {},
-            || {},
-            |_| (Some(500), Some(20)),
-            |confirmed| finish_arg = Some(confirmed),
-        );
-        assert!(!ok);
-        assert_eq!(finish_arg, Some(false));
-
-        // Case 4: different PID, front app failed to return -> confirmed = false.
+        // Case 3: Spotlight / non-activating panel (pid 999) owns global
+        // keyboard focus while saved app (pid 100) still reads frontmost and
+        // focused window 1 -> must NOT confirm replay.
         let mut finish_arg = None;
         let ok = complete_handback_with(
             SavedFront {
@@ -1655,7 +1920,49 @@ mod tests {
             |_, _| {},
             || {},
             || {},
-            |_| (Some(500), Some(20)),
+            |_| (Some(100), Some(999), Some(1)),
+            |confirmed| finish_arg = Some(confirmed),
+        );
+        assert!(!ok);
+        assert_eq!(finish_arg, Some(false));
+
+        // Case 4: same PID, saved window unknown -> confirmed = false.
+        let mut finish_arg = None;
+        let ok = complete_handback_with(
+            SavedFront {
+                pid: Some(500),
+                window: None,
+                main: None,
+            },
+            target,
+            true,
+            |_, _, _| {},
+            |_| {},
+            |_, _| {},
+            || {},
+            || {},
+            |_| (Some(500), Some(500), Some(20)),
+            |confirmed| finish_arg = Some(confirmed),
+        );
+        assert!(!ok);
+        assert_eq!(finish_arg, Some(false));
+
+        // Case 5: different PID, front app failed to return -> confirmed = false.
+        let mut finish_arg = None;
+        let ok = complete_handback_with(
+            SavedFront {
+                pid: Some(100),
+                window: Some(1),
+                main: Some(1),
+            },
+            target,
+            true,
+            |_, _, _| {},
+            |_| {},
+            |_, _| {},
+            || {},
+            || {},
+            |_| (Some(500), Some(500), Some(20)),
             |confirmed| finish_arg = Some(confirmed),
         );
         assert!(!ok);
@@ -1663,11 +1970,16 @@ mod tests {
     }
 
     #[test]
-    fn focus_wait_reports_stop_or_revocation_before_timeout() {
-        for reason in [BorrowStop::Halted, BorrowStop::Revoked] {
+    fn focus_wait_reports_stop_or_revocation_and_retries_window_before_timeout() {
+        for reason in [
+            BorrowStop::Halted,
+            BorrowStop::Revoked,
+            BorrowStop::ModeChanged,
+        ] {
             let ticks = std::cell::Cell::new(0u64);
             let got = wait_for_focus_with(
                 || false,
+                || {},
                 || (ticks.get() >= 2).then_some(reason),
                 |_| ticks.set(ticks.get() + 1),
                 || Duration::from_millis(ticks.get() * 20),
@@ -1675,15 +1987,56 @@ mod tests {
             assert_eq!(got, FocusWait::Stopped(reason));
         }
 
+        // Retries window focus and succeeds once target window focuses.
+        let retries = std::cell::Cell::new(0u64);
+        let got = wait_for_focus_with(
+            || retries.get() >= 2,
+            || retries.set(retries.get() + 1),
+            || None,
+            |_| {},
+            || Duration::from_millis(retries.get() * 20),
+        );
+        assert_eq!(got, FocusWait::Focused);
+        assert_eq!(retries.get(), 2);
+
         // Without stop, times out after 1 s.
         let ticks = std::cell::Cell::new(0u64);
         let got = wait_for_focus_with(
             || false,
+            || {},
             || None,
             |_| ticks.set(ticks.get() + 1),
             || Duration::from_millis(ticks.get() * 250),
         );
         assert_eq!(got, FocusWait::TimedOut);
+        assert_eq!(unconfirmed_handback_suffix(true), "");
+        assert!(unconfirmed_handback_suffix(false).contains("couldn't be confirmed"));
+    }
+
+    #[test]
+    fn source_wait_reports_timeout_or_stop_instead_of_falling_through() {
+        let ticks = std::cell::Cell::new(0u64);
+        let got = wait_for_source_with(
+            || false,
+            || None,
+            |_| ticks.set(ticks.get() + 1),
+            || Duration::from_millis(ticks.get() * 250),
+        );
+        assert_eq!(got, SourceWait::TimedOut);
+
+        let ticks = std::cell::Cell::new(0u64);
+        let got = wait_for_source_with(
+            || false,
+            || (ticks.get() >= 1).then_some(BorrowStop::Halted),
+            |_| ticks.set(ticks.get() + 1),
+            || Duration::from_millis(ticks.get() * 20),
+        );
+        assert_eq!(got, SourceWait::Stopped(BorrowStop::Halted));
+
+        assert_eq!(
+            wait_for_source_with(|| true, || None, |_| {}, || Duration::ZERO),
+            SourceWait::Ready
+        );
     }
 
     #[test]
@@ -1692,8 +2045,10 @@ mod tests {
         for (why, typed) in [
             (BorrowStop::Halted, Typed::Halted(4)),
             (BorrowStop::Revoked, Typed::Revoked(4)),
+            (BorrowStop::ModeChanged, Typed::ModeChanged(4)),
             (BorrowStop::UserTouched, Typed::Stopped(4)),
             (BorrowStop::ObserverLost, Typed::ObserverLost(4)),
+            (BorrowStop::HoldLost, Typed::HoldLost(4)),
             (BorrowStop::TimeLimit, Typed::TimeLimit(4)),
             (BorrowStop::FocusLost, Typed::FocusLost(4)),
             (BorrowStop::SecureInput, Typed::SecureInput(4)),

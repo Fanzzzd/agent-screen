@@ -10464,17 +10464,23 @@ fn borrow_stopped(outcome: crate::mac::ime::BorrowOutcome, total: usize) -> Opti
         Typed::Revoked(sent) => format!(
             "YOLO ended (the Mac locked, slept, or switched sessions) after {sent} of {total} keys, so the input method stopped {front_the_users}. Take a screenshot before retrying."
         ),
+        Typed::ModeChanged(sent) => format!(
+            "the user changed the Autonomy Mode after {sent} of {total} keys, so the input method stopped {front_user}. Take a screenshot before retrying."
+        ),
         Typed::Stopped(sent) => format!(
             "the user touched the keyboard or pointer after {sent} of {total} keys, so the input method stopped {front_user}. Take a screenshot, then send the rest once they've stopped."
         ),
         Typed::ObserverLost(sent) => format!(
             "the input observer stopped watching after {sent} of {total} keys, so the input method stopped {front_the_users}. Take a screenshot before retrying."
         ),
+        Typed::HoldLost(sent) => format!(
+            "the armed hold stopped protecting the user's keys after {sent} of {total} keys, so the input method stopped {front_the_users}. Take a screenshot before retrying."
+        ),
         Typed::TimeLimit(sent) => format!(
             "typing through the input method reached the time limit after {sent} of {total} keys, so the input method stopped {front_the_users}. Take a screenshot, then send the rest in a smaller batch."
         ),
         Typed::FocusLost(sent) => format!(
-            "another app took keyboard focus after {sent} of {total} keys, so the input method stopped {front_the_users}. Take a screenshot before retrying."
+            "another app or window took keyboard focus after {sent} of {total} keys, so the input method stopped {front_the_users}. Take a screenshot before retrying."
         ),
         Typed::SecureInput(sent) => format!(
             "secure input turned on after {sent} of {total} keys, so the input method stopped {front_the_users}. Wait until password entry finishes before retrying."
@@ -10508,14 +10514,25 @@ mod borrow_stopped_tests {
                 "YOLO ended (the Mac locked, slept, or switched sessions)",
             ),
             (
+                Typed::ModeChanged(245),
+                "the user changed the Autonomy Mode",
+            ),
+            (
                 Typed::ObserverLost(245),
                 "the input observer stopped watching",
+            ),
+            (
+                Typed::HoldLost(245),
+                "the armed hold stopped protecting the user's keys",
             ),
             (
                 Typed::TimeLimit(245),
                 "typing through the input method reached the time limit",
             ),
-            (Typed::FocusLost(245), "another app took keyboard focus"),
+            (
+                Typed::FocusLost(245),
+                "another app or window took keyboard focus",
+            ),
             (Typed::SecureInput(245), "secure input turned on"),
         ] {
             let said = said(typed);
@@ -10530,8 +10547,10 @@ mod borrow_stopped_tests {
         for typed in [
             Typed::Halted(7),
             Typed::Revoked(7),
+            Typed::ModeChanged(7),
             Typed::Stopped(7),
             Typed::ObserverLost(7),
+            Typed::HoldLost(7),
             Typed::TimeLimit(7),
             Typed::FocusLost(7),
             Typed::SecureInput(7),
@@ -10552,8 +10571,10 @@ mod borrow_stopped_tests {
         let all = [
             Typed::Halted(7),
             Typed::Revoked(7),
+            Typed::ModeChanged(7),
             Typed::Stopped(7),
             Typed::ObserverLost(7),
+            Typed::HoldLost(7),
             Typed::TimeLimit(7),
             Typed::FocusLost(7),
             Typed::SecureInput(7),

@@ -45,6 +45,8 @@ enum State {
         armed: Armed,
         started: Instant,
         held: Vec<(Kind, Held)>,
+        /// Set immediately if macOS disables the tap and re-enabling fails.
+        tap_failed: bool,
     },
 }
 
@@ -144,12 +146,17 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 /// installed: a mode then opens no grant, as nothing would hold the
 /// user's keys.
 pub fn start(mode: Mode) -> bool {
+    start_id(mode).is_some()
+}
+
+/// Arm the hold and return its unique id, or None when the tap can't be
+/// installed or enabled. Callers that keep checking hold liveness (such as
+/// Keyboard Borrow) pass this id to `hold_active` and `finish_id`.
+pub fn start_id(mode: Mode) -> Option<u64> {
     if DEBUG_FAIL.load(Ordering::Relaxed) {
-        return false;
+        return None;
     }
-    let Some(tap) = TAP.get_or_try(install) else {
-        return false;
-    };
+    let tap = TAP.get_or_try(install)?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     *state() = State::Armed {
         id,
@@ -157,6 +164,7 @@ pub fn start(mode: Mode) -> bool {
         armed: Armed::new(),
         started: Instant::now(),
         held: Vec::new(),
+        tap_failed: false,
     };
     CGEvent::tap_enable(&tap.0, true);
     // A tap macOS disabled, as after a timeout, may not come back on: then
@@ -169,10 +177,31 @@ pub fn start(mode: Mode) -> bool {
         drop(s);
         CGEvent::tap_enable(&tap.0, false);
         log::warn!("armed hold: the tap didn't turn on; no grant");
-        return false;
+        return None;
     }
     log::info!("armed hold: on ({})", mode.as_str());
-    true
+    Some(id)
+}
+
+/// Whether hold `id` is still armed, has not suffered a tap-reenable
+/// failure, and its CGEventTap is still enabled. Returns false if the hard
+/// timeout (`limit_later`) already released the hold or if the tap died.
+pub fn hold_active(id: u64) -> bool {
+    hold_active_with(id, || {
+        TAP.get().is_some_and(|tap| CGEvent::tap_is_enabled(&tap.0))
+    })
+}
+
+fn hold_active_with(id: u64, tap_enabled: impl FnOnce() -> bool) -> bool {
+    let active = matches!(
+        &*state(),
+        State::Armed {
+            id: current,
+            tap_failed: false,
+            ..
+        } if *current == id
+    );
+    active && tap_enabled()
 }
 
 /// Whether a hold is armed.
@@ -241,20 +270,43 @@ pub fn disarm_if_empty() -> bool {
 /// `confirmed`, whether the user's window is key again, without which the
 /// key downs are dropped. Blocks only to post.
 pub fn finish(pointer: Option<(f64, f64)>, confirmed: bool) {
-    finish_with(pointer, confirmed, |event| {
+    finish_matching(None, pointer, confirmed, |event| {
         CGEvent::post(CGEventTapLocation::SessionEventTap, Some(event));
     });
 }
 
-fn finish_with(pointer: Option<(f64, f64)>, confirmed: bool, mut post: impl FnMut(&CGEvent)) {
+/// As `finish`, but only ends hold `id` (a no-op if `id` was already
+/// released by its hard timeout or tap failure).
+pub fn finish_id(id: u64, pointer: Option<(f64, f64)>, confirmed: bool) {
+    finish_matching(Some(id), pointer, confirmed, |event| {
+        CGEvent::post(CGEventTapLocation::SessionEventTap, Some(event));
+    });
+}
+
+#[cfg(test)]
+fn finish_with(pointer: Option<(f64, f64)>, confirmed: bool, post: impl FnMut(&CGEvent)) {
+    finish_matching(None, pointer, confirmed, post);
+}
+
+fn finish_matching(
+    only_id: Option<u64>,
+    pointer: Option<(f64, f64)>,
+    confirmed: bool,
+    mut post: impl FnMut(&CGEvent),
+) {
     let taken = {
         let mut s = state();
         match *s {
-            State::Armed { .. } => std::mem::replace(&mut *s, State::Draining { held: Vec::new() }),
+            State::Armed { id, .. } if only_id.is_none_or(|want| id == want) => {
+                std::mem::replace(&mut *s, State::Draining { held: Vec::new() })
+            }
+            State::Armed { .. } => return,
             // Another finish is draining: it lets go.
             State::Draining { .. } => return,
             State::Idle => {
-                if let Some(tap) = TAP.get() {
+                if only_id.is_none()
+                    && let Some(tap) = TAP.get()
+                {
                     CGEvent::tap_enable(&tap.0, false);
                 }
                 return;
@@ -360,7 +412,7 @@ fn limit_later(id: u64) {
             let current = matches!(&*state(), State::Armed { id: now, .. } if *now == id);
             if current {
                 log::warn!("armed hold: held for the limit; letting go");
-                finish(None, false);
+                finish_id(id, None, false);
             }
         });
 }
@@ -466,6 +518,26 @@ fn kind_of(kind: CGEventType) -> Option<ArmedEvent> {
     })
 }
 
+/// Handle a `TapDisabledByTimeout` or `TapDisabledByUserInput` event while
+/// armed: attempt to re-enable the tap; if it stays disabled, immediately
+/// mark `tap_failed = true` so `hold_active` returns false right away, and
+/// return the affected hold id so the caller can release held events off
+/// the tap thread.
+fn handle_tap_disabled_with(reenable_and_check: impl FnOnce() -> bool) -> Option<u64> {
+    if !armed() {
+        return None;
+    }
+    if reenable_and_check() {
+        return None;
+    }
+    let mut s = state();
+    if let State::Armed { id, tap_failed, .. } = &mut *s {
+        *tap_failed = true;
+        return Some(*id);
+    }
+    None
+}
+
 /// Runs on the tap's thread.
 unsafe extern "C-unwind" fn seen(
     _proxy: CGEventTapProxy,
@@ -477,10 +549,18 @@ unsafe extern "C-unwind" fn seen(
         kind,
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
     ) {
-        if armed()
-            && let Some(tap) = TAP.get()
-        {
+        let failed_id = handle_tap_disabled_with(|| {
+            let Some(tap) = TAP.get() else {
+                return false;
+            };
             CGEvent::tap_enable(&tap.0, true);
+            CGEvent::tap_is_enabled(&tap.0)
+        });
+        if let Some(id) = failed_id {
+            log::warn!("armed hold: tap stayed disabled after timeout; dropping hold {id}");
+            let _ = std::thread::Builder::new()
+                .name("armed-hold-failed".into())
+                .spawn(move || finish_id(id, None, false));
         }
         return event.as_ptr();
     }
@@ -543,6 +623,7 @@ fn handle_seen_with(
         armed,
         started,
         held,
+        ..
     } = &mut *guard
     else {
         return false;
@@ -647,6 +728,7 @@ mod tests {
             armed: Armed::new(),
             started: Instant::now(),
             held: Vec::new(),
+            tap_failed: false,
         };
 
         let ev = synthetic_event(CGEventType::LeftMouseDown);
@@ -702,6 +784,7 @@ mod tests {
             armed,
             started: Instant::now(),
             held: vec![(Kind::KeyDown, Held(synthetic_event(CGEventType::KeyDown)))],
+            tap_failed: false,
         };
 
         let mut replayed = Vec::new();
@@ -749,14 +832,17 @@ mod tests {
         );
     }
 
-    fn arm(mode: Mode, armed: Armed, held: Vec<(Kind, Held)>) {
+    fn arm(mode: Mode, armed: Armed, held: Vec<(Kind, Held)>) -> u64 {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         *state() = State::Armed {
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            id,
             mode,
             armed,
             started: Instant::now(),
             held,
+            tap_failed: false,
         };
+        id
     }
 
     #[test]
@@ -818,5 +904,44 @@ mod tests {
         let ev = synthetic_event(CGEventType::KeyDown);
         assert!(!handle_seen_with(CGEventType::KeyDown, &ev, |_| {}));
         assert_eq!(super::super::real_input::noted_here(), noted);
+    }
+
+    #[test]
+    fn tap_reenable_failure_immediately_marks_hold_inactive() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_test_state();
+        let id = arm(Mode::Yolo, Armed::new(), Vec::new());
+        assert!(hold_active_with(id, || true));
+
+        // Successful re-enable keeps the hold active.
+        assert_eq!(handle_tap_disabled_with(|| true), None);
+        assert!(hold_active_with(id, || true));
+
+        // Failed re-enable marks `tap_failed` immediately and returns the hold id.
+        assert_eq!(handle_tap_disabled_with(|| false), Some(id));
+        assert!(!hold_active_with(id, || true));
+        reset_test_state();
+    }
+
+    #[test]
+    fn timeout_finish_marks_hold_inactive_and_finish_id_ignores_newer_holds() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_test_state();
+        let id1 = arm(Mode::Yolo, Armed::new(), Vec::new());
+        assert!(hold_active_with(id1, || true));
+
+        // Simulate `limit_later` releasing hold id1 after MAX_HOLD_MS.
+        finish_matching(Some(id1), None, false, |_| {});
+        assert!(!hold_active_with(id1, || true));
+        assert!(!grace_over());
+
+        // Starting a new hold id2: id1 stays inactive, and `finish_matching(Some(id1))`
+        // must not disturb id2.
+        let id2 = arm(Mode::Yolo, Armed::new(), Vec::new());
+        assert!(!hold_active_with(id1, || true));
+        assert!(hold_active_with(id2, || true));
+        finish_matching(Some(id1), None, false, |_| {});
+        assert!(hold_active_with(id2, || true));
+        reset_test_state();
     }
 }

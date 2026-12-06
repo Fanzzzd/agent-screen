@@ -94,11 +94,15 @@ pub enum BorrowStop {
     Halted,
     /// YOLO ended because the Mac locked, slept, or switched sessions.
     Revoked,
-    /// The user touched the keyboard or pointer.
+    /// The user changed the Autonomy Mode while the borrow ran.
+    ModeChanged,
+    /// The user touched the keyboard, pointer, trackpad or tablet.
     UserTouched,
     /// The input observer stopped watching or restarted during the borrow.
     ObserverLost,
-    /// Another app took keyboard focus.
+    /// The armed hold stopped protecting the user's input during the borrow.
+    HoldLost,
+    /// Another app or window took keyboard focus.
     FocusLost,
     /// A password field took the keyboard.
     SecureInput,
@@ -107,7 +111,13 @@ pub enum BorrowStop {
 }
 
 /// How a borrow reads whether the user came back.
-#[derive(Clone, Copy, Debug, PartialEq)]
+///
+/// Every event type Agent Screen can post is tapped by the input observer
+/// (`seq_*`), and untapped hardware gesture/tablet types are read from
+/// contamination-free CoreGraphics per-type counters (`untapped_*`). Neither
+/// counter is touched by Agent Screen's own posts, so no post-dispatch slack
+/// or post-history ring is involved during a live borrow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TouchSigns {
     /// YOLO with the user's keys held: whether the grace after their first
     /// held key is over. Nothing else of theirs ends the borrow.
@@ -115,15 +125,15 @@ pub struct TouchSigns {
     /// The armed hold holds a key or press of the user's.
     pub holding: bool,
     /// The input observer's count of the user's events when the borrow
-    /// was allowed.
+    /// started admission.
     pub seq_at_start: u64,
     /// Its count now. Always compared even if the observer later went down.
     pub seq_now: u64,
-    /// The user's resolved idle time, catching HID-only touches outside
-    /// the observer's tap mask (such as trackpad gestures).
-    pub idle_secs: f64,
-    /// Since the borrow was allowed.
-    pub elapsed_secs: f64,
+    /// Contamination-free counter of untapped HID gesture/tablet events when
+    /// the borrow started admission.
+    pub untapped_at_start: u64,
+    /// Its value now.
+    pub untapped_now: u64,
 }
 
 /// Whether the user touched their input during the borrow.
@@ -131,20 +141,28 @@ pub fn user_touched(signs: TouchSigns) -> bool {
     if let Some(over) = signs.grace_over {
         return over;
     }
-    signs.holding || signs.seq_now != signs.seq_at_start || signs.idle_secs < signs.elapsed_secs
+    signs.holding
+        || signs.seq_now != signs.seq_at_start
+        || signs.untapped_now != signs.untapped_at_start
 }
 
-/// What a borrow reads before each key.
+/// What a borrow reads before each key (and during setup).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BorrowCheck {
     pub stop_pressed: bool,
     /// YOLO ended on lock, sleep, or session switch.
     pub revoked: bool,
+    /// The user changed the Autonomy Mode away from the mode this borrow
+    /// started under.
+    pub mode_changed: bool,
     pub touched: bool,
     /// The input observer stopped watching or restarted since the borrow
     /// began, leaving an unobserved gap.
     pub observer_lost: bool,
-    /// The agent's app still has keyboard focus.
+    /// The armed hold required by Auto or YOLO stopped protecting input
+    /// (tap failed to re-enable or timed out).
+    pub hold_lost: bool,
+    /// The agent's target window still owns keyboard focus.
     pub focused: bool,
     /// Secure input is on, and the Autonomy Mode doesn't type past it.
     pub secure_input: bool,
@@ -154,17 +172,21 @@ pub struct BorrowCheck {
 
 impl BorrowCheck {
     /// Why no further key goes, or None. One reason, the user's own acts
-    /// first: a Stop or a touch is never reported as an observer outage or
-    /// a time limit.
+    /// first: Stop, revocation, mode change, or a touch is never reported as
+    /// an outage, focus loss, or time limit.
     pub fn stop(&self) -> Option<BorrowStop> {
         if self.stop_pressed {
             Some(BorrowStop::Halted)
         } else if self.revoked {
             Some(BorrowStop::Revoked)
+        } else if self.mode_changed {
+            Some(BorrowStop::ModeChanged)
         } else if self.touched {
             Some(BorrowStop::UserTouched)
         } else if self.observer_lost {
             Some(BorrowStop::ObserverLost)
+        } else if self.hold_lost {
+            Some(BorrowStop::HoldLost)
         } else if !self.focused {
             Some(BorrowStop::FocusLost)
         } else if self.secure_input {
@@ -177,9 +199,26 @@ impl BorrowCheck {
     }
 }
 
+/// Whether the agent's target window currently owns keyboard focus: both the
+/// system-wide focused application and that app's focused window must match
+/// the target, so session-level keys can never follow a different window in
+/// the same process.
+pub fn target_focused(
+    focused_app_pid: Option<i32>,
+    focused_window_id: Option<u32>,
+    target_pid: i32,
+    target_window_id: u32,
+) -> bool {
+    focused_app_pid == Some(target_pid) && focused_window_id == Some(target_window_id)
+}
+
 /// Whether the user's saved front app and window are confirmed back in front
-/// after hand-back, so held keys may replay instead of dropping and replies
-/// may state that their app is in front again.
+/// and owning global keyboard focus after hand-back, so held keys may replay
+/// instead of dropping and replies may state that their app is in front again.
+///
+/// Checking `focused_app_now` alongside `front_now` ensures held keys never
+/// replay into a non-activating panel (such as Spotlight) that owns keyboard
+/// focus while the saved app still reads as frontmost.
 ///
 /// When the saved front app shares the agent window's PID, the saved window
 /// must be known, distinct from `agent_window`, and confirmed focused again;
@@ -190,18 +229,19 @@ pub fn handback_confirmed(
     agent_pid: i32,
     agent_window: u32,
     front_now: Option<i32>,
-    focused_now: Option<u32>,
+    focused_app_now: Option<i32>,
+    focused_window_now: Option<u32>,
 ) -> bool {
     let Some(front) = saved_front else {
         return false;
     };
-    if front_now != Some(front) {
+    if front_now != Some(front) || focused_app_now != Some(front) {
         return false;
     }
     if front == agent_pid {
-        saved_window.is_some_and(|w| w != agent_window && focused_now == Some(w))
+        saved_window.is_some_and(|w| w != agent_window && focused_window_now == Some(w))
     } else {
-        saved_window.is_none_or(|w| focused_now == Some(w))
+        saved_window.is_none_or(|w| focused_window_now == Some(w))
     }
 }
 
@@ -397,23 +437,20 @@ mod tests {
             holding: false,
             seq_at_start: 7,
             seq_now: 7,
-            idle_secs: 5.0,
-            elapsed_secs: 1.0,
+            untapped_at_start: 42,
+            untapped_now: 42,
         }
     }
 
     #[test]
-    fn observer_count_or_hid_idle_both_detect_a_touch() {
+    fn observer_count_or_untapped_hid_counter_both_detect_a_touch() {
         assert!(!user_touched(signs()));
-        // Tapped input raises the observer count even if idle_secs looks large.
         assert!(user_touched(TouchSigns {
             seq_now: 8,
             ..signs()
         }));
-        // Untapped HID input (such as a trackpad gesture) drops idle_secs
-        // below elapsed_secs even when the observer count did not move.
         assert!(user_touched(TouchSigns {
-            idle_secs: 0.3,
+            untapped_now: 43,
             ..signs()
         }));
     }
@@ -432,7 +469,7 @@ mod tests {
             grace_over: Some(false),
             holding: true,
             seq_now: 9,
-            idle_secs: 0.0,
+            untapped_now: 45,
             ..signs()
         };
         assert!(!user_touched(typing));
@@ -446,8 +483,10 @@ mod tests {
         BorrowCheck {
             stop_pressed: false,
             revoked: false,
+            mode_changed: false,
             touched: false,
             observer_lost: false,
+            hold_lost: false,
             focused: true,
             secure_input: false,
             elapsed: Duration::from_secs(1),
@@ -475,6 +514,14 @@ mod tests {
         );
         assert_eq!(
             BorrowCheck {
+                mode_changed: true,
+                ..check()
+            }
+            .stop(),
+            Some(BorrowStop::ModeChanged)
+        );
+        assert_eq!(
+            BorrowCheck {
                 touched: true,
                 ..check()
             }
@@ -488,6 +535,14 @@ mod tests {
             }
             .stop(),
             Some(BorrowStop::ObserverLost)
+        );
+        assert_eq!(
+            BorrowCheck {
+                hold_lost: true,
+                ..check()
+            }
+            .stop(),
+            Some(BorrowStop::HoldLost)
         );
         assert_eq!(
             BorrowCheck {
@@ -528,8 +583,10 @@ mod tests {
         let mut c = BorrowCheck {
             stop_pressed: true,
             revoked: true,
+            mode_changed: true,
             touched: true,
             observer_lost: true,
+            hold_lost: true,
             focused: false,
             secure_input: true,
             elapsed: BORROW_DEADLINE * 2,
@@ -538,10 +595,14 @@ mod tests {
         c.stop_pressed = false;
         assert_eq!(c.stop(), Some(BorrowStop::Revoked));
         c.revoked = false;
+        assert_eq!(c.stop(), Some(BorrowStop::ModeChanged));
+        c.mode_changed = false;
         assert_eq!(c.stop(), Some(BorrowStop::UserTouched));
         c.touched = false;
         assert_eq!(c.stop(), Some(BorrowStop::ObserverLost));
         c.observer_lost = false;
+        assert_eq!(c.stop(), Some(BorrowStop::HoldLost));
+        c.hold_lost = false;
         assert_eq!(c.stop(), Some(BorrowStop::FocusLost));
         c.focused = true;
         assert_eq!(c.stop(), Some(BorrowStop::SecureInput));
@@ -550,13 +611,21 @@ mod tests {
     }
 
     #[test]
-    fn handback_confirmed_requires_distinct_user_window_for_same_pid() {
-        // Different PID: confirmed when front matches and saved window matches (or was None).
+    fn target_focused_requires_both_pid_and_window() {
+        assert!(target_focused(Some(500), Some(20), 500, 20));
+        assert!(!target_focused(Some(500), Some(10), 500, 20));
+        assert!(!target_focused(Some(500), None, 500, 20));
+        assert!(!target_focused(Some(100), Some(20), 500, 20));
+    }
+
+    #[test]
+    fn handback_confirmed_checks_global_focus_owner_and_same_pid_window() {
         assert!(handback_confirmed(
             Some(100),
             Some(10),
             200,
             20,
+            Some(100),
             Some(100),
             Some(10)
         ));
@@ -565,14 +634,36 @@ mod tests {
             None,
             200,
             20,
+            Some(100),
             Some(100),
             None
         ));
+        // Spotlight / non-activating panel owns global keyboard focus while saved
+        // app is frontmost: must NOT confirm replay.
         assert!(!handback_confirmed(
             Some(100),
             Some(10),
             200,
             20,
+            Some(100),
+            Some(999),
+            Some(10)
+        ));
+        assert!(!handback_confirmed(
+            Some(100),
+            Some(10),
+            200,
+            20,
+            Some(100),
+            None,
+            Some(10)
+        ));
+        assert!(!handback_confirmed(
+            Some(100),
+            Some(10),
+            200,
+            20,
+            Some(200),
             Some(200),
             Some(20)
         ));
@@ -582,50 +673,65 @@ mod tests {
             200,
             20,
             Some(100),
+            Some(100),
             Some(99)
         ));
-        // Same PID: only confirmed when a distinct user window is known and focused again.
+        // Same PID: distinct user window restored and globally focused.
         assert!(handback_confirmed(
             Some(200),
             Some(10),
             200,
             20,
             Some(200),
+            Some(200),
             Some(10)
         ));
-        // Agent window still focused -> must NOT confirm replay.
+        // Same PID with Spotlight owning global focus -> must NOT confirm.
         assert!(!handback_confirmed(
             Some(200),
             Some(10),
             200,
             20,
             Some(200),
+            Some(999),
+            Some(10)
+        ));
+        // Same PID, agent window still focused -> must NOT confirm.
+        assert!(!handback_confirmed(
+            Some(200),
+            Some(10),
+            200,
+            20,
+            Some(200),
+            Some(200),
             Some(20)
         ));
-        // Unknown saved window for same PID -> must NOT confirm replay.
+        // Same PID, unknown saved window -> must NOT confirm.
         assert!(!handback_confirmed(
             Some(200),
             None,
             200,
             20,
             Some(200),
+            Some(200),
             Some(10)
         ));
-        // Saved window was the agent's own window -> must NOT confirm replay.
+        // Same PID, saved window was the agent's window -> must NOT confirm.
         assert!(!handback_confirmed(
             Some(200),
             Some(20),
             200,
             20,
             Some(200),
+            Some(200),
             Some(20)
         ));
-        // No saved front app -> never confirmed.
         assert!(!handback_confirmed(
             None,
             None,
             200,
             20,
+            Some(100),
             Some(100),
             Some(10)
         ));
