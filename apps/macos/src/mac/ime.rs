@@ -530,25 +530,37 @@ fn save_front() -> SavedFront {
     SavedFront { pid, window, main }
 }
 
-fn restore_saved_windows(front: i32, saved: SavedFront, target: WindowTarget) {
+fn restore_saved_windows(front: i32, saved: SavedFront, target: WindowTarget, deadline: Instant) {
     let make = |window_id| WindowTarget {
         pid: front,
         window_id,
     };
+    if Instant::now() >= deadline {
+        return;
+    }
     if let Some(main) = saved
         .main
         .filter(|&w| front != target.pid || w != target.window_id)
-        && !ax::make_main(make(main))
+        && !ax::make_main_if(make(main), || Instant::now() < deadline)
     {
         log::info!("ime: window {main} of pid {front} could not be made main again");
+    }
+    if Instant::now() >= deadline {
+        return;
     }
     if let Some(focused) = saved
         .window
         .filter(|&w| Some(w) != saved.main && (front != target.pid || w != target.window_id))
     {
         let focused_again = ax::window_element(make(focused)).is_some_and(|w| {
-            ax::set_attribute(&w, "AXFocused", CFBoolean::new(true))
-                || ax::set_attribute(&w, "AXMain", CFBoolean::new(true))
+            ax::set_attribute_if(&w, "AXFocused", CFBoolean::new(true), || {
+                Instant::now() < deadline
+            })
+            .unwrap_or(false)
+                || ax::set_attribute_if(&w, "AXMain", CFBoolean::new(true), || {
+                    Instant::now() < deadline
+                })
+                .unwrap_or(false)
         });
         if !focused_again {
             log::info!("ime: window {focused} of pid {front} could not be focused again");
@@ -1408,8 +1420,9 @@ fn give_back(
                 let ax_deadline =
                     hold_budget(300).unwrap_or_else(|| Instant::now() + Duration::from_millis(400));
                 if Instant::now() < ax_deadline {
-                    let mut restorer =
-                        BoundedOp::new(move || restore_saved_windows(front, saved, target));
+                    let mut restorer = BoundedOp::new(move || {
+                        restore_saved_windows(front, saved, target, ax_deadline)
+                    });
                     let _ = restorer.run_until(ax_deadline);
                 }
             }
@@ -1513,7 +1526,13 @@ fn return_front_before(front: i32, deadline: Instant) {
         return;
     }
     let mut setter = BoundedOp::new(move || {
-        ax::set_attribute(&ax::application(front), "AXFrontmost", CFBoolean::new(true))
+        ax::set_attribute_if(
+            &ax::application(front),
+            "AXFrontmost",
+            CFBoolean::new(true),
+            move || Instant::now() < deadline,
+        )
+        .unwrap_or(false)
     });
     let _ = setter.run_until(deadline);
     let asked = Instant::now();
