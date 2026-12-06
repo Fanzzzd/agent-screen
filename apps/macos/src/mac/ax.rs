@@ -2647,6 +2647,19 @@ fn select_all_focus_state(target: WindowTarget) -> (Option<Element>, FocusedStat
         }
         Ok(None) => {
             let is_front = front_before || is_app_active(target.pid);
+            // Re-check `AXFocusedUIElement` AFTER `is_app_active` so a list or
+            // control that gained focus during the activation lookup cannot be
+            // displaced by `FirstText`.
+            let still_none = matches!(
+                try_element_attribute(&application(target.pid), "AXFocusedUIElement"),
+                Ok(None)
+            );
+            if !still_none {
+                return (
+                    None,
+                    classify_select_all_focus(Err(()), None, target.window_id, is_front, false),
+                );
+            }
             (
                 None,
                 classify_select_all_focus(Ok(false), None, target.window_id, is_front, false),
@@ -2754,15 +2767,14 @@ pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
     if stopped() || !settable(&focused, "AXSelectedTextRange") {
         return false;
     }
-    // Acquire App Turn FIRST, then re-read live `AXValue` length AND re-verify
-    // live focus identity/eligibility immediately before writing
-    // `AXSelectedTextRange`, so text appended during the App Turn wait is
-    // included and a list/button/other field that gained focus keeps native Cmd+A.
+    // Acquire App Turn FIRST, verify live focus identity/eligibility, and THEN
+    // read live `AXValue` length immediately before writing `AXSelectedTextRange`
+    // (with one final `AXFocusedUIElement` check when focused) so text appended
+    // during validation is included and a newly focused list keeps native Cmd+A.
     set_computed_attribute_if(&focused, "AXSelectedTextRange", || {
         if stopped() {
             return None;
         }
-        let live_text = string_attribute(&focused, "AXValue")?;
         let (now_focused, now_state) = select_all_focus_state(target);
         if stopped() {
             return None;
@@ -2773,6 +2785,10 @@ pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
             SelectAllTarget::Key => false,
         };
         if !focus_ok {
+            return None;
+        }
+        let live_text = string_attribute(&focused, "AXValue")?;
+        if stopped() {
             return None;
         }
         let range =

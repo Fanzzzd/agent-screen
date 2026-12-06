@@ -3588,6 +3588,11 @@ async fn element_action(
     // to that window, as it would after a click there.
     if matches!(action.as_str(), "focus" | "set_value" | "press") && !forwarder.agent_stopped() {
         forwarder.focus(window.target).await;
+        if forwarder.agent_stopped() {
+            return Err(ControlError::takeover(format!(
+                "the user took over display {id} during {action}, and nothing more was sent; the action may already have taken effect. Call wait_for_control to wait until they hand it back."
+            )));
+        }
     }
     drop(menu_turn);
     if let Some(note) = menu_note.map(String::from).or(action_note) {
@@ -7121,31 +7126,43 @@ async fn act(
                 return Err(stopped_before());
             }
             let stop_check = forwarder.clone();
-            let focused = off_main(
-                cx,
-                Box::new(move |e| {
-                    if stop_check.agent_stopped() {
-                        return false;
-                    }
-                    ax::set_attribute_if(
-                        e,
-                        "AXFocused",
-                        objc2_core_foundation::CFBoolean::new(true),
-                        || !stop_check.agent_stopped(),
-                    )
-                    .unwrap_or(false)
-                }),
-            )
+            let item = ax::Sendable(element.clone());
+            let focused = off(cx, move || {
+                if stop_check.agent_stopped() {
+                    return None;
+                }
+                ax::set_attribute_result_if(
+                    item.get(),
+                    "AXFocused",
+                    objc2_core_foundation::CFBoolean::new(true),
+                    || !stop_check.agent_stopped(),
+                )
+            })
             .await;
-            if forwarder.agent_stopped() {
-                return Err(if focused {
-                    stopped_after()
-                } else {
-                    stopped_before()
-                });
-            }
-            if !focused {
-                return Err(ControlError::failed("the element cannot take focus"));
+            match focused {
+                None => {
+                    if forwarder.agent_stopped() {
+                        return Err(stopped_before());
+                    }
+                    return Err(ControlError::failed("the element cannot take focus"));
+                }
+                Some(ax::Action::NotTaken) => {
+                    if forwarder.agent_stopped() {
+                        return Err(stopped_before());
+                    }
+                    return Err(ControlError::failed("the element cannot take focus"));
+                }
+                Some(ax::Action::Done) => {
+                    if forwarder.agent_stopped() {
+                        return Err(stopped_after());
+                    }
+                }
+                Some(ax::Action::Unsure(_)) => {
+                    if forwarder.agent_stopped() {
+                        return Err(stopped_after());
+                    }
+                    return Err(ControlError::failed("the element cannot take focus"));
+                }
             }
         }
         "set_value" => {
@@ -7436,27 +7453,44 @@ async fn act(
                 "AXDecrement"
             };
             let stop_check = forwarder.clone();
-            let confirmed = off_main(
-                cx,
-                Box::new(move |e| {
-                    if stop_check.agent_stopped() {
-                        return false;
-                    }
-                    ax::perform_if(e, name, || !stop_check.agent_stopped()).unwrap_or(false)
-                }),
-            )
+            let item = ax::Sendable(element.clone());
+            let answer = off(cx, move || {
+                if stop_check.agent_stopped() {
+                    return None;
+                }
+                ax::action_result_if(item.get(), name, || !stop_check.agent_stopped())
+            })
             .await;
-            if forwarder.agent_stopped() {
-                return Err(if confirmed {
-                    stopped_after()
-                } else {
-                    stopped_before()
-                });
-            }
-            if !confirmed {
-                return Err(ControlError::failed(format!(
-                    "Accessibility did not confirm {action}. The control may not support it, or the app may have acted before its response timed out. Inspect the current value before retrying; no fallback click was sent."
-                )));
+            match answer {
+                None => {
+                    if forwarder.agent_stopped() {
+                        return Err(stopped_before());
+                    }
+                    return Err(ControlError::failed(format!(
+                        "Accessibility did not confirm {action}. The control may not support it, or the app may have acted before its response timed out. Inspect the current value before retrying; no fallback click was sent."
+                    )));
+                }
+                Some(ax::Action::NotTaken) => {
+                    if forwarder.agent_stopped() {
+                        return Err(stopped_before());
+                    }
+                    return Err(ControlError::failed(format!(
+                        "Accessibility did not confirm {action}. The control may not support it, or the app may have acted before its response timed out. Inspect the current value before retrying; no fallback click was sent."
+                    )));
+                }
+                Some(ax::Action::Done) => {
+                    if forwarder.agent_stopped() {
+                        return Err(stopped_after());
+                    }
+                }
+                Some(ax::Action::Unsure(_)) => {
+                    if forwarder.agent_stopped() {
+                        return Err(stopped_after());
+                    }
+                    return Err(ControlError::failed(format!(
+                        "Accessibility did not confirm {action}. The control may not support it, or the app may have acted before its response timed out. Inspect the current value before retrying; no fallback click was sent."
+                    )));
+                }
             }
         }
         "scroll_into_view" => {
@@ -10906,7 +10940,9 @@ async fn through_input_method(
     drop(turn);
     give_back(core, cx);
     sync_glow(cx);
-    forwarder.keys_done().await;
+    if !forwarder.agent_stopped() && !matches!(typed, Ok(crate::mac::ime::Typed::Cancelled(_))) {
+        forwarder.keys_done().await;
+    }
     match typed {
         Ok(crate::mac::ime::Typed::All) => Ok(Params::new()),
         Ok(crate::mac::ime::Typed::Cancelled(0)) => Err(stopped_input(id, "the keys", false)),

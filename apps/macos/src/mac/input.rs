@@ -460,6 +460,8 @@ impl Forwarder {
 
     fn spawn(display: Option<crate::model::DisplayId>) -> Self {
         let (jobs, rx) = mpsc::channel::<Job>();
+        let stopped: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
+        let worker_stopped = stopped.clone();
         let busy: std::sync::Arc<std::sync::Mutex<Option<super::app_turn::Busy>>> =
             Default::default();
         thread::Builder::new()
@@ -477,7 +479,7 @@ impl Forwarder {
                             match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
                                 Ok(job) => job,
                                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                                    worker.restore_focus();
+                                    worker.restore_focus(&worker_stopped);
                                     super::app_turn::job_done();
                                     continue;
                                 }
@@ -505,7 +507,7 @@ impl Forwarder {
             .expect("focus thread");
         Forwarder {
             jobs,
-            stopped: Default::default(),
+            stopped,
             probe,
             busy,
         }
@@ -1477,13 +1479,15 @@ impl Forwarder {
     /// The user left the Viewer: hand focus back to their window in a
     /// shared app, if keys typed there took it.
     pub fn hand_back(&self) {
-        self.send(|w| w.restore_focus());
+        let stopped = self.stopped.clone();
+        self.send(move |w| w.restore_focus(&stopped));
     }
 
     /// Done with keys for now: hand focus back to the user's window in a
     /// shared app, if the agent's keys took it.
     pub async fn keys_done(&self) {
-        self.run(|w| w.restore_focus()).await;
+        let stopped = self.stopped.clone();
+        self.run(move |w| w.restore_focus(&stopped)).await;
     }
 
     /// Forget the keyboard target if it is `target`, as when the user takes
@@ -2066,17 +2070,34 @@ impl Worker {
 
     /// Hand key focus back to the user's window the agent's keys took it
     /// from. The agent's window is focused again on its next keys.
-    fn restore_focus(&mut self) {
+    fn restore_focus(&mut self, stopped: &std::sync::atomic::AtomicBool) {
         use agent_screen_model::shared_app::{
             HAND_BACK_RETRY_MS, HandBack, after_hand_back, hand_back,
         };
+        use std::sync::atomic::Ordering;
         self.retry_at = None;
+        if stopped.load(Ordering::Acquire) {
+            return;
+        }
         for (window, failures) in std::mem::take(&mut self.restore) {
+            if stopped.load(Ordering::Acquire) {
+                self.restore.push((window, failures));
+                self.retry_at = None;
+                continue;
+            }
             // Not in the middle of another display's input to the app:
             // after its turn, or on the next hand-back.
             if !super::app_turn::take(window.pid, What::Keys) {
                 self.restore.push((window, failures));
-                self.retry_at = Some(Instant::now() + Duration::from_millis(HAND_BACK_RETRY_MS));
+                if !stopped.load(Ordering::Acquire) {
+                    self.retry_at =
+                        Some(Instant::now() + Duration::from_millis(HAND_BACK_RETRY_MS));
+                }
+                continue;
+            }
+            if stopped.load(Ordering::Acquire) {
+                self.restore.push((window, failures));
+                self.retry_at = None;
                 continue;
             }
             let now = super::ax::focused_window_id(window.pid);
@@ -2108,14 +2129,22 @@ impl Worker {
             // Make the user's window main through accessibility, as their
             // click would, so switching back to the app lands in it.
             let written = step == HandBack::Restore
+                && !stopped.load(Ordering::Acquire)
                 && {
-                    let main = super::ax::make_main(window);
+                    let main = super::ax::make_main_if(window, || !stopped.load(Ordering::Acquire));
                     log::debug!(
                         "input: focus back to {window:?} from {now:?}: made main through accessibility {main}, focused now {:?}",
                         super::ax::focused_window_id(window.pid)
                     );
                     main
                 };
+            if stopped.load(Ordering::Acquire) {
+                if !written {
+                    self.restore.push((window, failures));
+                }
+                self.retry_at = None;
+                continue;
+            }
             match after_hand_back(step, written, failures) {
                 Some(failures) => {
                     if failures > 0 {

@@ -633,6 +633,9 @@ async fn press_at(
             ));
         }
     };
+    if forwarder.agent_stopped() {
+        return Err(stopped_before());
+    }
     PICKED.with(|p| {
         p.borrow_mut().insert(
             id,

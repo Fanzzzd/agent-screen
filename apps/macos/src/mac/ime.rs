@@ -531,7 +531,8 @@ pub fn type_keys(
         keys.len(),
         target.pid
     );
-    Ok(if cancelled_out {
+    let cancelled_any = cancelled_out || cancelled();
+    Ok(if cancelled_any {
         Typed::Cancelled(sent)
     } else if halted {
         Typed::Halted(sent)
