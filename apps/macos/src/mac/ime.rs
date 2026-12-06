@@ -201,16 +201,34 @@ fn current_source() -> Source {
     on_main(|| Source(unsafe { TISCopyCurrentKeyboardInputSource() }))
 }
 
-/// Select `source` on the main queue ONLY if `allowed()` still returns `true`
-/// once running on the main queue, so Takeover starting while the dispatch is
-/// queued never lets Keyboard Borrow switch the user's input source.
-fn select_if(source: &Source, allowed: &(impl Fn() -> bool + Sync)) -> bool {
+enum SourceSwitch {
+    Cancelled,
+    Unchanged,
+    Switched { before: Source, wanted_id: String },
+}
+
+/// Snapshot the current input source, check `allowed()`, and switch to `wanted`
+/// in ONE main-queue turn so the user selecting `wanted` between snapshot and
+/// switch is treated as a no-op (`Unchanged`) and a non-zero
+/// `TISSelectInputSource` status is never recorded as a switch.
+fn switch_source_if(wanted: &Source, allowed: &(impl Fn() -> bool + Sync)) -> SourceSwitch {
     on_main(|| {
         if !allowed() {
-            return false;
+            return SourceSwitch::Cancelled;
         }
-        unsafe { TISSelectInputSource(source.0) };
-        true
+        let now = unsafe { TISCopyCurrentKeyboardInputSource() };
+        if now.is_null() {
+            return SourceSwitch::Unchanged;
+        }
+        let before = Source(now);
+        let wanted_id = source_id(wanted.0);
+        if source_id(before.0) == wanted_id {
+            return SourceSwitch::Unchanged;
+        }
+        if unsafe { TISSelectInputSource(wanted.0) } != 0 {
+            return SourceSwitch::Unchanged;
+        }
+        SourceSwitch::Switched { before, wanted_id }
     })
 }
 
@@ -359,27 +377,24 @@ pub fn type_keys(
         return Ok(Typed::Cancelled(0));
     }
     let front = app::frontmost_pid();
-    let before = current_source();
 
     // The source first: switching in the agent's app would commit what its
     // input method still holds from the last call.
     let switched_to = if let Some(wanted) = &wanted {
-        let wanted_id = id_of(wanted);
-        if id_of(&before) == wanted_id {
-            None
-        } else {
-            if !select_if(wanted, &|| !cancelled()) {
+        match switch_source_if(wanted, &|| !cancelled()) {
+            SourceSwitch::Cancelled => {
                 release(None, false);
                 return Ok(Typed::Cancelled(0));
             }
-            Some(wanted_id)
+            SourceSwitch::Unchanged => None,
+            SourceSwitch::Switched { before, wanted_id } => Some((before, wanted_id)),
         }
     } else {
         None
     };
     let restore_source = || {
-        if let Some(wanted_id) = switched_to.as_deref() {
-            restore_source_if_still(&before, wanted_id);
+        if let Some((before, wanted_id)) = switched_to.as_ref() {
+            restore_source_if_still(before, wanted_id);
         }
     };
     // The agent's app comes to the front, its window key, the pointer
@@ -408,7 +423,7 @@ pub fn type_keys(
         give_back_if(
             front,
             target.pid,
-            switched_to.as_deref().map(|id| (&before, id)),
+            switched_to.as_ref().map(|(b, id)| (b, id.as_str())),
             &allow_cleanup,
         );
         release(front, false);
@@ -422,7 +437,7 @@ pub fn type_keys(
             give_back_if(
                 front,
                 target.pid,
-                switched_to.as_deref().map(|id| (&before, id)),
+                switched_to.as_ref().map(|(b, id)| (b, id.as_str())),
                 &allow_cleanup,
             );
             release(front, false);
@@ -433,7 +448,7 @@ pub fn type_keys(
             give_back_if(
                 front,
                 target.pid,
-                switched_to.as_deref().map(|id| (&before, id)),
+                switched_to.as_ref().map(|(b, id)| (b, id.as_str())),
                 &allow_cleanup,
             );
             release(front, !cancelled());
@@ -450,7 +465,7 @@ pub fn type_keys(
         give_back_if(
             front,
             target.pid,
-            switched_to.as_deref().map(|id| (&before, id)),
+            switched_to.as_ref().map(|(b, id)| (b, id.as_str())),
             &allow_cleanup,
         );
         release(front, false);
@@ -461,11 +476,16 @@ pub fn type_keys(
     wake();
     // A source just selected takes the app's keys only once the input
     // method has set up there: until then, a first letter goes in raw.
-    if let Some(id) = switched_to.as_deref() {
+    if let Some((before, id)) = switched_to.as_ref() {
         let asked = Instant::now();
-        while id_of(&current_source()) != id && asked.elapsed() < Duration::from_secs(1) {
+        while id_of(&current_source()) != *id && asked.elapsed() < Duration::from_secs(1) {
             if cancelled() {
-                give_back_if(front, target.pid, Some((&before, id)), &allow_cleanup);
+                give_back_if(
+                    front,
+                    target.pid,
+                    Some((before, id.as_str())),
+                    &allow_cleanup,
+                );
                 release(front, false);
                 return Ok(Typed::Cancelled(0));
             }
@@ -477,7 +497,7 @@ pub fn type_keys(
         give_back_if(
             front,
             target.pid,
-            switched_to.as_deref().map(|id| (&before, id)),
+            switched_to.as_ref().map(|(b, id)| (b, id.as_str())),
             &allow_cleanup,
         );
         release(front, false);
@@ -553,7 +573,7 @@ pub fn type_keys(
     give_back_if(
         front,
         target.pid,
-        switched_to.as_deref().map(|id| (&before, id)),
+        switched_to.as_ref().map(|(b, id)| (b, id.as_str())),
         &allow_cleanup,
     );
     release(front, !cancelled_out && !cancelled());

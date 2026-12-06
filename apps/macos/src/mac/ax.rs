@@ -2684,7 +2684,14 @@ fn select_all_focus_state(target: WindowTarget) -> (Option<Element>, Option<Stri
                 None
             };
             let has_text = live_text.is_some();
-            let is_front = front_before || is_app_active(target.pid);
+            // When the focused element is already in `target`, `classify_select_all_focus`
+            // ignores `app_is_frontmost` — skip the extra blocking `is_app_active`
+            // IPC so `still_same` runs immediately after reading `AXValue`.
+            let is_front = if owner == Some(target.window_id) {
+                front_before
+            } else {
+                front_before || is_app_active(target.pid)
+            };
             // Re-read `AXFocusedUIElement` AFTER the blocking owner/value reads
             // so a same-app focus change (e.g. text field -> list) during those
             // reads cannot pass as the old field.
