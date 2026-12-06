@@ -503,9 +503,11 @@ fn dispatch_with_press_tracking<T: Copy>(
                     entry.0
                 })
             };
-            let target = match active {
-                Some(active) => active,
-                None => resolve_live()?,
+            // Only drag while an active press is tracked; never route an
+            // unmatched drag (e.g. after disconnect cleanup or rejected down)
+            // to a replacement window.
+            let Some(target) = active else {
+                return Ok(());
             };
             send(target, input)
         }
@@ -515,9 +517,11 @@ fn dispatch_with_press_tracking<T: Copy>(
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(phone_id)
                 .map(|(target, _)| target);
-            let target = match active {
-                Some(active) => active,
-                None => resolve_live()?,
+            // If disconnect cleanup already released the press (or down failed),
+            // never fall through to live lookup and send a stray release to a
+            // newly rediscovered replacement window.
+            let Some(target) = active else {
+                return Ok(());
             };
             send(target, input)
         }
@@ -790,7 +794,24 @@ mod tests {
         )
         .unwrap();
 
-        // Once released, any new press or scroll is refused while ambiguous.
+        // Once released (or after disconnect cleanup + rediscovery), a stray
+        // late PointerUp/PointerDrag must NOT hit a replacement window, while a
+        // fresh PointerDown resolves live and refuses ambiguity.
+        dispatch_with_press_tracking(
+            &pressed,
+            "ios-sim:udid-1",
+            DirectInput::PointerUp {
+                x: 15.0,
+                y: 25.0,
+                click_count: 1,
+            },
+            || Ok(99u32),
+            |t, i| {
+                sent.push((t, tag(&i)));
+                Ok(())
+            },
+        )
+        .unwrap();
         let err = dispatch_with_press_tracking(
             &pressed,
             "ios-sim:udid-1",

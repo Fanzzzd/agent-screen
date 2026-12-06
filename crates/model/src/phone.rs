@@ -1422,7 +1422,11 @@ fn normalize_simulator_name(device_name: &str) -> &str {
         .trim()
 }
 
-fn parse_version_token(raw: &str) -> Option<(Vec<u32>, bool)> {
+/// Returns `(normalized_parts, specificity_tier)` where:
+/// - tier 3: dotted version (`"18.2"`, `"iOS18.2"`, `"18.2.1"`)
+/// - tier 2: compact OS/localized-prefixed major version (`"iOS18"`, `"iPadOS18"`, `"系统18"`)
+/// - tier 1: bare standalone major version (`"18"`)
+fn parse_version_token(raw: &str) -> Option<(Vec<u32>, u8)> {
     if raw.is_empty() {
         return None;
     }
@@ -1447,7 +1451,7 @@ fn parse_version_token(raw: &str) -> Option<(Vec<u32>, bool)> {
         while parts.len() > 1 && parts.last() == Some(&0) {
             parts.pop();
         }
-        return Some((parts, dotted));
+        return Some((parts, if dotted { 3 } else { 1 }));
     }
     // Case 2: non-digit prefix directly glued to a version (e.g. "iOS18.2",
     // "系统18.2", or compact major-only "iOS18" / "iPadOS18" / "系统18"). Never
@@ -1483,7 +1487,7 @@ fn parse_version_token(raw: &str) -> Option<(Vec<u32>, bool)> {
     while parts.len() > 1 && parts.last() == Some(&0) {
         parts.pop();
     }
-    Some((parts, dotted))
+    Some((parts, if dotted { 3 } else { 2 }))
 }
 
 fn parse_simulator_runtime(text: &str) -> Option<(RuntimeFamily, Vec<u32>)> {
@@ -1507,22 +1511,23 @@ fn parse_simulator_runtime(text: &str) -> Option<(RuntimeFamily, Vec<u32>)> {
     };
 
     // Split on whitespace and wrapper punctuation so build annotations like
-    // "(22C150) iOS 18.2" or "Beta 2 (22C150) iOS 18.2" are parsed per token,
-    // preferring a dotted OS version ("18.2") over a bare integer ("2").
-    let mut fallback_single: Option<Vec<u32>> = None;
+    // "(22C150) iOS 18.2" or "Beta 2 (22C150) iOS18" are parsed per token,
+    // preferring dotted versions (tier 3) > compact OS versions (tier 2) >
+    // bare standalone integers (tier 1).
+    let mut best: Option<(Vec<u32>, u8)> = None;
     for tok in trimmed
         .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':'))
     {
-        if let Some((parts, dotted)) = parse_version_token(tok) {
-            if dotted {
+        if let Some((parts, tier)) = parse_version_token(tok) {
+            if tier == 3 {
                 return Some((family, parts));
             }
-            if fallback_single.is_none() {
-                fallback_single = Some(parts);
+            if best.as_ref().is_none_or(|(_, prev)| tier > *prev) {
+                best = Some((parts, tier));
             }
         }
     }
-    fallback_single.map(|parts| (family, parts))
+    best.map(|(parts, _)| (family, parts))
 }
 
 /// Whether a Simulator.app runtime suffix (e.g. `"iOS 18.2"`, `"iPadOS 18.2"`,
@@ -2702,6 +2707,16 @@ mod tests {
             "iPad Pro – iPadOS18",
             "iPad Pro",
             Some("iOS 18.0")
+        ));
+        assert!(simulator_title_matches_os(
+            "iPhone 16 – Beta 2 (22C150) iOS18",
+            "iPhone 16",
+            Some("iOS 18.0")
+        ));
+        assert!(!simulator_title_matches_os(
+            "iPhone 16 – Beta 2 (22C150) iOS18",
+            "iPhone 16",
+            Some("iOS 2")
         ));
         assert!(!simulator_title_matches_os(
             "iPhone 16 – (22C150) iOS 17.5",

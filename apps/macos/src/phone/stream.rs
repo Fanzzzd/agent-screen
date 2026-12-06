@@ -240,7 +240,10 @@ fn target_window_pixels(source_rect: (f64, f64, f64, f64), is_viewer: bool) -> (
 enum StreamWindow {
     Unique(u32, (f64, f64, f64, f64)),
     NotFound,
-    Ambiguous,
+    /// Ambiguous match, failed peer check, or an iOS Simulator whose booted
+    /// UDID/window is no longer verified: tear down any active SCStream and
+    /// fall back to UDID-based polling immediately.
+    Invalid,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,7 +257,7 @@ fn window_cap_action(broken: bool, current_wid: u32, lookup: &StreamWindow) -> W
     match lookup {
         StreamWindow::Unique(wid, _) if !broken && *wid == current_wid => WindowCapAction::Healthy,
         StreamWindow::Unique(_, _) => WindowCapAction::Start,
-        StreamWindow::Ambiguous => WindowCapAction::StopAndPoll,
+        StreamWindow::Invalid => WindowCapAction::StopAndPoll,
         StreamWindow::NotFound if broken => WindowCapAction::StopAndPoll,
         StreamWindow::NotFound => WindowCapAction::Healthy,
     }
@@ -279,11 +282,10 @@ fn lookup_stream_window(info: &PhoneInfo) -> StreamWindow {
                         (0.0, inset, sz.0 as f64, (sz.1 as f64 - inset).max(2.0)),
                     )
                 }
-                Err(ios_sim::SimulatorWindowError::NotFound) => StreamWindow::NotFound,
-                Err(
-                    ios_sim::SimulatorWindowError::Ambiguous(_)
-                    | ios_sim::SimulatorWindowError::PeersUnavailable,
-                ) => StreamWindow::Ambiguous,
+                // Any failure for an iOS Simulator (missing booted UDID,
+                // missing/renamed window, ambiguity, or simctl error) must
+                // tear down an active SCStream and fall back to UDID capture.
+                Err(_) => StreamWindow::Invalid,
             }
         }
         _ => StreamWindow::NotFound,
@@ -315,10 +317,12 @@ fn reconfigure_for(
                 }
             }
         }
-        StreamWindow::Ambiguous => {
-            // Stop the live SCStream immediately instead of leaving it running
-            // until the next supervisor tick.
-            if let Ok(mut guard) = cap.lock() {
+        StreamWindow::Invalid => {
+            // Stop the live SCStream immediately only if this refit is still
+            // the latest one (a superseded check must not stop a newer refit).
+            if let Ok(mut guard) = cap.lock()
+                && seq.load(Ordering::SeqCst) == mine
+            {
                 guard.stop();
             }
         }
@@ -844,8 +848,11 @@ impl PhoneStreams {
                                 .spawn(async move {
                                     let (wid, source_rect) = match lookup_stream_window(&info_bg) {
                                         StreamWindow::Unique(wid, rect) => (wid, rect),
-                                        StreamWindow::Ambiguous => {
-                                            return Err("phone window lookup ambiguous".to_string());
+                                        StreamWindow::Invalid => {
+                                            return Err(
+                                                "phone window lookup unavailable or ambiguous"
+                                                    .to_string(),
+                                            );
                                         }
                                         StreamWindow::NotFound => {
                                             return Err("phone window not found".to_string());
@@ -1444,14 +1451,15 @@ mod tests {
             window_cap_action(true, 42, &StreamWindow::Unique(42, rect)),
             WindowCapAction::Start
         );
-        // Ambiguous lookup MUST tear down an active SCStream immediately so the
+        // Invalid lookup (ambiguous, failed peer check, or unverified simulator
+        // UDID/window) MUST tear down an active SCStream immediately so the
         // supervisor falls back to UDID-based simctl capture.
         assert_eq!(
-            window_cap_action(false, 42, &StreamWindow::Ambiguous),
+            window_cap_action(false, 42, &StreamWindow::Invalid),
             WindowCapAction::StopAndPoll
         );
         assert_eq!(
-            window_cap_action(true, 42, &StreamWindow::Ambiguous),
+            window_cap_action(true, 42, &StreamWindow::Invalid),
             WindowCapAction::StopAndPoll
         );
         assert_eq!(
