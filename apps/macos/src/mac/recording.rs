@@ -46,6 +46,7 @@ struct Sound {
 
 struct Recording {
     sound: Option<Sound>,
+    sound_file: PathBuf,
     stream: SCStream,
     output: SCRecordingOutput,
     video: PathBuf,
@@ -64,15 +65,8 @@ struct Recording {
 /// slot while ScreenCaptureKit sets up, so a second start, a stop or a quit
 /// during that setup finds it.
 enum Slot<R> {
-    Starting {
-        token: u64,
-        cancelled: bool,
-        partials: Vec<PathBuf>,
-    },
-    Active {
-        token: u64,
-        recording: R,
-    },
+    Starting { token: u64, cancelled: bool },
+    Active { token: u64, recording: R },
 }
 
 struct Registry<R> {
@@ -159,7 +153,6 @@ impl<R> Shared<R> {
             Slot::Starting {
                 token,
                 cancelled: false,
-                partials: Vec::new(),
             },
         );
         all.in_flight += 1;
@@ -199,15 +192,12 @@ impl<R> Shared<R> {
                     recording: Some(recording),
                 })
             }
-            Slot::Starting {
-                token, partials, ..
-            } => {
+            Slot::Starting { token, .. } => {
                 all.slots.insert(
                     id,
                     Slot::Starting {
                         token,
                         cancelled: true,
-                        partials,
                     },
                 );
                 None
@@ -254,15 +244,12 @@ impl<R> Shared<R> {
                         recording: Some(recording),
                     });
                 }
-                Some(Slot::Starting {
-                    token, partials, ..
-                }) => {
+                Some(Slot::Starting { token, .. }) => {
                     all.slots.insert(
                         id,
                         Slot::Starting {
                             token,
                             cancelled: true,
-                            partials,
                         },
                     );
                 }
@@ -272,7 +259,20 @@ impl<R> Shared<R> {
         taken
     }
 
+    /// Wait until every in-flight start and finalization has finished. Each
+    /// underlying ScreenCaptureKit call and mux export has its own bounded
+    /// timeout, so shutdown never truncates a legitimate finalizer; a second
+    /// SIGTERM still exits immediately.
+    fn wait_idle_forever(&self) {
+        let all = self.lock();
+        let _all = self
+            .idle
+            .wait_while(all, |all| all.in_flight > 0)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+
     /// Wait until no start or finalization is in flight, at most `limit`.
+    #[cfg(test)]
     fn wait_idle(&self, limit: Duration) -> bool {
         let all = self.lock();
         let (all, _) = self
@@ -281,38 +281,9 @@ impl<R> Shared<R> {
             .unwrap_or_else(|e| e.into_inner());
         all.in_flight == 0
     }
-
-    /// Take any registered partial file paths of cancelled starts that did
-    /// not finish within the shutdown wait so quit/SIGTERM can remove them.
-    fn take_cancelled_partials(&self) -> Vec<PathBuf> {
-        let mut all = self.lock();
-        let mut paths = Vec::new();
-        for slot in all.slots.values_mut() {
-            if let Slot::Starting {
-                cancelled: true,
-                partials,
-                ..
-            } = slot
-            {
-                paths.append(partials);
-            }
-        }
-        paths
-    }
 }
 
 impl<R> Ticket<'_, R> {
-    fn register_partials(&self, paths: Vec<PathBuf>) {
-        let mut all = self.shared.lock();
-        if let Some(Slot::Starting {
-            token, partials, ..
-        }) = all.slots.get_mut(&self.id)
-            && *token == self.token
-        {
-            *partials = paths;
-        }
-    }
-
     fn is_cancelled(&self) -> bool {
         let all = self.shared.lock();
         all.shutting_down
@@ -502,8 +473,15 @@ fn start_sound(id: DisplayId, file: &Path) -> Result<Sound, String> {
         .add_recording_output(&output)
         .map_err(|e| e.to_string())?;
     if let Err(error) = stream.start_capture() {
-        let _ = stream.remove_recording_output(&output);
+        // Stop first so any late async start cancels before detaching the
+        // output, retry detachment on error, drain any delegate callback,
+        // and unlink any partial `.sound.mov`.
         let _ = stream.stop_capture();
+        if stream.remove_recording_output(&output).is_err() {
+            let _ = stream.stop_capture();
+            let _ = stream.remove_recording_output(&output);
+        }
+        let _ = finished.recv_timeout(Duration::from_secs(2));
         let _ = std::fs::remove_file(file);
         return Err(error.to_string());
     }
@@ -705,9 +683,6 @@ pub fn start_reserved(
         width: bounds.width,
         height: bounds.height,
     };
-    ticket
-        .0
-        .register_partials(vec![timeline.clone(), video.clone(), sound_file.clone()]);
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .write(true)
@@ -759,6 +734,7 @@ pub fn start_reserved(
     );
     let recording = Recording {
         sound,
+        sound_file,
         stream,
         output,
         video: video.clone(),
@@ -772,7 +748,7 @@ pub fn start_reserved(
         actions: 0,
     };
     if let Err(recording) = ticket.0.promote(recording) {
-        discard(recording, &sound_file);
+        discard(recording);
         partial.keep();
         return Err(CANCELLED.into());
     }
@@ -798,9 +774,10 @@ pub fn start_reserved(
 /// told about (including `.sound.mov` even if `start_sound` returned `Err`
 /// after a native start timeout). Runs while the `Ticket` still holds
 /// `in_flight > 0`.
-fn discard(recording: Recording, sound_file: &Path) {
+fn discard(recording: Recording) {
     let Recording {
         sound,
+        sound_file,
         stream,
         output,
         video,
@@ -829,7 +806,7 @@ fn discard(recording: Recording, sound_file: &Path) {
         }
     });
     drop(writer);
-    let _ = std::fs::remove_file(sound_file);
+    let _ = std::fs::remove_file(&sound_file);
     let _ = std::fs::remove_file(&video);
     let _ = std::fs::remove_file(&timeline);
 }
@@ -904,24 +881,20 @@ pub fn pointer(
 }
 
 /// Finish every recording before the app quits: refuse new ones, cancel
-/// those still starting, write out the active ones, and wait for any starts
-/// or finalizations already in flight on other threads (covering up to two
-/// 30 s ScreenCaptureKit teardowns plus 60 s audio mux export). Blocking, and
-/// safe to call again.
+/// those still starting, finalize active ones in parallel, and wait until
+/// every in-flight start or finalization finishes (each ScreenCaptureKit call
+/// and mux export has its own bounded timeout; a second SIGTERM exits at
+/// once). Blocking, and safe to call again.
 pub fn stop_all() {
-    for active in RECORDINGS.begin_shutdown() {
-        finish(active);
-    }
-    // Every in-flight ScreenCaptureKit call (30 s timeout each) and
-    // AVAssetExportSession audio merge (60 s timeout) is finite; wait up to
-    // 180 s (returning immediately once `in_flight == 0`) so Quit/SIGTERM
-    // never truncates an active finalizer. A second SIGTERM exits at once.
-    if !RECORDINGS.wait_idle(Duration::from_secs(180)) {
-        log::warn!("a recording was still finishing when the app quit");
-        for path in RECORDINGS.take_cancelled_partials() {
-            let _ = std::fs::remove_file(path);
+    let active = RECORDINGS.begin_shutdown();
+    std::thread::scope(|scope| {
+        for rec in active {
+            scope.spawn(move || {
+                finish(rec);
+            });
         }
-    }
+    });
+    RECORDINGS.wait_idle_forever();
 }
 
 fn finish(mut active: Finishing<'_, Recording>) -> Done {
@@ -952,11 +925,16 @@ fn finish(mut active: Finishing<'_, Recording>) -> Done {
     let video_began = *recording.began.lock().unwrap_or_else(|e| e.into_inner());
     let (heard, left_out, sound_problem) = match recording.sound {
         Some(sound) => finish_sound(sound, &recording.video, video_began, problem.is_none()),
-        None => (
-            Vec::new(),
-            Vec::new(),
-            Some("the sound stream didn't start".into()),
-        ),
+        None => {
+            // Remove any late `.sound.mov` a timed-out sound start may have
+            // recreated after `start_sound` returned an error.
+            let _ = std::fs::remove_file(&recording.sound_file);
+            (
+                Vec::new(),
+                Vec::new(),
+                Some("the sound stream didn't start".into()),
+            )
+        }
     };
     log::info!(
         "recorded display {id}: {:.1} s, {} actions, sound of {heard:?}, {}",
