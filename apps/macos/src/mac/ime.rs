@@ -598,6 +598,79 @@ fn read_handback_focus_with(
     (front_now, focused_app_now, focused_window_now)
 }
 
+/// Runs synchronous hand-back focus checks on a lazy helper thread bounded
+/// strictly by each caller-supplied `budget` (`recv_timeout`), so a hung 1 s
+/// system-wide AX query can never hold the draining armed-hold tap past
+/// `MAX_HOLD_MS`. Once a check times out, the checker closes its channel and
+/// never returns `true` again.
+struct BoundedCheck<F> {
+    check: Option<F>,
+    worker: Option<(
+        std::sync::mpsc::SyncSender<()>,
+        std::sync::mpsc::Receiver<bool>,
+    )>,
+    timed_out: bool,
+}
+
+impl<F: FnMut() -> bool + Send + 'static> BoundedCheck<F> {
+    fn new(check: F) -> Self {
+        Self {
+            check: Some(check),
+            worker: None,
+            timed_out: false,
+        }
+    }
+
+    fn run_within(&mut self, budget: Duration) -> bool {
+        if self.timed_out || budget.is_zero() {
+            return false;
+        }
+        if self.worker.is_none() {
+            let Some(mut check) = self.check.take() else {
+                return false;
+            };
+            let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+            if thread::Builder::new()
+                .name("ime-handback-check".into())
+                .spawn(move || {
+                    while req_rx.recv().is_ok() {
+                        let ok = check();
+                        if resp_tx.send(ok).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .is_err()
+            {
+                return false;
+            }
+            self.worker = Some((req_tx, resp_rx));
+        }
+        let Some((req_tx, resp_rx)) = &self.worker else {
+            return false;
+        };
+        if req_tx.send(()).is_err() {
+            self.timed_out = true;
+            self.worker = None;
+            return false;
+        }
+        match resp_rx.recv_timeout(budget) {
+            Ok(ok) => ok,
+            Err(_) => {
+                self.timed_out = true;
+                self.worker = None;
+                false
+            }
+        }
+    }
+}
+
+fn finish_borrow_hold(id: u64, confirmed: bool, saved: SavedFront, target: WindowTarget) -> bool {
+    let mut checker = BoundedCheck::new(move || handback_confirmed_now(saved, target));
+    super::armed_hold::finish_id_checked(id, None, confirmed, |budget| checker.run_within(budget))
+}
+
 fn handback_confirmed_now(saved: SavedFront, target: WindowTarget) -> bool {
     let our_pid = std::process::id() as i32;
     let (front_now, focused_app_now, focused_window_now) = read_handback_focus_with(
@@ -870,9 +943,7 @@ pub fn type_keys(
     if let Some(why) = setup_stop() {
         let confirmed = handback_confirmed_now(saved, target);
         let confirmed = if let Some(id) = hold_id {
-            super::armed_hold::finish_id_checked(id, None, confirmed, || {
-                handback_confirmed_now(saved, target)
-            })
+            finish_borrow_hold(id, confirmed, saved, target)
         } else {
             confirmed
         };
@@ -1345,9 +1416,7 @@ fn give_back(
         },
         |confirmed| {
             if let Some(id) = hold_id {
-                super::armed_hold::finish_id_checked(id, None, confirmed, || {
-                    handback_confirmed_now(saved, target)
-                })
+                finish_borrow_hold(id, confirmed, saved, target)
             } else {
                 confirmed
             }
@@ -2365,6 +2434,29 @@ mod tests {
         );
         assert!(ready);
         assert_eq!(polls.get(), 4);
+    }
+
+    #[test]
+    fn bounded_handback_check_cuts_off_hung_ax_query_at_remaining_budget() {
+        // Fast check returns its result cleanly.
+        let mut fast = BoundedCheck::new(|| true);
+        assert!(fast.run_within(Duration::from_millis(200)));
+
+        // Hung 500 ms AX check returns false within the 40 ms remaining budget
+        // instead of holding the draining tap past MAX_HOLD_MS.
+        let mut hung = BoundedCheck::new(|| {
+            thread::sleep(Duration::from_millis(500));
+            true
+        });
+        let started = Instant::now();
+        assert!(!hung.run_within(Duration::from_millis(40)));
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "bounded check waited {:?}",
+            started.elapsed()
+        );
+        // Once timed out, subsequent calls fail closed immediately.
+        assert!(!hung.run_within(Duration::from_millis(200)));
     }
 
     #[test]

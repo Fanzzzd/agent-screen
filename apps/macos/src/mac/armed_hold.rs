@@ -295,11 +295,6 @@ pub fn disarm_if_empty() -> bool {
 /// kept, in order, and let go. `pointer` is where a held press goes out;
 /// `confirmed`, whether the user's window is key again, without which the
 /// key downs are dropped. Blocks only to post.
-/// Margin reserved before `MAX_HOLD_MS` when `finish_id_checked` runs a
-/// per-key AX focus check (`ax::focused_window_id` uses a 100 ms timeout), so
-/// starting an AX check cannot push the draining tap past the 3 s hold limit.
-const CHECKED_DRAIN_AX_MARGIN_MS: u64 = 100;
-
 pub fn finish(pointer: Option<(f64, f64)>, confirmed: bool) {
     finish_matching(None, pointer, confirmed, None, |event| {
         CGEvent::post(CGEventTapLocation::SessionEventTap, Some(event));
@@ -316,16 +311,17 @@ pub fn finish_id(id: u64, pointer: Option<(f64, f64)>, confirmed: bool) {
 
 /// As `finish_id` for Keyboard Borrow hand-back: re-runs `allow_key_down`
 /// right before every replayed `KeyDown` (including events queued while
-/// draining), drops any `KeyDown` after a replayed `MouseDown` (whose async
-/// click routing could change focus before the key lands), and stops AX checks
-/// with `CHECKED_DRAIN_AX_MARGIN_MS` remaining before `MAX_HOLD_MS` (and
-/// re-checks after `allow_key_down`) so draining never exceeds the 3 s hold
-/// limit. Ordinary Input Grants call `finish` and retain full in-order replay.
+/// draining), passing the exact remaining `Duration` before `MAX_HOLD_MS` so
+/// the caller bounds its focus check strictly to that deadline and draining
+/// never holds the input tap past the 3 s hold limit. Also drops any `KeyDown`
+/// after a replayed `MouseDown` (whose async click routing could change focus
+/// before the key lands). Ordinary Input Grants call `finish` and retain full
+/// in-order replay.
 pub fn finish_id_checked(
     id: u64,
     pointer: Option<(f64, f64)>,
     confirmed: bool,
-    mut allow_key_down: impl FnMut() -> bool,
+    mut allow_key_down: impl FnMut(Duration) -> bool,
 ) -> bool {
     finish_matching(
         Some(id),
@@ -347,7 +343,7 @@ fn finish_matching(
     only_id: Option<u64>,
     pointer: Option<(f64, f64)>,
     confirmed: bool,
-    allow_key_down: Option<&mut dyn FnMut() -> bool>,
+    allow_key_down: Option<&mut dyn FnMut(Duration) -> bool>,
     post: impl FnMut(&CGEvent),
 ) -> bool {
     finish_matching_with_clock(only_id, pointer, confirmed, allow_key_down, millis, post)
@@ -357,7 +353,7 @@ fn finish_matching_with_clock(
     only_id: Option<u64>,
     pointer: Option<(f64, f64)>,
     confirmed: bool,
-    mut allow_key_down: Option<&mut dyn FnMut() -> bool>,
+    mut allow_key_down: Option<&mut dyn FnMut(Duration) -> bool>,
     mut elapsed_ms: impl FnMut(Instant) -> u64,
     mut post: impl FnMut(&CGEvent),
 ) -> bool {
@@ -469,19 +465,18 @@ fn finish_matching_with_clock(
 /// Send on `held` in order, tagged so the tap lets it pass.
 ///
 /// When `allow_key_down` is `Some` (Keyboard Borrow hand-back), re-verifies
-/// focus before every `KeyDown`, drops any `KeyDown` after a replayed
-/// `MouseDown`, skips starting an AX check when fewer than
-/// `CHECKED_DRAIN_AX_MARGIN_MS` remain before `MAX_HOLD_MS`, and re-checks the
-/// deadline after `allow_key_down` so a slow check that crosses `MAX_HOLD_MS`
-/// never posts a key after the 3 s limit. When `allow_key_down` is `None`
-/// (ordinary Auto/YOLO Input Grants), preserves ADR 0025 in-order replay.
+/// focus before every `KeyDown` with the exact remaining `Duration` before
+/// `MAX_HOLD_MS`, drops any `KeyDown` after a replayed `MouseDown`, and
+/// re-checks the deadline after `allow_key_down` so draining never exceeds the
+/// 3 s hold limit. When `allow_key_down` is `None` (ordinary Auto/YOLO Input
+/// Grants), preserves ADR 0025 in-order replay.
 fn send_with(
     held: &[(Kind, Held)],
     pointer: Option<(f64, f64)>,
     still_confirmed: &mut bool,
     saw_mouse_down: &mut bool,
     remaining_ms: &mut impl FnMut() -> u64,
-    allow_key_down: &mut Option<&mut dyn FnMut() -> bool>,
+    allow_key_down: &mut Option<&mut dyn FnMut(Duration) -> bool>,
     post: &mut impl FnMut(&CGEvent),
 ) -> usize {
     let mut discarded = 0;
@@ -490,9 +485,10 @@ fn send_with(
             let ok = if !*still_confirmed {
                 false
             } else if let Some(check) = allow_key_down.as_deref_mut() {
+                let left = remaining_ms();
                 !*saw_mouse_down
-                    && remaining_ms() > CHECKED_DRAIN_AX_MARGIN_MS
-                    && check()
+                    && left > 0
+                    && check(Duration::from_millis(left))
                     && remaining_ms() > 0
             } else {
                 true
@@ -1204,7 +1200,7 @@ mod tests {
         // MouseDown — in the initial batch or queued while draining — is dropped.
         let queued_late = std::cell::Cell::new(false);
         let mut posted = Vec::new();
-        let mut always_ok = || true;
+        let mut always_ok = |_: Duration| true;
         let stayed_confirmed = finish_matching(Some(id), None, true, Some(&mut always_ok), |ev| {
             let kind = CGEvent::r#type(Some(ev));
             posted.push(kind);
@@ -1268,14 +1264,16 @@ mod tests {
             ],
         );
 
-        // Deadline is `100 + 3000 = 3100 ms`. Key 1 starts at 2950 ms (150 ms
-        // left > 100 ms AX margin), and its AX check crosses to 3150 ms:
-        // post-check rejects key 1 AND skips key 2 without calling AX again.
+        // Deadline is `100 + 3000 = 3100 ms`. Key 1 starts at 2950 ms (passes
+        // remaining budget 150 ms to `check`), and its check crosses to 3150 ms:
+        // post-check rejects key 1 AND skips key 2 without calling `check` again.
         let now_ms = std::cell::Cell::new(2950u64);
         let ax_calls = std::cell::Cell::new(0usize);
+        let seen_budget = std::cell::Cell::new(Duration::ZERO);
         let mut posted = Vec::new();
-        let mut slow_check = || {
+        let mut slow_check = |budget: Duration| {
             ax_calls.set(ax_calls.get() + 1);
+            seen_budget.set(budget);
             now_ms.set(3150);
             true
         };
@@ -1289,11 +1287,12 @@ mod tests {
         );
         assert!(!stayed_confirmed);
         assert_eq!(ax_calls.get(), 1);
+        assert_eq!(seen_budget.get(), Duration::from_millis(150));
         assert_eq!(posted, vec![CGEventType::KeyUp]);
         let stats = last().expect("stats recorded");
         assert_eq!(stats.discarded, 2);
 
-        // Starting with <= 100 ms remaining skips AX completely and drops key 1.
+        // Starting at/past the deadline skips `check` completely and drops key 1.
         let mut armed2 = Armed::new();
         assert_eq!(
             armed2.see(ArmedEvent::Input(Kind::KeyDown), Mode::Auto, 100),
@@ -1309,7 +1308,7 @@ mod tests {
         );
         let ax_calls2 = std::cell::Cell::new(0usize);
         let mut posted2 = Vec::new();
-        let mut check2 = || {
+        let mut check2 = |_: Duration| {
             ax_calls2.set(ax_calls2.get() + 1);
             true
         };
@@ -1318,7 +1317,7 @@ mod tests {
             None,
             true,
             Some(&mut check2),
-            |_| 3010, // only 90 ms left <= 100 ms AX margin
+            |_| 3100, // 0 ms left
             |ev| posted2.push(CGEvent::r#type(Some(ev))),
         );
         assert!(!ok2);
