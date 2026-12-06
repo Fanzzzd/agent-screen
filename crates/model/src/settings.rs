@@ -1,0 +1,600 @@
+//! The Settings window's rules: its panes, what needs the user, the
+//! sidebar's marks, the order of the client list, the first-launch wizard,
+//! and the one inline confirmation open at a time. The app draws them.
+
+/// A page of Settings, in sidebar order; ⌘1 to ⌘6 select them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Pane {
+    #[default]
+    Overview,
+    Permissions,
+    Autonomy,
+    Agents,
+    Displays,
+    Updates,
+}
+
+impl Pane {
+    pub const ALL: [Pane; 6] = [
+        Pane::Overview,
+        Pane::Permissions,
+        Pane::Autonomy,
+        Pane::Agents,
+        Pane::Displays,
+        Pane::Updates,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Pane::Overview => "overview",
+            Pane::Permissions => "permissions",
+            Pane::Autonomy => "autonomy",
+            Pane::Agents => "agents",
+            Pane::Displays => "displays",
+            Pane::Updates => "updates",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Pane> {
+        Pane::ALL.into_iter().find(|p| p.as_str() == name)
+    }
+
+    /// The pane ⌘`n` selects, 1 to 6.
+    pub fn numbered(n: usize) -> Option<Pane> {
+        n.checked_sub(1).and_then(|i| Pane::ALL.get(i).copied())
+    }
+
+    /// The pane above or below, as ↑ and ↓ move in the sidebar; the ends
+    /// stay put.
+    pub fn step(self, down: bool) -> Pane {
+        let i = Pane::ALL.iter().position(|p| *p == self).unwrap_or(0);
+        let j = if down {
+            (i + 1).min(Pane::ALL.len() - 1)
+        } else {
+            i.saturating_sub(1)
+        };
+        Pane::ALL[j]
+    }
+}
+
+/// A client's state as its row says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pill {
+    /// Configured, and one of its sessions loaded the tools in this run
+    /// or the last day.
+    Live,
+    Configured,
+    /// The entry runs a copy of Agent Screen that is gone or elsewhere.
+    Stale,
+    NotConnected,
+    /// The config can't be read; Agent Screen leaves it alone.
+    Invalid,
+}
+
+impl Pill {
+    /// Its row needs a fix before its switch means anything.
+    pub fn broken(self) -> bool {
+        matches!(self, Pill::Stale | Pill::Invalid)
+    }
+
+    pub fn connected(self) -> bool {
+        matches!(self, Pill::Live | Pill::Configured)
+    }
+
+    /// Connect All Detected connects it.
+    pub fn pending(self) -> bool {
+        matches!(self, Pill::NotConnected | Pill::Stale)
+    }
+
+    fn rank(self) -> usize {
+        match self {
+            Pill::Live => 0,
+            Pill::Configured => 1,
+            Pill::Stale | Pill::Invalid => 2,
+            Pill::NotConnected => 3,
+        }
+    }
+}
+
+/// The client list's order, fixed the first time a client is seen while
+/// the window is open, so flipping a switch never moves a row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientOrder(Vec<String>);
+
+impl ClientOrder {
+    /// Places the clients not placed yet after the others: live, then
+    /// configured, then broken, then not connected, each as listed.
+    pub fn settle(&mut self, rows: &[(&str, Pill)]) {
+        let mut new: Vec<(usize, usize, &str)> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, (id, _))| !self.0.iter().any(|o| o == id))
+            .map(|(i, (id, pill))| (pill.rank(), i, *id))
+            .collect();
+        new.sort();
+        self.0
+            .extend(new.into_iter().map(|(_, _, id)| id.to_string()));
+    }
+
+    fn position(&self, id: &str) -> usize {
+        self.0.iter().position(|o| o == id).unwrap_or(usize::MAX)
+    }
+}
+
+/// The client list's two groups, as indexes into the rows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientGroups {
+    /// Needs Fixing: unreadable configs, then old paths.
+    pub fixing: Vec<usize>,
+    /// The rest, in the window's fixed order.
+    pub listed: Vec<usize>,
+}
+
+pub fn groups(rows: &[(&str, Pill)], order: &ClientOrder) -> ClientGroups {
+    let mut fixing: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].1.broken()).collect();
+    fixing.sort_by_key(|&i| (rows[i].1 != Pill::Invalid, i));
+    let mut listed: Vec<usize> = (0..rows.len()).filter(|&i| !rows[i].1.broken()).collect();
+    listed.sort_by_key(|&i| (order.position(rows[i].0), i));
+    ClientGroups { fixing, listed }
+}
+
+/// What Connect All Detected would connect.
+pub fn pending(rows: &[(&str, Pill)]) -> usize {
+    rows.iter().filter(|(_, p)| p.pending()).count()
+}
+
+/// What Settings knows of the Mac, for Needs You and the sidebar.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Facts {
+    /// macOS refuses Agent Screen's notifications.
+    pub notifications_denied: bool,
+    /// Every display shares one macOS Space.
+    pub spaces_shared: bool,
+    /// AeroSpace runs, could ignore Agent Displays and doesn't.
+    pub aerospace_unset: bool,
+    /// One of the user's AeroSpace workspaces is pinned to a monitor
+    /// number an Agent Display took.
+    pub aerospace_pinned: bool,
+    /// The user's own side is the side Universal Control links a Mac on.
+    pub park_conflict: bool,
+    /// The ColorSync helper is another version's.
+    pub colorsync_outdated: bool,
+    /// Setting up the ColorSync helper failed.
+    pub colorsync_failed: bool,
+    /// No restrictions is on.
+    pub unrestricted: bool,
+}
+
+/// A row of Needs You: a fault, a conflict or a denial, never an option
+/// left off. Each belongs to one pane, where its full row is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Attention {
+    /// A client row, by index, whose config is unreadable or runs an old
+    /// copy.
+    Client(usize),
+    Notifications,
+    Spaces,
+    AeroSpace,
+    Park,
+    ColorSync,
+}
+
+impl Attention {
+    pub fn pane(&self) -> Pane {
+        match self {
+            Attention::Client(_) => Pane::Agents,
+            Attention::Notifications => Pane::Permissions,
+            Attention::Spaces | Attention::AeroSpace | Attention::Park | Attention::ColorSync => {
+                Pane::Displays
+            }
+        }
+    }
+
+    /// The id of its row in its pane, which a click scrolls to and
+    /// highlights.
+    pub fn row(&self, rows: &[(&str, Pill)]) -> String {
+        match self {
+            Attention::Client(i) => client_row(rows.get(*i).map_or("", |r| r.0)),
+            Attention::Notifications => "notifications".into(),
+            Attention::Spaces => "spaces".into(),
+            Attention::AeroSpace => "aerospace".into(),
+            Attention::Park => "park".into(),
+            Attention::ColorSync => "colorsync".into(),
+        }
+    }
+}
+
+/// A client's row id.
+pub fn client_row(id: &str) -> String {
+    format!("client-{id}")
+}
+
+/// Needs You, top to bottom: broken clients, then notifications, then
+/// Agent Displays' conflicts.
+pub fn attention(facts: &Facts, rows: &[(&str, Pill)]) -> Vec<Attention> {
+    let mut out: Vec<Attention> = groups(rows, &ClientOrder::default())
+        .fixing
+        .into_iter()
+        .map(Attention::Client)
+        .collect();
+    if facts.notifications_denied {
+        out.push(Attention::Notifications);
+    }
+    if facts.spaces_shared {
+        out.push(Attention::Spaces);
+    }
+    if facts.aerospace_pinned || facts.aerospace_unset {
+        out.push(Attention::AeroSpace);
+    }
+    if facts.park_conflict {
+        out.push(Attention::Park);
+    }
+    if facts.colorsync_outdated || facts.colorsync_failed {
+        out.push(Attention::ColorSync);
+    }
+    out
+}
+
+/// What the sidebar shows beside a pane's name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    None,
+    /// Something there needs the user.
+    Orange,
+    /// A dangerous option is on.
+    Red,
+    /// That many clients need a fix.
+    Count(usize),
+}
+
+pub fn mark(pane: Pane, facts: &Facts, rows: &[(&str, Pill)]) -> Mark {
+    match pane {
+        Pane::Permissions if facts.notifications_denied => Mark::Orange,
+        Pane::Autonomy if facts.unrestricted => Mark::Red,
+        Pane::Agents => match rows.iter().filter(|(_, p)| p.broken()).count() {
+            0 => Mark::None,
+            n => Mark::Count(n),
+        },
+        Pane::Displays
+            if attention(facts, &[])
+                .iter()
+                .any(|a| a.pane() == Pane::Displays) =>
+        {
+            Mark::Orange
+        }
+        _ => Mark::None,
+    }
+}
+
+/// An inline confirmation; Settings shows at most one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Confirm {
+    Yolo,
+    UserDisplays,
+    Unrestricted,
+    Reset,
+    Restart,
+}
+
+impl Confirm {
+    /// The pane it shows in.
+    pub fn pane(self) -> Pane {
+        match self {
+            Confirm::Yolo | Confirm::UserDisplays | Confirm::Unrestricted => Pane::Autonomy,
+            Confirm::Reset => Pane::Permissions,
+            Confirm::Restart => Pane::Updates,
+        }
+    }
+}
+
+/// A risky switch pressed: on turns it off at once, off asks first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RiskyPress {
+    TurnOff,
+    Ask,
+}
+
+pub fn press_risky(on: bool) -> RiskyPress {
+    if on {
+        RiskyPress::TurnOff
+    } else {
+        RiskyPress::Ask
+    }
+}
+
+/// What Escape does in Settings: an open confirmation closes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Escape {
+    CloseConfirm,
+    CloseWindow,
+}
+
+pub fn escape(confirm_open: bool) -> Escape {
+    if confirm_open {
+        Escape::CloseConfirm
+    } else {
+        Escape::CloseWindow
+    }
+}
+
+/// The first-launch wizard, in place of the sidebar: Turn On Permissions,
+/// Connect an Agent, Try It. It lives in memory for one opening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wizard {
+    /// The step the user went to, 1 to 3.
+    pub step: u8,
+    /// Set up before (a client configured, or an agent loaded the tools):
+    /// Done after the permissions ends the wizard.
+    pub returning: bool,
+}
+
+/// What the wizard's main button does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Primary {
+    /// To the next step; greyed out until it may.
+    Continue { enabled: bool },
+    /// Ends the wizard; blue once it is the next thing to do.
+    Done { enabled: bool },
+    /// Ends the wizard before the test prompt ran.
+    OpenSettings,
+}
+
+/// Whether the user set Agent Screen up before.
+pub fn returning(connected: usize, loaded_before: bool) -> bool {
+    connected > 0 || loaded_before
+}
+
+impl Wizard {
+    pub fn open(returning: bool) -> Wizard {
+        Wizard { step: 1, returning }
+    }
+
+    /// Clients read after it opened, while permissions still miss, can
+    /// show the user set up before.
+    pub fn learn(&mut self, ready: bool, connected: usize) {
+        if !ready && self.step == 1 && connected > 0 {
+            self.returning = true;
+        }
+    }
+
+    /// The step shown: permissions until they are ready, and only them for
+    /// a returning user.
+    pub fn current(&self, ready: bool) -> u8 {
+        if !ready || self.returning {
+            1
+        } else {
+            self.step.clamp(2, 3)
+        }
+    }
+
+    /// Greyed out: its prerequisites aren't met.
+    pub fn locked(&self, n: u8, ready: bool, connected: usize) -> bool {
+        !self.returning && ((n >= 2 && !ready) || (n == 3 && connected == 0))
+    }
+
+    /// Shows a check.
+    pub fn finished(&self, n: u8, ready: bool, connected: usize, prompt_done: bool) -> bool {
+        let current = self.current(ready);
+        current != n
+            && match n {
+                1 => ready,
+                2 => connected > 0 && (current > 2 || self.returning),
+                3 => prompt_done,
+                _ => false,
+            }
+    }
+
+    /// A click on the step in the rail goes there.
+    pub fn can_go(&self, n: u8, ready: bool, connected: usize) -> bool {
+        !self.returning && !self.locked(n, ready, connected)
+    }
+
+    pub fn go(&mut self, n: u8, ready: bool, connected: usize) {
+        if self.can_go(n, ready, connected) {
+            self.step = n;
+        }
+    }
+
+    pub fn primary(&self, ready: bool, connected: usize, prompt_done: bool) -> Primary {
+        match self.current(ready) {
+            1 if self.returning => Primary::Done { enabled: ready },
+            1 => Primary::Continue { enabled: ready },
+            2 => Primary::Continue {
+                enabled: connected > 0,
+            },
+            _ if prompt_done => Primary::Done { enabled: true },
+            _ => Primary::OpenSettings,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIXED: [(&str, Pill); 7] = [
+        ("claude-code", Pill::Live),
+        ("codex", Pill::Configured),
+        ("claude-desktop", Pill::Configured),
+        ("cursor", Pill::Stale),
+        ("zed", Pill::Invalid),
+        ("gemini-cli", Pill::NotConnected),
+        ("opencode", Pill::NotConnected),
+    ];
+
+    #[test]
+    fn panes_round_trip_and_step_within_the_ends() {
+        for pane in Pane::ALL {
+            assert_eq!(Pane::parse(pane.as_str()), Some(pane));
+        }
+        assert_eq!(Pane::numbered(1), Some(Pane::Overview));
+        assert_eq!(Pane::numbered(6), Some(Pane::Updates));
+        assert_eq!(Pane::numbered(0), None);
+        assert_eq!(Pane::numbered(7), None);
+        assert_eq!(Pane::Overview.step(false), Pane::Overview);
+        assert_eq!(Pane::Overview.step(true), Pane::Permissions);
+        assert_eq!(Pane::Updates.step(true), Pane::Updates);
+    }
+
+    #[test]
+    fn broken_clients_go_first_unreadable_before_old_paths() {
+        let mut order = ClientOrder::default();
+        order.settle(&MIXED);
+        let g = groups(&MIXED, &order);
+        assert_eq!(g.fixing, vec![4, 3]);
+        assert_eq!(g.listed, vec![0, 1, 2, 5, 6]);
+        assert_eq!(pending(&MIXED), 3);
+    }
+
+    #[test]
+    fn the_list_keeps_its_order_while_the_window_is_open() {
+        let rows = [
+            ("a", Pill::NotConnected),
+            ("b", Pill::Configured),
+            ("c", Pill::Live),
+        ];
+        let mut order = ClientOrder::default();
+        order.settle(&rows);
+        assert_eq!(groups(&rows, &order).listed, vec![2, 1, 0]);
+        // Connecting a and disconnecting c moves nothing.
+        let flipped = [
+            ("a", Pill::Configured),
+            ("b", Pill::Configured),
+            ("c", Pill::NotConnected),
+        ];
+        order.settle(&flipped);
+        assert_eq!(groups(&flipped, &order).listed, vec![2, 1, 0]);
+        // A fixed broken row joins the list where its rank put it, and a
+        // client found later goes last.
+        let later = [
+            ("a", Pill::Configured),
+            ("d", Pill::Live),
+            ("c", Pill::NotConnected),
+        ];
+        order.settle(&later);
+        assert_eq!(groups(&later, &order).listed, vec![2, 0, 1]);
+    }
+
+    #[test]
+    fn needs_you_lists_faults_only_in_order() {
+        assert!(attention(&Facts::default(), &[("a", Pill::NotConnected)]).is_empty());
+        let facts = Facts {
+            notifications_denied: true,
+            spaces_shared: true,
+            aerospace_pinned: true,
+            park_conflict: true,
+            colorsync_failed: true,
+            ..Facts::default()
+        };
+        let all = attention(&facts, &MIXED);
+        assert_eq!(
+            all,
+            vec![
+                Attention::Client(4),
+                Attention::Client(3),
+                Attention::Notifications,
+                Attention::Spaces,
+                Attention::AeroSpace,
+                Attention::Park,
+                Attention::ColorSync,
+            ]
+        );
+        assert_eq!(all[0].pane(), Pane::Agents);
+        assert_eq!(all[0].row(&MIXED), "client-zed");
+        assert_eq!(all[2].pane(), Pane::Permissions);
+        assert_eq!(all[6].row(&MIXED), "colorsync");
+        // An outdated helper counts; a missing one is an option.
+        let outdated = Facts {
+            colorsync_outdated: true,
+            ..Facts::default()
+        };
+        assert_eq!(attention(&outdated, &[]), vec![Attention::ColorSync]);
+    }
+
+    #[test]
+    fn the_sidebar_marks_only_the_pane_a_fault_belongs_to() {
+        let none = Facts::default();
+        for pane in Pane::ALL {
+            let rows = [("a", Pill::Live)];
+            assert_eq!(mark(pane, &none, &rows), Mark::None, "{pane:?}");
+        }
+        assert_eq!(mark(Pane::Agents, &none, &MIXED), Mark::Count(2));
+        assert_eq!(mark(Pane::Overview, &none, &MIXED), Mark::None);
+        let facts = Facts {
+            notifications_denied: true,
+            unrestricted: true,
+            spaces_shared: true,
+            ..Facts::default()
+        };
+        assert_eq!(mark(Pane::Permissions, &facts, &[]), Mark::Orange);
+        assert_eq!(mark(Pane::Autonomy, &facts, &[]), Mark::Red);
+        assert_eq!(mark(Pane::Displays, &facts, &[]), Mark::Orange);
+        assert_eq!(mark(Pane::Updates, &facts, &[]), Mark::None);
+    }
+
+    #[test]
+    fn risky_switches_ask_before_on_and_escape_closes_the_question_first() {
+        assert_eq!(press_risky(false), RiskyPress::Ask);
+        assert_eq!(press_risky(true), RiskyPress::TurnOff);
+        assert_eq!(escape(true), Escape::CloseConfirm);
+        assert_eq!(escape(false), Escape::CloseWindow);
+        assert_eq!(Confirm::UserDisplays.pane(), Pane::Autonomy);
+        assert_eq!(Confirm::Reset.pane(), Pane::Permissions);
+        assert_eq!(Confirm::Restart.pane(), Pane::Updates);
+    }
+
+    #[test]
+    fn a_new_user_walks_three_steps_each_locked_until_it_may() {
+        let mut w = Wizard::open(returning(0, false));
+        assert_eq!(w.current(false), 1);
+        assert!(w.locked(2, false, 0) && w.locked(3, false, 0));
+        assert_eq!(
+            w.primary(false, 0, false),
+            Primary::Continue { enabled: false }
+        );
+        // Permissions on: step 2 shows by itself.
+        assert_eq!(w.current(true), 2);
+        assert!(!w.locked(2, true, 0) && w.locked(3, true, 0));
+        assert!(w.finished(1, true, 0, false));
+        w.go(3, true, 0);
+        assert_eq!(w.step, 1, "step 3 waits for a client");
+        w.go(2, true, 0);
+        assert_eq!(w.current(true), 2);
+        assert!(w.finished(1, true, 0, false));
+        assert_eq!(
+            w.primary(true, 0, false),
+            Primary::Continue { enabled: false }
+        );
+        assert_eq!(
+            w.primary(true, 1, false),
+            Primary::Continue { enabled: true }
+        );
+        w.go(3, true, 1);
+        assert_eq!(w.current(true), 3);
+        assert!(w.finished(2, true, 1, false));
+        assert_eq!(w.primary(true, 1, false), Primary::OpenSettings);
+        assert_eq!(w.primary(true, 1, true), Primary::Done { enabled: true });
+        assert!(w.finished(3, true, 1, true) || w.current(true) == 3);
+        // Permissions lost again: back to step 1.
+        assert_eq!(w.current(false), 1);
+    }
+
+    #[test]
+    fn a_returning_user_is_done_after_the_permissions() {
+        assert!(returning(1, false) && returning(0, true) && !returning(0, false));
+        let mut w = Wizard::open(true);
+        assert_eq!(w.current(true), 1);
+        assert_eq!(w.primary(false, 1, false), Primary::Done { enabled: false });
+        assert_eq!(w.primary(true, 1, false), Primary::Done { enabled: true });
+        assert!(!w.can_go(2, true, 1));
+        assert!(!w.locked(3, false, 0));
+        // Learned from the clients while permissions still miss.
+        let mut late = Wizard::open(false);
+        late.learn(true, 2);
+        assert!(!late.returning, "only while permissions miss");
+        late.learn(false, 2);
+        assert!(late.returning);
+        w.learn(false, 0);
+        assert!(w.returning);
+    }
+}

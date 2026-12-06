@@ -58,6 +58,7 @@ pub mod screen_edge;
 pub mod scroll;
 pub mod selection;
 pub mod session;
+pub mod settings;
 pub mod shared_app;
 pub mod spaces;
 pub mod spares;
