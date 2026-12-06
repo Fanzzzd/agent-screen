@@ -12039,9 +12039,10 @@ fn ended_error(
     reason: EndReason,
     own: bool,
 ) -> ControlError {
-    ControlError::ended(agent_screen_model::ended::ended_message(
-        id, kind, reason, own,
-    ))
+    ControlError::ended_for(
+        agent_screen_model::ended::ended_message(id, kind, reason, own),
+        own || reason == EndReason::ClosedByUser,
+    )
 }
 
 /// The error for the asking session's own display that ended during its
@@ -12058,9 +12059,10 @@ fn ended_during(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) -> Contro
     });
     match found {
         Some((kind, reason)) => ended_error(id, kind, reason, true),
-        None => ControlError::ended(format!(
-            "display {id} has ended; call create_display for a new one"
-        )),
+        None => ControlError::ended_for(
+            format!("display {id} has ended; call create_display for a new one"),
+            true,
+        ),
     }
 }
 

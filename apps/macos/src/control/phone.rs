@@ -64,12 +64,10 @@ pub(super) fn phone_for(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) -
 }
 
 fn ended(handle: DisplayId, reason: EndReason, own: bool) -> ControlError {
-    ControlError::ended(agent_screen_model::ended::ended_message(
-        handle,
-        DisplayKind::Phone,
-        reason,
-        own,
-    ))
+    ControlError::ended_for(
+        agent_screen_model::ended::ended_message(handle, DisplayKind::Phone, reason, own),
+        own || reason == EndReason::ClosedByUser,
+    )
 }
 
 /// The caller's phone behind `handle`, refusing a phone another session

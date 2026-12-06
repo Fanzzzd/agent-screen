@@ -258,7 +258,7 @@ fn map_ended_with_app(
 ) -> control::ControlError {
     if let Some(id) = display
         && error.code != "unavailable"
-        && error.code != "ended"
+        && !(error.code == "ended" && error.current_run)
         && let Some(kind) = ledger.ended_with_app(id as u64, session_key)
     {
         tools::ended_with_app(id, kind)
@@ -348,19 +348,22 @@ mod tests {
         assert_eq!(ledger.ended_with_app(1, "s"), Some(DisplayKind::User));
 
         let detach_msg = "the user detached screen 1, so stop working on the user's screen; ask the user before you call use_display again";
-        let ended = control::ControlError {
-            code: "ended".into(),
-            message: detach_msg.into(),
-        };
+        let ended = control::ControlError::new("ended", detach_msg).with_current_run(true);
         let mapped = map_ended_with_app(ended, Some(1), "s", &ledger);
         assert_eq!(mapped.code, "ended");
         assert_eq!(mapped.message, detach_msg);
 
+        // Another session's reuse + end_display (`current_run: false`) must NOT
+        // mask session `s`'s genuine app-quit error.
+        let other_ended = control::ControlError::new(
+            "ended",
+            "screen 1 has ended: the session that attached to it called end_display",
+        );
+        let mapped_other = map_ended_with_app(other_ended, Some(1), "s", &ledger);
+        assert!(mapped_other.message.contains("Agent Screen app quit"));
+
         // By contrast, "not_found" from the restarted app still maps to app quit.
-        let missing = control::ControlError {
-            code: "not_found".into(),
-            message: "screen 1 is not attached".into(),
-        };
+        let missing = control::ControlError::new("not_found", "screen 1 is not attached");
         let mapped_missing = map_ended_with_app(missing, Some(1), "s", &ledger);
         assert!(mapped_missing.message.contains("Agent Screen app quit"));
     }

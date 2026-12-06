@@ -777,24 +777,23 @@ mod tests {
 
     #[test]
     fn another_session_that_did_not_come_back_still_ended_with_the_app() {
-        let (file, dir) = file("other-session");
-        // Run 1 records session "s" on display 3; run 2 records session "t"
-        // on display 3 (separate runs so neither overwrites the other in
-        // `made`). In run 3 only "s" comes back and then ends.
-        let run1 = Ledger::persistent_with(file.clone(), identify, None);
-        run1.sync(&[live(3, "s", &[])]);
-        drop(run1);
+        // Seed both historical entries in separate earlier runs of one ledger
+        // so both resolve as app-quit before session "s" comes back.
+        let ledger = ledger();
+        ledger.connected();
+        ledger.made_display(3, DisplayKind::Virtual, "s", false);
+        ledger.connected();
+        ledger.made_display(3, DisplayKind::Virtual, "t", false);
+        ledger.connected();
+        assert_eq!(ledger.ended_with_app(3, "s"), Some(DisplayKind::Virtual));
+        assert_eq!(ledger.ended_with_app(3, "t"), Some(DisplayKind::Virtual));
 
-        let run2 = Ledger::persistent_with(file.clone(), identify, None);
-        run2.sync(&[live(3, "t", &[])]);
-        drop(run2);
-
-        let run3 = Ledger::persistent_with(file, identify, None);
-        run3.sync(&[live(3, "s", &[])]);
-        run3.sync(&[]);
-        assert_eq!(run3.ended_with_app(3, "s"), None);
-        assert_eq!(run3.ended_with_app(3, "t"), Some(DisplayKind::Virtual));
-        let _ = std::fs::remove_dir_all(&dir);
+        // Only "s" returns and then ends in the current run; "t" still ended
+        // with the app.
+        ledger.sync(&[live(3, "s", &[])]);
+        ledger.sync(&[]);
+        assert_eq!(ledger.ended_with_app(3, "s"), None);
+        assert_eq!(ledger.ended_with_app(3, "t"), Some(DisplayKind::Virtual));
     }
 
     #[test]

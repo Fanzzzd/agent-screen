@@ -31,6 +31,10 @@ pub struct ControlError {
     /// `unavailable` when the app is not running.
     pub code: String,
     pub message: String,
+    /// For `ended`: true when the current running app confirmed this ending
+    /// applies to the calling session (its own display or closed by the user),
+    /// so a surviving v1 host must not rewrite it as a prior-run app quit.
+    pub current_run: bool,
 }
 
 impl ControlError {
@@ -38,7 +42,13 @@ impl ControlError {
         Self {
             code: code.into(),
             message: message.into(),
+            current_run: false,
         }
+    }
+
+    pub fn with_current_run(mut self, current_run: bool) -> Self {
+        self.current_run = current_run;
+        self
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {
@@ -456,6 +466,12 @@ async fn receive(
                     .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or_default(),
+            )
+            .with_current_run(
+                error
+                    .get("currentRun")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             )),
             (Some(Value::Object(result)), None) => Ok(result.clone()),
             _ => Ok(Object::new()),
