@@ -7051,6 +7051,7 @@ async fn act(
             let forwarder = core.update(cx, |c, _| c.forwarder(id));
             let mut access = AxValues {
                 secure: false,
+                started: Instant::now(),
                 core,
                 element,
                 window,
@@ -7068,37 +7069,68 @@ async fn act(
             // needs no focus and no pasteboard.
             let forwarder = core.update(cx, |c, _| c.forwarder(id));
             let stopped = forwarder.clone();
-            let set = off_main(
-                cx,
-                Box::new(move |e| {
-                    let before = ax::string_attribute(e, "AXValue");
-                    ax::settable(e, "AXSelectedText")
-                        && ax::set_attribute(
-                            e,
-                            "AXSelectedText",
-                            &objc2_core_foundation::CFString::from_str(&value),
-                        )
-                        && super::values::inserted(
-                            before.as_deref(),
-                            &value,
-                            ax::string_attribute(e, "AXRole").as_deref()
-                                == Some("AXSecureTextField"),
-                            || ax::string_attribute(e, "AXValue"),
-                            || std::thread::sleep(super::values::INSERT_POLL),
-                            || stopped.agent_stopped(),
-                        )
-                }),
-            )
-            .await;
-            if !set && forwarder.agent_stopped() {
-                return Err(ControlError::takeover(format!(
-                    "the user took over display {id} during insert_text, and nothing more was sent; the text may already be in. Call wait_for_control to wait until they hand it back."
-                )));
+            enum InsertAttempt {
+                StoppedBeforeWrite,
+                Refused,
+                Polled(super::values::InsertOutcome),
             }
-            if !set {
-                return Err(ControlError::failed(
-                    "the element takes no inserted text; focus it and type instead",
-                ));
+            let item = ax::Sendable(element.clone());
+            let attempt = off(cx, move || {
+                let e = item.get();
+                if stopped.agent_stopped() {
+                    return InsertAttempt::StoppedBeforeWrite;
+                }
+                let before = ax::string_attribute(e, "AXValue");
+                let secure = ax::is_secure_field(e);
+                if !ax::settable(e, "AXSelectedText") {
+                    return InsertAttempt::Refused;
+                }
+                if stopped.agent_stopped() {
+                    return InsertAttempt::StoppedBeforeWrite;
+                }
+                if !ax::set_attribute(
+                    e,
+                    "AXSelectedText",
+                    &objc2_core_foundation::CFString::from_str(&value),
+                ) {
+                    return InsertAttempt::Refused;
+                }
+                let started = Instant::now();
+                InsertAttempt::Polled(super::values::inserted(
+                    before.as_deref(),
+                    &value,
+                    secure,
+                    || ax::string_attribute(e, "AXValue"),
+                    std::thread::sleep,
+                    || started.elapsed(),
+                    || stopped.agent_stopped(),
+                ))
+            })
+            .await;
+            match attempt {
+                InsertAttempt::StoppedBeforeWrite => {
+                    return Err(ControlError::takeover(format!(
+                        "the user took over display {id} during insert_text, and nothing was sent. Call wait_for_control to wait until they hand it back."
+                    )));
+                }
+                InsertAttempt::Polled(super::values::InsertOutcome::Stopped) => {
+                    return Err(ControlError::takeover(format!(
+                        "the user took over display {id} during insert_text, and nothing more was sent; the text may already be in. Call wait_for_control to wait until they hand it back."
+                    )));
+                }
+                InsertAttempt::Polled(super::values::InsertOutcome::Applied) => {
+                    if forwarder.agent_stopped() {
+                        return Err(ControlError::takeover(format!(
+                            "the user took over display {id} during insert_text, and nothing more was sent; the text may already be in. Call wait_for_control to wait until they hand it back."
+                        )));
+                    }
+                }
+                InsertAttempt::Refused
+                | InsertAttempt::Polled(super::values::InsertOutcome::Unchanged) => {
+                    return Err(ControlError::failed(
+                        "the element takes no inserted text; focus it and type instead",
+                    ));
+                }
             }
         }
         "increment" | "decrement" => {
@@ -7149,8 +7181,10 @@ fn popup_window(element: &ax::Element, fallback: WindowTarget) -> Option<WindowT
 /// set_value's AX and input calls on one element, each off the main
 /// thread, as an app may take up to the 1 s timeout to answer.
 struct AxValues<'a> {
-    /// Whether the element is a password field, known once `role` ran.
+    /// Whether the element is a password field (by role or subrole), known once
+    /// `role` ran.
     secure: bool,
+    started: Instant,
     core: &'a Entity<Core>,
     element: &'a ax::Element,
     window: WindowTarget,
@@ -7163,9 +7197,19 @@ struct AxValues<'a> {
 impl super::values::ValueAccess for AxValues<'_> {
     async fn role(&mut self) -> Option<String> {
         let item = ax::Sendable(self.element.clone());
-        let role = off(self.cx, move || ax::string_attribute(item.get(), "AXRole")).await;
-        self.secure = role.as_deref() == Some("AXSecureTextField");
+        let (role, secure) = off(self.cx, move || {
+            (
+                ax::string_attribute(item.get(), "AXRole"),
+                ax::is_secure_field(item.get()),
+            )
+        })
+        .await;
+        self.secure = secure;
         role
+    }
+
+    fn now(&self) -> Duration {
+        self.started.elapsed()
     }
 
     fn is_secure(&self) -> bool {

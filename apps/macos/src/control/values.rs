@@ -115,8 +115,11 @@ pub(super) trait ValueAccess {
     async fn read(&mut self) -> Option<String>;
     async fn confirm(&mut self) -> Confirm;
     async fn pause(&mut self, duration: Duration);
-    /// Whether the element is a password field, whose `AXValue` reads back
-    /// masked, so a read can't confirm a value set.
+    /// Monotonic elapsed clock for settle budgets; fakes advance it
+    /// deterministically in `read` and `pause` without real sleeps.
+    fn now(&self) -> Duration;
+    /// Whether the element is a password field (by role or subrole), whose
+    /// `AXValue` reads back masked, so a read can't confirm a value set.
     fn is_secure(&self) -> bool {
         false
     }
@@ -124,40 +127,64 @@ pub(super) trait ValueAccess {
 
 /// How often `insert_text` reads `AXValue` while an app applies the text.
 pub(super) const INSERT_POLL: Duration = Duration::from_millis(30);
-const INSERT_POLLS: u32 = 20;
+/// Maximum wall-clock budget `insert_text` spends waiting for readback.
+pub(super) const INSERT_BUDGET: Duration = Duration::from_millis(600);
+
+/// Outcome of polling `AXValue` after an `AXSelectedText` write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InsertOutcome {
+    Applied,
+    Stopped,
+    Unchanged,
+}
 
 /// Whether text inserted through `AXSelectedText` shows in `AXValue`. An
-/// app may show it a moment after the write returns, so read up to
-/// `INSERT_POLLS` times, `pause`ing between reads, and give up once the
-/// user takes over. A password field reads back masked, so its write is
-/// trusted, as an element with no readable value is.
+/// app may show it a moment after the write returns, so poll within
+/// `INSERT_BUDGET` (clamping each sleep to remaining time so slow AX reads
+/// cannot overrun the budget), checking Takeover before and after every
+/// read. Once a readable value has been seen (`before` or any poll), a
+/// subsequent `None` (AX timeout) never counts as success.
 pub(super) fn inserted(
     before: Option<&str>,
     value: &str,
     secure: bool,
     mut read: impl FnMut() -> Option<String>,
-    mut pause: impl FnMut(),
+    mut pause: impl FnMut(Duration),
+    elapsed: impl Fn() -> Duration,
     stopped: impl Fn() -> bool,
-) -> bool {
+) -> InsertOutcome {
+    if stopped() {
+        return InsertOutcome::Stopped;
+    }
     if value.is_empty() || secure {
-        return true;
+        return InsertOutcome::Applied;
     }
-    for poll in 0..=INSERT_POLLS {
-        if poll > 0 {
-            if stopped() {
-                return false;
-            }
-            pause();
+    let mut saw_readable = before.is_some();
+    loop {
+        if stopped() {
+            return InsertOutcome::Stopped;
         }
-        match read() {
-            None => return true,
-            Some(now) if Some(now.as_str()) != before && now.contains(value.trim()) => {
-                return true;
-            }
-            Some(_) => {}
+        let now = read();
+        if stopped() {
+            return InsertOutcome::Stopped;
         }
+        if now.is_some() {
+            saw_readable = true;
+        }
+        match now {
+            None if !saw_readable => return InsertOutcome::Applied,
+            Some(ref text) if Some(text.as_str()) != before && text.contains(value.trim()) => {
+                return InsertOutcome::Applied;
+            }
+            _ => {}
+        }
+        let gone = elapsed();
+        if gone >= INSERT_BUDGET {
+            return InsertOutcome::Unchanged;
+        }
+        let wait = INSERT_POLL.min(INSERT_BUDGET.saturating_sub(gone));
+        pause(wait);
     }
-    false
 }
 
 /// `act`, unless the user took over since the caller looked.
@@ -464,36 +491,50 @@ async fn attribute(
         Set::Refused => false,
         Set::Sent => true,
     };
-    // A password field reads back masked: the set is all there is to trust.
-    if sent && access.is_secure() {
-        return Ok(());
+    // A password field reads back masked: trust `Set::Sent`, and fail
+    // immediately on `Set::Refused` so an old mask cannot falsely match.
+    if access.is_secure() {
+        return if sent {
+            Ok(())
+        } else {
+            Err(ControlError::failed(format!(
+                "the password field refused the value {value:?}; focus it and type instead"
+            )))
+        };
     }
     // Some elements, static text among them, report success and keep their
     // value; others report an error and change: read it back. An app may
     // apply the value a moment after the call returns, so keep reading until
     // it shows it or `APPLY` is over.
-    let deadline = Instant::now() + APPLY;
-    let polls = (APPLY.as_millis() / APPLY_POLL.as_millis()) as u32;
+    let deadline = access.now() + APPLY;
+    let mut saw_readable = false;
     let mut shown = access.read().await;
     check(access, display)?;
-    for _ in 0..polls {
+    loop {
+        if shown.is_some() {
+            saw_readable = true;
+        }
         match &shown {
             Some(now) if same(now, value) => return Ok(()),
-            // A combo box is confirmed only once it shows the value.
-            None if sent && !combo => return Ok(()),
+            // A combo box is confirmed only once it shows the value. For other
+            // elements, accept unreadable `None` only when no prior poll saw a
+            // readable value (otherwise `None` is a read timeout after mismatch).
+            None if sent && !combo && !saw_readable => return Ok(()),
             _ => {}
         }
-        if Instant::now() >= deadline {
+        let now = access.now();
+        if now >= deadline {
             break;
         }
-        access.pause(APPLY_POLL).await;
+        let wait = APPLY_POLL.min(deadline.saturating_sub(now));
+        access.pause(wait).await;
         check(access, display)?;
         shown = access.read().await;
         check(access, display)?;
     }
     match shown {
         Some(shown) if same(&shown, value) => Ok(()),
-        None if sent && !combo => Ok(()),
+        None if sent && !combo && !saw_readable => Ok(()),
         shown if sent => Err(ControlError::failed(format!(
             "set the element's value to {value:?}, but it shows {}; the app may have changed or rejected it. Inspect it before retrying",
             shown_text(&shown)
@@ -561,6 +602,9 @@ mod tests {
         stop_at: Option<&'static str>,
         stopped: bool,
         secure: bool,
+        clock: Duration,
+        read_cost: Duration,
+        pauses: Vec<Duration>,
         facts: PopupFacts,
         page: PageChoice,
         typed: Option<Typed>,
@@ -578,6 +622,9 @@ mod tests {
                 stop_at: None,
                 stopped: false,
                 secure: false,
+                clock: Duration::ZERO,
+                read_cost: Duration::ZERO,
+                pauses: Vec::new(),
                 facts: PopupFacts {
                     in_web_page: Some(false),
                     engine: Some(Engine::WebKit),
@@ -632,6 +679,7 @@ mod tests {
         }
         async fn read(&mut self) -> Option<String> {
             self.step("read");
+            self.clock += self.read_cost;
             let next = self.reads.pop_front().flatten();
             // The last answer holds.
             if self.reads.is_empty() {
@@ -644,8 +692,13 @@ mod tests {
             let confirm = self.confirm;
             unless_stopped(|| self.stopped, || confirm).unwrap_or(Confirm::Stopped)
         }
-        async fn pause(&mut self, _: Duration) {
+        async fn pause(&mut self, duration: Duration) {
             self.step("pause");
+            self.clock += duration;
+            self.pauses.push(duration);
+        }
+        fn now(&self) -> Duration {
+            self.clock
         }
         fn is_secure(&self) -> bool {
             self.secure
@@ -1137,12 +1190,53 @@ mod tests {
     }
 
     #[test]
-    fn a_password_field_is_trusted_without_a_readback() {
+    fn a_password_field_trusts_sent_and_fails_on_refused_without_mask_match() {
         let mut fake = field(&[Some("\u{2022}\u{2022}\u{2022}\u{2022}")]);
-        fake.role = Some("AXSecureTextField");
+        fake.role = Some("AXTextField"); // e.g. web input with AXSecureTextField subrole
         fake.secure = true;
         run(&mut fake, "hunter2").unwrap();
         assert_eq!(reads(&fake), 0);
+
+        // Even if the requested value equals the old mask, `Set::Refused` must fail.
+        let mut fake = field(&[Some("\u{2022}\u{2022}\u{2022}\u{2022}")]);
+        fake.secure = true;
+        fake.set = Set::Refused;
+        let err = run(&mut fake, "\u{2022}\u{2022}\u{2022}\u{2022}").unwrap_err();
+        assert!(err.message.contains("refused"), "{}", err.message);
+        assert_eq!(reads(&fake), 0);
+    }
+
+    #[test]
+    fn a_takeover_during_a_matching_read_still_reports_takeover() {
+        let mut fake = field(&[Some("new")]);
+        fake.stop_at = Some("read");
+        let err = run(&mut fake, "new").unwrap_err();
+        assert!(err.message.contains("took over"), "{}", err.message);
+    }
+
+    #[test]
+    fn a_timeout_none_after_an_observed_mismatch_never_succeeds() {
+        let mut fake = field(&[Some("old"), None]);
+        let err = run(&mut fake, "new").unwrap_err();
+        assert!(err.message.contains("no readable value"), "{}", err.message);
+    }
+
+    #[test]
+    fn slow_ax_reads_stop_set_value_at_the_budget_and_clamp_sleep() {
+        // Two 550 ms reads consume 1100 ms; next sleep clamps to 100 ms?
+        // Actually after read 1 (550 ms), pause is 40 ms (590 ms); after read 2 (1140 ms),
+        // pause clamps to 40 ms (1180 ms); read 3 hits 1730 ms >= 1200 ms -> breaks!
+        let mut fake = field(&[Some("old")]);
+        fake.read_cost = Duration::from_millis(550);
+        let err = run(&mut fake, "new").unwrap_err();
+        assert!(err.message.contains("shows \"old\""), "{}", err.message);
+        assert_eq!(reads(&fake), 3);
+
+        // Near-budget read (1185 ms) clamps final pause to 15 ms instead of 40 ms.
+        let mut fake = field(&[Some("old")]);
+        fake.read_cost = Duration::from_millis(1185);
+        let _ = run(&mut fake, "new").unwrap_err();
+        assert_eq!(fake.pauses, vec![Duration::from_millis(15)]);
     }
 
     #[test]
@@ -1165,23 +1259,31 @@ mod tests {
     }
 
     /// `inserted` over a field that shows `reads` in turn, the last one for
-    /// good; `stop_after` polls end with the user taking over.
-    fn insert(
+    /// good; `stop_on_read` triggers Takeover during that 1-based read.
+    fn insert_sim(
         before: Option<&str>,
         value: &str,
         secure: bool,
         reads: &[Option<&str>],
-        stop_after: usize,
-    ) -> (bool, usize) {
-        let pauses = std::cell::Cell::new(0);
-        let at = std::cell::Cell::new(0);
-        let found = inserted(
+        read_cost: Duration,
+        stop_after_pauses: usize,
+        stop_during_read: Option<usize>,
+    ) -> (InsertOutcome, usize, Duration) {
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let pauses = std::cell::Cell::new(0usize);
+        let at = std::cell::Cell::new(0usize);
+        let stopped_flag = std::cell::Cell::new(false);
+        let outcome = inserted(
             before,
             value,
             secure,
             || {
                 let i = at.get();
                 at.set(i + 1);
+                clock.set(clock.get() + read_cost);
+                if stop_during_read == Some(i + 1) {
+                    stopped_flag.set(true);
+                }
                 reads
                     .get(i)
                     .or(reads.last())
@@ -1189,55 +1291,133 @@ mod tests {
                     .flatten()
                     .map(Into::into)
             },
-            || pauses.set(pauses.get() + 1),
-            || pauses.get() >= stop_after,
+            |wait| {
+                clock.set(clock.get() + wait);
+                pauses.set(pauses.get() + 1);
+                if pauses.get() >= stop_after_pauses {
+                    stopped_flag.set(true);
+                }
+            },
+            || clock.get(),
+            || stopped_flag.get(),
         );
-        (found, at.get())
+        (outcome, at.get(), clock.get())
     }
 
     #[test]
     fn inserted_text_shown_late_is_confirmed() {
-        let (ok, reads) = insert(
+        let (out, reads, _) = insert_sim(
             Some("a"),
             "b",
             false,
             &[Some("a"), Some("a"), Some("ab")],
+            Duration::ZERO,
             usize::MAX,
+            None,
         );
-        assert!(ok);
+        assert_eq!(out, InsertOutcome::Applied);
         assert_eq!(reads, 3);
     }
 
     #[test]
     fn inserted_text_in_a_password_field_is_trusted() {
-        let (ok, reads) = insert(
+        let (out, reads, _) = insert_sim(
             Some(""),
             "pw",
             true,
             &[Some("\u{2022}\u{2022}")],
+            Duration::ZERO,
             usize::MAX,
+            None,
         );
-        assert!(ok);
+        assert_eq!(out, InsertOutcome::Applied);
         assert_eq!(reads, 0);
     }
 
     #[test]
-    fn inserted_text_that_never_shows_fails() {
-        let (ok, reads) = insert(Some("a"), "b", false, &[Some("a")], usize::MAX);
-        assert!(!ok);
-        assert_eq!(reads, INSERT_POLLS as usize + 1);
-    }
+    fn inserted_text_that_never_shows_fails_within_budget() {
+        let (out, reads, elapsed) = insert_sim(
+            Some("a"),
+            "b",
+            false,
+            &[Some("a")],
+            Duration::ZERO,
+            usize::MAX,
+            None,
+        );
+        assert_eq!(out, InsertOutcome::Unchanged);
+        assert_eq!(elapsed, INSERT_BUDGET);
+        assert_eq!(reads, 21);
 
-    #[test]
-    fn an_element_with_no_readable_value_is_trusted() {
-        assert!(insert(Some("a"), "b", false, &[None], usize::MAX).0);
-        assert!(insert(None, "", false, &[Some("a")], usize::MAX).0);
-    }
-
-    #[test]
-    fn a_takeover_ends_the_insert_wait() {
-        let (ok, reads) = insert(Some("a"), "b", false, &[Some("a")], 1);
-        assert!(!ok);
+        // Slow AX reads (350 ms each) stop after 2 reads (700 ms) instead of 21.
+        let (out, reads, _) = insert_sim(
+            Some("a"),
+            "b",
+            false,
+            &[Some("a")],
+            Duration::from_millis(350),
+            usize::MAX,
+            None,
+        );
+        assert_eq!(out, InsertOutcome::Unchanged);
         assert_eq!(reads, 2);
+    }
+
+    #[test]
+    fn insert_none_only_succeeds_when_never_readable() {
+        // Truly unreadable element (before = None, read = None) -> Applied.
+        assert_eq!(
+            insert_sim(None, "b", false, &[None], Duration::ZERO, usize::MAX, None).0,
+            InsertOutcome::Applied
+        );
+        // Empty input -> Applied.
+        assert_eq!(
+            insert_sim(
+                None,
+                "",
+                false,
+                &[Some("a")],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::Applied
+        );
+        // Readable before (`Some("a")`), then AX timeout (`None`) -> must NOT succeed!
+        assert_eq!(
+            insert_sim(
+                Some("a"),
+                "b",
+                false,
+                &[None],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::Unchanged
+        );
+    }
+
+    #[test]
+    fn takeover_during_pause_or_matching_read_stops_insert() {
+        let (out, reads, _) =
+            insert_sim(Some("a"), "b", false, &[Some("a")], Duration::ZERO, 1, None);
+        assert_eq!(out, InsertOutcome::Stopped);
+        assert_eq!(reads, 1);
+
+        // Takeover occurring during a matching read must report Stopped, not Applied.
+        let (out, reads, _) = insert_sim(
+            Some("a"),
+            "b",
+            false,
+            &[Some("ab")],
+            Duration::ZERO,
+            usize::MAX,
+            Some(1),
+        );
+        assert_eq!(out, InsertOutcome::Stopped);
+        assert_eq!(reads, 1);
     }
 }

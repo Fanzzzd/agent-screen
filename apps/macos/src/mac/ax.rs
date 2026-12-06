@@ -2304,25 +2304,62 @@ pub fn focused_text(target: WindowTarget) -> Option<Element> {
         })
 }
 
+/// What `AXFocusedUIElement` tells `select_all` about the target window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusedState {
+    /// No `AXFocusedUIElement` exists in the app.
+    None,
+    /// Focused element is confirmed in another window while this app is in
+    /// the background.
+    OtherBackgroundWindow,
+    /// Focused element is in another window while this app is frontmost
+    /// (the user's window): never write `AXFocused` on `first_text`.
+    OtherFrontWindow,
+    /// Focused element exists, and its owning window could not be read:
+    /// leave focus alone rather than moving it to `first_text`.
+    OwnerUnknown,
+    /// Focused element is in `target.window_id` (directly or via its
+    /// enclosing sheet), and whether it holds a string `AXValue`.
+    InTarget { has_text: bool },
+}
+
 /// Where `select_all` looks for the text to select.
 #[derive(Debug, PartialEq, Eq)]
 enum SelectAllTarget {
     /// The focused element of the window, which holds text.
     Focused,
-    /// The window has a focused element that holds no text: the caller posts
-    /// cmd+a to it, and focus stays where it is.
+    /// Leave focus where it is and let the caller post cmd+a (or run its
+    /// reachability check).
     Key,
     /// Nothing in the window has focus: take its first text field.
     FirstText,
 }
 
-/// `in_window` is whether the focused element in the target window holds a
-/// string `AXValue`, None when no element of that window is focused.
-fn select_all_target(in_window: Option<bool>) -> SelectAllTarget {
-    match in_window {
-        Some(true) => SelectAllTarget::Focused,
-        Some(false) => SelectAllTarget::Key,
-        None => SelectAllTarget::FirstText,
+fn select_all_target(state: FocusedState) -> SelectAllTarget {
+    match state {
+        FocusedState::InTarget { has_text: true } => SelectAllTarget::Focused,
+        FocusedState::InTarget { has_text: false }
+        | FocusedState::OwnerUnknown
+        | FocusedState::OtherFrontWindow => SelectAllTarget::Key,
+        FocusedState::None | FocusedState::OtherBackgroundWindow => SelectAllTarget::FirstText,
+    }
+}
+
+fn classify_select_all_focus(
+    has_focused_element: bool,
+    owner_window_id: Option<u32>,
+    target_window_id: u32,
+    app_is_frontmost: bool,
+    has_text: bool,
+) -> FocusedState {
+    if !has_focused_element {
+        return FocusedState::None;
+    }
+    match owner_window_id {
+        Some(id) if id == target_window_id => FocusedState::InTarget { has_text },
+        Some(_) if app_is_frontmost => FocusedState::OtherFrontWindow,
+        Some(_) => FocusedState::OtherBackgroundWindow,
+        None => FocusedState::OwnerUnknown,
     }
 }
 
@@ -2331,23 +2368,27 @@ fn select_all_target(in_window: Option<bool>) -> SelectAllTarget {
 /// background doesn't have, so neither its menu item nor a posted cmd+a
 /// selects anything there.
 pub fn select_all(target: WindowTarget) -> bool {
-    // The app's focused element may be in another of its windows, the
-    // user's: it counts only when it is in this one.
-    let in_window = element_attribute(&application(target.pid), "AXFocusedUIElement").filter(|e| {
-        element_attribute(e, "AXWindow")
-            .and_then(|w| window_id(&w))
-            .is_some_and(|id| id == target.window_id)
-    });
-    let has_text = in_window
-        .as_ref()
-        .map(|e| string_attribute(e, "AXValue").is_some());
-    let focused = match select_all_target(has_text) {
-        SelectAllTarget::Focused => in_window,
-        // A list, table, button or canvas has focus: leave it there and let
-        // the caller post cmd+a to it.
+    // Check `enclosing_window_id` first so elements inside a modal sheet
+    // match the sheet's own window ID instead of the host window's `AXWindow`.
+    let focused_el = element_attribute(&application(target.pid), "AXFocusedUIElement");
+    let state = match &focused_el {
+        None => FocusedState::None,
+        Some(el) => {
+            let owner = enclosing_window_id(el)
+                .or_else(|| element_attribute(el, "AXWindow").and_then(|w| window_id(&w)));
+            let is_front = super::input::front() == Some(target.pid);
+            let has_text =
+                owner == Some(target.window_id) && string_attribute(el, "AXValue").is_some();
+            classify_select_all_focus(true, owner, target.window_id, is_front, has_text)
+        }
+    };
+    let focused = match select_all_target(state) {
+        SelectAllTarget::Focused => focused_el,
+        // A non-text element has focus, ownership is unreadable, or another
+        // window of a frontmost app holds focus: leave focus untouched.
         SelectAllTarget::Key => return false,
-        // An app that hasn't had a click yet may have no focused element:
-        // take the window's first text field and focus it.
+        // A background app with no focused element in this window: take the
+        // window's first text field and focus it.
         SelectAllTarget::FirstText => {
             let window = window_or_sheet(target);
             window.and_then(|window| {
@@ -2925,12 +2966,36 @@ mod focus_tests {
     use std::cell::Cell;
 
     #[test]
-    fn select_all_keeps_a_focused_element_without_text() {
-        assert_eq!(select_all_target(Some(true)), SelectAllTarget::Focused);
-        // A list, table or button has focus: cmd+a goes to it.
-        assert_eq!(select_all_target(Some(false)), SelectAllTarget::Key);
-        // Only a window with no focused element gets its first text field.
-        assert_eq!(select_all_target(None), SelectAllTarget::FirstText);
+    fn select_all_preserves_focus_on_non_text_unknown_owner_and_front_other_window() {
+        // Text field in target window (or sheet whose enclosing_window_id matches target).
+        assert_eq!(
+            select_all_target(classify_select_all_focus(true, Some(20), 20, false, true)),
+            SelectAllTarget::Focused
+        );
+        // Non-text element (list, table, button, canvas) in target window -> Key.
+        assert_eq!(
+            select_all_target(classify_select_all_focus(true, Some(20), 20, false, false)),
+            SelectAllTarget::Key
+        );
+        // Focused element exists, but its owning window is unreadable -> Key (no hijack).
+        assert_eq!(
+            select_all_target(classify_select_all_focus(true, None, 20, false, false)),
+            SelectAllTarget::Key
+        );
+        // Another window of a frontmost app holds focus -> Key (no hijack).
+        assert_eq!(
+            select_all_target(classify_select_all_focus(true, Some(10), 20, true, true)),
+            SelectAllTarget::Key
+        );
+        // Background app with no focused element, or focused in another background window -> FirstText.
+        assert_eq!(
+            select_all_target(classify_select_all_focus(false, None, 20, false, false)),
+            SelectAllTarget::FirstText
+        );
+        assert_eq!(
+            select_all_target(classify_select_all_focus(true, Some(10), 20, false, true)),
+            SelectAllTarget::FirstText
+        );
     }
 
     fn early(resets: &Cell<u32>, bail: bool) -> Option<u32> {
