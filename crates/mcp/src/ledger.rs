@@ -202,7 +202,9 @@ impl Ledger {
         }
         let mut state = self.state.lock().unwrap();
         let run = state.run;
-        state.seen_this_run.insert((id, session.to_string()));
+        if Self::has_prior_run(&state, id, session) {
+            state.seen_this_run.insert((id, session.to_string()));
+        }
         let entry = state.made.entry((id, run)).or_default();
         if !reused || entry.session != session || entry.kind != kind {
             *entry = Made {
@@ -247,7 +249,9 @@ impl Ledger {
             }
         });
         for l in live {
-            state.seen_this_run.insert((l.display, l.session.clone()));
+            if Self::has_prior_run(&state, l.display, &l.session) {
+                state.seen_this_run.insert((l.display, l.session.clone()));
+            }
             let known = before.get(&l.display).filter(|m| m.session == l.session);
             let started = l
                 .apps
@@ -273,6 +277,16 @@ impl Ledger {
             );
         }
         self.save(&state);
+    }
+
+    /// Whether any earlier run recorded display `id` for `session`. Limiting
+    /// `seen_this_run` to pairs with a prior-run entry bounds its memory by
+    /// the size of the previous ledger.
+    fn has_prior_run(state: &State, id: u64, session: &str) -> bool {
+        state
+            .made
+            .iter()
+            .any(|(&(d, r), m)| d == id && r < state.run && m.session == session)
     }
 
     /// Whether a display session `session` made ended when the app quit:
@@ -764,15 +778,22 @@ mod tests {
     #[test]
     fn another_session_that_did_not_come_back_still_ended_with_the_app() {
         let (file, dir) = file("other-session");
-        let first = Ledger::persistent_with(file.clone(), identify, None);
-        first.sync(&[live(3, "s", &[]), live(3, "t", &[])]);
-        drop(first);
+        // Run 1 records session "s" on display 3; run 2 records session "t"
+        // on display 3 (separate runs so neither overwrites the other in
+        // `made`). In run 3 only "s" comes back and then ends.
+        let run1 = Ledger::persistent_with(file.clone(), identify, None);
+        run1.sync(&[live(3, "s", &[])]);
+        drop(run1);
 
-        let second = Ledger::persistent_with(file, identify, None);
-        second.sync(&[live(3, "s", &[])]);
-        second.sync(&[]);
-        assert_eq!(second.ended_with_app(3, "s"), None);
-        assert_eq!(second.ended_with_app(3, "t"), Some(DisplayKind::Virtual));
+        let run2 = Ledger::persistent_with(file.clone(), identify, None);
+        run2.sync(&[live(3, "t", &[])]);
+        drop(run2);
+
+        let run3 = Ledger::persistent_with(file, identify, None);
+        run3.sync(&[live(3, "s", &[])]);
+        run3.sync(&[]);
+        assert_eq!(run3.ended_with_app(3, "s"), None);
+        assert_eq!(run3.ended_with_app(3, "t"), Some(DisplayKind::Virtual));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
