@@ -113,10 +113,10 @@ pub(super) trait ValueAccess {
     async fn type_popup(&mut self, keys: &str) -> Typed;
     async fn set(&mut self, value: &str) -> Set;
     async fn read(&mut self) -> Option<String>;
-    /// Read `AXValue` only while `self.now() < deadline` with each individual
-    /// read capped to `READ_SLICE` (so Takeover interrupts promptly instead of
-    /// waiting out the whole settle budget), returning `StringRead::Unavailable`
-    /// on timeout/deadline/error rather than `NoValue`.
+    /// Read `AXValue` while `self.now() < deadline` by keeping one AX read in
+    /// flight for the full remaining budget while checking Takeover every
+    /// `READ_SLICE`, returning `StringRead::Unavailable` on timeout, deadline,
+    /// Takeover, or error rather than `NoValue`.
     async fn read_until(&mut self, deadline: Duration) -> crate::mac::ax::StringRead;
     async fn confirm(&mut self) -> Confirm;
     async fn pause(&mut self, duration: Duration);
@@ -140,21 +140,26 @@ pub(super) const INSERT_BUDGET: Duration = Duration::from_millis(600);
 pub(super) enum InsertOutcome {
     Applied,
     Stopped,
+    /// Readback confirmed `AXValue` stayed unchanged: safe to suggest typing.
     Unchanged,
+    /// Write succeeded, but Accessibility timed out or errored before
+    /// confirming whether the text landed: caller must inspect before retrying
+    /// rather than blindly typing again.
+    TimedOut,
 }
 
 /// Shortest remaining budget worth starting an AX read for (matches
 /// `ax::MIN_READ_TIMEOUT` so a sub-10 ms remainder is never rounded up past
 /// the caller's deadline).
 const MIN_READ_BUDGET: Duration = crate::mac::ax::MIN_READ_TIMEOUT;
-/// Maximum timeout for any single AX readback slice so Takeover interrupts
-/// promptly instead of waiting out the entire 600 ms / 1200 ms settle budget.
+/// How often an in-flight AX readback checks for Takeover so a hung read
+/// interrupts promptly without restarting a slower-than-100 ms AX call.
 pub(super) const READ_SLICE: Duration = Duration::from_millis(100);
 
 /// Whether text inserted through `AXSelectedText` shows in `AXValue`. An
 /// app may show it a moment after the write returns, so poll strictly within
-/// `INSERT_BUDGET`: cap each AX read slice to `remaining.min(READ_SLICE)` so
-/// slow AX IPCs cannot overrun the budget or block Takeover, never start a
+/// `INSERT_BUDGET`: pass the full remaining budget to `read` (keeping one AX
+/// read in flight while checking Takeover every `READ_SLICE`), never start a
 /// read with less than `MIN_READ_BUDGET` left, and check Takeover before and
 /// after every read. Only a confirmed `StringRead::NoValue` (never
 /// `Unavailable` / timeout, and never after a readable value was seen) counts
@@ -176,15 +181,20 @@ pub(super) fn inserted(
         return InsertOutcome::Applied;
     }
     let mut saw_readable = before.is_some();
+    let mut last_unavailable = false;
     loop {
         if stopped() {
             return InsertOutcome::Stopped;
         }
         let remaining = INSERT_BUDGET.saturating_sub(elapsed());
         if remaining < MIN_READ_BUDGET {
-            return InsertOutcome::Unchanged;
+            return if last_unavailable {
+                InsertOutcome::TimedOut
+            } else {
+                InsertOutcome::Unchanged
+            };
         }
-        let now = read(remaining.min(READ_SLICE));
+        let now = read(remaining);
         if stopped() {
             return InsertOutcome::Stopped;
         }
@@ -192,15 +202,25 @@ pub(super) fn inserted(
             StringRead::NoValue if !saw_readable => return InsertOutcome::Applied,
             StringRead::Text(ref text) => {
                 saw_readable = true;
+                last_unavailable = false;
                 if Some(text.as_str()) != before && text.contains(value.trim()) {
                     return InsertOutcome::Applied;
                 }
             }
-            StringRead::NoValue | StringRead::Unavailable => {}
+            StringRead::NoValue => {
+                last_unavailable = false;
+            }
+            StringRead::Unavailable => {
+                last_unavailable = true;
+            }
         }
         let remaining = INSERT_BUDGET.saturating_sub(elapsed());
         if remaining < INSERT_POLL + MIN_READ_BUDGET {
-            return InsertOutcome::Unchanged;
+            return if last_unavailable {
+                InsertOutcome::TimedOut
+            } else {
+                InsertOutcome::Unchanged
+            };
         }
         pause(INSERT_POLL);
     }
@@ -524,8 +544,8 @@ async fn attribute(
     // Some elements, static text among them, report success and keep their
     // value; others report an error and change: read it back. An app may
     // apply the value a moment after the call returns, so keep reading strictly
-    // within `APPLY`, capping each read slice to `READ_SLICE` so Takeover
-    // interrupts promptly, and only accepting `StringRead::NoValue` (never
+    // within `APPLY` (keeping one AX read in flight while checking Takeover
+    // every `READ_SLICE`), and only accepting `StringRead::NoValue` (never
     // `StringRead::Unavailable` from a timeout or deadline) as unreadable.
     use crate::mac::ax::StringRead;
     let deadline = access.now() + APPLY;
@@ -729,17 +749,27 @@ mod tests {
             if remaining < MIN_READ_BUDGET {
                 return StringRead::Unavailable;
             }
-            let slice = remaining.min(READ_SLICE);
-            self.read_budgets.push(slice);
-            let spent = self.read_cost.min(slice);
-            self.clock += spent;
+            // Keep one AX read in flight up to the FULL remaining budget (so a
+            // 150 ms read completes on attempt #1 instead of restarting every
+            // 100 ms), while checking Takeover at `READ_SLICE` (100 ms) steps.
+            self.read_budgets.push(remaining);
+            let target_spent = self.read_cost.min(remaining);
+            let mut waited = Duration::ZERO;
+            while waited < target_spent {
+                let chunk = READ_SLICE.min(target_spent - waited);
+                self.clock += chunk;
+                waited += chunk;
+                if self.stopped && waited < target_spent {
+                    return StringRead::Unavailable;
+                }
+            }
             let next = self.reads.pop_front().flatten();
             // The last answer holds.
             if self.reads.is_empty() {
                 self.reads.push_back(next);
             }
-            if self.read_cost > slice {
-                // Simulated AX messaging timeout or slice timer expiry.
+            if self.read_cost > remaining {
+                // Simulated AX messaging timeout at the remaining budget.
                 return StringRead::Unavailable;
             }
             match next {
@@ -1283,27 +1313,40 @@ mod tests {
 
     #[test]
     fn slow_ax_reads_stay_strictly_within_set_value_budget() {
-        // Hung reads (550 ms each): each read slice is capped to READ_SLICE
-        // (100 ms), returns Unavailable (NEVER treated as NoValue/Ok even on
-        // the very first read!), and stays strictly within APPLY (1200 ms).
+        // A 150 ms AX read (slower than READ_SLICE 100 ms) stays in flight and
+        // succeeds on attempt #1 instead of timing out every 100 ms!
+        let mut fake = field(&[Some("new")]);
+        fake.read_cost = Duration::from_millis(150);
+        run(&mut fake, "new").unwrap();
+        assert_eq!(reads(&fake), 1);
+        assert_eq!(fake.clock, Duration::from_millis(150));
+        assert_eq!(fake.read_budgets, vec![APPLY]);
+
+        // 550 ms reads that never change stay strictly within APPLY (1200 ms)
+        // and pass the full remaining budget to each in-flight read.
         let mut fake = field(&[Some("old")]);
         fake.read_cost = Duration::from_millis(550);
         let err = run(&mut fake, "new").unwrap_err();
         assert!(err.message.contains("no readable value"), "{}", err.message);
+        assert_eq!(reads(&fake), 3);
         assert!(
             fake.clock <= APPLY,
             "elapsed {:?} > {:?}",
             fake.clock,
             APPLY
         );
-        assert!(
-            fake.read_budgets
-                .iter()
-                .all(|&b| b >= MIN_READ_BUDGET && b <= READ_SLICE)
+        assert_eq!(
+            fake.read_budgets,
+            vec![
+                Duration::from_millis(1200),
+                Duration::from_millis(610),
+                Duration::from_millis(20),
+            ]
         );
+        assert!(fake.read_budgets.iter().all(|&b| b >= MIN_READ_BUDGET));
 
-        // Takeover during the first hung read interrupts within ONE READ_SLICE
-        // (100 ms), NOT the full 1200 ms settle budget.
+        // Takeover during a 550 ms hung read STILL interrupts within ONE
+        // READ_SLICE (100 ms), NOT the full 1200 ms settle budget.
         let mut fake = field(&[Some("old")]);
         fake.read_cost = Duration::from_millis(550);
         fake.stop_at = Some("read");
@@ -1319,23 +1362,6 @@ mod tests {
         let err = run(&mut fake, "new").unwrap_err();
         assert!(err.message.contains("no readable value"), "{}", err.message);
         assert!(fake.read_budgets.is_empty());
-
-        // Fast-ish 80 ms reads stay strictly <= APPLY and never start a sub-10 ms read.
-        let mut fake = field(&[Some("old")]);
-        fake.read_cost = Duration::from_millis(80);
-        let err = run(&mut fake, "new").unwrap_err();
-        assert!(err.message.contains("shows \"old\""), "{}", err.message);
-        assert!(
-            fake.clock <= APPLY,
-            "elapsed {:?} > {:?}",
-            fake.clock,
-            APPLY
-        );
-        assert!(
-            fake.read_budgets
-                .iter()
-                .all(|&b| b >= MIN_READ_BUDGET && b <= READ_SLICE)
-        );
     }
 
     #[test]
@@ -1382,11 +1408,14 @@ mod tests {
                 budgets.borrow_mut().push(budget);
                 let i = at.get();
                 at.set(i + 1);
-                let spent = read_cost.min(budget);
-                clock.set(clock.get() + spent);
+                let target_spent = read_cost.min(budget);
                 if stop_during_read == Some(i + 1) {
                     stopped_flag.set(true);
+                    // Takeover interrupts an in-flight read within READ_SLICE.
+                    clock.set(clock.get() + target_spent.min(READ_SLICE));
+                    return StringRead::Unavailable;
                 }
+                clock.set(clock.get() + target_spent);
                 if read_cost > budget {
                     return StringRead::Unavailable;
                 }
@@ -1457,9 +1486,26 @@ mod tests {
         assert_eq!(reads, 20);
         assert!(budgets.iter().all(|&b| b >= MIN_READ_BUDGET));
 
-        // Slow AX reads (350 ms each): capped to READ_SLICE (100 ms) per read,
-        // returning Unavailable (never Applied even when before == None), and
-        // finishing strictly within INSERT_BUDGET (600 ms).
+        // A 150 ms AX read (slower than READ_SLICE 100 ms) stays in flight and
+        // confirms the write on attempt #1 instead of timing out every 100 ms.
+        let (out, reads, elapsed, budgets) = insert_sim(
+            Some("a"),
+            "b",
+            false,
+            &[Some("ab")],
+            Duration::from_millis(150),
+            usize::MAX,
+            None,
+        );
+        assert_eq!(out, InsertOutcome::Applied);
+        assert_eq!(reads, 1);
+        assert_eq!(elapsed, Duration::from_millis(150));
+        assert_eq!(budgets, vec![INSERT_BUDGET]);
+
+        // Slow AX reads (350 ms each): read 1 uses 350 ms (budget 600 ms),
+        // pause 30 ms (380 ms), read 2 gets remaining budget 220 ms and times
+        // out at 600 ms -> returns TimedOut (NEVER Applied even when before == None,
+        // and NEVER Unchanged telling the agent to type duplicate text).
         let (out, reads, elapsed, budgets) = insert_sim(
             None,
             "b",
@@ -1469,16 +1515,15 @@ mod tests {
             usize::MAX,
             None,
         );
-        assert_eq!(out, InsertOutcome::Unchanged);
-        assert!(elapsed <= INSERT_BUDGET, "elapsed {elapsed:?}");
-        assert!(reads >= 1);
-        assert!(
-            budgets
-                .iter()
-                .all(|&b| b >= MIN_READ_BUDGET && b <= READ_SLICE)
+        assert_eq!(out, InsertOutcome::TimedOut);
+        assert_eq!(elapsed, INSERT_BUDGET);
+        assert_eq!(reads, 2);
+        assert_eq!(
+            budgets,
+            vec![Duration::from_millis(600), Duration::from_millis(220)]
         );
 
-        // Takeover during a hung read stops within one READ_SLICE (100 ms).
+        // Takeover during a 350 ms hung read stops within one READ_SLICE (100 ms).
         let (out, reads, elapsed, _) = insert_sim(
             Some("a"),
             "b",

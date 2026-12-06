@@ -7104,12 +7104,93 @@ async fn act(
                     Some(false) => return InsertAttempt::Refused,
                     Some(true) => {}
                 }
+                // Keep ONE AX read in flight for the full remaining budget while
+                // checking Takeover every `READ_SLICE` so >100 ms replies succeed
+                // on the first attempt and Takeover still interrupts promptly.
+                struct InFlightAxRead {
+                    item: ax::Sendable,
+                    req_tx: Option<std::sync::mpsc::SyncSender<Duration>>,
+                    resp_rx: Option<std::sync::mpsc::Receiver<ax::StringRead>>,
+                    poisoned: bool,
+                }
+                impl InFlightAxRead {
+                    fn read(
+                        &mut self,
+                        budget: Duration,
+                        stopped: &dyn Fn() -> bool,
+                    ) -> ax::StringRead {
+                        if self.poisoned || stopped() {
+                            return ax::StringRead::Unavailable;
+                        }
+                        if self.req_tx.is_none() {
+                            let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<Duration>(1);
+                            let (resp_tx, resp_rx) =
+                                std::sync::mpsc::sync_channel::<ax::StringRead>(1);
+                            let item = ax::Sendable(self.item.get().clone());
+                            let spawned = std::thread::Builder::new()
+                                .name("ax-value-read".into())
+                                .spawn(move || {
+                                    while let Ok(timeout) = req_rx.recv() {
+                                        let val = ax::try_string_attribute_with_timeout(
+                                            item.get(),
+                                            "AXValue",
+                                            timeout,
+                                        );
+                                        if resp_tx.send(val).is_err() {
+                                            break;
+                                        }
+                                    }
+                                });
+                            if spawned.is_err() {
+                                self.poisoned = true;
+                                return ax::StringRead::Unavailable;
+                            }
+                            self.req_tx = Some(req_tx);
+                            self.resp_rx = Some(resp_rx);
+                        }
+                        let Some(req_tx) = self.req_tx.as_ref() else {
+                            return ax::StringRead::Unavailable;
+                        };
+                        let Some(resp_rx) = self.resp_rx.as_ref() else {
+                            return ax::StringRead::Unavailable;
+                        };
+                        if req_tx.send(budget).is_err() {
+                            self.poisoned = true;
+                            return ax::StringRead::Unavailable;
+                        }
+                        let deadline = Instant::now() + budget;
+                        loop {
+                            if stopped() {
+                                self.poisoned = true;
+                                return ax::StringRead::Unavailable;
+                            }
+                            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                                self.poisoned = true;
+                                return ax::StringRead::Unavailable;
+                            };
+                            match resp_rx.recv_timeout(left.min(super::values::READ_SLICE)) {
+                                Ok(val) => return val,
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                    self.poisoned = true;
+                                    return ax::StringRead::Unavailable;
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut reader = InFlightAxRead {
+                    item: ax::Sendable(e.clone()),
+                    req_tx: None,
+                    resp_rx: None,
+                    poisoned: false,
+                };
                 let started = Instant::now();
                 InsertAttempt::Polled(super::values::inserted(
                     before.as_deref(),
                     &value,
                     secure,
-                    |budget| ax::try_string_attribute_with_timeout(e, "AXValue", budget),
+                    |budget| reader.read(budget, &|| stopped.agent_stopped()),
                     std::thread::sleep,
                     || started.elapsed(),
                     || stopped.agent_stopped(),
@@ -7133,6 +7214,16 @@ async fn act(
                             "the user took over display {id} during insert_text, and nothing more was sent; the text may already be in. Call wait_for_control to wait until they hand it back."
                         )));
                     }
+                }
+                InsertAttempt::Polled(super::values::InsertOutcome::TimedOut) => {
+                    if forwarder.agent_stopped() {
+                        return Err(ControlError::takeover(format!(
+                            "the user took over display {id} during insert_text, and nothing more was sent; the text may already be in. Call wait_for_control to wait until they hand it back."
+                        )));
+                    }
+                    return Err(ControlError::failed(
+                        "inserted text into the element, but Accessibility timed out verifying the updated value; inspect the field before retrying so text isn't typed twice",
+                    ));
                 }
                 InsertAttempt::Refused
                 | InsertAttempt::Polled(super::values::InsertOutcome::Unchanged) => {
@@ -7411,29 +7502,33 @@ impl super::values::ValueAccess for AxValues<'_> {
         if remaining < ax::MIN_READ_TIMEOUT {
             return ax::StringRead::Unavailable;
         }
-        let slice = remaining.min(super::values::READ_SLICE);
         let item = ax::Sendable(self.element.clone());
         let started = self.started;
         let forwarder = self.forwarder.clone();
-        let read = off(self.cx, move || {
+        let mut read = Box::pin(off(self.cx, move || {
             if forwarder.agent_stopped() {
                 return ax::StringRead::Unavailable;
             }
             let Some(left) = deadline.checked_sub(started.elapsed()) else {
                 return ax::StringRead::Unavailable;
             };
-            ax::try_string_attribute_with_timeout(
-                item.get(),
-                "AXValue",
-                left.min(super::values::READ_SLICE),
-            )
-        });
-        // Use a GCD high-priority timer instead of GPUI's background executor
-        // timer so executor queue congestion cannot delay the read deadline.
-        let timer = gcd_timer(slice);
-        match futures::future::select(std::pin::pin!(read), std::pin::pin!(timer)).await {
-            futures::future::Either::Left((value, _)) => value,
-            futures::future::Either::Right((_, _)) => ax::StringRead::Unavailable,
+            ax::try_string_attribute_with_timeout(item.get(), "AXValue", left)
+        }));
+        // Keep ONE AX read in flight up to the full remaining settle budget,
+        // waking on a high-priority GCD timer every `READ_SLICE` to check
+        // Takeover and the overall deadline without cancelling a >100 ms read.
+        loop {
+            if self.stopped() {
+                return ax::StringRead::Unavailable;
+            }
+            let Some(left) = deadline.checked_sub(self.started.elapsed()) else {
+                return ax::StringRead::Unavailable;
+            };
+            let timer = gcd_timer(left.min(super::values::READ_SLICE));
+            match futures::future::select(read.as_mut(), std::pin::pin!(timer)).await {
+                futures::future::Either::Left((value, _)) => return value,
+                futures::future::Either::Right((_, _)) => continue,
+            }
         }
     }
 
