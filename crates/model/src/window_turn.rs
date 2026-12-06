@@ -1045,9 +1045,27 @@ impl<H> Displays<H> {
         to: DisplayId,
         target: WindowTarget,
         app: &str,
-        _now_ms: u64,
+        now_ms: u64,
     ) -> Result<Transfer, String> {
-        let mut moved = self.transfer(from, to, target)?;
+        self.turn_transfer_on_review(from, to, target, app, now_ms, false)
+    }
+
+    /// Like [`Displays::turn_transfer`], allowing reclamation of a window
+    /// verified physically stranded on an ended Review Display (#414).
+    pub fn turn_transfer_on_review(
+        &mut self,
+        from: DisplayId,
+        to: DisplayId,
+        target: WindowTarget,
+        app: &str,
+        _now_ms: u64,
+        stranded_review: bool,
+    ) -> Result<Transfer, String> {
+        let mut moved = if stranded_review {
+            self.transfer_stranded_on_review(from, to, target)?
+        } else {
+            self.transfer(from, to, target)?
+        };
         let w = target.window_id;
         self.turns.ensure_slot(w, from, target.pid, app);
         moved.move_token = self.turns.start_moving(w);

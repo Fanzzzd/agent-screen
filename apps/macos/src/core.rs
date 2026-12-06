@@ -110,6 +110,9 @@ pub struct Core {
     /// Why the mode left a display's Window Request to the user, for its
     /// card's line.
     pub window_notes: HashMap<DisplayId, crate::autonomy::CardNote>,
+    /// Open Window Request tasks waiting to re-evaluate if the user switches
+    /// Autonomy Mode or toggles `unrestricted` (#414).
+    autonomy_waiters: Vec<futures::channel::oneshot::Sender<()>>,
     forwarders: HashMap<DisplayId, Forwarder>,
     /// Lifetime-scoped live flags flipped permanently to `false` the moment a
     /// display ends, enters Review, or is removed, so off-thread placement,
@@ -231,6 +234,7 @@ impl Core {
             window_waits: HashMap::new(),
             window_wait_serial: 0,
             window_notes: HashMap::new(),
+            autonomy_waiters: Vec::new(),
             forwarders: HashMap::new(),
             live_flags: HashMap::new(),
             elements: HashMap::new(),
@@ -1587,9 +1591,24 @@ impl Core {
     ) -> bool {
         let changed = self.autonomy.set_unrestricted(on, source);
         if changed {
+            self.wake_autonomy_waiters();
             cx.notify();
         }
         changed
+    }
+
+    /// Receive a wakeup when the user changes Autonomy Mode or `unrestricted`
+    /// while a Window Request card is open (#414).
+    pub fn watch_autonomy(&mut self) -> futures::channel::oneshot::Receiver<()> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.autonomy_waiters.push(tx);
+        rx
+    }
+
+    fn wake_autonomy_waiters(&mut self) {
+        for tx in self.autonomy_waiters.drain(..) {
+            let _ = tx.send(());
+        }
     }
 
     /// Move the user's displays to `origins` in one display change from
@@ -1802,6 +1821,7 @@ impl Core {
         if !mode.acts() && self.input_queue.queue.mode_grant().is_some() {
             self.input_queue.revoke();
         }
+        self.wake_autonomy_waiters();
         cx.notify();
     }
 

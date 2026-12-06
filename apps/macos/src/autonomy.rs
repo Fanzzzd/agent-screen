@@ -239,6 +239,20 @@ impl WindowWait {
 pub enum CardNote {
     Kept,
     Protected(String),
+    ReviewInAuto,
+    ScreenLocked,
+}
+
+impl CardNote {
+    pub fn from_ask_reason(reason: Option<autonomy::AskReason>, app: &str) -> Option<Self> {
+        match reason? {
+            autonomy::AskReason::KeptWindow => Some(CardNote::Kept),
+            autonomy::AskReason::ProtectedApp => Some(CardNote::Protected(app.to_string())),
+            autonomy::AskReason::ReviewWindowInAuto => Some(CardNote::ReviewInAuto),
+            autonomy::AskReason::ScreenLocked => Some(CardNote::ScreenLocked),
+            autonomy::AskReason::AskMode => None,
+        }
+    }
 }
 
 /// Who changed the mode, for the log.

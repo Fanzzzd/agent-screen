@@ -5573,18 +5573,27 @@ async fn by_mode(
     }
     Ok(ByMode::Ask {
         index: 0,
-        why: card_note(&subjects[0], &candidates[0].0.app),
+        why: card_note(
+            mode,
+            autonomy::Crossing::UserWindow,
+            subjects[0],
+            &hands,
+            &candidates[0].0.app,
+        ),
     })
 }
 
-fn card_note(subject: &autonomy::Subject, app: &str) -> Option<crate::autonomy::CardNote> {
-    if subject.kept {
-        Some(crate::autonomy::CardNote::Kept)
-    } else if subject.protected {
-        Some(crate::autonomy::CardNote::Protected(app.to_string()))
-    } else {
-        None
-    }
+fn card_note(
+    mode: autonomy::Mode,
+    crossing: autonomy::Crossing,
+    subject: autonomy::Subject,
+    hands: &agent_screen_model::user_activity::Hands,
+    app: &str,
+) -> Option<crate::autonomy::CardNote> {
+    crate::autonomy::CardNote::from_ask_reason(
+        autonomy::ask_reason(mode, crossing, subject, hands),
+        app,
+    )
 }
 
 /// The mode takes the window, as a Handover that returns to the user.
@@ -5701,7 +5710,7 @@ async fn wait_for_window(
             autonomy::Decision::AskPath => {
                 break Ok(ByMode::Ask {
                     index,
-                    why: card_note(&subject, &app),
+                    why: card_note(mode, autonomy::Crossing::UserWindow, subject, &hands, &app),
                 });
             }
             _ => {}
@@ -5904,6 +5913,125 @@ async fn after_hand_over(
     result
 }
 
+/// Live Autonomy Mode, target subject, and user hands for a window (#414).
+async fn window_autonomy_state(
+    core: &Entity<Core>,
+    target: WindowTarget,
+    check_user_activity: bool,
+    cx: &mut AsyncApp,
+) -> (
+    autonomy::Mode,
+    autonomy::Subject,
+    agent_screen_model::user_activity::Hands,
+) {
+    let mode = crate::autonomy::mode();
+    let (bundle, hands, in_use, pressed) = off(cx, move || {
+        let bundle = app::bundle_id(target.pid);
+        let hands = crate::mac::activity::hands();
+        let (in_use, pressed) = if check_user_activity {
+            (
+                crate::mac::activity::in_use(target.window_id),
+                crate::mac::activity::pressed_on(target.window_id),
+            )
+        } else {
+            (false, false)
+        };
+        (bundle, hands, in_use, pressed)
+    })
+    .await;
+    let subject = core.read_with(cx, |c, _| autonomy::Subject {
+        protected: c.autonomy.protected(bundle.as_deref()),
+        kept: c.autonomy.kept.contains(target.window_id),
+        in_use: if check_user_activity {
+            transit_in_use(c, target.window_id).unwrap_or(in_use)
+        } else {
+            false
+        },
+        pressed,
+    });
+    (mode, subject, hands)
+}
+
+/// After an Autonomy Mode change (or turning on `unrestricted`) withdrew an
+/// open Window Request card: resolve the window from its current location
+/// without bypassing another live session's Window Turn (#414).
+async fn after_mode_grant(
+    core: &Entity<Core>,
+    id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
+    target: WindowTarget,
+    app: &str,
+    mode: autonomy::Mode,
+    cx: &mut AsyncApp,
+) -> Result<Asked, ControlError> {
+    let same_live = |cx: &AsyncApp| {
+        core.read_with(cx, |c, _| {
+            initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
+        })
+    };
+    if !same_live(cx) {
+        return Err(ended_during_lifetime(core, id, initial, cx));
+    }
+    let now = where_now(core, id, target, cx).await;
+    if !same_live(cx) {
+        return Err(ended_during_lifetime(core, id, initial, cx));
+    }
+    let result = match now {
+        Now::Here => Ok(Asked::Done(Map::new())),
+        Now::Users(window) => take_by_mode(core, id, initial, window, mode, cx)
+            .await
+            .map(Asked::Done),
+        Now::Held(holder) if holder.place == held::Place::Review => {
+            let (live_mode, subject, hands) = window_autonomy_state(core, target, false, cx).await;
+            if autonomy::decide(live_mode, autonomy::Crossing::ReviewWindow, subject, &hands)
+                != autonomy::Decision::Go
+            {
+                return Ok(Asked::Again(holder));
+            }
+            let line = format!(
+                "autonomy: took {app} window {} from {} for display {id} ({}, review)",
+                target.window_id,
+                holder.label,
+                live_mode.as_str()
+            );
+            log::info!("{line}");
+            crate::lifecycle::line(&line);
+            crate::mac::recording::note(
+                id,
+                json!({ "action": "placeWindow", "by": "mode", "autonomyMode": live_mode.as_str(), "windowId": target.window_id }),
+            );
+            let mut reply = transfer_window(
+                core,
+                holder.display,
+                &holder.label,
+                id,
+                initial,
+                target,
+                app,
+                window_turn::Why::User,
+                None,
+                cx,
+            )
+            .await?;
+            reply.insert("by".into(), json!("mode"));
+            reply.insert("authority".into(), json!("mode"));
+            reply.insert("autonomyMode".into(), json!(live_mode.as_str()));
+            Ok(Asked::Done(reply))
+        }
+        Now::Held(holder) => Ok(Asked::Again(holder)),
+        Now::Unheld => Err(ControlError::failed(format!(
+            "the {app} window moved to another display while the user decided, so nothing moved. Call list_windows on your displays, then place_window again"
+        ))),
+        Now::Gone => Err(ControlError::failed(format!(
+            "the {app} window closed while the user decided"
+        ))),
+    };
+    if !same_live(cx) {
+        return Err(ended_during_lifetime(core, id, initial, cx));
+    }
+    result
+}
+
 /// One Window Request, and what came of the user's answer.
 async fn ask_window(
     core: &Entity<Core>,
@@ -5923,38 +6051,119 @@ async fn ask_window(
     };
     let initial = initial
         .or_else(|| core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime))));
-    let (request, answer) = core
+    let (request, answer, mode_watch) = core
         .update(cx, |c, cx| {
             if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
                 return None;
             }
-            let asked = c.displays.request_window(id, named, held.clone());
+            let watch = c.watch_autonomy();
+            let (request, answer) = c.displays.request_window(id, named, held.clone())?;
             cx.notify();
-            asked
+            Some((request, answer, watch))
         })
         .ok_or_else(|| ended_during_lifetime(core, id, initial, cx))?;
     let seconds = timeout.unwrap_or(120.0).clamp(1.0, 600.0);
-    let timer = cx
-        .background_executor()
-        .timer(Duration::from_secs_f64(seconds));
+    let until = Instant::now() + Duration::from_secs_f64(seconds);
+    let review_held = held
+        .as_ref()
+        .is_some_and(|h| h.place == held::Place::Review);
+    let can_mode_resolve = held.is_none() || review_held;
+    let crossing = if review_held {
+        autonomy::Crossing::ReviewWindow
+    } else {
+        autonomy::Crossing::UserWindow
+    };
     let mut answer = answer.fuse();
-    let resolution = futures::select_biased! {
-        resolution = answer => resolution.unwrap_or(Resolution::Ended),
-        _ = FutureExt::fuse(timer) => {
-            let timed_out = core.update(cx, |c, cx| {
-                let timed_out = initial.is_some_and(|(_, lifetime)| {
-                    c.displays.time_out_window_in_lifetime(id, lifetime, request)
+    let mut mode_watch = mode_watch.fuse();
+    let mut mode_watch_closed = false;
+    let resolution = loop {
+        enum WaitEvent {
+            Answered(Resolution),
+            ModeChanged(bool),
+            Timeout,
+        }
+        let timer = cx
+            .background_executor()
+            .timer(until.saturating_duration_since(Instant::now()));
+        let event = if mode_watch_closed {
+            futures::select_biased! {
+                res = answer => WaitEvent::Answered(res.unwrap_or(Resolution::Ended)),
+                _ = FutureExt::fuse(timer) => WaitEvent::Timeout,
+            }
+        } else {
+            futures::select_biased! {
+                res = answer => WaitEvent::Answered(res.unwrap_or(Resolution::Ended)),
+                woken = mode_watch => WaitEvent::ModeChanged(woken.is_ok()),
+                _ = FutureExt::fuse(timer) => WaitEvent::Timeout,
+            }
+        };
+        match event {
+            WaitEvent::Answered(res) => break res,
+            WaitEvent::Timeout => {
+                let timed_out = core.update(cx, |c, cx| {
+                    let timed_out = initial.is_some_and(|(_, lifetime)| {
+                        c.displays
+                            .time_out_window_in_lifetime(id, lifetime, request)
+                    });
+                    if timed_out {
+                        cx.notify();
+                    }
+                    timed_out
                 });
+                // An answer that came with the timer stands.
                 if timed_out {
-                    cx.notify();
+                    break Resolution::TimedOut;
                 }
-                timed_out
-            });
-            // An answer that came with the timer stands.
-            if timed_out {
-                Resolution::TimedOut
-            } else {
-                answer.await.unwrap_or(Resolution::Ended)
+                break answer.await.unwrap_or(Resolution::Ended);
+            }
+            WaitEvent::ModeChanged(false) => {
+                mode_watch_closed = true;
+            }
+            WaitEvent::ModeChanged(true) => {
+                // Re-arm before awaiting off-thread reads so back-to-back
+                // toggles are never missed.
+                mode_watch = core.update(cx, |c, _| c.watch_autonomy()).fuse();
+                if !can_mode_resolve {
+                    continue;
+                }
+                let (mode, subject, hands) =
+                    window_autonomy_state(core, target, held.is_none(), cx).await;
+                if autonomy::decide(mode, crossing, subject, &hands) == autonomy::Decision::Go {
+                    let withdrew = core.update(cx, |c, cx| {
+                        let ok = initial.is_some_and(|(_, lt)| {
+                            c.displays.withdraw_window_in_lifetime(id, lt, request)
+                        });
+                        if ok {
+                            c.window_notes.remove(&id);
+                            cx.notify();
+                        }
+                        ok
+                    });
+                    if !withdrew {
+                        // The user answered or the display ended while checking.
+                        continue;
+                    }
+                    return after_mode_grant(core, id, initial, target, &app, mode, cx).await;
+                }
+                let note = card_note(mode, crossing, subject, &hands, &app);
+                core.update(cx, |c, cx| {
+                    let still_ours = initial.is_some_and(|(_, lt)| {
+                        c.displays.get(id).is_some_and(|d| {
+                            d.lifetime == lt
+                                && d.requests
+                                    .get(agent_screen_model::request::Kind::Window)
+                                    .map(|r| r.id)
+                                    == Some(request)
+                        })
+                    });
+                    if still_ours {
+                        match note {
+                            Some(n) => c.window_notes.insert(id, n),
+                            None => c.window_notes.remove(&id),
+                        };
+                        cx.notify();
+                    }
+                });
             }
         }
     };
@@ -5983,10 +6192,20 @@ async fn ask_window(
             )));
         }
         (Resolution::TimedOut, _) => {
-            return Err(ControlError::failed(held::timed_out_message(
+            let (mode, subject, hands) =
+                window_autonomy_state(core, target, held.is_none(), cx).await;
+            let reason =
+                if held.is_some() && !review_held && subject.protected && !hands.unrestricted {
+                    Some(autonomy::AskReason::ProtectedApp)
+                } else {
+                    autonomy::ask_reason(mode, crossing, subject, &hands)
+                };
+            return Err(ControlError::failed(held::timed_out_message_with(
                 &app,
                 seconds,
                 held.as_ref(),
+                mode,
+                reason,
             )));
         }
         (Resolution::Replaced, _) => {
@@ -6118,7 +6337,10 @@ async fn take_held(
         kept: c.autonomy.kept.contains(target.window_id),
         ..autonomy::Subject::default()
     });
-    let protected = off(cx, move || app::bundle_id(target.pid)).await;
+    let (protected, hands) = off(cx, move || {
+        (app::bundle_id(target.pid), crate::mac::activity::hands())
+    })
+    .await;
     let subject = core.read_with(cx, |c, _| {
         if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
             return Err(ended_during_lifetime_in(c, id, initial));
@@ -6130,14 +6352,31 @@ async fn take_held(
     })?;
     let mode = crate::autonomy::mode();
     let yolo = review
-        && words.is_none()
-        && autonomy::decide(
-            mode,
-            autonomy::Crossing::ReviewWindow,
-            subject,
-            &Default::default(),
-        ) == autonomy::Decision::Go;
+        && autonomy::decide(mode, autonomy::Crossing::ReviewWindow, subject, &hands)
+            == autonomy::Decision::Go;
     let mut reply = match words {
+        Some(text) if named => {
+            core.update(cx, |c, _| {
+                if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
+                    return Err(ended_during_lifetime_in(c, id, initial));
+                }
+                if let Some(access) = c.displays.access_mut(id) {
+                    access.last = Some(Instruction {
+                        action: ChatAction::Place,
+                        text: text.clone(),
+                    });
+                }
+                Ok(())
+            })?;
+            log::info!(
+                "display {id}: window {} ({app}) taken from {} on the user's words {text:?}",
+                target.window_id,
+                held.label
+            );
+            let mut reply = super::turn::user_move(core, id, initial, &window, &held, cx).await?;
+            reply.insert("by".into(), json!("chat"));
+            reply
+        }
         _ if yolo => {
             let line = format!(
                 "autonomy: took {app} window {} from {} for display {id} ({}, review)",
@@ -6169,30 +6408,35 @@ async fn take_held(
             reply.insert("autonomyMode".into(), json!(mode.as_str()));
             reply
         }
-        Some(text) if named => {
+        _ if review || subject.protected => {
+            let note = if review {
+                card_note(
+                    mode,
+                    autonomy::Crossing::ReviewWindow,
+                    subject,
+                    &hands,
+                    &app,
+                )
+            } else {
+                Some(crate::autonomy::CardNote::Protected(app.clone()))
+            };
             core.update(cx, |c, _| {
                 if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
                     return Err(ended_during_lifetime_in(c, id, initial));
                 }
-                if let Some(access) = c.displays.access_mut(id) {
-                    access.last = Some(Instruction {
-                        action: ChatAction::Place,
-                        text: text.clone(),
-                    });
-                }
+                match note {
+                    Some(n) => c.window_notes.insert(id, n),
+                    None => c.window_notes.remove(&id),
+                };
                 Ok(())
             })?;
-            log::info!(
-                "display {id}: window {} ({app}) taken from {} on the user's words {text:?}",
-                target.window_id,
-                held.label
-            );
-            let mut reply = super::turn::user_move(core, id, initial, &window, &held, cx).await?;
-            reply.insert("by".into(), json!("chat"));
-            reply
-        }
-        _ if review || subject.protected => {
-            request_window(core, id, initial, window, Some(held), timeout, cx).await?
+            let asked = request_window(core, id, initial, window, Some(held), timeout, cx).await;
+            core.update(cx, |c, _| {
+                if same_lifetime_in(c, id, initial) {
+                    c.window_notes.remove(&id);
+                }
+            });
+            asked?
         }
         _ => {
             let mut reply =
@@ -6238,6 +6482,25 @@ pub(super) async fn transfer_window(
     if due.is_none() {
         super::turn::inputs_done(core, from, w, cx).await?;
     }
+    // A Review Display may have marked a Handover returned even though the
+    // window stayed physically parked on it (#414). Verify physical presence
+    // off-thread so `turn_transfer_on_review` can reclaim it safely.
+    let stranded_from_lt = core.read_with(cx, |c, _| {
+        c.displays
+            .get(from)
+            .filter(|d| d.is_ended() && (d.returned.contains(&w) || !d.holds(target)))
+            .map(|d| d.lifetime)
+    });
+    let stranded_review = if stranded_from_lt.is_some() {
+        off(cx, move || {
+            windows::on_display(from)
+                .into_iter()
+                .any(|win| win.target == target)
+        })
+        .await
+    } else {
+        false
+    };
     let (moved, record, back, wait_token) = core.update(cx, |c, cx| {
         if !to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt)) {
             return Err(ended_during_lifetime_in(c, to, to_initial));
@@ -6266,10 +6529,14 @@ pub(super) async fn transfer_window(
             .filter(|a| a.from == to)
             .and_then(|a| a.record.clone());
         let wait_token = c.displays.turns.waiter_token(w, to);
-        // Refused unless `from` holds the window; the turn starts only
-        // with the move.
+        let stranded = stranded_review
+            && c.displays
+                .get(from)
+                .is_some_and(|d| Some(d.lifetime) == stranded_from_lt);
+        // Refused unless `from` holds the window (or it was confirmed stranded
+        // on an ended Review Display); the turn starts only with the move.
         c.displays
-            .turn_transfer(from, to, target, app, now)
+            .turn_transfer_on_review(from, to, target, app, now, stranded)
             .map(|m| (m, record, back, wait_token))
             .map_err(ControlError::failed)
     })?;
@@ -6446,22 +6713,27 @@ async fn hand_over(
     // using the window meanwhile.
     if let Authority::Mode(_) = authority {
         let w = target.window_id;
-        let (kept, transit) = core.read_with(cx, |c, _| {
-            (c.autonomy.kept.contains(w), transit_in_use(c, w))
-        });
-        let (in_use, pressed, hands) = off(cx, move || {
+        let (bundle, in_use, pressed, hands) = off(cx, move || {
             (
+                app::bundle_id(target.pid),
                 crate::mac::activity::in_use(w),
                 crate::mac::activity::pressed_on(w),
                 crate::mac::activity::hands(),
             )
         })
         .await;
+        let (kept, protected, transit) = core.read_with(cx, |c, _| {
+            (
+                c.autonomy.kept.contains(w),
+                c.autonomy.protected(bundle.as_deref()),
+                transit_in_use(c, w),
+            )
+        });
         let subject = autonomy::Subject {
+            protected,
             kept,
             in_use: transit.unwrap_or(in_use),
             pressed,
-            ..autonomy::Subject::default()
         };
         let again = autonomy::decide(
             crate::autonomy::mode(),
@@ -10054,6 +10326,8 @@ async fn launch_now(
     // The page the agents' instance's pipe opened for this launch, and
     // whether it went into a window on the display that was open already.
     let mut pipe_page: Option<(String, PageWindow)> = None;
+    let mut reopened_windowless = false;
+    let mut reopen_outcome: Option<std::sync::mpsc::Receiver<bool>> = None;
     if asked_for_window {
         launching = Some(note_launching(id, pid));
         match request_running_window(
@@ -10074,100 +10348,135 @@ async fn launch_now(
                 // No window will take the user's focus: what was held goes to
                 // their window, which still has it.
                 finish_key_hold(&mut hold, agent_screen_model::key_hold::End::NoWindow, cx).await;
-                if let RunningWindowStop::Missing("no_new_window" | "menus_unreadable") = stop
-                    && is_url
+                let mut handled_reopen = false;
+                if let RunningWindowStop::Missing(reason) = stop
+                    && target.is_none()
                     && agents.is_none()
-                    && let Some(url) = target
-                    && let Some(window) = held_url_window(core, id, pid, cx).await
+                    && reason == "no_new_window"
                 {
-                    let opened = match open_in_background(
-                        path.clone(),
-                        Some(url.to_string()),
-                        false,
-                        &Start::default(),
-                        cx,
-                    )
-                    .await
-                    {
-                        Some(outcome) => {
-                            cx.background_executor()
-                                .spawn(async move {
-                                    outcome
-                                        .recv_timeout(Duration::from_secs(10))
-                                        .unwrap_or(false)
-                                })
-                                .await
-                        }
-                        None => false,
-                    };
-                    // Give the catch time to place a new window the URL opens.
-                    cx.background_executor()
-                        .timer(Duration::from_millis(500))
-                        .await;
-                    drop(catch);
-                    if !opened {
-                        return Err(ControlError::failed(format!(
-                            "{name} could not open the URL in its window on this display"
-                        )));
-                    }
-                    log::info!(
-                        "launch: {name} has no new window; opened the URL in its window {} on this display",
-                        window.target.window_id
-                    );
-                    return Ok(Launched {
-                        window: Some(window),
-                        was_running: true,
-                        reason: Some("display_window"),
-                        pid: None,
-                        shared: false,
-                        turns: None,
-                    });
-                }
-                drop(catch);
-                // Another session has the app's window: name it, so the
-                // agent asks for that window instead of the user to quit.
-                let turns = match stop {
-                    RunningWindowStop::Missing(
-                        "no_new_window" | "menus_unreadable" | "app_busy",
-                    ) => held_turn(core, id, pid, cx).await,
-                    _ => None,
-                };
-                return match stop {
-                    RunningWindowStop::Failed(err) => Err(err),
-                    RunningWindowStop::Missing(reason) if is_url => {
-                        let next = match (reason, &turns) {
-                            ("just_started" | "still_starting", _) => {
-                                "Wait a few seconds and call launch_app again".to_string()
-                            }
-                            (_, Some(turn)) => format!(
-                                "Another agent session has its window {}: call place_window with that window_id to ask for it, then call launch_app again with the same open to open the URL in that window. Don't ask the user to quit {name}",
-                                turn.w
-                            ),
-                            ("app_busy", None) => format!(
-                                "Ask the user to finish what {name} is showing, then call launch_app again"
-                            ),
-                            _ => format!(
-                                "Ask the user to hand its window over with place_window, then call launch_app again with the same open to open the URL in that window. Or ask the user to quit {name}, then call launch_app again"
-                            ),
-                        };
-                        let mut text = format!(
-                            "{name} is running and can't open a new window now ({reason}), so the URL was not opened. {next}."
-                        );
-                        if let Some(turn) = turns {
-                            text.push('\n');
-                            text.push_str(&window_turn::line(&[turn]));
-                        }
-                        Err(ControlError::failed(text))
-                    }
-                    RunningWindowStop::Missing(reason) => Ok(Launched {
-                        window: None,
+                    let has_any_window = off(cx, move || {
+                        !ax::windows_minimized(pid).is_empty()
+                            || cg::all_windows().into_iter().any(|w| {
+                                w.target.pid == pid
+                                    && w.layer == 0
+                                    && w.bounds.width > 40.0
+                                    && w.bounds.height > 40.0
+                            })
+                    })
+                    .await;
+                    if agent_screen_model::launch::should_reopen_windowless(
                         was_running,
-                        reason: Some(reason),
-                        pid: None,
-                        shared: false,
-                        turns,
-                    }),
-                };
+                        target.is_some(),
+                        agents.is_some(),
+                        reason,
+                        has_any_window,
+                    ) && let Some(outcome) =
+                        open_in_background(path.clone(), None, false, &Start::default(), cx).await
+                    {
+                        log::info!(
+                            "launch: {name} is running with no windows; sending background reopen"
+                        );
+                        reopened_windowless = true;
+                        reopen_outcome = Some(outcome);
+                        handled_reopen = true;
+                    }
+                }
+                if !handled_reopen {
+                    if let RunningWindowStop::Missing("no_new_window" | "menus_unreadable") = stop
+                        && is_url
+                        && agents.is_none()
+                        && let Some(url) = target
+                        && let Some(window) = held_url_window(core, id, pid, cx).await
+                    {
+                        let opened = match open_in_background(
+                            path.clone(),
+                            Some(url.to_string()),
+                            false,
+                            &Start::default(),
+                            cx,
+                        )
+                        .await
+                        {
+                            Some(outcome) => {
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        outcome
+                                            .recv_timeout(Duration::from_secs(10))
+                                            .unwrap_or(false)
+                                    })
+                                    .await
+                            }
+                            None => false,
+                        };
+                        // Give the catch time to place a new window the URL opens.
+                        cx.background_executor()
+                            .timer(Duration::from_millis(500))
+                            .await;
+                        drop(catch);
+                        if !opened {
+                            return Err(ControlError::failed(format!(
+                                "{name} could not open the URL in its window on this display"
+                            )));
+                        }
+                        log::info!(
+                            "launch: {name} has no new window; opened the URL in its window {} on this display",
+                            window.target.window_id
+                        );
+                        return Ok(Launched {
+                            window: Some(window),
+                            was_running: true,
+                            reason: Some("display_window"),
+                            pid: None,
+                            shared: false,
+                            turns: None,
+                        });
+                    }
+                    drop(catch);
+                    // Another session has the app's window: name it, so the
+                    // agent asks for that window instead of the user to quit.
+                    let turns = match stop {
+                        RunningWindowStop::Missing(
+                            "no_new_window" | "menus_unreadable" | "app_busy",
+                        ) => held_turn(core, id, pid, cx).await,
+                        _ => None,
+                    };
+                    return match stop {
+                        RunningWindowStop::Failed(err) => Err(err),
+                        RunningWindowStop::Missing(reason) if is_url => {
+                            let next = match (reason, &turns) {
+                                ("just_started" | "still_starting", _) => {
+                                    "Wait a few seconds and call launch_app again".to_string()
+                                }
+                                (_, Some(turn)) => format!(
+                                    "Another agent session has its window {}: call place_window with that window_id to ask for it, then call launch_app again with the same open to open the URL in that window. Don't ask the user to quit {name}",
+                                    turn.w
+                                ),
+                                ("app_busy", None) => format!(
+                                    "Ask the user to finish what {name} is showing, then call launch_app again"
+                                ),
+                                _ => format!(
+                                    "Ask the user to hand its window over with place_window, then call launch_app again with the same open to open the URL in that window. Or ask the user to quit {name}, then call launch_app again"
+                                ),
+                            };
+                            let mut text = format!(
+                                "{name} is running and can't open a new window now ({reason}), so the URL was not opened. {next}."
+                            );
+                            if let Some(turn) = turns {
+                                text.push('\n');
+                                text.push_str(&window_turn::line(&[turn]));
+                            }
+                            Err(ControlError::failed(text))
+                        }
+                        RunningWindowStop::Missing(reason) => Ok(Launched {
+                            window: None,
+                            was_running,
+                            reason: Some(reason),
+                            pid: None,
+                            shared: false,
+                            turns,
+                        }),
+                    };
+                }
             }
         }
     }
@@ -10178,7 +10487,7 @@ async fn launch_now(
     // are all Agent Screen's.
     // Off the main thread: reading a window's document asks the app, which
     // may be busy.
-    let find_ours = |taken: Option<u32>| {
+    let find_ours = |taken: Option<u32>, reopened: bool| {
         let (before, document, page) = (before.clone(), document.clone(), pipe_page.clone());
         let url = target.filter(|_| is_url).map(String::from);
         async move {
@@ -10214,7 +10523,7 @@ async fn launch_now(
                     && agent_screen_model::launch::answers_launch(
                         was_running,
                         page_window(w),
-                        taken == Some(w.target.window_id),
+                        reopened || taken == Some(w.target.window_id),
                         // Asked only when nothing else decides: it asks the app.
                         || {
                             document
@@ -10290,6 +10599,16 @@ async fn launch_now(
         if open_failed && taken.is_none() {
             return Err(could_not_open());
         }
+        if let Some(rx) = reopen_outcome.as_ref()
+            && let Ok(ok) = rx.try_recv()
+        {
+            reopen_outcome = None;
+            if !ok && taken.is_none() {
+                catch = None;
+                gave_up = true;
+                break;
+            }
+        }
         // A running app had its chance: stop taking its windows, which may
         // now be the user's.
         if was_running
@@ -10313,7 +10632,12 @@ async fn launch_now(
             gave_up = true;
             break;
         }
-        if let Some(fresh) = cx.background_executor().spawn(find_ours(taken)).await {
+        let reopened = reopened_windowless && !user_acted_in(pid, asked_at);
+        if let Some(fresh) = cx
+            .background_executor()
+            .spawn(find_ours(taken, reopened))
+            .await
+        {
             let found = started.elapsed().as_millis();
             let detected = Instant::now();
             // A hold that ended before the window came, on a click or its

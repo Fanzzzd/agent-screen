@@ -64,6 +64,9 @@ pub struct Transfer {
     given_before: Vec<(DisplayId, u64, bool)>,
     /// `to`'s record of the window before, if it had one.
     before_to: Option<Record>,
+    /// `from` had `target` marked returned when reclaiming a window still
+    /// physically stranded on an ended Review Display (#414).
+    from_returned_removed: bool,
     /// `to` had the window as one the user took back.
     was_returned: bool,
     /// The mark that keeps a second move of the window out until this one
@@ -122,7 +125,7 @@ impl<H> Display<H> {
     /// Whether this display holds `target` against another session: its
     /// record, or a window of an app it started that the user didn't make
     /// or take back, and that the user hasn't given to another session.
-    pub(crate) fn holds(&self, target: WindowTarget) -> bool {
+    pub fn holds(&self, target: WindowTarget) -> bool {
         !self.given.contains(&target.window_id)
             && (self.records.contains_key(&target.window_id)
                 || (self.started.contains(&target.pid)
@@ -232,6 +235,29 @@ impl<H> Displays<H> {
         to: DisplayId,
         target: WindowTarget,
     ) -> Result<Transfer, String> {
+        self.transfer_inner(from, to, target, false)
+    }
+
+    /// Like [`Displays::transfer`], but when `from` is an ended Review Display
+    /// and the caller confirmed `target` is still physically sitting on `from`
+    /// (for example after an earlier return attempt failed), reclaim it even
+    /// if `from`'s records no longer mark it held (#414).
+    pub fn transfer_stranded_on_review(
+        &mut self,
+        from: DisplayId,
+        to: DisplayId,
+        target: WindowTarget,
+    ) -> Result<Transfer, String> {
+        self.transfer_inner(from, to, target, true)
+    }
+
+    fn transfer_inner(
+        &mut self,
+        from: DisplayId,
+        to: DisplayId,
+        target: WindowTarget,
+        allow_stranded_review: bool,
+    ) -> Result<Transfer, String> {
         let window = target.window_id;
         if from == to || self.same_session(from, to) {
             return Err(format!("display {from} is one of this session's own"));
@@ -245,10 +271,12 @@ impl<H> Displays<H> {
                     .into(),
             );
         };
+        let stranded_review = allow_stranded_review && holder.is_ended();
         // The user took it back from `from`, it went to another session
         // meanwhile, or `from` let it go or is a new display with a reused
-        // id: `from` has nothing to give.
-        if holder.returned.contains(&window) || !holder.holds(target) {
+        // id: `from` has nothing to give unless the caller verified it is still
+        // physically stranded on an ended Review Display.
+        if !stranded_review && (holder.returned.contains(&window) || !holder.holds(target)) {
             return Err(format!(
                 "display {from} no longer has the window. Call place_window again"
             ));
@@ -348,6 +376,12 @@ impl<H> Displays<H> {
                 }
             }
         }
+        let from_returned_removed = if stranded_review {
+            self.get_mut(from)
+                .is_some_and(|d| d.returned.remove(&window))
+        } else {
+            false
+        };
         let from_lifetime = self.get(from).map_or(0, |d| d.lifetime);
         let d = self.get_mut(to).expect("checked live");
         let to_lifetime = d.lifetime;
@@ -370,6 +404,7 @@ impl<H> Displays<H> {
             removed,
             given_before,
             before_to,
+            from_returned_removed,
             was_returned,
             serial,
             move_token: None,
@@ -440,6 +475,12 @@ impl<H> Displays<H> {
                 d.records.insert(window, record);
             }
         }
+        if transfer.from_returned_removed
+            && let Some(d) = self.get_mut(transfer.from)
+            && d.lifetime == transfer.from_lifetime
+        {
+            d.returned.insert(window);
+        }
         self.publish_recorded_owners();
     }
 }
@@ -471,6 +512,26 @@ pub fn timed_out_message(app: &str, seconds: f64, held: Option<&Held>) -> String
     format!(
         "the user didn't answer your request for the {app} window{whose} within {seconds:.0} s, so it's withdrawn. Ask again when they're around, or work without it"
     )
+}
+
+/// Timeout reply annotated with the Autonomy Mode, the rule that required
+/// approval (`asks_because`), and where the card was shown (#414).
+pub fn timed_out_message_with(
+    app: &str,
+    seconds: f64,
+    held: Option<&Held>,
+    mode: crate::autonomy::Mode,
+    reason: Option<crate::autonomy::AskReason>,
+) -> String {
+    let mut msg = timed_out_message(app, seconds, held);
+    if let Some(reason) = reason {
+        msg.push_str(&format!(
+            " (autonomy_mode: {}, asks_because: {}; approval card shown under the Agent Screen menu bar icon)",
+            mode.as_str(),
+            reason.as_str()
+        ));
+    }
+    msg
 }
 
 /// Where a requested window sits when the user answers Hand Over, resolved
@@ -1398,5 +1459,83 @@ mod tests {
             dragged_window_origin(rf, rfrom, rto, rarea),
             (3840.0 + 150.0, -800.0 + 130.0)
         );
+    }
+
+    #[test]
+    fn stranded_window_on_review_display_transfers_and_undoes_cleanly() {
+        let mut d = Displays::<()>::default();
+        d.add(
+            7,
+            "d7".into(),
+            (1440.0, 900.0),
+            Some(owner("s1", "Claude Code", "Mail", 1)),
+            (),
+        );
+        d.add(
+            8,
+            "d8".into(),
+            (1600.0, 1000.0),
+            Some(owner("s1", "Claude Code", "Mail", 1)),
+            (),
+        );
+        let w = WindowTarget {
+            pid: 42,
+            window_id: 469635,
+        };
+        d.claim_on(7, w, Origin::HandedOver, None);
+        assert!(d.end(7, EndReason::Finished));
+        // Simulate a failed handover return that left `w` marked returned and
+        // unrecorded while physically still parked on Review Display 7 (#414).
+        let _ = d.give_back(7, w);
+        assert!(d.get(7).unwrap().returned.contains(&w.window_id));
+        assert!(!d.get(7).unwrap().holds(w));
+
+        // Strict transfer still refuses without physical-presence confirmation.
+        assert!(d.transfer(7, 8, w).is_err());
+
+        // Confirmed stranded Review Display transfer succeeds (even for the same
+        // session that ended display 7) and clears returned.
+        let moved = d
+            .transfer_stranded_on_review(7, 8, w)
+            .expect("stranded review transfer");
+        assert!(!d.get(7).unwrap().returned.contains(&w.window_id));
+        assert!(d.get(8).unwrap().records.contains_key(&w.window_id));
+
+        // Rolling back restores `7.returned` and removes the provisional record on 8.
+        d.undo_transfer(moved);
+        assert!(d.get(7).unwrap().returned.contains(&w.window_id));
+        assert!(!d.get(8).unwrap().records.contains_key(&w.window_id));
+
+        // A live display with `returned` set is never bypassed even by the review helper.
+        d.add(
+            9,
+            "d9".into(),
+            (1280.0, 800.0),
+            Some(owner("s2", "Codex", "Other", 2)),
+            (),
+        );
+        d.get_mut(9).unwrap().returned.insert(w.window_id);
+        assert!(d.transfer_stranded_on_review(9, 8, w).is_err());
+    }
+
+    #[test]
+    fn timed_out_message_with_includes_mode_reason_and_card_location() {
+        let held = Held {
+            display: 7,
+            label: "Claude Code · Mail".into(),
+            agent: "Claude Code".into(),
+            place: Place::Review,
+            status: None,
+        };
+        let msg = timed_out_message_with(
+            "Microsoft Outlook",
+            60.0,
+            Some(&held),
+            crate::autonomy::Mode::Auto,
+            Some(crate::autonomy::AskReason::ReviewWindowInAuto),
+        );
+        assert!(msg.contains("autonomy_mode: auto"), "{msg}");
+        assert!(msg.contains("asks_because: review_window_in_auto"), "{msg}");
+        assert!(msg.contains("menu bar icon"), "{msg}");
     }
 }

@@ -49,6 +49,28 @@ pub fn url_into_held_window(app_windows: &[u32], held: &std::collections::HashSe
     !app_windows.is_empty() && app_windows.iter().all(|w| held.contains(w))
 }
 
+/// Whether `launch_app` on a running app whose menus have no New Window
+/// (`no_new_window`) should send a background reopen event (`open -g`,
+/// `kAEReopenApplication`) so apps like Mail, Outlook or WeChat recreate their
+/// closed main window without activating (#413).
+///
+/// Only when the launch asked for the app itself (no document/URL, not the
+/// shared agents browser instance) AND the process currently has zero windows
+/// on any screen or Space (never disturbing an existing user window).
+pub fn should_reopen_windowless(
+    was_running: bool,
+    has_target: bool,
+    uses_agents_instance: bool,
+    reason: &str,
+    has_any_window: bool,
+) -> bool {
+    was_running
+        && !has_target
+        && !uses_agents_instance
+        && reason == "no_new_window"
+        && !has_any_window
+}
+
 /// Whether a process with this parent and `argv` is the instance `open`
 /// started with `asked` after `--args`.
 pub fn is_opened(parent: i32, argv: &[String], asked: &[String]) -> bool {
@@ -800,5 +822,47 @@ mod tests {
             file_url_path("file:///tmp/a%2Fb.html?q=1"),
             Some(PathBuf::from("/tmp/a/b.html"))
         );
+    }
+
+    #[test]
+    fn should_reopen_windowless_only_for_windowless_running_app_without_target() {
+        assert!(should_reopen_windowless(
+            true,
+            false,
+            false,
+            "no_new_window",
+            false
+        ));
+        assert!(!should_reopen_windowless(
+            false,
+            false,
+            false,
+            "no_new_window",
+            false
+        ));
+        assert!(!should_reopen_windowless(
+            true,
+            true,
+            false,
+            "no_new_window",
+            false
+        ));
+        assert!(!should_reopen_windowless(
+            true,
+            false,
+            true,
+            "no_new_window",
+            false
+        ));
+        assert!(!should_reopen_windowless(
+            true, false, false, "app_busy", false
+        ));
+        assert!(!should_reopen_windowless(
+            true,
+            false,
+            false,
+            "no_new_window",
+            true
+        ));
     }
 }

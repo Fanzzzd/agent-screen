@@ -556,6 +556,63 @@ pub fn decide(mode: Mode, crossing: Crossing, subject: Subject, hands_now: &Hand
     }
 }
 
+/// Why a crossing still asks the user for approval under the current
+/// Autonomy Mode (#414).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskReason {
+    /// Mode is Ask.
+    AskMode,
+    /// Target belongs to a Protected App and `unrestricted` is off.
+    ProtectedApp,
+    /// User kept this window and `unrestricted` is off.
+    KeptWindow,
+    /// Auto still asks for windows waiting on a Review Display.
+    ReviewWindowInAuto,
+    /// Screen is locked; no mode moves a window while locked.
+    ScreenLocked,
+}
+
+impl AskReason {
+    /// Stable rule id included in agent-facing replies.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AskReason::AskMode => "ask_mode",
+            AskReason::ProtectedApp => "protected_app",
+            AskReason::KeptWindow => "kept_window",
+            AskReason::ReviewWindowInAuto => "review_window_in_auto",
+            AskReason::ScreenLocked => "screen_locked",
+        }
+    }
+}
+
+/// Which rule prevented `decide` from proceeding automatically for this
+/// crossing, if any (#414).
+pub fn ask_reason(
+    mode: Mode,
+    crossing: Crossing,
+    subject: Subject,
+    hands_now: &Hands,
+) -> Option<AskReason> {
+    if mode == Mode::Ask {
+        return Some(AskReason::AskMode);
+    }
+    if !hands_now.unrestricted {
+        if subject.protected {
+            return Some(AskReason::ProtectedApp);
+        }
+        if subject.kept {
+            return Some(AskReason::KeptWindow);
+        }
+    }
+    if hands_now.locked && matches!(crossing, Crossing::UserWindow | Crossing::ReviewWindow) {
+        return Some(AskReason::ScreenLocked);
+    }
+    if mode == Mode::Auto && crossing == Crossing::ReviewWindow {
+        return Some(AskReason::ReviewWindowInAuto);
+    }
+    None
+}
+
 /// The mode an operation on a window of `protected`'s app runs under:
 /// a Protected App keeps Ask's rules in every mode.
 pub fn for_target(mode: Mode, protected: bool) -> Mode {
@@ -835,6 +892,46 @@ mod tests {
         assert_eq!(
             decide(Mode::Yolo, Crossing::ReviewWindow, free(), &rested()),
             Decision::Go
+        );
+        assert_eq!(
+            ask_reason(Mode::Yolo, Crossing::ReviewWindow, free(), &rested()),
+            None
+        );
+        assert_eq!(
+            ask_reason(Mode::Auto, Crossing::ReviewWindow, free(), &rested()),
+            Some(AskReason::ReviewWindowInAuto)
+        );
+        assert_eq!(
+            ask_reason(Mode::Ask, Crossing::ReviewWindow, free(), &rested()),
+            Some(AskReason::AskMode)
+        );
+        let kept = Subject {
+            kept: true,
+            ..free()
+        };
+        assert_eq!(
+            ask_reason(Mode::Yolo, Crossing::ReviewWindow, kept, &rested()),
+            Some(AskReason::KeptWindow)
+        );
+        let unrestricted = Hands {
+            unrestricted: true,
+            ..rested()
+        };
+        assert_eq!(
+            decide(Mode::Yolo, Crossing::ReviewWindow, kept, &unrestricted),
+            Decision::Go
+        );
+        assert_eq!(
+            ask_reason(Mode::Yolo, Crossing::ReviewWindow, kept, &unrestricted),
+            None
+        );
+        let locked = Hands {
+            locked: true,
+            ..unrestricted
+        };
+        assert_eq!(
+            ask_reason(Mode::Yolo, Crossing::ReviewWindow, free(), &locked),
+            Some(AskReason::ScreenLocked)
         );
     }
 

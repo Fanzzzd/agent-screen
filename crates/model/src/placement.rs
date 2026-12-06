@@ -287,7 +287,7 @@ pub fn no_app_window_named(
             name,
             why: PutAway::Closed,
         } => format!(
-            "{name} is running, but its window is closed. Ask the user to open it, then call place_window again. An app whose only window was closed, as a chat app's main window, reopens it when the user clicks its Dock icon; launch_app opens no window in a running app whose menus have no New Window"
+            "{name} is running, but its window is closed. Call launch_app to reopen its main window on this display, or ask the user to click its Dock icon and call place_window again"
         ),
         AppSighting::PutAway {
             name,

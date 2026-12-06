@@ -603,6 +603,27 @@ impl<H> Displays<H> {
             .is_some()
     }
 
+    /// Withdraw an open Window Request matching `(lifetime, request)` when a
+    /// mode change (Ask -> Auto/YOLO or turning on Unrestricted) makes the
+    /// card unnecessary (#414). Returns true if the matching request was
+    /// withdrawn.
+    pub fn withdraw_window_in_lifetime(
+        &mut self,
+        id: DisplayId,
+        lifetime: u64,
+        request: RequestId,
+    ) -> bool {
+        let Some(d) = self.get_mut(id) else {
+            return false;
+        };
+        if d.lifetime != lifetime || d.requests.get(Kind::Window).map(|r| r.id) != Some(request) {
+            return false;
+        }
+        d.requests
+            .resolve(Kind::Window, Resolution::Withdrawn)
+            .is_some()
+    }
+
     /// During a Takeover, ask the user to hand the display back. One
     /// request per display: asking again while one is open changes
     /// nothing, so the user isn't notified twice, and the agent waits on.
