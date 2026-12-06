@@ -1512,7 +1512,11 @@ impl Forwarder {
     pub async fn press(&self, chord: KeyChord, count: i64, within: Rect) -> Option<i64> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
-            w.focus_something(within)?;
+            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            w.focus_something_waking_checked(within, true, &is_stopped)?;
+            if is_stopped() {
+                return None;
+            }
             let pid = w.focused?.pid;
             let front_at_start = is_front(pid);
             for pressed in 0..count.max(1) {
@@ -1905,7 +1909,22 @@ impl Worker {
     /// `focus`, with `wake` false where a click there would get in the way,
     /// as in a drag by the title bar.
     fn focus_waking(&mut self, target: WindowTarget, wake: bool) {
+        self.focus_waking_checked(target, wake, &|| false);
+    }
+
+    fn focus_waking_checked(
+        &mut self,
+        target: WindowTarget,
+        wake: bool,
+        stopped: &dyn Fn() -> bool,
+    ) {
+        if stopped() {
+            return;
+        }
         let before = super::ax::focused_window_id(target.pid);
+        if stopped() {
+            return;
+        }
         diagnostics::emit(|| ClickEvent::Focus {
             target,
             ax_focused_window: before,
@@ -1941,31 +1960,53 @@ impl Worker {
             let at = bounds.and_then(|bounds| {
                 title_bar_point(target, bounds).or_else(|| beside(target, bounds))
             });
+            if stopped() {
+                return;
+            }
             if let Some(at) = at {
                 log::debug!(
                     "input: waking {target:?} at {at:?}, key window {before:?}, focus record {record}"
                 );
-                self.wake_at(target, at, record);
+                self.wake_at_checked(target, at, record, stopped);
                 return;
             }
             log::debug!("input: no empty title bar to wake {target:?}");
         }
+        if stopped() {
+            return;
+        }
         if record {
-            self.send_focus(target);
+            self.send_focus_checked(target, stopped);
         } else {
             self.mark_focused(target);
         }
     }
 
     fn send_focus(&mut self, target: WindowTarget) {
+        self.send_focus_checked(target, &|| false);
+    }
+
+    fn send_focus_checked(&mut self, target: WindowTarget, stopped: &dyn Fn() -> bool) -> bool {
+        if stopped() {
+            return false;
+        }
         // Let AppKit in the target update its key-window routing before
         // events arrive (cua uses the same 50 ms settle).
         let accepted = unsafe { SSFocusWithoutRaise(target.pid, target.window_id) };
         diagnostics::emit(|| ClickEvent::FocusRecord { target, accepted });
         if accepted {
-            thread::sleep(Duration::from_millis(50));
+            for _ in 0..5 {
+                if stopped() {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            if stopped() {
+                return false;
+            }
         }
         self.mark_focused(target);
+        !stopped()
     }
 
     /// `target` is the window keys go to from now on.
@@ -2510,14 +2551,18 @@ impl Worker {
     /// A file panel takes keys only once clicked: no focus record makes
     /// it key. Click the strip along its top edge, above its controls,
     /// before its first keys.
-    fn wake_panel(&mut self, panel: Hit) {
+    fn wake_panel_checked(&mut self, panel: Hit, stopped: &dyn Fn() -> bool) {
+        if stopped() {
+            return;
+        }
         let id = panel.target.window_id;
         if !panel.needs_wake(&self.pressed_panels) {
             return;
         }
         log::debug!("input: waking file panel {:?}", panel.target);
-        self.wake(panel.target, panel.bounds);
-        self.pressed_panels.push(id);
+        if self.wake_checked(panel.target, panel.bounds, stopped) {
+            self.pressed_panels.push(id);
+        }
     }
 
     /// Click the strip along a window's top edge, above its controls. A
@@ -2525,20 +2570,46 @@ impl Worker {
     /// first window of an app just started in the background, becomes key
     /// on a click, and drops that click.
     fn wake(&mut self, target: WindowTarget, bounds: Rect) {
+        self.wake_checked(target, bounds, &|| false);
+    }
+
+    fn wake_checked(
+        &mut self,
+        target: WindowTarget,
+        bounds: Rect,
+        stopped: &dyn Fn() -> bool,
+    ) -> bool {
+        if stopped() {
+            return false;
+        }
         let middle = (bounds.x + bounds.width / 2.0, bounds.y + 6.0);
-        self.wake_at(
-            target,
-            title_bar_point(target, bounds).unwrap_or(middle),
-            true,
-        );
+        let at = title_bar_point(target, bounds).unwrap_or(middle);
+        if stopped() {
+            return false;
+        }
+        self.wake_at_checked(target, at, true, stopped)
     }
 
     /// The click, after a focus record when `record`.
-    fn wake_at(&mut self, target: WindowTarget, at: (f64, f64), record: bool) {
+    fn wake_at_checked(
+        &mut self,
+        target: WindowTarget,
+        at: (f64, f64),
+        record: bool,
+        stopped: &dyn Fn() -> bool,
+    ) -> bool {
+        if stopped() {
+            return false;
+        }
         if record {
-            self.send_focus(target);
+            if !self.send_focus_checked(target, stopped) {
+                return false;
+            }
         } else {
             self.mark_focused(target);
+        }
+        if stopped() {
+            return false;
         }
         self.woken = Some((target.window_id, activations()));
         let group = self.next_group();
@@ -2547,7 +2618,13 @@ impl Worker {
         self.post(CGEventType::MouseMoved, at, target, left, 0, group, none);
         self.post(left.down(), at, target, left, 1, group, none);
         self.post(left.up(), at, target, left, 1, group, none);
-        thread::sleep(Duration::from_millis(50));
+        for _ in 0..5 {
+            if stopped() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        true
     }
 
     fn focus_something(&mut self, within: Rect) -> Option<()> {
@@ -2601,11 +2678,14 @@ impl Worker {
             target.target,
             target.host
         );
-        self.wake_panel(target);
+        self.wake_panel_checked(target, stopped);
         if stopped() {
             return None;
         }
-        self.focus_waking(target.target, wake);
+        self.focus_waking_checked(target.target, wake, stopped);
+        if stopped() {
+            return None;
+        }
         // Without the wake, as for `keys_target`, nothing goes out yet.
         if wake && !self.keys_reach(target.target) {
             return None;

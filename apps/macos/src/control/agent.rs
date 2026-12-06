@@ -2848,9 +2848,9 @@ async fn key_action(
                     if selected {
                         continue;
                     }
-                    if forwarder.agent_stopped() {
-                        return Err(partial(pressed, stopped_input(id, "the keys", false)));
-                    }
+                }
+                if forwarder.agent_stopped() {
+                    return Err(partial(pressed, stopped_input(id, "the keys", false)));
                 }
             }
             // A posted key may move focus on from what the last

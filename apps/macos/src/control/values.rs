@@ -192,8 +192,18 @@ pub(super) fn inserted(
     if stopped() {
         return InsertOutcome::Stopped;
     }
-    if value.is_empty() || secure {
+    if value.is_empty() {
         return if write_confirmed {
+            InsertOutcome::Applied
+        } else {
+            InsertOutcome::WriteUncertain
+        };
+    }
+    if secure {
+        // Masked password fields expose no readable plaintext baseline; allow
+        // confirmed non-whitespace inserts, but never claim a whitespace-only
+        // insert applied without readback verification.
+        return if write_confirmed && !value.trim().is_empty() {
             InsertOutcome::Applied
         } else {
             InsertOutcome::WriteUncertain
@@ -265,16 +275,11 @@ pub(super) fn inserted(
                 }
                 let confirmed_present = match before {
                     Some(b) => {
-                        !matched_before
-                            && if write_confirmed && !value.trim().is_empty() {
-                                text.contains(needle)
-                            } else {
-                                // Whitespace-only input or an uncertain write
-                                // must strictly increase occurrences of the
-                                // raw/trimmed needle so an unrelated edit next
-                                // to already-present text never reports Applied.
-                                text.matches(needle).count() > b.matches(needle).count()
-                            }
+                        // Require a strict increase in occurrences of `needle`
+                        // against `before` (even on confirmed writes) so an
+                        // unrelated edit next to preexisting text never reports
+                        // Applied.
+                        !matched_before && text.matches(needle).count() > b.matches(needle).count()
                     }
                     None => write_confirmed && !value.trim().is_empty() && text.contains(needle),
                 };
@@ -1845,6 +1850,49 @@ mod tests {
             )
             .0,
             InsertOutcome::ChangedOther
+        );
+        // Confirmed whitespace-only insert into a secure field cannot verify
+        // an occurrence increase against masked/absent readback.
+        assert_eq!(
+            insert_sim(
+                Some("\u{2022}"),
+                "   ",
+                true,
+                &[None],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::WriteUncertain
+        );
+        // Confirmed insert whose text already existed must NOT report Applied
+        // on an unrelated edit; it reports Applied only when occurrences increase.
+        assert_eq!(
+            insert_sim(
+                Some("hello world"),
+                "world",
+                false,
+                &[Some("hello world!")],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::ChangedOther
+        );
+        assert_eq!(
+            insert_sim(
+                Some("hello world"),
+                "world",
+                false,
+                &[Some("hello world world")],
+                Duration::ZERO,
+                usize::MAX,
+                None
+            )
+            .0,
+            InsertOutcome::Applied
         );
         // Budget exhausted before any read runs (even when `before` is None)
         // must return TimedOut, NEVER Unchanged recommending retyping.
