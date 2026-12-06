@@ -24,61 +24,90 @@ use std::collections::BTreeMap;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 /// A recording stops by itself after this long, so a forgotten one doesn't
 /// fill the disk.
 pub const LONGEST: Duration = Duration::from_secs(30 * 60);
 
-/// Shared delegate completion state for one `SCRecordingOutput`.
-///
-/// Storing the `mpsc::Sender` inside `Option` lets deferred cleanup release
-/// our Rust channel sender immediately on timeout (even if ScreenCaptureKit
-/// 11's internal `ActiveRecordingDelegates` table retains the native output
-/// and delegate until macOS delivers a late terminal callback). Arming
-/// `delete_on_terminal` lets any late callback unlink an abandoned partial
-/// file safely after writer completion without keeping `in_flight > 0`.
-struct CallbackState {
-    tx: Option<mpsc::Sender<Result<(), String>>>,
+/// Deferred unlink state shared between teardown and the ScreenCaptureKit
+/// delegate closures. Holds NO `mpsc::Sender`, so keeping a strong reference
+/// here never prevents `finished` from disconnecting when an unstarted
+/// `SCRecordingOutput` deallocates its delegate.
+struct DeleteState {
     delete_on_terminal: Option<PathBuf>,
     terminal: bool,
 }
 
-impl CallbackState {
-    fn new() -> (Arc<Mutex<Self>>, mpsc::Receiver<Result<(), String>>) {
-        let (tx, rx) = mpsc::channel();
-        (
-            Arc::new(Mutex::new(Self {
-                tx: Some(tx),
-                delete_on_terminal: None,
-                terminal: false,
-            })),
-            rx,
-        )
-    }
+type CallbackTxSlot = Mutex<Option<mpsc::Sender<Result<(), String>>>>;
+type CallbackTx = Arc<CallbackTxSlot>;
+type WeakCallbackTx = Weak<CallbackTxSlot>;
 
-    fn complete(state: &Arc<Mutex<Self>>, result: Result<(), String>) {
-        let (tx, delete_path) = {
-            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+/// Delegate-owned completion sink passed into `RecordingCallbacks`. Dropping
+/// the last `CallbackSink` (when an unstarted `SCRecordingOutput` deallocates)
+/// immediately drops the `mpsc::Sender` so `finished` returns `Disconnected`.
+#[derive(Clone)]
+struct CallbackSink {
+    tx: CallbackTx,
+    delete: Arc<Mutex<DeleteState>>,
+}
+
+impl CallbackSink {
+    fn complete(&self, result: Result<(), String>) {
+        let delete_path = {
+            let mut guard = self.delete.lock().unwrap_or_else(|e| e.into_inner());
             guard.terminal = true;
-            (guard.tx.take(), guard.delete_on_terminal.take())
+            guard.delete_on_terminal.take()
         };
-        if let Some(tx) = tx {
-            let _ = tx.send(result);
-        }
+        // Unlink any armed partial file BEFORE signaling `tx` so a watcher
+        // awaiting `finished` never releases `InFlightGuard` before the unlink
+        // finishes.
         if let Some(path) = delete_path {
             let _ = std::fs::remove_file(path);
         }
+        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(tx) = tx {
+            let _ = tx.send(result);
+        }
+    }
+}
+
+/// Teardown-side handle to one `SCRecordingOutput`'s delegate state. Holds
+/// only a `Weak` reference to `tx` so teardown never keeps the channel open
+/// after an unstarted delegate deallocates, yet can still drop `tx` on timeout
+/// even if ScreenCaptureKit 11's `ActiveRecordingDelegates` retains the
+/// delegate.
+struct CallbackHandle {
+    tx: WeakCallbackTx,
+    delete: Arc<Mutex<DeleteState>>,
+}
+
+impl CallbackHandle {
+    fn new() -> (CallbackSink, Self, mpsc::Receiver<Result<(), String>>) {
+        let (tx, rx) = mpsc::channel();
+        let tx_arc = Arc::new(Mutex::new(Some(tx)));
+        let delete = Arc::new(Mutex::new(DeleteState {
+            delete_on_terminal: None,
+            terminal: false,
+        }));
+        let sink = CallbackSink {
+            tx: tx_arc.clone(),
+            delete: delete.clone(),
+        };
+        let handle = Self {
+            tx: Arc::downgrade(&tx_arc),
+            delete,
+        };
+        (sink, handle, rx)
     }
 
     /// Arm unlink-on-terminal for `file`. Returns `true` if the delegate has
     /// already fired (in which case `file` was unlinked and the sender dropped).
-    fn arm_delete(state: &Arc<Mutex<Self>>, file: PathBuf) -> bool {
+    fn arm_delete(&self, file: PathBuf) -> bool {
         let already_terminal = {
-            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.delete.lock().unwrap_or_else(|e| e.into_inner());
             if guard.terminal {
-                guard.tx = None;
                 guard.delete_on_terminal = None;
                 true
             } else {
@@ -87,28 +116,29 @@ impl CallbackState {
             }
         };
         if already_terminal {
+            self.release_sender();
             let _ = std::fs::remove_file(file);
         }
         already_terminal
     }
 
-    /// Drop the channel sender without disarming `delete_on_terminal`.
-    fn release_sender(state: &Arc<Mutex<Self>>) {
-        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.tx = None;
+    /// Drop the delegate's `mpsc::Sender` (if the delegate is still alive)
+    /// without disarming `delete_on_terminal`.
+    fn release_sender(&self) {
+        if let Some(tx) = self.tx.upgrade() {
+            *tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
     }
 
-    /// Drop the channel sender and unlink any armed `delete_on_terminal` path
-    /// once terminal confirmation or delegate deallocation has been observed.
-    fn finish_unlink(state: &Arc<Mutex<Self>>) {
-        let path = {
-            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.tx = None;
-            guard.delete_on_terminal.take()
-        };
-        if let Some(path) = path {
-            let _ = std::fs::remove_file(path);
-        }
+    /// Release the sender and take any still-armed `delete_on_terminal` path
+    /// (for the `Disconnected` branch, where no callback will ever fire).
+    fn take_armed_delete(&self) -> Option<PathBuf> {
+        self.release_sender();
+        self.delete
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .delete_on_terminal
+            .take()
     }
 }
 
@@ -119,11 +149,22 @@ struct Sound {
     file: PathBuf,
     began: Arc<Mutex<Option<Instant>>>,
     finished: mpsc::Receiver<Result<(), String>>,
-    cb_state: Arc<Mutex<CallbackState>>,
+    cb_handle: CallbackHandle,
     /// Names of the apps heard at any point, and of those left out.
     heard: Arc<Mutex<std::collections::BTreeSet<String>>>,
     left_out: Arc<Mutex<std::collections::BTreeSet<String>>>,
     running: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// A sound stream whose capture has already been stopped and detached (handles
+/// dropped) in parallel with video stop, ready to wait and mux.
+struct StoppedSound {
+    file: PathBuf,
+    began: Arc<Mutex<Option<Instant>>>,
+    finished: mpsc::Receiver<Result<(), String>>,
+    cb_handle: CallbackHandle,
+    heard: Vec<String>,
+    left_out: Vec<String>,
 }
 
 struct Recording {
@@ -139,7 +180,7 @@ struct Recording {
     /// When the first frame went into the video; offsets count from it.
     began: Arc<Mutex<Option<Instant>>>,
     finished: mpsc::Receiver<Result<(), String>>,
-    cb_state: Arc<Mutex<CallbackState>>,
+    cb_handle: CallbackHandle,
     actions: usize,
 }
 
@@ -647,16 +688,17 @@ fn stop_and_detach(
 
 /// Hand an unconfirmed partial file to a strictly bounded background watcher
 /// tracked in `in_flight` (holding NO `SCStream` / `SCRecordingOutput` and
-/// making NO blocking native calls). On terminal callback or delegate
-/// deallocation it unlinks `file`; if `DEFERRED_CLEANUP_WAIT` expires first,
-/// it releases our `mpsc::Sender` and drops `InFlightGuard` while leaving
-/// `delete_on_terminal` armed so any late callback still unlinks `file`.
+/// making NO blocking native calls). On terminal callback, `CallbackSink::complete`
+/// has already unlinked `file` BEFORE signaling `finished`, so the watcher
+/// drops `InFlightGuard` immediately with zero post-wait unlink blocking.
+/// On delegate deallocation (`Disconnected`), any remaining armed path unlinks
+/// within the deadline (or after releasing `InFlightGuard` if at the deadline).
 fn defer_unlink_after_terminal(
     finished: mpsc::Receiver<Result<(), String>>,
     file: PathBuf,
-    cb_state: Arc<Mutex<CallbackState>>,
+    cb_handle: CallbackHandle,
 ) {
-    if CallbackState::arm_delete(&cb_state, file.clone()) {
+    if cb_handle.arm_delete(file.clone()) {
         return;
     }
     log::warn!(
@@ -668,16 +710,38 @@ fn defer_unlink_after_terminal(
     let _ = std::thread::Builder::new()
         .name("recording-deferred-cleanup".into())
         .spawn(move || {
-            let _guard = in_flight;
+            let guard = in_flight;
+            let cap = Instant::now() + DEFERRED_CLEANUP_WAIT;
             let outcome = wait_for_deferred_with(&finished, DEFERRED_CLEANUP_WAIT, || {
                 RECORDINGS.shutdown_deadline()
             });
             match outcome {
-                Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    CallbackState::finish_unlink(&cb_state);
+                Ok(_) => {
+                    // `CallbackSink::complete` unlinked `file` before sending.
+                    cb_handle.release_sender();
+                    drop(guard);
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let path = cb_handle.take_armed_delete();
+                    let within_budget = Instant::now() < cap
+                        && RECORDINGS
+                            .shutdown_deadline()
+                            .is_none_or(|sd| Instant::now() < sd);
+                    if within_budget {
+                        if let Some(path) = path {
+                            let _ = std::fs::remove_file(path);
+                        }
+                        drop(guard);
+                    } else {
+                        drop(guard);
+                        if let Some(path) = path {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    CallbackState::release_sender(&cb_state);
+                    cb_handle.release_sender();
+                    drop(guard);
                     log::warn!(
                         "recording deferred cleanup timed out after {} s without delegate callback for {}; releasing wait guard (any late callback will still unlink it)",
                         DEFERRED_CLEANUP_WAIT.as_secs(),
@@ -693,7 +757,7 @@ fn defer_unlink_after_terminal(
 /// finish (extending to `shutdown_deadline` if Quit starts) before exiting.
 fn defer_wait_after_terminal(
     finished: mpsc::Receiver<Result<(), String>>,
-    cb_state: Arc<Mutex<CallbackState>>,
+    cb_handle: CallbackHandle,
     video: PathBuf,
 ) {
     let in_flight = RECORDINGS.track_in_flight();
@@ -704,7 +768,7 @@ fn defer_wait_after_terminal(
             let outcome = wait_for_terminal_with(&finished, DEFERRED_CLEANUP_WAIT, || {
                 RECORDINGS.shutdown_deadline()
             });
-            CallbackState::release_sender(&cb_state);
+            cb_handle.release_sender();
             if matches!(outcome, Err(mpsc::RecvTimeoutError::Timeout)) {
                 log::warn!(
                     "late video writer for {} did not report completion before wait limit; releasing wait guard",
@@ -720,16 +784,16 @@ fn cleanup_partial_output(
     stream: SCStream,
     output: SCRecordingOutput,
     finished: mpsc::Receiver<Result<(), String>>,
-    cb_state: Arc<Mutex<CallbackState>>,
+    cb_handle: CallbackHandle,
     file: PathBuf,
     drain: Duration,
 ) {
     if stop_and_detach(stream, output, &finished, drain) {
-        CallbackState::release_sender(&cb_state);
+        cb_handle.release_sender();
         let _ = std::fs::remove_file(&file);
         return;
     }
-    defer_unlink_after_terminal(finished, file, cb_state);
+    defer_unlink_after_terminal(finished, file, cb_handle);
 }
 
 /// Start the sound stream for display `id`, writing to `file`.
@@ -761,19 +825,19 @@ fn start_sound(id: DisplayId, file: &Path) -> Result<Sound, String> {
         .with_video_codec(SCRecordingOutputCodec::H264)
         .with_output_file_type(SCRecordingOutputFileType::MOV);
     let began = Arc::new(Mutex::new(None));
-    let (cb_state, finished) = CallbackState::new();
-    let failed_state = cb_state.clone();
-    let finish_state = cb_state.clone();
+    let (sink, cb_handle, finished) = CallbackHandle::new();
+    let failed_sink = sink.clone();
+    let finish_sink = sink;
     let mark = began.clone();
     let callbacks = RecordingCallbacks::new()
         .on_start(move || {
             mark.lock().unwrap().get_or_insert_with(Instant::now);
         })
         .on_fail(move |error| {
-            CallbackState::complete(&failed_state, Err(error));
+            failed_sink.complete(Err(error));
         })
         .on_finish(move || {
-            CallbackState::complete(&finish_state, Ok(()));
+            finish_sink.complete(Ok(()));
         });
     let output = SCRecordingOutput::new_with_delegate(&output_configuration, callbacks)
         .ok_or("ScreenCaptureKit wouldn't make a recording output for the sound")?;
@@ -785,7 +849,7 @@ fn start_sound(id: DisplayId, file: &Path) -> Result<Sound, String> {
             stream,
             output,
             finished,
-            cb_state,
+            cb_handle,
             file.to_path_buf(),
             Duration::from_secs(2),
         );
@@ -844,7 +908,7 @@ fn start_sound(id: DisplayId, file: &Path) -> Result<Sound, String> {
         file: file.to_path_buf(),
         began,
         finished,
-        cb_state,
+        cb_handle,
         heard,
         left_out,
         running,
@@ -960,9 +1024,9 @@ pub fn start_reserved(
         .with_video_codec(selected)
         .with_output_file_type(SCRecordingOutputFileType::MP4);
     let began = Arc::new(Mutex::new(None));
-    let (cb_state, finished) = CallbackState::new();
-    let failed_state = cb_state.clone();
-    let finish_state = cb_state.clone();
+    let (sink, cb_handle, finished) = CallbackHandle::new();
+    let failed_sink = sink.clone();
+    let finish_sink = sink;
     let start_mark = began.clone();
     let callbacks = RecordingCallbacks::new()
         .on_start(move || {
@@ -973,10 +1037,10 @@ pub fn start_reserved(
         })
         .on_fail(move |error| {
             log::warn!("recording of display {id} failed: {error}");
-            CallbackState::complete(&failed_state, Err(error));
+            failed_sink.complete(Err(error));
         })
         .on_finish(move || {
-            CallbackState::complete(&finish_state, Ok(()));
+            finish_sink.complete(Ok(()));
         });
     let output = SCRecordingOutput::new_with_delegate(&output_configuration, callbacks)
         .ok_or("ScreenCaptureKit wouldn't make a recording output")?;
@@ -1023,7 +1087,7 @@ pub fn start_reserved(
             stream,
             output,
             finished,
-            cb_state,
+            cb_handle,
             video,
             Duration::from_secs(5),
         );
@@ -1038,7 +1102,7 @@ pub fn start_reserved(
             stream,
             output,
             finished,
-            cb_state,
+            cb_handle,
             video,
             Duration::from_secs(5),
         );
@@ -1067,7 +1131,7 @@ pub fn start_reserved(
         timeline_failed: false,
         began,
         finished,
-        cb_state,
+        cb_handle,
         actions: 0,
     };
     if let Err(recording) = ticket.0.promote(recording) {
@@ -1106,7 +1170,7 @@ fn discard(recording: Recording) {
         timeline,
         writer,
         finished,
-        cb_state,
+        cb_handle,
         ..
     } = recording;
     std::thread::scope(|scope| {
@@ -1119,7 +1183,7 @@ fn discard(recording: Recording) {
                     sound.stream,
                     sound.output,
                     sound.finished,
-                    sound.cb_state,
+                    sound.cb_handle,
                     sound.file,
                     Duration::from_secs(5),
                 );
@@ -1129,7 +1193,7 @@ fn discard(recording: Recording) {
             stream,
             output,
             finished,
-            cb_state,
+            cb_handle,
             video,
             Duration::from_secs(5),
         );
@@ -1234,22 +1298,56 @@ pub fn stop_all() {
     }
 }
 
-fn finish(mut active: Finishing<'_, Recording>) -> Done {
-    let id = active.id;
-    let recording = active.take_recording();
-    let last_clock = clock(&recording).unwrap_or(0.0);
-    // Stop capture before any sidecar flush can wait on disk I/O.
-    let _ = recording.stream.remove_recording_output(&recording.output);
-    let _ = recording.stream.stop_capture();
-    let started = recording
-        .began
+/// Stop and detach a sound stream immediately (dropping its native handles so
+/// an unstarted sound output disconnects its channel at once) without waiting
+/// on video finalization.
+fn stop_sound_stream(sound: Sound) -> StoppedSound {
+    sound
+        .running
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let _ = sound.stream.remove_recording_output(&sound.output);
+    let _ = sound.stream.stop_capture();
+    let Sound {
+        stream,
+        output,
+        file,
+        began,
+        finished,
+        cb_handle,
+        heard,
+        left_out,
+        ..
+    } = sound;
+    drop(output);
+    drop(stream);
+    let heard: Vec<String> = heard
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .is_some();
-    let (
-        video_wait,
-        seconds,
+        .iter()
+        .cloned()
+        .collect();
+    let left_out: Vec<String> = left_out
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .cloned()
+        .collect();
+    StoppedSound {
+        file,
+        began,
+        finished,
+        cb_handle,
+        heard,
+        left_out,
+    }
+}
+
+fn finish(mut active: Finishing<'_, Recording>) -> Done {
+    let id = active.id;
+    let Recording {
         sound,
+        stream,
+        output,
         video,
         timeline,
         mut writer,
@@ -1257,101 +1355,76 @@ fn finish(mut active: Finishing<'_, Recording>) -> Done {
         mut timeline_failed,
         began,
         finished,
-        cb_state,
+        cb_handle,
         actions,
-    ) = if !started {
-        // Capture never reported a first frame: drop `output` and `stream`
-        // before waiting so an unstarted output immediately deallocates
-        // its delegate (`Err(Disconnected)`) instead of waiting out the
-        // full interactive or shutdown budget.
-        let Recording {
-            sound,
-            stream,
-            output,
-            video,
-            timeline,
-            writer,
-            codec,
-            timeline_failed,
-            began,
-            finished,
-            cb_state,
-            actions,
-            ..
-        } = recording;
-        drop(output);
-        drop(stream);
-        let video_wait =
-            wait_for_terminal_with(&finished, FINISH_WAIT, || RECORDINGS.shutdown_deadline());
-        (
-            video_wait,
-            last_clock,
-            sound,
-            video,
-            timeline,
-            writer,
-            codec,
-            timeline_failed,
-            began,
-            finished,
-            cb_state,
-            actions,
-        )
-    } else {
-        let video_wait = wait_for_terminal_with(&recording.finished, FINISH_WAIT, || {
-            RECORDINGS.shutdown_deadline()
-        });
-        let seconds = clock(&recording).unwrap_or(last_clock).max(last_clock);
-        let Recording {
-            sound,
-            stream,
-            output,
-            video,
-            timeline,
-            writer,
-            codec,
-            timeline_failed,
-            began,
-            finished,
-            cb_state,
-            actions,
-            ..
-        } = recording;
-        drop(output);
-        drop(stream);
-        (
-            video_wait,
-            seconds,
-            sound,
-            video,
-            timeline,
-            writer,
-            codec,
-            timeline_failed,
-            began,
-            finished,
-            cb_state,
-            actions,
-        )
+        ..
+    } = active.take_recording();
+    let read_clock = |output: &SCRecordingOutput| -> Option<f64> {
+        (*began.lock().unwrap_or_else(|e| e.into_inner()))?;
+        output
+            .recorded_duration()
+            .as_seconds()
+            .filter(|t| t.is_finite() && *t >= 0.0)
     };
+    let last_clock = read_clock(&output).unwrap_or(0.0);
+    // Stop and detach BOTH video and sound streams in parallel right away so a
+    // slow video finalization can never leave sound capturing or delay audio
+    // teardown until the shutdown budget runs out.
+    let stopped_sound = std::thread::scope(|scope| {
+        let sound_handle = sound.map(|sound| scope.spawn(move || stop_sound_stream(sound)));
+        let _ = stream.remove_recording_output(&output);
+        let _ = stream.stop_capture();
+        sound_handle.and_then(|h| h.join().ok())
+    });
+    let started = began.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    let (mut video_wait, seconds) = if !started {
+        // Capture never reported a first frame: drop `output` and `stream`
+        // before waiting so an unstarted output immediately deallocates its
+        // delegate (`Err(Disconnected)`) instead of waiting out the budget.
+        drop(output);
+        drop(stream);
+        let wait =
+            wait_for_terminal_with(&finished, FINISH_WAIT, || RECORDINGS.shutdown_deadline());
+        (wait, last_clock)
+    } else {
+        let wait =
+            wait_for_terminal_with(&finished, FINISH_WAIT, || RECORDINGS.shutdown_deadline());
+        let seconds = read_clock(&output).unwrap_or(last_clock).max(last_clock);
+        drop(output);
+        drop(stream);
+        (wait, seconds)
+    };
+    // If Quit set a shutdown deadline right as the interactive 5 s wait
+    // expired, extend the wait directly rather than dropping the writer.
+    if matches!(video_wait, Err(mpsc::RecvTimeoutError::Timeout))
+        && RECORDINGS
+            .shutdown_deadline()
+            .is_some_and(|dl| Instant::now() < dl)
+    {
+        video_wait =
+            wait_for_terminal_with(&finished, FINISH_WAIT, || RECORDINGS.shutdown_deadline());
+    }
     let problem = match video_wait {
         Ok(Ok(())) => {
-            CallbackState::release_sender(&cb_state);
+            cb_handle.release_sender();
             None
         }
         Ok(Err(error)) => {
-            CallbackState::release_sender(&cb_state);
+            cb_handle.release_sender();
             Some(error)
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            CallbackState::release_sender(&cb_state);
+            cb_handle.release_sender();
             Some("the video stream never started".into())
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            if RECORDINGS.shutdown_deadline().is_none() {
-                defer_wait_after_terminal(finished, cb_state, video.clone());
+            let shutdown_expired = RECORDINGS
+                .shutdown_deadline()
+                .is_some_and(|dl| Instant::now() >= dl);
+            if !shutdown_expired {
+                defer_wait_after_terminal(finished, cb_handle, video.clone());
             } else {
-                CallbackState::release_sender(&cb_state);
+                cb_handle.release_sender();
             }
             Some("the video took more than 5 s to finish writing".into())
         }
@@ -1372,7 +1445,7 @@ fn finish(mut active: Finishing<'_, Recording>) -> Done {
         log::warn!("timeline footer flush: {error}");
     }
     let video_began = *began.lock().unwrap_or_else(|e| e.into_inner());
-    let (heard, left_out, sound_problem) = match sound {
+    let (heard, left_out, sound_problem) = match stopped_sound {
         Some(sound) => finish_sound(sound, &video, video_began, problem.is_none()),
         None => (
             Vec::new(),
@@ -1399,43 +1472,21 @@ fn finish(mut active: Finishing<'_, Recording>) -> Done {
     }
 }
 
-/// Stop the sound stream and put its sound into `video`.
+/// Wait for an already-stopped sound stream and merge its sound into `video`.
 fn finish_sound(
-    sound: Sound,
+    sound: StoppedSound,
     video: &Path,
     video_began: Option<Instant>,
     video_ok: bool,
 ) -> (Vec<String>, Vec<String>, Option<String>) {
-    sound
-        .running
-        .store(false, std::sync::atomic::Ordering::Relaxed);
-    let _ = sound.stream.remove_recording_output(&sound.output);
-    let _ = sound.stream.stop_capture();
-    let Sound {
-        stream,
-        output,
+    let StoppedSound {
         file,
         began,
         finished,
-        cb_state,
+        cb_handle,
         heard,
         left_out,
-        ..
     } = sound;
-    drop(output);
-    drop(stream);
-    let heard: Vec<String> = heard
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .cloned()
-        .collect();
-    let left_out: Vec<String> = left_out
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .cloned()
-        .collect();
     let written = wait_for_terminal_with(&finished, FINISH_WAIT, || RECORDINGS.shutdown_deadline());
     let sound_began = *began.lock().unwrap_or_else(|e| e.into_inner());
     let timed_out = matches!(written, Err(mpsc::RecvTimeoutError::Timeout));
@@ -1474,9 +1525,9 @@ fn finish_sound(
         _ => Some("the sound stream never started".into()),
     };
     if timed_out {
-        defer_unlink_after_terminal(finished, file, cb_state);
+        defer_unlink_after_terminal(finished, file, cb_handle);
     } else {
-        CallbackState::release_sender(&cb_state);
+        cb_handle.release_sender();
         let _ = std::fs::remove_file(&file);
     }
     if let Some(problem) = &problem {
@@ -1763,13 +1814,13 @@ mod tests {
         ));
         std::fs::write(&file, b"partial").unwrap();
 
-        let (state, rx) = CallbackState::new();
-        assert!(!CallbackState::arm_delete(&state, file.clone()));
+        let (sink, handle, rx) = CallbackHandle::new();
+        assert!(!handle.arm_delete(file.clone()));
         assert!(file.exists(), "must not unlink before terminal callback");
 
         // Timeout releases our channel sender so `rx` immediately disconnects,
         // yet leaves `delete_on_terminal` armed and the file untouched.
-        CallbackState::release_sender(&state);
+        handle.release_sender();
         assert!(matches!(
             rx.try_recv(),
             Err(mpsc::TryRecvError::Disconnected)
@@ -1777,18 +1828,46 @@ mod tests {
         assert!(file.exists(), "must still not unlink on timeout");
 
         // A late terminal callback unlinks the partial file cleanly.
-        CallbackState::complete(&state, Ok(()));
+        sink.complete(Ok(()));
         assert!(!file.exists(), "late terminal callback must unlink file");
+
+        // Dropping the delegate's `CallbackSink` while teardown still holds
+        // `CallbackHandle` must immediately disconnect `rx` (unstarted output).
+        let (unstarted_sink, _handle_alive, unstarted_rx) = CallbackHandle::new();
+        drop(unstarted_sink);
+        assert!(matches!(
+            unstarted_rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+
+        // On normal terminal completion, the armed file is already unlinked
+        // BEFORE `rx` observes `Ok(())`.
+        let file2 = dir.join(format!(
+            "agent-screen-rec-test2-{}-{}.mov",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&file2, b"partial2").unwrap();
+        let (sink2, handle2, rx2) = CallbackHandle::new();
+        assert!(!handle2.arm_delete(file2.clone()));
+        sink2.complete(Ok(()));
+        assert!(rx2.try_recv().is_ok());
+        assert!(
+            !file2.exists(),
+            "file must already be unlinked when rx observes terminal signal"
+        );
     }
 
     #[test]
     fn wait_for_terminal_extends_past_interactive_wait_during_shutdown() {
-        let (state, rx) = CallbackState::new();
-        let state_bg = state.clone();
+        let (sink, _handle, rx) = CallbackHandle::new();
         let shutdown = Instant::now() + Duration::from_secs(2);
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(80));
-            CallbackState::complete(&state_bg, Ok(()));
+            sink.complete(Ok(()));
         });
         let outcome = wait_for_terminal_with(&rx, Duration::from_millis(15), || Some(shutdown));
         assert!(matches!(outcome, Ok(Ok(()))));
