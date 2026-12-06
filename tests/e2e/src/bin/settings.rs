@@ -101,7 +101,10 @@ fn test(lang: &str) -> Result<()> {
     show("setup-attention")?;
     shot("attention")?;
     // The highlight lasts 1.5 s: capture it straight away.
-    control.call("debugShow", json!({ "surface": "setup-jump:client-cursor" }))?;
+    control.call(
+        "debugShow",
+        json!({ "surface": "setup-jump:client-cursor" }),
+    )?;
     sleep_ms(150);
     shot("jump")?;
     show("setup-close")?;
