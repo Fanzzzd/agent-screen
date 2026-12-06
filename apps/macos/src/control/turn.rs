@@ -292,17 +292,17 @@ pub(super) async fn take_turn(
     let until = Instant::now() + Duration::from_secs_f64(seconds);
     let initial = initial
         .or_else(|| core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime))));
-    let joined = core.update(cx, |c, cx| {
+    let wait_token = core.update(cx, |c, cx| {
         if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
             return Err(super::agent::ended_during_lifetime_in(c, id, initial));
         }
         let now = c.elapsed_ms();
-        c.displays
+        let tok = c
+            .displays
             .turn_join(w, held.display, target.pid, &app, id, now);
         cx.notify();
-        Ok(())
-    });
-    joined?;
+        Ok(tok)
+    })?;
     log::info!(
         "display {id}: in line for window {w} ({app}), which display {} has",
         held.display
@@ -380,8 +380,9 @@ pub(super) async fn take_turn(
     core.update(cx, |c, cx| {
         if initial.is_some_and(|(_, lt)| c.displays.get(id).is_some_and(|d| d.lifetime == lt)) {
             let now = c.elapsed_ms();
-            c.displays.turns.leave_call(w, id, now);
-            cx.notify();
+            if c.displays.turns.leave_call_token(w, id, wait_token, now) {
+                cx.notify();
+            }
         }
     });
     if let Some((_, lt)) = initial {
@@ -404,14 +405,13 @@ pub(super) async fn user_move(
     let w = target.window_id;
     let to_initial = to_initial
         .or_else(|| core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime))));
-    core.update(cx, |c, _| {
+    let wait_token = core.update(cx, |c, _| {
         if !to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
             return Err(super::agent::ended_during_lifetime_in(c, id, to_initial));
         }
         let now = c.elapsed_ms();
-        c.displays
-            .turn_join(w, held.display, target.pid, &window.app, id, now);
-        Ok(())
+        Ok(c.displays
+            .turn_join(w, held.display, target.pid, &window.app, id, now))
     })?;
     let moved = match inputs_done(core, held.display, w, cx).await {
         Ok(()) => {
@@ -437,7 +437,7 @@ pub(super) async fn user_move(
                 .is_some_and(|(_, lt)| c.displays.get(id).is_some_and(|d| d.lifetime == lt))
             {
                 let now = c.elapsed_ms();
-                c.displays.turns.leave_call(w, id, now);
+                let _ = c.displays.turns.leave_call_token(w, id, wait_token, now);
             }
         });
     }
@@ -511,8 +511,14 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
                 Next::Back(to, why) => (to, why, true),
                 Next::Stay => continue,
             };
-            let to_initial =
-                core.read_with(cx, |c, _| c.displays.get(to).map(|d| (d.kind, d.lifetime)));
+            let (to_initial, expected_slot_id, expected_waiter_token) =
+                core.read_with(cx, |c, _| {
+                    (
+                        c.displays.get(to).map(|d| (d.kind, d.lifetime)),
+                        c.displays.turns.slot_id(window),
+                        c.displays.turns.waiter_token(window, to),
+                    )
+                });
             let moved = move_window(core, window, from, to, to_initial, why, next, cx).await;
             if let Err(e) = &moved
                 && e.code == NOT_DUE
@@ -533,15 +539,23 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
                     });
                     if back {
                         // It stays with its taker by today's rules, unless
-                        // its turn went meanwhile (Take Back) or `to` changed.
-                        if same_to && c.displays.turns.slot(window).is_some() {
+                        // its turn slot went or was replaced meanwhile (Take Back)
+                        // or `to` changed.
+                        if same_to
+                            && expected_slot_id
+                                .is_some_and(|sid| c.displays.turns.slot_id(window) == Some(sid))
+                        {
                             c.displays.turns.set_turn(to, window, 0, "", Turn::Done);
                         }
-                    } else if same_to {
-                        c.displays.turns.leave_call(window, to, c.elapsed_ms());
-                        if let Some((_, lt)) = to_initial {
-                            FAILED.with(|f| f.borrow_mut().insert((window, to, lt), message));
-                        }
+                    } else if let Some((_, lt)) = to_initial
+                        && same_to
+                        && expected_waiter_token.is_some_and(|tok| {
+                            c.displays
+                                .turns
+                                .leave_call_token(window, to, tok, c.elapsed_ms())
+                        })
+                    {
+                        FAILED.with(|f| f.borrow_mut().insert((window, to, lt), message));
                     }
                     cx.notify();
                 });

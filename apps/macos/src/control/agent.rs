@@ -6220,7 +6220,7 @@ pub(super) async fn transfer_window(
     if due.is_none() {
         super::turn::inputs_done(core, from, w, cx).await?;
     }
-    let (moved, record, back) = core.update(cx, |c, cx| {
+    let (moved, record, back, wait_token) = core.update(cx, |c, cx| {
         if !to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt)) {
             return Err(ended_during_lifetime_in(c, to, to_initial));
         }
@@ -6247,11 +6247,12 @@ pub(super) async fn transfer_window(
             .and_then(|s| s.away.as_ref())
             .filter(|a| a.from == to)
             .and_then(|a| a.record.clone());
+        let wait_token = c.displays.turns.waiter_token(w, to);
         // Refused unless `from` holds the window; the turn starts only
         // with the move.
         c.displays
             .turn_transfer(from, to, target, app, now)
-            .map(|m| (m, record, back))
+            .map(|m| (m, record, back, wait_token))
             .map_err(ControlError::failed)
     })?;
     let handed_over = moved.record.origin == Origin::HandedOver;
@@ -6270,6 +6271,10 @@ pub(super) async fn transfer_window(
             let same_live =
                 to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt));
             let same_move = move_token.is_none_or(|tok| c.displays.turns.is_moving_token(w, tok));
+            let from_same_lt = c
+                .displays
+                .get(from)
+                .is_some_and(|d| d.lifetime == moved.from_lifetime);
             if landed_on_review {
                 // Window physically landed on `to` before `to` entered Review:
                 // keep Review Display ownership and only clear `handing_over`.
@@ -6282,9 +6287,13 @@ pub(super) async fn transfer_window(
             if let Some(tok) = move_token {
                 c.displays.turns.stop_moving(w, tok);
             }
-            if same_move && same_lt {
+            if same_move && !from_same_lt {
+                c.displays.turns.forget(w);
+            } else if same_move && same_lt {
                 let now = c.elapsed_ms();
-                c.displays.turns.leave_call(w, to, now);
+                if let Some(wtok) = wait_token {
+                    let _ = c.displays.turns.leave_call_token(w, to, wtok, now);
+                }
             }
             cx.notify();
             (!same_live).then(|| ended_during_lifetime_in(c, to, to_initial))
@@ -6325,27 +6334,48 @@ pub(super) async fn transfer_window(
             d.records.insert(w, record);
         }
         let now = c.elapsed_ms();
-        let _ = c
-            .displays
-            .turn_moved_if(w, to, why, record, now, move_token);
+        let _ = c.displays.turn_moved_if(
+            w,
+            to,
+            why,
+            record,
+            now,
+            move_token,
+            Some(moved.from_lifetime),
+        );
         cx.notify();
         None
     });
     if let Some(err) = ended_err {
         return Err(err);
     }
-    // The window is the asker's now: the holder's drag in it, held or
+    // The window is the asker's now: the original holder's drag in it, held or
     // queued, stops, as it would act on the window on the asker's display.
-    release_hold_on(from, w);
-    let stopped = core.update(cx, |c, cx| {
-        let stopped = c.input_queue.window_given(from, w);
-        cx.notify();
-        stopped
+    let from_same_lt = core.read_with(cx, |c, _| {
+        c.displays
+            .get(from)
+            .is_some_and(|d| d.lifetime == moved.from_lifetime)
     });
-    if stopped > 0 {
-        log::info!(
-            "display {from}: {stopped} input request(s) on window {w} stopped, the window went to another session"
-        );
+    if from_same_lt {
+        release_hold_on(from, w);
+        let stopped = core.update(cx, |c, cx| {
+            let stopped = if c
+                .displays
+                .get(from)
+                .is_some_and(|d| d.lifetime == moved.from_lifetime)
+            {
+                c.input_queue.window_given(from, w)
+            } else {
+                0
+            };
+            cx.notify();
+            stopped
+        });
+        if stopped > 0 {
+            log::info!(
+                "display {from}: {stopped} input request(s) on window {w} stopped, the window went to another session"
+            );
+        }
     }
     log::info!(
         "window {w} ({app}) moved from display {from} ({label}) to display {to}, another session's ({})",
@@ -7134,7 +7164,10 @@ async fn place_and_hold_for_lifetime(
             .timer(Duration::from_millis(250))
             .await;
         let still_live = core.read_with(cx, |c, _| {
-            initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt))
+            initial.is_some_and(|(_, lt)| {
+                c.displays.is_same_live_display(id, lt)
+                    && !c.displays.get(id).is_some_and(|d| d.takeover)
+            })
         });
         if !still_live {
             return Err("the display ended".into());
@@ -10767,8 +10800,25 @@ async fn replacement(
 /// moves it again after that, so it would stay on the user's screen. Stops
 /// once the user takes the window back.
 fn guard_placed(core: &Entity<Core>, target: WindowTarget, id: DisplayId, cx: &mut AsyncApp) {
+    let Some(initial) = core.read_with(cx, |c, _| {
+        c.displays
+            .get(id)
+            .filter(|d| d.is_live())
+            .map(|d| (d.kind, d.lifetime))
+    }) else {
+        return;
+    };
     let core = core.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
+        let still_ours = |c: &Core| {
+            c.displays.get(id).is_some_and(|d| {
+                (d.kind, d.lifetime) == initial
+                    && d.is_live()
+                    && !d.takeover
+                    && d.records.contains_key(&target.window_id)
+                    && !d.returned.contains(&target.window_id)
+            })
+        };
         // 3 s of looking, not counting while displays change, up to 10 s.
         let mut looks = 0;
         for _ in 0..40 {
@@ -10785,21 +10835,24 @@ fn guard_placed(core: &Entity<Core>, target: WindowTarget, id: DisplayId, cx: &m
                 continue;
             }
             looks += 1;
-            // Ended, taken back by the user, or closed: no longer ours to keep.
-            // Pause only while the Viewer is actively dragging or watching this
-            // window (`keep_on_display`), not for the entire Takeover (`L5`).
-            let recorded = core.read_with(cx, |c, _| {
-                c.displays
-                    .get(id)
-                    .is_some_and(|d| d.records.contains_key(&target.window_id))
+            // Ended, replaced, taken back by the user, or closed: no longer ours
+            // to keep. Pause during Takeover or while the Viewer is actively
+            // dragging/watching this window.
+            let (same_live_recorded, in_takeover) = core.read_with(cx, |c, _| {
+                c.displays.get(id).map_or((false, false), |d| {
+                    let live = (d.kind, d.lifetime) == initial
+                        && d.is_live()
+                        && d.records.contains_key(&target.window_id)
+                        && !d.returned.contains(&target.window_id);
+                    (live, d.takeover)
+                })
             });
-            if !recorded
-                || !takes_windows(&core, id, cx)
+            if !same_live_recorded
                 || off(cx, move || windows::find(target.window_id).is_none()).await
             {
                 return;
             }
-            if crate::mac::input::viewer_watching_window(target.window_id) {
+            if in_takeover || crate::mac::input::viewer_watching_window(target.window_id) {
                 continue;
             }
             // Displays move as others come and go, and their windows a
@@ -10818,25 +10871,21 @@ fn guard_placed(core: &Entity<Core>, target: WindowTarget, id: DisplayId, cx: &m
                 continue;
             }
             if !held(target, id, cx).await {
-                // Taken back while we looked: home is where it goes.
-                let still = core.read_with(cx, |c, _| {
-                    c.displays.get(id).is_some_and(|d| {
-                        d.records.contains_key(&target.window_id)
-                            && !d.returned.contains(&target.window_id)
-                    })
-                });
-                if !still {
-                    return;
+                if !core.read_with(cx, |c, _| still_ours(c)) {
+                    continue;
                 }
                 let now = off(cx, move || {
                     windows::find(target.window_id).map(|w| (w.app, w.bounds))
                 })
                 .await;
+                if !core.read_with(cx, |c, _| still_ours(c)) {
+                    continue;
+                }
                 log::info!(
                     "window {} left display {id} after placing, for {now:?}; placing again",
                     target.window_id,
                 );
-                let _ = place(target, id, cx).await;
+                let _ = place_once_for_lifetime(&core, target, id, Some(initial), cx).await;
             }
         }
     })

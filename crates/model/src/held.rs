@@ -49,6 +49,8 @@ pub enum Place {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Transfer {
     pub from: DisplayId,
+    /// Lifetime of `from` when the transfer began.
+    pub from_lifetime: u64,
     pub to: DisplayId,
     /// Lifetime of `to` when the transfer began.
     to_lifetime: u64,
@@ -346,6 +348,7 @@ impl<H> Displays<H> {
                 }
             }
         }
+        let from_lifetime = self.get(from).map_or(0, |d| d.lifetime);
         let d = self.get_mut(to).expect("checked live");
         let to_lifetime = d.lifetime;
         let before_to = d.records.insert(window, record.clone());
@@ -359,6 +362,7 @@ impl<H> Displays<H> {
         self.publish_recorded_owners();
         Ok(Transfer {
             from,
+            from_lifetime,
             to,
             to_lifetime,
             target,

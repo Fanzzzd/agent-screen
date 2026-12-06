@@ -1360,6 +1360,52 @@ pub fn drag_slider(
     }
 }
 
+/// Like `with_moves_direct`, re-checking `still_valid()` before disabling
+/// `AXEnhancedUserInterface` (including inside the App Turn acquisition) so
+/// an ended display or Takeover never writes `AXEnhancedUserInterface` after
+/// cancellation. Restores `AXEnhancedUserInterface` only when this call
+/// actually cleared it.
+fn with_moves_direct_if<T>(
+    window: &AXUIElement,
+    timeout_secs: Option<f32>,
+    still_valid: &dyn Fn() -> bool,
+    f: impl FnOnce() -> Result<T, MoveError>,
+) -> Result<T, MoveError> {
+    if !still_valid() {
+        return Err(MoveError::Cancelled);
+    }
+    let mut pid = 0;
+    let app = (unsafe { window.pid(NonNull::from(&mut pid)) } == AXError::Success).then(|| {
+        let app = application(pid);
+        if let Some(timeout) = timeout_secs {
+            unsafe { app.set_messaging_timeout(timeout) };
+        }
+        app
+    });
+    let enhanced = app.as_ref().is_some_and(|app| {
+        attribute(app, "AXEnhancedUserInterface")
+            .and_then(|v| v.downcast_ref::<CFBoolean>().map(|b| b.as_bool()))
+            == Some(true)
+    });
+    let mut cleared = false;
+    if let (true, Some(app)) = (enhanced, app.as_ref()) {
+        let Some(ans) = set_attribute_answer_if(
+            app,
+            "AXEnhancedUserInterface",
+            CFBoolean::new(false),
+            still_valid,
+        ) else {
+            return Err(MoveError::Cancelled);
+        };
+        cleared = ans == AXError::Success;
+    }
+    let result = f();
+    if cleared && let Some(app) = app.as_ref() {
+        set_attribute(app, "AXEnhancedUserInterface", CFBoolean::new(true));
+    }
+    result
+}
+
 /// While VoiceOver's AXEnhancedUserInterface is on, Chromium animates
 /// window moves and resizes, slowly. Turn it off around a move.
 fn with_moves_direct<T>(
@@ -2116,6 +2162,22 @@ pub fn set_minimized(window: &AXUIElement, minimized: bool) -> bool {
     set_attribute(window, "AXMinimized", CFBoolean::new(minimized))
 }
 
+/// Like `set_minimized`, returning `None` if `still_valid()` turns false before
+/// or while waiting for the App Turn so no `AXMinimized` write fires past
+/// cancellation.
+pub fn set_minimized_if(
+    window: &AXUIElement,
+    minimized: bool,
+    still_valid: impl Fn() -> bool,
+) -> Option<bool> {
+    set_attribute_if(
+        window,
+        "AXMinimized",
+        CFBoolean::new(minimized),
+        still_valid,
+    )
+}
+
 pub fn move_into(target: WindowTarget, bounds: Rect) -> Result<(), MoveError> {
     move_into_if(target, bounds, || true)
 }
@@ -2160,7 +2222,7 @@ pub fn move_element_into(window: &AXUIElement, bounds: Rect) -> Result<(), MoveE
     move_element_into_if(window, bounds, &|| true)
 }
 
-fn move_element_into_if(
+pub fn move_element_into_if(
     window: &AXUIElement,
     bounds: Rect,
     still_valid: &dyn Fn() -> bool,
@@ -2176,7 +2238,9 @@ fn move_element_into_if(
         return Err(MoveError::Cancelled);
     }
     let onto_claimed = id.is_some_and(|id| super::claims::moving_into(id, bounds));
-    let moved = with_moves_direct(window, None, || fit_into_if(window, bounds, still_valid));
+    let moved = with_moves_direct_if(window, None, still_valid, || {
+        fit_into_if(window, bounds, still_valid)
+    });
     match id {
         Some(id) if !onto_claimed && super::claims::display_of(id).is_some() => {
             let off = super::claims::release_once_off(id, moved.is_ok());
@@ -2307,7 +2371,7 @@ pub fn set_frame_asked_if(
         set_attribute_answer_if(&window, name, &value, &still_valid).ok_or(MoveError::Cancelled)
     };
     let at = || ax_value(AXValueType::CGPoint, &CGPoint::new(frame.x, frame.y));
-    let answers = with_moves_direct(&window, None, || {
+    let answers = with_moves_direct_if(&window, None, &still_valid, || {
         let first = write("AXPosition", at())?;
         let second = write(
             "AXSize",

@@ -460,12 +460,25 @@ pub fn app_state(target: WindowTarget, leaving: Option<Rect>) -> AppState {
 /// `bring_out::may_bring_out` allows it; a failure after the app hid
 /// undoes every step. The frame it had in the Dock, to put it back there.
 /// Blocking.
-pub fn bring_out(target: WindowTarget, display: DisplayId) -> Result<Rect, String> {
+/// Like `bring_out`, stopping immediately before any step or mutation when
+/// `still_valid()` turns false (e.g. display ended or Takeover started) and
+/// undoing any earlier step that already ran. Blocking.
+pub fn bring_out_if(
+    target: WindowTarget,
+    display: DisplayId,
+    still_valid: &dyn Fn() -> bool,
+) -> Result<Rect, String> {
+    if !still_valid() {
+        return Err("the display ended".into());
+    }
     let bounds = cg::display_bounds(display);
     let pid = target.pid;
     let window = ax::window_element(target).ok_or(
         "its window is on another macOS Space, or closed, where Accessibility can't reach it",
     )?;
+    if !still_valid() {
+        return Err("the display ended".into());
+    }
     let minimized = ax::is_minimized(&window);
     let state = app_state(target, None);
     log::info!(
@@ -477,12 +490,16 @@ pub fn bring_out(target: WindowTarget, display: DisplayId) -> Result<Rect, Strin
     );
     bring_out::may_bring_out(minimized, &state).map_err(|r| r.reason().to_string())?;
     let home = ax::frame(&window).ok_or("Accessibility doesn't give its frame")?;
-    // The last read before the app hides: the user may have switched to it.
+    // The last read before the app hides: the user may have switched to it,
+    // or the display may have ended / entered Takeover.
+    if !still_valid() {
+        return Err("the display ended".into());
+    }
     if super::app::is_active(pid) {
         return Err(Refusal::AppInFront.reason().into());
     }
     let mut reached = None;
-    let out = bring_out_steps(target, &window, bounds, &mut reached);
+    let out = bring_out_steps_if(target, &window, bounds, &mut reached, still_valid);
     if let Err(error) = &out {
         log::info!(
             "bring_out: window {} failed after {reached:?}: {error}; undoing",
@@ -497,25 +514,51 @@ pub fn bring_out(target: WindowTarget, display: DisplayId) -> Result<Rect, Strin
 }
 
 /// The steps of `bring_out`, each recorded in `reached` before it is
-/// tried: an app may apply one after its call failed or timed out.
-fn bring_out_steps(
+/// tried: an app may apply one after its call failed or timed out. Re-checks
+/// `still_valid()` before every OS/AX mutation and during every wait so an
+/// ended display or Takeover never moves or raises the window.
+fn bring_out_steps_if(
     target: WindowTarget,
     window: &AXUIElement,
     bounds: Rect,
     reached: &mut Option<Step>,
+    still_valid: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let pid = target.pid;
+    if !still_valid() {
+        return Err("the display ended".into());
+    }
     *reached = Some(Step::HidApp);
     super::app::hide(pid);
-    if !wait_for(|| super::app::is_hidden(pid)) {
+    if !wait_for_if(|| super::app::is_hidden(pid), still_valid) {
+        if !still_valid() {
+            return Err("the display ended".into());
+        }
         return Err("its app didn't hide, so taking it out of the Dock would show".into());
     }
+    if !still_valid() {
+        return Err("the display ended".into());
+    }
     *reached = Some(Step::LeftDock);
-    if !ax::set_minimized(window, false) || !wait_for(|| !ax::is_minimized(window)) {
+    match ax::set_minimized_if(window, false, still_valid) {
+        None => return Err("the display ended".into()),
+        Some(false) => return Err("the app didn't take it out of the Dock".into()),
+        Some(true) => {}
+    }
+    if !wait_for_if(|| !ax::is_minimized(window), still_valid) {
+        if !still_valid() {
+            return Err("the display ended".into());
+        }
         return Err("the app didn't take it out of the Dock".into());
     }
+    if !still_valid() {
+        return Err("the display ended".into());
+    }
     *reached = Some(Step::Moved);
-    ax::move_element_into(window, bounds).map_err(|e| e.to_string())?;
+    ax::move_element_into_if(window, bounds, still_valid).map_err(|e| e.to_string())?;
+    if !still_valid() {
+        return Err("the display ended".into());
+    }
     // The app shows it wherever it is: read it back while hidden.
     let frame = ax::frame(window);
     if !frame.is_some_and(|f| bounds.contains(f.mid())) {
@@ -523,13 +566,22 @@ fn bring_out_steps(
             "it didn't move onto the display; Accessibility says its frame is {frame:?}"
         ));
     }
+    if !still_valid() {
+        return Err("the display ended".into());
+    }
     super::app::unhide(pid);
     *reached = Some(Step::Shown);
     let on_screen = || cg::on_screen_ids().contains(&target.window_id);
-    if !wait_for_ms(300, on_screen) {
-        ax::perform(window, "AXRaise");
+    if !wait_for_ms_if(300, on_screen, still_valid) {
+        if !still_valid() {
+            return Err("the display ended".into());
+        }
+        let _ = ax::perform_if(window, "AXRaise", still_valid);
     }
-    if !wait_for(on_screen) {
+    if !wait_for_if(on_screen, still_valid) {
+        if !still_valid() {
+            return Err("the display ended".into());
+        }
         return Err("it didn't come back on screen".into());
     }
     Ok(())
@@ -689,16 +741,29 @@ fn wait_for(done: impl FnMut() -> bool) -> bool {
     wait_for_ms(2000, done)
 }
 
+/// Whether `done` came true within 2 s while `still_valid()` stays true.
+fn wait_for_if(done: impl FnMut() -> bool, still_valid: &dyn Fn() -> bool) -> bool {
+    wait_for_ms_if(2000, done, still_valid)
+}
+
 /// Whether `done` came true within `ms`, checked every 20 ms. Blocking.
-fn wait_for_ms(ms: u64, mut done: impl FnMut() -> bool) -> bool {
+fn wait_for_ms(ms: u64, done: impl FnMut() -> bool) -> bool {
+    wait_for_ms_if(ms, done, &|| true)
+}
+
+/// Whether `done` came true within `ms` while `still_valid()` stays true.
+fn wait_for_ms_if(ms: u64, mut done: impl FnMut() -> bool, still_valid: &dyn Fn() -> bool) -> bool {
     let started = std::time::Instant::now();
     while started.elapsed() < std::time::Duration::from_millis(ms) {
+        if !still_valid() {
+            return false;
+        }
         if done() {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    done()
+    still_valid() && done()
 }
 
 /// Active window-to-display ownership snapshot bound directly to
@@ -1486,7 +1551,7 @@ pub fn place_handed_over_if(
         let docked = if cg::on_screen_ids().contains(&target.window_id) {
             None
         } else {
-            Some(bring_out(target, display)?)
+            Some(bring_out_if(target, display, &still_valid)?)
         };
         if !still_valid() {
             if let Some(home) = docked {
