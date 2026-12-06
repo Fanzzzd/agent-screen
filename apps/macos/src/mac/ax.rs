@@ -289,14 +289,23 @@ pub enum Action {
 }
 
 /// Set an attribute and classify the app's answer the same way `action_result`
-/// classifies actions: only definite refusals (unsupported, invalid argument,
-/// invalid element, no value, or refused App Turn) return `Action::NotTaken`;
-/// timeouts and `CannotComplete` return `Action::Unsure` because the write may
-/// still have run and moved focus.
-pub fn set_attribute_result(element: &AXUIElement, name: &str, value: &CFType) -> Action {
+/// classifies actions, invoking `before_write` AFTER acquiring the process's
+/// App Turn and immediately before mutating Accessibility so live focus
+/// capture is never separated from the write by an App Turn wait. Only
+/// definite refusals (unsupported, invalid argument, invalid element, no
+/// value, or refused App Turn) return `Action::NotTaken`; timeouts and
+/// `CannotComplete` return `Action::Unsure` because the write may still have
+/// run and moved focus.
+pub fn set_attribute_result_prepared(
+    element: &AXUIElement,
+    name: &str,
+    value: &CFType,
+    before_write: impl FnOnce(),
+) -> Action {
     if !input_turn(element) {
         return Action::NotTaken;
     }
+    before_write();
     let name = CFString::from_str(name);
     match unsafe { element.set_attribute_value(&name, value) } {
         AXError::Success => Action::Done,
@@ -312,9 +321,20 @@ pub fn set_attribute_result(element: &AXUIElement, name: &str, value: &CFType) -
 /// Perform an action and say what the app answered, for a caller that
 /// checks what the action did rather than trusting the answer.
 pub fn action_result(element: &AXUIElement, action: &str) -> Action {
+    action_result_prepared(element, action, || {})
+}
+
+/// Like [`action_result`], but invokes `before_write` AFTER acquiring the
+/// process's App Turn and immediately before performing the AX action.
+pub fn action_result_prepared(
+    element: &AXUIElement,
+    action: &str,
+    before_write: impl FnOnce(),
+) -> Action {
     if !input_turn(element) {
         return Action::NotTaken;
     }
+    before_write();
     let action = CFString::from_str(action);
     match unsafe { element.perform_action(&action) } {
         AXError::Success => Action::Done,
@@ -701,8 +721,9 @@ pub fn window_is_standard(target: WindowTarget) -> Option<bool> {
     unsafe { w.set_messaging_timeout(0.15) };
     match try_string_attribute(&w, "AXSubrole") {
         Ok(Some(subrole)) => Some(subrole == "AXStandardWindow"),
-        Ok(None) => Some(false),
-        Err(_) => None,
+        // Missing/unsupported `AXSubrole` (`Ok(None)`) or AX timeout (`Err(_)`)
+        // cannot prove the window is a non-standard dialog/sheet.
+        Ok(None) | Err(_) => None,
     }
 }
 
@@ -1659,10 +1680,22 @@ fn bounds_for_range(element: &AXUIElement, location: usize, length: usize) -> Op
     })
 }
 
-pub fn set_selected_range(element: &AXUIElement, (start, length): (usize, usize)) -> bool {
+/// Write `AXSelectedTextRange`, invoking `before_write` AFTER acquiring the
+/// process's App Turn and immediately before mutating Accessibility.
+pub fn set_selected_range_prepared(
+    element: &AXUIElement,
+    (start, length): (usize, usize),
+    before_write: impl FnOnce(),
+) -> bool {
     let range = objc2_core_foundation::CFRange::new(start as isize, length as isize);
-    ax_value(AXValueType::CFRange, &range)
-        .is_some_and(|value| set_attribute(element, "AXSelectedTextRange", &value))
+    ax_value(AXValueType::CFRange, &range).is_some_and(|value| {
+        if !input_turn(element) {
+            return false;
+        }
+        before_write();
+        let name = CFString::from_str("AXSelectedTextRange");
+        unsafe { element.set_attribute_value(&name, &value) == AXError::Success }
+    })
 }
 
 use agent_screen_model::menu_press::{MenuWalkStep, menu_item_walk_step};

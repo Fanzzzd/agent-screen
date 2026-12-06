@@ -426,9 +426,15 @@ fn set_value<E>(
     before: &str,
     wanted: &str,
     typed: &str,
+    before_write: impl FnOnce(),
     check_focus: impl FnMut() -> Result<(), E>,
 ) -> Result<Result<(), WriteError>, E> {
-    let result = ax::set_attribute_result(field, "AXValue", &CFString::from_str(wanted));
+    let result = ax::set_attribute_result_prepared(
+        field,
+        "AXValue",
+        &CFString::from_str(wanted),
+        before_write,
+    );
     handle_write_result_with(
         result,
         check_focus,
@@ -462,23 +468,29 @@ fn set_value<E>(
 }
 
 /// Insert `text` at the agent's selection in `field`, without key events.
-/// Calls `before_write` right before writing `AXValue` (after reading the
-/// current value) so live focus is captured immediately before mutating.
+/// Calls `before_write` after acquiring the App Turn right before BOTH the
+/// `AXValue` write and the trailing `AXSelectedTextRange` caret write.
 pub fn insert<E>(
     field: &ax::Element,
     text: &str,
     last: Option<&Selection>,
-    before_write: impl FnOnce(),
+    mut before_write: impl FnMut(),
     mut check_focus: impl FnMut() -> Result<(), E>,
 ) -> Result<Result<Selection, WriteError>, E> {
     let now = current(field, last);
     let (wanted, caret) = rules::insert(&now.value, Some(now.range), text);
-    before_write();
-    if let Err(err) = set_value(field, &now.value, &wanted, text, &mut check_focus)? {
+    if let Err(err) = set_value(
+        field,
+        &now.value,
+        &wanted,
+        text,
+        &mut before_write,
+        &mut check_focus,
+    )? {
         return Ok(Err(err));
     }
     // So the app's own caret follows, where it lets a client move it.
-    ax::set_selected_range(field, (caret, 0));
+    ax::set_selected_range_prepared(field, (caret, 0), &mut before_write);
     check_focus()?;
     Ok(Ok(Selection {
         value: ax::string_attribute(field, "AXValue").unwrap_or(wanted),
@@ -486,22 +498,28 @@ pub fn insert<E>(
     }))
 }
 
-/// Backspace at the agent's selection in `field`. Calls `before_write` right
-/// before writing `AXValue` (after reading the current value).
+/// Backspace at the agent's selection in `field`. Calls `before_write` after
+/// acquiring the App Turn right before BOTH `AXValue` and `AXSelectedTextRange`.
 pub fn delete_backward<E>(
     field: &ax::Element,
     last: Option<&Selection>,
-    before_write: impl FnOnce(),
+    mut before_write: impl FnMut(),
     mut check_focus: impl FnMut() -> Result<(), E>,
 ) -> Result<Result<Selection, WriteError>, E> {
     let now = current(field, last);
     let (wanted, caret) = rules::delete_backward(&now.value, Some(now.range));
     if wanted != now.value {
-        before_write();
-        if let Err(err) = set_value(field, &now.value, &wanted, "", &mut check_focus)? {
+        if let Err(err) = set_value(
+            field,
+            &now.value,
+            &wanted,
+            "",
+            &mut before_write,
+            &mut check_focus,
+        )? {
             return Ok(Err(err));
         }
-        ax::set_selected_range(field, (caret, 0));
+        ax::set_selected_range_prepared(field, (caret, 0), &mut before_write);
         check_focus()?;
     }
     Ok(Ok(Selection {
@@ -511,12 +529,12 @@ pub fn delete_backward<E>(
 }
 
 /// Select all of `field`'s text, for the next text or Backspace to
-/// replace. Calls `before_write` right before writing `AXSelectedTextRange`.
+/// replace. Calls `before_write` after acquiring the App Turn right before
+/// writing `AXSelectedTextRange`.
 pub fn select_all(field: &ax::Element, before_write: impl FnOnce()) -> Selection {
     let value = ax::string_attribute(field, "AXValue").unwrap_or_default();
     let length = value.encode_utf16().count();
-    before_write();
-    ax::set_selected_range(field, (0, length));
+    ax::set_selected_range_prepared(field, (0, length), before_write);
     Selection {
         value,
         range: (0, length),
@@ -525,8 +543,8 @@ pub fn select_all(field: &ax::Element, before_write: impl FnOnce()) -> Selection
 
 /// Return: the element's confirm action, or its press. The action taken,
 /// and what the app answered: an error may come back from an action that
-/// ran. A control that opens a menu gets neither. Calls `before_write` right
-/// before each mutating AX action (after menu/actions/role reads).
+/// ran. A control that opens a menu gets neither. Calls `before_write` after
+/// acquiring the App Turn right before each mutating AX action.
 pub fn confirm(
     element: &ax::Element,
     mut before_write: impl FnMut(),
@@ -541,8 +559,7 @@ pub fn confirm(
         if !allowed || !actions.iter().any(|a| a == name) {
             continue;
         }
-        before_write();
-        match ax::action_result(element, name) {
+        match ax::action_result_prepared(element, name, &mut before_write) {
             ax::Action::NotTaken => {}
             answer => return Ok((name, answer)),
         }
@@ -652,8 +669,12 @@ pub fn tab<E>(
     };
     let element = stops[next].clone();
     let name = label(&element);
-    before_write();
-    let result = ax::set_attribute_result(&element, "AXFocused", CFBoolean::new(true));
+    let result = ax::set_attribute_result_prepared(
+        &element,
+        "AXFocused",
+        CFBoolean::new(true),
+        before_write,
+    );
     let verified = handle_write_result_with(
         result,
         check_focus,
@@ -696,8 +717,7 @@ pub fn cancel<E>(
     check_focus: impl FnMut() -> Result<(), E>,
 ) -> Result<Result<(), WriteError>, E> {
     let result = if ax::actions(element).iter().any(|a| a == "AXCancel") {
-        before_write();
-        ax::action_result(element, "AXCancel")
+        ax::action_result_prepared(element, "AXCancel", before_write)
     } else {
         ax::Action::NotTaken
     };
