@@ -146,6 +146,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/phone.rs", &[Phones]),
     ("crates/model/src/phone_tree.rs", &[Phones]),
     ("crates/model/src/scrcpy.rs", &[Phones]),
+    ("crates/model/src/settings.rs", &[Settings]),
     ("crates/model/src/placement.rs", &[Windows]),
     ("crates/model/src/popup_hold.rs", &[InputQueue, AgentInput]),
     ("crates/model/src/pointer_geometry.rs", &[Viewer]),
