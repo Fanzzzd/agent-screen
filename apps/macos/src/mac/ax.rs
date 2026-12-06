@@ -2491,12 +2491,18 @@ fn classify_select_all_focus(
     }
 }
 
+/// Whether `pid` currently owns frontmost activation or global keyboard focus,
+/// queried live (not from cached NSWorkspace activation notifications).
+fn is_app_active(pid: i32) -> bool {
+    super::app::frontmost_pid() == Some(pid) || focused_app_pid() == Some(pid)
+}
+
 /// Select all the text in `pid`'s focused text element. Select All in a
 /// menu acts on the key window's first responder, which an app in the
 /// background doesn't have, so neither its menu item nor a posted cmd+a
 /// selects anything there.
 pub fn select_all(target: WindowTarget) -> bool {
-    let is_front = super::input::front() == Some(target.pid);
+    let is_front = is_app_active(target.pid);
     // Distinguish genuine absence of a focused element from AX read failure,
     // and resolve window ownership strictly via `AXParent` (no `AXWindow`
     // fallback, which would misattribute a sheet's element to its host).
@@ -2538,7 +2544,7 @@ pub fn select_all(target: WindowTarget) -> bool {
             window.and_then(|window| {
                 let field = first_text(&window, 0, &mut 0)?;
                 set_attribute_if(&field, "AXFocused", CFBoolean::new(true), || {
-                    super::input::front() != Some(target.pid)
+                    !is_app_active(target.pid)
                 })?;
                 Some(field)
             })

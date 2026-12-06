@@ -7402,13 +7402,21 @@ impl super::values::ValueAccess for AxValues<'_> {
     }
 
     async fn read_until(&mut self, deadline: Duration) -> Option<String> {
+        let remaining = deadline.checked_sub(self.started.elapsed())?;
+        if remaining < ax::MIN_READ_TIMEOUT {
+            return None;
+        }
         let item = ax::Sendable(self.element.clone());
         let started = self.started;
-        off(self.cx, move || {
-            let remaining = deadline.checked_sub(started.elapsed())?;
-            ax::string_attribute_with_timeout(item.get(), "AXValue", remaining)
-        })
-        .await
+        let read = off(self.cx, move || {
+            let left = deadline.checked_sub(started.elapsed())?;
+            ax::string_attribute_with_timeout(item.get(), "AXValue", left)
+        });
+        let timer = self.cx.background_executor().timer(remaining);
+        match futures::future::select(std::pin::pin!(read), std::pin::pin!(timer)).await {
+            futures::future::Either::Left((value, _)) => value,
+            futures::future::Either::Right((_, _)) => None,
+        }
     }
 
     async fn confirm(&mut self) -> super::values::Confirm {
