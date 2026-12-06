@@ -269,6 +269,34 @@ pub fn set_attribute_if(
     Some(unsafe { element.set_attribute_value(&name, value) } == AXError::Success)
 }
 
+/// Take the process's App Turn, re-check `allowed`, and set the attribute
+/// only if `allowed` still returns `true`, preserving the distinction between
+/// a definite refusal (`Action::NotTaken`) and an uncertain error or timeout
+/// (`Action::Unsure`) where the write may still have applied.
+pub fn set_attribute_result_if(
+    element: &AXUIElement,
+    name: &str,
+    value: &CFType,
+    allowed: impl FnOnce() -> bool,
+) -> Option<Action> {
+    if !input_turn(element) {
+        return None;
+    }
+    if !allowed() {
+        return None;
+    }
+    let name = CFString::from_str(name);
+    Some(match unsafe { element.set_attribute_value(&name, value) } {
+        AXError::Success => Action::Done,
+        AXError::ActionUnsupported
+        | AXError::AttributeUnsupported
+        | AXError::IllegalArgument
+        | AXError::InvalidUIElement
+        | AXError::NoValue => Action::NotTaken,
+        error => Action::Unsure(error),
+    })
+}
+
 /// Set an attribute and return the app's answer.
 fn set_attribute_answer(element: &AXUIElement, name: &str, value: &CFType) -> AXError {
     if !input_turn(element) {

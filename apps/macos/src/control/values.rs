@@ -142,6 +142,11 @@ pub(super) enum InsertOutcome {
     Stopped,
     /// Readback confirmed `AXValue` stayed unchanged: safe to suggest typing.
     Unchanged,
+    /// Readback observed `AXValue` change from `before` (or `before` was
+    /// unreadable while readback returned text) without containing the exact
+    /// inserted text (e.g. capitalization or formatting): caller must inspect
+    /// before retrying so text isn't typed twice.
+    ChangedOther,
     /// Write succeeded, but Accessibility timed out or errored before
     /// confirming whether the text landed: caller must inspect before retrying
     /// rather than blindly typing again.
@@ -180,19 +185,29 @@ pub(super) fn inserted(
     if value.is_empty() || secure {
         return InsertOutcome::Applied;
     }
-    let mut saw_readable = before.is_some();
+    let before_known = before.is_some();
+    let mut saw_readable = before_known;
+    let mut saw_confirmed_change = false;
     let mut last_unavailable = false;
+    let finish_unmatched =
+        |saw_confirmed_change: bool, saw_readable: bool, last_unavailable: bool| {
+            if saw_confirmed_change {
+                InsertOutcome::ChangedOther
+            } else if last_unavailable {
+                InsertOutcome::TimedOut
+            } else if !before_known && saw_readable {
+                InsertOutcome::ChangedOther
+            } else {
+                InsertOutcome::Unchanged
+            }
+        };
     loop {
         if stopped() {
             return InsertOutcome::Stopped;
         }
         let remaining = INSERT_BUDGET.saturating_sub(elapsed());
         if remaining < MIN_READ_BUDGET {
-            return if last_unavailable {
-                InsertOutcome::TimedOut
-            } else {
-                InsertOutcome::Unchanged
-            };
+            return finish_unmatched(saw_confirmed_change, saw_readable, last_unavailable);
         }
         let now = read(remaining);
         if stopped() {
@@ -203,6 +218,9 @@ pub(super) fn inserted(
             StringRead::Text(ref text) => {
                 saw_readable = true;
                 last_unavailable = false;
+                if before.is_some_and(|b| b != text.as_str()) {
+                    saw_confirmed_change = true;
+                }
                 if Some(text.as_str()) != before && text.contains(value.trim()) {
                     return InsertOutcome::Applied;
                 }
@@ -216,11 +234,7 @@ pub(super) fn inserted(
         }
         let remaining = INSERT_BUDGET.saturating_sub(elapsed());
         if remaining < INSERT_POLL + MIN_READ_BUDGET {
-            return if last_unavailable {
-                InsertOutcome::TimedOut
-            } else {
-                InsertOutcome::Unchanged
-            };
+            return finish_unmatched(saw_confirmed_change, saw_readable, last_unavailable);
         }
         pause(INSERT_POLL);
     }
@@ -1536,6 +1550,33 @@ mod tests {
         assert_eq!(out, InsertOutcome::Stopped);
         assert_eq!(reads, 1);
         assert_eq!(elapsed, READ_SLICE);
+
+        // App transforms inserted text (e.g. capitalizing "hello" -> "Hello"):
+        // must return ChangedOther (NOT Unchanged) so caller inspects instead
+        // of typing duplicate text.
+        let (out, _, _, _) = insert_sim(
+            Some(""),
+            "hello",
+            false,
+            &[Some("Hello")],
+            Duration::ZERO,
+            usize::MAX,
+            None,
+        );
+        assert_eq!(out, InsertOutcome::ChangedOther);
+
+        // When `before` was unreadable and readback sees text without an exact
+        // substring match, return ChangedOther (cannot prove unchanged).
+        let (out, _, _, _) = insert_sim(
+            None,
+            "hello",
+            false,
+            &[Some("Hello")],
+            Duration::ZERO,
+            usize::MAX,
+            None,
+        );
+        assert_eq!(out, InsertOutcome::ChangedOther);
     }
 
     #[test]

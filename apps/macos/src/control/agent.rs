@@ -7072,7 +7072,10 @@ async fn act(
             enum InsertAttempt {
                 StoppedBeforeWrite,
                 Refused,
-                Polled(super::values::InsertOutcome),
+                Polled {
+                    write_unsure: bool,
+                    outcome: super::values::InsertOutcome,
+                },
             }
             let item = ax::Sendable(element.clone());
             let attempt = off(cx, move || {
@@ -7088,22 +7091,29 @@ async fn act(
                 if stopped.agent_stopped() {
                     return InsertAttempt::StoppedBeforeWrite;
                 }
-                // Use `set_attribute_if` so Takeover beginning during the App
-                // Turn wait aborts before touching Accessibility.
-                match ax::set_attribute_if(
+                // Use `set_attribute_result_if` so Takeover during the App Turn
+                // wait aborts before touching Accessibility, while uncertain
+                // errors/timeouts still run readback and never recommend blind
+                // retyping.
+                let write_unsure = match ax::set_attribute_result_if(
                     e,
                     "AXSelectedText",
                     &objc2_core_foundation::CFString::from_str(&value),
                     || !stopped.agent_stopped(),
                 ) {
                     None if stopped.agent_stopped() => return InsertAttempt::StoppedBeforeWrite,
-                    None => return InsertAttempt::Refused,
-                    Some(false) if stopped.agent_stopped() => {
-                        return InsertAttempt::Polled(super::values::InsertOutcome::Stopped);
+                    None | Some(ax::Action::NotTaken) => return InsertAttempt::Refused,
+                    Some(ax::Action::Done) => false,
+                    Some(ax::Action::Unsure(_)) => {
+                        if stopped.agent_stopped() {
+                            return InsertAttempt::Polled {
+                                write_unsure: true,
+                                outcome: super::values::InsertOutcome::Stopped,
+                            };
+                        }
+                        true
                     }
-                    Some(false) => return InsertAttempt::Refused,
-                    Some(true) => {}
-                }
+                };
                 // Keep ONE AX read in flight for the full remaining budget while
                 // checking Takeover every `READ_SLICE` so >100 ms replies succeed
                 // on the first attempt and Takeover still interrupts promptly.
@@ -7186,7 +7196,7 @@ async fn act(
                     poisoned: false,
                 };
                 let started = Instant::now();
-                InsertAttempt::Polled(super::values::inserted(
+                let outcome = super::values::inserted(
                     before.as_deref(),
                     &value,
                     secure,
@@ -7194,7 +7204,11 @@ async fn act(
                     std::thread::sleep,
                     || started.elapsed(),
                     || stopped.agent_stopped(),
-                ))
+                );
+                InsertAttempt::Polled {
+                    write_unsure,
+                    outcome,
+                }
             })
             .await;
             match attempt {
@@ -7203,19 +7217,41 @@ async fn act(
                         "the user took over display {id} during insert_text, and nothing was sent. Call wait_for_control to wait until they hand it back."
                     )));
                 }
-                InsertAttempt::Polled(super::values::InsertOutcome::Stopped) => {
+                InsertAttempt::Polled {
+                    outcome: super::values::InsertOutcome::Stopped,
+                    ..
+                } => {
                     return Err(ControlError::takeover(format!(
                         "the user took over display {id} during insert_text, and nothing more was sent; the text may already be in. Call wait_for_control to wait until they hand it back."
                     )));
                 }
-                InsertAttempt::Polled(super::values::InsertOutcome::Applied) => {
+                InsertAttempt::Polled {
+                    outcome: super::values::InsertOutcome::Applied,
+                    ..
+                } => {
                     if forwarder.agent_stopped() {
                         return Err(ControlError::takeover(format!(
                             "the user took over display {id} during insert_text, and nothing more was sent; the text may already be in. Call wait_for_control to wait until they hand it back."
                         )));
                     }
                 }
-                InsertAttempt::Polled(super::values::InsertOutcome::TimedOut) => {
+                InsertAttempt::Polled {
+                    outcome: super::values::InsertOutcome::ChangedOther,
+                    ..
+                } => {
+                    if forwarder.agent_stopped() {
+                        return Err(ControlError::takeover(format!(
+                            "the user took over display {id} during insert_text, and nothing more was sent; the text may already be in. Call wait_for_control to wait until they hand it back."
+                        )));
+                    }
+                    return Err(ControlError::failed(
+                        "inserted text into the element and its value changed without containing the exact text; the app may have transformed or formatted it. Inspect the field before retrying so text isn't typed twice",
+                    ));
+                }
+                InsertAttempt::Polled {
+                    outcome: super::values::InsertOutcome::TimedOut,
+                    ..
+                } => {
                     if forwarder.agent_stopped() {
                         return Err(ControlError::takeover(format!(
                             "the user took over display {id} during insert_text, and nothing more was sent; the text may already be in. Call wait_for_control to wait until they hand it back."
@@ -7225,8 +7261,24 @@ async fn act(
                         "inserted text into the element, but Accessibility timed out verifying the updated value; inspect the field before retrying so text isn't typed twice",
                     ));
                 }
+                InsertAttempt::Polled {
+                    write_unsure: true,
+                    outcome: super::values::InsertOutcome::Unchanged,
+                } => {
+                    if forwarder.agent_stopped() {
+                        return Err(ControlError::takeover(format!(
+                            "the user took over display {id} during insert_text, and nothing more was sent; the text may already be in. Call wait_for_control to wait until they hand it back."
+                        )));
+                    }
+                    return Err(ControlError::failed(
+                        "Accessibility reported an error or timeout while inserting text and did not confirm the updated value; inspect the field before retrying so text isn't typed twice",
+                    ));
+                }
                 InsertAttempt::Refused
-                | InsertAttempt::Polled(super::values::InsertOutcome::Unchanged) => {
+                | InsertAttempt::Polled {
+                    write_unsure: false,
+                    outcome: super::values::InsertOutcome::Unchanged,
+                } => {
                     return Err(ControlError::failed(
                         "the element takes no inserted text; focus it and type instead",
                     ));
