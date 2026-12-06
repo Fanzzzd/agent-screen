@@ -366,9 +366,9 @@ impl<H> Displays<H> {
         let source_record = removed
             .iter()
             .find(|(id, _, _)| *id == from)
-            .or(removed.first())
             .map(|(_, _, r)| r)
-            .or(from_returned_record.as_ref());
+            .or(from_returned_record.as_ref())
+            .or_else(|| removed.first().map(|(_, _, r)| r));
         let handover = source_record.filter(|r| r.origin == Origin::HandedOver);
         let record = Record {
             target,
@@ -1548,21 +1548,45 @@ mod tests {
         );
         assert!(!d.get(8).unwrap().records.contains_key(&w.window_id));
 
-        // A previously Placed window marked returned stays Origin::Placed with
-        // no fabricated HandedOver origin or home.
-        let placed_w = WindowTarget {
-            pid: 42,
-            window_id: 469636,
-        };
-        d.claim_on(7, placed_w, Origin::Placed, None);
-        let _ = d.give_back(7, placed_w);
-        let moved_placed = d
-            .transfer_stranded_on_review(7, 8, placed_w)
-            .expect("stranded placed transfer");
-        let rec_placed = d.get(8).unwrap().records.get(&placed_w.window_id).unwrap();
-        assert_eq!(rec_placed.origin, Origin::Placed);
-        assert!(rec_placed.home.is_none());
-        d.undo_transfer(moved_placed);
+        // A previously Launched or Found window marked returned on `from`
+        // transfers as Origin::Placed (ADR 0017), even if another ended display
+        // holds a stale HandedOver record for the same window id, and rolling
+        // back restores `from`'s exact original origin into `returned_records`.
+        d.add(
+            10,
+            "d10".into(),
+            (1280.0, 800.0),
+            Some(owner("s3", "Claude Code", "Stale", 3)),
+            (),
+        );
+        for (idx, orig) in [Origin::Placed, Origin::Launched, Origin::Found]
+            .into_iter()
+            .enumerate()
+        {
+            let sw = WindowTarget {
+                pid: 42,
+                window_id: 469636 + idx as u32,
+            };
+            d.claim_on(10, sw, Origin::HandedOver, Some(saved_home.clone()));
+            let _ = d.end(10, EndReason::Finished);
+            d.claim_on(7, sw, orig, None);
+            let _ = d.give_back(7, sw);
+            let moved_sw = d
+                .transfer_stranded_on_review(7, 8, sw)
+                .expect("stranded non-handover transfer");
+            let rec_sw = d.get(8).unwrap().records.get(&sw.window_id).unwrap();
+            assert_eq!(rec_sw.origin, Origin::Placed);
+            assert!(rec_sw.home.is_none());
+            d.undo_transfer(moved_sw);
+            assert_eq!(
+                d.get(7)
+                    .unwrap()
+                    .returned_records
+                    .get(&sw.window_id)
+                    .map(|r| r.origin),
+                Some(orig)
+            );
+        }
 
         // A live display with `returned` set is never bypassed even by the review helper.
         d.add(

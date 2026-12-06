@@ -5673,9 +5673,13 @@ async fn wait_for_window(
         }
         match answer.try_recv() {
             Ok(Some(crate::autonomy::WaitAnswer::HandOver)) => {
+                let physical_on = off(cx, move || windows::physical_display_of(target)).await;
                 let held_now = core.read_with(cx, |c, _| {
-                    c.displays
-                        .held_by(id, target, c.displays.recorded_display_of(target.window_id))
+                    let on = c
+                        .displays
+                        .recorded_display_of(target.window_id)
+                        .or(physical_on);
+                    c.displays.held_by(id, target, on)
                 });
                 let remaining = until
                     .saturating_duration_since(Instant::now())
@@ -6899,9 +6903,11 @@ async fn hand_over(
     // shown, and back into the Dock (#221).
     let bounds = window.bounds;
     let by = authority.name(words.is_some());
-    let home = off(cx, move || {
-        crate::dismissal::home_of(target, None)
-            .or_else(|| crate::dismissal::home_of(target, Some(bounds)))
+    let (home, mut physical_on) = off(cx, move || {
+        let home = crate::dismissal::home_of(target, None)
+            .or_else(|| crate::dismissal::home_of(target, Some(bounds)));
+        let physical_on = windows::physical_display_of(target);
+        (home, physical_on)
     })
     .await;
     // The mode decided before that read: decide again, with no await
@@ -6909,15 +6915,17 @@ async fn hand_over(
     // using the window meanwhile.
     if let Authority::Mode(_) = authority {
         let w = target.window_id;
-        let (bundle, in_use, pressed, hands) = off(cx, move || {
+        let (bundle, in_use, pressed, hands, now_physical_on) = off(cx, move || {
             (
                 app::bundle_id(target.pid),
                 crate::mac::activity::in_use(w),
                 crate::mac::activity::pressed_on(w),
                 crate::mac::activity::hands(),
+                windows::physical_display_of(target),
             )
         })
         .await;
+        physical_on = now_physical_on;
         let (kept, protected, transit) = core.read_with(cx, |c, _| {
             (
                 c.autonomy.kept.contains(w),
@@ -6951,10 +6959,11 @@ async fn hand_over(
         if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
             return Err(ended_during_lifetime_in(c, id, initial));
         }
-        if let Some(other) =
-            c.displays
-                .held_by(id, target, c.displays.recorded_display_of(target.window_id))
-        {
+        let on = c
+            .displays
+            .recorded_display_of(target.window_id)
+            .or(physical_on);
+        if let Some(other) = c.displays.held_by(id, target, on) {
             return Err(ControlError::failed(format!(
                 "the {app_name} window is now on {}; call place_window again",
                 other.label
@@ -7642,14 +7651,18 @@ async fn place_once_for_lifetime(
     let screen = MainThreadMarker::new().and_then(|mtm| app::screen_name(id, mtm));
     cx.background_executor()
         .spawn(async move {
-            windows::place_for_agent_if(target, id, screen.as_deref(), || {
+            let valid = move || {
                 live_flag.load(std::sync::atomic::Ordering::Acquire)
                     && !forwarder.agent_stopped()
-                    && must_be_on.is_none_or(|src| windows::physically_on_display(src, target))
                     && auto_review_bundle.as_ref().is_none_or(|b| {
                         crate::autonomy::review_window_allowed_now(target.window_id, b.as_deref())
                     })
-            })
+            };
+            if let Some(src) = must_be_on {
+                windows::place_stranded_on_review_if(target, id, screen.as_deref(), src, valid)
+            } else {
+                windows::place_for_agent_if(target, id, screen.as_deref(), valid)
+            }
         })
         .await
 }
@@ -10624,8 +10637,10 @@ async fn launch_now(
                         reason,
                         has_any_window,
                     ) {
-                        // Start the user-activity window BEFORE sending `open -g`
-                        // so a user action during reopen is never missed (#413).
+                        // Disarm the AX observer before `open -g` so it cannot
+                        // move a reopened window behind `reopen_guard`, and start
+                        // the user-activity window before sending `open -g` (#413).
+                        catch = None;
                         let started_reopen = Instant::now();
                         if let Some(outcome) =
                             open_in_background(path.clone(), None, false, &Start::default(), cx)
@@ -11608,6 +11623,9 @@ fn guard_placed_with(
                     .await;
                     if !allowed {
                         return;
+                    }
+                    if !core.read_with(cx, |c, _| still_ours(c)) {
+                        continue;
                     }
                 }
                 log::info!(

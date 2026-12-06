@@ -951,6 +951,15 @@ pub fn physically_on_display(display: DisplayId, target: WindowTarget) -> bool {
         .any(|w| w.target == target)
 }
 
+/// Which virtual Agent Display `target` physically sits on right now, purely
+/// from window and display geometry (ignoring `RECORDED_OWNERS`).
+pub fn physical_display_of(target: WindowTarget) -> Option<DisplayId> {
+    let window = all().into_iter().find(|w| w.target == target)?;
+    let online = online_display_areas();
+    agent_screen_model::arrangement::effective_agent_display(&window.bounds, &online, None)
+        .map(|(id, _)| id)
+}
+
 /// Windows on a physical User Display, including system permission dialogs,
 /// alerts and modal panels above layer 8 (excluding the menu bar and status
 /// items at layers 24-25).
@@ -1443,6 +1452,31 @@ pub fn place_for_agent_if(
             return Err("the display ended".into());
         }
         place_if(target, display, screen_name, &still_valid)
+    })
+}
+
+/// Recover a window physically stranded on an ended Review Display `from`
+/// inside the per-window move lane (#414). Runs even if an earlier return
+/// left `window` marked in `LANES.returned`, verifies `physically_on_display`
+/// and `still_valid()` atomically in the lane, and clears `LANES.returned`
+/// once the move lands so settling retries succeed.
+pub fn place_stranded_on_review_if(
+    target: WindowTarget,
+    display: DisplayId,
+    screen_name: Option<&str>,
+    from: DisplayId,
+    still_valid: impl Fn() -> bool,
+) -> Result<(), String> {
+    LANES.in_lane(target.window_id, || {
+        if !still_valid() {
+            return Err("the display ended".into());
+        }
+        if !physically_on_display(from, target) {
+            return Err(format!("display {from} no longer has the window"));
+        }
+        place_if(target, display, screen_name, &still_valid)?;
+        LANES.state().returned.remove(&target.window_id);
+        Ok(())
     })
 }
 

@@ -95,11 +95,9 @@ pub fn unrestricted() -> bool {
     UNRESTRICTED.load(Ordering::Acquire)
 }
 
-/// Whether `bundle` is currently Protected, callable from any thread.
-pub fn is_protected_now(bundle: Option<&str>) -> bool {
-    if unrestricted() {
-        return false;
-    }
+/// Whether `bundle` is on the Protected App list (ignoring `unrestricted`),
+/// callable from any thread.
+pub fn is_protected_raw(bundle: Option<&str>) -> bool {
     let added = ADDED.lock().unwrap_or_else(|e| e.into_inner()).clone();
     autonomy::protected(bundle, &clients(), &added)
 }
@@ -113,13 +111,15 @@ pub fn is_kept_now(window: u32) -> bool {
 
 /// Live off-thread check that an automatic Review Display transfer is still
 /// authorized right before native window placement (#414).
+/// Reads raw protection/kept status and lets `autonomy::decide` evaluate
+/// `hands.unrestricted` once consistently against them.
 pub fn review_window_allowed_now(window: u32, bundle: Option<&str>) -> bool {
-    let hands = crate::mac::activity::hands();
     let subject = autonomy::Subject {
-        protected: is_protected_now(bundle),
+        protected: is_protected_raw(bundle),
         kept: is_kept_now(window),
         ..autonomy::Subject::default()
     };
+    let hands = crate::mac::activity::hands();
     autonomy::decide(mode(), autonomy::Crossing::ReviewWindow, subject, &hands)
         == autonomy::Decision::Go
 }
