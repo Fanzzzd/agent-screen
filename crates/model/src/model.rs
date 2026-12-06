@@ -986,6 +986,8 @@ impl<H> Displays<H> {
     pub fn restore_record_on(&mut self, id: DisplayId, window: WindowId, record: Option<Record>) {
         if let Some(d) = self.get_mut(id) {
             match record {
+                // The user took it back meanwhile: it stays theirs (#413).
+                Some(_) if d.returned.contains(&window) => d.forget(window),
                 Some(mut record) => {
                     record.left |= d.records.get(&window).is_some_and(|r| r.left);
                     d.records.insert(window, record);
@@ -1945,6 +1947,14 @@ impl<H> Displays<H> {
                     .filter(|&o| o != id)
                     .filter_map(|o| self.get(o)),
             );
+        }
+        // Taken back on one of the session's displays, it is the user's on
+        // all of them, even in an app the session started (#413).
+        if displays
+            .iter()
+            .any(|d| d.returned.contains(&target.window_id))
+        {
+            return false;
         }
         displays
             .iter()
@@ -3648,6 +3658,31 @@ mod tests {
         let window = launched(2);
         assert!(d.is_session_stray(8, window, false, DisplayRole::User, false));
         assert!(!d.is_session_stray(9, window, false, DisplayRole::User, false));
+    }
+
+    #[test]
+    fn a_window_taken_back_on_one_display_is_no_stray_of_the_session() {
+        let mut d = two_of_one_session();
+        // Display 7 still records a window display 8 placed, as after a
+        // move that failed and put the record back (#413).
+        d.get_mut(7)
+            .unwrap()
+            .claim(launched(1), Origin::Launched, None);
+        d.get_mut(8)
+            .unwrap()
+            .claim(launched(1), Origin::Launched, None);
+        let record = d.get(8).unwrap().records.get(&1).cloned();
+        assert!(d.is_session_stray(8, launched(1), false, DisplayRole::User, false));
+        d.give_back(8, launched(1)).unwrap();
+        assert!(!d.is_session_stray(8, launched(1), false, DisplayRole::User, false));
+        assert!(
+            !d.is_session_stray(7, launched(1), false, DisplayRole::User, false),
+            "nor of the session's other display"
+        );
+        // A failed move putting its record back doesn't make it the
+        // agent's again.
+        d.restore_record_on(8, 1, record);
+        assert!(!d.get(8).unwrap().records.contains_key(&1));
     }
 
     #[test]

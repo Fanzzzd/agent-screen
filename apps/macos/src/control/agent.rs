@@ -7642,7 +7642,10 @@ async fn place_once_for_lifetime(
         Ok((c.forwarder(id), live_flag))
     })?;
     let screen = MainThreadMarker::new().and_then(|mtm| app::screen_name(id, mtm));
-    cx.background_executor()
+    // Any agent move of a reopened window, not only the reopen's own (#413).
+    let reopen_guard = reopen_guard.or_else(|| reopened_guard(target.window_id));
+    let placed = cx
+        .background_executor()
         .spawn(async move {
             let valid = move || {
                 live_flag.load(std::sync::atomic::Ordering::Acquire)
@@ -7662,7 +7665,23 @@ async fn place_once_for_lifetime(
                 windows::place_for_agent_if(target, id, screen.as_deref(), valid)
             }
         })
-        .await
+        .await;
+    if placed.is_err()
+        && reopen_guard.is_some()
+        && off(cx, move || user_took_reopened(reopen_guard)).await
+    {
+        core.update(cx, |c, cx| {
+            if same_lifetime_in(c, id, initial) {
+                keep_reopened_with_user(c, id, target);
+                cx.notify();
+            }
+        });
+        return Err(
+            "the user activated or used the app since its window was reopened; it stays with them"
+                .into(),
+        );
+    }
+    placed
 }
 
 /// Move a window onto display `id` and keep it there, stopping immediately
@@ -11315,6 +11334,44 @@ async fn settle_exact(
     settle_following(core, target, id, Follow::Exact, Some(acted), None, cx).await
 }
 
+/// Windows `launch_app` reopened for a windowless app (#413), with the
+/// app's pid and when it asked: every later agent move of one checks in the
+/// move lane that the user hasn't activated or used the app since.
+static REOPENED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<u32, (i32, Instant)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn note_reopened(window: u32, guard: (i32, Instant)) {
+    REOPENED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(window, guard);
+}
+
+fn reopened_guard(window: u32) -> Option<(i32, Instant)> {
+    REOPENED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&window)
+        .copied()
+}
+
+/// Whether the user activated or used the app of a reopened window since
+/// the reopen. Blocking.
+fn user_took_reopened(guard: Option<(i32, Instant)>) -> bool {
+    guard.is_some_and(|(pid, since)| app::frontmost_pid() == Some(pid) || user_acted_in(pid, since))
+}
+
+/// The user stepped in on a reopened window: it is theirs, as if they took
+/// it back, so no display of the session places it again (#413).
+fn keep_reopened_with_user(c: &mut Core, id: DisplayId, target: WindowTarget) {
+    REOPENED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&target.window_id);
+    let _ = c.displays.give_back(id, target);
+}
+
 async fn settle_following(
     core: &Entity<Core>,
     mut target: WindowTarget,
@@ -11347,6 +11404,9 @@ async fn settle_following(
         ));
     }
     let origin = core.read_with(cx, |c, _| c.displays.adopted_origin(id, target.pid));
+    if let Some(guard) = reopen_guard {
+        note_reopened(target.window_id, guard);
+    }
     claim(core, id, target, origin, cx);
     // AeroSpace may take a placed window back to its own layout a moment
     // later; then look again a while after, and `guard_placed` keeps
@@ -11377,6 +11437,9 @@ async fn settle_following(
                     other.window_id
                 );
                 target = other;
+                if let Some(guard) = reopen_guard {
+                    note_reopened(target.window_id, guard);
+                }
                 claim(core, id, target, origin, cx);
             }
             Next::Stop => {
@@ -11401,7 +11464,7 @@ async fn settle_following(
             && !held(target, id, cx).await
         {
             core.update(cx, |c, cx| {
-                c.displays.forget_on(id, target.window_id);
+                keep_reopened_with_user(c, id, target);
                 cx.notify();
             });
             return Err(ControlError::failed(
@@ -11633,19 +11696,13 @@ fn guard_placed_with(
                 }
                 // A reopened window the user has since activated or used
                 // stays with them, and stops being this display's (#413).
-                let user_took = async |cx: &mut AsyncApp| match reopen_guard {
-                    Some((pid, since)) => {
-                        off(cx, move || {
-                            app::frontmost_pid() == Some(pid) || user_acted_in(pid, since)
-                        })
-                        .await
-                    }
-                    None => false,
+                let user_took = async |cx: &mut AsyncApp| {
+                    reopen_guard.is_some() && off(cx, move || user_took_reopened(reopen_guard)).await
                 };
                 let release = |cx: &mut AsyncApp| {
                     core.update(cx, |c, cx| {
                         if still_ours(c) {
-                            c.displays.forget_on(id, target.window_id);
+                            keep_reopened_with_user(c, id, target);
                             cx.notify();
                         }
                     });
