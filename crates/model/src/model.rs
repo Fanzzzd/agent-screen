@@ -286,6 +286,8 @@ pub struct Ticket {
 pub struct Moved {
     pub from: DisplayId,
     pub to: DisplayId,
+    from_lifetime: u64,
+    to_lifetime: u64,
     pub target: WindowTarget,
     /// The source display's record of the window, if it had one.
     record: Option<Record>,
@@ -1994,6 +1996,8 @@ impl<H> Displays<H> {
             home: None,
             left: false,
         });
+        let from_lifetime = self.get(from).map_or(0, |d| d.lifetime);
+        let to_lifetime = self.get(to).map_or(0, |d| d.lifetime);
         if let Some(d) = self.get_mut(from) {
             d.forget(target.window_id);
         }
@@ -2015,6 +2019,8 @@ impl<H> Displays<H> {
         Ok(Moved {
             from,
             to,
+            from_lifetime,
+            to_lifetime,
             target,
             record,
             before_to,
@@ -2054,7 +2060,13 @@ impl<H> Displays<H> {
     pub fn undo_move(&mut self, moved: Moved) {
         let window = moved.target.window_id;
         let untouched = |d: &Display<H>| !d.returned.contains(&window);
-        if let Some(d) = self.get_mut(moved.to).filter(|d| untouched(d)) {
+        let to_same = self
+            .get(moved.to)
+            .is_some_and(|d| d.lifetime == moved.to_lifetime);
+        let from_same = self
+            .get(moved.from)
+            .is_some_and(|d| d.lifetime == moved.from_lifetime);
+        if to_same && let Some(d) = self.get_mut(moved.to).filter(|d| untouched(d)) {
             match moved.before_to {
                 Some(record) => {
                     d.records.insert(window, record);
@@ -2062,13 +2074,16 @@ impl<H> Displays<H> {
                 None => d.forget(window),
             }
         }
-        if let Some(record) = moved.record
+        if from_same
+            && let Some(record) = moved.record
             && let Some(d) = self.get_mut(moved.from).filter(|d| untouched(d))
             && !d.records.contains_key(&window)
         {
             d.records.insert(window, record);
         }
-        self.turns.moved_within(window, moved.to, moved.from);
+        if to_same && from_same {
+            self.turns.moved_within(window, moved.to, moved.from);
+        }
         self.publish_recorded_owners();
     }
 

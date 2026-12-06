@@ -1350,7 +1350,7 @@ pub fn place_for_agent_if(
         if !still_valid() {
             return Err("the display ended".into());
         }
-        place(target, display, screen_name)
+        place_if(target, display, screen_name, &still_valid)
     })
 }
 
@@ -1480,7 +1480,7 @@ pub fn place_handed_over_if(
             }
             return Err("the display ended".into());
         }
-        let placed = place(target, display, screen_name);
+        let placed = place_if(target, display, screen_name, &still_valid);
         if let (Err(error), Some(home)) = (&placed, docked) {
             log::info!(
                 "window {} not placed ({error}); back to the Dock",
@@ -1584,18 +1584,40 @@ pub fn place(
     display: DisplayId,
     screen_name: Option<&str>,
 ) -> Result<(), String> {
+    place_if(target, display, screen_name, || true)
+}
+
+pub fn place_if(
+    target: WindowTarget,
+    display: DisplayId,
+    screen_name: Option<&str>,
+    still_valid: impl Fn() -> bool,
+) -> Result<(), String> {
+    if !still_valid() {
+        return Err("the display ended".into());
+    }
     if !super::aerospace::ignores_now()
         && let Some(aerospace) = AeroSpace::current()
         && let Some(name) = screen_name
         && let Ok(Some(monitor)) = aerospace.monitor_id(name)
     {
+        if !still_valid() {
+            return Err("the display ended".into());
+        }
         // AeroSpace doesn't manage panels, such as an Open panel, and
         // learns of a new window a moment late: move those directly.
-        let Err(refused) = aerospace.move_to_monitor(target.window_id, &monitor) else {
+        let Err(refused) = aerospace.move_to_monitor_if(target.window_id, &monitor, &still_valid)
+        else {
             return Ok(());
         };
+        if !still_valid() {
+            return Err("the display ended".into());
+        }
         return ax::move_into(target, cg::display_bounds(display))
             .map_err(|e| format!("AeroSpace refused ({refused}) and Accessibility refused ({e})"));
+    }
+    if !still_valid() {
+        return Err("the display ended".into());
     }
     ax::move_into(target, cg::display_bounds(display))
         .map_err(|e| format!("Accessibility refused: {e}"))

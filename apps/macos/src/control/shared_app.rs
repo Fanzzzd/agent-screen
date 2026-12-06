@@ -11,19 +11,21 @@
 
 use super::off;
 use super::server::ControlError;
+use crate::core::Core;
 use crate::keychord::KeyChord;
 use crate::mac::shared_app::{self as beside, Hit, Selection};
 use crate::mac::{ax, windows};
-use crate::model::{DisplayId, WindowTarget};
+use crate::model::{DisplayId, DisplayKind, WindowTarget};
 use agent_screen_model::shared_app::{
     ClickRoute, Effect, Focused, Front, KeyRoute, TextRoute, Watch, click_route, effect, key_route,
     press_goes_in, text_route,
 };
-use gpui::AsyncApp;
+use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// The agent's window, in an app that is the user's front app with
@@ -271,14 +273,17 @@ async fn check_focus(b: Beside, what: &str, cx: &AsyncApp) -> Result<(), Control
 
 /// A click in the agent's window beside the user's. Nothing is posted: a
 /// field under the point is picked for `type`, a control pressed.
+#[allow(clippy::too_many_arguments)]
 pub async fn click(
+    core: &Entity<Core>,
     id: DisplayId,
+    initial: Option<(DisplayKind, u64)>,
     point: (f64, f64),
     b: Beside,
     left: bool,
     count: i64,
     modifiers: bool,
-    cx: &AsyncApp,
+    cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let n = names(b);
     let why = format!(
@@ -295,7 +300,7 @@ pub async fn click(
             ),
         ));
     }
-    press_at(id, point, b.target, why, Some(b), cx).await
+    press_at(core, id, initial, point, b.target, why, Some(b), cx).await
 }
 
 /// Why nothing is posted to a window of the user's front app whose
@@ -424,14 +429,17 @@ pub async fn element_refusal(
 /// accessibility didn't say which window has focus. Nothing is posted,
 /// as beside the user's window: a press or a picked field through
 /// accessibility, or a refusal.
+#[allow(clippy::too_many_arguments)]
 pub async fn click_unverified(
+    core: &Entity<Core>,
     id: DisplayId,
+    initial: Option<(DisplayKind, u64)>,
     point: (f64, f64),
     target: WindowTarget,
     left: bool,
     count: i64,
     modifiers: bool,
-    cx: &AsyncApp,
+    cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let why = unverified(target, "click");
     if click_route(Front::FocusUnknown, true, left, count, modifiers) == ClickRoute::Refuse {
@@ -442,7 +450,7 @@ pub async fn click_unverified(
             ),
         ));
     }
-    press_at(id, point, target, why, None, cx).await
+    press_at(core, id, initial, point, target, why, None, cx).await
 }
 
 /// A posted press, drag or click on `at` that would reach a window of the
@@ -543,14 +551,39 @@ pub async fn unlisted_press(target: WindowTarget, cx: &AsyncApp) -> ControlError
 /// A click at `point` in `target`'s window through accessibility: a press,
 /// or a field picked for type. `why` says why nothing is posted, `check`
 /// is the user's window to keep focused.
+#[allow(clippy::too_many_arguments)]
 async fn press_at(
+    core: &Entity<Core>,
     id: DisplayId,
+    initial: Option<(DisplayKind, u64)>,
     point: (f64, f64),
     target: WindowTarget,
     why: String,
     check: Option<Beside>,
-    cx: &AsyncApp,
+    cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
+    let (forwarder, live_flag) = core.update(cx, |c, _| {
+        let Some(lt) = initial.map(|(_, lt)| lt) else {
+            return Err(super::agent::ended_during_lifetime_in(c, id, initial));
+        };
+        let Some(flag) = c.live_flag(id, lt) else {
+            return Err(super::agent::ended_during_lifetime_in(c, id, initial));
+        };
+        Ok((c.forwarder(id), flag))
+    })?;
+    let ensure_live = |cx: &AsyncApp| -> Result<(), ControlError> {
+        core.read_with(cx, |c, _| {
+            if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
+                return Err(super::agent::ended_during_lifetime_in(c, id, initial));
+            }
+            if c.displays.get(id).is_some_and(|d| d.takeover) {
+                return Err(ControlError::takeover(
+                    "the user took over the display; call wait_for_control to wait until they hand it back",
+                ));
+            }
+            Ok(())
+        })
+    };
     let hit = off(cx, move || {
         let hit = beside::hit(target, point);
         match hit {
@@ -566,6 +599,7 @@ async fn press_at(
         }
     })
     .await;
+    ensure_live(cx)?;
     let (kind, label, element) = match hit {
         Ok(found) => found,
         Err(role) => {
@@ -630,6 +664,7 @@ async fn press_at(
         })
         .await
     };
+    ensure_live(cx)?;
     if !press_goes_in(listed) {
         return Err(blocked(
             target,
@@ -647,8 +682,22 @@ async fn press_at(
         Some(w) => Some(w.read(true, true, cx).await),
         None => None,
     };
+    ensure_live(cx)?;
     let read = started.elapsed();
-    let pressed = off(cx, move || ax::action_result(element.get(), "AXPress")).await;
+    let pressed = off(cx, move || {
+        if !live_flag.load(Ordering::Acquire) || forwarder.agent_stopped() {
+            return None;
+        }
+        Some(ax::action_result(element.get(), "AXPress"))
+    })
+    .await;
+    let Some(pressed) = pressed else {
+        return Err(ensure_live(cx).err().unwrap_or_else(|| {
+            core.read_with(cx, |c, _| {
+                super::agent::ended_during_lifetime_in(c, id, initial)
+            })
+        }));
+    };
     if pressed == ax::Action::NotTaken {
         return Err(blocked(
             target,

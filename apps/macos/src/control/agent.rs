@@ -2158,7 +2158,10 @@ async fn click_action(
             )
         })?;
         return Ok(Arm::Early(
-            queued_click(core, connection, id, point, click, modifiers, aim, p, cx).await,
+            queued_click(
+                core, connection, id, initial, point, click, modifiers, aim, p, cx,
+            )
+            .await,
         ));
     }
     // Check foreign-display ownership and find the top window in one
@@ -2220,7 +2223,7 @@ async fn click_action(
                 ensure_same_live(cx)?;
                 let beside = Beside { target, focused };
                 return Ok(Arm::Early(
-                    shared_app::click(id, point, beside, left, count, !plain, cx)
+                    shared_app::click(core, id, initial, point, beside, left, count, !plain, cx)
                         .await
                         .and_then(reply),
                 ));
@@ -2231,9 +2234,11 @@ async fn click_action(
                 ensure_same_live(cx)?;
                 let _ = show_pointer(core, id, point, true, cx);
                 return Ok(Arm::Early(
-                    shared_app::click_unverified(id, point, target, left, count, !plain, cx)
-                        .await
-                        .and_then(reply),
+                    shared_app::click_unverified(
+                        core, id, initial, point, target, left, count, !plain, cx,
+                    )
+                    .await
+                    .and_then(reply),
                 ));
             }
             _ => {}
@@ -2966,7 +2971,7 @@ async fn place_window_action(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
         .await;
         if let Some(window) = here {
             ensure_same_live(cx)?;
-            return frame_window(core, id, window.target, asked, cx).await;
+            return frame_window(core, id, initial, window.target, asked, cx).await;
         }
     }
     // The app the agent named, resolved once: by a running app's
@@ -3140,7 +3145,7 @@ async fn place_window_action(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
             match by_mode(core, id, initial, &candidates, timeout, cx).await? {
                 ByMode::Took(mut reply, target) => {
                     ensure_same_live(cx)?;
-                    reply.extend(frame_window(core, id, target, asked, cx).await?);
+                    reply.extend(frame_window(core, id, initial, target, asked, cx).await?);
                     return Ok(reply);
                 }
                 ByMode::Ask { index, why } => {
@@ -3204,7 +3209,7 @@ async fn place_window_action(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
             }
         };
         ensure_same_live(cx)?;
-        reply.extend(frame_window(core, id, target, asked, cx).await?);
+        reply.extend(frame_window(core, id, initial, target, asked, cx).await?);
         return Ok(reply);
     };
     ensure_same_live(cx)?;
@@ -3274,7 +3279,7 @@ async fn place_window_action(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
         )));
     }
     ensure_same_live(cx)?;
-    frame_window(core, id, window.target, asked, cx).await
+    frame_window(core, id, initial, window.target, asked, cx).await
 }
 
 async fn window_state_action(
@@ -6118,7 +6123,7 @@ async fn take_held(
         }
         Ok(())
     })?;
-    reply.extend(frame_window(core, id, target, asked, cx).await?);
+    reply.extend(frame_window(core, id, initial, target, asked, cx).await?);
     Ok(reply)
 }
 
@@ -6183,15 +6188,30 @@ pub(super) async fn transfer_window(
             .map_err(ControlError::failed)
     })?;
     let handed_over = moved.record.origin == Origin::HandedOver;
+    let move_token = moved.move_token;
     if let Err(e) = place_and_hold_for_lifetime(core, target, to, to_initial, cx).await {
+        let (same_lt_now, same_live_now) = core.read_with(cx, |c, _| {
+            (
+                same_lifetime_in(c, to, to_initial),
+                to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt)),
+            )
+        });
+        let landed_on_review = same_lt_now && !same_live_now && held(target, to, cx).await;
+        let still_on_from = !same_lt_now && held(target, from, cx).await;
         let ended_err = core.update(cx, |c, cx| {
             let same_lt = same_lifetime_in(c, to, to_initial);
             let same_live =
                 to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt));
-            if same_lt {
+            if landed_on_review {
+                // Window physically landed on `to` before `to` entered Review:
+                // keep Review Display ownership and only clear `handing_over`.
+                c.displays.finish_transfer(&moved);
+            } else if same_lt || still_on_from {
                 c.displays.undo_transfer(moved);
             }
-            c.displays.turns.set_moving(w, false);
+            if let Some(tok) = move_token {
+                c.displays.turns.stop_moving(w, tok);
+            }
             if same_lt {
                 let now = c.elapsed_ms();
                 c.displays.turns.leave_call(w, to, now);
@@ -6216,7 +6236,9 @@ pub(super) async fn transfer_window(
             c.displays.finish_transfer(&moved);
         }
         if !same_live {
-            c.displays.turns.set_moving(w, false);
+            if let Some(tok) = move_token {
+                c.displays.turns.stop_moving(w, tok);
+            }
             cx.notify();
             return Some(ended_during_lifetime_in(c, to, to_initial));
         }
@@ -6344,14 +6366,14 @@ async fn hand_over(
     // The last word before the move, on the main thread, where revokes,
     // Takeovers and Take Backs happen.
     let confirmed = core.update(cx, |c, _| {
-        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
+        let Some(live_flag) = initial.and_then(|(_, lt)| c.live_flag(id, lt)) else {
             if same_lifetime_in(c, id, initial) {
                 c.displays.abandon_hand_over(id, &ticket);
             }
             return Err(ended_during_lifetime_in(c, id, initial));
-        }
+        };
         match c.displays.confirm_hand_over(id, target, &ticket) {
-            Ok(()) => Ok(c.forwarder(id)),
+            Ok(()) => Ok((c.forwarder(id), live_flag)),
             Err(refusal) => {
                 c.displays.abandon_hand_over(id, &ticket);
                 Err(match refusal {
@@ -6364,8 +6386,8 @@ async fn hand_over(
     // Read with the confirmation: a Take Back after it bumps the count,
     // and the move then stays home.
     let seen = windows::times_returned(target.window_id);
-    let forwarder = match confirmed {
-        Ok(f) => f,
+    let (forwarder, live_flag) = match confirmed {
+        Ok(pair) => pair,
         Err(err) => {
             core.update(cx, |_, cx| cx.notify());
             return Err(err);
@@ -6381,7 +6403,7 @@ async fn hand_over(
     );
     let placed = off(cx, move || {
         windows::place_handed_over_if(target, id, screen.as_deref(), seen, || {
-            !forwarder.agent_stopped()
+            live_flag.load(std::sync::atomic::Ordering::Acquire) && !forwarder.agent_stopped()
         })
     })
     .await;
@@ -6834,6 +6856,7 @@ fn apply_frame_request(
 async fn frame_window(
     core: &Entity<Core>,
     id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
     target: WindowTarget,
     asked: FrameRequest,
     cx: &mut AsyncApp,
@@ -6841,12 +6864,20 @@ async fn frame_window(
     let scale = display_scale(core, id, cx);
     // A window the user took back is theirs: no frame of the agent's
     // follows it home. A Take Back after this read bumps the count, and
-    // the write in the window's lane then doesn't happen.
-    let taken_back = core.read_with(cx, |c, _| {
-        c.displays
+    // the write in the window's lane then doesn't happen. Also verify the
+    // display lifetime and capture its live flag so a write waiting on the
+    // window lane aborts if the display ended, entered Review, or entered
+    // Takeover.
+    let (taken_back, forwarder, live_flag) = core.update(cx, |c, _| {
+        let Some(live_flag) = initial.and_then(|(_, lt)| c.live_flag(id, lt)) else {
+            return Err(ended_during_lifetime_in(c, id, initial));
+        };
+        let taken_back = c
+            .displays
             .get(id)
-            .is_none_or(|d| d.returned.contains(&target.window_id))
-    });
+            .is_none_or(|d| d.returned.contains(&target.window_id));
+        Ok((taken_back, c.forwarder(id), live_flag))
+    })?;
     if taken_back && !asked.is_empty() {
         return Err(ControlError::failed(
             "the user took the window back; it stays where they put it",
@@ -6866,6 +6897,11 @@ async fn frame_window(
         let mut refused = None;
         let constrained = apply_frame_request(asked, bounds, area, scale, reserved_top, |frame| {
             windows::write_frame_unless_returned(target.window_id, seen, || {
+                if !live_flag.load(std::sync::atomic::Ordering::Acquire)
+                    || forwarder.agent_stopped()
+                {
+                    return Err("the display ended".to_string());
+                }
                 match ax::set_frame_asked(target, frame) {
                     Err(ax::MoveError::Rejected) => refused = Some(frame),
                     Err(e) => return Err(format!("could not set the window's frame: {e}")),
@@ -6960,17 +6996,17 @@ async fn place_once_for_lifetime(
     initial: Option<(crate::model::DisplayKind, u64)>,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
-    let forwarder = core.update(cx, |c, _| {
-        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
+    let (forwarder, live_flag) = core.update(cx, |c, _| {
+        let Some(live_flag) = initial.and_then(|(_, lt)| c.live_flag(id, lt)) else {
             return Err("the display ended".to_string());
-        }
-        Ok(c.forwarder(id))
+        };
+        Ok((c.forwarder(id), live_flag))
     })?;
     let screen = MainThreadMarker::new().and_then(|mtm| app::screen_name(id, mtm));
     cx.background_executor()
         .spawn(async move {
             windows::place_for_agent_if(target, id, screen.as_deref(), || {
-                !forwarder.agent_stopped()
+                live_flag.load(std::sync::atomic::Ordering::Acquire) && !forwarder.agent_stopped()
             })
         })
         .await
@@ -7091,11 +7127,18 @@ async fn move_between_own(
             .map_err(ControlError::failed)
     })?;
     if let Err(e) = place_and_hold_for_lifetime(core, target, to, to_initial, cx).await {
+        let (same_lt_now, same_live_now) = core.read_with(cx, |c, _| {
+            (
+                same_lifetime_in(c, to, to_initial),
+                to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt)),
+            )
+        });
+        let landed_on_review = same_lt_now && !same_live_now && held(target, to, cx).await;
         let ended_err = core.update(cx, |c, cx| {
             let same_lt = same_lifetime_in(c, to, to_initial);
             let same_live =
                 to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt));
-            if same_lt {
+            if same_lt && !landed_on_review {
                 c.displays.undo_move(moved);
                 cx.notify();
             }
@@ -7120,7 +7163,7 @@ async fn move_between_own(
         target.window_id
     );
     guard_placed(core, target, to, cx);
-    let mut reply = frame_window(core, to, target, asked, cx).await?;
+    let mut reply = frame_window(core, to, to_initial, target, asked, cx).await?;
     reply.insert("movedFrom".into(), json!(from));
     Ok(reply)
 }
@@ -11494,6 +11537,7 @@ async fn queued_click(
     core: &Entity<Core>,
     connection: u64,
     id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
     at: (f64, f64),
     click: real_click::Click,
     modifiers: crate::keychord::Modifiers,
@@ -11584,25 +11628,30 @@ async fn queued_click(
     };
     let operation = real_click::operation(target.window_id, at, click, modifier_bits(modifiers));
     let token = operation.clone();
-    let owner = core
-        .read_with(cx, |c, _| c.input_queue.owner(id, connection))
-        .map_err(ControlError::invalid)?;
-    let request = core
-        .update(cx, |c, cx| {
-            let plan = crate::input_queue::Click {
-                asked_ms: c.input_queue.now(),
-                ..plan
-            };
-            let result = c.input_queue.submit(
+    let (owner, request) = core.update(cx, |c, cx| {
+        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
+            return Err(ended_during_lifetime_in(c, id, initial));
+        }
+        let owner = c
+            .input_queue
+            .owner(id, connection)
+            .map_err(ControlError::invalid)?;
+        let plan = crate::input_queue::Click {
+            asked_ms: c.input_queue.now(),
+            ..plan
+        };
+        let request = c
+            .input_queue
+            .submit(
                 owner.clone(),
                 operation,
                 reason,
                 Some(crate::input_queue::Plan::Click(plan)),
-            );
-            cx.notify();
-            result
-        })
-        .map_err(ControlError::invalid)?;
+            )
+            .map_err(ControlError::invalid)?;
+        cx.notify();
+        Ok((owner, request))
+    })?;
     let params = json!({ "displayId": id, "action": "wait", "requestId": request, "timeout": 60 });
     let state = input_queue_action_as(
         core,

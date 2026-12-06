@@ -250,6 +250,9 @@ pub struct Slot {
     pub waiters: Vec<Waiter>,
     /// A move runs: one at a time per window.
     pub moving: bool,
+    /// Monotonic token for the active move so stale transfer cleanup cannot
+    /// clear a newer turn slot's `moving` flag after Take Back.
+    move_token: Option<u64>,
     /// After a restart, the session key of the session it goes back to,
     /// until that session has a live display again.
     pub from_key: Option<String>,
@@ -266,6 +269,7 @@ impl Slot {
             away: None,
             waiters: Vec::new(),
             moving: false,
+            move_token: None,
             from_key: None,
         }
     }
@@ -367,6 +371,7 @@ pub struct Turns {
     /// By display and window; window 0 for a display-wide call (rule 7).
     usage: BTreeMap<(DisplayId, WindowId), Usage>,
     events: Vec<Event>,
+    next_move_token: u64,
 }
 
 /// One saved turn: the holder, the window, its state and the session key
@@ -562,6 +567,31 @@ impl Turns {
     pub fn set_moving(&mut self, window: WindowId, moving: bool) {
         if let Some(slot) = self.slots.get_mut(&window) {
             slot.moving = moving;
+            if !moving {
+                slot.move_token = None;
+            }
+        }
+    }
+
+    /// Mark `window` as moving and return a unique token so only this transfer's
+    /// cleanup can clear its `moving` flag.
+    pub fn start_moving(&mut self, window: WindowId) -> Option<u64> {
+        let slot = self.slots.get_mut(&window)?;
+        self.next_move_token += 1;
+        let token = self.next_move_token;
+        slot.moving = true;
+        slot.move_token = Some(token);
+        Some(token)
+    }
+
+    /// Clear `moving` on `window` ONLY if its slot still holds `token` (never
+    /// clearing a newer turn created after Take Back).
+    pub fn stop_moving(&mut self, window: WindowId, token: u64) {
+        if let Some(slot) = self.slots.get_mut(&window)
+            && slot.move_token == Some(token)
+        {
+            slot.moving = false;
+            slot.move_token = None;
         }
     }
 
@@ -933,10 +963,10 @@ impl<H> Displays<H> {
         app: &str,
         now_ms: u64,
     ) -> Result<Transfer, String> {
-        let moved = self.transfer(from, to, target)?;
+        let mut moved = self.transfer(from, to, target)?;
         let w = target.window_id;
         self.turn_join(w, from, target.pid, app, to, now_ms);
-        self.turns.set_moving(w, true);
+        moved.move_token = self.turns.start_moving(w);
         Ok(moved)
     }
 
@@ -1143,6 +1173,7 @@ impl<H> Displays<H> {
         slot.released = slot.turn == Turn::Free;
         slot.waiters.retain(|w| w.display != to);
         slot.moving = false;
+        slot.move_token = None;
         // A return saved across a restart whose session is not back: the
         // window counted as done with its holder, which gave it on.
         slot.from_key = None;
@@ -2245,5 +2276,47 @@ mod tests {
         assert_eq!(parsed["app"], "Say \"hi\"");
         assert_eq!(parsed["peer"], "Codex · 任务");
         assert_eq!(value(&[entry])[0]["st"], "held");
+    }
+
+    #[test]
+    fn stale_transfer_cleanup_never_mutates_replaced_source_or_newer_turn_moving() {
+        let mut d = sessions();
+        // Transfer `wecom` from display 7 to display 8.
+        let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 100).unwrap();
+        let old_tok = moved.move_token.expect("turn_transfer issues move token");
+        assert!(d.turns.slot(123).unwrap().moving);
+
+        // Display 7 is removed and replaced by a new display with the same id (new lifetime).
+        d.end(7, EndReason::Finished);
+        d.remove(7);
+        d.add(
+            7,
+            "Replacement 7".into(),
+            (1280.0, 800.0),
+            Some(owner("other", "Codex", "Fresh", 99)),
+            (),
+        );
+
+        // Take Back forgets the old turn slot; a new turn starts moving for the same window.
+        d.turns.forget(123);
+        d.turn_join(123, 8, 30, "WeCom", 7, 200);
+        let new_tok = d.turns.start_moving(123).unwrap();
+        assert_ne!(old_tok, new_tok);
+        assert!(d.turns.slot(123).unwrap().moving);
+
+        // Stale rollback + stale stop_moving must NOT restore `wecom` onto replaced display 7
+        // and must NOT clear the new turn's `moving` flag.
+        d.undo_transfer(moved);
+        d.turns.stop_moving(123, old_tok);
+        assert!(
+            !d.get(7).unwrap().records.contains_key(&123),
+            "replacement source display must not be mutated by stale rollback"
+        );
+        assert!(
+            d.turns.slot(123).unwrap().moving,
+            "stale move token must not clear newer turn's moving flag"
+        );
+        d.turns.stop_moving(123, new_tok);
+        assert!(!d.turns.slot(123).unwrap().moving);
     }
 }

@@ -516,13 +516,21 @@ fn noted(output: ActionOutput) -> Value {
 
 async fn screenshot(
     core: &Entity<Core>,
+    connection: u64,
+    handle: DisplayId,
     info: &PhoneInfo,
+    attachment_id: u64,
+    p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let target = info.clone();
     let shot = off(cx, move || phone::capture(&target))
         .await
         .map_err(ControlError::failed)?;
+    let (_, now_att) = owned_phone(core, connection, p, handle, &info.id, false, cx)?;
+    if now_att != attachment_id {
+        return Err(ended(handle, EndReason::Finished, true));
+    }
     core.update(cx, |c, cx| {
         c.phones
             .update_screen_size(&info.id, (shot.width, shot.height));
@@ -582,7 +590,7 @@ pub(super) async fn on_display(
                     return Err(ended(handle, EndReason::Finished, true));
                 }
             }
-            screenshot(core, &info, cx).await
+            screenshot(core, connection, handle, &info, attachment_id, p, cx).await
         }
         ControlOp::Settle => {
             cx.background_executor()
@@ -753,7 +761,7 @@ pub(super) async fn on_display(
         }
         ControlOp::WindowState => {
             screen_window(p)?;
-            window_state(core, &info, p, cx).await
+            window_state(core, connection, handle, &info, attachment_id, p, cx).await
         }
         ControlOp::ElementAction => {
             screen_window(p)?;
@@ -820,7 +828,10 @@ fn screen_window(p: &Args<'_>) -> Result<(), ControlError> {
 /// The phone screen's numbered element tree, kept for `elementAction`.
 async fn window_state(
     core: &Entity<Core>,
+    connection: u64,
+    handle: DisplayId,
     info: &PhoneInfo,
+    attachment_id: u64,
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
@@ -832,6 +843,10 @@ async fn window_state(
     let tree = off(cx, move || phone::ui_tree(&target))
         .await
         .map_err(ControlError::failed)?;
+    let (_, now_att) = owned_phone(core, connection, p, handle, &info.id, false, cx)?;
+    if now_att != attachment_id {
+        return Err(ended(handle, EndReason::Finished, true));
+    }
     let formatted = tree
         .format(root, max_depth, 400)
         .map_err(ControlError::invalid)?;
@@ -848,11 +863,15 @@ async fn window_state(
     if let Some(root) = root {
         out["root"] = json!(root);
     }
-    if p.bool("image").unwrap_or(true)
-        && let Ok(shot) = screenshot(core, info, cx).await
-    {
-        for key in ["data", "mimeType"] {
-            out[key] = shot[key].clone();
+    if p.bool("image").unwrap_or(true) {
+        match screenshot(core, connection, handle, info, attachment_id, p, cx).await {
+            Ok(shot) => {
+                for key in ["data", "mimeType"] {
+                    out[key] = shot[key].clone();
+                }
+            }
+            Err(err) if err.code == "display_ended" => return Err(err),
+            Err(_) => {}
         }
     }
     Ok(out)

@@ -111,6 +111,11 @@ pub struct Core {
     /// card's line.
     pub window_notes: HashMap<DisplayId, crate::autonomy::CardNote>,
     forwarders: HashMap<DisplayId, Forwarder>,
+    /// Lifetime-scoped live flags flipped permanently to `false` the moment a
+    /// display ends, enters Review, or is removed, so off-thread placement,
+    /// frame, and AX writes abort right before OS mutation even if a Spare
+    /// later reclaims the same `DisplayId`.
+    live_flags: HashMap<(DisplayId, u64), std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The numbered elements of each window an agent has looked at, by
     /// display. Dropped with the display.
     pub elements: HashMap<(DisplayId, WindowId), Numbers<ax::Element>>,
@@ -227,6 +232,7 @@ impl Core {
             window_wait_serial: 0,
             window_notes: HashMap::new(),
             forwarders: HashMap::new(),
+            live_flags: HashMap::new(),
             elements: HashMap::new(),
             closed: HashSet::new(),
             closed_order: std::collections::VecDeque::new(),
@@ -770,6 +776,36 @@ impl Core {
             .entry(id)
             .or_insert_with(|| Forwarder::for_display(id))
             .clone()
+    }
+
+    /// Lifetime-scoped atomic flag that stays `true` only while `(id, lifetime)`
+    /// remains the same live display (never turned back on if the display ends,
+    /// enters Review, or is replaced by a Spare with the same `DisplayId`).
+    pub fn live_flag(
+        &mut self,
+        id: DisplayId,
+        lifetime: u64,
+    ) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        if !self.displays.is_same_live_display(id, lifetime) {
+            return None;
+        }
+        Some(
+            self.live_flags
+                .entry((id, lifetime))
+                .or_insert_with(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)))
+                .clone(),
+        )
+    }
+
+    fn stop_live_flags(&mut self, id: DisplayId) {
+        self.live_flags.retain(|&(d, _), flag| {
+            if d == id {
+                flag.store(false, std::sync::atomic::Ordering::Release);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// The serial and name for the next display, of `size` in points. A
@@ -1354,6 +1390,7 @@ impl Core {
             for token in self.input_queue.drain_retired_element_tokens() {
                 crate::loan::release_direct_element(token);
             }
+            self.stop_live_flags(id);
             if let Some(forwarder) = self.forwarders.get(&id) {
                 forwarder.stop_agent(true);
             }
@@ -1363,6 +1400,9 @@ impl Core {
             if !enters_review {
                 // Physical User Displays detach cleanly without Review Display,
                 // window moves, spares, or ColorSync reclaim.
+                if let Some(forwarder) = self.forwarders.remove(&id) {
+                    forwarder.stop_agent(true);
+                }
                 self.displays.remove(id);
                 self.elements.retain(|(display, _), _| *display != id);
                 continue;
@@ -1978,6 +2018,7 @@ impl Core {
         // Asked now, while the display still has its session: the probe is
         // from before, and the user may have changed the side since.
         let old = self.old_side();
+        self.stop_live_flags(id);
         if let Some(display) = self.displays.remove(id) {
             let handle = match display.handle {
                 DisplayHandle::Virtual(handle) => handle,
