@@ -2120,6 +2120,24 @@ impl std::fmt::Display for MoveError {
     }
 }
 
+impl MoveError {
+    fn lock_message(self) -> Option<&'static str> {
+        match self {
+            MoveError::ScreenLocked => Some("the screen is locked; unlock the Mac and retry"),
+            MoveError::LockShieldStuck => Some(
+                "macOS Accessibility is blocked by a stuck lock-screen shield while unlocked (often after a WindowServer restart); lock and unlock the Mac once (Control-Command-Q) to restore Accessibility",
+            ),
+            _ => None,
+        }
+    }
+}
+
+/// Human-readable reason when macOS Accessibility is blocked by a locked screen
+/// or a sustained stuck lock-screen shield (#423). Blocking (only on mismatch).
+pub fn lock_shield_error_message() -> Option<&'static str> {
+    lock_shield_move_error().and_then(MoveError::lock_message)
+}
+
 fn lock_shield_move_error() -> Option<MoveError> {
     match super::cg::lock_shield_state() {
         agent_screen_model::diagnostics::LockShieldState::Clear => None,
@@ -2434,7 +2452,7 @@ pub fn set_frame_asked_if(
             answers[1].0,
             answers[2].0
         );
-        Err(rejected_error())
+        Err(MoveError::Rejected)
     }
 }
 
@@ -2513,11 +2531,11 @@ pub fn has_sheet(target: WindowTarget) -> bool {
 
 pub fn close(target: WindowTarget) -> Result<(), MoveError> {
     let window = window_element(target).ok_or_else(missing_window_error)?;
-    let button = element_attribute(&window, "AXCloseButton").ok_or_else(rejected_error)?;
+    let button = element_attribute(&window, "AXCloseButton").ok_or(MoveError::Rejected)?;
     if perform(&button, "AXPress") {
         Ok(())
     } else {
-        Err(rejected_error())
+        Err(MoveError::Rejected)
     }
 }
 

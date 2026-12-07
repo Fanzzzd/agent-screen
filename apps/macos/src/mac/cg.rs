@@ -1097,17 +1097,58 @@ fn notify_state(name: &std::ffi::CStr) -> Option<u64> {
     (status == NOTIFY_STATUS_OK).then_some(state)
 }
 
-/// Detect whether the session is locked or macOS's `notifyd` lock-shield flags
-/// are stuck non-zero while unlocked (#423). Safe to call off the main thread.
-pub fn lock_shield_state() -> agent_screen_model::diagnostics::LockShieldState {
-    if screen_locked() {
-        return agent_screen_model::diagnostics::LockShieldState::ScreenLocked;
+const STUCK_SHIELD_CONFIRM_STEP: std::time::Duration = std::time::Duration::from_millis(150);
+const STUCK_SHIELD_CONFIRM_SAMPLES: usize = 3;
+
+fn sample_lock_shield() -> agent_screen_model::diagnostics::LockShieldSample {
+    let locked_before = screen_locked();
+    if locked_before {
+        return agent_screen_model::diagnostics::LockShieldSample {
+            locked_before: true,
+            shield_showing: 0,
+            lock_ui_showing: 0,
+            locked_after: true,
+        };
     }
     let shield_showing = notify_state(c"com.apple.sessionagent.shieldWindowIsShowing").unwrap_or(0);
     let lock_ui_showing =
         notify_state(c"com.apple.sessionagent.screenLockUIIsShowing").unwrap_or(0);
-    let locked = (shield_showing != 0 || lock_ui_showing != 0) && screen_locked();
-    agent_screen_model::diagnostics::classify_lock_shield(locked, shield_showing, lock_ui_showing)
+    // Recheck `screen_locked()` unconditionally so a lock starting mid-sample
+    // is never misreported as `Clear` or `StuckShield` (#423).
+    let locked_after = screen_locked();
+    agent_screen_model::diagnostics::LockShieldSample {
+        locked_before,
+        shield_showing,
+        lock_ui_showing,
+        locked_after,
+    }
+}
+
+/// Detect whether the session is locked or macOS's `notifyd` lock-shield flags
+/// remain stuck non-zero while unlocked (#423). Safe to call off the main
+/// thread. Normal `Clear` and `ScreenLocked` states return immediately; an
+/// initial unlocked+nonzero mismatch is re-sampled across 300 ms so ordinary
+/// lock/unlock transitions are not misreported as a stuck shield.
+pub fn lock_shield_state() -> agent_screen_model::diagnostics::LockShieldState {
+    use agent_screen_model::diagnostics::{LockShieldState, confirm_lock_shield};
+
+    let first = sample_lock_shield();
+    match first.classify() {
+        state @ (LockShieldState::Clear | LockShieldState::ScreenLocked) => return state,
+        LockShieldState::StuckShield { .. } => {}
+    }
+
+    let mut samples = Vec::with_capacity(STUCK_SHIELD_CONFIRM_SAMPLES);
+    samples.push(first);
+    for _ in 1..STUCK_SHIELD_CONFIRM_SAMPLES {
+        std::thread::sleep(STUCK_SHIELD_CONFIRM_STEP);
+        let next = sample_lock_shield();
+        match next.classify() {
+            state @ (LockShieldState::Clear | LockShieldState::ScreenLocked) => return state,
+            LockShieldState::StuckShield { .. } => samples.push(next),
+        }
+    }
+    confirm_lock_shield(&samples)
 }
 
 #[cfg(all(test, debug_assertions))]

@@ -3201,12 +3201,20 @@ async fn place_window_action(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
         if candidates.is_empty() {
             let text = app.clone().unwrap_or_default();
             let holders = core.read_with(cx, |c, _| Holders::of(c, id));
-            let message = off(cx, move || match (wanted, named) {
-                (Some(window), _) => no_such_window(window, &holders),
-                (None, Some((named, found))) => no_app_window(id, &text, &named, found, &holders),
-                (None, None) => unreachable!("window_id or app is required"),
+            let (message, lock_why) = off(cx, move || {
+                let message = match (wanted, named) {
+                    (Some(window), _) => no_such_window(window, &holders),
+                    (None, Some((named, found))) => {
+                        no_app_window(id, &text, &named, found, &holders)
+                    }
+                    (None, None) => unreachable!("window_id or app is required"),
+                };
+                (message, ax::lock_shield_error_message())
             })
             .await;
+            if let Some(why) = lock_why {
+                return Err(ControlError::failed(format!("{message}: {why}")));
+            }
             return Err(ControlError::not_found(message));
         }
         ensure_same_live(cx)?;
@@ -8972,6 +8980,9 @@ async fn frame_window(
                 target.window_id
             );
             if write == agent_screen_model::placement::FrameWrite::Unchanged {
+                if let Some(why) = ax::lock_shield_error_message() {
+                    return Err(format!("could not set the window's frame: {why}"));
+                }
                 let kept = frame_in_shot(bounds, area, scale);
                 return Err(format!(
                     "could not set the window's frame: the app rejected the change, and the window kept its frame x {}, y {}, width {}, height {}",
@@ -11528,6 +11539,13 @@ async fn request_running_window(
         ax::NewWindow::Missing => Some("no_new_window"),
         ax::NewWindow::NotReady => Some("menus_unreadable"),
     };
+    if missing == Some("menus_unreadable")
+        && let Some(why) = off(cx, ax::lock_shield_error_message).await
+    {
+        return Err(RunningWindowStop::Failed(ControlError::failed(format!(
+            "could not read {name}'s menus to open a new window: {why}"
+        ))));
+    }
     match missing {
         Some(reason) => Err(RunningWindowStop::Missing(reason)),
         None => Ok(pipe_page),

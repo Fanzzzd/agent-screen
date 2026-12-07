@@ -78,6 +78,48 @@ pub fn classify_lock_shield(
     }
 }
 
+/// One bracketed observation of `CGSSessionScreenIsLocked` before and after
+/// reading the `notifyd` lock-shield state flags (#423).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockShieldSample {
+    pub locked_before: bool,
+    pub shield_showing: u64,
+    pub lock_ui_showing: u64,
+    pub locked_after: bool,
+}
+
+impl LockShieldSample {
+    /// Classify a single bracketed sample: if either session read observed the
+    /// screen locked, report `ScreenLocked`; if both session reads observed
+    /// unlocked and both notify flags are zero, report `Clear`; otherwise the
+    /// sample observed an unlocked session with nonzero shield flags.
+    pub fn classify(self) -> LockShieldState {
+        classify_lock_shield(
+            self.locked_before || self.locked_after,
+            self.shield_showing,
+            self.lock_ui_showing,
+        )
+    }
+}
+
+/// Confirm whether a sequence of bracketed samples taken over a confirmation
+/// window represents a sustained stuck shield rather than a transient lock or
+/// unlock transition (#423).
+pub fn confirm_lock_shield(samples: &[LockShieldSample]) -> LockShieldState {
+    if samples.is_empty() {
+        return LockShieldState::Clear;
+    }
+    let mut last_stuck = None;
+    for &sample in samples {
+        match sample.classify() {
+            LockShieldState::ScreenLocked => return LockShieldState::ScreenLocked,
+            LockShieldState::Clear => return LockShieldState::Clear,
+            stuck @ LockShieldState::StuckShield { .. } => last_stuck = Some(stuck),
+        }
+    }
+    last_stuck.unwrap_or(LockShieldState::Clear)
+}
+
 /// Short printable-ASCII diagnostic line (always <= 160 chars, no UUID) for
 /// `get_diagnostics` when Accessibility is blocked by the lock screen or a
 /// stuck macOS lock-screen shield (#423).
@@ -94,6 +136,15 @@ pub fn lock_shield_diagnostic_line(state: LockShieldState) -> Option<String> {
         } => Some(format!(
             "ax: macOS lock shield stuck while unlocked (shield={shield_showing}, lock_ui={lock_ui_showing}); lock and unlock once to restore Accessibility"
         )),
+    }
+}
+
+/// Insert any lock-shield diagnostic line immediately after the inventory
+/// summary line (`lines[0]`) so MCP's 16-line display-diagnostics cap never
+/// drops it behind Universal Control peer lines (#423).
+pub fn insert_lock_shield_line(lines: &mut Vec<String>, state: LockShieldState) {
+    if let Some(line) = lock_shield_diagnostic_line(state) {
+        lines.insert(1.min(lines.len()), line);
     }
 }
 
@@ -169,5 +220,58 @@ mod tests {
             assert!(!crate::uc::uuid_shaped(&line));
             assert!(line.contains("lock shield stuck"));
         }
+
+        // Transient lock starting mid-sample (even with zero flags) reports ScreenLocked.
+        let locking_mid = LockShieldSample {
+            locked_before: false,
+            shield_showing: 0,
+            lock_ui_showing: 0,
+            locked_after: true,
+        };
+        assert_eq!(locking_mid.classify(), LockShieldState::ScreenLocked);
+
+        // Normal unlock clearing flags on a follow-up sample reports Clear, not StuckShield.
+        let stuck_sample = LockShieldSample {
+            locked_before: false,
+            shield_showing: 1,
+            lock_ui_showing: 1,
+            locked_after: false,
+        };
+        let clear_sample = LockShieldSample {
+            locked_before: false,
+            shield_showing: 0,
+            lock_ui_showing: 0,
+            locked_after: false,
+        };
+        assert_eq!(
+            confirm_lock_shield(&[stuck_sample, clear_sample]),
+            LockShieldState::Clear
+        );
+        // Normal lock finishing on a follow-up sample reports ScreenLocked, not StuckShield.
+        assert_eq!(
+            confirm_lock_shield(&[stuck_sample, locking_mid]),
+            LockShieldState::ScreenLocked
+        );
+        // Sustained unlocked+nonzero samples report StuckShield.
+        assert_eq!(
+            confirm_lock_shield(&[stuck_sample, stuck_sample, stuck_sample]),
+            LockShieldState::StuckShield {
+                shield_showing: 1,
+                lock_ui_showing: 1,
+            }
+        );
+
+        // Diagnostic line inserts right after inventory line (index 1).
+        let mut lines = vec!["displays: user 1".to_string(), "uc: peer#1".to_string()];
+        insert_lock_shield_line(
+            &mut lines,
+            LockShieldState::StuckShield {
+                shield_showing: 1,
+                lock_ui_showing: 1,
+            },
+        );
+        assert_eq!(lines[0], "displays: user 1");
+        assert!(lines[1].starts_with("ax: macOS lock shield stuck"));
+        assert_eq!(lines[2], "uc: peer#1");
     }
 }

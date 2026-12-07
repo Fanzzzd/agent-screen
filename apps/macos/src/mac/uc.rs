@@ -58,11 +58,7 @@ pub fn snapshot(names: &HashMap<u32, String>) -> Snapshot {
 pub fn diagnostics() -> serde_json::Value {
     let s = snapshot(&HashMap::new());
     let mut lines = uc::diagnostics_lines(&s.inventory, &s.diagnoses);
-    if let Some(line) =
-        agent_screen_model::diagnostics::lock_shield_diagnostic_line(cg::lock_shield_state())
-    {
-        lines.push(line);
-    }
+    agent_screen_model::diagnostics::insert_lock_shield_line(&mut lines, cg::lock_shield_state());
     serde_json::json!(lines)
 }
 

@@ -799,9 +799,15 @@ impl Core {
                     if !crate::mac::cg::users_awake() || crate::mac::cg::screen_locked() {
                         return None;
                     }
-                    display::create_parked(spare_name, size.0 as u32, size.1 as u32, serial, others)
-                        .await
-                        .ok()
+                    display::create_spare_parked(
+                        spare_name,
+                        size.0 as u32,
+                        size.1 as u32,
+                        serial,
+                        others,
+                    )
+                    .await
+                    .ok()
                 })
                 .await;
             let _ = this.update(cx, |core, cx| {
@@ -1139,12 +1145,15 @@ impl Core {
             let (tucked_ok, retried) = cx
                 .background_executor()
                 .spawn(async move {
+                    if !crate::mac::cg::users_awake() || crate::mac::cg::screen_locked() {
+                        return (Vec::new(), Vec::new());
+                    }
                     Self::probe_strays(&scope);
                     display::configure(move || {
-                        // With the user's displays asleep no spot can be
-                        // verified out of their way; their wake is a
-                        // display change that parks again.
-                        if !crate::mac::cg::users_awake() {
+                        // With the user's displays asleep or the screen locked,
+                        // no spot can be verified out of their way and
+                        // reconfiguring displays can stall CoreDisplay (#286, #423).
+                        if !crate::mac::cg::users_awake() || crate::mac::cg::screen_locked() {
                             return (Vec::new(), Vec::new());
                         }
                         park_fillers(&virtual_ids);
