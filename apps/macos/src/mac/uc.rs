@@ -57,7 +57,9 @@ pub fn snapshot(names: &HashMap<u32, String>) -> Snapshot {
 /// The lines get_diagnostics carries: English, no UUID, no name.
 pub fn diagnostics() -> serde_json::Value {
     let s = snapshot(&HashMap::new());
-    serde_json::json!(uc::diagnostics_lines(&s.inventory, &s.diagnoses))
+    let mut lines = uc::diagnostics_lines(&s.inventory, &s.diagnoses);
+    agent_screen_model::diagnostics::insert_lock_shield_line(&mut lines, cg::lock_shield_state());
+    serde_json::json!(lines)
 }
 
 /// Every online display, the closet included, classified.
@@ -231,6 +233,11 @@ mod tests {
             Err(why) => println!("unreadable: {}", why.as_str()),
         }
         for line in uc::diagnostics_lines(&inventory, &uc::diagnose(links, &inventory)) {
+            println!("{line}");
+        }
+        if let Some(line) =
+            agent_screen_model::diagnostics::lock_shield_diagnostic_line(cg::lock_shield_state())
+        {
             println!("{line}");
         }
     }

@@ -2090,6 +2090,14 @@ fn has_title_bar(window: &AXUIElement) -> bool {
 pub enum MoveError {
     NoWindow,
     Rejected,
+    /// macOS reports the screen as locked, so Accessibility refuses window
+    /// queries and moves (#423).
+    ScreenLocked,
+    /// The screen is unlocked, yet macOS `notifyd` lock-shield flags are stuck
+    /// non-zero (for example after a WindowServer restart while locked), so
+    /// AppKit Accessibility refuses to vend or move windows until the Mac is
+    /// locked and unlocked once (#423).
+    LockShieldStuck,
     /// The display ended or entered Takeover before the AX write ran.
     Cancelled,
     /// Sent off the Agent Displays, the window is still on one. It stays
@@ -2102,9 +2110,47 @@ impl std::fmt::Display for MoveError {
         f.write_str(match self {
             MoveError::NoWindow => "no such window",
             MoveError::Rejected => "the app rejected the change",
+            MoveError::ScreenLocked => "the screen is locked; unlock the Mac and retry",
+            MoveError::LockShieldStuck => {
+                "macOS Accessibility is blocked by a stuck lock-screen shield while unlocked (often after a WindowServer restart); lock and unlock the Mac once (Control-Command-Q) to restore Accessibility"
+            }
             MoveError::Cancelled => "the display ended",
             MoveError::StillOnAgentDisplay => "the window is still on an Agent Display",
         })
+    }
+}
+
+impl MoveError {
+    fn lock_message(self) -> Option<&'static str> {
+        match self {
+            MoveError::ScreenLocked => Some("the screen is locked; unlock the Mac and retry"),
+            MoveError::LockShieldStuck => Some(
+                "macOS Accessibility is blocked by a stuck lock-screen shield while unlocked (often after a WindowServer restart); lock and unlock the Mac once (Control-Command-Q) to restore Accessibility",
+            ),
+            _ => None,
+        }
+    }
+}
+
+/// Human-readable reason when macOS Accessibility is blocked by a locked screen
+/// or a sustained stuck lock-screen shield (#423). Blocking: a suspected
+/// stuck shield waits up to 300 ms to confirm. The window primitives here
+/// never call it, since the Viewer input worker and background tidies call
+/// them and discard their errors; only agent-facing callers ask it once a
+/// move or lookup has failed.
+pub fn lock_shield_error_message() -> Option<&'static str> {
+    lock_shield_move_error().and_then(MoveError::lock_message)
+}
+
+fn lock_shield_move_error() -> Option<MoveError> {
+    match super::cg::lock_shield_state() {
+        agent_screen_model::diagnostics::LockShieldState::Clear => None,
+        agent_screen_model::diagnostics::LockShieldState::ScreenLocked => {
+            Some(MoveError::ScreenLocked)
+        }
+        agent_screen_model::diagnostics::LockShieldState::StuckShield { .. } => {
+            Some(MoveError::LockShieldStuck)
+        }
     }
 }
 
@@ -2297,7 +2343,8 @@ fn fit_into_if(
 }
 
 /// Move a window's top-left origin without writing `AXSize`, as a title-bar
-/// drag does.
+/// drag does. Called on every Viewer drag tick, which discards the error,
+/// so it never waits on the lock-shield check (#423).
 pub fn set_window_position(target: WindowTarget, x: f64, y: f64) -> Result<(), MoveError> {
     let window = window_element(target).ok_or(MoveError::NoWindow)?;
     with_moves_direct(&window, None, || {
@@ -2308,7 +2355,9 @@ pub fn set_window_position(target: WindowTarget, x: f64, y: f64) -> Result<(), M
     })
 }
 
-/// Put a window back at an exact global frame.
+/// Put a window back at an exact global frame. Its callers (hand-back,
+/// keep-inside tidy) only log or discard the error, so it never waits on
+/// the lock-shield check (#423).
 pub fn set_frame(target: WindowTarget, frame: Rect) -> Result<(), MoveError> {
     let window = window_element(target).ok_or(MoveError::NoWindow)?;
     with_moves_direct(&window, None, || {

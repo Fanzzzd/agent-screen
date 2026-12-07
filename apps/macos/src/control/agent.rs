@@ -3201,12 +3201,20 @@ async fn place_window_action(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
         if candidates.is_empty() {
             let text = app.clone().unwrap_or_default();
             let holders = core.read_with(cx, |c, _| Holders::of(c, id));
-            let message = off(cx, move || match (wanted, named) {
-                (Some(window), _) => no_such_window(window, &holders),
-                (None, Some((named, found))) => no_app_window(id, &text, &named, found, &holders),
-                (None, None) => unreachable!("window_id or app is required"),
+            let (message, lock_why) = off(cx, move || {
+                let message = match (wanted, named) {
+                    (Some(window), _) => no_such_window(window, &holders),
+                    (None, Some((named, found))) => {
+                        no_app_window(id, &text, &named, found, &holders)
+                    }
+                    (None, None) => unreachable!("window_id or app is required"),
+                };
+                (message, ax::lock_shield_error_message())
             })
             .await;
+            if let Some(why) = lock_why {
+                return Err(ControlError::failed(format!("{message}: {why}")));
+            }
             return Err(ControlError::not_found(message));
         }
         ensure_same_live(cx)?;
@@ -8986,7 +8994,9 @@ async fn frame_window(
         // The frame written, when the app answered the write with an error.
         let mut refused = None;
         let constrained = apply_frame_request(asked, bounds, area, scale, reserved_top, |frame| {
-            windows::write_frame_unless_returned(target.window_id, seen, || {
+            // `true` when the window had no AX element: the lock shield is
+            // checked after the lane is released, as that may take 300 ms.
+            let no_window = windows::write_frame_unless_returned(target.window_id, seen, || {
                 let still_valid = || {
                     frame_live.load(std::sync::atomic::Ordering::Acquire)
                         && !frame_forwarder.agent_stopped()
@@ -8997,11 +9007,19 @@ async fn frame_window(
                 match ax::set_frame_asked_if(target, frame, still_valid) {
                     Err(ax::MoveError::Rejected) => refused = Some(frame),
                     Err(ax::MoveError::Cancelled) => return Err("the display ended".to_string()),
+                    Err(ax::MoveError::NoWindow) => return Ok(true),
                     Err(e) => return Err(format!("could not set the window's frame: {e}")),
                     Ok(()) => {}
                 }
-                Ok(())
-            })
+                Ok(false)
+            })?;
+            if no_window {
+                // The primitive doesn't check the lock shield (the Viewer's
+                // drag recovery calls it too): ask here (#423).
+                let why = ax::lock_shield_error_message().unwrap_or("no such window");
+                return Err(format!("could not set the window's frame: {why}"));
+            }
+            Ok(())
         })?;
         if !asked.is_empty() {
             // Some apps, Electron's among them, answer a resize a moment
@@ -9044,6 +9062,9 @@ async fn frame_window(
                 target.window_id
             );
             if write == agent_screen_model::placement::FrameWrite::Unchanged {
+                if let Some(why) = ax::lock_shield_error_message() {
+                    return Err(format!("could not set the window's frame: {why}"));
+                }
                 let kept = frame_in_shot(bounds, area, scale);
                 return Err(format!(
                     "could not set the window's frame: the app rejected the change, and the window kept its frame x {}, y {}, width {}, height {}",
@@ -9457,7 +9478,15 @@ async fn place_and_hold_for_lifetime_with(
             return Err("the display ended".into());
         }
     }
-    outcome
+    // The window primitives don't check the lock shield (the Viewer and
+    // background tidies call them too): ask once here, for the agent (#423).
+    match outcome {
+        Err(e) if e != "the display ended" => match off(cx, ax::lock_shield_error_message).await {
+            Some(why) => Err(format!("{e}: {why}")),
+            None => Err(e),
+        },
+        outcome => outcome,
+    }
 }
 
 /// Move a window onto display `id` and keep it there. AeroSpace can lay
@@ -11816,6 +11845,15 @@ async fn request_running_window(
         ax::NewWindow::Missing => Some("no_new_window"),
         ax::NewWindow::NotReady => Some("menus_unreadable"),
     };
+    // A locked screen or a stuck lock-screen shield hides every window and
+    // menu from Accessibility, which reads as a busy or starting app (#423).
+    if missing.is_some()
+        && let Some(why) = off(cx, ax::lock_shield_error_message).await
+    {
+        return Err(RunningWindowStop::Failed(ControlError::failed(format!(
+            "could not open a new window of {name}: {why}"
+        ))));
+    }
     match missing {
         Some(reason) => Err(RunningWindowStop::Missing(reason)),
         None => Ok(pipe_page),
@@ -12231,9 +12269,16 @@ async fn launch_now(
     if pid.is_none() && other.is_some() {
         log::info!("launch: no new instance of {name} matched its launch; taking {other:?}");
     }
-    let pid = pid
-        .or(other)
-        .ok_or_else(|| ControlError::failed(format!("{name} did not start")))?;
+    let Some(pid) = pid.or(other) else {
+        // Name a locked screen or a stuck lock-screen shield, which can
+        // keep the launch from finishing (#423).
+        return Err(ControlError::failed(
+            match off(cx, ax::lock_shield_error_message).await {
+                Some(why) => format!("{name} did not start: {why}"),
+                None => format!("{name} did not start"),
+            },
+        ));
+    };
     if single_instance_risk && off(cx, quit(pid)).await {
         return already_running(core, id, name, &instances_before, cx).await;
     }
@@ -12952,6 +12997,13 @@ async fn launch_now(
     drop(launch_turn);
     keep_catch(core, id, catch, cx);
     log::debug!("launch: {name} made no window of Agent Screen's (gave up early: {gave_up})");
+    // A locked screen or a stuck lock-screen shield makes Accessibility
+    // hide every window, which reads as a busy or still-starting app
+    // (#423): say so instead. The watches below still adopt a late window.
+    let lock_why = off(cx, ax::lock_shield_error_message).await;
+    let lock_error = |why: &str| {
+        ControlError::failed(format!("{name} has no window Agent Screen can see: {why}"))
+    };
     if let Some(window) = undescribed {
         finish_key_hold(&mut hold, agent_screen_model::key_hold::End::NoWindow, cx).await;
         adopt_undescribed(
@@ -12965,6 +13017,9 @@ async fn launch_now(
             user_window,
             cx,
         );
+        if let Some(why) = lock_why {
+            return Err(lock_error(why));
+        }
         return Err(ControlError::failed(format!(
             "{name} made a new window but was too busy to say what it is within {} s{}. Agent Screen moves that window onto this display once {name} answers, unless the user acts in {name} first: call list_windows in a few seconds, then act in it",
             UNDESCRIBED_WAIT.as_secs(),
@@ -13004,6 +13059,9 @@ async fn launch_now(
             screen.clone(),
             cx,
         );
+    }
+    if let Some(why) = lock_why {
+        return Err(lock_error(why));
     }
     // Another session may have the app's window: name it, as the early
     // stop does, instead of advising the user to quit the app.

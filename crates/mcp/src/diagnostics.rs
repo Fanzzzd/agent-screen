@@ -557,9 +557,17 @@ mod tests {
 
     #[test]
     fn display_lines_drop_uuids_and_anything_unprintable() {
+        let stuck_line = agent_screen_model::diagnostics::lock_shield_diagnostic_line(
+            agent_screen_model::diagnostics::LockShieldState::StuckShield {
+                shield_showing: 1,
+                lock_ui_showing: 1,
+            },
+        )
+        .unwrap();
         let result = json!({ "displays": [
             "displays: user 1, ours 3, other-instance 0, closet 1, mirror-secondary 0",
             "uc: peer#1 linked to closet display",
+            stuck_line,
             "uc: linked to ABCDEF01-2345-6789-ABCD-EF0123456789",
             "uc: 内建",
             7,
@@ -569,8 +577,27 @@ mod tests {
             [
                 "displays: user 1, ours 3, other-instance 0, closet 1, mirror-secondary 0",
                 "uc: peer#1 linked to closet display",
+                stuck_line.as_str(),
             ]
         );
+        // Even with >15 Universal Control lines, inserting the lock-shield
+        // line right after the inventory keeps it inside MCP's 16-line cap (#423).
+        let mut capped = vec![
+            "displays: user 1, ours 3, other-instance 0, closet 1, mirror-secondary 0".to_string(),
+        ];
+        for i in 1..=20 {
+            capped.push(format!("uc: peer#{i} linked to closet display"));
+        }
+        agent_screen_model::diagnostics::insert_lock_shield_line(
+            &mut capped,
+            agent_screen_model::diagnostics::LockShieldState::StuckShield {
+                shield_showing: 1,
+                lock_ui_showing: 1,
+            },
+        );
+        let kept = display_lines(&json!({ "displays": capped }));
+        assert_eq!(kept.len(), 16);
+        assert_eq!(kept[1], stuck_line);
         assert!(display_lines(&json!({})).is_empty());
     }
 

@@ -664,29 +664,44 @@ impl Core {
             return;
         }
         // Display sleep comes after a minute of idle too. While the user's
-        // displays sleep, a new spare can't be parked, and every try counts
-        // as a failure that refuses agents' displays for 10 minutes (#286).
-        if !crate::mac::cg::users_awake() {
+        // displays sleep or the screen is locked, creating or releasing
+        // virtual displays can fail to park or stall CoreDisplay/WindowServer
+        // (#286, #423).
+        if !crate::mac::cg::users_awake() || crate::mac::cg::screen_locked() {
             return;
         }
         let spare_ids = self.spare_ids();
         let live_ids = self.displays.parkable_ids();
         let scope = self.park_scope();
         cx.spawn(async move |this, cx| {
-            let (online, counts, physical) = cx
+            let (online, counts, physical, awake_and_unlocked) = cx
                 .background_executor()
                 .spawn(async move {
+                    if !crate::mac::cg::users_awake() || crate::mac::cg::screen_locked() {
+                        return (
+                            Vec::new(),
+                            std::collections::HashMap::new(),
+                            std::collections::HashSet::new(),
+                            false,
+                        );
+                    }
                     evacuate_spare_windows(&spare_ids);
                     let online = crate::mac::cg::active_displays();
                     let (counts, physical) = windows::counts_and_physical(&spare_ids);
                     Self::probe_strays(&scope);
-                    (online, counts, physical)
+                    let ready = crate::mac::cg::users_awake() && !crate::mac::cg::screen_locked();
+                    (online, counts, physical, ready)
                 })
                 .await;
             let _ = this.update(cx, |core, cx| {
-                // An app may have started while the windows were probed:
-                // nothing goes until it has its window (#123).
-                if !core.launching.is_empty() {
+                // An app may have started or the screen may have locked while
+                // the windows were probed: leave virtual displays untouched
+                // until awake and unlocked (#123, #423).
+                if !awake_and_unlocked
+                    || !core.launching.is_empty()
+                    || !crate::mac::cg::users_awake()
+                    || crate::mac::cg::screen_locked()
+                {
                     return;
                 }
                 // The old side goes as one: all of it released when only
@@ -778,17 +793,24 @@ impl Core {
         let (serial, name) = self.next_name((size.0 as u32, size.1 as u32));
         let others = self.virtual_ids();
         cx.spawn(async move |this, cx| {
+            let spare_name = name.clone();
             let made = cx
                 .background_executor()
-                .spawn(display::create_parked(
-                    name.clone(),
-                    size.0 as u32,
-                    size.1 as u32,
-                    serial,
-                    others,
-                ))
-                .await
-                .ok();
+                .spawn(async move {
+                    if !crate::mac::cg::users_awake() || crate::mac::cg::screen_locked() {
+                        return None;
+                    }
+                    display::create_spare_parked(
+                        spare_name,
+                        size.0 as u32,
+                        size.1 as u32,
+                        serial,
+                        others,
+                    )
+                    .await
+                    .ok()
+                })
+                .await;
             let _ = this.update(cx, |core, cx| {
                 core.warming = false;
                 let Some(handle) = made else {
@@ -1121,16 +1143,19 @@ impl Core {
             .map(|id| (id, self.reparks.due(&id, now)))
             .collect();
         cx.spawn(async move |this, cx| {
-            let (tucked_ok, retried) = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
+                    if !crate::mac::cg::users_awake() || crate::mac::cg::screen_locked() {
+                        return None;
+                    }
                     Self::probe_strays(&scope);
                     display::configure(move || {
-                        // With the user's displays asleep no spot can be
-                        // verified out of their way; their wake is a
-                        // display change that parks again.
-                        if !crate::mac::cg::users_awake() {
-                            return (Vec::new(), Vec::new());
+                        // With the user's displays asleep or the screen locked,
+                        // no spot can be verified out of their way and
+                        // reconfiguring displays can stall CoreDisplay (#286, #423).
+                        if !crate::mac::cg::users_awake() || crate::mac::cg::screen_locked() {
+                            return None;
                         }
                         park_fillers(&virtual_ids);
                         let mut connected = display::arrangement_connected(&virtual_ids);
@@ -1150,11 +1175,17 @@ impl Core {
                                 }
                             }
                         }
-                        (tucked_ok, retried)
+                        Some((tucked_ok, retried))
                     })
                     .await
                 })
                 .await;
+            let Some((tucked_ok, retried)) = outcome else {
+                // Parking was deferred while asleep or locked: do not re-arm
+                // the retry timer in a 50 ms loop; wake/unlock handlers call
+                // `repark` once the screen is back (#423).
+                return;
+            };
             let _ = this.update(cx, |core, cx| {
                 for id in tucked_ok {
                     core.reparks.succeeded(&id);

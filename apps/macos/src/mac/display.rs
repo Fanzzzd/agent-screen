@@ -1365,9 +1365,36 @@ pub async fn create_parked(
     serial: Serial,
     others: Vec<u32>,
 ) -> Result<VirtualDisplay, Option<String>> {
+    create_parked_inner(name, width, height, serial, others, false).await
+}
+
+/// Like [`create_parked`], for background warm spares: aborts cleanly on the
+/// display worker without creating or recording a failure if the user's
+/// displays went to sleep or the screen locked while the job waited (#423).
+pub async fn create_spare_parked(
+    name: String,
+    width: u32,
+    height: u32,
+    serial: Serial,
+    others: Vec<u32>,
+) -> Result<VirtualDisplay, Option<String>> {
+    create_parked_inner(name, width, height, serial, others, true).await
+}
+
+async fn create_parked_inner(
+    name: String,
+    width: u32,
+    height: u32,
+    serial: Serial,
+    others: Vec<u32>,
+    require_unlocked: bool,
+) -> Result<VirtualDisplay, Option<String>> {
     // Creation and parking share the display worker. Otherwise two new
     // displays can choose positions from an incomplete set of origins.
     configure(move || {
+        if require_unlocked && (!cg::users_awake() || cg::screen_locked()) {
+            return Err(None);
+        }
         if let Some(why) = creation_refusal() {
             log::warn!("not making {name}: {why}");
             return Err(Some(why));
@@ -1386,7 +1413,9 @@ pub async fn create_parked(
                 online,
                 at: wall(),
             }),
-            Err(NotMade::Unparked) if !cg::users_awake() => record(Outcome::Unverifiable),
+            Err(NotMade::Unparked) if !cg::users_awake() || cg::screen_locked() => {
+                record(Outcome::Unverifiable)
+            }
             Err(NotMade::Unparked) => record(Outcome::Failed {
                 online,
                 secs: secs(),

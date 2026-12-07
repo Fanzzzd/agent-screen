@@ -1075,6 +1075,82 @@ pub fn screen_locked() -> bool {
         .is_some_and(|n| n.boolValue())
 }
 
+const NOTIFY_STATUS_OK: u32 = 0;
+
+unsafe extern "C" {
+    fn notify_register_check(name: *const std::ffi::c_char, out_token: *mut i32) -> u32;
+    fn notify_get_state(token: i32, state64: *mut u64) -> u32;
+    fn notify_cancel(token: i32) -> u32;
+}
+
+/// Read a Darwin `notifyd` 64-bit state key without leaking a token.
+fn notify_state(name: &std::ffi::CStr) -> Option<u64> {
+    let mut token: i32 = 0;
+    if unsafe { notify_register_check(name.as_ptr(), &mut token) } != NOTIFY_STATUS_OK {
+        return None;
+    }
+    let mut state: u64 = 0;
+    let status = unsafe { notify_get_state(token, &mut state) };
+    unsafe {
+        notify_cancel(token);
+    }
+    (status == NOTIFY_STATUS_OK).then_some(state)
+}
+
+const STUCK_SHIELD_CONFIRM_STEP: std::time::Duration = std::time::Duration::from_millis(150);
+const STUCK_SHIELD_CONFIRM_SAMPLES: usize = 3;
+
+fn sample_lock_shield() -> agent_screen_model::diagnostics::LockShieldSample {
+    let locked_before = screen_locked();
+    if locked_before {
+        return agent_screen_model::diagnostics::LockShieldSample {
+            locked_before: true,
+            shield_showing: 0,
+            lock_ui_showing: 0,
+            locked_after: true,
+        };
+    }
+    let shield_showing = notify_state(c"com.apple.sessionagent.shieldWindowIsShowing").unwrap_or(0);
+    let lock_ui_showing =
+        notify_state(c"com.apple.sessionagent.screenLockUIIsShowing").unwrap_or(0);
+    // Recheck `screen_locked()` unconditionally so a lock starting mid-sample
+    // is never misreported as `Clear` or `StuckShield` (#423).
+    let locked_after = screen_locked();
+    agent_screen_model::diagnostics::LockShieldSample {
+        locked_before,
+        shield_showing,
+        lock_ui_showing,
+        locked_after,
+    }
+}
+
+/// Detect whether the session is locked or macOS's `notifyd` lock-shield flags
+/// remain stuck non-zero while unlocked (#423). Safe to call off the main
+/// thread. Normal `Clear` and `ScreenLocked` states return immediately; an
+/// initial unlocked+nonzero mismatch is re-sampled across 300 ms so ordinary
+/// lock/unlock transitions are not misreported as a stuck shield.
+pub fn lock_shield_state() -> agent_screen_model::diagnostics::LockShieldState {
+    use agent_screen_model::diagnostics::{LockShieldState, confirm_lock_shield};
+
+    let first = sample_lock_shield();
+    match first.classify() {
+        state @ (LockShieldState::Clear | LockShieldState::ScreenLocked) => return state,
+        LockShieldState::StuckShield { .. } => {}
+    }
+
+    let mut samples = Vec::with_capacity(STUCK_SHIELD_CONFIRM_SAMPLES);
+    samples.push(first);
+    for _ in 1..STUCK_SHIELD_CONFIRM_SAMPLES {
+        std::thread::sleep(STUCK_SHIELD_CONFIRM_STEP);
+        let next = sample_lock_shield();
+        match next.classify() {
+            state @ (LockShieldState::Clear | LockShieldState::ScreenLocked) => return state,
+            LockShieldState::StuckShield { .. } => samples.push(next),
+        }
+    }
+    confirm_lock_shield(&samples)
+}
+
 #[cfg(all(test, debug_assertions))]
 mod stage_tests {
     use super::*;
@@ -1103,5 +1179,11 @@ mod stage_tests {
         assert!(!is_remote_service_path(
             "/System/Applications/System Settings.app/Contents/MacOS/System Settings"
         ));
+    }
+
+    #[test]
+    fn notify_state_reads_lock_shield_key_cleanly() {
+        let _ = notify_state(c"com.apple.sessionagent.shieldWindowIsShowing");
+        let _ = lock_shield_state();
     }
 }
