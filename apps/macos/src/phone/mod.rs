@@ -413,9 +413,22 @@ struct DirectScreenTarget {
 
 type PressMap<T> = HashMap<PhoneId, (T, (f64, f64))>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollGesture<T> {
+    Active(T),
+    Rejected,
+}
+
+type ScrollMap<T> = HashMap<PhoneId, ScrollGesture<T>>;
+
 fn pressed_targets() -> &'static Mutex<PressMap<DirectScreenTarget>> {
     static PRESSED: OnceLock<Mutex<PressMap<DirectScreenTarget>>> = OnceLock::new();
     PRESSED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn scroll_targets() -> &'static Mutex<ScrollMap<DirectScreenTarget>> {
+    static SCROLL: OnceLock<Mutex<ScrollMap<DirectScreenTarget>>> = OnceLock::new();
+    SCROLL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 type ViewerQueueMap = HashMap<PhoneId, std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>;
@@ -423,6 +436,85 @@ type ViewerQueueMap = HashMap<PhoneId, std::sync::mpsc::Sender<Box<dyn FnOnce() 
 fn viewer_queues() -> &'static Mutex<ViewerQueueMap> {
     static QUEUES: OnceLock<Mutex<ViewerQueueMap>> = OnceLock::new();
     QUEUES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+type ScrollDone = Box<dyn FnOnce(Result<(), String>) + Send>;
+
+struct PendingScroll {
+    info: PhoneInfo,
+    x: f64,
+    y: f64,
+    dx: f64,
+    dy: f64,
+    phase: window_input::ScrollPhase,
+    on_done: Option<ScrollDone>,
+}
+
+#[derive(Default)]
+struct ScrollQueueState {
+    items: std::collections::VecDeque<PendingScroll>,
+    generation: u64,
+}
+
+impl ScrollQueueState {
+    fn push(&mut self, item: PendingScroll) {
+        use window_input::ScrollPhase;
+        match item.phase {
+            ScrollPhase::Began => {
+                // A fresh trackpad gesture supersedes any unstarted queued scroll items.
+                self.items.clear();
+                self.items.push_back(item);
+            }
+            ScrollPhase::Changed | ScrollPhase::None => {
+                if let Some(back) = self.items.back_mut()
+                    && back.phase == item.phase
+                    && back.info.id == item.info.id
+                {
+                    back.info = item.info;
+                    back.x = item.x;
+                    back.y = item.y;
+                    back.dx += item.dx;
+                    back.dy += item.dy;
+                    back.on_done = item.on_done;
+                    return;
+                }
+                if self.items.len() >= 3 {
+                    self.items.pop_front();
+                }
+                self.items.push_back(item);
+            }
+            ScrollPhase::Ended => {
+                if let Some(back) = self.items.back_mut()
+                    && back.phase == ScrollPhase::Ended
+                {
+                    *back = item;
+                    return;
+                }
+                if self.items.len() >= 3 {
+                    self.items.pop_front();
+                }
+                self.items.push_back(item);
+            }
+        }
+    }
+
+    fn clear_and_bump(&mut self) -> u64 {
+        self.items.clear();
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+}
+
+struct ScrollWorker {
+    state: Mutex<ScrollQueueState>,
+    ready: std::sync::Condvar,
+}
+
+type ScrollWorkerMap = HashMap<PhoneId, std::sync::Arc<ScrollWorker>>;
+
+fn viewer_scroll_workers() -> &'static Mutex<ScrollWorkerMap> {
+    static WORKERS: OnceLock<Mutex<ScrollWorkerMap>> = OnceLock::new();
+    WORKERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn direct_window(info: &PhoneInfo) -> Result<DirectTarget, String> {
@@ -471,8 +563,98 @@ fn direct_window(info: &PhoneInfo) -> Result<DirectTarget, String> {
     Ok(fresh)
 }
 
-/// Dispatch `input` using `resolve_live` for new presses/scrolls while keeping
-/// any in-progress drag and release bound to the exact target that received
+/// Dispatch a scroll event, resolving once per continuous trackpad gesture
+/// (`Began` -> `Changed*` -> `Ended`) so rapid trackpad deltas do not trigger
+/// repeated `simctl` lookups, while discrete wheel ticks (`Changed` without an
+/// active gesture, or `None`) still resolve live and fail closed.
+///
+/// `still_valid` is checked after `resolve_live` completes so a disconnect
+/// during a slow lookup neither caches a stale target nor dispatches into it.
+fn dispatch_scroll_with_tracking<T: Copy>(
+    scrolls: &Mutex<ScrollMap<T>>,
+    phone_id: &str,
+    input: DirectInput,
+    resolve_live: impl FnOnce() -> Result<T, String>,
+    still_valid: impl FnOnce() -> bool,
+    send: impl FnOnce(T, DirectInput) -> Result<(), String>,
+) -> Result<(), String> {
+    use window_input::ScrollPhase;
+    let DirectInput::Scroll { phase, .. } = input else {
+        return Ok(());
+    };
+    match phase {
+        ScrollPhase::Began => {
+            scrolls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(phone_id);
+            match resolve_live() {
+                Ok(target) => {
+                    if !still_valid() {
+                        return Ok(());
+                    }
+                    scrolls
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(phone_id.to_string(), ScrollGesture::Active(target));
+                    send(target, input)
+                }
+                Err(err) => {
+                    if !still_valid() {
+                        return Ok(());
+                    }
+                    scrolls
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(phone_id.to_string(), ScrollGesture::Rejected);
+                    Err(err)
+                }
+            }
+        }
+        ScrollPhase::Changed => {
+            let active = scrolls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(phone_id)
+                .copied();
+            match active {
+                Some(ScrollGesture::Active(target)) => send(target, input),
+                Some(ScrollGesture::Rejected) => Ok(()),
+                None => {
+                    let target = resolve_live()?;
+                    if !still_valid() {
+                        return Ok(());
+                    }
+                    send(target, input)
+                }
+            }
+        }
+        ScrollPhase::Ended => {
+            let active = scrolls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(phone_id);
+            match active {
+                Some(ScrollGesture::Active(target)) => send(target, input),
+                Some(ScrollGesture::Rejected) | None => Ok(()),
+            }
+        }
+        ScrollPhase::None => {
+            scrolls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(phone_id);
+            let target = resolve_live()?;
+            if !still_valid() {
+                return Ok(());
+            }
+            send(target, input)
+        }
+    }
+}
+
+/// Dispatch `input` using `resolve_live` for new presses while keeping any
+/// in-progress drag and release bound to the exact target that received
 /// `PointerDown`, so mid-gesture ambiguity never leaves a mouse button pressed.
 ///
 /// The map lock is held ONLY for the short lookup/update, NEVER across
@@ -611,6 +793,16 @@ pub fn dispatch_direct(info: &PhoneInfo, input: DirectInput) -> Result<(), Strin
         return scrcpy::dispatch_direct(info, input);
     }
     let screen = info.screen_size;
+    if matches!(input, DirectInput::Scroll { .. }) {
+        return dispatch_scroll_with_tracking(
+            scroll_targets(),
+            &info.id,
+            input,
+            || direct_window(info).map(|target| DirectScreenTarget { target, screen }),
+            || true,
+            |entry, input| send_direct_to_target(entry.target, entry.screen, input),
+        );
+    }
     dispatch_with_press_tracking(
         pressed_targets(),
         &info.id,
@@ -618,6 +810,117 @@ pub fn dispatch_direct(info: &PhoneInfo, input: DirectInput) -> Result<(), Strin
         || direct_window(info).map(|target| DirectScreenTarget { target, screen }),
         |entry, input| send_direct_to_target(entry.target, entry.screen, input),
     )
+}
+
+fn dispatch_scroll_for_worker(
+    info: &PhoneInfo,
+    input: DirectInput,
+    worker: &ScrollWorker,
+    popped_gen: u64,
+) -> Result<(), String> {
+    if is_test_phone(&info.id) || info.platform == PhonePlatform::Android {
+        return dispatch_direct(info, input);
+    }
+    let screen = info.screen_size;
+    dispatch_scroll_with_tracking(
+        scroll_targets(),
+        &info.id,
+        input,
+        || direct_window(info).map(|target| DirectScreenTarget { target, screen }),
+        || {
+            worker
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation
+                == popped_gen
+        },
+        |entry, input| send_direct_to_target(entry.target, entry.screen, input),
+    )
+}
+
+/// Queue a Viewer scroll event on a dedicated per-phone coalescing scroll
+/// worker separate from the pointer FIFO (`viewer_queues`), so slow `simctl`
+/// lookups or rapid trackpad scroll streams never backlog pointer-up or
+/// disconnect cleanup.
+pub fn enqueue_viewer_scroll(
+    info: PhoneInfo,
+    input: DirectInput,
+    on_done: impl FnOnce(Result<(), String>) + Send + 'static,
+) {
+    let DirectInput::Scroll {
+        x,
+        y,
+        dx,
+        dy,
+        phase,
+    } = input
+    else {
+        return;
+    };
+    let phone_id = info.id.clone();
+    let worker = {
+        let mut map = viewer_scroll_workers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&phone_id) {
+            existing.clone()
+        } else {
+            let worker = std::sync::Arc::new(ScrollWorker {
+                state: Mutex::new(ScrollQueueState::default()),
+                ready: std::sync::Condvar::new(),
+            });
+            let worker_bg = worker.clone();
+            let name = format!("phone-scroll-{phone_id}");
+            let _ = std::thread::Builder::new().name(name).spawn(move || {
+                loop {
+                    let (item, popped_gen) = {
+                        let mut guard = worker_bg.state.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.items.is_empty() {
+                            guard = worker_bg
+                                .ready
+                                .wait(guard)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
+                        let item = guard.items.pop_front().unwrap();
+                        let gen_id = guard.generation;
+                        (item, gen_id)
+                    };
+                    let input = DirectInput::Scroll {
+                        x: item.x,
+                        y: item.y,
+                        dx: item.dx,
+                        dy: item.dy,
+                        phase: item.phase,
+                    };
+                    let worker_ref = &worker_bg;
+                    let mut result = Ok(());
+                    window_input::as_user(|| {
+                        result =
+                            dispatch_scroll_for_worker(&item.info, input, worker_ref, popped_gen);
+                    });
+                    if let Some(cb) = item.on_done {
+                        cb(result);
+                    }
+                }
+            });
+            map.insert(phone_id, worker.clone());
+            worker
+        }
+    };
+    {
+        let mut guard = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(PendingScroll {
+            info,
+            x,
+            y,
+            dx,
+            dy,
+            phase,
+            on_done: Some(Box::new(on_done)),
+        });
+    }
+    worker.ready.notify_one();
 }
 
 /// Queue a Viewer input job onto a dedicated FIFO worker thread per phone so
@@ -689,6 +992,25 @@ fn release_tracked_press<T: Copy>(
 }
 
 pub fn released(phone_id: &str) {
+    // Discard any pending or active scroll gesture immediately without waiting
+    // on the pointer FIFO, and bump its generation so an in-flight lookup does
+    // not cache or dispatch into a disconnected phone.
+    if let Some(worker) = viewer_scroll_workers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(phone_id)
+        .cloned()
+    {
+        worker
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_and_bump();
+    }
+    scroll_targets()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(phone_id);
     // Never discard an active Viewer press synchronously outside the phone's
     // FIFO input queue: if a PointerUp is already queued it must finish first;
     // otherwise release any leftover held press on the same FIFO thread.
@@ -924,5 +1246,187 @@ mod tests {
             ]
         );
         assert!(pressed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn scroll_gesture_resolves_once_per_trackpad_gesture_and_coalesces_backlog() {
+        use window_input::ScrollPhase;
+        let scrolls = Mutex::new(HashMap::new());
+        let mut lookups = 0usize;
+        let mut sent: Vec<(u32, ScrollPhase, f64)> = Vec::new();
+        let scroll = |phase: ScrollPhase, dy: f64| DirectInput::Scroll {
+            x: 10.0,
+            y: 20.0,
+            dx: 0.0,
+            dy,
+            phase,
+        };
+
+        // Trackpad gesture: Began resolves once; Changed* and Ended reuse target
+        // with zero extra lookups.
+        dispatch_scroll_with_tracking(
+            &scrolls,
+            "ios-sim:udid-1",
+            scroll(ScrollPhase::Began, 0.0),
+            || {
+                lookups += 1;
+                Ok(77u32)
+            },
+            || true,
+            |t, i| {
+                if let DirectInput::Scroll { phase, dy, .. } = i {
+                    sent.push((t, phase, dy));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        for dy in [4.0, 6.0] {
+            dispatch_scroll_with_tracking(
+                &scrolls,
+                "ios-sim:udid-1",
+                scroll(ScrollPhase::Changed, dy),
+                || {
+                    lookups += 1;
+                    Err("must not re-lookup during active gesture".into())
+                },
+                || true,
+                |t, i| {
+                    if let DirectInput::Scroll { phase, dy, .. } = i {
+                        sent.push((t, phase, dy));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        dispatch_scroll_with_tracking(
+            &scrolls,
+            "ios-sim:udid-1",
+            scroll(ScrollPhase::Ended, 0.0),
+            || {
+                lookups += 1;
+                Err("must not re-lookup on Ended".into())
+            },
+            || true,
+            |t, i| {
+                if let DirectInput::Scroll { phase, dy, .. } = i {
+                    sent.push((t, phase, dy));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(lookups, 1);
+        assert_eq!(
+            sent,
+            vec![
+                (77, ScrollPhase::Began, 0.0),
+                (77, ScrollPhase::Changed, 4.0),
+                (77, ScrollPhase::Changed, 6.0),
+                (77, ScrollPhase::Ended, 0.0),
+            ]
+        );
+
+        // Rejected trackpad gesture: Began fails once; Changed and Ended do
+        // zero extra lookups and send nothing.
+        let err = dispatch_scroll_with_tracking(
+            &scrolls,
+            "ios-sim:udid-1",
+            scroll(ScrollPhase::Began, 0.0),
+            || {
+                lookups += 1;
+                Err("ambiguous".into())
+            },
+            || true,
+            |_, _| panic!("must not send on rejected gesture"),
+        )
+        .unwrap_err();
+        assert_eq!(err, "ambiguous");
+        dispatch_scroll_with_tracking(
+            &scrolls,
+            "ios-sim:udid-1",
+            scroll(ScrollPhase::Changed, 10.0),
+            || {
+                lookups += 1;
+                Ok(88u32)
+            },
+            || true,
+            |_, _| panic!("must not send during rejected gesture"),
+        )
+        .unwrap();
+        dispatch_scroll_with_tracking(
+            &scrolls,
+            "ios-sim:udid-1",
+            scroll(ScrollPhase::Ended, 0.0),
+            || {
+                lookups += 1;
+                Ok(88u32)
+            },
+            || true,
+            |_, _| panic!("must not send on Ended of rejected gesture"),
+        )
+        .unwrap();
+        assert_eq!(lookups, 2);
+        assert!(scrolls.lock().unwrap().is_empty());
+
+        // Discrete wheel (Changed with no active Began) resolves live.
+        dispatch_scroll_with_tracking(
+            &scrolls,
+            "ios-sim:udid-1",
+            scroll(ScrollPhase::Changed, -12.0),
+            || {
+                lookups += 1;
+                Ok(99u32)
+            },
+            || true,
+            |t, i| {
+                if let DirectInput::Scroll { phase, dy, .. } = i {
+                    sent.push((t, phase, dy));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(lookups, 3);
+        assert_eq!(sent.last(), Some(&(99, ScrollPhase::Changed, -12.0)));
+
+        // ScrollQueueState coalesces consecutive Changed deltas and bounds queue depth.
+        let info = PhoneInfo {
+            id: "ios-sim:udid-1".into(),
+            platform: PhonePlatform::IosSimulator,
+            name: "iPhone 16 (Simulator)".into(),
+            serial: "udid-1".into(),
+            os_version: Some("iOS 18.2".into()),
+            screen_size: (1179, 2556),
+            available: true,
+            status_note: None,
+            is_physical: false,
+        };
+        let mk = |phase: ScrollPhase, dx: f64, dy: f64| PendingScroll {
+            info: info.clone(),
+            x: 10.0,
+            y: 20.0,
+            dx,
+            dy,
+            phase,
+            on_done: None,
+        };
+        let mut q = ScrollQueueState::default();
+        q.push(mk(ScrollPhase::Began, 0.0, 0.0));
+        q.push(mk(ScrollPhase::Changed, 1.0, -5.0));
+        q.push(mk(ScrollPhase::Changed, 2.0, -7.0));
+        q.push(mk(ScrollPhase::Changed, 3.0, -8.0));
+        q.push(mk(ScrollPhase::Ended, 0.0, 0.0));
+        assert_eq!(q.items.len(), 3);
+        assert_eq!(q.items[0].phase, ScrollPhase::Began);
+        assert_eq!(q.items[1].phase, ScrollPhase::Changed);
+        assert_eq!((q.items[1].dx, q.items[1].dy), (6.0, -20.0));
+        assert_eq!(q.items[2].phase, ScrollPhase::Ended);
+
+        // New Began supersedes unstarted queued gesture.
+        q.push(mk(ScrollPhase::Began, 0.0, 0.0));
+        assert_eq!(q.items.len(), 1);
+        assert_eq!(q.items[0].phase, ScrollPhase::Began);
     }
 }

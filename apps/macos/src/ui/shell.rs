@@ -5164,6 +5164,21 @@ impl Shell {
             }
             return;
         }
+        if matches!(input, phone::DirectInput::Scroll { .. }) {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            phone::enqueue_viewer_scroll(info, input, move |res| {
+                let _ = tx.send(res);
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Err(why)) = rx.await {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.phone_refused(&id, "pointer input", why, cx)
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
         self.phone_viewer_job(id, "pointer input", cx, move || {
             phone::dispatch_direct(&info, input)
         });

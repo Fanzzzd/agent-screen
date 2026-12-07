@@ -10,7 +10,7 @@ use crate::mac::windows;
 use crate::model::Rect;
 use agent_screen_model::phone::{
     BootedSimulator, PhoneInfo, PhoneKey, PhonePlatform, SimulatorWindowLookup, ios_sim_id,
-    lookup_simulator_window, lookup_simulator_window_for_device, scroll_to_swipe,
+    lookup_simulator_window_for_device, scroll_to_swipe,
 };
 use agent_screen_model::phone_tree::PhoneTree;
 use objc2_core_graphics::CGEventFlags;
@@ -195,16 +195,6 @@ fn find_simulator_window(
         .enumerate()
         .map(|(idx, w)| (w.title.as_str(), idx))
         .collect();
-    match lookup_simulator_window(&entries, device_name, os_version) {
-        SimulatorWindowLookup::NotFound => return Err(SimulatorWindowError::NotFound),
-        SimulatorWindowLookup::Ambiguous(count) => {
-            log::warn!(
-                "ios_sim: refusing ambiguous Simulator.app window lookup for {device_name:?} ({os_version:?}): {count} windows matched"
-            );
-            return Err(SimulatorWindowError::Ambiguous(count));
-        }
-        SimulatorWindowLookup::Unique(_) => {}
-    }
     let Some(booted) = live_booted_simulators() else {
         log::warn!(
             "ios_sim: refusing Simulator.app window lookup for {device_name:?} ({os_version:?}, udid={udid}): could not verify booted simulators via simctl"

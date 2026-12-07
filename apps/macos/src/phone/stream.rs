@@ -965,7 +965,7 @@ impl PhoneStreams {
                                         if let Some(mut old) = entry.transport.take() {
                                             old.stop_now();
                                         }
-                                        cap.installed.store(true, Ordering::Release);
+                                        let installed = cap.installed.clone();
                                         let window_broken =
                                             (cap.broken.clone(), cap.latest.clone());
                                         entry.transport = Some(ActiveTransport {
@@ -977,6 +977,7 @@ impl PhoneStreams {
                                             scrcpy_phone: None,
                                             mjpeg: None,
                                         });
+                                        installed.store(true, Ordering::Release);
                                         true
                                     })
                                     .unwrap_or(false);

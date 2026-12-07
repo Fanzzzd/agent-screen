@@ -1671,11 +1671,16 @@ pub fn lookup_simulator_window_for_device<'a, T>(
     os_version: Option<&str>,
     booted: &[BootedSimulator],
 ) -> SimulatorWindowLookup<'a, T> {
-    let target_name = normalize_simulator_name(device_name);
+    let (effective_name, effective_os) = if !udid.is_empty() {
+        let Some(live) = booted.iter().find(|peer| peer.udid == udid) else {
+            return SimulatorWindowLookup::NotFound;
+        };
+        (live.name.as_str(), live.os_version.as_deref())
+    } else {
+        (device_name, os_version)
+    };
+    let target_name = normalize_simulator_name(effective_name);
     if target_name.is_empty() {
-        return SimulatorWindowLookup::NotFound;
-    }
-    if !udid.is_empty() && !booted.iter().any(|peer| peer.udid == udid) {
         return SimulatorWindowLookup::NotFound;
     }
 
@@ -1690,7 +1695,7 @@ pub fn lookup_simulator_window_for_device<'a, T>(
         }
         same_name_peers += 1;
         let runtime_overlaps = match (
-            os_version.map(str::trim).filter(|s| !s.is_empty()),
+            effective_os.map(str::trim).filter(|s| !s.is_empty()),
             peer.os_version
                 .as_deref()
                 .map(str::trim)
@@ -1707,7 +1712,7 @@ pub fn lookup_simulator_window_for_device<'a, T>(
     let mut exact = Vec::new();
     let mut bare = Vec::new();
     for (title, item) in windows {
-        match classify_simulator_title(title, device_name, os_version) {
+        match classify_simulator_title(title, effective_name, effective_os) {
             Some(SimulatorTitleMatch::ExactOs) => exact.push(item),
             Some(SimulatorTitleMatch::BareOrUnspecified) => bare.push(item),
             None => {}
@@ -2958,6 +2963,47 @@ mod tests {
                 &other_booted,
             ),
             SimulatorWindowLookup::NotFound
+        );
+
+        // If the target UDID was renamed and another booted simulator took its
+        // old cached name, matching uses the live UDID record and never routes
+        // to the other device's window.
+        let renamed_booted = vec![
+            BootedSimulator {
+                udid: "udid-target".into(),
+                name: "iPhone Work".into(),
+                os_version: Some("iOS 18.2".into()),
+            },
+            BootedSimulator {
+                udid: "udid-impostor".into(),
+                name: "iPhone 16".into(),
+                os_version: Some("iOS 18.2".into()),
+            },
+        ];
+        let impostor_only = [("iPhone 16 – iOS 18.2", 40u32)];
+        assert_eq!(
+            lookup_simulator_window_for_device(
+                &impostor_only,
+                "udid-target",
+                "iPhone 16 (Simulator)",
+                Some("iOS 18.2"),
+                &renamed_booted,
+            ),
+            SimulatorWindowLookup::NotFound
+        );
+        let both_open = [
+            ("iPhone 16 – iOS 18.2", 40u32),
+            ("iPhone Work – iOS 18.2", 41u32),
+        ];
+        assert_eq!(
+            lookup_simulator_window_for_device(
+                &both_open,
+                "udid-target",
+                "iPhone 16 (Simulator)",
+                Some("iOS 18.2"),
+                &renamed_booted,
+            ),
+            SimulatorWindowLookup::Unique(&41)
         );
     }
 
