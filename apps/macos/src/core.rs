@@ -122,6 +122,10 @@ pub struct Core {
     /// `send_home_from`), keyed by `(display, lifetime, window)` so stranded
     /// Review Display recovery never races an active return (#414).
     returning_handovers: HashMap<(DisplayId, u64, WindowId), u32>,
+    /// Handovers whose end-of-display return was deferred only because a
+    /// Window Turn was still due or in flight (#414). Removed one-shot once
+    /// attempted so failed returns stay for dismissal and are never retried.
+    deferred_end_handovers: HashSet<(DisplayId, u64, WindowId)>,
     forwarders: HashMap<DisplayId, Forwarder>,
     /// Lifetime-scoped live flags flipped permanently to `false` the moment a
     /// display ends, enters Review, or is removed, so off-thread placement,
@@ -274,6 +278,7 @@ impl Core {
             window_notes: HashMap::new(),
             autonomy_waiters: Vec::new(),
             returning_handovers: HashMap::new(),
+            deferred_end_handovers: HashSet::new(),
             forwarders: HashMap::new(),
             live_flags: HashMap::new(),
             elements: HashMap::new(),
@@ -1507,22 +1512,124 @@ impl Core {
     /// user's screen, stays where the user has it. A window that can't
     /// leave stays a Handover there, for the dismissal to return. The
     /// display closes once none is left.
+    pub(crate) fn defer_end_handover(&mut self, id: DisplayId, window: WindowId) {
+        if let Some(d) = self.displays.get(id)
+            && d.is_ended()
+            && self
+                .displays
+                .handovers_at_end(id)
+                .iter()
+                .any(|t| t.window_id == window)
+        {
+            self.deferred_end_handovers.insert((id, d.lifetime, window));
+        }
+    }
+
+    pub(crate) fn return_handover_window(
+        &mut self,
+        id: DisplayId,
+        window: WindowId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lt) = self
+            .displays
+            .get(id)
+            .filter(|d| d.is_ended())
+            .map(|d| d.lifetime)
+        else {
+            return;
+        };
+        self.deferred_end_handovers.remove(&(id, lt, window));
+        if self.is_returning_handover(id, lt, window) {
+            return;
+        }
+        let Some(target) = self
+            .displays
+            .handovers_at_end(id)
+            .into_iter()
+            .find(|t| t.window_id == window)
+        else {
+            return;
+        };
+        self.return_handover_targets(id, lt, vec![target], cx);
+    }
+
+    /// One-shot return for Handovers whose end-of-display return was deferred
+    /// only because a Window Turn was still due or in flight (#414). A failed
+    /// return is never re-queued and stays on the Review Display for dismissal.
+    pub(crate) fn return_deferred_end_handovers(&mut self, cx: &mut Context<Self>) {
+        if self.deferred_end_handovers.is_empty() {
+            return;
+        }
+        let pending: Vec<(DisplayId, u64, WindowId)> =
+            self.deferred_end_handovers.iter().copied().collect();
+        let mut ready: HashMap<(DisplayId, u64), Vec<crate::model::WindowTarget>> = HashMap::new();
+        for (id, lt, w) in pending {
+            let still_ended = self
+                .displays
+                .get(id)
+                .is_some_and(|d| d.lifetime == lt && d.is_ended());
+            let target = still_ended
+                .then(|| {
+                    self.displays
+                        .handovers_at_end(id)
+                        .into_iter()
+                        .find(|t| t.window_id == w)
+                })
+                .flatten();
+            let Some(target) = target else {
+                self.deferred_end_handovers.remove(&(id, lt, w));
+                continue;
+            };
+            if self.displays.turn_leaving(id).contains(&w) {
+                continue;
+            }
+            self.deferred_end_handovers.remove(&(id, lt, w));
+            if !self.is_returning_handover(id, lt, w) {
+                ready.entry((id, lt)).or_default().push(target);
+            }
+        }
+        for ((id, lt), targets) in ready {
+            self.return_handover_targets(id, lt, targets, cx);
+        }
+    }
+
     pub(crate) fn return_handovers(
         &mut self,
         id: DisplayId,
         moving: &[u32],
         cx: &mut Context<Self>,
     ) {
+        let from_lifetime = self.displays.get(id).map(|d| d.lifetime).unwrap_or(0);
+        let all = self.displays.handovers_at_end(id);
+        let mut targets = Vec::new();
+        for target in all {
+            if moving.contains(&target.window_id) {
+                self.deferred_end_handovers
+                    .insert((id, from_lifetime, target.window_id));
+            } else if !self.is_returning_handover(id, from_lifetime, target.window_id) {
+                self.deferred_end_handovers
+                    .remove(&(id, from_lifetime, target.window_id));
+                targets.push(target);
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        self.return_handover_targets(id, from_lifetime, targets, cx);
+    }
+
+    fn return_handover_targets(
+        &mut self,
+        id: DisplayId,
+        from_lifetime: u64,
+        targets: Vec<crate::model::WindowTarget>,
+        cx: &mut Context<Self>,
+    ) {
         use agent_screen_model::transit::{Dest, ReturnCause, dest};
         let Some(shell) = crate::ui::shell::current() else {
             return;
         };
-        let from_lifetime = self.displays.get(id).map(|d| d.lifetime).unwrap_or(0);
-        let mut targets = self.displays.handovers_at_end(id);
-        targets.retain(|t| {
-            !moving.contains(&t.window_id)
-                && !self.is_returning_handover(id, from_lifetime, t.window_id)
-        });
         if targets.is_empty() {
             return;
         }

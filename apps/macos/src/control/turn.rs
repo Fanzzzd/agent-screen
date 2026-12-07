@@ -810,28 +810,10 @@ pub fn display_ended(core: &mut Core, id: DisplayId) -> Vec<u32> {
     due
 }
 
-/// Return any Handover on an ended display that no longer owes a Window Turn
-/// (for example after its last queued waiter timed out, failed, or ended once
-/// `Core::end` deferred that Handover while a turn was due) (#414).
+/// Return any Handover on an ended display whose end-of-display return was
+/// deferred only because a Window Turn was due or in flight (#414).
 pub(crate) fn reconcile_ended_handovers(c: &mut Core, cx: &mut gpui::Context<Core>) {
-    let ended: Vec<DisplayId> = c
-        .displays
-        .list
-        .iter()
-        .filter(|d| d.is_ended())
-        .map(|d| d.id)
-        .collect();
-    for id in ended {
-        let leaving = c.displays.turn_leaving(id);
-        let needs_return = c
-            .displays
-            .handovers_at_end(id)
-            .iter()
-            .any(|t| !leaving.contains(&t.window_id));
-        if needs_return {
-            c.return_handovers(id, &leaving, cx);
-        }
-    }
+    c.return_deferred_end_handovers(cx);
 }
 
 /// Kick the mover from a model change outside a call.

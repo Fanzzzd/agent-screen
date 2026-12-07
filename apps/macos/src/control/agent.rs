@@ -7537,15 +7537,10 @@ fn settle_ended_holder(
     }
     let leaving = c.displays.turn_leaving(holder);
     if leaving.contains(&window) {
+        c.defer_end_handover(holder, window);
         return true;
     }
-    if c.displays
-        .handovers_at_end(holder)
-        .iter()
-        .any(|t| t.window_id == window)
-    {
-        c.return_handovers(holder, &leaving, cx);
-    }
+    c.return_handover_window(holder, window, cx);
     false
 }
 
