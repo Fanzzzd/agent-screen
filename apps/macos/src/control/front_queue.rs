@@ -466,7 +466,7 @@ async fn drive(
                 if entries.is_empty() {
                     String::new()
                 } else {
-                    format!(" Input queue: {}.", json!({ "queue": entries }))
+                    format!(" Input queue: {}.", json!(entries))
                 }
             });
             let why = why.trim_end_matches('.');

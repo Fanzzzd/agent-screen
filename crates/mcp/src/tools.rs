@@ -610,7 +610,7 @@ pub fn definitions() -> Vec<Value> {
                 "watch it and others may take it between your steps (it comes back to you), use to take that back. With no",
                 "turn a window is yours while you use it and may be taken after 30 s without a call; it comes back.",
                 "Without window_id, turn covers every window on the display. Pass purpose (<=40 chars) to declare what you are doing,",
-                "and in_seconds or at_step_end with turn: free/done to promise waiting peers when you will yield.",
+                "and in_seconds or at_step_end with turn: free to promise waiting peers when you will yield.",
             ],
             object(
                 json!({

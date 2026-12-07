@@ -571,6 +571,26 @@ impl Queue {
                 });
             }
         }
+        // Front-blocked requests bypass the pointer-grant FIFO (`waiting`)
+        // because they run in the background once the user's window blurs,
+        // but they are still queued in the Input Queue and belong in the
+        // shared read-only summary.
+        let mut front_queued: Vec<&Request> = self
+            .requests
+            .values()
+            .filter(|r| r.status == Status::Queued && r.front && Some(r.id) != self.active)
+            .collect();
+        front_queued.sort_by_key(|r| r.id);
+        for r in front_queued {
+            out.push(QueueEntry {
+                id: r.id,
+                peer: peer_of(&r.owner),
+                purpose: r.purpose.clone(),
+                s: r.times.elapsed_ms(now) / 1000,
+                expect_s: r.expect_secs,
+                state: "waiting_for_app",
+            });
+        }
         out
     }
 
@@ -3725,5 +3745,26 @@ mod tests {
         assert_eq!(running[0].state, "running");
         assert_eq!(running[1].peer, "Peer-1");
         assert_eq!(running[1].state, "deferred");
+
+        // Front-blocked requests (which bypass the grant FIFO) also appear in
+        // the shared queue summary as `waiting_for_app`.
+        let front_id = q
+            .enqueue_front(
+                owner("c", 3),
+                "op-front".into(),
+                "click front".into(),
+                7_000,
+            )
+            .unwrap();
+        assert!(q.set_intent(front_id, &owner("c", 3), Some("front click"), Some(5)));
+        let with_front = q.entries(9_000, peer);
+        let front_entry = with_front
+            .iter()
+            .find(|e| e.peer == "Peer-3")
+            .expect("front-blocked entry present");
+        assert_eq!(front_entry.state, "waiting_for_app");
+        assert_eq!(front_entry.purpose.as_deref(), Some("front click"));
+        assert_eq!(front_entry.s, 2);
+        assert_eq!(front_entry.expect_s, Some(5));
     }
 }

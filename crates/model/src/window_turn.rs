@@ -563,28 +563,40 @@ impl Turns {
         call: Call,
         now_ms: u64,
     ) {
-        self.usage
-            .entry((display, window.unwrap_or(0)))
-            .or_default()
-            .start(call, now_ms);
         if call == Call::Input {
+            let clear_windows: Vec<WindowId> = self
+                .slots
+                .iter()
+                .filter(|&(&w, slot)| {
+                    slot.holder == display
+                        && window.is_none_or(|x| x == w)
+                        && slot.waiters.is_empty()
+                        && self.usage_of(display, w).inputs == 0
+                        && (slot.at_step_end || slot.yield_at_ms.is_some_and(|at| now_ms >= at))
+                })
+                .map(|(&w, _)| w)
+                .collect();
             for (w, slot) in self.slots.iter_mut() {
                 if slot.holder == display && window.is_none_or(|x| x == *w) {
                     slot.released = false;
                     if slot.turn == Turn::Done {
                         slot.turn = Turn::Use;
                     }
-                    // A matured yield promise that went unclaimed while no one
-                    // waited clears once the holder resumes input on the window.
-                    if slot.waiters.is_empty()
-                        && (slot.at_step_end || slot.yield_at_ms.is_some_and(|at| now_ms >= at))
-                    {
+                    // Only clear an already-matured promise when no input was
+                    // already in flight and nobody is waiting, so an
+                    // overlapping second input call never drops `at_step_end`
+                    // before the first call completes.
+                    if clear_windows.contains(w) {
                         slot.at_step_end = false;
                         slot.yield_at_ms = None;
                     }
                 }
             }
         }
+        self.usage
+            .entry((display, window.unwrap_or(0)))
+            .or_default()
+            .start(call, now_ms);
     }
 
     pub fn call_end(
@@ -1635,11 +1647,9 @@ impl<H> Displays<H> {
         let prev_turn = slot.turn;
         let prev_purpose = slot.purpose.clone();
         let slot = self.turns.slots.get_mut(&window).expect("checked");
-        let waiter_purpose = slot
-            .waiters
-            .iter()
-            .find(|w| w.display == to)
-            .and_then(|w| w.purpose.clone());
+        let waiter_match = slot.waiters.iter().find(|w| w.display == to);
+        let waiter_purpose = waiter_match.and_then(|w| w.purpose.clone());
+        let waiter_is_short = waiter_match.is_some_and(Waiter::is_short_visit);
         let back = slot.away.take_if(|a| a.from == to);
         if why == Why::User {
             slot.away = None;
@@ -1649,7 +1659,7 @@ impl<H> Displays<H> {
                 since_ms: now_ms,
                 turn: prev_turn,
                 purpose: prev_purpose,
-                short_visit: why == Why::ShortVisit,
+                short_visit: why == Why::ShortVisit || waiter_is_short,
                 record,
             });
         }
@@ -3132,6 +3142,44 @@ mod tests {
             d.turn_on_end(w, d.turns.slot(w).unwrap(), 12_300),
             Next::Back(7, Why::End)
         );
+
+        // Even when a short waiter jumps ahead of a long waiter on a Free
+        // window (`Why::Free`), finishing the short visit returns to holder 7
+        // before long waiter 8.
+        let mut d2 = sessions();
+        let w2 = 47;
+        d2.turns.set_turn(7, w2, 30, "Outlook", Turn::Free);
+        d2.turn_join_with_intent(
+            w2,
+            7,
+            30,
+            "Outlook",
+            8,
+            Intent::from_raw(Some("long export"), Some(120)),
+            10_000,
+        );
+        d2.turn_join_with_intent(
+            w2,
+            7,
+            30,
+            "Outlook",
+            9,
+            Intent::from_raw(Some("quick check"), Some(10)),
+            11_000,
+        );
+        assert_eq!(d2.turn_next(w2, 11_000), Next::To(9, Why::Free));
+        d2.turn_moved(w2, 9, Why::Free, None, 11_000);
+        assert!(
+            d2.turns
+                .slot(w2)
+                .unwrap()
+                .away
+                .as_ref()
+                .unwrap()
+                .short_visit
+        );
+        d2.turns.set_turn(9, w2, 30, "Outlook", Turn::Done);
+        assert_eq!(d2.turn_next(w2, 11_500), Next::Back(7, Why::Done));
     }
 
     #[test]
@@ -3169,5 +3217,39 @@ mod tests {
             21_000,
         );
         assert_eq!(d.turn_next(w, 21_000), Next::Stay);
+
+        // Overlapping input calls while `at_step_end` is armed must NOT clear
+        // `at_step_end` before the in-flight input finishes.
+        let mut d2 = sessions();
+        let w2 = 48;
+        d2.turns.call_start(7, Some(w2), Call::Input, 1_000);
+        d2.turns.set_turn_with(
+            7,
+            w2,
+            30,
+            "WeCom",
+            Turn::Free,
+            Promise {
+                in_seconds: None,
+                at_step_end: true,
+            },
+            None,
+            1_050,
+        );
+        d2.turns.call_start(7, Some(w2), Call::Input, 1_100);
+        d2.turn_join_with_intent(
+            w2,
+            7,
+            30,
+            "WeCom",
+            8,
+            Intent::from_raw(Some("long task"), Some(120)),
+            1_150,
+        );
+        assert_eq!(d2.turn_next(w2, 1_150), Next::Stay);
+        d2.turns.call_end(7, Some(w2), Call::Input, 1_200);
+        assert_eq!(d2.turn_next(w2, 1_200), Next::Stay);
+        d2.turns.call_end(7, Some(w2), Call::Input, 1_300);
+        assert_eq!(d2.turn_next(w2, 1_300), Next::To(8, Why::Free));
     }
 }
