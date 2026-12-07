@@ -80,6 +80,22 @@ fn turn(scope: &str) -> Value {
     json!({ "type": "string", "enum": ["use", "free", "done"], "description": format!("Your state for {scope} once the call ends: use, free or done. See set_disposition.") })
 }
 
+fn purpose_schema() -> Value {
+    json!({ "type": "string", "maxLength": 40, "description": "Short intent tag (at most 40 chars) shown to waiting peer sessions and in the Input Queue UI." })
+}
+
+fn expect_seconds_schema() -> Value {
+    json!({ "type": "integer", "minimum": 1, "maximum": 3600, "description": "Expected seconds needed (1..=3600; <=30 marks a short visit that may jump ahead of longer waiters)." })
+}
+
+fn in_seconds_schema() -> Value {
+    json!({ "type": "integer", "minimum": 1, "maximum": 3600, "description": "With turn: free or done, promise to yield within this many seconds (shown as eta to waiting peers)." })
+}
+
+fn at_step_end_schema() -> Value {
+    json!({ "type": "boolean", "description": "With turn: free or done, yield as soon as the current step finishes." })
+}
+
 fn object(properties: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false })
 }
@@ -349,7 +365,11 @@ pub fn definitions() -> Vec<Value> {
                         "type": "string",
                         "description": "With via_input_method: the input source for the call, such as com.apple.inputmethod.SCIM.ITABC. Default: the current one."
                     },
-                    "turn": turn("every window on the display")
+                    "turn": turn("every window on the display"),
+                    "purpose": purpose_schema(),
+                    "expect_seconds": expect_seconds_schema(),
+                    "in_seconds": in_seconds_schema(),
+                    "at_step_end": at_step_end_schema()
                 }),
                 &["display_id", "action"],
             ),
@@ -360,7 +380,8 @@ pub fn definitions() -> Vec<Value> {
             "Inspect or withdraw an input request",
             &[
                 "A drag or click that needs the user's pointer enters the shared Input Queue and reports its request_id.",
-                "wait waits for approval and then for the drag or click to finish; status lists your requests; withdraw cancels one;",
+                "wait waits for approval and then for the drag or click to finish; status lists your requests and the shared queue summary;",
+                "withdraw cancels one; defer with request_id and after moves your queued request behind a peer label from queue;",
                 "done withdraws and clears this session's requests on all its displays, once you need no more input.",
                 "request asks for approval ahead, with a reason and a stable operation token (repeating the token returns its newest request),",
                 "but runs nothing: once approved, send the complete drag or click with real_input.",
@@ -374,10 +395,13 @@ pub fn definitions() -> Vec<Value> {
             object(
                 json!({
                     "display_id": display_id(),
-                    "action": { "type": "string", "enum": ["request", "wait", "status", "withdraw", "done"] },
+                    "action": { "type": "string", "enum": ["request", "wait", "status", "withdraw", "defer", "done"] },
                     "request_id": { "type": "integer", "minimum": 1, "description": "The request_id reported by the blocked action or input_queue." },
                     "operation": { "type": "string", "minLength": 1, "maxLength": 2048, "description": "For request: a stable token for this intended action. Reuse it when retrying the same request." },
                     "reason": { "type": "string", "minLength": 1, "maxLength": 300, "description": "For request: what the user is being asked to approve." },
+                    "after": { "type": "string", "minLength": 1, "maxLength": 80, "description": "For defer: peer label from queue to move this request behind." },
+                    "purpose": purpose_schema(),
+                    "expect_seconds": expect_seconds_schema(),
                     "timeout_seconds": { "type": "number", "minimum": 0, "maximum": 60, "description": "For request or wait: seconds to wait. Default 60. Timeout keeps the request queued." },
                 }),
                 &["display_id", "action"],
@@ -535,7 +559,11 @@ pub fn definitions() -> Vec<Value> {
                     "height": { "type": "number", "description": "Height in screenshot pixels." },
                     "timeout_seconds": { "type": "number", "minimum": 1, "maximum": 600, "description": "How long to wait for the user to answer a request for one of their windows, or for another session's window, 1 to 600. Default 120." },
                     "user_instruction": user_instruction("take this window"),
-                    "turn": turn("this window")
+                    "turn": turn("this window"),
+                    "purpose": purpose_schema(),
+                    "expect_seconds": expect_seconds_schema(),
+                    "in_seconds": in_seconds_schema(),
+                    "at_step_end": at_step_end_schema()
                 }),
                 &["display_id"],
             ),
@@ -581,14 +609,18 @@ pub fn definitions() -> Vec<Value> {
                 "(on computer, for every window on the display): done when you have finished with it, free when you only",
                 "watch it and others may take it between your steps (it comes back to you), use to take that back. With no",
                 "turn a window is yours while you use it and may be taken after 30 s without a call; it comes back.",
-                "Without window_id, turn covers every window on the display.",
+                "Without window_id, turn covers every window on the display. Pass purpose (<=40 chars) to declare what you are doing,",
+                "and in_seconds or at_step_end with turn: free/done to promise waiting peers when you will yield.",
             ],
             object(
                 json!({
                     "display_id": display_id(),
                     "window_id": { "type": "integer", "description": "A window on the display, from list_windows. Required with disposition." },
                     "disposition": { "type": "string", "enum": ["keep", "close"], "description": "keep or close." },
-                    "turn": { "type": "string", "enum": ["use", "free", "done"], "description": "use, free or done." }
+                    "turn": { "type": "string", "enum": ["use", "free", "done"], "description": "use, free or done." },
+                    "purpose": purpose_schema(),
+                    "in_seconds": in_seconds_schema(),
+                    "at_step_end": at_step_end_schema()
                 }),
                 &["display_id"],
             ),
@@ -614,7 +646,10 @@ pub fn definitions() -> Vec<Value> {
                     "root": tree_root(),
                     "max_depth": max_depth(),
                     "image": { "type": "boolean", "description": "false leaves out the window image and returns the tree only. Default true." },
-                    "turn": turn("this window")
+                    "turn": turn("this window"),
+                    "purpose": purpose_schema(),
+                    "in_seconds": in_seconds_schema(),
+                    "at_step_end": at_step_end_schema()
                 }),
                 &["display_id", "window_id"],
             ),
@@ -657,7 +692,10 @@ pub fn definitions() -> Vec<Value> {
                     "result": { "type": "string", "enum": ["state", "changes", "none"], "description": "What to return after the action. Default state." },
                     "root": tree_root(),
                     "max_depth": max_depth(),
-                    "turn": turn("this window")
+                    "turn": turn("this window"),
+                    "purpose": purpose_schema(),
+                    "in_seconds": in_seconds_schema(),
+                    "at_step_end": at_step_end_schema()
                 }),
                 &["display_id", "window_id", "element", "action"],
             ),
@@ -696,7 +734,10 @@ pub fn definitions() -> Vec<Value> {
                         "maximum": 120,
                         "description": "Seconds to wait, at most 120. Default 30; 0 checks once."
                     },
-                    "turn": turn("this window")
+                    "turn": turn("this window"),
+                    "purpose": purpose_schema(),
+                    "in_seconds": in_seconds_schema(),
+                    "at_step_end": at_step_end_schema()
                 }),
                 &["display_id", "window_id"],
             ),
@@ -846,6 +887,61 @@ pub fn ended_with_app(id: i64, kind: agent_screen_model::model::DisplayKind) -> 
 /// Resolves when the client cancels the call.
 pub type Cancelled = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
+fn parse_purpose(a: &Args<'_>) -> Result<Option<String>, ControlError> {
+    let Some(raw) = a.string("purpose")? else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > agent_screen_model::window_turn::PURPOSE_MAX {
+        return Err(ControlError::invalid(format!(
+            "purpose must be at most {} characters",
+            agent_screen_model::window_turn::PURPOSE_MAX
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn parse_expect_seconds(a: &Args<'_>) -> Result<Option<u64>, ControlError> {
+    let Some(v) = a.int("expect_seconds")? else {
+        return Ok(None);
+    };
+    let max = agent_screen_model::window_turn::MAX_NEGOTIATION_SECS as i64;
+    if !(1..=max).contains(&v) {
+        return Err(ControlError::invalid(format!(
+            "expect_seconds must be between 1 and {max}"
+        )));
+    }
+    Ok(Some(v as u64))
+}
+
+fn parse_turn_promise(
+    a: &Args<'_>,
+    turn: Option<&str>,
+) -> Result<(Option<u64>, bool), ControlError> {
+    let in_seconds = match a.int("in_seconds")? {
+        None => None,
+        Some(v) => {
+            let max = agent_screen_model::window_turn::MAX_NEGOTIATION_SECS as i64;
+            if !(1..=max).contains(&v) {
+                return Err(ControlError::invalid(format!(
+                    "in_seconds must be between 1 and {max}"
+                )));
+            }
+            Some(v as u64)
+        }
+    };
+    let at_step_end = a.bool("at_step_end")?.unwrap_or(false);
+    if (in_seconds.is_some() || at_step_end) && !matches!(turn, Some("free" | "done")) {
+        return Err(ControlError::invalid(
+            "in_seconds and at_step_end require turn: \"free\" or \"done\"",
+        ));
+    }
+    Ok((in_seconds, at_step_end))
+}
+
 pub async fn run(
     name: &str,
     args: &Object,
@@ -856,16 +952,18 @@ pub async fn run(
     let a = Args(args);
     // The turn a call says for its window takes effect as it ends, done or
     // failed (ADR 0030). set_disposition carries its own.
-    let turn = match name {
+    let (turn, purpose, in_seconds, at_step_end) = match name {
         "act_on_element" | "get_window_state" | "wait_for_change" | "place_window" | "computer" => {
-            a.one_of("turn", &["use", "free", "done"])?
+            let turn = a.one_of("turn", &["use", "free", "done"])?;
+            let purpose = parse_purpose(&a)?;
+            let (in_seconds, at_step_end) = parse_turn_promise(&a, turn.as_deref())?;
+            (turn, purpose, in_seconds, at_step_end)
         }
-        _ => None,
+        _ => (None, None, None, false),
     };
     let outcome = run_tool(name, args, session, control, cancelled).await;
-    if let Some(turn) = turn
-        && let Ok(display) = a.require_int("display_id")
-    {
+    let should_apply_turn = turn.is_some() || (purpose.is_some() && name != "place_window");
+    if should_apply_turn && let Ok(display) = a.require_int("display_id") {
         let placed = match &outcome {
             Ok(Output::Object(out)) => out
                 .get("windowId")
@@ -876,12 +974,20 @@ pub async fn run(
         let window = a.int("window_id").ok().flatten().or(placed);
         // place_window by app name that placed nothing names no window.
         if window.is_some() || name == "computer" {
-            let _ = control
-                .call(
-                    "setDisposition",
-                    json!({ "displayId": display, "windowId": window, "turn": turn }),
-                )
-                .await;
+            let mut params = json!({ "displayId": display, "windowId": window });
+            if let Some(turn) = turn {
+                params["turn"] = json!(turn);
+            }
+            if let Some(purpose) = purpose {
+                params["purpose"] = json!(purpose);
+            }
+            if let Some(in_seconds) = in_seconds {
+                params["inSeconds"] = json!(in_seconds);
+            }
+            if at_step_end {
+                params["atStepEnd"] = json!(true);
+            }
+            let _ = control.call("setDisposition", params).await;
         }
     }
     outcome
@@ -1015,10 +1121,16 @@ async fn run_tool(
         "set_disposition" => {
             let disposition = a.one_of("disposition", &["keep", "close"])?;
             let turn = a.one_of("turn", &["use", "free", "done"])?;
+            let purpose = parse_purpose(&a)?;
+            let (in_seconds, at_step_end) = parse_turn_promise(&a, turn.as_deref())?;
             let window = match &disposition {
                 Some(_) => Some(a.require_int("window_id")?),
-                None if turn.is_some() => a.int("window_id")?,
-                None => return Err(ControlError::invalid("disposition or turn is required")),
+                None if turn.is_some() || purpose.is_some() => a.int("window_id")?,
+                None => {
+                    return Err(ControlError::invalid(
+                        "disposition, turn or purpose is required",
+                    ));
+                }
             };
             let mut params =
                 json!({ "displayId": a.require_int("display_id")?, "windowId": window });
@@ -1028,6 +1140,15 @@ async fn run_tool(
             if let Some(turn) = &turn {
                 params["turn"] = json!(turn);
             }
+            if let Some(purpose) = &purpose {
+                params["purpose"] = json!(purpose);
+            }
+            if let Some(in_seconds) = in_seconds {
+                params["inSeconds"] = json!(in_seconds);
+            }
+            if at_step_end {
+                params["atStepEnd"] = json!(true);
+            }
             let reply = control.call("setDisposition", params).await?;
             let mut out = json!({});
             if let Some(disposition) = disposition {
@@ -1035,6 +1156,15 @@ async fn run_tool(
             }
             if let Some(turn) = turn {
                 out["turn"] = json!(turn);
+            }
+            if let Some(purpose) = purpose {
+                out["purpose"] = json!(purpose);
+            }
+            if let Some(in_seconds) = in_seconds {
+                out["in_seconds"] = json!(in_seconds);
+            }
+            if at_step_end {
+                out["at_step_end"] = json!(true);
             }
             if reply.get("handedOver") == Some(&Value::Bool(true)) {
                 out["note"] =
@@ -1557,6 +1687,8 @@ async fn place_window(a: &Args<'_>, control: &Control) -> Result<Output, Control
             return Err(ControlError::invalid(format!("{key} must be above 0")));
         }
     }
+    let purpose = parse_purpose(a)?;
+    let expect_seconds = parse_expect_seconds(a)?;
     let mut params = json!({
         "displayId": a.require_int("display_id")?,
         "windowId": a.int("window_id")?,
@@ -1564,6 +1696,12 @@ async fn place_window(a: &Args<'_>, control: &Control) -> Result<Output, Control
         "timeoutSeconds": a.number("timeout_seconds")?,
         "userInstruction": a.user_instruction()?,
     });
+    if let Some(purpose) = purpose {
+        params["purpose"] = json!(purpose);
+    }
+    if let Some(expect_seconds) = expect_seconds {
+        params["expectSeconds"] = json!(expect_seconds);
+    }
     for (key, value) in asked {
         params[key] = json!(value);
     }
@@ -1573,7 +1711,10 @@ async fn place_window(a: &Args<'_>, control: &Control) -> Result<Output, Control
 
 async fn input_queue(a: &Args<'_>, control: &Control) -> Result<Output, ControlError> {
     let action = a
-        .one_of("action", &["request", "wait", "status", "withdraw", "done"])?
+        .one_of(
+            "action",
+            &["request", "wait", "status", "withdraw", "defer", "done"],
+        )?
         .ok_or_else(|| ControlError::invalid("action is required"))?;
     let request_id = a.int("request_id")?;
     if request_id.is_some_and(|id| id < 1) {
@@ -1584,6 +1725,9 @@ async fn input_queue(a: &Args<'_>, control: &Control) -> Result<Output, ControlE
         .map_err(ControlError::invalid)?;
     let operation = a.string("operation")?;
     let reason = a.string("reason")?;
+    let after = a.string("after")?;
+    let purpose = parse_purpose(a)?;
+    let expect_seconds = parse_expect_seconds(a)?;
     if action == "request"
         && (operation
             .as_ref()
@@ -1596,25 +1740,39 @@ async fn input_queue(a: &Args<'_>, control: &Control) -> Result<Output, ControlE
             "request needs operation (1..2048 characters) and reason (1..300 characters)",
         ));
     }
+    if action == "defer"
+        && after
+            .as_ref()
+            .is_none_or(|s| s.trim().is_empty() || s.chars().count() > 80)
+    {
+        return Err(ControlError::invalid(
+            "defer needs after (1..80 characters, a peer label from queue)",
+        ));
+    }
     let timeout = a.number("timeout_seconds")?.unwrap_or(60.0);
     if !(0.0..=60.0).contains(&timeout) {
         return Err(ControlError::invalid(
             "timeout_seconds must be between 0 and 60",
         ));
     }
-    let result = control
-        .call(
-            "inputQueue",
-            json!({
-                "displayId": a.require_int("display_id")?,
-                "action": action,
-                "requestId": request_id,
-                "operation": operation,
-                "reason": reason,
-                "timeout": timeout,
-            }),
-        )
-        .await?;
+    let mut params = json!({
+        "displayId": a.require_int("display_id")?,
+        "action": action,
+        "requestId": request_id,
+        "operation": operation,
+        "reason": reason,
+        "timeout": timeout,
+    });
+    if let Some(after) = after {
+        params["after"] = json!(after);
+    }
+    if let Some(purpose) = purpose {
+        params["purpose"] = json!(purpose);
+    }
+    if let Some(expect_seconds) = expect_seconds {
+        params["expectSeconds"] = json!(expect_seconds);
+    }
+    let result = control.call("inputQueue", params).await?;
     Ok(Output::Object(Value::Object(result)))
 }
 
@@ -2612,6 +2770,17 @@ async fn computer(a: &Args<'_>, control: &Control) -> Result<Vec<Value>, Control
     let text_arg = a.string("text")?;
     let via_input_method = a.flag("via_input_method");
     let input_source = a.string("input_source")?;
+    let purpose = parse_purpose(a)?;
+    let expect_seconds = parse_expect_seconds(a)?;
+    let with_intent = |mut params: Value| {
+        if let Some(p) = &purpose {
+            params["purpose"] = json!(p);
+        }
+        if let Some(s) = expect_seconds {
+            params["expectSeconds"] = json!(s);
+        }
+        params
+    };
     let modifiers: Vec<String> = text_arg
         .as_deref()
         .unwrap_or_default()
@@ -2640,7 +2809,7 @@ async fn computer(a: &Args<'_>, control: &Control) -> Result<Vec<Value>, Control
             let result = control
                 .call(
                     "click",
-                    json!({ "displayId": display, "x": x, "y": y, "button": button, "count": count, "modifiers": modifiers, "realInput": real_input }),
+                    with_intent(json!({ "displayId": display, "x": x, "y": y, "button": button, "count": count, "modifiers": modifiers, "realInput": real_input })),
                 )
                 .await?;
             note = result.get("note").cloned();
@@ -2653,7 +2822,10 @@ async fn computer(a: &Args<'_>, control: &Control) -> Result<Vec<Value>, Control
         "mouse_move" => {
             let (x, y) = require_coordinate(coordinate, &action)?;
             control
-                .call("move", json!({ "displayId": display, "x": x, "y": y }))
+                .call(
+                    "move",
+                    with_intent(json!({ "displayId": display, "x": x, "y": y })),
+                )
                 .await?;
         }
         "left_click_drag" => {
@@ -2663,7 +2835,7 @@ async fn computer(a: &Args<'_>, control: &Control) -> Result<Vec<Value>, Control
             let result = control
                 .call(
                     "drag",
-                    json!({ "displayId": display, "fromX": from_x, "fromY": from_y, "toX": to_x, "toY": to_y, "modifiers": modifiers, "realInput": real_input }),
+                    with_intent(json!({ "displayId": display, "fromX": from_x, "fromY": from_y, "toX": to_x, "toY": to_y, "modifiers": modifiers, "realInput": real_input })),
                 )
                 .await?;
             route = result
@@ -2677,8 +2849,9 @@ async fn computer(a: &Args<'_>, control: &Control) -> Result<Vec<Value>, Control
             } else {
                 "mouseUp"
             };
-            let mut params =
-                json!({ "displayId": display, "modifiers": modifiers, "realInput": real_input });
+            let mut params = with_intent(
+                json!({ "displayId": display, "modifiers": modifiers, "realInput": real_input }),
+            );
             if let Some((x, y)) = coordinate {
                 params["x"] = json!(x);
                 params["y"] = json!(y);
@@ -2689,11 +2862,11 @@ async fn computer(a: &Args<'_>, control: &Control) -> Result<Vec<Value>, Control
             control
                 .call(
                     "holdKey",
-                    json!({
+                    with_intent(json!({
                         "displayId": display,
                         "keys": require_text(text_arg, "hold_key")?,
                         "seconds": duration(a, "hold_key", 10.0)?
-                    }),
+                    })),
                 )
                 .await?;
         }
@@ -2747,7 +2920,7 @@ async fn computer(a: &Args<'_>, control: &Control) -> Result<Vec<Value>, Control
             control
                 .call(
                     "scroll",
-                    json!({ "displayId": display, "x": x, "y": y, "deltaX": dx, "deltaY": dy, "modifiers": modifiers }),
+                    with_intent(json!({ "displayId": display, "x": x, "y": y, "deltaX": dx, "deltaY": dy, "modifiers": modifiers })),
                 )
                 .await?;
         }
@@ -2755,12 +2928,12 @@ async fn computer(a: &Args<'_>, control: &Control) -> Result<Vec<Value>, Control
             note = control
                 .call(
                     "type",
-                    json!({
+                    with_intent(json!({
                         "displayId": display,
                         "text": require_text(text_arg, "type")?,
                         "viaInputMethod": via_input_method,
                         "inputSource": input_source,
-                    }),
+                    })),
                 )
                 .await?
                 .get("note")
@@ -2770,12 +2943,12 @@ async fn computer(a: &Args<'_>, control: &Control) -> Result<Vec<Value>, Control
             note = control
                 .call(
                     "key",
-                    json!({
+                    with_intent(json!({
                         "displayId": display,
                         "keys": require_text(text_arg, "key")?,
                         "viaInputMethod": via_input_method,
                         "inputSource": input_source,
-                    }),
+                    })),
                 )
                 .await?
                 .get("note")

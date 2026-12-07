@@ -250,6 +250,7 @@ pub fn keep_ledger<H>(displays: &crate::model::Displays<H>) {
                     app: t.app.clone(),
                     turn: t.turn.as_str().into(),
                     from: t.from.clone(),
+                    purpose: t.purpose.clone(),
                 })
                 .collect(),
         })

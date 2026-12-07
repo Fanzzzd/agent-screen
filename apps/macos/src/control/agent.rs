@@ -137,9 +137,12 @@ pub async fn handle(
             })
         })
         .flatten();
-    // Window Turn (ADR 0030): the state the call says for its windows,
-    // and what it does to them.
+    // Window Turn (ADR 0030) and structured negotiation (#412): the state,
+    // purpose, promise, and expected duration the call carries.
     let turn = super::turn::turn_arg(&p)?;
+    let purpose = super::turn::purpose_arg(&p)?;
+    let promise = super::turn::promise_arg(&p, turn)?;
+    let _expect_secs = super::turn::expect_seconds_arg(&p)?;
     let turn_window = Args(&p).int("windowId").map(|w| w as u32);
     let agent_call = !method.starts_with("debug") && !user_disp;
     let only_turn = method == "setDisposition" && !p.contains_key("disposition");
@@ -223,13 +226,17 @@ pub async fn handle(
             .map(|w| w as u32)
             .filter(|_| method == "placeWindow")
     });
-    // The turn takes effect as the call ends: for the window it names, or
-    // every window on the display for computer's calls.
-    if let (Some(turn), Some(id)) = (turn, shown) {
+    // The turn, purpose, and yield promise take effect as the call ends: for
+    // the window it names, or every window on the display for computer's calls.
+    // `inputQueue` carries `purpose` for its queue request, not Window Turns.
+    if method != "inputQueue"
+        && (turn.is_some() || purpose.is_some())
+        && let Some(id) = shown
+    {
         let every = turn_window.is_none()
             && (super::turn::reply_scope(method, None).is_none() || method == "setDisposition");
         if turn_window.is_some() || every {
-            super::turn::apply_turn(&core, id, turn_window, turn, cx).await;
+            super::turn::apply_turn(&core, id, turn_window, turn, purpose, promise, cx).await;
         }
     }
     // A call that names a window without reading or acting on it, as
@@ -1141,6 +1148,7 @@ async fn handle_one(
                     &core,
                     connection,
                     &binding,
+                    &p,
                     format!("direct-move:{id}:{x}:{y}:{}", modifier_bits(modifiers)),
                     format!("Move pointer to ({x}, {y}) on the user's screen"),
                     target_pid,
@@ -1264,6 +1272,7 @@ async fn handle_one(
                     &core,
                     connection,
                     &binding,
+                    &p,
                     format!(
                         "direct-scroll:{id}:{x}:{y}:{}:{}:{}",
                         delta.0.round() as i64,
@@ -1327,6 +1336,7 @@ async fn handle_one(
                     &core,
                     connection,
                     &binding,
+                    &p,
                     format!("direct-hold-key:{id}:{keys}:{duration_ms}"),
                     format!("Hold {keys} for {duration_ms} ms on the user's screen"),
                     target_pid,
@@ -1532,10 +1542,13 @@ async fn handle_one(
         }
         "setDisposition" => {
             let id = display(&core, &p, true, cx)?;
-            // Only a turn: `handle` applies it as the call ends (ADR 0030).
+            // Only a turn or purpose: `handle` applies it as the call ends (ADR 0030, #412).
             if !p.0.contains_key("disposition") {
-                if p.string("turn").is_none() {
-                    return Err(ControlError::invalid("disposition or turn is required"));
+                if super::turn::turn_arg(p.0)?.is_none() && super::turn::purpose_arg(p.0)?.is_none()
+                {
+                    return Err(ControlError::invalid(
+                        "disposition, turn, or purpose is required",
+                    ));
                 }
                 return Ok(Map::new());
             }
@@ -2127,6 +2140,7 @@ async fn click_action(
                 core,
                 connection,
                 &binding,
+                p,
                 format!(
                     "direct-click:{id}:{x}:{y}:{:?}:{count}:{}",
                     click.button,
@@ -2407,6 +2421,7 @@ async fn drag_action(
                 core,
                 connection,
                 &binding,
+                p,
                 format!(
                     "direct-drag:{id}:{fx}:{fy}:{tx}:{ty}:{button_tag}:{}",
                     modifier_bits(modifiers)
@@ -2749,6 +2764,7 @@ async fn type_action(
                 core,
                 connection,
                 &binding,
+                p,
                 op,
                 reason,
                 target_pid,
@@ -2863,6 +2879,7 @@ async fn key_action(
                 core,
                 connection,
                 &binding,
+                p,
                 format!("direct-key:{id}:{keys}:{repeat}"),
                 format!("Press {keys} on the user's screen"),
                 target_pid,
@@ -3110,6 +3127,10 @@ async fn place_window_action(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
         .transpose()
         .map_err(ControlError::invalid)?;
     let timeout = p.number("timeoutSeconds");
+    let intent = window_turn::Intent {
+        purpose: super::turn::purpose_arg(p.0)?,
+        expect_secs: super::turn::expect_seconds_arg(p.0)?,
+    };
     // A window of an app the agent started is its own to place.
     let mut ids = AppIds::default();
     let stray = strays(core, id, cx)
@@ -3151,7 +3172,10 @@ async fn place_window_action(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
             // only the user gives it (ADR 0017).
             if let Some((theirs, held)) = held_window(core, id, wanted, matcher.clone(), cx).await {
                 ensure_same_live(cx)?;
-                return take_held(core, id, initial, theirs, held, words, timeout, asked, cx).await;
+                return take_held(
+                    core, id, initial, theirs, held, words, timeout, intent, asked, cx,
+                )
+                .await;
             }
             // One the user minimized, or whose app they hid: the
             // same consent brings it out onto the display (#221).
@@ -3250,7 +3274,10 @@ async fn place_window_action(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
                 });
                 return match held {
                     Some(held) => {
-                        take_held(core, id, initial, theirs, held, words, timeout, asked, cx).await
+                        take_held(
+                            core, id, initial, theirs, held, words, timeout, intent, asked, cx,
+                        )
+                        .await
                     }
                     None => Err(ControlError::failed(
                         Refusal::Elsewhere.message(&theirs.app),
@@ -3497,6 +3524,7 @@ async fn element_action(
                 core,
                 connection,
                 &binding,
+                p,
                 window.target,
                 index as u64,
                 &action,
@@ -3605,7 +3633,7 @@ async fn element_action(
         {
             let path = path.clone();
             return Ok(Arm::Early(
-                queued_menu_press(core, connection, id, window.target, path, cx).await,
+                queued_menu_press(core, connection, id, p, window.target, path, cx).await,
             ));
         }
         // While a real click on the item waits or runs, a press
@@ -4332,6 +4360,7 @@ async fn queued_direct_input(
     core: &Entity<Core>,
     connection: u64,
     binding: &DisplayBinding,
+    p: &Args<'_>,
     operation: String,
     reason: String,
     target_pids: Option<agent_screen_model::direct_input::EndpointPids>,
@@ -4346,6 +4375,20 @@ async fn queued_direct_input(
     let release_on_err = |token: Option<u64>| {
         if let Some(token) = token {
             crate::loan::release_direct_element(token);
+        }
+    };
+    let purpose = match super::turn::purpose_arg(p.0) {
+        Ok(v) => v,
+        Err(err) => {
+            release_on_err(element_token);
+            return Err(err);
+        }
+    };
+    let expect_secs = match super::turn::expect_seconds_arg(p.0) {
+        Ok(v) => v,
+        Err(err) => {
+            release_on_err(element_token);
+            return Err(err);
         }
     };
     if let Err(err) = live_user_display_guard(core, binding, cx) {
@@ -4402,6 +4445,10 @@ async fn queued_direct_input(
             .input_queue
             .submit(owner.clone(), operation, reason, Some(plan))
             .map_err(ControlError::invalid)?;
+        if purpose.is_some() || expect_secs.is_some() {
+            c.input_queue
+                .set_intent(&owner, req, purpose.as_deref(), expect_secs);
+        }
         for tok in c.input_queue.drain_retired_element_tokens() {
             crate::loan::release_direct_element(tok);
         }
@@ -4467,6 +4514,7 @@ async fn user_element_action(
     core: &Entity<Core>,
     connection: u64,
     binding: &DisplayBinding,
+    p: &Args<'_>,
     window: WindowTarget,
     element_num: u64,
     action: &str,
@@ -4524,6 +4572,7 @@ async fn user_element_action(
         core,
         connection,
         binding,
+        p,
         op,
         format!("Act on element ({action}) on the user's screen"),
         Some(agent_screen_model::direct_input::EndpointPids::host_only(
@@ -4827,6 +4876,7 @@ fn restore_turns(core: &Entity<Core>, id: DisplayId, p: &Args, cx: &mut AsyncApp
                     app: t["app"].as_str().unwrap_or_default().to_string(),
                     turn: t["turn"].as_str().and_then(window_turn::Turn::parse)?,
                     from: t["from"].as_str().map(str::to_string),
+                    purpose: t["purpose"].as_str().map(str::to_string),
                 })
             })
             .collect();
@@ -6096,6 +6146,7 @@ async fn take_held(
     held: Held,
     words: Option<String>,
     timeout: Option<f64>,
+    intent: window_turn::Intent,
     asked: FrameRequest,
     cx: &mut AsyncApp,
 ) -> Reply {
@@ -6196,7 +6247,8 @@ async fn take_held(
         }
         _ => {
             let mut reply =
-                super::turn::take_turn(core, id, initial, window, held, timeout, cx).await?;
+                super::turn::take_turn(core, id, initial, window, held, timeout, intent, cx)
+                    .await?;
             reply.insert("by".into(), json!("turn"));
             reply.insert("windowId".into(), json!(target.window_id));
             reply
@@ -12079,6 +12131,8 @@ async fn input_queue_action_as(
         request,
     )
     .map_err(ControlError::invalid)?;
+    let purpose = super::turn::purpose_arg(p.0)?;
+    let expect_secs = super::turn::expect_seconds_arg(p.0)?;
     let wait_for = match action {
         Action::Request => {
             let operation = p
@@ -12089,9 +12143,15 @@ async fn input_queue_action_as(
                 .ok_or_else(|| ControlError::invalid("reason is required"))?;
             Some(
                 core.update(cx, |c, cx| {
-                    let result = c.input_queue.submit(owner.clone(), operation, reason, None);
+                    let req = c
+                        .input_queue
+                        .submit(owner.clone(), operation, reason, None)?;
+                    if purpose.is_some() || expect_secs.is_some() {
+                        c.input_queue
+                            .set_intent(&owner, req, purpose.as_deref(), expect_secs);
+                    }
                     cx.notify();
-                    result
+                    Ok::<_, String>(req)
                 })
                 .map_err(ControlError::invalid)?,
             )
@@ -12099,6 +12159,21 @@ async fn input_queue_action_as(
         Action::Withdraw(request) => {
             core.update(cx, |c, cx| {
                 let result = c.input_queue.withdraw(&owner, request);
+                cx.notify();
+                result
+            })
+            .map_err(ControlError::invalid)?;
+            Some(request)
+        }
+        Action::Defer(request) => {
+            let after = p
+                .string("after")
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| ControlError::invalid("after peer label is required for defer"))?;
+            core.update(cx, |c, cx| {
+                let result = c
+                    .input_queue
+                    .defer_after(&c.displays, &owner, request, &after);
                 cx.notify();
                 result
             })
@@ -12118,6 +12193,15 @@ async fn input_queue_action_as(
     if let Some(request) = wait_for {
         core.read_with(cx, |c, _| c.input_queue.request_for(&owner, request))
             .map_err(ControlError::invalid)?;
+        if matches!(action, Action::Wait(_)) && (purpose.is_some() || expect_secs.is_some()) {
+            core.update(cx, |c, cx| {
+                if c.input_queue
+                    .set_intent(&owner, request, purpose.as_deref(), expect_secs)
+                {
+                    cx.notify();
+                }
+            });
+        }
     }
     // A front request runs once its app leaves the front, while a call
     // waits for it: this one.
@@ -12179,7 +12263,9 @@ async fn input_queue_action_as(
                 waiter.request = None;
             }
             // After a detach, so a call that leaves reads what it left.
-            let state = c.input_queue.status(&owner, wait_for, paused);
+            let state = c
+                .input_queue
+                .status_with_queue(&c.displays, &owner, wait_for, paused);
             if changed {
                 cx.notify();
             }
@@ -12280,19 +12366,25 @@ async fn queued_drag(
         target.window_id,
         modifier_bits(modifiers)
     );
+    let purpose = super::turn::purpose_arg(p.0)?;
+    let expect_secs = super::turn::expect_seconds_arg(p.0)?;
     let owner = core
         .read_with(cx, |c, _| c.input_queue.owner(id, connection))
         .map_err(ControlError::invalid)?;
     let request = core
         .update(cx, |c, cx| {
-            let result = c.input_queue.submit(
+            let req = c.input_queue.submit(
                 owner.clone(),
                 operation,
                 reason,
                 plan.map(crate::input_queue::Plan::Drag),
-            );
+            )?;
+            if purpose.is_some() || expect_secs.is_some() {
+                c.input_queue
+                    .set_intent(&owner, req, purpose.as_deref(), expect_secs);
+            }
             cx.notify();
-            result
+            Ok::<_, String>(req)
         })
         .map_err(ControlError::invalid)?;
     let params = json!({ "displayId": id, "action": "wait", "requestId": request, "timeout": 60 });
@@ -12488,6 +12580,8 @@ async fn queued_click(
     };
     let operation = real_click::operation(target.window_id, at, click, modifier_bits(modifiers));
     let token = operation.clone();
+    let purpose = super::turn::purpose_arg(p.0)?;
+    let expect_secs = super::turn::expect_seconds_arg(p.0)?;
     let (owner, request) = core.update(cx, |c, cx| {
         if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
             return Err(ended_during_lifetime_in(c, id, initial));
@@ -12509,6 +12603,10 @@ async fn queued_click(
                 Some(crate::input_queue::Plan::Click(plan)),
             )
             .map_err(ControlError::invalid)?;
+        if purpose.is_some() || expect_secs.is_some() {
+            c.input_queue
+                .set_intent(&owner, request, purpose.as_deref(), expect_secs);
+        }
         cx.notify();
         Ok((owner, request))
     })?;
@@ -12652,10 +12750,13 @@ async fn queued_menu_press(
     core: &Entity<Core>,
     connection: u64,
     id: DisplayId,
+    p: &Args<'_>,
     target: WindowTarget,
     path: Vec<(usize, String)>,
     cx: &mut AsyncApp,
 ) -> Reply {
+    let purpose = super::turn::purpose_arg(p.0)?;
+    let expect_secs = super::turn::expect_seconds_arg(p.0)?;
     let area = cg::display_bounds(id);
     let app = off(cx, move || app::name(target.pid))
         .await
@@ -12674,14 +12775,18 @@ async fn queued_menu_press(
         .map_err(ControlError::invalid)?;
     let request = core
         .update(cx, |c, cx| {
-            let result = c.input_queue.submit(
+            let req = c.input_queue.submit(
                 owner.clone(),
                 operation,
                 reason,
                 Some(crate::input_queue::Plan::MenuItem(item)),
-            );
+            )?;
+            if purpose.is_some() || expect_secs.is_some() {
+                c.input_queue
+                    .set_intent(&owner, req, purpose.as_deref(), expect_secs);
+            }
             cx.notify();
-            result
+            Ok::<_, String>(req)
         })
         .map_err(ControlError::invalid)?;
     let params = json!({ "displayId": id, "action": "wait", "requestId": request, "timeout": 60 });

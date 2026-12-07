@@ -60,6 +60,9 @@ pub struct SavedTurn {
     /// The session key of the session it goes back to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// Short declared purpose tag for waiting peer sessions (#412).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
 }
 
 impl Default for Ledger {
@@ -451,6 +454,7 @@ mod tests {
             app: "WeCom".into(),
             turn: "free".into(),
             from: Some("watcher".into()),
+            purpose: None,
         };
         let mut l = live(7, "s", &[100]);
         l.turns = vec![turn.clone()];
@@ -757,6 +761,7 @@ mod tests {
             app: "App".into(),
             turn: "free".into(),
             from: None,
+            purpose: None,
         };
         let mut display = live(3, "s", &[501]);
         display.turns = vec![turn.clone()];

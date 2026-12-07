@@ -1046,6 +1046,59 @@ impl InputQueue {
         Ok(changed)
     }
 
+    /// Attach or update structured negotiation intent (`purpose` <= 40 chars,
+    /// `expect_secs`) on an existing request owned by `owner` (#412).
+    #[allow(dead_code)]
+    pub fn set_intent(
+        &mut self,
+        owner: &Owner,
+        id: RequestId,
+        purpose: Option<&str>,
+        expect_secs: Option<u64>,
+    ) -> bool {
+        self.queue.set_intent(id, owner, purpose, expect_secs)
+    }
+
+    /// Move a queued request owned by `owner` behind all currently queued
+    /// requests whose display's peer label equals `after` (#412).
+    #[allow(dead_code)]
+    pub fn defer_after<H>(
+        &mut self,
+        displays: &Displays<H>,
+        owner: &Owner,
+        id: RequestId,
+        after: &str,
+    ) -> Result<(), String> {
+        self.request_for(owner, id)?;
+        let after_clean = after.trim();
+        if after_clean.is_empty() {
+            return Err("after peer label is required".into());
+        }
+        let moved = self
+            .queue
+            .defer_after(id, owner, after_clean.to_string(), |other| {
+                peer_label(displays, other) == after_clean
+            });
+        if !moved {
+            return Err(format!(
+                "no queued request found for peer \"{after_clean}\" to defer behind"
+            ));
+        }
+        self.tick();
+        Ok(())
+    }
+
+    /// Compact shared read-only queue summary across all sessions (`queue: [...]`, #412).
+    /// Never exposes other sessions' raw `reason` or `operation` tokens.
+    #[allow(dead_code)]
+    pub fn queue_summary<H>(&self, displays: &Displays<H>) -> Vec<Value> {
+        self.queue
+            .entries(self.now(), |owner| peer_label(displays, owner))
+            .into_iter()
+            .map(|e| e.to_json())
+            .collect()
+    }
+
     /// The session is done with real input, on every display it has.
     pub fn done(&mut self, owner: &Owner) {
         let pending: Vec<_> = self
@@ -1377,8 +1430,31 @@ impl InputQueue {
     }
 
     /// Only this owner's requests cross the agent protocol. Other agents'
-    /// identities, reasons and operation tokens stay in the user's UI.
+    /// raw reasons and operation tokens stay in the user's UI; `status_with_queue`
+    /// adds the compact shared `queue` summary (peer, opt-in purpose <=40 chars, s, state).
+    #[allow(dead_code)]
     pub fn status(&self, owner: &Owner, request_id: Option<RequestId>, paused: bool) -> Value {
+        self.status_inner::<()>(None, owner, request_id, paused)
+    }
+
+    #[allow(dead_code)]
+    pub fn status_with_queue<H>(
+        &self,
+        displays: &Displays<H>,
+        owner: &Owner,
+        request_id: Option<RequestId>,
+        paused: bool,
+    ) -> Value {
+        self.status_inner(Some(displays), owner, request_id, paused)
+    }
+
+    fn status_inner<H>(
+        &self,
+        displays: Option<&Displays<H>>,
+        owner: &Owner,
+        request_id: Option<RequestId>,
+        paused: bool,
+    ) -> Value {
         let requests: Vec<_> = self
             .queue
             .requests()
@@ -1449,6 +1525,7 @@ impl InputQueue {
                 "secondsLeft": seconds(hold.until_ms.saturating_sub(self.now())),
             })),
             "waiting": self.queue.waiting().count(),
+            "queue": displays.map(|d| self.queue_summary(d)).unwrap_or_default(),
             "requests": requests,
             "note": "Only completed means the action ran: with the user's pointer, or for waiting_for_app through the background route once the user's window of that app no longer had focus. waiting_for_app waits for that, for up to 10 minutes from its ask, and keeps its result for wait. approved means allowed and waiting its turn; a request made with input_queue's request action is then answered: retry the drag or click with real_input while the approval lasts. elapsedSeconds at the top is how long the current approval has lasted, null with none; popupHold names the pop-up a real_input click opened while Agent Screen keeps its app in front for it, until the next input on that display, null with none; a request's elapsedSeconds runs from your ask to its end, or to now. timing gives when it was asked, allowed, started and ended, in milliseconds since 1970: approvalMs is the user's time, turnMs the wait for its turn, runMs the run with the user's pointer. In Auto or YOLO, waitingOn of a queued request says what keeps the mode from running it: userActive, composing, secureInput, systemPrompt or locked from the last look at the user's hands; observerUnavailable, armedHoldUnavailable or inputBusy while Agent Screen can't open a grant yet, and it looks again by itself; pending before the first look; detached when no call waits on it, so nothing runs it until you call input_queue wait or retry the same action.",
         })
@@ -1458,6 +1535,18 @@ impl InputQueue {
 /// Milliseconds as seconds with one decimal.
 fn seconds(ms: u64) -> f64 {
     (ms / 100) as f64 / 10.0
+}
+
+#[allow(dead_code)]
+fn peer_label<H>(displays: &Displays<H>, owner: &Owner) -> String {
+    displays
+        .get(owner.display)
+        .and_then(|d| {
+            d.owner
+                .as_ref()
+                .map(|o| agent_screen_model::window_turn::peer(&o.client, &o.title))
+        })
+        .unwrap_or_else(|| format!("display-{}", owner.display))
 }
 
 #[cfg(test)]

@@ -50,6 +50,73 @@ pub const PLACE_MS: u64 = 120_000;
 /// The most characters of a task title in `peer`.
 pub const TITLE_MAX: usize = 40;
 
+/// The most characters of a structured `purpose` string (#412).
+pub const PURPOSE_MAX: usize = 40;
+
+/// Maximum `expect_seconds` that qualifies for immediate short-visit priority
+/// between the holder's steps (#412).
+pub const SHORT_VISIT_MAX_SECS: u64 = 30;
+
+/// Maximum accepted `expect_seconds` or `in_seconds` promise (#412).
+pub const MAX_NEGOTIATION_SECS: u64 = 3600;
+
+/// After an earlier long waiter has waited this long, FIFO takes precedence
+/// over newer short-visit jumps so long waiters never starve (#412).
+pub const SHORT_VISIT_STARVATION_MS: u64 = 60_000;
+
+/// Normalize a short structured `purpose` string: collapse whitespace, drop
+/// empty input, and cap at [`PURPOSE_MAX`] Unicode characters (#412).
+pub fn clean_purpose(raw: &str) -> Option<String> {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(collapsed.chars().take(PURPOSE_MAX).collect())
+}
+
+/// Clamp an optional duration in seconds into `1..=MAX_NEGOTIATION_SECS`.
+pub fn clean_expect_secs(secs: u64) -> Option<u64> {
+    (secs > 0).then(|| secs.min(MAX_NEGOTIATION_SECS))
+}
+
+/// A holder's yield promise carried alongside `turn: "free"` (#412).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Promise {
+    /// Yield after roughly this many seconds (or earlier if idle).
+    pub in_seconds: Option<u64>,
+    /// Yield immediately once the current input step ends.
+    pub at_step_end: bool,
+}
+
+/// Structured intent an asking session attaches to `place_window` (#412).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Intent {
+    pub purpose: Option<String>,
+    pub expect_secs: Option<u64>,
+}
+
+impl Intent {
+    pub fn from_raw(purpose: Option<&str>, expect_secs: Option<u64>) -> Self {
+        Self {
+            purpose: purpose.and_then(clean_purpose),
+            expect_secs: expect_secs.and_then(clean_expect_secs),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.purpose.is_none() && self.expect_secs.is_none()
+    }
+}
+
+/// Compact representation of the first waiter's intent on the holder's `turns`
+/// entry (`want: {peer, purpose?, s?}`) (#412).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Want {
+    pub peer: String,
+    pub purpose: Option<String>,
+    pub s: Option<u64>,
+}
+
 /// What the holder says it needs of a window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Turn {
@@ -187,6 +254,22 @@ pub fn avail(
     idle_ms: u64,
     now_ms: u64,
 ) -> Avail {
+    avail_with_promise(turn, u, released, None, false, holder, idle_ms, now_ms)
+}
+
+/// Like [`avail`], honoring a holder's structured yield promise (`yield_at_ms`
+/// or `at_step_end`) (#412).
+#[allow(clippy::too_many_arguments)]
+pub fn avail_with_promise(
+    turn: Turn,
+    u: &Usage,
+    released: bool,
+    yield_at_ms: Option<u64>,
+    at_step_end: bool,
+    holder: Holder,
+    idle_ms: u64,
+    now_ms: u64,
+) -> Avail {
     let within = |at: Option<u64>| at.is_some_and(|t| now_ms.saturating_sub(t) < idle_ms);
     // No call that sends input is ever cut short, in any state.
     if u.inputs > 0 || holder.grace {
@@ -194,6 +277,12 @@ pub fn avail(
     }
     if holder.takeover {
         return Avail::User;
+    }
+    if at_step_end || yield_at_ms.is_some_and(|at| now_ms >= at) {
+        return match turn {
+            Turn::Done => Avail::Keep,
+            Turn::Use | Turn::Free => Avail::Visit,
+        };
     }
     match turn {
         Turn::Done => Avail::Keep,
@@ -221,6 +310,8 @@ pub struct Away {
     pub since_ms: u64,
     /// Its turn when taken: a watcher's `free` comes back with it.
     pub turn: Turn,
+    /// Its declared purpose when taken, restored on return (#412).
+    pub purpose: Option<String>,
     /// Its record of the window when taken, which it gets back.
     pub record: Option<Record>,
 }
@@ -237,6 +328,18 @@ pub struct Waiter {
     /// Monotonic token assigned on `join` so stale cleanup from an earlier
     /// transfer or wait call cannot mark a newer waiter inactive after Take Back.
     pub call_token: u64,
+    /// Short structured purpose declared by the asker (<= 40 chars, #412).
+    pub purpose: Option<String>,
+    /// Expected duration in seconds declared by the asker (#412).
+    pub expect_secs: Option<u64>,
+}
+
+impl Waiter {
+    /// Whether this waiter qualifies for short-visit priority (`<= 30 s`, #412).
+    pub fn is_short_visit(&self) -> bool {
+        self.expect_secs
+            .is_some_and(|s| s > 0 && s <= SHORT_VISIT_MAX_SECS)
+    }
 }
 
 /// One window that has a turn, a visit or a line.
@@ -252,6 +355,12 @@ pub struct Slot {
     pub turn: Turn,
     /// A call carried `turn: "free"` after the holder's last input.
     pub released: bool,
+    /// What the holder is doing with the window (<= 40 chars, #412).
+    pub purpose: Option<String>,
+    /// Monotonic timestamp when a `turn: "free"` + `in_seconds` promise matures (#412).
+    pub yield_at_ms: Option<u64>,
+    /// Holder promised to yield as soon as its current input step ends (#412).
+    pub at_step_end: bool,
     pub away: Option<Away>,
     pub waiters: Vec<Waiter>,
     /// A move runs: one at a time per window.
@@ -273,6 +382,9 @@ impl Slot {
             app: app.to_string(),
             turn: Turn::Use,
             released: false,
+            purpose: None,
+            yield_at_ms: None,
+            at_step_end: false,
             away: None,
             waiters: Vec::new(),
             moving: false,
@@ -283,10 +395,23 @@ impl Slot {
 
     fn is_plain(&self) -> bool {
         self.turn == Turn::Use
+            && self.purpose.is_none()
+            && self.yield_at_ms.is_none()
+            && !self.at_step_end
             && self.away.is_none()
             && self.from_key.is_none()
             && self.waiters.is_empty()
             && !self.moving
+    }
+
+    /// Remaining seconds until the holder's yield promise matures, if any (#412).
+    pub fn eta_secs(&self, now_ms: u64) -> Option<u64> {
+        if self.at_step_end {
+            Some(0)
+        } else {
+            self.yield_at_ms
+                .map(|at| at.saturating_sub(now_ms).div_ceil(1000))
+        }
     }
 }
 
@@ -319,8 +444,10 @@ impl Ev {
 pub enum Why {
     /// Its holder made no call on it for [`IDLE_MS`].
     Idle,
-    /// Its holder marked it free.
+    /// Its holder marked it free (or its yield promise came due).
     Free,
+    /// A short visit (`expect_seconds <= 30`) stepped in between the holder's steps (#412).
+    ShortVisit,
     /// Its holder was done with it.
     Done,
     /// Its holder's display ended.
@@ -334,6 +461,7 @@ impl Why {
         match self {
             Why::Idle => "idle",
             Why::Free => "free",
+            Why::ShortVisit => "short_visit",
             Why::Done => "done",
             Why::End => "end",
             Why::User => "user",
@@ -342,7 +470,7 @@ impl Why {
 
     /// A visit: the window goes back after.
     fn visits(self) -> bool {
-        matches!(self, Why::Idle | Why::Free)
+        matches!(self, Why::Idle | Why::Free | Why::ShortVisit)
     }
 }
 
@@ -394,6 +522,8 @@ pub struct Saved {
     pub app: String,
     pub turn: Turn,
     pub from: Option<String>,
+    /// Holder's declared purpose saved across restarts (#412).
+    pub purpose: Option<String>,
 }
 
 impl Turns {
@@ -492,6 +622,23 @@ impl Turns {
         app: &str,
         turn: Turn,
     ) -> bool {
+        self.set_turn_with(display, window, pid, app, turn, Promise::default(), None, 0)
+    }
+
+    /// Like [`Turns::set_turn`], recording an optional holder `purpose` and
+    /// structured yield [`Promise`] (`in_seconds` / `at_step_end`) (#412).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_turn_with(
+        &mut self,
+        display: DisplayId,
+        window: WindowId,
+        pid: i32,
+        app: &str,
+        turn: Turn,
+        promise: Promise,
+        purpose: Option<&str>,
+        now_ms: u64,
+    ) -> bool {
         let next_slot_id = &mut self.next_slot_id;
         let slot = self.slots.entry(window).or_insert_with(|| {
             *next_slot_id += 1;
@@ -501,13 +648,81 @@ impl Turns {
             slot.app = app.to_string();
         }
         if slot.holder == display {
-            slot.turn = turn;
-            slot.released = turn == Turn::Free;
+            if let Some(clean) = purpose.and_then(clean_purpose) {
+                slot.purpose = Some(clean);
+            }
+            match turn {
+                Turn::Free if promise.in_seconds.is_some() && !promise.at_step_end => {
+                    // `turn: "free"` with `in_seconds: N`: keep using until
+                    // the promised deadline (unless already idle), then yield.
+                    let secs = promise.in_seconds.unwrap_or(0).min(MAX_NEGOTIATION_SECS);
+                    if secs == 0 {
+                        slot.turn = Turn::Free;
+                        slot.released = true;
+                        slot.yield_at_ms = None;
+                        slot.at_step_end = false;
+                    } else {
+                        slot.turn = Turn::Use;
+                        slot.released = false;
+                        slot.yield_at_ms = Some(now_ms.saturating_add(secs * 1000));
+                        slot.at_step_end = false;
+                    }
+                }
+                Turn::Free if promise.at_step_end => {
+                    slot.turn = Turn::Free;
+                    slot.released = true;
+                    slot.at_step_end = true;
+                    slot.yield_at_ms = promise
+                        .in_seconds
+                        .map(|s| now_ms.saturating_add(s.min(MAX_NEGOTIATION_SECS) * 1000));
+                }
+                Turn::Free => {
+                    slot.turn = Turn::Free;
+                    slot.released = true;
+                    slot.yield_at_ms = None;
+                    slot.at_step_end = false;
+                }
+                Turn::Use | Turn::Done => {
+                    slot.turn = turn;
+                    slot.released = false;
+                    slot.yield_at_ms = None;
+                    slot.at_step_end = false;
+                }
+            }
             true
         } else if slot.away.as_ref().is_some_and(|a| a.from == display) {
             if turn == Turn::Done {
                 slot.away = None;
             }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Record or update the holder's declared `purpose` without changing its
+    /// `turn` state (#412).
+    pub fn set_purpose(
+        &mut self,
+        display: DisplayId,
+        window: WindowId,
+        pid: i32,
+        app: &str,
+        purpose: &str,
+    ) -> bool {
+        let Some(clean) = clean_purpose(purpose) else {
+            return false;
+        };
+        let next_slot_id = &mut self.next_slot_id;
+        let slot = self.slots.entry(window).or_insert_with(|| {
+            *next_slot_id += 1;
+            Slot::new(*next_slot_id, display, pid, app)
+        });
+        if slot.app.is_empty() {
+            slot.app = app.to_string();
+        }
+        if slot.holder == display {
+            slot.purpose = Some(clean);
             true
         } else {
             false
@@ -545,6 +760,22 @@ impl Turns {
         waiter: DisplayId,
         now_ms: u64,
     ) -> u64 {
+        self.join_with_intent(window, holder, pid, app, waiter, Intent::default(), now_ms)
+    }
+
+    /// Like [`Turns::join`], storing the asking session's structured [`Intent`]
+    /// (`purpose`, `expect_secs`) (#412).
+    #[allow(clippy::too_many_arguments)]
+    pub fn join_with_intent(
+        &mut self,
+        window: WindowId,
+        holder: DisplayId,
+        pid: i32,
+        app: &str,
+        waiter: DisplayId,
+        intent: Intent,
+        now_ms: u64,
+    ) -> u64 {
         let next_slot_id = &mut self.next_slot_id;
         let slot = self.slots.entry(window).or_insert_with(|| {
             *next_slot_id += 1;
@@ -563,6 +794,12 @@ impl Turns {
                 w.in_flight = true;
                 w.last_call_ms = now_ms;
                 w.call_token = call_token;
+                if intent.purpose.is_some() {
+                    w.purpose = intent.purpose;
+                }
+                if intent.expect_secs.is_some() {
+                    w.expect_secs = intent.expect_secs;
+                }
             }
             None => slot.waiters.push(Waiter {
                 display: waiter,
@@ -570,6 +807,8 @@ impl Turns {
                 in_flight: true,
                 last_call_ms: now_ms,
                 call_token,
+                purpose: intent.purpose,
+                expect_secs: intent.expect_secs,
             }),
         }
         call_token
@@ -808,6 +1047,12 @@ pub struct Entry {
     pub from: Option<String>,
     pub ev: Option<Ev>,
     pub why: Option<Why>,
+    /// Holder's declared purpose (shown to waiting/checking sessions, #412).
+    pub purpose: Option<String>,
+    /// Holder's promised yield ETA in seconds (shown to waiting/checking sessions, #412).
+    pub eta: Option<u64>,
+    /// First waiter's declared intent (shown to the holder, #412).
+    pub want: Option<Want>,
 }
 
 impl Entry {
@@ -823,6 +1068,9 @@ impl Entry {
             from: None,
             ev: None,
             why: None,
+            purpose: None,
+            eta: None,
+            want: None,
         }
     }
 
@@ -846,6 +1094,22 @@ impl Entry {
         }
         if let Some(s) = self.s {
             out.push_str(&format!(r#","s":{s}"#));
+        }
+        if let Some(purpose) = &self.purpose {
+            out.push_str(&format!(r#","purpose":{}"#, text(purpose)));
+        }
+        if let Some(eta) = self.eta {
+            out.push_str(&format!(r#","eta":{eta}"#));
+        }
+        if let Some(want) = &self.want {
+            out.push_str(&format!(r#","want":{{"peer":{}"#, text(&want.peer)));
+            if let Some(purpose) = &want.purpose {
+                out.push_str(&format!(r#","purpose":{}"#, text(purpose)));
+            }
+            if let Some(s) = want.s {
+                out.push_str(&format!(r#","s":{s}"#));
+            }
+            out.push('}');
         }
         if let Some(from) = &self.from {
             out.push_str(&format!(r#","from":{}"#, text(from)));
@@ -945,25 +1209,41 @@ impl<H> Displays<H> {
     /// turn or line.
     pub fn turn_avail(&self, window: WindowId, now_ms: u64) -> Option<Avail> {
         let slot = self.turns.slot(window)?;
-        Some(avail(
+        Some(avail_with_promise(
             slot.turn,
             &self.turns.usage_of(slot.holder, window),
             slot.released,
+            slot.yield_at_ms,
+            slot.at_step_end,
             self.turn_holder(slot.holder),
             self.turns.idle(),
             now_ms,
         ))
     }
 
-    /// The first live waiter with a call in flight, and the live session
-    /// the window goes back to.
-    fn turn_parties(&self, slot: &Slot) -> (Option<DisplayId>, Option<DisplayId>) {
+    /// Pick the next live in-flight waiter, honoring short-visit priority
+    /// (`expect_seconds <= 30`) unless the earliest waiter has already waited
+    /// past [`SHORT_VISIT_STARVATION_MS`] (#412).
+    fn pick_waiter(&self, slot: &Slot, now_ms: u64) -> Option<DisplayId> {
         let live = |id: DisplayId| self.get(id).is_some_and(|d| d.is_live());
-        let first = slot
+        let eligible: Vec<&Waiter> = slot
             .waiters
             .iter()
-            .find(|w| w.in_flight && w.display != slot.holder && live(w.display))
-            .map(|w| w.display);
+            .filter(|w| w.in_flight && w.display != slot.holder && live(w.display))
+            .collect();
+        let first = eligible.first()?;
+        let starved = now_ms.saturating_sub(first.since_ms) >= SHORT_VISIT_STARVATION_MS;
+        if !starved && let Some(short) = eligible.iter().find(|w| w.is_short_visit()) {
+            return Some(short.display);
+        }
+        Some(first.display)
+    }
+
+    /// The first live waiter with a call in flight, and the live session
+    /// the window goes back to.
+    fn turn_parties(&self, slot: &Slot, now_ms: u64) -> (Option<DisplayId>, Option<DisplayId>) {
+        let live = |id: DisplayId| self.get(id).is_some_and(|d| d.is_live());
+        let first = self.pick_waiter(slot, now_ms);
         let from = slot.away.as_ref().map(|a| a.from).filter(|&f| live(f));
         (first, from)
     }
@@ -971,8 +1251,8 @@ impl<H> Displays<H> {
     /// Rules 10, 14, 15 for a holder whose display ended, or is about to:
     /// a window it took on a visit goes back, and one a session waits for
     /// goes on, unless the holder keeps it for the user's review.
-    fn turn_on_end(&self, window: WindowId, slot: &Slot) -> Next {
-        let (first, from) = self.turn_parties(slot);
+    fn turn_on_end(&self, window: WindowId, slot: &Slot, now_ms: u64) -> Next {
+        let (first, from) = self.turn_parties(slot, now_ms);
         let kept = self
             .get(slot.holder)
             .and_then(|d| d.records.get(&window))
@@ -984,7 +1264,7 @@ impl<H> Displays<H> {
         }
     }
 
-    /// Rules 10, 13, 14: where `window` goes next.
+    /// Rules 10, 13, 14 + #412 short visits: where `window` goes next.
     pub fn turn_next(&self, window: WindowId, now_ms: u64) -> Next {
         let Some(slot) = self.turns.slot(window) else {
             return Next::Stay;
@@ -993,14 +1273,47 @@ impl<H> Displays<H> {
             return Next::Stay;
         }
         if !self.get(slot.holder).is_some_and(|d| d.is_live()) {
-            return self.turn_on_end(window, slot);
+            return self.turn_on_end(window, slot, now_ms);
         }
-        let (first, from) = self.turn_parties(slot);
+        let (first, from) = self.turn_parties(slot, now_ms);
         let why = match self.turn_avail(window, now_ms) {
-            Some(Avail::Visit) if slot.turn == Turn::Free => Why::Free,
+            Some(Avail::Visit)
+                if slot.turn == Turn::Free
+                    || slot.at_step_end
+                    || slot.yield_at_ms.is_some_and(|at| now_ms >= at) =>
+            {
+                Why::Free
+            }
             Some(Avail::Visit) => Why::Idle,
             Some(Avail::Keep) => Why::Done,
-            _ => return Next::Stay,
+            _ => {
+                // Short visit (`expect_seconds <= 30`) jumps in between the
+                // holder's steps without waiting for the 30 s idle timeout, as
+                // long as no call is in flight, the holder is not in Takeover
+                // or Disconnect Grace, no future yield promise locks the window,
+                // and the window is not already away on a visit (#412).
+                let holder = self.turn_holder(slot.holder);
+                let usage = self.turns.usage_of(slot.holder, window);
+                let between_steps = usage.inputs == 0 && usage.reads == 0 && usage.waits == 0;
+                let locked_by_promise = slot.yield_at_ms.is_some_and(|at| now_ms < at);
+                if slot.away.is_none()
+                    && !holder.takeover
+                    && !holder.grace
+                    && between_steps
+                    && !locked_by_promise
+                {
+                    let live = |id: DisplayId| self.get(id).is_some_and(|d| d.is_live());
+                    if let Some(short) = slot.waiters.iter().find(|w| {
+                        w.in_flight
+                            && w.display != slot.holder
+                            && live(w.display)
+                            && w.is_short_visit()
+                    }) {
+                        return Next::To(short.display, Why::ShortVisit);
+                    }
+                }
+                return Next::Stay;
+            }
         };
         match (first, from) {
             (Some(to), _) => Next::To(to, why),
@@ -1023,7 +1336,7 @@ impl<H> Displays<H> {
     }
 
     fn leaves_by_turn(&self, id: DisplayId, w: WindowId, s: &Slot) -> bool {
-        s.holder == id && (s.moving || self.turn_on_end(w, s) != Next::Stay)
+        s.holder == id && (s.moving || self.turn_on_end(w, s, 0) != Next::Stay)
     }
 
     /// Rule 15: display `id` still has windows that go on by turn, or one
@@ -1094,6 +1407,21 @@ impl<H> Displays<H> {
         waiter: DisplayId,
         now_ms: u64,
     ) -> u64 {
+        self.turn_join_with_intent(window, holder, pid, app, waiter, Intent::default(), now_ms)
+    }
+
+    /// Like [`Displays::turn_join`], recording structured asker [`Intent`] (#412).
+    #[allow(clippy::too_many_arguments)]
+    pub fn turn_join_with_intent(
+        &mut self,
+        window: WindowId,
+        holder: DisplayId,
+        pid: i32,
+        app: &str,
+        waiter: DisplayId,
+        intent: Intent,
+        now_ms: u64,
+    ) -> u64 {
         let ours: Vec<DisplayId> = self
             .turns
             .slot(window)
@@ -1115,7 +1443,8 @@ impl<H> Displays<H> {
                 std::mem::replace(&mut first, false)
             });
         }
-        self.turns.join(window, holder, pid, app, waiter, now_ms)
+        self.turns
+            .join_with_intent(window, holder, pid, app, waiter, intent, now_ms)
     }
 
     /// The non-default turns and returns, for the ledger: the session a
@@ -1128,7 +1457,12 @@ impl<H> Displays<H> {
         };
         self.turns
             .slots()
-            .filter(|(_, s)| s.turn != Turn::Use || s.away.is_some() || s.from_key.is_some())
+            .filter(|(_, s)| {
+                s.turn != Turn::Use
+                    || s.purpose.is_some()
+                    || s.away.is_some()
+                    || s.from_key.is_some()
+            })
             .map(|(&window, s)| Saved {
                 holder: s.holder,
                 window,
@@ -1140,6 +1474,7 @@ impl<H> Displays<H> {
                     .as_ref()
                     .and_then(|a| key(a.from))
                     .or_else(|| s.from_key.clone()),
+                purpose: s.purpose.clone(),
             })
             .collect()
     }
@@ -1173,6 +1508,9 @@ impl<H> Displays<H> {
             }
             slot.turn = s.turn;
             slot.released = false;
+            slot.purpose = s.purpose.clone();
+            slot.yield_at_ms = None;
+            slot.at_step_end = false;
             slot.away = None;
             slot.from_key = s.from.clone().filter(|f| f != key);
             let usage = self.turns.usage.entry((holder, s.window)).or_default();
@@ -1202,6 +1540,7 @@ impl<H> Displays<H> {
                     from,
                     since_ms: now_ms,
                     turn: Turn::Use,
+                    purpose: None,
                     record: None,
                 });
             }
@@ -1279,7 +1618,13 @@ impl<H> Displays<H> {
         let prev_peer = prev_live.then(|| self.peer_of(prev)).flatten();
         let app = slot.app.clone();
         let prev_turn = slot.turn;
+        let prev_purpose = slot.purpose.clone();
         let slot = self.turns.slots.get_mut(&window).expect("checked");
+        let waiter_purpose = slot
+            .waiters
+            .iter()
+            .find(|w| w.display == to)
+            .and_then(|w| w.purpose.clone());
         let back = slot.away.take_if(|a| a.from == to);
         if why == Why::User {
             slot.away = None;
@@ -1288,6 +1633,7 @@ impl<H> Displays<H> {
                 from: prev,
                 since_ms: now_ms,
                 turn: prev_turn,
+                purpose: prev_purpose,
                 record,
             });
         }
@@ -1295,6 +1641,12 @@ impl<H> Displays<H> {
         slot.holder = to;
         slot.turn = back.as_ref().map_or(Turn::Use, |b| b.turn);
         slot.released = slot.turn == Turn::Free;
+        slot.purpose = back
+            .as_ref()
+            .and_then(|b| b.purpose.clone())
+            .or(waiter_purpose);
+        slot.yield_at_ms = None;
+        slot.at_step_end = false;
         slot.waiters.retain(|w| w.display != to);
         slot.moving = false;
         slot.move_token = None;
@@ -1391,8 +1743,16 @@ impl<H> Displays<H> {
                 let mut e = Entry::bare(w, &slot.app, St::of(slot.turn));
                 e.n = others.len();
                 if let Some(first) = others.first() {
-                    e.peer = self.peer_of(first.display);
+                    let peer_label = self.peer_of(first.display);
+                    e.peer = peer_label.clone();
                     e.s = Some(secs(first.since_ms));
+                    if first.purpose.is_some() || first.expect_secs.is_some() {
+                        e.want = Some(Want {
+                            peer: peer_label.unwrap_or_default(),
+                            purpose: first.purpose.clone(),
+                            s: first.expect_secs,
+                        });
+                    }
                 }
                 e.from = slot
                     .away
@@ -1404,12 +1764,16 @@ impl<H> Displays<H> {
                 let mut e = Entry::bare(w, &slot.app, St::Away);
                 e.peer = self.peer_of(slot.holder);
                 e.s = Some(secs(away.since_ms));
+                e.purpose = slot.purpose.clone();
+                e.eta = slot.eta_secs(now_ms);
                 Some(e)
             } else if let Some(waiter) = slot.waiters.iter().find(|x| x.display == reader) {
                 let mut e = Entry::bare(w, &slot.app, St::Wait);
                 e.peer = self.peer_of(slot.holder);
                 e.pst = Some(self.turn_pst(w, slot, now_ms));
                 e.s = Some(secs(waiter.since_ms));
+                e.purpose = slot.purpose.clone();
+                e.eta = slot.eta_secs(now_ms);
                 Some(e)
             } else {
                 None
@@ -1490,6 +1854,10 @@ impl<H> Displays<H> {
             _ => pst,
         });
         e.s = Some(s);
+        if let Some(slot) = self.turns.slot(window) {
+            e.purpose = slot.purpose.clone();
+            e.eta = slot.eta_secs(now_ms);
+        }
         Some(e)
     }
 }
@@ -2039,7 +2407,8 @@ mod tests {
                     pid: 30,
                     app: "WeCom".into(),
                     turn: Turn::Use,
-                    from: Some("holder".into())
+                    from: Some("holder".into()),
+                    purpose: None,
                 },
                 Saved {
                     holder: 8,
@@ -2047,7 +2416,8 @@ mod tests {
                     pid: 31,
                     app: "Notes".into(),
                     turn: Turn::Done,
-                    from: None
+                    from: None,
+                    purpose: None,
                 },
             ]
         );
@@ -2076,6 +2446,7 @@ mod tests {
             app: "WeCom".into(),
             turn,
             from: from.map(str::to_string),
+            purpose: None,
         }
     }
 
@@ -2566,5 +2937,149 @@ mod tests {
             d.turns.slot(123).is_none(),
             "dead source + ended destination cleanup must leave no stranded slot"
         );
+    }
+
+    #[test]
+    fn structured_intent_and_holder_promise_ride_on_turns_entries() {
+        let mut d = sessions();
+        let w = 42;
+        d.turns.set_turn_with(
+            7,
+            w,
+            30,
+            "Outlook",
+            Turn::Free,
+            Promise {
+                in_seconds: Some(90),
+                at_step_end: false,
+            },
+            Some("batch:   save   mail   attachments and more than forty characters total"),
+            1_000,
+        );
+        // Purpose is normalized and capped at 40 chars.
+        let holder_purpose = d
+            .turns
+            .slot(w)
+            .unwrap()
+            .purpose
+            .as_deref()
+            .unwrap()
+            .to_string();
+        assert_eq!(holder_purpose.chars().count(), PURPOSE_MAX);
+        assert!(holder_purpose.starts_with("batch: save mail attachments"));
+
+        // Asker joins with intent (long task, 120 s).
+        let intent = Intent::from_raw(Some("export quarterly report"), Some(120));
+        d.turn_join_with_intent(w, 7, 30, "Outlook", 8, intent, 10_000);
+        // Holder is still busy within its 90 s promise.
+        d.turns.touch(7, w, 10_000);
+        assert_eq!(d.turn_next(w, 10_000), Next::Stay);
+
+        // Waiter sees holder's purpose and remaining eta (~81 s).
+        let waiter_entries = d.turn_entries(8, Some(w), 10_000);
+        assert_eq!(waiter_entries.len(), 1);
+        assert_eq!(waiter_entries[0].pst, Some(Pst::Use));
+        assert_eq!(waiter_entries[0].eta, Some(81));
+        assert_eq!(
+            waiter_entries[0].purpose.as_deref(),
+            Some(holder_purpose.as_str())
+        );
+        let waiter_json = waiter_entries[0].json();
+        assert!(waiter_json.contains(r#""eta":81"#), "{waiter_json}");
+        assert!(waiter_json.contains(r#""purpose":"#), "{waiter_json}");
+
+        // Holder sees waiter's structured `want: {peer, purpose, s}`.
+        let holder_entries = d.turn_entries(7, Some(w), 10_000);
+        assert_eq!(holder_entries.len(), 1);
+        let want = holder_entries[0].want.as_ref().expect("want present");
+        assert_eq!(want.purpose.as_deref(), Some("export quarterly report"));
+        assert_eq!(want.s, Some(120));
+        let holder_json = holder_entries[0].json();
+        assert!(
+            holder_json.contains(
+                r#""want":{"peer":"Codex · Send report","purpose":"export quarterly report","s":120}"#
+            ),
+            "{holder_json}"
+        );
+
+        // Once the 90 s promise matures (at 91_000 ms), the window yields even
+        // though the holder touched it 1 s earlier.
+        d.turns.touch(7, w, 90_000);
+        assert_eq!(d.turn_next(w, 91_000), Next::To(8, Why::Free));
+    }
+
+    #[test]
+    fn at_step_end_promise_yields_right_after_input_finishes() {
+        let mut d = sessions();
+        let w = 43;
+        d.turns.call_start(7, Some(w), Call::Input, 1_000);
+        d.turns.set_turn_with(
+            7,
+            w,
+            30,
+            "WeCom",
+            Turn::Free,
+            Promise {
+                in_seconds: None,
+                at_step_end: true,
+            },
+            Some("sending reply"),
+            1_000,
+        );
+        d.turn_join_with_intent(w, 7, 30, "WeCom", 8, Intent::default(), 1_100);
+        // Never cuts short the in-flight input call.
+        assert_eq!(d.turn_next(w, 1_100), Next::Stay);
+        assert_eq!(d.turn_entries(8, Some(w), 1_100)[0].eta, Some(0));
+
+        // The moment the input call ends, yields immediately (no 30 s delay).
+        d.turns.call_end(7, Some(w), Call::Input, 1_200);
+        assert_eq!(d.turn_next(w, 1_200), Next::To(8, Why::Free));
+    }
+
+    #[test]
+    fn short_visit_jumps_in_between_steps_and_returns_automatically() {
+        let mut d = sessions();
+        let w = 44;
+        // Holder 7 just touched the window 2 s ago (normally waits 30 s idle).
+        d.turns.touch(7, w, 10_000);
+        // Long waiter 8 joins first (120 s): must wait.
+        d.turn_join_with_intent(
+            w,
+            7,
+            30,
+            "Outlook",
+            8,
+            Intent::from_raw(Some("long export"), Some(120)),
+            11_000,
+        );
+        assert_eq!(d.turn_next(w, 12_000), Next::Stay);
+
+        // Short waiter 9 joins (10 s <= 30 s): jumps in right between steps!
+        d.turn_join_with_intent(
+            w,
+            7,
+            30,
+            "Outlook",
+            9,
+            Intent::from_raw(Some("1 click"), Some(10)),
+            12_000,
+        );
+        assert_eq!(d.turn_next(w, 12_000), Next::To(9, Why::ShortVisit));
+
+        // Never interrupts an in-flight input or read call.
+        d.turns.call_start(7, Some(w), Call::Input, 12_000);
+        assert_eq!(d.turn_next(w, 12_000), Next::Stay);
+        d.turns.call_end(7, Some(w), Call::Input, 12_100);
+        assert_eq!(d.turn_next(w, 12_100), Next::To(9, Why::ShortVisit));
+
+        // Moving with ShortVisit records `away` back to 7 and adopts 9's purpose.
+        d.turn_moved(w, 9, Why::ShortVisit, None, 12_100);
+        assert_eq!(d.turns.slot(w).unwrap().away.as_ref().unwrap().from, 7);
+        assert_eq!(d.turns.slot(w).unwrap().purpose.as_deref(), Some("1 click"));
+
+        // When 9 finishes (`done`) and 8 is no longer in flight, window returns to 7.
+        d.turns.leave_call(w, 8, 12_200);
+        d.turns.set_turn(9, w, 30, "Outlook", Turn::Done);
+        assert_eq!(d.turn_next(w, 12_300), Next::Back(7, Why::Done));
     }
 }

@@ -94,6 +94,10 @@ impl HelpCard {
                     "These {n} clicks had no effect in the background.",
                     "这 {n} 次点击在后台未生效。"
                 ),
+                (n, Kind::Direct) => tf!(
+                    "These {n} actions act directly on your screen.",
+                    "这 {n} 个操作需要直接使用你的屏幕。"
+                ),
                 (n, _) => tf!(
                     "These {n} actions need your mouse.",
                     "这 {n} 个操作需要你的鼠标。"
@@ -369,9 +373,18 @@ pub fn request_text(
     input: &crate::input_queue::InputQueue,
     request: &agent_screen_model::input_queue::Request,
 ) -> String {
-    match input.plan(request.id) {
+    let base = match input.plan(request.id) {
         Some(plan) => plan_text(plan),
         None => request.reason.clone(),
+    };
+    match (&request.purpose, request.expect_secs) {
+        (Some(purpose), Some(s)) => tf!(
+            "{base} · {purpose} (~{s} s)",
+            "{base} · {purpose}（约 {s} 秒）"
+        ),
+        (Some(purpose), None) => format!("{base} · {purpose}"),
+        (None, Some(s)) => tf!("{base} (~{s} s)", "{base}（约 {s} 秒）"),
+        (None, None) => base,
     }
 }
 
@@ -543,6 +556,7 @@ enum Kind {
     Drags,
     Clicks,
     Menus,
+    Direct,
     Mixed,
 }
 
@@ -550,11 +564,7 @@ fn kind(plan: Option<&Plan>) -> Kind {
     match plan {
         Some(Plan::Click(_)) => Kind::Clicks,
         Some(Plan::MenuItem(_)) => Kind::Menus,
-        Some(Plan::Direct(d)) => match d.action {
-            crate::input_queue::DirectAction::Click { .. } => Kind::Clicks,
-            crate::input_queue::DirectAction::Drag { .. } => Kind::Drags,
-            _ => Kind::Mixed,
-        },
+        Some(Plan::Direct(_)) => Kind::Direct,
         _ => Kind::Drags,
     }
 }
@@ -789,6 +799,10 @@ pub fn queue_title(view: &QueueView) -> String {
         (Phase::Asking { .. }, None) if kind == Kind::Clicks => tf!(
             "{k} agents want your mouse for {n} clicks",
             "{k} 个 agent 想用你的鼠标做 {n} 次点击"
+        ),
+        (Phase::Asking { .. }, None) if kind == Kind::Direct => tf!(
+            "{k} agents need your screen",
+            "{k} 个 agent 需要使用你的屏幕"
         ),
         (Phase::Asking { .. }, None) => tf!(
             "{k} agents want your mouse for {n} actions",
