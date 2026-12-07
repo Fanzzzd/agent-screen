@@ -62,12 +62,18 @@ impl LatestPhoneFrame {
         self.frame_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Publish `pb` only while `broken` is false, synchronized under `self.buffer`
-    /// so [`LatestPhoneFrame::halt`] establishes a strict barrier: once `halt`
-    /// returns, no in-flight output callback can publish another frame.
-    fn store_if_active(&self, pb: CVPixelBuffer, broken: &AtomicBool) -> bool {
+    /// Publish `pb` only while `installed` is true and `broken` is false,
+    /// synchronized under `self.buffer` so an un-installed replacement never
+    /// publishes before registration and [`LatestPhoneFrame::halt`] establishes
+    /// a strict barrier once stopped.
+    fn store_if_active(
+        &self,
+        pb: CVPixelBuffer,
+        installed: &AtomicBool,
+        broken: &AtomicBool,
+    ) -> bool {
         let mut guard = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
-        if broken.load(Ordering::Acquire) {
+        if !installed.load(Ordering::Acquire) || broken.load(Ordering::Acquire) {
             return false;
         }
         *guard = Some(SendPixelBuffer(pb));
@@ -102,6 +108,10 @@ struct WindowCapture {
     window_id: u32,
     pixels: (u32, u32),
     fps: i32,
+    /// Set to `true` only after the main thread verifies generation/wants and
+    /// stops any previous transport, so a replacement capture never publishes
+    /// frames before registration or after unsubscribe.
+    installed: Arc<AtomicBool>,
     broken: Arc<AtomicBool>,
     latest: Arc<LatestPhoneFrame>,
 }
@@ -130,6 +140,7 @@ impl WindowCapture {
             .build()
             .map_err(|e| e.to_string())?;
 
+        let installed = Arc::new(AtomicBool::new(false));
         let broken = Arc::new(AtomicBool::new(false));
         let broken_flag = broken.clone();
         let delegate =
@@ -145,12 +156,14 @@ impl WindowCapture {
         let mut stream = SCStream::new_with_delegate(&filter, &config, delegate)
             .map_err(|e| format!("SCStream creation failed: {e}"))?;
 
+        let installed_out = installed.clone();
         let broken_out = broken.clone();
         let latest_out = latest.clone();
         stream
             .add_output_handler(
                 move |sample: CMSampleBuffer, kind: SCStreamOutputType| {
-                    if broken_out.load(Ordering::Acquire)
+                    if !installed_out.load(Ordering::Acquire)
+                        || broken_out.load(Ordering::Acquire)
                         || kind != SCStreamOutputType::Screen
                         || sample.frame_status() != Some(SCFrameStatus::Complete)
                     {
@@ -162,7 +175,7 @@ impl WindowCapture {
                     }
                     let buffer =
                         unsafe { CVPixelBuffer::wrap_under_get_rule(raw as CVPixelBufferRef) };
-                    if latest_out.store_if_active(buffer, &broken_out) {
+                    if latest_out.store_if_active(buffer, &installed_out, &broken_out) {
                         on_frame();
                     }
                 },
@@ -179,6 +192,7 @@ impl WindowCapture {
             window_id,
             pixels,
             fps,
+            installed,
             broken,
             latest,
         })
@@ -951,6 +965,7 @@ impl PhoneStreams {
                                         if let Some(mut old) = entry.transport.take() {
                                             old.stop_now();
                                         }
+                                        cap.installed.store(true, Ordering::Release);
                                         let window_broken =
                                             (cap.broken.clone(), cap.latest.clone());
                                         entry.transport = Some(ActiveTransport {
