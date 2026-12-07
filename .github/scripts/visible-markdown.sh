@@ -6,8 +6,9 @@
 #   closed only by the same character at least as many times with nothing
 #   but spaces after.
 # - An indented code block starts with 4 spaces or a tab after a blank
-#   line, outside a list (an indented line in a list continues the item),
-#   and runs until a line that isn't indented and isn't blank.
+#   line outside a list, or 4 columns past the item's content inside one
+#   (a less indented line continues the item), and runs until a line
+#   that isn't indented and isn't blank.
 # - Comments are cut only outside code, a <!-- inside an inline code span
 #   opens none, and an unclosed <!-- hides the rest, as GitHub renders it.
 # Usage: visible-markdown.sh < body.md
@@ -84,7 +85,15 @@ function closer(s, n,   i, m) {
   isblank = line ~ /^[ \t]*$/
   # No {m,n} intervals: the mawk on Ubuntu rejects them.
   indented = line ~ /^(    |\t| \t|  \t|   \t)/
-  if (indented && !isblank && (code || (blank && !inlist))) {
+  # Leading width, a tab counting to the next multiple of 4.
+  w = 0
+  for (k = 1; k <= length(line); k++) {
+    ch = substr(line, k, 1)
+    if (ch == " ") w++
+    else if (ch == "\t") w += 4 - w % 4
+    else break
+  }
+  if (!isblank && ((code && indented) || (blank && (!inlist ? indented : w >= cindent + 4)))) {
     code = 1
     print ""
     next
@@ -94,6 +103,15 @@ function closer(s, n,   i, m) {
   # after a blank one that is neither indented nor a new item.
   item = rest ~ /^([-*+]|[0-9]+[.)])$/ || rest ~ /^([-*+]|[0-9]+[.)])[ \t]/
   if (!indented) inlist = item || (inlist && !blank)
+  # The content of an item starts after its marker and 1 to 4 spaces; with
+  # none or more than 4, it starts 1 space after the marker.
+  if (item) {
+    match(rest, /^([-*+]|[0-9]+[.)])/)
+    m = RLENGTH
+    sp = lead(substr(rest, m + 1), " ")
+    if (sp < 1 || sp > 4 || sp == length(rest) - m) sp = 1
+    cindent = w + m + sp
+  }
   code = 0
   blank = 0
   c = substr(rest, 1, 1)

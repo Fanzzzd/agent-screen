@@ -89,6 +89,7 @@ expect "an attachment URL with only a query" fail "$(table '![b](https://github.
 expect "an attachment URL with only a fragment" fail "$(table '![b](https://github.com/user-attachments/assets/#b)' '![a](https://user-images.githubusercontent.com/#a)')" "$ui"
 expect "a surface of empty HTML tags" fail "$(printf '| Surface | Before | After |\n| --- | --- | --- |\n| <span></span> | ![b](%s) | ![a](%s) |\n' "$a" "$b")" "$ui"
 expect "a delimiter row of 2 cells" fail "$(printf '| Surface | Before | After |\n| --- | --- |\n| Viewer | ![b](%s) | ![a](%s) |\n' "$a" "$b")" "$ui"
+expect "a delimiter row of 4 cells" fail "$(printf '| Surface | Before | After |\n| --- | --- | --- | --- |\n| Viewer | ![b](%s) | ![a](%s) |\n' "$a" "$b")" "$ui"
 expect "a line with no pipe is still a row" fail "$(bare_table "![b]($a)" "![a]($b)")
 Peek without screenshots" "$ui"
 expect "a heading ends the table" pass "$(bare_table "![b]($a)" "![a]($b)")

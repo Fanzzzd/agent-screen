@@ -40,8 +40,8 @@ plain() { trim "$(tr -d '`*_~' <<<"$1" | sed 's/<[^>]*>//g')"; }
 
 shopt -s nocasematch
 header_re='^[[:space:]]*\|?[[:space:]]*Surface[[:space:]]*\|[[:space:]]*Before[[:space:]]*\|[[:space:]]*After[[:space:]]*\|?[[:space:]]*$'
-# At least 3 cells, one per column.
-delim_re='^[[:space:]]*\|?[[:space:]]*:?-+:?[[:space:]]*(\|[[:space:]]*:?-+:?[[:space:]]*){2,}\|?[[:space:]]*$'
+# Exactly 3 cells, one per header column, as GFM requires.
+delim_re='^[[:space:]]*\|?[[:space:]]*:?-+:?[[:space:]]*(\|[[:space:]]*:?-+:?[[:space:]]*){2}\|?[[:space:]]*$'
 # GFM ends a table at a blank line or at a line that starts another block
 # (a heading, quote, list, rule or, with no pipe, an HTML block). Any
 # other line, with or without a pipe, is one of its rows.

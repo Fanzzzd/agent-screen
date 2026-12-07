@@ -109,6 +109,12 @@ expect "Not needed in a tab-indented code block" fail "$(printf '\t- [x] Not nee
 expect "Not needed nested in a list" pass "- Changeset
 
     - [x] Not needed" "$app"
+expect "Not needed in a code block nested in a list" fail "- Notes
+
+      - [x] Not needed" "$app"
+expect "Not needed in a list nested 2 deep" pass "- Notes
+
+  - [x] Not needed" "$app"
 expect "Not needed mid-line" fail "I think - [x] Not needed" "$app"
 expect "Not needed with no box" fail "- Not needed" "$app"
 expect "no description" fail "" "$app"
