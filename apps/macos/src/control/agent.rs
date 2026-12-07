@@ -6012,6 +6012,17 @@ async fn wait_for_window(
         }
         match autonomy::decide(mode, autonomy::Crossing::UserWindow, subject, &hands) {
             autonomy::Decision::Go => {
+                // Remove the wait synchronously on the main thread and check
+                // one last time for a Keep/HandOver answer before starting the
+                // move, so Keep can never be accepted once Auto commits (#414).
+                core.update(cx, |c, cx| c.end_window_wait(id, serial, cx));
+                match answer.try_recv() {
+                    Ok(None) => {}
+                    ready => {
+                        buffered_answer = Some(ready);
+                        continue;
+                    }
+                }
                 break take_by_mode(core, id, initial, window.clone(), mode, Some(seq), cx)
                     .await
                     .map(|reply| ByMode::Took(reply, target));
@@ -7210,6 +7221,11 @@ async fn ask_window(
         if !same_live(cx) {
             return Err(ended_during_lifetime(core, id, initial, cx));
         }
+        if core.read_with(cx, |c, _| c.displays.owned_elsewhere(id, target)) {
+            return Err(ControlError::failed(format!(
+                "another session took the {app} window before the handover completed; call place_window again to request it from that session"
+            )));
+        }
         let there = off(cx, move || {
             windows::on_display(id).iter().any(|w| w.target == target)
         })
@@ -7778,7 +7794,8 @@ async fn transfer_window_inner(
         // standard commit block so ownership and Window Turn visit return
         // state (`turn_moved_if`) both match physical placement (ADR 0030, #414).
     }
-    let ended_err = core.update(cx, |c, cx| {
+    let from_lifetime = moved.from_lifetime;
+    let (ended_err, kick_turn, release_from) = core.update(cx, |c, cx| {
         let same_lt = same_lifetime_in(c, to, to_initial);
         let same_live = to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt));
         let same_move = move_token.is_none_or(|tok| c.displays.turns.is_moving_token(w, tok));
@@ -7792,21 +7809,55 @@ async fn transfer_window_inner(
             let from_same_lt = c
                 .displays
                 .get(from)
-                .is_some_and(|d| d.lifetime == moved.from_lifetime);
-            if let Some(tok) = move_token {
-                c.displays.turns.stop_moving(w, tok);
-            }
-            if same_move && !from_same_lt {
-                c.displays.turns.forget(w);
+                .is_some_and(|d| d.lifetime == from_lifetime);
+            let mut kick_turn = false;
+            if same_move && same_lt {
+                // The window physically landed on `to` before `to` ended during
+                // settling: commit `turn_moved_if` onto `to` so its return
+                // obligation (`away`) is preserved and the mover immediately
+                // sends the visit back to `from` (ADR 0030, #414).
+                if let Some(record) = back
+                    && let Some(d) = c.displays.get_mut(to)
+                {
+                    d.records.insert(w, record);
+                }
+                let now = c.elapsed_ms();
+                let _ = c.displays.turn_moved_if(
+                    w,
+                    to,
+                    why,
+                    record,
+                    now,
+                    move_token,
+                    Some(from_lifetime),
+                );
+                kick_turn = true;
+            } else {
+                if let Some(tok) = move_token {
+                    c.displays.turns.stop_moving(w, tok);
+                }
+                if same_move && !from_same_lt {
+                    c.displays.turns.forget(w);
+                } else if same_move && from_same_lt {
+                    c.displays.undo_transfer(moved);
+                }
             }
             cx.notify();
-            return Some(ended_during_lifetime_in(c, to, to_initial));
+            return (
+                Some(ended_during_lifetime_in(c, to, to_initial)),
+                kick_turn,
+                kick_turn && from_same_lt,
+            );
         }
         if !same_move {
             cx.notify();
-            return Some(ControlError::failed(format!(
-                "the {app} window was taken back or moved by a newer turn before the transfer completed"
-            )));
+            return (
+                Some(ControlError::failed(format!(
+                    "the {app} window was taken back or moved by a newer turn before the transfer completed"
+                ))),
+                false,
+                false,
+            );
         }
         if let Some(record) = back
             && let Some(d) = c.displays.get_mut(to)
@@ -7821,11 +7872,26 @@ async fn transfer_window_inner(
             record,
             now,
             move_token,
-            Some(moved.from_lifetime),
+            Some(from_lifetime),
         );
         cx.notify();
-        None
+        (None, false, false)
     });
+    if release_from {
+        release_hold_on(from, w);
+        core.update(cx, |c, cx| {
+            if c.displays
+                .get(from)
+                .is_some_and(|d| d.lifetime == from_lifetime)
+            {
+                let _ = c.input_queue.window_given(from, w);
+                cx.notify();
+            }
+        });
+    }
+    if kick_turn {
+        super::turn::kick(core, cx);
+    }
     if let Some(err) = ended_err {
         return Err(err);
     }
@@ -7834,7 +7900,7 @@ async fn transfer_window_inner(
     let from_same_lt = core.read_with(cx, |c, _| {
         c.displays
             .get(from)
-            .is_some_and(|d| d.lifetime == moved.from_lifetime)
+            .is_some_and(|d| d.lifetime == from_lifetime)
     });
     if from_same_lt {
         release_hold_on(from, w);
@@ -7842,7 +7908,7 @@ async fn transfer_window_inner(
             let stopped = if c
                 .displays
                 .get(from)
-                .is_some_and(|d| d.lifetime == moved.from_lifetime)
+                .is_some_and(|d| d.lifetime == from_lifetime)
             {
                 c.input_queue.window_given(from, w)
             } else {
@@ -7861,7 +7927,14 @@ async fn transfer_window_inner(
         "window {w} ({app}) moved from display {from} ({label}) to display {to}, another session's ({})",
         why.as_str()
     );
-    guard_placed_with(core, target, to, move_auth.map(MoveAuth::for_retry), cx);
+    guard_placed_with(
+        core,
+        target,
+        to,
+        move_auth.map(MoveAuth::for_retry),
+        request_seq,
+        cx,
+    );
     let mut reply = Map::from_iter([("takenFrom".into(), json!(label))]);
     if handed_over {
         reply.insert("handedOver".into(), Value::Bool(true));
@@ -8026,6 +8099,12 @@ async fn hand_over(
             .unwrap_or_default()
     );
     let mode_moved = mode_check.is_some();
+    let guard_auth = mode_check
+        .as_ref()
+        .map(|(bundle, in_transit)| MoveAuth::UserWindow {
+            bundle: bundle.clone(),
+            in_transit: *in_transit,
+        });
     let placed = off(cx, move || {
         windows::place_handed_over_if(target, id, screen.as_deref(), seen, || {
             live_flag.load(std::sync::atomic::Ordering::Acquire)
@@ -8122,7 +8201,7 @@ async fn hand_over(
             "the user took the {app_name} window back while it moved; it stays theirs"
         )));
     }
-    guard_placed(core, target, id, cx);
+    guard_placed_with(core, target, id, guard_auth, request_seq, cx);
     Ok(Map::from_iter([
         ("handedOver".into(), Value::Bool(true)),
         ("by".into(), json!(by)),
@@ -8680,6 +8759,11 @@ enum MoveAuth {
     /// Post-placement retry of a Review Display transfer: also refuses to pull
     /// a bounced window while the user is pressing on it (ADR 0025, #414).
     ReviewRetry(Option<String>),
+    /// Automatic User Window placement under Auto/YOLO (#414).
+    UserWindow {
+        bundle: Option<String>,
+        in_transit: bool,
+    },
     /// Mover-driven Window Turn transfer to a waiting session (#414).
     TurnWaiter(Option<String>),
 }
@@ -8688,6 +8772,9 @@ impl MoveAuth {
     fn for_retry(self) -> Self {
         match self {
             MoveAuth::Review(b) | MoveAuth::ReviewRetry(b) => MoveAuth::ReviewRetry(b),
+            MoveAuth::UserWindow { bundle, in_transit } => {
+                MoveAuth::UserWindow { bundle, in_transit }
+            }
             MoveAuth::TurnWaiter(b) => MoveAuth::TurnWaiter(b),
         }
     }
@@ -8698,6 +8785,9 @@ impl MoveAuth {
             MoveAuth::ReviewRetry(b) => {
                 !crate::mac::activity::pressed_on(window)
                     && crate::autonomy::review_window_allowed_now(window, b.as_deref())
+            }
+            MoveAuth::UserWindow { bundle, in_transit } => {
+                crate::autonomy::user_window_allowed_now(window, bundle.as_deref(), *in_transit)
             }
             MoveAuth::TurnWaiter(b) => {
                 crate::autonomy::unrestricted() || !crate::autonomy::is_protected_raw(b.as_deref())
@@ -12458,7 +12548,7 @@ async fn replacement(
 /// moves it again after that, so it would stay on the user's screen. Stops
 /// once the user takes the window back.
 fn guard_placed(core: &Entity<Core>, target: WindowTarget, id: DisplayId, cx: &mut AsyncApp) {
-    guard_placed_with(core, target, id, None, cx);
+    guard_placed_with(core, target, id, None, None, cx);
 }
 
 fn guard_placed_with(
@@ -12466,6 +12556,7 @@ fn guard_placed_with(
     target: WindowTarget,
     id: DisplayId,
     move_auth: Option<MoveAuth>,
+    request_seq: Option<u64>,
     cx: &mut AsyncApp,
 ) {
     let Some(initial) = core.read_with(cx, |c, _| {
@@ -12479,13 +12570,14 @@ fn guard_placed_with(
     let core = core.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
         let still_ours = |c: &Core| {
-            c.displays.get(id).is_some_and(|d| {
-                (d.kind, d.lifetime) == initial
-                    && d.is_live()
-                    && !d.takeover
-                    && d.records.contains_key(&target.window_id)
-                    && !d.returned.contains(&target.window_id)
-            })
+            request_seq.is_none_or(|s| c.is_current_window_request(id, s))
+                && c.displays.get(id).is_some_and(|d| {
+                    (d.kind, d.lifetime) == initial
+                        && d.is_live()
+                        && !d.takeover
+                        && d.records.contains_key(&target.window_id)
+                        && !d.returned.contains(&target.window_id)
+                })
         };
         // 3 s of looking, not counting while displays change, up to 10 s.
         let mut looks = 0;
@@ -12507,6 +12599,9 @@ fn guard_placed_with(
             // to keep. Pause during Takeover or while the Viewer is actively
             // dragging/watching this window.
             let (same_live_recorded, in_takeover) = core.read_with(cx, |c, _| {
+                if request_seq.is_some_and(|s| !c.is_current_window_request(id, s)) {
+                    return (false, false);
+                }
                 c.displays.get(id).map_or((false, false), |d| {
                     let live = (d.kind, d.lifetime) == initial
                         && d.is_live()
@@ -12570,7 +12665,7 @@ fn guard_placed_with(
                     Some(initial),
                     move_auth.clone(),
                     None,
-                    None,
+                    request_seq,
                     cx,
                 )
                 .await;

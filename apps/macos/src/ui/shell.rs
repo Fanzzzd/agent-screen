@@ -9537,6 +9537,23 @@ impl Shell {
                         if request_seq.is_some_and(|s| !core.is_current_window_request(id, s)) {
                             return None;
                         }
+                        // A deferred Window Request card asked for a user window;
+                        // if another display took it while `home_of` ran, refuse
+                        // to steal it with `Authority::User` without a card naming
+                        // the new holder (#414).
+                        if request_seq.is_some()
+                            && (core.displays.list.iter().any(|d| {
+                                d.id != id
+                                    && core.displays.transit.display != Some(d.id)
+                                    && d.holds(target)
+                            }) || core
+                                .displays
+                                .turns
+                                .slot(target.window_id)
+                                .is_some_and(|s| s.holder != id))
+                        {
+                            return None;
+                        }
                         let lt = core.displays.get(id)?.lifetime;
                         let live_flag = core.live_flag(id, lt)?;
                         let seq_guard = request_seq.map(|s| (core.window_request_atomic(id), s));
