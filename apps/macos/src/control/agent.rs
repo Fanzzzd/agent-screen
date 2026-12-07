@@ -7085,6 +7085,7 @@ async fn ask_window(
             agent_screen_model::request::RequestId,
             futures::channel::oneshot::Receiver<Resolution>,
             futures::channel::oneshot::Receiver<()>,
+            bool,
         ),
     }
     let opened = core.update(cx, |c, cx| {
@@ -7096,6 +7097,7 @@ async fn ask_window(
                 "your request for the {app} window was withdrawn: you asked for another window"
             )));
         }
+        let mut watch_unlock = false;
         if live_held {
             if !c.autonomy.protected(init_bundle.as_deref()) {
                 // `No restrictions` turned back on before the card opened: go
@@ -7105,6 +7107,10 @@ async fn ask_window(
                 cx.notify();
                 return Ok(Open::TakeTurn);
             }
+            // Refresh the asking reason when a card names a protected live
+            // holder (e.g. after `Asked::Again` switches holders) (#414).
+            c.window_notes
+                .insert(id, crate::autonomy::CardNote::Protected(app.clone()));
         } else {
             let live_mode = crate::autonomy::mode();
             let mut live_hands = init_hands;
@@ -7131,7 +7137,9 @@ async fn ask_window(
                     return Ok(Open::WaitInAuto);
                 }
                 _ => {
-                    match card_note(live_mode, crossing, subject, &live_hands, &app) {
+                    let note = card_note(live_mode, crossing, subject, &live_hands, &app);
+                    watch_unlock = note == Some(crate::autonomy::CardNote::ScreenLocked);
+                    match note {
                         Some(n) => c.window_notes.insert(id, n),
                         None => c.window_notes.remove(&id),
                     };
@@ -7144,9 +7152,9 @@ async fn ask_window(
             .request_window(id, named, held.clone())
             .ok_or_else(|| ended_during_lifetime_in(c, id, initial))?;
         cx.notify();
-        Ok(Open::Card(request, answer, watch))
+        Ok(Open::Card(request, answer, watch, watch_unlock))
     })?;
-    let (request, answer, mode_watch) = match opened {
+    let (request, answer, mode_watch, mut watch_unlock) = match opened {
         Open::TakeTurn => {
             return Ok(Asked::TakeTurn {
                 remaining: until
@@ -7166,7 +7174,9 @@ async fn ask_window(
                     .max(1.0),
             });
         }
-        Open::Card(request, answer, mode_watch) => (request, answer, mode_watch),
+        Open::Card(request, answer, mode_watch, watch_unlock) => {
+            (request, answer, mode_watch, watch_unlock)
+        }
     };
     let mut answer = answer.fuse();
     let mut mode_watch = mode_watch.fuse();
@@ -7175,21 +7185,32 @@ async fn ask_window(
         enum WaitEvent {
             Answered(Resolution),
             ModeChanged(bool),
+            PollUnlock,
             Timeout,
         }
+        let now = Instant::now();
+        let poll_due = watch_unlock.then(|| {
+            now + Duration::from_millis(agent_screen_model::user_activity::WAITING_SAMPLE_MS)
+        });
+        let is_poll = poll_due.is_some_and(|p| p < until);
+        let next_wake = if is_poll {
+            poll_due.expect("checked")
+        } else {
+            until
+        };
         let timer = cx
             .background_executor()
-            .timer(until.saturating_duration_since(Instant::now()));
+            .timer(next_wake.saturating_duration_since(now));
         let event = if mode_watch_closed {
             futures::select_biased! {
                 res = answer => WaitEvent::Answered(res.unwrap_or(Resolution::Ended)),
-                _ = FutureExt::fuse(timer) => WaitEvent::Timeout,
+                _ = FutureExt::fuse(timer) => if is_poll { WaitEvent::PollUnlock } else { WaitEvent::Timeout },
             }
         } else {
             futures::select_biased! {
                 res = answer => WaitEvent::Answered(res.unwrap_or(Resolution::Ended)),
                 woken = mode_watch => WaitEvent::ModeChanged(woken.is_ok()),
-                _ = FutureExt::fuse(timer) => WaitEvent::Timeout,
+                _ = FutureExt::fuse(timer) => if is_poll { WaitEvent::PollUnlock } else { WaitEvent::Timeout },
             }
         };
         match event {
@@ -7214,10 +7235,12 @@ async fn ask_window(
             WaitEvent::ModeChanged(false) => {
                 mode_watch_closed = true;
             }
-            WaitEvent::ModeChanged(true) => {
-                // Re-arm before awaiting off-thread reads so back-to-back
-                // toggles are never missed.
-                mode_watch = core.update(cx, |c, _| c.watch_autonomy()).fuse();
+            WaitEvent::ModeChanged(true) | WaitEvent::PollUnlock => {
+                if matches!(event, WaitEvent::ModeChanged(true)) {
+                    // Re-arm before awaiting off-thread reads so back-to-back
+                    // toggles are never missed.
+                    mode_watch = core.update(cx, |c, _| c.watch_autonomy()).fuse();
+                }
                 let check_activity = held.is_none();
                 let (bundle, hands, in_use, pressed) = off(cx, move || {
                     let bundle = app::bundle_id(target.pid);
@@ -7266,7 +7289,7 @@ async fn ask_window(
                 enum WakeAction {
                     Go,
                     WaitInAuto,
-                    KeepCard,
+                    KeepCard(bool),
                 }
                 let action = core.update(cx, |c, cx| {
                     let live_mode = crate::autonomy::mode();
@@ -7292,7 +7315,7 @@ async fn ask_window(
                             cx.notify();
                             return WakeAction::Go;
                         }
-                        return WakeAction::KeepCard;
+                        return WakeAction::KeepCard(false);
                     }
                     if decision == autonomy::Decision::WaitWindow && held.is_none() {
                         let withdrew = initial.is_some_and(|(_, lt)| {
@@ -7303,9 +7326,10 @@ async fn ask_window(
                             cx.notify();
                             return WakeAction::WaitInAuto;
                         }
-                        return WakeAction::KeepCard;
+                        return WakeAction::KeepCard(false);
                     }
                     let note = card_note(live_mode, crossing, subject, &live_hands, &app);
+                    let still_locked = note == Some(crate::autonomy::CardNote::ScreenLocked);
                     let still_ours = initial.is_some_and(|(_, lt)| {
                         c.displays.get(id).is_some_and(|d| {
                             d.lifetime == lt
@@ -7322,7 +7346,7 @@ async fn ask_window(
                         };
                         cx.notify();
                     }
-                    WakeAction::KeepCard
+                    WakeAction::KeepCard(still_ours && still_locked)
                 });
                 match action {
                     WakeAction::Go => {
@@ -7336,7 +7360,9 @@ async fn ask_window(
                             .max(1.0);
                         return Ok(Asked::WaitInAuto { remaining });
                     }
-                    WakeAction::KeepCard => {}
+                    WakeAction::KeepCard(still_locked) => {
+                        watch_unlock = still_locked;
+                    }
                 }
             }
         }
