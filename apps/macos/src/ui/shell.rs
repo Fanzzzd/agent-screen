@@ -5164,7 +5164,9 @@ impl Shell {
             }
             return;
         }
-        if matches!(input, phone::DirectInput::Scroll { .. }) {
+        if info.platform == agent_screen_model::phone::PhonePlatform::IosSimulator
+            && matches!(input, phone::DirectInput::Scroll { .. })
+        {
             let (tx, rx) = futures::channel::oneshot::channel();
             phone::enqueue_viewer_scroll(info, input, move |res| {
                 let _ = tx.send(res);
