@@ -1142,11 +1142,11 @@ impl Core {
             .map(|id| (id, self.reparks.due(&id, now)))
             .collect();
         cx.spawn(async move |this, cx| {
-            let (tucked_ok, retried) = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
                     if !crate::mac::cg::users_awake() || crate::mac::cg::screen_locked() {
-                        return (Vec::new(), Vec::new());
+                        return None;
                     }
                     Self::probe_strays(&scope);
                     display::configure(move || {
@@ -1154,7 +1154,7 @@ impl Core {
                         // no spot can be verified out of their way and
                         // reconfiguring displays can stall CoreDisplay (#286, #423).
                         if !crate::mac::cg::users_awake() || crate::mac::cg::screen_locked() {
-                            return (Vec::new(), Vec::new());
+                            return None;
                         }
                         park_fillers(&virtual_ids);
                         let mut connected = display::arrangement_connected(&virtual_ids);
@@ -1174,11 +1174,17 @@ impl Core {
                                 }
                             }
                         }
-                        (tucked_ok, retried)
+                        Some((tucked_ok, retried))
                     })
                     .await
                 })
                 .await;
+            let Some((tucked_ok, retried)) = outcome else {
+                // Parking was deferred while asleep or locked: do not re-arm
+                // the retry timer in a 50 ms loop; wake/unlock handlers call
+                // `repark` once the screen is back (#423).
+                return;
+            };
             let _ = this.update(cx, |core, cx| {
                 for id in tucked_ok {
                     core.reparks.succeeded(&id);
