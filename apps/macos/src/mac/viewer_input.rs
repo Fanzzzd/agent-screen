@@ -2587,10 +2587,10 @@ unsafe extern "C-unwind" fn private_press_seen(
         ep
     };
     let timestamp = CGEvent::timestamp(Some(cg));
-    // Inform `real_input` right here with the HID timestamp before swallowing,
-    // so stale drops never hide a release and older passed events on the
-    // passive observer thread never clobber newer swallowed presses.
-    super::real_input::user_event_at(kind, timestamp);
+    // Inform `real_input` right here with the button number and HID timestamp
+    // before swallowing, so stale drops never hide a release and older passed
+    // events on the passive observer thread never clobber newer presses.
+    super::real_input::user_event_at(kind, press.button.number, timestamp);
     let taken = Taken {
         kind: press.kind,
         button: press.button,
@@ -2615,22 +2615,21 @@ fn is_release(kind: NSEventType) -> bool {
     )
 }
 
-/// Recovery queued right after `on_tap_disabled()` already bumped `epoch` and
-/// cleared `held`: releases any pre-disable press without bumping `epoch` a
-/// second time (so a fresh press accepted in `epoch` after tap re-enable is
-/// preserved) and skips presses started in `epoch`.
-fn release_lost_press_after_disable(epoch: u64) {
-    release_lost_press_inner(epoch, None, false, true);
+/// Button-filtered recovery for an unhandled local, modal-dropped, or outside
+/// global mouse-up: never bumps the shared `PRIVATE_GATE` epoch so releasing
+/// one button (such as an auxiliary button >= 3 on `global_up`) cannot
+/// invalidate an unrelated queued press accepted by the private tap.
+fn release_lost_press_matching(epoch: u64, only_button: Option<PressedButton>) {
+    release_lost_press_inner(epoch, only_button, false);
 }
 
-fn release_lost_press_matching(epoch: u64, only_button: Option<PressedButton>) {
-    release_lost_press_inner(epoch, only_button, true, false);
+fn release_lost_press_after_disable(epoch: u64) {
+    release_lost_press_inner(epoch, None, true);
 }
 
 fn release_lost_press_inner(
     epoch: u64,
     only_button: Option<PressedButton>,
-    bump_on_release: bool,
     skip_current_epoch_press: bool,
 ) {
     let outcome = STATE.with(|s| match s.try_borrow_mut() {
@@ -2644,21 +2643,13 @@ fn release_lost_press_inner(
             }
             let mut plan = ReleasePlan::default();
             plan_release_mouse_matching(&mut s, true, only_button, &mut plan);
-            if plan.had_mouse && bump_on_release {
-                bump_private_tap();
-            }
             Ok(Some(plan))
         }
         Err(_) => Err(()),
     });
     let Ok(matched) = outcome else {
         native::main_async(move || {
-            release_lost_press_inner(
-                epoch,
-                only_button,
-                bump_on_release,
-                skip_current_epoch_press,
-            )
+            release_lost_press_inner(epoch, only_button, skip_current_epoch_press)
         });
         return;
     };
