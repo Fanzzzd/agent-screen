@@ -5323,6 +5323,12 @@ impl Shell {
             }
             info
         }) else {
+            if let phone::DirectInput::PointerUp { x, y, click_count } = input {
+                let id_bg = id.clone();
+                phone::enqueue_viewer_job(&id, move || {
+                    phone::release_direct_press(&id_bg, x, y, click_count);
+                });
+            }
             return;
         };
         if !info.available {
@@ -5338,6 +5344,23 @@ impl Shell {
             if matches!(input, phone::DirectInput::PointerDown { .. }) {
                 self.phone_unavailable(&info, cx);
             }
+            return;
+        }
+        if info.platform == agent_screen_model::phone::PhonePlatform::IosSimulator
+            && matches!(input, phone::DirectInput::Scroll { .. })
+        {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            phone::enqueue_viewer_scroll(info, input, move |res| {
+                let _ = tx.send(res);
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Err(why)) = rx.await {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.phone_refused(&id, "pointer input", why, cx)
+                    });
+                }
+            })
+            .detach();
             return;
         }
         self.phone_viewer_job(id, "pointer input", cx, move || {

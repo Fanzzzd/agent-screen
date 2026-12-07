@@ -9,7 +9,8 @@ use super::{ActionKind, ActionOutput, ActionRequest, PhoneShot, frame, window_in
 use crate::mac::windows;
 use crate::model::Rect;
 use agent_screen_model::phone::{
-    PhoneInfo, PhoneKey, PhonePlatform, ios_sim_id, scroll_to_swipe, simulator_title_matches,
+    BootedSimulator, PhoneInfo, PhoneKey, PhonePlatform, SimulatorWindowLookup, ios_sim_id,
+    lookup_simulator_window_for_device, scroll_to_swipe,
 };
 use agent_screen_model::phone_tree::PhoneTree;
 use objc2_core_graphics::CGEventFlags;
@@ -26,30 +27,28 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(8);
 const CMD_TIMEOUT: Duration = Duration::from_secs(12);
 const SIM_TITLEBAR_INSET: f64 = 28.0;
 
-/// Discover all currently booted iOS Simulators.
-pub fn discover() -> Vec<PhoneInfo> {
-    let Ok(out) = super::run_cmd_with_timeout(
+struct BootedEntry {
+    udid: String,
+    name: String,
+    os_version: Option<String>,
+    is_ios: bool,
+}
+
+fn query_booted_simulators() -> Option<Vec<BootedEntry>> {
+    let out = super::run_cmd_with_timeout(
         Path::new(XCRUN),
         &["simctl", "list", "devices", "booted", "-j"],
         DISCOVER_TIMEOUT,
-    ) else {
-        return Vec::new();
-    };
+    )
+    .ok()?;
     if !out.status.success() {
-        return Vec::new();
+        return None;
     }
-    let Ok(json) = serde_json::from_slice::<Value>(&out.stdout) else {
-        return Vec::new();
-    };
-    let Some(runtimes) = json.get("devices").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    let mut phones = Vec::new();
+    let json = serde_json::from_slice::<Value>(&out.stdout).ok()?;
+    let runtimes = json.get("devices").and_then(Value::as_object)?;
+    let mut entries = Vec::new();
     for (runtime_id, list) in runtimes {
-        if !runtime_id.contains("iOS") {
-            continue;
-        }
-        let os_version = parse_runtime_version(runtime_id);
+        let is_ios = runtime_id.contains("iOS");
         let Some(devices) = list.as_array() else {
             continue;
         };
@@ -65,21 +64,55 @@ pub fn discover() -> Vec<PhoneInfo> {
                 .and_then(Value::as_str)
                 .unwrap_or("iOS Simulator")
                 .to_string();
-            let screen_size = screen_size(udid);
-            phones.push(PhoneInfo {
-                id: ios_sim_id(udid),
+            let device_type_id = dev.get("deviceTypeIdentifier").and_then(Value::as_str);
+            let os_version = parse_runtime_version(runtime_id, device_type_id, &name);
+            entries.push(BootedEntry {
+                udid: udid.to_string(),
+                name,
+                os_version,
+                is_ios,
+            });
+        }
+    }
+    Some(entries)
+}
+
+fn live_booted_simulators() -> Option<Vec<BootedSimulator>> {
+    Some(
+        query_booted_simulators()?
+            .into_iter()
+            .map(|e| BootedSimulator {
+                udid: e.udid,
+                name: e.name,
+                os_version: e.os_version,
+            })
+            .collect(),
+    )
+}
+
+/// Discover all currently booted iOS Simulators.
+pub fn discover() -> Vec<PhoneInfo> {
+    let Some(entries) = query_booted_simulators() else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .filter(|e| e.is_ios)
+        .map(|e| {
+            let screen_size = screen_size(&e.udid);
+            PhoneInfo {
+                id: ios_sim_id(&e.udid),
                 platform: PhonePlatform::IosSimulator,
-                name: format!("{name} (Simulator)"),
-                serial: udid.to_string(),
-                os_version: os_version.clone(),
+                name: format!("{} (Simulator)", e.name),
+                serial: e.udid,
+                os_version: e.os_version,
                 screen_size,
                 available: true,
                 status_note: None,
                 is_physical: false,
-            });
-        }
-    }
-    phones
+            }
+        })
+        .collect()
 }
 
 /// A booted simulator's screen size in pixels, measured from one screenshot
@@ -108,22 +141,76 @@ fn screen_size(udid: &str) -> (u32, u32) {
 /// takes another screenshot.
 const SIZE_RETRY: Duration = Duration::from_secs(30);
 
-fn parse_runtime_version(runtime_id: &str) -> Option<String> {
-    // e.g. "com.apple.CoreSimulator.SimRuntime.iOS-18-2" -> "iOS 18.2"
+fn parse_runtime_version(
+    runtime_id: &str,
+    device_type_id: Option<&str>,
+    device_name: &str,
+) -> Option<String> {
+    // e.g. "com.apple.CoreSimulator.SimRuntime.iOS-18-2" -> "iOS 18.2" or "iPadOS 18.2"
     let tail = runtime_id.rsplit('.').next()?;
-    let ver = tail.strip_prefix("iOS-")?;
-    Some(format!("iOS {}", ver.replace('-', ".")))
+    if let Some(ver) = tail.strip_prefix("iOS-") {
+        let is_ipad = device_type_id
+            .map(|dt| dt.contains("iPad"))
+            .unwrap_or_else(|| device_name.trim_start().starts_with("iPad"));
+        let label = if is_ipad { "iPadOS" } else { "iOS" };
+        return Some(format!("{label} {}", ver.replace('-', ".")));
+    }
+    if let Some(ver) = tail.strip_prefix("watchOS-") {
+        return Some(format!("watchOS {}", ver.replace('-', ".")));
+    }
+    if let Some(ver) = tail.strip_prefix("tvOS-") {
+        return Some(format!("tvOS {}", ver.replace('-', ".")));
+    }
+    if let Some(ver) = tail.strip_prefix("xrOS-") {
+        return Some(format!("visionOS {}", ver.replace('-', ".")));
+    }
+    None
 }
 
-/// The `Simulator.app` window showing `device_name`, or `None`: input never
-/// goes to another simulator's window when the names don't match.
-fn find_simulator_window(device_name: &str) -> Option<windows::Window> {
-    windows::all().into_iter().find(|w| {
-        w.app == "Simulator"
-            && w.layer == 0
-            && w.bounds.width >= 150.0
-            && simulator_title_matches(&w.title, device_name)
-    })
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimulatorWindowError {
+    NotFound,
+    Ambiguous(usize),
+    PeersUnavailable,
+}
+
+/// The unique `Simulator.app` window showing `device_name` (and matching
+/// `os_version` when the title carries a runtime suffix) for booted simulator
+/// `udid`. Verifies booted peers live via `simctl` and fails closed when peers
+/// cannot be queried, so input and streaming never route to the wrong simulator.
+fn find_simulator_window(
+    udid: &str,
+    device_name: &str,
+    os_version: Option<&str>,
+) -> Result<windows::Window, SimulatorWindowError> {
+    let candidates: Vec<windows::Window> = windows::all()
+        .into_iter()
+        .filter(|w| w.app == "Simulator" && w.layer == 0 && w.bounds.width >= 150.0)
+        .collect();
+    if candidates.is_empty() {
+        return Err(SimulatorWindowError::NotFound);
+    }
+    let entries: Vec<(&str, usize)> = candidates
+        .iter()
+        .enumerate()
+        .map(|(idx, w)| (w.title.as_str(), idx))
+        .collect();
+    let Some(booted) = live_booted_simulators() else {
+        log::warn!(
+            "ios_sim: refusing Simulator.app window lookup for {device_name:?} ({os_version:?}, udid={udid}): could not verify booted simulators via simctl"
+        );
+        return Err(SimulatorWindowError::PeersUnavailable);
+    };
+    match lookup_simulator_window_for_device(&entries, udid, device_name, os_version, &booted) {
+        SimulatorWindowLookup::Unique(&idx) => Ok(candidates.into_iter().nth(idx).unwrap()),
+        SimulatorWindowLookup::NotFound => Err(SimulatorWindowError::NotFound),
+        SimulatorWindowLookup::Ambiguous(count) => {
+            log::warn!(
+                "ios_sim: refusing ambiguous Simulator.app window lookup for {device_name:?} ({os_version:?}, udid={udid}): {count} matching simulators/windows"
+            );
+            Err(SimulatorWindowError::Ambiguous(count))
+        }
+    }
 }
 
 fn sim_content_rect(win: &windows::Window) -> Rect {
@@ -137,18 +224,29 @@ fn sim_content_rect(win: &windows::Window) -> Rect {
 }
 
 /// Return the live `Simulator.app` window target, full bounds, and content rect
-/// (excluding the macOS titlebar) for zero-latency Viewer input forwarding.
-pub fn window_and_content(device_name: &str) -> Option<(crate::model::WindowTarget, Rect, Rect)> {
-    let win = find_simulator_window(device_name)?;
+/// (excluding the macOS titlebar) for zero-latency Viewer input forwarding,
+/// distinguishing missing windows, ambiguous matches, and unavailable peer checks.
+pub fn window_and_content_checked(
+    udid: &str,
+    device_name: &str,
+    os_version: Option<&str>,
+) -> Result<(crate::model::WindowTarget, Rect, Rect), SimulatorWindowError> {
+    let win = find_simulator_window(udid, device_name, os_version)?;
     let content = sim_content_rect(&win);
-    Some((win.target, win.bounds, content))
+    Ok((win.target, win.bounds, content))
 }
 
 /// Return `(window_id, (width_pt, height_pt))` of the matching `Simulator.app`
-/// window so `PhoneStreams` can attach a native 60 FPS `SCStream` to it.
-pub fn stream_window(device_name: &str) -> Option<(u32, (u32, u32))> {
-    let win = find_simulator_window(device_name)?;
-    Some((
+/// window so `PhoneStreams` can attach a native 60 FPS `SCStream` to it,
+/// reporting `Ambiguous` / `PeersUnavailable` separately so running streams
+/// tear down and fall back to UDID-based `simctl` capture.
+pub fn stream_window_checked(
+    udid: &str,
+    device_name: &str,
+    os_version: Option<&str>,
+) -> Result<(u32, (u32, u32)), SimulatorWindowError> {
+    let win = find_simulator_window(udid, device_name, os_version)?;
+    Ok((
         win.target.window_id,
         (
             win.bounds.width.round().max(2.0) as u32,
@@ -233,9 +331,20 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
             apps = Some(found);
         }
         _ => {
-            let win = find_simulator_window(&info.name).ok_or_else(|| {
-                "Simulator.app window not found; open Simulator.app to send touch/key events to the booted simulator.".to_string()
-            })?;
+            let win = find_simulator_window(udid, &info.name, info.os_version.as_deref()).map_err(
+                |err| match err {
+                    SimulatorWindowError::NotFound => {
+                        "Simulator.app window not found; open Simulator.app to send touch/key events to the booted simulator.".to_string()
+                    }
+                    SimulatorWindowError::Ambiguous(count) => format!(
+                        "Refused to route input: {count} Simulator.app windows or booted simulators match {:?}; close or rename duplicate simulators so the target is unique.",
+                        info.name
+                    ),
+                    SimulatorWindowError::PeersUnavailable => {
+                        "Refused to route input: could not verify booted simulators via simctl.".to_string()
+                    }
+                },
+            )?;
             let content = sim_content_rect(&win);
             let screen = info.screen_size;
             match req.kind {
@@ -393,4 +502,63 @@ fn run_simctl(args: &[&str]) -> Result<String, String> {
         });
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_runtime_version_labels_ios_ipados_and_other_sim_platforms() {
+        assert_eq!(
+            parse_runtime_version(
+                "com.apple.CoreSimulator.SimRuntime.iOS-18-2",
+                Some("com.apple.CoreSimulator.SimDeviceType.iPhone-16"),
+                "iPhone 16"
+            ),
+            Some("iOS 18.2".into())
+        );
+        // Renamed iPad simulator still gets iPadOS via immutable deviceTypeIdentifier.
+        assert_eq!(
+            parse_runtime_version(
+                "com.apple.CoreSimulator.SimRuntime.iOS-18-2",
+                Some("com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M4-8GB"),
+                "QA Tablet"
+            ),
+            Some("iPadOS 18.2".into())
+        );
+        // Fallback to device name only when deviceTypeIdentifier is absent.
+        assert_eq!(
+            parse_runtime_version(
+                "com.apple.CoreSimulator.SimRuntime.iOS-18-2",
+                None,
+                "iPad Air"
+            ),
+            Some("iPadOS 18.2".into())
+        );
+        assert_eq!(
+            parse_runtime_version(
+                "com.apple.CoreSimulator.SimRuntime.watchOS-11-2",
+                Some("com.apple.CoreSimulator.SimDeviceType.Apple-Watch-Series-10-46mm"),
+                "Apple Watch Series 10"
+            ),
+            Some("watchOS 11.2".into())
+        );
+        assert_eq!(
+            parse_runtime_version(
+                "com.apple.CoreSimulator.SimRuntime.tvOS-18-2",
+                Some("com.apple.CoreSimulator.SimDeviceType.Apple-TV-4K-3rd-generation-4K"),
+                "Apple TV"
+            ),
+            Some("tvOS 18.2".into())
+        );
+        assert_eq!(
+            parse_runtime_version(
+                "com.apple.CoreSimulator.SimRuntime.xrOS-2-2",
+                Some("com.apple.CoreSimulator.SimDeviceType.Apple-Vision-Pro"),
+                "Apple Vision Pro"
+            ),
+            Some("visionOS 2.2".into())
+        );
+    }
 }
