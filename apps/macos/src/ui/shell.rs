@@ -9562,6 +9562,10 @@ impl Shell {
                             .displays
                             .hand_over(id, target, &Authority::User, home)
                             .ok()?;
+                        // Block any in-flight reopen rollback from moving this
+                        // window while this explicit Hand Over is running (#413).
+                        let handover_guard =
+                            crate::control::agent::begin_reopen_handover(target.window_id);
                         cx.notify();
                         // A Take Back after this wins over the move.
                         Some((
@@ -9570,12 +9574,13 @@ impl Shell {
                             lt,
                             live_flag,
                             seq_guard,
+                            handover_guard,
                         ))
                     })
                 })
                 .ok()
                 .flatten();
-            let Some((ticket, seen, lt, live_flag, seq_guard)) = claimed else {
+            let Some((ticket, seen, lt, live_flag, seq_guard, _handover_guard)) = claimed else {
                 return;
             };
             let placed = cx
@@ -10021,15 +10026,33 @@ open -a AeroSpace";
                         })
                         .await;
                     if on_hidden_space {
-                        if cx
-                            .background_executor()
-                            .spawn(async move {
-                                crate::control::agent::reopened_user_took(target)
+                        let (reopen_tok, expected_serial) = this
+                            .update(cx, |shell, cx| {
+                                let serial = shell
+                                    .core
+                                    .read(cx)
+                                    .displays
+                                    .get(id)
+                                    .and_then(|d| d.record_serial(window));
+                                (crate::control::agent::reopened_token(target), serial)
                             })
-                            .await
+                            .unwrap_or((None, None));
+                        if let Some(tok) = reopen_tok
+                            && cx
+                                .background_executor()
+                                .spawn(async move {
+                                    crate::control::agent::reopened_user_took_for(target, Some(tok))
+                                })
+                                .await
                         {
                             let _ = this.update(cx, |shell, cx| {
-                                if shell.regather_owns(generation, id, target, cx) == Some(true) {
+                                if shell.regather_owns(generation, id, target, cx) == Some(true)
+                                    && crate::control::agent::reopened_has_token(target, tok)
+                                    && shell.core.read(cx).displays.get(id).is_some_and(|d| {
+                                        !d.is_handing_over(window)
+                                            && d.record_serial(window) == expected_serial
+                                    })
+                                {
                                     shell.core.update(cx, |core, cx| {
                                         crate::control::agent::keep_reopened_with_user(
                                             core, id, target,
@@ -10069,22 +10092,35 @@ open -a AeroSpace";
                             "window {window} is back on display {id} after the displays changed"
                         ),
                         Step::PutBack => {
-                            let reopen_tok = crate::control::agent::reopened_token(target);
+                            let (reopen_tok, expected_serial) = this
+                                .update(cx, |shell, cx| {
+                                    let serial = shell
+                                        .core
+                                        .read(cx)
+                                        .displays
+                                        .get(id)
+                                        .and_then(|d| d.record_serial(window));
+                                    (crate::control::agent::reopened_token(target), serial)
+                                })
+                                .unwrap_or((None, None));
                             if place == regather::Place::Users
-                                && reopen_tok.is_some()
+                                && let Some(tok) = reopen_tok
                                 && cx
                                     .background_executor()
                                     .spawn(async move {
                                         crate::control::agent::reopened_user_took_for(
-                                            target, reopen_tok,
+                                            target,
+                                            Some(tok),
                                         )
                                     })
                                     .await
                             {
                                 let _ = this.update(cx, |shell, cx| {
                                     if shell.regather_owns(generation, id, target, cx) == Some(true)
-                                        && reopen_tok.is_none_or(|tok| {
-                                            crate::control::agent::reopened_has_token(target, tok)
+                                        && crate::control::agent::reopened_has_token(target, tok)
+                                        && shell.core.read(cx).displays.get(id).is_some_and(|d| {
+                                            !d.is_handing_over(window)
+                                                && d.record_serial(window) == expected_serial
                                         })
                                     {
                                         shell.core.update(cx, |core, cx| {
@@ -10120,6 +10156,7 @@ open -a AeroSpace";
                             // Where the move left it, read at once: home
                             // now and on the user's screen at a later pass,
                             // its app moved it away.
+                            let users_for_lane = users.clone();
                             let (moved, after) = cx
                                 .background_executor()
                                 .spawn(async move {
@@ -10128,15 +10165,30 @@ open -a AeroSpace";
                                         own,
                                         seen,
                                         move || {
-                                            place != regather::Place::Users
-                                                || reopen_tok.is_none_or(|tok| {
-                                                    crate::control::agent::reopened_has_token(
-                                                        target, tok,
-                                                    ) && !crate::control::agent::reopened_user_took_for(
-                                                        target,
-                                                        Some(tok),
-                                                    )
-                                                })
+                                            let Some(tok) = reopen_tok else {
+                                                return true;
+                                            };
+                                            if !crate::control::agent::reopened_can_return(
+                                                target, tok,
+                                            ) {
+                                                return false;
+                                            }
+                                            if !crate::control::agent::reopened_user_took_for(
+                                                target,
+                                                Some(tok),
+                                            ) {
+                                                return true;
+                                            }
+                                            // Live location check inside the
+                                            // move lane so a window that moved
+                                            // onto the user's screen while
+                                            // waiting is never pulled away (#413).
+                                            let live_place = regather::place(
+                                                cg::routing_window_bounds(target),
+                                                cg::display_bounds(id),
+                                                &users_for_lane,
+                                            );
+                                            live_place != regather::Place::Users
                                         },
                                     );
                                     let after = regather::place(
@@ -10148,7 +10200,6 @@ open -a AeroSpace";
                                 })
                                 .await;
                             if moved.is_err()
-                                && place == regather::Place::Users
                                 && let Some(tok) = reopen_tok
                                 && cx
                                     .background_executor()
@@ -10164,7 +10215,7 @@ open -a AeroSpace";
                                     .background_executor()
                                     .spawn(async move {
                                         windows::return_reopened_if(target, id, || {
-                                            crate::control::agent::reopened_has_token(target, tok)
+                                            crate::control::agent::reopened_can_return(target, tok)
                                         })
                                     })
                                     .await;
@@ -10172,8 +10223,15 @@ open -a AeroSpace";
                                     let _ = this.update(cx, |shell, cx| {
                                         if shell.regather_owns(generation, id, target, cx)
                                             == Some(true)
-                                            && crate::control::agent::reopened_has_token(
+                                            && crate::control::agent::reopened_can_return(
                                                 target, tok,
+                                            )
+                                            && shell.core.read(cx).displays.get(id).is_some_and(
+                                                |d| {
+                                                    !d.is_handing_over(window)
+                                                        && d.record_serial(window)
+                                                            == expected_serial
+                                                },
                                             )
                                         {
                                             shell.core.update(cx, |core, cx| {
@@ -10200,7 +10258,7 @@ open -a AeroSpace";
                             log::warn!(
                                 "window {window} of display {id} is gone after the displays changed, in no window list twice: its app closed it"
                             );
-                            crate::control::agent::forget_reopened(window);
+                            crate::control::agent::forget_reopened_for_pid(target);
                             if owns(&this, cx) == Some(true) {
                                 let _ = this.update(cx, |shell, cx| shell.regather_forget(id, window, cx));
                             }
@@ -10447,28 +10505,42 @@ open -a AeroSpace";
                             pid,
                             window_id: window,
                         };
-                        let reopen_tok = crate::control::agent::reopened_token(target);
-                        if reopen_tok.is_some()
+                        let (reopen_tok, expected_serial) = this
+                            .update(cx, |shell, cx| {
+                                let serial = shell
+                                    .core
+                                    .read(cx)
+                                    .displays
+                                    .get(id)
+                                    .and_then(|d| d.record_serial(window));
+                                (crate::control::agent::reopened_token(target), serial)
+                            })
+                            .unwrap_or((None, None));
+                        if let Some(tok) = reopen_tok
                             && cx
                                 .background_executor()
                                 .spawn(async move {
                                     crate::control::agent::reopened_user_took_for(
-                                        target, reopen_tok,
+                                        target,
+                                        Some(tok),
                                     )
                                 })
                                 .await
                         {
                             let _ = this.update(cx, |shell, cx| {
                                 shell.space_moves.forget(window, space);
-                                if reopen_tok.is_none_or(|tok| {
-                                    crate::control::agent::reopened_has_token(target, tok)
-                                }) && shell
-                                    .core
-                                    .read(cx)
-                                    .displays
-                                    .space_eligible()
-                                    .get(&window)
-                                    == Some(&(id, pid))
+                                if crate::control::agent::reopened_can_return(target, tok)
+                                    && shell
+                                        .core
+                                        .read(cx)
+                                        .displays
+                                        .space_eligible()
+                                        .get(&window)
+                                        == Some(&(id, pid))
+                                    && shell.core.read(cx).displays.get(id).is_some_and(|d| {
+                                        !d.is_handing_over(window)
+                                            && d.record_serial(window) == expected_serial
+                                    })
                                 {
                                     shell.core.update(cx, |core, cx| {
                                         crate::control::agent::keep_reopened_with_user(
@@ -10498,7 +10570,7 @@ open -a AeroSpace";
                                     epoch,
                                     move || {
                                         reopen_tok.is_none_or(|tok| {
-                                            crate::control::agent::reopened_has_token(target, tok)
+                                            crate::control::agent::reopened_can_return(target, tok)
                                                 && !crate::control::agent::reopened_user_took_for(
                                                     target,
                                                     Some(tok),
@@ -10527,9 +10599,8 @@ open -a AeroSpace";
                                 let _ = this.update(cx, |shell, cx| {
                                     shell.space_moves.forget(window, space);
                                     if user_took
-                                        && reopen_tok.is_none_or(|tok| {
-                                            crate::control::agent::reopened_has_token(target, tok)
-                                        })
+                                        && let Some(tok) = reopen_tok
+                                        && crate::control::agent::reopened_can_return(target, tok)
                                         && shell
                                             .core
                                             .read(cx)
@@ -10537,6 +10608,10 @@ open -a AeroSpace";
                                             .space_eligible()
                                             .get(&window)
                                             == Some(&(id, pid))
+                                        && shell.core.read(cx).displays.get(id).is_some_and(|d| {
+                                            !d.is_handing_over(window)
+                                                && d.record_serial(window) == expected_serial
+                                        })
                                     {
                                         shell.core.update(cx, |core, cx| {
                                             crate::control::agent::keep_reopened_with_user(

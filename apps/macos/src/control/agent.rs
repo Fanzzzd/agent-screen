@@ -3377,7 +3377,8 @@ async fn place_window_action(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
         None,
         None,
         None,
-        ReopenCheck::IfReopened,
+        None,
+        ReopenCheck::resolve_initial(ReopenCheck::IfReopened, window.target),
         cx,
     )
     .await
@@ -8013,10 +8014,16 @@ async fn transfer_window_inner(
     let handed_over = moved.record.origin == Origin::HandedOver;
     let move_token = moved.move_token;
     let explicit_user_transfer = why == window_turn::Why::User && !auto_review;
-    let transfer_reopen = if explicit_user_transfer {
-        ReopenCheck::None
-    } else {
-        ReopenCheck::IfReopenedUnlessOn(from)
+    let _explicit_handover_guard = explicit_user_transfer.then(|| begin_reopen_handover(w));
+    // Capture the reopen token ONCE before the transfer begins so retries and
+    // the post-placement guard stay bound to this exact token and never lose
+    // protection if an explicit Hand Over clears `REOPEN` meanwhile (#413).
+    let captured_reopen_token = (!explicit_user_transfer)
+        .then(|| reopened_token(target))
+        .flatten();
+    let transfer_reopen = match captured_reopen_token {
+        Some(tok) => ReopenCheck::TokenUnlessOn(tok, from),
+        None => ReopenCheck::None,
     };
     if let Err(e) = place_and_hold_for_lifetime_with(
         core,
@@ -8026,6 +8033,7 @@ async fn transfer_window_inner(
         move_auth.clone(),
         review_source,
         request_seq,
+        Some(moved.serial()),
         transfer_reopen,
         cx,
     )
@@ -8242,7 +8250,7 @@ async fn transfer_window_inner(
         forget_reopened(w);
         None
     } else {
-        reopened_token(target)
+        captured_reopen_token
     };
     guard_placed_with(
         core,
@@ -8370,6 +8378,9 @@ async fn hand_over(
         cx.notify();
         Ok(ticket)
     })?;
+    // Block any older reopen return from moving this window while this Hand Over
+    // is in flight (#413).
+    let _handover_guard = begin_reopen_handover(target.window_id);
     let screen = MainThreadMarker::new().and_then(|mtm| app::screen_name(id, mtm));
     // The last word before the move, on the main thread, where revokes,
     // Takeovers and Take Backs happen.
@@ -9120,33 +9131,40 @@ impl MoveAuth {
 #[derive(Clone, Copy)]
 enum ReopenCheck {
     None,
-    /// Bound to a specific reopen token (`settle_following` / `guard_placed_with`).
+    /// Bound to a specific reopen token (`settle_following`, `guard_placed_with`,
+    /// or a resolved stray/automatic retry). Never re-resolves to `None` if a
+    /// newer Hand Over clears `REOPEN` (#413).
     Token(u64),
-    /// Check whatever reopen entry currently covers this window (stray path /
-    /// automatic transfer retries).
+    /// Bound to a specific reopen token, allowing the initial hop when the
+    /// window is still physically on `from`. Downgrades to `Token(tok)` on
+    /// retries once the window leaves the destination (#413).
+    TokenUnlessOn(u64, DisplayId),
+    /// Resolve once at the entry of a stray placement.
     IfReopened,
-    /// Check reopen state unless the window is still physically on `from`
-    /// (same-session move or automatic transfer initial hop). Downgrades to
-    /// `IfReopened` on retries once the window leaves the destination (#413).
-    IfReopenedUnlessOn(DisplayId),
 }
 
 impl ReopenCheck {
-    fn for_retry(self) -> Self {
+    fn resolve_initial(self, target: WindowTarget) -> Self {
         match self {
-            ReopenCheck::IfReopenedUnlessOn(_) => ReopenCheck::IfReopened,
+            ReopenCheck::IfReopened => reopened_token(target)
+                .map(ReopenCheck::Token)
+                .unwrap_or(ReopenCheck::None),
             other => other,
         }
     }
 
-    fn resolve(self, target: WindowTarget) -> Option<(u64, Option<DisplayId>)> {
+    fn for_retry(self) -> Self {
         match self {
-            ReopenCheck::None => None,
+            ReopenCheck::TokenUnlessOn(tok, _) => ReopenCheck::Token(tok),
+            other => other,
+        }
+    }
+
+    fn spec(self) -> Option<(u64, Option<DisplayId>)> {
+        match self {
+            ReopenCheck::None | ReopenCheck::IfReopened => None,
             ReopenCheck::Token(tok) => Some((tok, None)),
-            ReopenCheck::IfReopened => reopened_token(target).map(|tok| (tok, None)),
-            ReopenCheck::IfReopenedUnlessOn(from) => {
-                reopened_token(target).map(|tok| (tok, Some(from)))
-            }
+            ReopenCheck::TokenUnlessOn(tok, from) => Some((tok, Some(from))),
         }
     }
 }
@@ -9163,6 +9181,7 @@ async fn place_once_for_lifetime(
     move_auth: Option<MoveAuth>,
     review_source: Option<(DisplayId, bool)>,
     request_seq: Option<u64>,
+    own_handover_serial: Option<u64>,
     reopen_check: ReopenCheck,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
@@ -9177,7 +9196,7 @@ async fn place_once_for_lifetime(
         Ok((c.forwarder(id), live_flag, seq_guard))
     })?;
     let screen = MainThreadMarker::new().and_then(|mtm| app::screen_name(id, mtm));
-    let reopen_spec = reopen_check.resolve(target);
+    let reopen_spec = reopen_check.resolve_initial(target).spec();
     let placed = cx
         .background_executor()
         .spawn(async move {
@@ -9194,13 +9213,15 @@ async fn place_once_for_lifetime(
                     // or use its app, checked inside the move lane. For an
                     // initial move from another Agent Display `from`, only
                     // refuse when the window has left `from` (e.g. back to the
-                    // user's screen). If the reopen token was superseded (e.g.
-                    // by a newer Hand Over), abort immediately (#413).
+                    // user's screen). If the reopen token was superseded or a
+                    // newer Hand Over is in flight, abort immediately (#413).
                     && reopen_spec.is_none_or(|(tok, from_ok)| {
-                        reopened_has_token(target, tok)
+                        reopened_can_return(target, tok)
                             && (!reopened_user_took_for(target, Some(tok))
-                                || from_ok
-                                    .is_some_and(|src| windows::physically_on_display(src, target)))
+                                || from_ok.is_some_and(|src| {
+                                    windows::physically_on_display(src, target)
+                                        || windows::physically_on_display(id, target)
+                                }))
                     })
             };
             match review_source {
@@ -9215,24 +9236,27 @@ async fn place_once_for_lifetime(
         })
         .await;
     if placed.is_err()
-        && let Some((tok, _)) = reopen_spec
+        && let Some((tok, from_ok)) = reopen_spec
         && off(cx, move || reopened_user_took_for(target, Some(tok))).await
     {
         // Lane-serialized check & return if AXPosition landed on `id` before
-        // AXSize cancelled, gated on `reopened_has_token` so a newer Hand Over
-        // is never touched (#413).
+        // AXSize cancelled, gated on `reopened_can_return` so an in-flight or
+        // committed Hand Over is never touched, and skipping if an automatic
+        // transfer's window never left its source Agent Display `src` (#413).
         let off_id_and_ours = off(cx, move || {
-            windows::return_reopened_if(target, id, || reopened_has_token(target, tok))
+            windows::return_reopened_if(target, id, || {
+                reopened_can_return(target, tok)
+                    && from_ok.is_none_or(|src| !windows::physically_on_display(src, target))
+            })
         })
         .await;
         if off_id_and_ours {
             core.update(cx, |c, cx| {
                 if same_lifetime_in(c, id, initial)
-                    && reopened_has_token(target, tok)
-                    && !c
-                        .displays
-                        .get(id)
-                        .is_some_and(|d| d.is_handing_over(target.window_id))
+                    && reopened_can_return(target, tok)
+                    && c.displays.get(id).is_some_and(|d| {
+                        d.handing_over_serial(target.window_id) == own_handover_serial
+                    })
                 {
                     keep_reopened_with_user(c, id, target);
                     cx.notify();
@@ -9256,9 +9280,11 @@ async fn place_and_hold_for_lifetime_with(
     move_auth: Option<MoveAuth>,
     review_source: Option<(DisplayId, bool)>,
     request_seq: Option<u64>,
+    own_handover_serial: Option<u64>,
     reopen_check: ReopenCheck,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
+    let reopen_check = reopen_check.resolve_initial(target);
     let mut outcome = place_once_for_lifetime(
         core,
         target,
@@ -9267,6 +9293,7 @@ async fn place_and_hold_for_lifetime_with(
         move_auth.clone(),
         review_source,
         request_seq,
+        own_handover_serial,
         reopen_check,
         cx,
     )
@@ -9325,6 +9352,7 @@ async fn place_and_hold_for_lifetime_with(
             retry_auth,
             None,
             request_seq,
+            own_handover_serial,
             reopen_check.for_retry(),
             cx,
         )
@@ -9412,6 +9440,11 @@ async fn move_between_own(
             .move_between(from, to, target, true)
             .map_err(ControlError::failed)
     })?;
+    let captured_reopen_token = reopened_token(target);
+    let move_reopen = match captured_reopen_token {
+        Some(tok) => ReopenCheck::TokenUnlessOn(tok, from),
+        None => ReopenCheck::None,
+    };
     if let Err(e) = place_and_hold_for_lifetime_with(
         core,
         target,
@@ -9420,7 +9453,8 @@ async fn move_between_own(
         None,
         None,
         None,
-        ReopenCheck::IfReopenedUnlessOn(from),
+        None,
+        move_reopen,
         cx,
     )
     .await
@@ -9456,7 +9490,7 @@ async fn move_between_own(
         "window {} moved from display {from} to display {to}, both of one session",
         target.window_id
     );
-    guard_placed_with(core, target, to, None, None, reopened_token(target), cx);
+    guard_placed_with(core, target, to, None, None, captured_reopen_token, cx);
     let mut reply = frame_window(core, to, to_initial, target, asked, cx).await?;
     reply.insert("movedFrom".into(), json!(from));
     Ok(reply)
@@ -12273,33 +12307,35 @@ async fn launch_now(
                         let (has_any_window, closed_ids, fresh_on_screen, fresh_all_ids) =
                             off(cx, move || {
                                 let all_cg = cg::all_windows();
-                                let on_ids = cg::on_screen_ids();
+                                let on_screen_pid = cg::on_screen_ids_where(|p, layer, b| {
+                                    p == pid && layer == 0 && b.width > 40.0 && b.height > 40.0
+                                });
+                                let on_set: std::collections::HashSet<u32> =
+                                    on_screen_pid.iter().copied().collect();
                                 let ax_listed = ax::windows_minimized(pid);
                                 let ax_map: std::collections::HashMap<u32, bool> =
                                     ax_listed.iter().copied().collect();
                                 let app_hidden = app::is_hidden(pid);
-                                let mut on_screen = Vec::new();
+                                let mut on_screen = on_screen_pid;
                                 let mut away = Vec::new();
                                 for w in &all_cg {
                                     if w.target.pid != pid {
                                         continue;
                                     }
                                     let wid = w.target.window_id;
-                                    if on_ids.contains(&wid) {
-                                        on_screen.push(wid);
-                                    } else {
-                                        let minimized = ax_map.get(&wid).copied();
-                                        let (held, unshown) = cg::spaces(wid);
-                                        let spaces =
-                                            if held < 0 || unshown < 0 { -1 } else { unshown };
-                                        let why = agent_screen_model::placement::PutAway::of(
-                                            minimized.is_some(),
-                                            minimized.unwrap_or(false),
-                                            app_hidden,
-                                            spaces,
-                                        );
-                                        away.push((wid, why));
+                                    if on_set.contains(&wid) {
+                                        continue;
                                     }
+                                    let minimized = ax_map.get(&wid).copied();
+                                    let (held, unshown) = cg::spaces(wid);
+                                    let spaces = if held < 0 || unshown < 0 { -1 } else { unshown };
+                                    let why = agent_screen_model::placement::PutAway::of(
+                                        minimized.is_some(),
+                                        minimized.unwrap_or(false),
+                                        app_hidden,
+                                        spaces,
+                                    );
+                                    away.push((wid, why));
                                 }
                                 let (has_open, closed) =
                                     agent_screen_model::launch::reopen_windowless_eligibility(
@@ -12309,13 +12345,16 @@ async fn launch_now(
                                         &recorded_probe,
                                     );
                                 let all_ids = cg::all_ids();
+                                on_screen.sort_unstable();
+                                on_screen.dedup();
                                 (has_open, closed, on_screen, all_ids)
                             })
                             .await;
-                        // Re-check display records right before `open -g` so a
-                        // window recorded while the probe ran vetoes reopening,
-                        // and refresh `before`/`all_before` cleanly (#413).
-                        let (still_live, newly_recorded, recorded_after) =
+                        // Re-check display records right before `open -g`: any
+                        // live display recording `pid`, any display recording a
+                        // window of `pid` that still exists in SkyLight, or any
+                        // `closed_ids` entry now recorded vetoes reopening (#413).
+                        let (still_live, pid_recorded, recorded_after) =
                             core.read_with(cx, |c, _| {
                                 let live = c.displays.get(id).is_some_and(|d| d.is_live());
                                 let recorded_after: std::collections::HashSet<u32> = c
@@ -12324,20 +12363,20 @@ async fn launch_now(
                                     .iter()
                                     .flat_map(|d| d.records.keys().copied())
                                     .collect();
-                                let new_for_pid = c.displays.list.iter().any(|d| {
-                                    d.records.values().any(|r| {
-                                        r.target.pid == pid
-                                            && !recorded_before_probe.contains(&r.target.window_id)
-                                    })
-                                }) || closed_ids
-                                    .iter()
-                                    .any(|wid| recorded_after.contains(wid));
-                                (live, new_for_pid, recorded_after)
+                                let has_pid_record =
+                                    c.displays.list.iter().any(|d| {
+                                        d.records.values().any(|r| {
+                                            r.target.pid == pid
+                                                && (d.is_live()
+                                                    || fresh_all_ids.contains(&r.target.window_id))
+                                        })
+                                    }) || closed_ids.iter().any(|wid| recorded_after.contains(wid));
+                                (live, has_pid_record, recorded_after)
                             });
                         before.extend(recorded_after);
                         before.extend(fresh_on_screen);
                         all_before.extend(fresh_all_ids);
-                        let has_any_window = has_any_window || newly_recorded || !still_live;
+                        let has_any_window = has_any_window || pid_recorded || !still_live;
                         if agent_screen_model::launch::should_reopen_windowless(
                             was_running,
                             target.is_some(),
@@ -13052,10 +13091,14 @@ struct ReopenState {
     next_token: u64,
     watches: std::collections::HashMap<u64, ReopenWatch>,
     windows: std::collections::HashMap<u32, ReopenEntry>,
-    /// Window IDs clicked while at least one reopen watch or reopened window
-    /// was active, resolved off the main thread so global input monitors never
-    /// block and `USER_INPUT` pruning never loses user activity (#413).
-    pending_clicks: Vec<u32>,
+    /// Count of explicit Hand Overs currently in flight per window ID so an
+    /// older reopen rollback never moves a window during a newer Hand Over (#413).
+    in_flight_handover: std::collections::HashMap<u32, usize>,
+    /// Timestamped window IDs clicked while at least one reopen watch or
+    /// reopened window was active, resolved off the main thread under
+    /// `REOPEN_CLICK_RESOLVE` so concurrent checks never bypass pending clicks
+    /// and older clicks never latch newer watches (#413).
+    pending_clicks: Vec<(Instant, u32)>,
 }
 
 impl ReopenState {
@@ -13086,35 +13129,52 @@ impl ReopenState {
         }
     }
 
-    fn note_user_input(&mut self, towards: crate::mac::catch::Towards) {
+    fn note_pid_clicked_at(&mut self, pid: i32, at: Instant) {
+        for w in self.watches.values_mut() {
+            if w.pid == pid && w.started_at <= at {
+                w.user_took = true;
+            }
+        }
+        for e in self.windows.values_mut() {
+            if e.pid == pid && e.started_at <= at {
+                e.user_took = true;
+            }
+        }
+    }
+
+    fn note_user_input(&mut self, towards: crate::mac::catch::Towards, at: Instant) {
         if self.watches.is_empty() && self.windows.is_empty() {
             return;
         }
         match towards {
-            crate::mac::catch::Towards::App(pid) => self.note_pid_activated(pid),
+            crate::mac::catch::Towards::App(pid) => self.note_pid_clicked_at(pid, at),
             crate::mac::catch::Towards::Window(wid, front) => {
-                if let Some(entry) = self.windows.get_mut(&wid) {
+                if let Some(entry) = self.windows.get_mut(&wid)
+                    && entry.started_at <= at
+                {
                     entry.user_took = true;
                 }
                 if let Some(pid) = front {
-                    self.note_pid_activated(pid);
+                    self.note_pid_clicked_at(pid, at);
                 }
                 let has_unlatched = self.watches.values().any(|w| !w.user_took)
                     || self.windows.values().any(|e| !e.user_took);
-                if has_unlatched
-                    && self.pending_clicks.len() < 256
-                    && !self.pending_clicks.contains(&wid)
-                {
-                    self.pending_clicks.push(wid);
+                if has_unlatched && self.pending_clicks.len() < 256 {
+                    if let Some(existing) = self.pending_clicks.iter_mut().find(|(_, w)| *w == wid)
+                    {
+                        existing.0 = existing.0.max(at);
+                    } else {
+                        self.pending_clicks.push((at, wid));
+                    }
                 }
             }
             crate::mac::catch::Towards::Unknown => {}
         }
     }
 
-    fn apply_resolved_clicks(&mut self, pids: &[i32]) {
-        for &pid in pids {
-            self.note_pid_activated(pid);
+    fn apply_resolved_clicks(&mut self, clicks: &[(Instant, i32)]) {
+        for &(at, pid) in clicks {
+            self.note_pid_clicked_at(pid, at);
         }
     }
 
@@ -13146,13 +13206,18 @@ impl ReopenState {
         Some(token)
     }
 
-    fn token_for(&mut self, target: WindowTarget) -> Option<u64> {
-        let entry = self.windows.get(&target.window_id).copied()?;
-        if entry.pid != target.pid {
-            self.windows.remove(&target.window_id);
-            return None;
-        }
-        Some(entry.token)
+    /// Read-only lookup: never deletes an entry owned by a different PID so a
+    /// stale guard holding a recycled window ID cannot erase a newer window's
+    /// valid token (#413).
+    fn token_for(&self, target: WindowTarget) -> Option<u64> {
+        self.windows
+            .get(&target.window_id)
+            .filter(|e| e.pid == target.pid)
+            .map(|e| e.token)
+    }
+
+    fn handover_in_flight(&self, window: u32) -> bool {
+        self.in_flight_handover.get(&window).copied().unwrap_or(0) > 0
     }
 
     fn forget(&mut self, window: u32) {
@@ -13162,9 +13227,23 @@ impl ReopenState {
         }
     }
 
-    fn forget_if_token(&mut self, window: u32, token: u64) {
-        if self.windows.get(&window).is_some_and(|e| e.token == token) {
-            self.forget(window);
+    fn forget_for_pid(&mut self, target: WindowTarget) {
+        if self
+            .windows
+            .get(&target.window_id)
+            .is_some_and(|e| e.pid == target.pid)
+        {
+            self.forget(target.window_id);
+        }
+    }
+
+    fn forget_if_token(&mut self, target: WindowTarget, token: u64) {
+        if self
+            .windows
+            .get(&target.window_id)
+            .is_some_and(|e| e.pid == target.pid && e.token == token)
+        {
+            self.forget(target.window_id);
         }
     }
 }
@@ -13174,6 +13253,34 @@ impl ReopenState {
 /// neither transient activation nor `USER_INPUT` pruning can lose user intent.
 static REOPEN: std::sync::LazyLock<std::sync::Mutex<ReopenState>> =
     std::sync::LazyLock::new(Default::default);
+
+/// Serializes off-thread resolution of `pending_clicks` so a concurrent move
+/// cannot observe an empty queue while an earlier resolver is still looking up
+/// window owners (#413).
+static REOPEN_CLICK_RESOLVE: std::sync::LazyLock<std::sync::Mutex<()>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) struct ReopenHandoverGuard {
+    window: u32,
+}
+
+impl Drop for ReopenHandoverGuard {
+    fn drop(&mut self) {
+        let mut state = REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = state.in_flight_handover.get_mut(&self.window) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.in_flight_handover.remove(&self.window);
+            }
+        }
+    }
+}
+
+pub(crate) fn begin_reopen_handover(window: u32) -> ReopenHandoverGuard {
+    let mut state = REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+    *state.in_flight_handover.entry(window).or_insert(0) += 1;
+    ReopenHandoverGuard { window }
+}
 
 struct ReopenWatchGuard {
     id: u64,
@@ -13208,10 +13315,13 @@ pub(crate) fn note_reopen_user_input(towards: crate::mac::catch::Towards) {
     REOPEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .note_user_input(towards);
+        .note_user_input(towards, Instant::now());
 }
 
 fn flush_pending_reopen_clicks() {
+    let _resolve_guard = REOPEN_CLICK_RESOLVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let clicks = {
         let mut state = REOPEN.lock().unwrap_or_else(|e| e.into_inner());
         if state.pending_clicks.is_empty() {
@@ -13219,15 +13329,15 @@ fn flush_pending_reopen_clicks() {
         }
         std::mem::take(&mut state.pending_clicks)
     };
-    let pids: Vec<i32> = clicks
+    let resolved: Vec<(Instant, i32)> = clicks
         .into_iter()
-        .filter_map(|wid| cg::listed(wid).map(|w| w.pid))
+        .filter_map(|(at, wid)| cg::listed(wid).map(|w| (at, w.pid)))
         .collect();
-    if !pids.is_empty() {
+    if !resolved.is_empty() {
         REOPEN
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .apply_resolved_clicks(&pids);
+            .apply_resolved_clicks(&resolved);
     }
 }
 
@@ -13276,11 +13386,18 @@ pub(crate) fn forget_reopened(window: u32) {
         .forget(window);
 }
 
-fn forget_reopened_if_token(window: u32, token: u64) {
+pub(crate) fn forget_reopened_for_pid(target: WindowTarget) {
     REOPEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .forget_if_token(window, token);
+        .forget_for_pid(target);
+}
+
+fn forget_reopened_if_token(target: WindowTarget, token: u64) {
+    REOPEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .forget_if_token(target, token);
 }
 
 pub(crate) fn reopened_token(target: WindowTarget) -> Option<u64> {
@@ -13294,10 +13411,11 @@ pub(crate) fn reopened_has_token(target: WindowTarget, token: u64) -> bool {
     reopened_token(target) == Some(token)
 }
 
-/// Whether `target` is a reopened window whose app the user has since
-/// activated or used. Blocking.
-pub(crate) fn reopened_user_took(target: WindowTarget) -> bool {
-    reopened_user_took_for(target, None)
+/// Whether `token` still identifies `target`'s active reopen AND no explicit
+/// Hand Over is currently in flight for `target.window_id` (#413).
+pub(crate) fn reopened_can_return(target: WindowTarget, token: u64) -> bool {
+    let state = REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+    state.token_for(target) == Some(token) && !state.handover_in_flight(target.window_id)
 }
 
 /// Whether `target` is tracked by `REOPEN` (matching `expected_token` if set)
@@ -13306,12 +13424,11 @@ pub(crate) fn reopened_user_took(target: WindowTarget) -> bool {
 pub(crate) fn reopened_user_took_for(target: WindowTarget, expected_token: Option<u64>) -> bool {
     flush_pending_reopen_clicks();
     let entry = {
-        let mut state = REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+        let state = REOPEN.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = state.windows.get(&target.window_id).copied() else {
             return false;
         };
         if entry.pid != target.pid {
-            state.forget(target.window_id);
             return false;
         }
         if expected_token.is_some_and(|tok| entry.token != tok) {
@@ -13372,17 +13489,46 @@ async fn settle_following(
     }
     if let Some(tok) = reopen_token
         && off(cx, move || {
-            !reopened_has_token(target, tok) || reopened_user_took_for(target, Some(tok))
+            !reopened_can_return(target, tok) || reopened_user_took_for(target, Some(tok))
         })
         .await
     {
-        forget_reopened_if_token(target.window_id, tok);
+        forget_reopened_if_token(target, tok);
         return Err(ControlError::failed(
             "the user activated or interacted with the app before its window reached the display; it stays with them",
         ));
     }
     let origin = core.read_with(cx, |c, _| c.displays.adopted_origin(id, target.pid));
-    let mut claimed_serial = claim(core, id, target, origin, cx);
+    let mut claimed_serial = if let Some(tok) = reopen_token {
+        // Atomically verify no other display claimed or started handing over
+        // this window in the gap after `find_ours` (#413).
+        let serial = core.update(cx, |c, cx| {
+            let live_and_ready = same_lifetime_in(c, id, Some(initial))
+                && c.displays
+                    .get(id)
+                    .is_some_and(|d| d.is_live() && !d.takeover);
+            let unowned = c.displays.list.iter().all(|d| {
+                !d.records.contains_key(&target.window_id) && !d.is_handing_over(target.window_id)
+            });
+            if !live_and_ready || !unowned || !reopened_can_return(target, tok) {
+                return None;
+            }
+            let serial = c.displays.claim_on(id, target, origin, None);
+            if serial.is_some() {
+                cx.notify();
+            }
+            serial
+        });
+        if serial.is_none() {
+            forget_reopened_if_token(target, tok);
+            return Err(ControlError::failed(
+                "the window was claimed or handed over to another display before reopen settled",
+            ));
+        }
+        serial
+    } else {
+        claim(core, id, target, origin, cx)
+    };
     // AeroSpace may take a placed window back to its own layout a moment
     // later; then look again a while after, and `guard_placed` keeps
     // looking for 3 s past the answer. Even one that ignores Agent Displays
@@ -13416,9 +13562,9 @@ async fn settle_following(
             }
             Next::Stop => {
                 if let Some(tok) = reopen_token {
-                    forget_reopened_if_token(target.window_id, tok);
+                    forget_reopened_if_token(target, tok);
                 } else {
-                    forget_reopened(target.window_id);
+                    forget_reopened_for_pid(target);
                 }
                 core.update(cx, |c, cx| {
                     if same_lifetime_in(c, id, Some(initial)) {
@@ -13447,24 +13593,24 @@ async fn settle_following(
             return Err(superseded(target.window_id));
         }
         if let Some(tok) = reopen_token {
-            if !reopened_has_token(target, tok) {
+            if !reopened_can_return(target, tok) {
                 return Err(ControlError::failed(REOPEN_USER_TAKEN_MSG));
             }
             if off(cx, move || reopened_user_took_for(target, Some(tok))).await
                 && !held(target, id, cx).await
             {
                 let off_id = off(cx, move || {
-                    windows::return_reopened_if(target, id, || reopened_has_token(target, tok))
+                    windows::return_reopened_if(target, id, || reopened_can_return(target, tok))
                 })
                 .await;
                 if off_id {
                     core.update(cx, |c, cx| {
                         if same_lifetime_in(c, id, Some(initial))
-                            && reopened_has_token(target, tok)
-                            && !c
-                                .displays
-                                .get(id)
-                                .is_some_and(|d| d.is_handing_over(target.window_id))
+                            && reopened_can_return(target, tok)
+                            && c.displays.get(id).is_some_and(|d| {
+                                !d.is_handing_over(target.window_id)
+                                    && d.record_serial(target.window_id) == claimed_serial
+                            })
                         {
                             keep_reopened_with_user(c, id, target);
                             cx.notify();
@@ -13480,6 +13626,7 @@ async fn settle_following(
                 target,
                 id,
                 Some(initial),
+                None,
                 None,
                 None,
                 None,
@@ -13530,17 +13677,17 @@ async fn settle_following(
         let physically_on_id = off(cx, move || windows::physically_on_display(id, target)).await;
         if user_took {
             let off_id = off(cx, move || {
-                windows::return_reopened_if(target, id, || reopened_has_token(target, tok))
+                windows::return_reopened_if(target, id, || reopened_can_return(target, tok))
             })
             .await;
             if off_id {
                 core.update(cx, |c, cx| {
                     if same_lifetime_in(c, id, Some(initial))
-                        && reopened_has_token(target, tok)
-                        && !c
-                            .displays
-                            .get(id)
-                            .is_some_and(|d| d.is_handing_over(target.window_id))
+                        && reopened_can_return(target, tok)
+                        && c.displays.get(id).is_some_and(|d| {
+                            !d.is_handing_over(target.window_id)
+                                && d.record_serial(target.window_id) == claimed_serial
+                        })
                     {
                         keep_reopened_with_user(c, id, target);
                         cx.notify();
@@ -13645,7 +13792,6 @@ fn guard_placed_with(
     cx.spawn(async move |cx: &mut AsyncApp| {
         let still_ours = |c: &Core| {
             request_seq.is_none_or(|s| c.is_current_window_request(id, s))
-                && reopen_token.is_none_or(|tok| reopened_has_token(target, tok))
                 && c.displays.get(id).is_some_and(|d| {
                     (d.kind, d.lifetime) == initial
                         && d.is_live()
@@ -13655,6 +13801,7 @@ fn guard_placed_with(
                         && d.record_serial(target.window_id) == expected_serial
                         && !d.returned.contains(&target.window_id)
                 })
+                && reopen_token.is_none_or(|tok| reopened_can_return(target, tok))
         };
         // 3 s of looking, not counting while displays change, up to 10 s.
         let mut looks = 0;
@@ -13673,13 +13820,10 @@ fn guard_placed_with(
             }
             looks += 1;
             // Ended, replaced, taken back by the user, superseded by a newer
-            // placement/Hand Over, or closed: no longer ours to keep. Pause
-            // during Takeover or while the Viewer is actively dragging/watching
-            // this window.
+            // placement/Hand Over, or closed: no longer ours to keep. Check
+            // display record ownership FIRST before touching reopen state (#413).
             let (same_live_recorded, in_takeover) = core.read_with(cx, |c, _| {
-                if request_seq.is_some_and(|s| !c.is_current_window_request(id, s))
-                    || reopen_token.is_some_and(|tok| !reopened_has_token(target, tok))
-                {
+                if request_seq.is_some_and(|s| !c.is_current_window_request(id, s)) {
                     return (false, false);
                 }
                 c.displays.get(id).map_or((false, false), |d| {
@@ -13689,6 +13833,8 @@ fn guard_placed_with(
                         && d.records.contains_key(&target.window_id)
                         && d.record_serial(target.window_id) == expected_serial
                         && !d.returned.contains(&target.window_id);
+                    let live =
+                        live && reopen_token.is_none_or(|tok| reopened_can_return(target, tok));
                     (live, d.takeover)
                 })
             });
@@ -13704,9 +13850,9 @@ fn guard_placed_with(
             if !on_screen_found {
                 if !exists_anywhere {
                     if let Some(tok) = reopen_token {
-                        forget_reopened_if_token(target.window_id, tok);
+                        forget_reopened_if_token(target, tok);
                     } else {
-                        forget_reopened(target.window_id);
+                        forget_reopened_for_pid(target);
                     }
                 }
                 return;
@@ -13779,6 +13925,7 @@ fn guard_placed_with(
                     move_auth.clone(),
                     None,
                     request_seq,
+                    None,
                     reopen_token
                         .map(ReopenCheck::Token)
                         .unwrap_or(ReopenCheck::None),
@@ -13788,7 +13935,8 @@ fn guard_placed_with(
                 if placed.is_err()
                     && let Some(tok) = reopen_token
                     && off(cx, move || {
-                        !reopened_has_token(target, tok) || reopened_user_took_for(target, Some(tok))
+                        !reopened_can_return(target, tok)
+                            || reopened_user_took_for(target, Some(tok))
                     })
                     .await
                 {
@@ -17194,25 +17342,37 @@ mod reopen_state_tests {
         s.forget(900);
         assert_eq!(s.token_for(target), None);
 
-        // User input on window or resolved background click latches permanently.
+        // User input on window or resolved background click latches permanently,
+        // and clicks stamped before a newer watch started do not latch it.
         let w3 = s.begin_watch(42, now);
         let tok3 = s.promote_watch(w3, target, None).expect("promoted");
-        s.note_user_input(Towards::Window(901, Some(77)));
-        assert_eq!(s.pending_clicks, vec![901]);
-        s.apply_resolved_clicks(&[42]);
+        let after = now + Duration::from_millis(5);
+        s.note_user_input(Towards::Window(901, Some(77)), after);
+        assert_eq!(s.pending_clicks, vec![(after, 901)]);
+        let newer = now + Duration::from_millis(10);
+        let w_newer = s.begin_watch(42, newer);
+        s.apply_resolved_clicks(&[(after, 42)]);
         assert!(s.windows[&900].user_took);
+        assert!(
+            !s.watches[&w_newer].user_took,
+            "click before watch start must not latch newer watch"
+        );
+        s.watches.remove(&w_newer);
 
-        // Recycled window ID belonging to another pid drops stale entry.
+        // Stale lookup for a different PID does NOT delete a recycled window's
+        // valid token; it simply returns None.
         let reused = WindowTarget {
             pid: 88,
             window_id: 900,
         };
         assert_eq!(s.token_for(reused), None);
-        assert!(!s.windows.contains_key(&900));
+        assert_eq!(
+            s.token_for(target),
+            Some(tok3),
+            "read-only PID mismatch must preserve existing window token"
+        );
 
         // Dead window IDs are pruned on next promotion.
-        let w4 = s.begin_watch(42, now);
-        let _ = s.promote_watch(w4, target, None).expect("promoted");
         let w5 = s.begin_watch(55, now);
         let other = WindowTarget {
             pid: 55,

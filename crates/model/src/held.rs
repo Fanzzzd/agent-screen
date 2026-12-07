@@ -75,9 +75,19 @@ pub struct Transfer {
     /// The mark that keeps a second move of the window out until this one
     /// finishes or is undone.
     serial: u64,
+    /// Record serial assigned on `to` when this transfer started, so stale
+    /// rollback never overwrites a newer placement or Hand Over (#413).
+    to_serial: u64,
     /// Turn-slot move token owned by this transfer so stale cleanup never
     /// clears a newer turn's `moving` flag after Take Back.
     pub move_token: Option<u64>,
+}
+
+impl Transfer {
+    /// The handover marker serial installed on `to` for this transfer.
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
 }
 
 /// Whether the user's words, as the agent relayed them, name the app: one
@@ -411,7 +421,7 @@ impl<H> Displays<H> {
         let d = self.get_mut(to).expect("checked live");
         let to_lifetime = d.lifetime;
         let before_to = d.records.insert(window, record.clone());
-        d.bump_record_serial(window);
+        let to_serial = d.bump_record_serial(window);
         let was_returned = d.returned.remove(&window);
         d.handover_serial += 1;
         let serial = d.handover_serial;
@@ -434,6 +444,7 @@ impl<H> Displays<H> {
             from_returned_record,
             was_returned,
             serial,
+            to_serial,
             move_token: None,
         })
     }
@@ -457,14 +468,24 @@ impl<H> Displays<H> {
     pub fn undo_transfer(&mut self, transfer: Transfer) {
         let window = transfer.target.window_id;
         self.finish_transfer(&transfer);
+        let replaced_on_to = self.get(transfer.to).is_some_and(|d| {
+            d.lifetime == transfer.to_lifetime
+                && d.records.contains_key(&window)
+                && d.record_serial(window) != Some(transfer.to_serial)
+        });
+        if replaced_on_to {
+            self.publish_recorded_owners();
+            return;
+        }
         let to_returned = self
             .get(transfer.to)
             .is_some_and(|d| d.lifetime == transfer.to_lifetime && d.returned.contains(&window));
         if to_returned {
-            if self
-                .get(transfer.from)
-                .is_some_and(|d| d.lifetime == transfer.from_lifetime)
-            {
+            if self.get(transfer.from).is_some_and(|d| {
+                d.lifetime == transfer.from_lifetime
+                    && !d.records.contains_key(&window)
+                    && !d.handing_over.contains_key(&window)
+            }) {
                 let _ = self.give_back(transfer.from, transfer.target);
             }
             self.publish_recorded_owners();

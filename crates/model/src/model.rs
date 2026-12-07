@@ -288,6 +288,10 @@ pub struct Moved {
     pub to: DisplayId,
     from_lifetime: u64,
     to_lifetime: u64,
+    /// Source display's per-window record serial left by `move_between`
+    /// (after forgetting `window` on `from`), so rollback never clobbers a
+    /// newer record or Hand Over on `from` (#413).
+    from_serial: u64,
     /// Destination display's per-window record serial assigned by `move_between`,
     /// so rollback never clobbers a newer Hand Over or placement (#413).
     to_serial: u64,
@@ -511,6 +515,10 @@ impl<H> Display<H> {
 
     pub fn is_handing_over(&self, window: WindowId) -> bool {
         self.handing_over.contains_key(&window)
+    }
+
+    pub fn handing_over_serial(&self, window: WindowId) -> Option<u64> {
+        self.handing_over.get(&window).copied()
     }
 
     /// Record a window Agent Screen put here. A Handover stays a Handover even
@@ -2122,8 +2130,10 @@ impl<H> Displays<H> {
         });
         let from_lifetime = self.get(from).map_or(0, |d| d.lifetime);
         let to_lifetime = self.get(to).map_or(0, |d| d.lifetime);
+        let mut from_serial = 0;
         if let Some(d) = self.get_mut(from) {
             d.forget(target.window_id);
+            from_serial = d.record_serial(target.window_id).unwrap_or(0);
         }
         let mut to_serial = 0;
         if let Some(d) = self.get_mut(to) {
@@ -2147,6 +2157,7 @@ impl<H> Displays<H> {
             to,
             from_lifetime,
             to_lifetime,
+            from_serial,
             to_serial,
             target,
             record,
@@ -2202,6 +2213,18 @@ impl<H> Displays<H> {
         let from_same = self
             .get(moved.from)
             .is_some_and(|d| d.lifetime == moved.from_lifetime);
+        // Validate destination ownership FIRST: if a newer Hand Over or
+        // placement replaced our record on `to`, never clobber `to` or `from`
+        // even if a sibling display still holds a `returned` mark (#413).
+        let replaced_on_to = to_same
+            && self.get(moved.to).is_some_and(|d| {
+                d.handing_over.contains_key(&window)
+                    || (d.records.contains_key(&window)
+                        && d.record_serial(window) != Some(moved.to_serial))
+            });
+        if replaced_on_to {
+            return;
+        }
         // If any display (live or Review) of the session recorded a Take Back
         // meanwhile, the window is the user's and neither side gets its record
         // back (#413).
@@ -2211,24 +2234,26 @@ impl<H> Displays<H> {
             if to_same
                 && let Some(d) = self.get_mut(moved.to)
                 && !d.handing_over.contains_key(&window)
+                && d.record_serial(window) == Some(moved.to_serial)
             {
                 d.forget(window);
             }
             if from_same
                 && let Some(d) = self.get_mut(moved.from)
                 && !d.handing_over.contains_key(&window)
+                && d.record_serial(window) == Some(moved.from_serial)
             {
                 d.forget(window);
             }
             self.publish_recorded_owners();
             return;
         }
-        // Another Hand Over or placement replaced our record on `to`: do not
-        // clobber `to` or duplicate the record back onto `from` (#413).
+        // Without a session return, `to` must still carry this move's exact
+        // serial (if forgotten or replaced since, do not restore either side).
         if to_same
-            && let Some(d) = self.get(moved.to)
-            && (d.handing_over.contains_key(&window)
-                || d.record_serial(window) != Some(moved.to_serial))
+            && self
+                .get(moved.to)
+                .is_some_and(|d| d.record_serial(window) != Some(moved.to_serial))
         {
             return;
         }
@@ -2244,7 +2269,9 @@ impl<H> Displays<H> {
         if from_same
             && let Some(record) = moved.record
             && let Some(d) = self.get_mut(moved.from)
+            && !d.handing_over.contains_key(&window)
             && !d.records.contains_key(&window)
+            && d.record_serial(window) == Some(moved.from_serial)
         {
             d.records.insert(window, record);
             d.bump_record_serial(window);
@@ -3912,6 +3939,21 @@ mod tests {
             d.get(7).unwrap().records.get(&3).map(|r| r.origin),
             Some(Origin::HandedOver)
         );
+
+        // Stale `undo_move` does not clobber a newer replacement record on `to`
+        // even when a sibling display has a `returned` mark for that window.
+        d.get_mut(7)
+            .unwrap()
+            .claim(launched(4), Origin::Launched, None);
+        let stale_move = d.move_between(7, 8, launched(4), false).unwrap();
+        d.claim_on(8, launched(4), Origin::HandedOver, None);
+        d.get_mut(10).unwrap().returned.insert(4);
+        d.undo_move(stale_move);
+        assert_eq!(
+            d.get(8).unwrap().records.get(&4).map(|r| r.origin),
+            Some(Origin::HandedOver)
+        );
+        assert!(!d.get(7).unwrap().records.contains_key(&4));
     }
 
     #[test]
