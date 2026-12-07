@@ -263,7 +263,9 @@ pub fn definitions() -> Vec<Value> {
                     "user_instruction": user_instruction("operate this phone"),
                     "reason": { "type": "string", "description": "With phone: a short reason the user sees if they are asked." },
                     "timeout_seconds": { "type": "number", "minimum": 5, "maximum": 300, "description": "With phone: seconds to wait for the user's answer if they are asked. Default 60." },
-                    "title": { "type": "string", "description": "Short task title shown to the user while attached." }
+                    "title": { "type": "string", "description": "Short task title shown to the user while attached." },
+                    "purpose": purpose_schema(),
+                    "expect_seconds": expect_seconds_schema()
                 }),
                 &[],
             ),
@@ -694,6 +696,7 @@ pub fn definitions() -> Vec<Value> {
                     "max_depth": max_depth(),
                     "turn": turn("this window"),
                     "purpose": purpose_schema(),
+                    "expect_seconds": expect_seconds_schema(),
                     "in_seconds": in_seconds_schema(),
                     "at_step_end": at_step_end_schema()
                 }),
@@ -1328,26 +1331,30 @@ async fn use_display(
         ));
     }
     let title = a.string("title")?.unwrap_or_else(|| session.folder.clone());
+    let purpose = parse_purpose(a)?;
+    let expect_seconds = parse_expect_seconds(a)?;
     if let Some(phone) = a.string("phone")? {
         if screen.is_some() || screen_id.is_some() {
             return Err(ControlError::invalid(
                 "pass phone, or screen or screen_id, not both",
             ));
         }
-        return use_phone(a, session, control, phone, title).await;
+        return use_phone(a, session, control, phone, title, purpose, expect_seconds).await;
     }
-    let reply = control
-        .call(
-            "useDisplay",
-            json!({
-                "sessionKey": session.key,
-                "client": session.client,
-                "title": title,
-                "screen": screen,
-                "screenId": screen_id,
-            }),
-        )
-        .await?;
+    let mut params = json!({
+        "sessionKey": session.key,
+        "client": session.client,
+        "title": title,
+        "screen": screen,
+        "screenId": screen_id,
+    });
+    if let Some(purpose) = purpose {
+        params["purpose"] = json!(purpose);
+    }
+    if let Some(expect_seconds) = expect_seconds {
+        params["expectSeconds"] = json!(expect_seconds);
+    }
+    let reply = control.call("useDisplay", params).await?;
     let reused = reply.get("reused").and_then(Value::as_bool) == Some(true);
     if let Some(id) = reply.get("displayId").and_then(Value::as_u64) {
         control.ledger().made_display(
@@ -1404,21 +1411,25 @@ async fn use_phone(
     control: &Control,
     phone: String,
     title: String,
+    purpose: Option<String>,
+    expect_seconds: Option<u64>,
 ) -> Result<Output, ControlError> {
-    let reply = control
-        .call(
-            "useDisplay",
-            json!({
-                "sessionKey": session.key,
-                "client": session.client,
-                "title": title,
-                "phone": phone,
-                "userInstruction": a.user_instruction()?,
-                "reason": a.string("reason")?,
-                "timeoutSeconds": a.number("timeout_seconds")?,
-            }),
-        )
-        .await?;
+    let mut params = json!({
+        "sessionKey": session.key,
+        "client": session.client,
+        "title": title,
+        "phone": phone,
+        "userInstruction": a.user_instruction()?,
+        "reason": a.string("reason")?,
+        "timeoutSeconds": a.number("timeout_seconds")?,
+    });
+    if let Some(purpose) = purpose {
+        params["purpose"] = json!(purpose);
+    }
+    if let Some(expect_seconds) = expect_seconds {
+        params["expectSeconds"] = json!(expect_seconds);
+    }
+    let reply = control.call("useDisplay", params).await?;
     let reused = reply.get("reused").and_then(Value::as_bool) == Some(true);
     if let Some(id) = reply.get("displayId").and_then(Value::as_u64) {
         control.ledger().made_display(
@@ -1883,21 +1894,25 @@ async fn act_on_element(a: &Args<'_>, control: &Control) -> Result<Output, Contr
     if scope.root.is_some() {
         window_state_reply(control, display, window, scope, false).await?;
     }
-    let reply = control
-        .call(
-            "elementAction",
-            json!({
-                "displayId": display,
-                "windowId": window,
-                "element": a.require_int("element")?,
-                "action": action,
-                "value": a.string("value")?,
-                "realInput": real_input,
-                "root": scope.root,
-                "maxDepth": scope.max_depth
-            }),
-        )
-        .await?;
+    let purpose = parse_purpose(a)?;
+    let expect_seconds = parse_expect_seconds(a)?;
+    let mut params = json!({
+        "displayId": display,
+        "windowId": window,
+        "element": a.require_int("element")?,
+        "action": action,
+        "value": a.string("value")?,
+        "realInput": real_input,
+        "root": scope.root,
+        "maxDepth": scope.max_depth
+    });
+    if let Some(purpose) = purpose {
+        params["purpose"] = json!(purpose);
+    }
+    if let Some(expect_seconds) = expect_seconds {
+        params["expectSeconds"] = json!(expect_seconds);
+    }
+    let reply = control.call("elementAction", params).await?;
     if action == "read_text" {
         let field = |key: &str| reply.get(key).and_then(Value::as_str).map(String::from);
         let mut out = String::new();
@@ -4538,6 +4553,82 @@ mod tests {
         assert_eq!(props["screen"]["type"], "string");
         assert_eq!(props["screen_id"]["type"], "integer");
         assert_eq!(props["title"]["type"], "string");
+        assert_eq!(props["purpose"]["type"], "string");
+        assert_eq!(props["expect_seconds"]["type"], "integer");
+
+        let act = tools
+            .iter()
+            .find(|t| t["name"] == "act_on_element")
+            .expect("act_on_element tool");
+        let act_props = &act["inputSchema"]["properties"];
+        assert_eq!(act_props["purpose"]["type"], "string");
+        assert_eq!(act_props["expect_seconds"]["type"], "integer");
+    }
+
+    #[tokio::test]
+    async fn use_display_and_act_on_element_forward_intent_fields() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let seen = received.clone();
+        let link = crate::control::AppLink::InProcess(std::sync::Arc::new(move || {
+            let (host_writes, app_reads) = tokio::io::duplex(1 << 16);
+            let (mut app_writes, host_reads) = tokio::io::duplex(1 << 16);
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(app_reads).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let method = request["method"].as_str().unwrap().to_string();
+                    let result = match method.as_str() {
+                        "useDisplay" => {
+                            seen.lock()
+                                .unwrap()
+                                .push((method, request["params"].clone()));
+                            json!({ "displayId": 1, "displayKind": "user", "name": "Main", "isMain": true, "width": 1440, "height": 900, "scale": 2.0, "reused": false, "screens": [] })
+                        }
+                        "elementAction" => {
+                            seen.lock()
+                                .unwrap()
+                                .push((method, request["params"].clone()));
+                            json!({})
+                        }
+                        _ => json!({}),
+                    };
+                    let mut out =
+                        serde_json::to_string(&json!({ "id": request["id"], "result": result }))
+                            .unwrap();
+                    out.push('\n');
+                    if app_writes.write_all(out.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            (
+                Box::new(host_reads) as crate::endpoint::Reader,
+                Box::new(host_writes) as crate::endpoint::Writer,
+            )
+        }));
+        let control = Control::new(link, Default::default());
+        let session = Session {
+            key: "s1".into(),
+            client: "Codex".into(),
+            folder: "repo".into(),
+        };
+        let ud_args = json!({ "screen": "main", "purpose": "1 Dock click", "expect_seconds": 10 });
+        use_display(&Args(ud_args.as_object().unwrap()), &session, &control)
+            .await
+            .unwrap();
+        let act_args = json!({ "display_id": 1, "window_id": 9, "element": 3, "action": "press", "result": "none", "purpose": "press button", "expect_seconds": 5 });
+        act_on_element(&Args(act_args.as_object().unwrap()), &control)
+            .await
+            .unwrap();
+        let calls = received.lock().unwrap();
+        assert_eq!(calls[0].0, "useDisplay");
+        assert_eq!(calls[0].1["purpose"], "1 Dock click");
+        assert_eq!(calls[0].1["expectSeconds"], 10);
+        assert_eq!(calls[1].0, "elementAction");
+        assert_eq!(calls[1].1["purpose"], "press button");
+        assert_eq!(calls[1].1["expectSeconds"], 5);
     }
 
     #[test]

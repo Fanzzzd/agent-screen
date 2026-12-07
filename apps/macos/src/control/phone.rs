@@ -224,10 +224,13 @@ pub(super) async fn use_phone(
         .map(|w| access::user_instruction(&w))
         .transpose()
         .map_err(ControlError::invalid)?;
+    let purpose = super::turn::purpose_arg(p.0)?;
+    let _expect_secs = super::turn::expect_seconds_arg(p.0)?;
     let reason = p
         .string("reason")
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or(purpose);
     let timeout_secs = p.number("timeoutSeconds").unwrap_or(60.0).clamp(5.0, 300.0);
 
     let target: PhoneInfo = core

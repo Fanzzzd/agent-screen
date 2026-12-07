@@ -107,13 +107,23 @@ impl Status {
                     icon: None,
                     color: theme.secondary,
                 },
-                (None, Some(_)) => Status {
-                    kind: Kind::Agent,
-                    short: tf!("Controlled by {agent}", "由 {agent} 控制"),
-                    long: tf!("Controlled by {agent}", "由 {agent} 控制"),
-                    icon: None,
-                    color: theme.secondary,
-                },
+                (None, Some(_)) => {
+                    let line = match intent_detail(display.purpose.as_deref(), display.expect_secs)
+                    {
+                        Some(detail) => tf!(
+                            "Controlled by {agent} ({detail})",
+                            "由 {agent} 控制（{detail}）"
+                        ),
+                        None => tf!("Controlled by {agent}", "由 {agent} 控制"),
+                    };
+                    Status {
+                        kind: Kind::Agent,
+                        short: line.clone(),
+                        long: line,
+                        icon: None,
+                        color: theme.secondary,
+                    }
+                }
             },
         }
     }
@@ -215,29 +225,64 @@ pub fn with_waits(
     (status.waiting_by_mode(&agent, mode), wait)
 }
 
-/// The tile's Window Turn line (ADR 0030): a session waits for a window
-/// this display has, or a window of this display's is with another
+fn intent_detail(purpose: Option<&str>, expect_secs: Option<u64>) -> Option<String> {
+    match (purpose, expect_secs) {
+        (Some(p), Some(s)) => Some(tf!("{p}, ~{s}s", "{p}，约 {s} 秒")),
+        (Some(p), None) => Some(p.to_string()),
+        (None, Some(s)) => Some(tf!("~{s}s", "约 {s} 秒")),
+        (None, None) => None,
+    }
+}
+
+/// The tile's Window Turn line (ADR 0030, #412): the next live waiter for a
+/// window this display has (honoring short-visit ordering and showing declared
+/// purpose/duration), or a window of this display's that is with another
 /// session for now. None when neither.
 pub fn turn_line(core: &crate::core::Core, id: crate::model::DisplayId) -> Option<String> {
+    turn_line_in(&core.displays, id, core.elapsed_ms())
+}
+
+pub fn turn_line_in<H>(
+    displays: &agent_screen_model::model::Displays<H>,
+    id: crate::model::DisplayId,
+    now_ms: u64,
+) -> Option<String> {
     let agent = |d: crate::model::DisplayId| {
-        core.displays
+        displays
             .get(d)
             .map(|d| d.agent_name().to_string())
             .unwrap_or_default()
     };
-    let turns = &core.displays.turns;
-    if let Some((slot, first)) = turns.slots().find_map(|(_, s)| {
-        let first = s.waiters.iter().find(|w| w.display != id)?;
-        (s.holder == id).then_some((s, first.display))
+    let turns = &displays.turns;
+    if let Some((slot, waiter)) = turns.slots().find_map(|(_, s)| {
+        if s.holder != id {
+            return None;
+        }
+        let waiter = displays.next_waiter(s, now_ms)?;
+        Some((s, waiter))
     }) {
-        let (peer, app) = (agent(first), slot.app.clone());
-        return Some(tf!("{peer} is waiting for {app}", "{peer} 在等{app}"));
+        let (peer, app) = (agent(waiter.display), slot.app.clone());
+        return Some(
+            match intent_detail(waiter.purpose.as_deref(), waiter.expect_secs) {
+                Some(detail) => tf!(
+                    "{peer} is waiting for {app} ({detail})",
+                    "{peer} 在等{app}（{detail}）"
+                ),
+                None => tf!("{peer} is waiting for {app}", "{peer} 在等{app}"),
+            },
+        );
     }
     turns.slots().find_map(|(_, s)| {
         let away = s.away.as_ref()?;
         (away.from == id && s.holder != id).then(|| {
             let (peer, app) = (agent(s.holder), s.app.clone());
-            tf!("{app} is with {peer}", "{app}在 {peer} 那里")
+            match s.purpose.as_deref() {
+                Some(purpose) => tf!(
+                    "{app} is with {peer} ({purpose})",
+                    "{app}在 {peer} 那里（{purpose}）"
+                ),
+                None => tf!("{app} is with {peer}", "{app}在 {peer} 那里"),
+            }
         })
     })
 }
@@ -431,5 +476,84 @@ mod tests {
         d.end(7, EndReason::Finished);
         assert_eq!(status(&d, 1).short, "Needs Review · 1 window");
         assert_eq!(status(&d, 2).short, "Needs Review · 2 windows");
+    }
+
+    #[test]
+    fn turn_line_orders_short_waiter_first_and_shows_intent() {
+        use agent_screen_model::window_turn::Intent;
+        let mut d = display(true);
+        d.add(
+            8,
+            "Display 8".into(),
+            (1280.0, 800.0),
+            Some(Owner {
+                session_key: "s2".into(),
+                client: "Cursor".into(),
+                title: "Long".into(),
+                connection: 2,
+            }),
+            (),
+        );
+        d.add(
+            9,
+            "Display 9".into(),
+            (1280.0, 800.0),
+            Some(Owner {
+                session_key: "s3".into(),
+                client: "Claude".into(),
+                title: "Short".into(),
+                connection: 3,
+            }),
+            (),
+        );
+        // Long waiter joins first, then short waiter joins.
+        d.turn_join_with_intent(
+            42,
+            7,
+            100,
+            "Outlook",
+            8,
+            Intent::from_raw(Some("batch export"), Some(120)),
+            1_000,
+        );
+        d.turn_join_with_intent(
+            42,
+            7,
+            100,
+            "Outlook",
+            9,
+            Intent::from_raw(Some("1 Dock click"), Some(5)),
+            2_000,
+        );
+
+        crate::i18n::set_for_test(Lang::En);
+        assert_eq!(
+            turn_line_in(&d, 7, 3_000).as_deref(),
+            Some("Claude is waiting for Outlook (1 Dock click, ~5s)")
+        );
+        // After 60 s starvation floor, earlier long waiter takes priority.
+        assert_eq!(
+            turn_line_in(&d, 7, 62_000).as_deref(),
+            Some("Cursor is waiting for Outlook (batch export, ~120s)")
+        );
+
+        crate::i18n::set_for_test(Lang::ZhHans);
+        assert_eq!(
+            turn_line_in(&d, 7, 3_000).as_deref(),
+            Some("Claude 在等Outlook（1 Dock click，约 5 秒）")
+        );
+
+        // User Display intent also shows on the display's own status line.
+        d.get_mut(7).unwrap().purpose = Some("1 Dock click".into());
+        d.get_mut(7).unwrap().expect_secs = Some(10);
+        assert_eq!(
+            status(&d, 0).short,
+            "由 Codex 控制（1 Dock click，约 10 秒）"
+        );
+        crate::i18n::set_for_test(Lang::En);
+        assert_eq!(
+            status(&d, 0).short,
+            "Controlled by Codex (1 Dock click, ~10s)"
+        );
     }
 }

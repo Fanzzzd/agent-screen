@@ -96,12 +96,20 @@ pub async fn queue_if_blocked(
     };
     let params = Value::Object(p.0.clone());
     // By what the agent sent: the same call again is the same operation,
-    // whatever Agent Screen added to it.
+    // whatever Agent Screen added to it. Negotiation metadata does not change
+    // the underlying action identity.
     let operation = operation.unwrap_or_else(|| {
         let mut sent = p.0.clone();
         sent.remove(super::agent::AIMED_POPUP);
+        sent.remove("purpose");
+        sent.remove("expectSeconds");
+        sent.remove("turn");
+        sent.remove("inSeconds");
+        sent.remove("atStepEnd");
         format!("{method} {}", Value::Object(sent))
     });
+    let call_purpose = super::turn::purpose_arg(p.0)?;
+    let call_expect = super::turn::expect_seconds_arg(p.0)?;
     let reason = format!(
         "{} in {app} once the user's window there no longer has focus",
         verb(method)
@@ -115,7 +123,17 @@ pub async fn queue_if_blocked(
     };
     let request = core
         .update(cx, |c, cx| {
-            let result = c.input_queue.submit_front(owner, operation, reason, front);
+            let result = c
+                .input_queue
+                .submit_front(owner.clone(), operation, reason, front);
+            if let Ok(req_id) = result {
+                let (purpose, expect_secs) =
+                    super::agent::resolve_queue_intent(c, id, call_purpose.as_deref(), call_expect);
+                if purpose.is_some() || expect_secs.is_some() {
+                    c.input_queue
+                        .set_intent(&owner, req_id, purpose.as_deref(), expect_secs);
+                }
+            }
             cx.notify();
             result
         })
@@ -132,13 +150,28 @@ pub async fn rejoin(
     connection: u64,
     id: DisplayId,
     operation: &str,
+    p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Option<Reply> {
-    let request = core.read_with(cx, |c, _| {
+    let call_purpose = super::turn::purpose_arg(p.0).ok().flatten();
+    let call_expect = super::turn::expect_seconds_arg(p.0).ok().flatten();
+    let (owner, request) = core.read_with(cx, |c, _| {
         let owner = c.input_queue.owner(id, connection).ok()?;
-        c.input_queue.retry_front(&owner, operation)
+        let req = c.input_queue.retry_front(&owner, operation)?;
+        Some((owner, req))
     })?;
-    core.update(cx, |c, _| c.input_queue.attach(request));
+    core.update(cx, |c, cx| {
+        c.input_queue.attach(request);
+        if call_purpose.is_some() || call_expect.is_some() {
+            let (purpose, expect_secs) =
+                super::agent::resolve_queue_intent(c, id, call_purpose.as_deref(), call_expect);
+            if c.input_queue
+                .set_intent(&owner, request, purpose.as_deref(), expect_secs)
+            {
+                cx.notify();
+            }
+        }
+    });
     Some(
         run(
             core,
@@ -250,9 +283,11 @@ pub async fn wait(
         cx,
     )
     .await?;
+    let queue = core.read_with(cx, |c, _| c.input_queue.queue_summary(&c.displays));
     Ok(json!({
         "requests": [{ "requestId": request, "state": "completed" }],
         "result": result,
+        "queue": queue,
     }))
 }
 

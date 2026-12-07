@@ -1254,12 +1254,38 @@ impl<H> Displays<H> {
             .iter()
             .filter(|w| w.in_flight && w.display != slot.holder && live(w.display))
             .collect();
-        let first = eligible.first()?;
+        Self::select_waiter(&eligible, now_ms).map(|w| w.display)
+    }
+
+    fn select_waiter<'a>(eligible: &[&'a Waiter], now_ms: u64) -> Option<&'a Waiter> {
+        let first = *eligible.first()?;
         let starved = now_ms.saturating_sub(first.since_ms) >= SHORT_VISIT_STARVATION_MS;
-        if !starved && let Some(short) = eligible.iter().find(|w| w.is_short_visit()) {
-            return Some(short.display);
+        if !starved && let Some(&short) = eligible.iter().find(|w| w.is_short_visit()) {
+            return Some(short);
         }
-        Some(first.display)
+        Some(first)
+    }
+
+    /// The live waiter next in line for `slot`, honoring short-visit priority
+    /// and the 60 s starvation floor (for Peek and Viewer UI, #412). Prefers
+    /// in-flight waiters (matching [`Self::pick_waiter`]) and falls back to
+    /// queued live waiters when none is currently in flight.
+    pub fn next_waiter<'a>(&self, slot: &'a Slot, now_ms: u64) -> Option<&'a Waiter> {
+        let live = |id: DisplayId| self.get(id).is_some_and(|d| d.is_live());
+        let in_flight: Vec<&'a Waiter> = slot
+            .waiters
+            .iter()
+            .filter(|w| w.in_flight && w.display != slot.holder && live(w.display))
+            .collect();
+        if let Some(chosen) = Self::select_waiter(&in_flight, now_ms) {
+            return Some(chosen);
+        }
+        let queued: Vec<&'a Waiter> = slot
+            .waiters
+            .iter()
+            .filter(|w| w.display != slot.holder && live(w.display))
+            .collect();
+        Self::select_waiter(&queued, now_ms)
     }
 
     /// The first live waiter with a call in flight, and the live session
@@ -1662,6 +1688,11 @@ impl<H> Displays<H> {
                 short_visit: why == Why::ShortVisit || waiter_is_short,
                 record,
             });
+        } else if let Some(away) = slot.away.as_mut() {
+            // A short waiter promoted while the window is already away on a
+            // normal visit must still return to `away.from` when done rather
+            // than handing the window straight to a waiting long task (#412).
+            away.short_visit = why == Why::ShortVisit || waiter_is_short;
         }
         let went = slot.away.as_ref().is_some_and(|a| a.from == prev);
         slot.holder = to;
@@ -3251,5 +3282,72 @@ mod tests {
         assert_eq!(d2.turn_next(w2, 1_200), Next::Stay);
         d2.turns.call_end(7, Some(w2), Call::Input, 1_300);
         assert_eq!(d2.turn_next(w2, 1_300), Next::To(8, Why::Free));
+    }
+
+    #[test]
+    fn short_visit_promoted_during_normal_visit_returns_to_home_before_long_waiter() {
+        let mut d = sessions();
+        // `sessions()` has live displays 7 (A), 8 (B), 9 (C); add 10 (long waiter D).
+        d.add(
+            10,
+            "Display 10".into(),
+            (1280.0, 800.0),
+            Some(owner("s4", "Cursor", "Long", 4)),
+            (),
+        );
+        let w = 77;
+        // Normal visit: A (7) frees the window and B (8, long waiter) takes it.
+        d.turns.set_turn(7, w, 30, "Outlook", Turn::Free);
+        d.turn_join_with_intent(
+            w,
+            7,
+            30,
+            "Outlook",
+            8,
+            Intent::from_raw(Some("batch export"), Some(90)),
+            1_050,
+        );
+        assert_eq!(d.turn_next(w, 1_050), Next::To(8, Why::Free));
+        d.turn_moved(w, 8, Why::Free, None, 1_100);
+        assert!(!d.turns.slot(w).unwrap().away.as_ref().unwrap().short_visit);
+
+        // While B holds A's window, long waiter D (10) joins first, then short waiter C (9).
+        d.turn_join_with_intent(
+            w,
+            8,
+            30,
+            "Outlook",
+            10,
+            Intent::from_raw(Some("long sync"), Some(120)),
+            2_000,
+        );
+        d.turn_join_with_intent(
+            w,
+            8,
+            30,
+            "Outlook",
+            9,
+            Intent::from_raw(Some("quick check"), Some(10)),
+            2_100,
+        );
+
+        // `next_waiter` (used by Peek) picks short waiter C before 60 s starvation,
+        // and switches to long waiter D once D has waited 60 s.
+        let slot = d.turns.slot(w).unwrap();
+        assert_eq!(d.next_waiter(slot, 2_200).map(|w| w.display), Some(9));
+        assert_eq!(d.next_waiter(slot, 62_000).map(|w| w.display), Some(10));
+
+        // B finishes (`free`): short waiter C jumps ahead of long waiter D.
+        d.turns.set_turn(8, w, 30, "Outlook", Turn::Free);
+        assert_eq!(d.turn_next(w, 3_000), Next::To(9, Why::Free));
+        d.turn_moved(w, 9, Why::Free, None, 3_100);
+        assert!(
+            d.turns.slot(w).unwrap().away.as_ref().unwrap().short_visit,
+            "short waiter promoted during a normal visit must mark the active away slot short_visit"
+        );
+
+        // When C finishes (`done`), the window returns to A (7), NOT long waiter D (10).
+        d.turns.set_turn(9, w, 30, "Outlook", Turn::Done);
+        assert_eq!(d.turn_next(w, 4_000), Next::Back(7, Why::Done));
     }
 }

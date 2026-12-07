@@ -554,6 +554,24 @@ impl Queue {
                 state: "running",
             });
         }
+        // Running front requests execute outside the single pointer-grant slot
+        // (`self.active`), so include them alongside `self.active` as `running`.
+        let mut front_running: Vec<&Request> = self
+            .requests
+            .values()
+            .filter(|r| r.status == Status::Running && r.front && Some(r.id) != self.active)
+            .collect();
+        front_running.sort_by_key(|r| r.id);
+        for r in front_running {
+            out.push(QueueEntry {
+                id: r.id,
+                peer: peer_of(&r.owner),
+                purpose: r.purpose.clone(),
+                s: r.times.elapsed_ms(now) / 1000,
+                expect_s: r.expect_secs,
+                state: "running",
+            });
+        }
         for &id in &self.waiting {
             if let Some(r) = self.requests.get(&id) {
                 let state = if r.deferred_after.is_some() {
@@ -3766,5 +3784,30 @@ mod tests {
         assert_eq!(front_entry.purpose.as_deref(), Some("front click"));
         assert_eq!(front_entry.s, 2);
         assert_eq!(front_entry.expect_s, Some(5));
+
+        // Once the front request starts, it remains visible as `running`.
+        assert!(q.start_front(front_id, 10_000));
+        let front_running = q.entries(11_000, peer);
+        let running_entry = front_running
+            .iter()
+            .find(|e| e.peer == "Peer-3")
+            .expect("running front entry present");
+        assert_eq!(running_entry.state, "running");
+        assert_eq!(running_entry.purpose.as_deref(), Some("front click"));
+        assert_eq!(running_entry.expect_s, Some(5));
+
+        // Requeueing returns it to `waiting_for_app`; finishing removes it.
+        q.requeue_front(front_id);
+        let requeued = q.entries(12_000, peer);
+        assert_eq!(
+            requeued
+                .iter()
+                .find(|e| e.peer == "Peer-3")
+                .map(|e| e.state),
+            Some("waiting_for_app")
+        );
+        assert!(q.start_front(front_id, 13_000));
+        q.finish_front(front_id, true, 14_000);
+        assert!(!q.entries(14_000, peer).iter().any(|e| e.peer == "Peer-3"));
     }
 }

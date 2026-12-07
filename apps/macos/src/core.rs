@@ -891,12 +891,15 @@ impl Core {
     /// Attach a physical User Display (`use_display`) for `owner`. Returns
     /// `Ok(true)` if the same session already holds it (reused), `Ok(false)`
     /// if newly attached, or `Err` if another session holds it.
+    #[allow(clippy::too_many_arguments)]
     pub fn attach_user_display(
         &mut self,
         id: DisplayId,
         name: String,
         size: (f64, f64),
         owner: Owner,
+        purpose: Option<String>,
+        expect_secs: Option<u64>,
         cx: &mut Context<Self>,
     ) -> Result<bool, String> {
         if let Some(existing) = self.displays.get(id) {
@@ -917,6 +920,12 @@ impl Core {
                     d.width = size.0;
                     d.height = size.1;
                     d.disconnected_at_ms = None;
+                    if purpose.is_some() {
+                        d.purpose = purpose;
+                    }
+                    if expect_secs.is_some() {
+                        d.expect_secs = expect_secs;
+                    }
                     if let Some(o) = &mut d.owner {
                         o.connection = connection;
                         o.title = owner.title.clone();
@@ -930,13 +939,23 @@ impl Core {
                 return Ok(true);
             }
             let holder = existing.label();
+            let detail = match (existing.purpose.as_deref(), existing.expect_secs) {
+                (Some(p), Some(s)) => format!(" ({p}, ~{s}s)"),
+                (Some(p), None) => format!(" ({p})"),
+                (None, Some(s)) => format!(" (~{s}s)"),
+                (None, None) => String::new(),
+            };
             return Err(format!(
-                "screen \"{name}\" (screen_id={id}) is currently attached to {holder}; wait and retry, or work on your own virtual display from create_display"
+                "screen \"{name}\" (screen_id={id}) is currently attached to {holder}{detail}; wait and retry, or work on your own virtual display from create_display"
             ));
         }
         self.input_queue.register(id, &owner);
         self.displays
             .add_user(id, name.clone(), size, owner, DisplayHandle::User);
+        if let Some(d) = self.displays.get_mut(id) {
+            d.purpose = purpose;
+            d.expect_secs = expect_secs;
+        }
         crate::lifecycle::note("attached", id, &format!("user display {name}"));
         cx.notify();
         Ok(false)

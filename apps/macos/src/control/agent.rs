@@ -815,7 +815,7 @@ async fn handle_one(
         && method == "elementAction"
         && let Some(id) = acting
         && let Some(reply) =
-            super::front_queue::rejoin(&core, connection, id, &element_operation(&p), cx).await
+            super::front_queue::rejoin(&core, connection, id, &element_operation(&p), &p, cx).await
     {
         return reply;
     }
@@ -3860,6 +3860,12 @@ async fn element_click(
     if let Some(key) = p.0.get("sessionKey") {
         params.insert("sessionKey".into(), key.clone());
     }
+    if let Some(purpose) = p.0.get("purpose") {
+        params.insert("purpose".into(), purpose.clone());
+    }
+    if let Some(expect_secs) = p.0.get("expectSeconds") {
+        params.insert("expectSeconds".into(), expect_secs.clone());
+    }
     Ok(params)
 }
 
@@ -4327,6 +4333,8 @@ async fn use_display(
     let size = (chosen.width, chosen.height);
     let scale = shot_scale(size);
     let title = p.string("title").unwrap_or_else(|| name.clone());
+    let purpose = super::turn::purpose_arg(p.0)?;
+    let expect_secs = super::turn::expect_seconds_arg(p.0)?;
     let owner = Owner {
         session_key,
         client: p.string("client").unwrap_or_else(|| "Agent".into()),
@@ -4335,7 +4343,7 @@ async fn use_display(
     };
     let reused = core
         .update(cx, |c, cx| {
-            c.attach_user_display(id, name.clone(), size, owner, cx)
+            c.attach_user_display(id, name.clone(), size, owner, purpose, expect_secs, cx)
         })
         .map_err(ControlError::failed)?;
     let updated_screens = collect_physical_screens(core, cx);
@@ -4353,6 +4361,22 @@ async fn use_display(
         "screens": screens_json(&updated_screens),
         "note": "Attached to the user's physical screen. Coordinates cover the full screen including the menu bar and system dialogs. All pointer, keyboard, and mutating act_on_element actions use real input through the Input Queue under Autonomy Mode (Ask prompts the user; Auto runs when hands are at rest; YOLO runs immediately; user movement, key press, or Control-Option-Command-Period stops input). Keyboard input goes to the focused window on this screen; clipboard shortcuts work normally. Input on a macOS prompt or a Protected App waits for the user's Allow on its card in every mode, and that Allow covers that one action; password fields are refused. While the user's No restrictions is on, none of these blocks apply. launch_app, place_window, set_disposition, window_access, request_control, record_display, and left_mouse_down/left_mouse_up are not supported here. Call end_display to detach without closing or moving any window.",
     }))
+}
+
+/// Resolve queue intent for an action on display `id`: per-call `purpose` /
+/// `expect_secs` win, falling back to the intent declared on `use_display` (#412).
+pub(super) fn resolve_queue_intent(
+    c: &Core,
+    id: DisplayId,
+    purpose: Option<&str>,
+    expect_secs: Option<u64>,
+) -> (Option<String>, Option<u64>) {
+    let display = c.displays.get(id);
+    let resolved_purpose = purpose
+        .map(String::from)
+        .or_else(|| display.and_then(|d| d.purpose.clone()));
+    let resolved_expect = expect_secs.or_else(|| display.and_then(|d| d.expect_secs));
+    (resolved_purpose, resolved_expect)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4445,9 +4469,11 @@ async fn queued_direct_input(
             .input_queue
             .submit(owner.clone(), operation, reason, Some(plan))
             .map_err(ControlError::invalid)?;
-        if purpose.is_some() || expect_secs.is_some() {
+        let (eff_purpose, eff_expect) =
+            resolve_queue_intent(c, id, purpose.as_deref(), expect_secs);
+        if eff_purpose.is_some() || eff_expect.is_some() {
             c.input_queue
-                .set_intent(&owner, req, purpose.as_deref(), expect_secs);
+                .set_intent(&owner, req, eff_purpose.as_deref(), eff_expect);
         }
         for tok in c.input_queue.drain_retired_element_tokens() {
             crate::loan::release_direct_element(tok);
@@ -12146,9 +12172,11 @@ async fn input_queue_action_as(
                     let req = c
                         .input_queue
                         .submit(owner.clone(), operation, reason, None)?;
-                    if purpose.is_some() || expect_secs.is_some() {
+                    let (eff_purpose, eff_expect) =
+                        resolve_queue_intent(c, id, purpose.as_deref(), expect_secs);
+                    if eff_purpose.is_some() || eff_expect.is_some() {
                         c.input_queue
-                            .set_intent(&owner, req, purpose.as_deref(), expect_secs);
+                            .set_intent(&owner, req, eff_purpose.as_deref(), eff_expect);
                     }
                     cx.notify();
                     Ok::<_, String>(req)
@@ -12379,9 +12407,11 @@ async fn queued_drag(
                 reason,
                 plan.map(crate::input_queue::Plan::Drag),
             )?;
-            if purpose.is_some() || expect_secs.is_some() {
+            let (eff_purpose, eff_expect) =
+                resolve_queue_intent(c, id, purpose.as_deref(), expect_secs);
+            if eff_purpose.is_some() || eff_expect.is_some() {
                 c.input_queue
-                    .set_intent(&owner, req, purpose.as_deref(), expect_secs);
+                    .set_intent(&owner, req, eff_purpose.as_deref(), eff_expect);
             }
             cx.notify();
             Ok::<_, String>(req)
@@ -12603,9 +12633,11 @@ async fn queued_click(
                 Some(crate::input_queue::Plan::Click(plan)),
             )
             .map_err(ControlError::invalid)?;
-        if purpose.is_some() || expect_secs.is_some() {
+        let (eff_purpose, eff_expect) =
+            resolve_queue_intent(c, id, purpose.as_deref(), expect_secs);
+        if eff_purpose.is_some() || eff_expect.is_some() {
             c.input_queue
-                .set_intent(&owner, request, purpose.as_deref(), expect_secs);
+                .set_intent(&owner, request, eff_purpose.as_deref(), eff_expect);
         }
         cx.notify();
         Ok((owner, request))
@@ -12781,9 +12813,11 @@ async fn queued_menu_press(
                 reason,
                 Some(crate::input_queue::Plan::MenuItem(item)),
             )?;
-            if purpose.is_some() || expect_secs.is_some() {
+            let (eff_purpose, eff_expect) =
+                resolve_queue_intent(c, id, purpose.as_deref(), expect_secs);
+            if eff_purpose.is_some() || eff_expect.is_some() {
                 c.input_queue
-                    .set_intent(&owner, req, purpose.as_deref(), expect_secs);
+                    .set_intent(&owner, req, eff_purpose.as_deref(), eff_expect);
             }
             cx.notify();
             Ok::<_, String>(req)
