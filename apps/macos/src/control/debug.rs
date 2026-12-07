@@ -945,7 +945,9 @@ async fn debug_answer_window(
     }
     let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
     let answered = shell
-        .update(cx, |shell, cx| shell.answer_window(id, give, cx))
+        .update(cx, |shell, cx| {
+            shell.answer_window(id, None, None, give, cx)
+        })
         .map_err(|e| ControlError::failed(e.to_string()))?;
     Ok(json!({ "answered": answered }))
 }
@@ -1791,7 +1793,7 @@ async fn debug_show(
                     app,
                     title: String::new(),
                 };
-                let _ = c.wait_for_window(id, named, cx);
+                let _ = c.wait_for_window(id, named, None, cx);
             }
             let Some(wait) = c.window_waits.get(&id) else {
                 return Err(ControlError::invalid("no Window Request is waiting"));
@@ -1804,7 +1806,7 @@ async fn debug_show(
                 "preview": preview,
             });
             let serial = wait.serial;
-            let answered = answer.is_some_and(|a| c.answer_window_wait(id, a, cx));
+            let answered = answer.is_some_and(|a| c.answer_window_wait(id, Some(serial), a, cx));
             if answer.is_some() && preview {
                 c.end_window_wait(id, serial, cx);
             }
@@ -1871,6 +1873,7 @@ async fn debug_show(
         });
         let _answer = core
             .update(cx, |c, cx| {
+                c.begin_window_request(id);
                 let rx = c
                     .displays
                     .request_window(id, NamedWindow { target, app, title }, held);

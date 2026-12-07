@@ -416,13 +416,31 @@ impl HelpCard {
                     t("Keep", "保留").to_string(),
                 ),
             };
-            // Why the Autonomy Mode left it to the user (ADR 0025).
+            // Why the Autonomy Mode left it to the user (ADR 0025, #414).
             let body = match core.window_notes.get(&id) {
                 Some(crate::autonomy::CardNote::Kept) => {
-                    format!("{body} {}", t("You kept this window.", "你留下了这个窗口"))
+                    format!(
+                        "{body} {}",
+                        t("You kept this window.", "你留下了这个窗口。")
+                    )
                 }
                 Some(crate::autonomy::CardNote::Protected(app)) => {
-                    format!("{body} {}", tf!("{app} is protected.", "{app} 受保护"))
+                    format!(
+                        "{body} {}",
+                        tf!("{app} is protected.", "{app} 是受保护的 app。")
+                    )
+                }
+                Some(crate::autonomy::CardNote::ReviewInAuto) => {
+                    format!(
+                        "{body} {}",
+                        t(
+                            "Auto still asks for windows waiting for review.",
+                            "自动模式下待审核窗口仍需确认。"
+                        )
+                    )
+                }
+                Some(crate::autonomy::CardNote::ScreenLocked) => {
+                    format!("{body} {}", t("Your screen is locked.", "你的屏幕已锁定。"))
                 }
                 None => body,
             };
@@ -440,7 +458,10 @@ impl HelpCard {
                         .h(px(BUTTONS))
                         .flex()
                         .gap(px(8.))
-                        .child(
+                        .child({
+                            let lifetime = display.lifetime;
+                            let request_id =
+                                display.requests.get(RequestKind::Window).map(|r| r.id);
                             card_button(
                                 "window-give",
                                 t("Hand Over", "交给它"),
@@ -450,11 +471,14 @@ impl HelpCard {
                             .flex_1()
                             .on_click(move |_, _, cx| {
                                 tell(&give, cx, move |shell, cx| {
-                                    shell.answer_window(id, true, cx);
+                                    shell.answer_window(id, Some(lifetime), request_id, true, cx);
                                 })
-                            }),
-                        )
-                        .child(
+                            })
+                        })
+                        .child({
+                            let lifetime = display.lifetime;
+                            let request_id =
+                                display.requests.get(RequestKind::Window).map(|r| r.id);
                             card_button("window-keep", keep_label, Tone::Plain, &theme)
                                 .px(px(16.))
                                 // One line, however long the holder's name.
@@ -463,10 +487,16 @@ impl HelpCard {
                                 .whitespace_nowrap()
                                 .on_click(move |_, _, cx| {
                                     tell(&keep, cx, move |shell, cx| {
-                                        shell.answer_window(id, false, cx);
+                                        shell.answer_window(
+                                            id,
+                                            Some(lifetime),
+                                            request_id,
+                                            false,
+                                            cx,
+                                        );
                                     })
-                                }),
-                        ),
+                                })
+                        }),
                 )
                 .into_any_element();
         }

@@ -2822,11 +2822,13 @@ impl Shell {
     pub fn answer_window_wait(
         &mut self,
         id: DisplayId,
+        expected_serial: Option<u64>,
         answer: crate::autonomy::WaitAnswer,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.core
-            .update(cx, |core, cx| core.answer_window_wait(id, answer, cx))
+        self.core.update(cx, |core, cx| {
+            core.answer_window_wait(id, expected_serial, answer, cx)
+        })
     }
 
     /// "Let the agent continue" on the "Waiting for your mouse" line: opens a
@@ -3751,14 +3753,24 @@ impl Shell {
     }
 
     /// The user answers a Window Request from the card: a window given
-    /// goes over as a Handover. False when there was no request.
-    pub fn answer_window(&mut self, id: DisplayId, give: bool, cx: &mut Context<Self>) -> bool {
+    /// goes over as a Handover. False when there was no matching request.
+    pub fn answer_window(
+        &mut self,
+        id: DisplayId,
+        lifetime: Option<u64>,
+        request: Option<RequestId>,
+        give: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let answer = if give { Answer::Give } else { Answer::Keep };
-        self.core
-            .update(cx, |core, cx| {
-                core.answer(id, Kind::Window, None, answer, cx)
-            })
-            .is_ok()
+        self.core.update(cx, |core, cx| {
+            if let Some(lt) = lifetime
+                && !core.displays.get(id).is_some_and(|d| d.lifetime == lt)
+            {
+                return false;
+            }
+            core.answer(id, Kind::Window, request, answer, cx).is_ok()
+        })
     }
 
     /// The user answers a Control Request from the card: Continue hands
@@ -6103,10 +6115,10 @@ impl Shell {
             "card-take-over" => self.open_for_help(id, cx),
             "card-open" => self.card_open(id, cx),
             "card-give" => {
-                self.answer_window(id, true, cx);
+                self.answer_window(id, None, None, true, cx);
             }
             "card-keep" => {
-                self.answer_window(id, false, cx);
+                self.answer_window(id, None, None, false, cx);
             }
             "card-continue" => {
                 self.answer_control(id, true, cx);
@@ -7258,12 +7270,16 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Task<bool> {
         let home = given.as_ref().and_then(GivenBack::home);
-        let ticket = self.core.update(cx, |core, _| {
+        let (ticket, return_lt) = self.core.update(cx, |core, _| {
             // Taking a window back says the app is the user's now: its
             // later windows stay on the user's screen, even one it opens
             // beside a window of its own still on the display.
             core.kept_catches.retain(|(_, k)| k.pid() != target.pid);
-            core.pending_returns.take_back(id, target.pid)
+            let lt = core.displays.get(id).map(|d| d.lifetime);
+            if let Some(lt) = lt {
+                core.begin_returning_handover(id, lt, target.window_id);
+            }
+            (core.pending_returns.take_back(id, target.pid), lt)
         });
         // Nor does the agent's cold start of it count any more.
         crate::mac::catch::end_cold_start(id, target.pid);
@@ -7293,9 +7309,7 @@ impl Shell {
                     // on-screen list and still moves home.
                     if only_from_display
                         && windows::find(target.window_id).is_some()
-                        && !windows::on_display(id)
-                            .iter()
-                            .any(|w| w.target.window_id == target.window_id)
+                        && !windows::physically_on_display(id, target)
                     {
                         log::info!(
                             "display {id}: window {} already left the display; it stays where it is",
@@ -7322,7 +7336,16 @@ impl Shell {
                         if let Some(given) = given {
                             core.displays.give_back_failed_on(id, given);
                         }
+                        if let Some(lt) = return_lt {
+                            core.end_returning_handover(id, lt, target.window_id);
+                        }
                         cx.notify();
+                    })
+                });
+            } else if let Some(lt) = return_lt {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.core.update(cx, |core, _| {
+                        core.end_returning_handover(id, lt, target.window_id);
                     })
                 });
             }
@@ -9478,6 +9501,18 @@ impl Shell {
         gave: bool,
         cx: &mut Context<Self>,
     ) {
+        self.hand_over_with_seq(target, frame, id, gave, None, cx);
+    }
+
+    pub fn hand_over_with_seq(
+        &mut self,
+        target: WindowTarget,
+        frame: Option<Rect>,
+        id: DisplayId,
+        gave: bool,
+        request_seq: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         let mtm = MainThreadMarker::new().expect("main thread");
         let screen = app::screen_name(id, mtm);
         cx.spawn(async move |this, cx| {
@@ -9499,31 +9534,73 @@ impl Shell {
             let claimed = this
                 .update(cx, |shell, cx| {
                     shell.core.update(cx, |core, cx| {
+                        if request_seq.is_some_and(|s| !core.is_current_window_request(id, s)) {
+                            return None;
+                        }
+                        // A deferred Window Request card asked for a user window;
+                        // if another display took it while `home_of` ran, refuse
+                        // to steal it with `Authority::User` without a card naming
+                        // the new holder (#414).
+                        if request_seq.is_some()
+                            && (core.displays.list.iter().any(|d| {
+                                d.id != id
+                                    && core.displays.transit.display != Some(d.id)
+                                    && d.holds(target)
+                            }) || core
+                                .displays
+                                .turns
+                                .slot(target.window_id)
+                                .is_some_and(|s| s.holder != id))
+                        {
+                            return None;
+                        }
+                        let lt = core.displays.get(id)?.lifetime;
+                        let live_flag = core.live_flag(id, lt)?;
+                        let seq_guard = request_seq.map(|s| (core.window_request_atomic(id), s));
                         let ticket = core
                             .displays
                             .hand_over(id, target, &Authority::User, home)
                             .ok()?;
                         cx.notify();
                         // A Take Back after this wins over the move.
-                        Some((ticket, windows::times_returned(target.window_id)))
+                        Some((
+                            ticket,
+                            windows::times_returned(target.window_id),
+                            lt,
+                            live_flag,
+                            seq_guard,
+                        ))
                     })
                 })
                 .ok()
                 .flatten();
-            let Some((ticket, seen)) = claimed else {
+            let Some((ticket, seen, lt, live_flag, seq_guard)) = claimed else {
                 return;
             };
             let placed = cx
                 .background_executor()
-                .spawn(
-                    async move { windows::place_handed_over(target, id, screen.as_deref(), seen) },
-                )
+                .spawn(async move {
+                    windows::place_handed_over_if(target, id, screen.as_deref(), seen, || {
+                        live_flag.load(std::sync::atomic::Ordering::Acquire)
+                            && seq_guard.as_ref().is_none_or(|(a, s)| {
+                                a.load(std::sync::atomic::Ordering::Acquire) == *s
+                            })
+                    })
+                })
                 .await;
+            let physically_on_id = if placed.is_err() {
+                cx.background_executor()
+                    .spawn(async move { windows::physically_on_display(id, target) })
+                    .await
+            } else {
+                false
+            };
             let docked = placed.as_ref().ok().copied().flatten();
             let _ = this.update(cx, |shell, cx| {
                 let landed = shell.core.update(cx, |core, cx| {
                     cx.notify();
-                    if placed.is_err() {
+                    let same_lt = core.displays.get(id).is_some_and(|d| d.lifetime == lt);
+                    if placed.is_err() && !(physically_on_id && same_lt) {
                         // Put back what the claim changed, unless a Take
                         // Back came since.
                         core.displays.abandon_hand_over(id, &ticket);
@@ -9550,6 +9627,7 @@ impl Shell {
                 match placed {
                     Ok(_) if landed => shell.flash(cx),
                     Ok(_) => {}
+                    Err(_) if landed => shell.flash(cx),
                     Err(error) => {
                         log::warn!("handover of window {} failed: {error}", target.window_id);
                         beep();

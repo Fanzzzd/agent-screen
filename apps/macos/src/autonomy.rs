@@ -34,6 +34,9 @@ static CLIENTS: Mutex<BTreeMap<u64, String>> = Mutex::new(BTreeMap::new());
 /// read `Core`.
 static ADDED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
+/// Kept Windows mirrored for off-thread pre-move authorization checks (#414).
+static KEPT: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
 #[derive(Clone)]
 struct Snapshot {
     mode: Mode,
@@ -90,6 +93,61 @@ pub fn user_displays() -> bool {
 /// Whether Agent Screen's safety blocks are disabled, from any thread.
 pub fn unrestricted() -> bool {
     UNRESTRICTED.load(Ordering::Acquire)
+}
+
+/// Whether `bundle` is on the Protected App list (ignoring `unrestricted`),
+/// callable from any thread.
+pub fn is_protected_raw(bundle: Option<&str>) -> bool {
+    let added = ADDED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    autonomy::protected(bundle, &clients(), &added)
+}
+
+/// Whether `window` is currently Kept, callable from any thread.
+pub fn is_kept_now(window: u32) -> bool {
+    KEPT.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&window)
+}
+
+/// Live off-thread check that an automatic Review Display transfer is still
+/// authorized right before native window placement (#414).
+/// Reads raw protection/kept status and lets `autonomy::decide` evaluate
+/// `hands.unrestricted` once consistently against them.
+pub fn review_window_allowed_now(window: u32, bundle: Option<&str>) -> bool {
+    let mut hands = crate::mac::activity::hands();
+    let mode = mode();
+    hands.unrestricted = unrestricted();
+    let subject = autonomy::Subject {
+        protected: is_protected_raw(bundle),
+        kept: is_kept_now(window),
+        ..autonomy::Subject::default()
+    };
+    autonomy::decide(mode, autonomy::Crossing::ReviewWindow, subject, &hands)
+        == autonomy::Decision::Go
+}
+
+/// Live off-thread check that an automatic User Window placement is still
+/// authorized right before native window placement inside the move lane (#414).
+/// Reads activity first and samples mode, `unrestricted`, `protected`, and
+/// `kept` last immediately before `decide`.
+pub fn user_window_allowed_now(window: u32, bundle: Option<&str>, in_transit: bool) -> bool {
+    let in_use = if in_transit {
+        crate::transit::viewer_in_use_now()
+    } else {
+        crate::mac::activity::in_use(window)
+    };
+    let pressed = crate::mac::activity::pressed_on(window);
+    let mut hands = crate::mac::activity::hands();
+    let mode = mode();
+    hands.unrestricted = unrestricted();
+    let subject = autonomy::Subject {
+        protected: is_protected_raw(bundle),
+        kept: is_kept_now(window),
+        in_use,
+        pressed,
+    };
+    autonomy::decide(mode, autonomy::Crossing::UserWindow, subject, &hands)
+        == autonomy::Decision::Go
 }
 
 /// `get_diagnostics`' `autonomy`: the mode, the stored one, why YOLO last
@@ -232,6 +290,10 @@ impl WindowWait {
     pub fn answer(&mut self, answer: WaitAnswer) -> bool {
         self.answer.take().is_some_and(|tx| tx.send(answer).is_ok())
     }
+
+    pub fn answered(&self) -> bool {
+        self.answer.is_none()
+    }
 }
 
 /// Why the mode left a Window Request to the user, for its card's line.
@@ -239,6 +301,20 @@ impl WindowWait {
 pub enum CardNote {
     Kept,
     Protected(String),
+    ReviewInAuto,
+    ScreenLocked,
+}
+
+impl CardNote {
+    pub fn from_ask_reason(reason: Option<autonomy::AskReason>, app: &str) -> Option<Self> {
+        match reason? {
+            autonomy::AskReason::KeptWindow => Some(CardNote::Kept),
+            autonomy::AskReason::ProtectedApp => Some(CardNote::Protected(app.to_string())),
+            autonomy::AskReason::ReviewWindowInAuto => Some(CardNote::ReviewInAuto),
+            autonomy::AskReason::ScreenLocked => Some(CardNote::ScreenLocked),
+            autonomy::AskReason::AskMode => None,
+        }
+    }
 }
 
 /// Who changed the mode, for the log.
@@ -424,12 +500,18 @@ impl Autonomy {
     pub fn keep(&mut self, window: u32) {
         if window != 0 {
             self.kept.keep(window);
+            KEPT.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(window);
         }
     }
 
     /// The user handed it over themselves, or their words named it.
     pub fn release(&mut self, window: u32) {
         self.kept.release(window);
+        KEPT.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&window);
     }
 
     /// `get_diagnostics`' shape, from the main thread.

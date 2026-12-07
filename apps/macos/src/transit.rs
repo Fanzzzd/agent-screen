@@ -83,7 +83,11 @@ pub async fn open(core: &Entity<Core>, cx: &mut AsyncApp) -> Option<DisplayId> {
                 None
             }
         }?;
+        let was_none = c.displays.transit.display.is_none();
         c.displays.transit.display = Some(id);
+        if was_none {
+            clear_viewer_input();
+        }
         if !c.displays.transit.enabled {
             // Turned off while macOS made it: nothing waits, and it closes.
             log::info!("transit: the setting went off; display {id} closes");
@@ -176,10 +180,33 @@ pub async fn send(
     })
 }
 
+/// Last Viewer input timestamp on the Transit Display, mirrored for off-thread
+/// move-lane `user_window_allowed_now` checks (#414).
+static LAST_VIEWER_INPUT: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+/// Whether the Transit Display has seen user Viewer input within
+/// `VIEWER_IN_USE_MS`, readable off-thread inside a move lane (#414).
+pub fn viewer_in_use_now() -> bool {
+    LAST_VIEWER_INPUT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|at| {
+            at.elapsed().as_millis() < u128::from(agent_screen_model::transit::VIEWER_IN_USE_MS)
+        })
+}
+
+/// Clear mirrored Viewer input when the Transit Display closes (#414).
+pub fn clear_viewer_input() {
+    *LAST_VIEWER_INPUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// The user's input on display `id` in the Viewer: a window on the Transit
 /// Display is In Use for a while after it (rule 6).
 pub fn viewer_input(core: &mut Core, id: DisplayId) {
     if core.displays.transit.display == Some(id) {
+        *LAST_VIEWER_INPUT.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(std::time::Instant::now());
         let now = core.elapsed_ms();
         core.displays.transit.viewer_input(now);
     }

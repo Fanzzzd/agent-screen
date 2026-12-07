@@ -923,33 +923,49 @@ fn header(
         })
         // In Auto: a Window Request waits for a window the user is using,
         // or real input for their hands (ADR 0025).
-        .when(waiting == Wait::Window, |d| {
-            let (give, keep) = (shell.clone(), shell.clone());
-            d.child(button(
-                "window-wait-give",
-                t("Hand Over", "交给它").to_string(),
-                None,
-                Some(theme.accent),
-                theme,
-                move |cx| {
-                    tell(&give, cx, move |shell, cx| {
-                        shell.answer_window_wait(id, crate::autonomy::WaitAnswer::HandOver, cx);
-                    })
-                },
-            ))
-            .child(button(
-                "window-wait-keep",
-                t("Keep", "保留").to_string(),
-                None,
-                None,
-                theme,
-                move |cx| {
-                    tell(&keep, cx, move |shell, cx| {
-                        shell.answer_window_wait(id, crate::autonomy::WaitAnswer::Keep, cx);
-                    })
-                },
-            ))
-        })
+        .when_some(
+            match waiting {
+                Wait::Window(serial) => Some(serial),
+                _ => None,
+            },
+            |d, serial| {
+                let (give, keep) = (shell.clone(), shell.clone());
+                d.child(button(
+                    "window-wait-give",
+                    t("Hand Over", "交给它").to_string(),
+                    None,
+                    Some(theme.accent),
+                    theme,
+                    move |cx| {
+                        tell(&give, cx, move |shell, cx| {
+                            shell.answer_window_wait(
+                                id,
+                                Some(serial),
+                                crate::autonomy::WaitAnswer::HandOver,
+                                cx,
+                            );
+                        })
+                    },
+                ))
+                .child(button(
+                    "window-wait-keep",
+                    t("Keep", "保留").to_string(),
+                    None,
+                    None,
+                    theme,
+                    move |cx| {
+                        tell(&keep, cx, move |shell, cx| {
+                            shell.answer_window_wait(
+                                id,
+                                Some(serial),
+                                crate::autonomy::WaitAnswer::Keep,
+                                cx,
+                            );
+                        })
+                    },
+                ))
+            },
+        )
         .when(waiting == Wait::Hands, |d| {
             let allow = shell.clone();
             d.child(button(

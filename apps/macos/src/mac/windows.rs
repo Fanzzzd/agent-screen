@@ -940,6 +940,26 @@ pub fn on_display(display: DisplayId) -> Vec<Window> {
     on
 }
 
+/// Whether `target` is physically located on `display` by on-screen geometry
+/// alone, ignoring `RECORDED_OWNERS` (#414).
+pub fn physically_on_display(display: DisplayId, target: WindowTarget) -> bool {
+    let windows = all();
+    let online = online_display_areas();
+    let owners = BTreeMap::new();
+    filter_on_display(display, &windows, &online, &owners)
+        .into_iter()
+        .any(|w| w.target == target)
+}
+
+/// Which virtual Agent Display `target` physically sits on right now, purely
+/// from window and display geometry (ignoring `RECORDED_OWNERS`).
+pub fn physical_display_of(target: WindowTarget) -> Option<DisplayId> {
+    let window = all().into_iter().find(|w| w.target == target)?;
+    let online = online_display_areas();
+    agent_screen_model::arrangement::effective_agent_display(&window.bounds, &online, None)
+        .map(|(id, _)| id)
+}
+
 /// Windows on a physical User Display, including system permission dialogs,
 /// alerts and modal panels above layer 8 (excluding the menu bar and status
 /// items at layers 24-25).
@@ -1214,10 +1234,14 @@ pub fn on_virtual_display(window_id: u32) -> bool {
 }
 
 pub fn display_role(window: &Window) -> crate::model::DisplayRole {
-    let mid = window.bounds.mid();
-    cg::active_displays()
+    // The rule `physical_display_of` uses, so a window whose center is off
+    // every screen but which still overlaps a Review Display is that
+    // display's, not the user's, when place_window picks candidates (#414).
+    let displays: Vec<(DisplayId, Rect)> = cg::active_displays()
         .into_iter()
-        .find(|&id| cg::display_bounds(id).contains(mid))
+        .map(|id| (id, cg::display_bounds(id)))
+        .collect();
+    agent_screen_model::arrangement::display_holding(&window.bounds, &displays)
         .map(cg::window_display_role)
         .unwrap_or(crate::model::DisplayRole::User)
 }
@@ -1435,6 +1459,58 @@ pub fn place_for_agent_if(
     })
 }
 
+/// Move a recorded window from Review Display `from` onto `display` inside
+/// the per-window move lane (#414). Verifies `physically_on_display(from)`
+/// once before `AXPosition` (never inside `still_valid`, which AX re-checks
+/// before `AXSize` after the window has already left `from`), then checks
+/// `still_valid()` right after the blocking source lookup and before the
+/// native write.
+pub fn place_from_review_if(
+    target: WindowTarget,
+    display: DisplayId,
+    screen_name: Option<&str>,
+    from: DisplayId,
+    still_valid: impl Fn() -> bool,
+) -> Result<(), String> {
+    LANES.agent_move(target.window_id, || {
+        if !physically_on_display(from, target) {
+            return Err(format!("display {from} no longer has the window"));
+        }
+        if !still_valid() {
+            return Err("the display ended".into());
+        }
+        place_if(target, display, screen_name, &still_valid)
+    })
+}
+
+/// Recover a window physically stranded on an ended Review Display `from`
+/// inside the per-window move lane (#414). Runs even if an earlier return
+/// left `window` marked in `LANES.returned`, verifies `physically_on_display`
+/// first and `still_valid()` right after (atomically in the lane before the
+/// native write), and clears `LANES.returned` once the move lands so settling
+/// retries succeed.
+pub fn place_stranded_on_review_if(
+    target: WindowTarget,
+    display: DisplayId,
+    screen_name: Option<&str>,
+    from: DisplayId,
+    still_valid: impl Fn() -> bool,
+) -> Result<(), String> {
+    LANES.in_lane(target.window_id, || {
+        if !physically_on_display(from, target) {
+            return Err(format!("display {from} no longer has the window"));
+        }
+        if !still_valid() {
+            return Err("the display ended".into());
+        }
+        let result = place_if(target, display, screen_name, &still_valid);
+        if result.is_ok() || physically_on_display(display, target) {
+            LANES.state().returned.remove(&target.window_id);
+        }
+        result
+    })
+}
+
 /// Put a window that fell off its display back into `bounds` after the
 /// displays changed (#291), decided when it had gone home `seen` times,
 /// unless it went home since: a Take Back, in the same lane, always wins.
@@ -1544,7 +1620,17 @@ pub fn place_handed_over_if(
     seen: u64,
     still_valid: impl Fn() -> bool,
 ) -> Result<Option<Rect>, String> {
-    LANES.unless_returned_since(target.window_id, seen, true, || {
+    LANES.in_lane(target.window_id, || {
+        if LANES
+            .state()
+            .count
+            .get(&target.window_id)
+            .copied()
+            .unwrap_or(0)
+            != seen
+        {
+            return Err("the user took the window back meanwhile".into());
+        }
         if !still_valid() {
             return Err("the display ended".into());
         }
@@ -1571,21 +1657,11 @@ pub fn place_handed_over_if(
                 log::warn!("window {}: {e}", target.window_id);
             }
         }
+        if placed.is_ok() || physically_on_display(display, target) {
+            LANES.state().returned.remove(&target.window_id);
+        }
         placed.map(|()| docked)
     })
-}
-
-/// Move a window handed over onto a display, unless it went home again
-/// since the hand-over was decided (`seen` from `times_returned`). It is
-/// the agent's to keep there from now on. The frame it had in the Dock, when
-/// it came out of there: the one place that is decided. Blocking.
-pub fn place_handed_over(
-    target: WindowTarget,
-    display: DisplayId,
-    screen_name: Option<&str>,
-    seen: u64,
-) -> Result<Option<Rect>, String> {
-    place_handed_over_if(target, display, screen_name, seen, || true)
 }
 
 /// Write a window's frame for the agent, unless it went home since `seen`.

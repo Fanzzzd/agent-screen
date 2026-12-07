@@ -370,6 +370,10 @@ pub struct Slot {
     pub moving: bool,
     /// Destination display of the active move, when known (`turn_transfer`).
     pub moving_to: Option<DisplayId>,
+    /// Whether the active move's destination waiter was a short visit when the
+    /// transfer started, preserved even if `display_ended` removes the waiter
+    /// before `turn_moved_if` commits (#414).
+    moving_short_visit: bool,
     /// Monotonic token for the active move so stale transfer cleanup cannot
     /// clear a newer turn slot's `moving` flag after Take Back.
     move_token: Option<u64>,
@@ -394,6 +398,7 @@ impl Slot {
             waiters: Vec::new(),
             moving: false,
             moving_to: None,
+            moving_short_visit: false,
             move_token: None,
             from_key: None,
         }
@@ -911,6 +916,7 @@ impl Turns {
             slot.moving = moving;
             if !moving {
                 slot.moving_to = None;
+                slot.moving_short_visit = false;
                 slot.move_token = None;
             }
         }
@@ -941,6 +947,11 @@ impl Turns {
             let slot = self.slots.get_mut(&window)?;
             slot.moving = true;
             slot.moving_to = to;
+            slot.moving_short_visit = to.is_some_and(|dest| {
+                slot.waiters
+                    .iter()
+                    .any(|w| w.display == dest && w.is_short_visit())
+            });
             slot.move_token = Some(token);
         }
         self.bump_move_epoch(holder);
@@ -979,6 +990,7 @@ impl Turns {
         {
             slot.moving = false;
             slot.moving_to = None;
+            slot.moving_short_visit = false;
             slot.move_token = None;
         }
     }
@@ -1434,7 +1446,8 @@ impl<H> Displays<H> {
     }
 
     fn leaves_by_turn(&self, id: DisplayId, w: WindowId, s: &Slot) -> bool {
-        s.holder == id && (s.moving || self.turn_on_end(w, s, 0) != Next::Stay)
+        (s.holder == id && (s.moving || self.turn_on_end(w, s, 0) != Next::Stay))
+            || (s.moving && s.moving_to == Some(id))
     }
 
     /// Rule 15: display `id` still has windows that go on by turn, or one
@@ -1456,9 +1469,27 @@ impl<H> Displays<H> {
         to: DisplayId,
         target: WindowTarget,
         app: &str,
-        _now_ms: u64,
+        now_ms: u64,
     ) -> Result<Transfer, String> {
-        let mut moved = self.transfer(from, to, target)?;
+        self.turn_transfer_on_review(from, to, target, app, now_ms, false)
+    }
+
+    /// Like [`Displays::turn_transfer`], allowing reclamation of a window
+    /// verified physically stranded on an ended Review Display (#414).
+    pub fn turn_transfer_on_review(
+        &mut self,
+        from: DisplayId,
+        to: DisplayId,
+        target: WindowTarget,
+        app: &str,
+        _now_ms: u64,
+        stranded_review: bool,
+    ) -> Result<Transfer, String> {
+        let mut moved = if stranded_review {
+            self.transfer_stranded_on_review(from, to, target)?
+        } else {
+            self.transfer(from, to, target)?
+        };
         let w = target.window_id;
         self.turns.ensure_slot(w, from, target.pid, app);
         moved.move_token = self.turns.start_moving_to(w, to);
@@ -1729,7 +1760,8 @@ impl<H> Displays<H> {
         let slot = self.turns.slots.get_mut(&window).expect("checked");
         let waiter_match = slot.waiters.iter().find(|w| w.display == to);
         let waiter_purpose = waiter_match.and_then(|w| w.purpose.clone());
-        let waiter_is_short = waiter_match.is_some_and(Waiter::is_short_visit);
+        let waiter_is_short = (slot.moving_to == Some(to) && slot.moving_short_visit)
+            || waiter_match.is_some_and(Waiter::is_short_visit);
         let back = slot.away.take_if(|a| a.from == to);
         if why == Why::User {
             slot.away = None;
@@ -1761,6 +1793,7 @@ impl<H> Displays<H> {
         slot.waiters.retain(|w| w.display != to);
         slot.moving = false;
         slot.moving_to = None;
+        slot.moving_short_visit = false;
         slot.move_token = None;
         // A return saved across a restart whose session is not back: the
         // window counted as done with its holder, which gave it on.
@@ -3496,5 +3529,98 @@ mod tests {
         assert!(d.turns.move_epoch(7) > epoch7_1);
         assert!(d.turns.move_epoch(8) > epoch8_1);
         assert_eq!(d.turns.move_epoch(9), epoch9_0);
+    }
+
+    #[test]
+    fn ending_destination_during_inflight_visit_keeps_window_on_turn() {
+        let mut d = sessions();
+        let w = 91;
+        let t = WindowTarget {
+            window_id: w,
+            pid: 30,
+        };
+        d.get_mut(7).unwrap().claim(t, Origin::HandedOver, None);
+        d.turns.set_turn(7, w, 30, "WeCom", Turn::Free);
+        d.turn_join_with_intent(w, 7, 30, "WeCom", 8, Intent::default(), 1_000);
+        let moved = d.turn_transfer(7, 8, t, "WeCom", 1_100).unwrap();
+
+        // While the visit transfer 7 -> 8 is settling, ending display 8 must
+        // treat `w` as turn-leaving so `return_handovers` does not send it home
+        // or erase its visit return obligation.
+        assert!(d.turn_leaving(8).contains(&w));
+        assert!(d.turn_waits_on(8));
+
+        // Once `turn_moved_if` commits the landed visit onto ended display 8,
+        // `turn_next` immediately schedules its return back to display 7.
+        d.finish_transfer(&moved);
+        let _ = d.end(8, crate::model::EndReason::Finished);
+        d.turns.display_ended(8);
+        assert!(d.turn_moved_if(
+            w,
+            8,
+            Why::Free,
+            None,
+            1_200,
+            moved.move_token,
+            Some(moved.from_lifetime),
+        ));
+        assert_eq!(d.turn_next(w, 1_200), Next::Back(7, Why::End));
+        assert!(d.turn_leaving(8).contains(&w));
+        assert!(d.turn_waits_on(8));
+    }
+
+    #[test]
+    fn ending_destination_during_inflight_short_visit_preserves_return_priority() {
+        let mut d = sessions();
+        let w = 92;
+        let t = WindowTarget {
+            window_id: w,
+            pid: 30,
+        };
+        d.get_mut(7).unwrap().claim(t, Origin::HandedOver, None);
+        d.turns.set_turn(7, w, 30, "WeCom", Turn::Free);
+        // Display 8 is a short-visit waiter; display 9 is a long waiter queued too.
+        d.turn_join_with_intent(
+            w,
+            7,
+            30,
+            "WeCom",
+            8,
+            Intent {
+                purpose: Some("quick check".into()),
+                expect_secs: Some(10),
+            },
+            1_000,
+        );
+        d.turn_join_with_intent(
+            w,
+            7,
+            30,
+            "WeCom",
+            9,
+            Intent {
+                purpose: Some("long work".into()),
+                expect_secs: Some(120),
+            },
+            1_010,
+        );
+        // Selected as Why::Free (not Why::ShortVisit), then display 8 ends while
+        // the transfer is settling (removing 8 from `slot.waiters`).
+        let moved = d.turn_transfer(7, 8, t, "WeCom", 1_100).unwrap();
+        d.finish_transfer(&moved);
+        let _ = d.end(8, crate::model::EndReason::Finished);
+        d.turns.display_ended(8);
+        assert!(d.turn_moved_if(
+            w,
+            8,
+            Why::Free,
+            None,
+            1_200,
+            moved.move_token,
+            Some(moved.from_lifetime),
+        ));
+        // Must preserve short-visit priority and return to source 7 rather than
+        // handing the window straight to long waiter 9.
+        assert_eq!(d.turn_next(w, 1_200), Next::Back(7, Why::End));
     }
 }

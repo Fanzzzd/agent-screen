@@ -1079,7 +1079,7 @@ fn wait_pills(
         .justify_center()
         .gap(px(6.));
     match wait {
-        Wait::Window => row
+        &Wait::Window(serial) => row
             .child(pill(
                 format!("window-wait-give-{id}"),
                 t("Hand Over", "交给它"),
@@ -1089,7 +1089,12 @@ fn wait_pills(
                     let shell = shell.clone();
                     move |_, cx| {
                         tell(&shell, cx, move |shell, cx| {
-                            shell.answer_window_wait(id, crate::autonomy::WaitAnswer::HandOver, cx);
+                            shell.answer_window_wait(
+                                id,
+                                Some(serial),
+                                crate::autonomy::WaitAnswer::HandOver,
+                                cx,
+                            );
                         })
                     }
                 },
@@ -1103,7 +1108,12 @@ fn wait_pills(
                     let shell = shell.clone();
                     move |_, cx| {
                         tell(&shell, cx, move |shell, cx| {
-                            shell.answer_window_wait(id, crate::autonomy::WaitAnswer::Keep, cx);
+                            shell.answer_window_wait(
+                                id,
+                                Some(serial),
+                                crate::autonomy::WaitAnswer::Keep,
+                                cx,
+                            );
                         })
                     }
                 },

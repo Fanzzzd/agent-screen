@@ -166,10 +166,7 @@ pub fn hold_ended() {
     state().tracker.hold_ended(now_ms());
 }
 
-/// The hands now. While the monitor runs, its last sample with the
-/// override on top, refreshed when the override just changed; otherwise
-/// one fresh sample, as Ask and YOLO read at decision time.
-pub fn hands() -> Hands {
+fn refresh_if_needed() {
     let fresh = !running() || DIRTY.swap(false, Ordering::AcqRel);
     if fresh {
         let (next, serial) = sample();
@@ -190,7 +187,17 @@ pub fn hands() -> Hands {
             });
         }
     }
+}
+
+/// The hands now. While the monitor runs, its last sample with the
+/// override on top, refreshed when the override just changed; otherwise
+/// one fresh sample, as Ask and YOLO read at decision time. Screen lock
+/// is always read live (honoring any `debugActivity` override) so Auto
+/// never acts on a stale lock state (#414).
+pub fn hands() -> Hands {
+    refresh_if_needed();
     let mut h = state().tracker.hands(now_ms());
+    h.locked = locked_now();
     h.unrestricted = crate::autonomy::unrestricted();
     h
 }
@@ -199,14 +206,14 @@ pub fn hands() -> Hands {
 /// no window is. The override's active and pointer windows count as used
 /// now.
 pub fn in_use(window: u32) -> bool {
-    let _ = hands();
+    refresh_if_needed();
     let s = state();
     s.tracker.in_use(window, now_ms())
 }
 
 /// Whether the user holds a button with the pointer on `window`.
 pub fn pressed_on(window: u32) -> bool {
-    let _ = hands();
+    refresh_if_needed();
     state().tracker.pressed_on(window)
 }
 
@@ -317,6 +324,17 @@ pub fn idle_ms_now() -> u64 {
         .and_then(|o| o.get("idleMs"))
         .and_then(Value::as_u64);
     over.unwrap_or_else(|| (super::ime::user_idle() * 1000.0) as u64)
+}
+
+/// Live screen-lock state read directly from the OS, honoring any
+/// `debugActivity` override set in tests (#414).
+pub fn locked_now() -> bool {
+    let locked_override = state()
+        .over
+        .as_ref()
+        .and_then(|o| o.get("locked"))
+        .and_then(Value::as_bool);
+    locked_override.unwrap_or_else(super::cg::screen_locked)
 }
 
 /// Live `(locked, system_prompt, secure_input)` read directly from the OS,

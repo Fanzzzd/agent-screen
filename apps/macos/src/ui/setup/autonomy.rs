@@ -99,6 +99,101 @@ impl Setup {
             frame,
             theme,
         ));
+        blocks.add(widgets::section(
+            t("What Still Asks", "仍需确认的场景"),
+            None,
+            vec![self.rules_matrix(theme)],
+            None,
+            Frame::default(),
+            theme,
+        ));
+    }
+
+    /// Compact summary of which crossings still require a click or stay blocked
+    /// across Ask, Auto and YOLO (#414).
+    fn rules_matrix(&self, theme: &Theme) -> AnyElement {
+        let unrestricted = self.unrestricted;
+        let ask = t("Asks", "询问");
+        let auto_go = t("Runs", "自动");
+        let blocked = t("Blocked", "已阻止");
+        let guarded = if unrestricted { auto_go } else { ask };
+        let password_ask = if unrestricted { ask } else { blocked };
+        let password_auto = if unrestricted { auto_go } else { blocked };
+        let rows: [(&str, &str, &str, &str); 4] = [
+            (
+                t("Windows waiting for review", "待查看窗口"),
+                ask,
+                ask,
+                auto_go,
+            ),
+            (t("Protected apps", "受保护的 app"), ask, guarded, guarded),
+            (t("macOS prompts", "系统弹窗"), ask, guarded, guarded),
+            (
+                t("Password fields", "密码框"),
+                password_ask,
+                password_auto,
+                password_auto,
+            ),
+        ];
+        let header = div()
+            .flex()
+            .items_center()
+            .pb(px(6.))
+            .border_b_1()
+            .border_color(theme.hairline)
+            .text_size(px(11.))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(theme.secondary)
+            .child(div().flex_1().child(t("Rule", "规则")))
+            .child(div().w(px(56.)).text_right().child(t("Ask", "询问")))
+            .child(div().w(px(56.)).text_right().child(t("Auto", "自动")))
+            .child(div().w(px(56.)).text_right().child("YOLO"));
+        let mut table = div()
+            .px(px(14.))
+            .py(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(header);
+        for (label, c_ask, c_auto, c_yolo) in rows {
+            table = table.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.5))
+                    .child(div().flex_1().text_color(theme.label).child(label))
+                    .child(
+                        div()
+                            .w(px(56.))
+                            .text_right()
+                            .text_color(theme.secondary)
+                            .child(c_ask),
+                    )
+                    .child(
+                        div()
+                            .w(px(56.))
+                            .text_right()
+                            .text_color(if c_auto == auto_go {
+                                theme.accent
+                            } else {
+                                theme.secondary
+                            })
+                            .child(c_auto),
+                    )
+                    .child(
+                        div()
+                            .w(px(56.))
+                            .text_right()
+                            .text_color(if c_yolo == auto_go {
+                                theme.red
+                            } else {
+                                theme.secondary
+                            })
+                            .child(c_yolo),
+                    ),
+            );
+        }
+        table.into_any_element()
     }
 
     /// Ask, Auto and YOLO in one control, the chosen mode's line, why YOLO
