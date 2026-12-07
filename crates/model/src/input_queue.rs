@@ -111,12 +111,15 @@ pub struct Request {
 }
 
 /// Compact read-only queue summary item exposed to every session (`queue: [...]`, #412).
+/// `s` is always elapsed seconds waiting/running; `expect_s` is the optional
+/// agent-declared expected duration (`expectS` in JSON).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueueEntry {
     pub id: RequestId,
     pub peer: String,
     pub purpose: Option<String>,
     pub s: u64,
+    pub expect_s: Option<u64>,
     pub state: &'static str,
 }
 
@@ -128,6 +131,9 @@ impl QueueEntry {
             obj.insert("purpose".into(), serde_json::json!(purpose));
         }
         obj.insert("s".into(), serde_json::json!(self.s));
+        if let Some(expect_s) = self.expect_s {
+            obj.insert("expectS".into(), serde_json::json!(expect_s));
+        }
         obj.insert("state".into(), serde_json::json!(self.state));
         serde_json::Value::Object(obj)
     }
@@ -533,7 +539,7 @@ impl Queue {
     }
 
     /// Compact shared read-only view of every running and queued real-input
-    /// request across all sessions (`queue: [{peer, purpose?, s, state}]`, #412).
+    /// request across all sessions (`queue: [{peer, purpose?, s, expectS?, state}]`, #412).
     pub fn entries(&self, now: u64, peer_of: impl Fn(&Owner) -> String) -> Vec<QueueEntry> {
         let mut out = Vec::new();
         if let Some(active_id) = self.active
@@ -543,8 +549,8 @@ impl Queue {
                 id: r.id,
                 peer: peer_of(&r.owner),
                 purpose: r.purpose.clone(),
-                s: r.expect_secs
-                    .unwrap_or_else(|| r.times.elapsed_ms(now) / 1000),
+                s: r.times.elapsed_ms(now) / 1000,
+                expect_s: r.expect_secs,
                 state: "running",
             });
         }
@@ -559,8 +565,8 @@ impl Queue {
                     id: r.id,
                     peer: peer_of(&r.owner),
                     purpose: r.purpose.clone(),
-                    s: r.expect_secs
-                        .unwrap_or_else(|| r.times.elapsed_ms(now) / 1000),
+                    s: r.times.elapsed_ms(now) / 1000,
+                    expect_s: r.expect_secs,
                     state,
                 });
             }
@@ -3696,8 +3702,11 @@ mod tests {
         assert_eq!(before.len(), 2);
         assert_eq!(before[0].peer, "Peer-1");
         assert_eq!(before[0].purpose.as_deref(), Some("1 Dock click"));
-        assert_eq!(before[0].s, 5);
+        assert_eq!(before[0].s, 4);
+        assert_eq!(before[0].expect_s, Some(5));
         assert_eq!(before[0].state, "waiting");
+        assert_eq!(before[0].to_json()["s"], 4);
+        assert_eq!(before[0].to_json()["expectS"], 5);
 
         // Session A defers behind Peer-2.
         let card_before = q.approval();

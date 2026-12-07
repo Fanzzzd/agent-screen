@@ -89,11 +89,11 @@ fn expect_seconds_schema() -> Value {
 }
 
 fn in_seconds_schema() -> Value {
-    json!({ "type": "integer", "minimum": 1, "maximum": 3600, "description": "With turn: free or done, promise to yield within this many seconds (shown as eta to waiting peers)." })
+    json!({ "type": "integer", "minimum": 1, "maximum": 3600, "description": "With turn: free, promise to yield within this many seconds (shown as eta to waiting peers)." })
 }
 
 fn at_step_end_schema() -> Value {
-    json!({ "type": "boolean", "description": "With turn: free or done, yield as soon as the current step finishes." })
+    json!({ "type": "boolean", "description": "With turn: free, yield as soon as the current step finishes." })
 }
 
 fn object(properties: Value, required: &[&str]) -> Value {
@@ -934,9 +934,9 @@ fn parse_turn_promise(
         }
     };
     let at_step_end = a.bool("at_step_end")?.unwrap_or(false);
-    if (in_seconds.is_some() || at_step_end) && !matches!(turn, Some("free" | "done")) {
+    if (in_seconds.is_some() || at_step_end) && turn != Some("free") {
         return Err(ControlError::invalid(
-            "in_seconds and at_step_end require turn: \"free\" or \"done\"",
+            "in_seconds and at_step_end require turn: \"free\"",
         ));
     }
     Ok((in_seconds, at_step_end))

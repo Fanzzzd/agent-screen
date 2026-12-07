@@ -158,9 +158,9 @@ pub(super) fn promise_arg(
             .as_bool()
             .ok_or_else(|| ControlError::invalid("atStepEnd must be a boolean"))?,
     };
-    if (in_seconds.is_some() || at_step_end) && !matches!(turn, Some(Turn::Free | Turn::Done)) {
+    if (in_seconds.is_some() || at_step_end) && turn != Some(Turn::Free) {
         return Err(ControlError::invalid(
-            "inSeconds and atStepEnd require turn free or done",
+            "inSeconds and atStepEnd require turn free",
         ));
     }
     Ok(Promise {

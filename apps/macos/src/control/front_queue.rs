@@ -461,12 +461,20 @@ async fn drive(
                 })
                 .detach();
             }
+            let queue_note = core.read_with(cx, |c, _| {
+                let entries = c.input_queue.queue_summary(&c.displays);
+                if entries.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Input queue: {}.", json!({ "queue": entries }))
+                }
+            });
             let why = why.trim_end_matches('.');
             return Err(ControlError {
                 blocked: None,
                 code: "input_pending",
                 message: format!(
-                    "{why}. It waits as input request {request} and runs by itself, through the background route, once the user's window of {app} no longer has focus, for up to {minutes} minutes from now; repeat the same call, or call input_queue wait with request_id {request}, to wait for it and read its result. Meanwhile reads still work. It also runs at once if the user presses Let the agent continue in Agent Screen. Any other action of yours on this display replaces it, and input_queue withdraw cancels it. Agent Screen won't switch apps for the user.",
+                    "{why}. It waits as input request {request} and runs by itself, through the background route, once the user's window of {app} no longer has focus, for up to {minutes} minutes from now; repeat the same call, or call input_queue wait with request_id {request}, to wait for it and read its result. Meanwhile reads still work. It also runs at once if the user presses Let the agent continue in Agent Screen. Any other action of yours on this display replaces it, and input_queue withdraw cancels it. Agent Screen won't switch apps for the user.{queue_note}",
                     app = front.app,
                     minutes = MAX_AGE.as_secs() / 60,
                 ),

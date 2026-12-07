@@ -312,6 +312,9 @@ pub struct Away {
     pub turn: Turn,
     /// Its declared purpose when taken, restored on return (#412).
     pub purpose: Option<String>,
+    /// Whether this visit jumped in as a short visit (`Why::ShortVisit`):
+    /// when it finishes, the window returns to `from` ahead of any long waiter.
+    pub short_visit: bool,
     /// Its record of the window when taken, which it gets back.
     pub record: Option<Record>,
 }
@@ -570,6 +573,14 @@ impl Turns {
                     slot.released = false;
                     if slot.turn == Turn::Done {
                         slot.turn = Turn::Use;
+                    }
+                    // A matured yield promise that went unclaimed while no one
+                    // waited clears once the holder resumes input on the window.
+                    if slot.waiters.is_empty()
+                        && (slot.at_step_end || slot.yield_at_ms.is_some_and(|at| now_ms >= at))
+                    {
+                        slot.at_step_end = false;
+                        slot.yield_at_ms = None;
                     }
                 }
             }
@@ -1257,7 +1268,9 @@ impl<H> Displays<H> {
             .get(slot.holder)
             .and_then(|d| d.records.get(&window))
             .is_some_and(|r| r.disposition == Some(Disposition::Keep));
+        let returning_short_visit = slot.away.as_ref().is_some_and(|a| a.short_visit);
         match (first, from) {
+            (_, Some(from)) if returning_short_visit => Next::Back(from, Why::End),
             (Some(to), _) if from.is_some() || !kept => Next::To(to, Why::End),
             (_, Some(from)) => Next::Back(from, Why::End),
             _ => Next::Stay,
@@ -1291,7 +1304,9 @@ impl<H> Displays<H> {
                 // holder's steps without waiting for the 30 s idle timeout, as
                 // long as no call is in flight, the holder is not in Takeover
                 // or Disconnect Grace, no future yield promise locks the window,
-                // and the window is not already away on a visit (#412).
+                // the window is not already away on a visit, and `pick_waiter`
+                // selects a short visitor (honoring the 60 s anti-starvation
+                // floor for earlier long waiters) (#412).
                 let holder = self.turn_holder(slot.holder);
                 let usage = self.turns.usage_of(slot.holder, window);
                 let between_steps = usage.inputs == 0 && usage.reads == 0 && usage.waits == 0;
@@ -1301,21 +1316,20 @@ impl<H> Displays<H> {
                     && !holder.grace
                     && between_steps
                     && !locked_by_promise
+                    && let Some(short_id) = first
+                    && slot
+                        .waiters
+                        .iter()
+                        .any(|w| w.display == short_id && w.is_short_visit())
                 {
-                    let live = |id: DisplayId| self.get(id).is_some_and(|d| d.is_live());
-                    if let Some(short) = slot.waiters.iter().find(|w| {
-                        w.in_flight
-                            && w.display != slot.holder
-                            && live(w.display)
-                            && w.is_short_visit()
-                    }) {
-                        return Next::To(short.display, Why::ShortVisit);
-                    }
+                    return Next::To(short_id, Why::ShortVisit);
                 }
                 return Next::Stay;
             }
         };
+        let returning_short_visit = slot.away.as_ref().is_some_and(|a| a.short_visit);
         match (first, from) {
+            (_, Some(from)) if returning_short_visit => Next::Back(from, why),
             (Some(to), _) => Next::To(to, why),
             (None, Some(from)) => Next::Back(from, why),
             (None, None) => Next::Stay,
@@ -1541,6 +1555,7 @@ impl<H> Displays<H> {
                     since_ms: now_ms,
                     turn: Turn::Use,
                     purpose: None,
+                    short_visit: false,
                     record: None,
                 });
             }
@@ -1634,6 +1649,7 @@ impl<H> Displays<H> {
                 since_ms: now_ms,
                 turn: prev_turn,
                 purpose: prev_purpose,
+                short_visit: why == Why::ShortVisit,
                 record,
             });
         }
@@ -1742,7 +1758,11 @@ impl<H> Displays<H> {
                     .collect();
                 let mut e = Entry::bare(w, &slot.app, St::of(slot.turn));
                 e.n = others.len();
-                if let Some(first) = others.first() {
+                let next_waiter = self
+                    .pick_waiter(slot, now_ms)
+                    .and_then(|id| others.iter().copied().find(|w| w.display == id))
+                    .or_else(|| others.first().copied());
+                if let Some(first) = next_waiter {
                     let peer_label = self.peer_of(first.display);
                     e.peer = peer_label.clone();
                     e.s = Some(secs(first.since_ms));
@@ -3066,6 +3086,32 @@ mod tests {
         );
         assert_eq!(d.turn_next(w, 12_000), Next::To(9, Why::ShortVisit));
 
+        // Holder's `want` names the actual next taker (`pick_waiter` picks short waiter 9).
+        let holder_entries = d.turn_entries(7, Some(w), 12_000);
+        assert_eq!(
+            holder_entries[0]
+                .want
+                .as_ref()
+                .and_then(|x| x.purpose.as_deref()),
+            Some("1 click")
+        );
+
+        // Once long waiter 8 reaches the 60 s anti-starvation floor (71_000 ms),
+        // short waiter 9 can no longer jump ahead and holder's `want` points to 8.
+        d.turns.touch(7, w, 70_000);
+        assert_eq!(d.turn_next(w, 71_000), Next::Stay);
+        let starved_entries = d.turn_entries(7, Some(w), 71_000);
+        assert_eq!(
+            starved_entries[0]
+                .want
+                .as_ref()
+                .and_then(|x| x.purpose.as_deref()),
+            Some("long export")
+        );
+
+        // Reset time to before starvation (12_000 ms) so short visit 9 takes the window.
+        assert_eq!(d.turn_next(w, 12_000), Next::To(9, Why::ShortVisit));
+
         // Never interrupts an in-flight input or read call.
         d.turns.call_start(7, Some(w), Call::Input, 12_000);
         assert_eq!(d.turn_next(w, 12_000), Next::Stay);
@@ -3077,9 +3123,51 @@ mod tests {
         assert_eq!(d.turns.slot(w).unwrap().away.as_ref().unwrap().from, 7);
         assert_eq!(d.turns.slot(w).unwrap().purpose.as_deref(), Some("1 click"));
 
-        // When 9 finishes (`done`) and 8 is no longer in flight, window returns to 7.
-        d.turns.leave_call(w, 8, 12_200);
+        // Even while long waiter 8 IS STILL IN FLIGHT, finishing a ShortVisit
+        // (`done` or display end) MUST return the window to holder 7, never hand
+        // an actively-used window straight to long waiter 8.
         d.turns.set_turn(9, w, 30, "Outlook", Turn::Done);
         assert_eq!(d.turn_next(w, 12_300), Next::Back(7, Why::Done));
+        assert_eq!(
+            d.turn_on_end(w, d.turns.slot(w).unwrap(), 12_300),
+            Next::Back(7, Why::End)
+        );
+    }
+
+    #[test]
+    fn unclaimed_matured_promise_clears_when_holder_resumes_input_without_waiters() {
+        let mut d = sessions();
+        let w = 45;
+        d.turns.set_turn_with(
+            7,
+            w,
+            30,
+            "Outlook",
+            Turn::Free,
+            Promise {
+                in_seconds: Some(10),
+                at_step_end: false,
+            },
+            Some("batch"),
+            1_000,
+        );
+        // Promise matures at 11_000 ms with nobody waiting; holder starts fresh input at 20_000 ms.
+        d.turns.call_start(7, Some(w), Call::Input, 20_000);
+        d.turns.call_end(7, Some(w), Call::Input, 20_100);
+        let slot = d.turns.slot(w).unwrap();
+        assert_eq!(slot.yield_at_ms, None);
+        assert!(!slot.at_step_end);
+        // A long waiter arriving later at 21_000 ms must NOT immediately steal
+        // the window with `why: free` from the stale unclaimed promise.
+        d.turn_join_with_intent(
+            w,
+            7,
+            30,
+            "Outlook",
+            8,
+            Intent::from_raw(Some("later task"), Some(120)),
+            21_000,
+        );
+        assert_eq!(d.turn_next(w, 21_000), Next::Stay);
     }
 }
