@@ -413,13 +413,14 @@ async fn drive(
         } else if crate::mac::input::front() != Some(front.pid)
             && let Some(epoch_before) = core.read_with(cx, |c, _| {
                 (!c.displays.turns.moving_involving(id) && c.input_queue.may_start(id, front.pid))
-                    .then(|| c.displays.turns.move_epoch())
+                    .then(|| c.displays.turns.move_epoch(id))
             })
             && let Some(_probe) = ProbeGuard::try_acquire(request)
         {
             // Keep the request `Queued` during `look_kept` so `input_queue withdraw`
             // and `replaced_by` still cancel it before any input is sent, while
             // `ProbeGuard` prevents a concurrent retry/driver from racing `look_kept`.
+            let mut probe_valid = true;
             if let Some(look) = &front.look {
                 let kept = look_kept(look, cx).await;
                 let (still_live, still_queued, epoch_same) = core.read_with(cx, |c, _| {
@@ -430,16 +431,20 @@ async fn drive(
                         .queue
                         .request(request)
                         .is_some_and(|r| r.status == Status::Queued);
-                    let same = c.displays.turns.move_epoch() == epoch_before;
+                    let same = c.displays.turns.move_epoch(id) == epoch_before;
                     (live, queued, same)
                 });
                 if !still_live {
                     return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
                 }
-                if !still_queued || !epoch_same {
+                if !still_queued {
                     continue;
                 }
-                if !kept {
+                if !epoch_same {
+                    // Fall through to the foreground wait-limit and background
+                    // expiry checks instead of bypassing deadlines with `continue`.
+                    probe_valid = false;
+                } else if !kept {
                     let refused = ControlError::failed(format!(
                         "The click (input request {request}) waited until the user's window of {} lost focus, but {}, so it was not sent. Take a screenshot and click again.",
                         front.app,
@@ -448,12 +453,13 @@ async fn drive(
                     return settle(core, request, background, Err(refused), cx);
                 }
             }
-            // Atomically recheck liveness, verify no Window Turn started or
-            // completed during `look_kept` (which would invalidate the probed
-            // target), verify no Window Turn is moving off or onto `id`, verify
-            // the queue allows starting, claim `start_front` (Queued -> Running),
-            // and start `CallTurn` in the same synchronous step (#412).
-            let claimed = if crate::mac::input::front() == Some(front.pid) {
+            // Atomically recheck liveness, verify no Window Turn involving `id`
+            // started or completed during `look_kept` (which would invalidate
+            // the probed target), verify no Window Turn is moving off or onto
+            // `id`, verify expiry and queue eligibility, claim `start_front`
+            // (Queued -> Running), and start `CallTurn` in the same synchronous
+            // step (#412).
+            let claimed = if !probe_valid || crate::mac::input::front() == Some(front.pid) {
                 Ok(None)
             } else {
                 core.update(cx, |c, cx| {
@@ -462,7 +468,13 @@ async fn drive(
                     {
                         return Err(super::agent::ended_during_lifetime_in(c, id, initial));
                     }
-                    if c.displays.turns.move_epoch() != epoch_before
+                    let expired = background
+                        && c.input_queue.queue.request(request).is_some_and(|r| {
+                            Duration::from_millis(c.input_queue.now().saturating_sub(r.times.asked))
+                                >= MAX_AGE
+                        });
+                    if expired
+                        || c.displays.turns.move_epoch(id) != epoch_before
                         || c.displays.turns.moving_involving(id)
                         || !c.input_queue.may_start(id, front.pid)
                         || !c.input_queue.start_front(request)
@@ -582,20 +594,28 @@ async fn drive(
                 Some(entries),
             ));
         }
-        if background && Duration::from_millis(age) >= MAX_AGE {
-            let minutes = MAX_AGE.as_secs() / 60;
-            let why = if paused {
-                format!("the user still had display {id} in a Takeover after {minutes} minutes")
-            } else {
-                format!(
-                    "the user's window of {} kept focus for {minutes} minutes",
-                    front.app
-                )
-            };
-            let lapsed = ControlError::failed(format!(
-                "the queued {action} (input request {request}) was not sent: {why}. Take a screenshot before you act again."
-            ));
-            return settle(core, request, true, Err(lapsed), cx);
+        if background {
+            let age_now = core.read_with(cx, |c, _| {
+                c.input_queue
+                    .queue
+                    .request(request)
+                    .map_or(age, |r| c.input_queue.now().saturating_sub(r.times.asked))
+            });
+            if Duration::from_millis(age_now) >= MAX_AGE {
+                let minutes = MAX_AGE.as_secs() / 60;
+                let why = if paused {
+                    format!("the user still had display {id} in a Takeover after {minutes} minutes")
+                } else {
+                    format!(
+                        "the user's window of {} kept focus for {minutes} minutes",
+                        front.app
+                    )
+                };
+                let lapsed = ControlError::failed(format!(
+                    "the queued {action} (input request {request}) was not sent: {why}. Take a screenshot before you act again."
+                ));
+                return settle(core, request, true, Err(lapsed), cx);
+            }
         }
         cx.background_executor()
             .timer(Duration::from_millis(100))

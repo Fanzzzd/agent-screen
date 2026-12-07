@@ -515,10 +515,11 @@ pub struct Turns {
     next_move_token: u64,
     next_slot_id: u64,
     next_call_token: u64,
-    /// Monotonic counter bumped whenever any Window Turn starts or completes,
-    /// so async pre-replay probes (`front_queue::look_kept`) invalidate if a
-    /// Window Turn crossed the display while probing (#412).
-    move_epoch: u64,
+    /// Per-display monotonic counter bumped whenever a Window Turn involving
+    /// that display starts or completes, so async pre-replay probes
+    /// (`front_queue::look_kept`) invalidate only when a Window Turn crossed
+    /// that display while probing (#412).
+    move_epochs: BTreeMap<DisplayId, u64>,
 }
 
 /// One saved turn: the holder, the window, its state and the session key
@@ -927,21 +928,32 @@ impl Turns {
         self.start_moving_inner(window, Some(to))
     }
 
+    fn bump_move_epoch(&mut self, display: DisplayId) {
+        let entry = self.move_epochs.entry(display).or_insert(0);
+        *entry += 1;
+    }
+
     fn start_moving_inner(&mut self, window: WindowId, to: Option<DisplayId>) -> Option<u64> {
-        let slot = self.slots.get_mut(&window)?;
+        let holder = self.slots.get(&window)?.holder;
         self.next_move_token += 1;
-        self.move_epoch += 1;
         let token = self.next_move_token;
-        slot.moving = true;
-        slot.moving_to = to;
-        slot.move_token = Some(token);
+        {
+            let slot = self.slots.get_mut(&window)?;
+            slot.moving = true;
+            slot.moving_to = to;
+            slot.move_token = Some(token);
+        }
+        self.bump_move_epoch(holder);
+        if let Some(dest) = to {
+            self.bump_move_epoch(dest);
+        }
         Some(token)
     }
 
-    /// Monotonic Window Turn movement epoch (bumped on every transfer start
-    /// and completion).
-    pub fn move_epoch(&self) -> u64 {
-        self.move_epoch
+    /// Monotonic Window Turn movement epoch for `display` (bumped on every
+    /// transfer start and completion involving `display`).
+    pub fn move_epoch(&self, display: DisplayId) -> u64 {
+        self.move_epochs.get(&display).copied().unwrap_or(0)
     }
 
     /// Whether any Window Turn is currently moving a window off OR onto `display`.
@@ -1750,10 +1762,11 @@ impl<H> Displays<H> {
         slot.moving = false;
         slot.moving_to = None;
         slot.move_token = None;
-        self.turns.move_epoch += 1;
         // A return saved across a restart whose session is not back: the
         // window counted as done with its holder, which gave it on.
         slot.from_key = None;
+        self.turns.bump_move_epoch(prev);
+        self.turns.bump_move_epoch(to);
         self.turns
             .usage
             .entry((to, window))
@@ -3462,11 +3475,17 @@ mod tests {
 
         // Once a transfer from 7 -> 8 is in flight, `moving_involving` flags
         // BOTH source 7 and destination 8 until the move completes or stops,
-        // and `move_epoch` advances on both transfer start and completion.
-        let epoch0 = d.turns.move_epoch();
+        // and per-display `move_epoch` advances on 7 and 8 without disturbing
+        // unrelated display 9.
+        let epoch7_0 = d.turns.move_epoch(7);
+        let epoch8_0 = d.turns.move_epoch(8);
+        let epoch9_0 = d.turns.move_epoch(9);
         let moved = d.turn_transfer(7, 8, t, "Outlook", 1_100).unwrap();
-        let epoch1 = d.turns.move_epoch();
-        assert!(epoch1 > epoch0);
+        let epoch7_1 = d.turns.move_epoch(7);
+        let epoch8_1 = d.turns.move_epoch(8);
+        assert!(epoch7_1 > epoch7_0);
+        assert!(epoch8_1 > epoch8_0);
+        assert_eq!(d.turns.move_epoch(9), epoch9_0);
         assert!(d.turns.moving_involving(7));
         assert!(d.turns.moving_involving(8));
         assert!(!d.turns.moving_involving(9));
@@ -3474,6 +3493,8 @@ mod tests {
         assert!(!d.turns.moving_involving(7));
         assert!(!d.turns.moving_involving(8));
         d.turn_moved(w, 8, Why::Free, None, 1_150);
-        assert!(d.turns.move_epoch() > epoch1);
+        assert!(d.turns.move_epoch(7) > epoch7_1);
+        assert!(d.turns.move_epoch(8) > epoch8_1);
+        assert_eq!(d.turns.move_epoch(9), epoch9_0);
     }
 }
