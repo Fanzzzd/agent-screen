@@ -624,6 +624,18 @@ impl<H> Displays<H> {
             .is_some()
     }
 
+    /// Replace any open Window Request on `id` when a newer request or Auto
+    /// wait takes over the display, so two actionable requests can never sit
+    /// open at once (#414).
+    pub fn cancel_window_request(&mut self, id: DisplayId) -> bool {
+        let Some(d) = self.get_mut(id) else {
+            return false;
+        };
+        d.requests
+            .resolve(Kind::Window, Resolution::Replaced)
+            .is_some()
+    }
+
     /// During a Takeover, ask the user to hand the display back. One
     /// request per display: asking again while one is open changes
     /// nothing, so the user isn't notified twice, and the agent waits on.

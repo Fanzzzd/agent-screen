@@ -128,19 +128,23 @@ pub fn review_window_allowed_now(window: u32, bundle: Option<&str>) -> bool {
 
 /// Live off-thread check that an automatic User Window placement is still
 /// authorized right before native window placement inside the move lane (#414).
-pub fn user_window_allowed_now(
-    window: u32,
-    bundle: Option<&str>,
-    transit_in_use: Option<bool>,
-) -> bool {
+/// Reads activity first and samples mode, `unrestricted`, `protected`, and
+/// `kept` last immediately before `decide`.
+pub fn user_window_allowed_now(window: u32, bundle: Option<&str>, in_transit: bool) -> bool {
+    let in_use = if in_transit {
+        crate::transit::viewer_in_use_now()
+    } else {
+        crate::mac::activity::in_use(window)
+    };
+    let pressed = crate::mac::activity::pressed_on(window);
     let mut hands = crate::mac::activity::hands();
     let mode = mode();
     hands.unrestricted = unrestricted();
     let subject = autonomy::Subject {
         protected: is_protected_raw(bundle),
         kept: is_kept_now(window),
-        in_use: transit_in_use.unwrap_or_else(|| crate::mac::activity::in_use(window)),
-        pressed: crate::mac::activity::pressed_on(window),
+        in_use,
+        pressed,
     };
     autonomy::decide(mode, autonomy::Crossing::UserWindow, subject, &hands)
         == autonomy::Decision::Go

@@ -110,6 +110,7 @@ pub struct Core {
     /// Per-display monotonic sequence for active Window Requests / Auto waits
     /// so an older withdrawn request never replaces a newer card (#414).
     window_request_seq: HashMap<DisplayId, u64>,
+    window_request_atomics: HashMap<DisplayId, std::sync::Arc<std::sync::atomic::AtomicU64>>,
     next_window_request_seq: u64,
     /// Why the mode left a display's Window Request to the user, for its
     /// card's line.
@@ -268,6 +269,7 @@ impl Core {
             window_waits: HashMap::new(),
             window_wait_serial: 0,
             window_request_seq: HashMap::new(),
+            window_request_atomics: HashMap::new(),
             next_window_request_seq: 0,
             window_notes: HashMap::new(),
             autonomy_waiters: Vec::new(),
@@ -1882,13 +1884,34 @@ impl Core {
         ended
     }
 
-    /// Claim the active Window Request / Auto-wait slot on `id` and return
-    /// its sequence token (#414).
+    /// Claim the active Window Request / Auto-wait / Window Turn slot on `id`,
+    /// atomically replacing any earlier card or Auto wait on that display so
+    /// two actionable requests never coexist (#414).
     pub fn begin_window_request(&mut self, id: DisplayId) -> u64 {
         self.next_window_request_seq += 1;
         let seq = self.next_window_request_seq;
         self.window_request_seq.insert(id, seq);
+        self.window_request_atomics
+            .entry(id)
+            .or_insert_with(|| std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)))
+            .store(seq, std::sync::atomic::Ordering::Release);
+        self.window_waits.remove(&id);
+        self.displays.cancel_window_request(id);
+        self.window_notes.remove(&id);
         seq
+    }
+
+    /// Atomic mirror of `window_request_seq[id]` for off-thread move-lane
+    /// validation so a superseded request cannot perform native placement (#414).
+    pub fn window_request_atomic(
+        &mut self,
+        id: DisplayId,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        let cur = self.window_request_seq.get(&id).copied().unwrap_or(0);
+        self.window_request_atomics
+            .entry(id)
+            .or_insert_with(|| std::sync::Arc::new(std::sync::atomic::AtomicU64::new(cur)))
+            .clone()
     }
 
     /// Whether `seq` is still the latest Window Request / Auto-wait owner on `id`.

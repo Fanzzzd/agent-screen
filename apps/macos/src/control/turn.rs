@@ -389,6 +389,7 @@ pub(super) async fn take_turn(
     initial: Option<(crate::model::DisplayKind, u64)>,
     window: windows::Window,
     held: Held,
+    request_seq: Option<u64>,
     timeout: Option<f64>,
     intent: Intent,
     cx: &mut AsyncApp,
@@ -396,6 +397,11 @@ pub(super) async fn take_turn(
     let target = window.target;
     let w = target.window_id;
     let app = window.app.clone();
+    let replaced_err = || {
+        ControlError::failed(format!(
+            "your request for the {app} window was withdrawn: you asked for another window"
+        ))
+    };
     let seconds = timeout.unwrap_or(120.0).clamp(0.0, 600.0);
     let until = Instant::now() + Duration::from_secs_f64(seconds);
     let initial = initial
@@ -404,6 +410,9 @@ pub(super) async fn take_turn(
     let wait_token = core.update(cx, |c, cx| {
         if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
             return Err(super::agent::ended_during_lifetime_in(c, id, initial));
+        }
+        if request_seq.is_some_and(|seq| !c.is_current_window_request(id, seq)) {
+            return Err(replaced_err());
         }
         if c.autonomy.protected(bundle.as_deref()) {
             return Err(ControlError::with_code(
@@ -430,20 +439,24 @@ pub(super) async fn take_turn(
         })
     };
     let outcome = loop {
-        let (arrived, live, known, protected, moving_to_us) = core.read_with(cx, |c, _| {
-            let slot = c.displays.turns.slot(w);
-            let live =
-                initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime));
-            let protected = c.autonomy.protected(bundle.as_deref());
-            let moving_to_us = slot.is_some_and(|s| s.moving && s.moving_to == Some(id));
-            (
-                slot.is_some_and(|s| s.holder == id && !s.moving),
-                live,
-                slot.is_some(),
-                protected,
-                moving_to_us,
-            )
-        });
+        let (arrived, live, known, protected, moving_to_us, superseded) =
+            core.read_with(cx, |c, _| {
+                let slot = c.displays.turns.slot(w);
+                let live = initial
+                    .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime));
+                let protected = c.autonomy.protected(bundle.as_deref());
+                let moving_to_us = slot.is_some_and(|s| s.moving && s.moving_to == Some(id));
+                let superseded =
+                    request_seq.is_some_and(|seq| !c.is_current_window_request(id, seq));
+                (
+                    slot.is_some_and(|s| s.holder == id && !s.moving),
+                    live,
+                    slot.is_some(),
+                    protected,
+                    moving_to_us,
+                    superseded,
+                )
+            });
         if !live {
             break Err(super::agent::ended_during_lifetime(core, id, initial, cx));
         }
@@ -457,6 +470,9 @@ pub(super) async fn take_turn(
                 Failed::Error(message) => ControlError::failed(message),
                 Failed::Protected(message) => ControlError::with_code(PROTECTED, message),
             });
+        }
+        if superseded && !moving_to_us {
+            break Err(replaced_err());
         }
         if protected && !moving_to_us {
             break Err(ControlError::with_code(
