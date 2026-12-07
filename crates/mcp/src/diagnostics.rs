@@ -557,9 +557,17 @@ mod tests {
 
     #[test]
     fn display_lines_drop_uuids_and_anything_unprintable() {
+        let stuck_line = agent_screen_model::diagnostics::lock_shield_diagnostic_line(
+            agent_screen_model::diagnostics::LockShieldState::StuckShield {
+                shield_showing: 1,
+                lock_ui_showing: 1,
+            },
+        )
+        .unwrap();
         let result = json!({ "displays": [
             "displays: user 1, ours 3, other-instance 0, closet 1, mirror-secondary 0",
             "uc: peer#1 linked to closet display",
+            stuck_line,
             "uc: linked to ABCDEF01-2345-6789-ABCD-EF0123456789",
             "uc: 内建",
             7,
@@ -569,6 +577,7 @@ mod tests {
             [
                 "displays: user 1, ours 3, other-instance 0, closet 1, mirror-secondary 0",
                 "uc: peer#1 linked to closet display",
+                stuck_line.as_str(),
             ]
         );
         assert!(display_lines(&json!({})).is_empty());

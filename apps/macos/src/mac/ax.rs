@@ -2090,6 +2090,14 @@ fn has_title_bar(window: &AXUIElement) -> bool {
 pub enum MoveError {
     NoWindow,
     Rejected,
+    /// macOS reports the screen as locked, so Accessibility refuses window
+    /// queries and moves (#423).
+    ScreenLocked,
+    /// The screen is unlocked, yet macOS `notifyd` lock-shield flags are stuck
+    /// non-zero (for example after a WindowServer restart while locked), so
+    /// AppKit Accessibility refuses to vend or move windows until the Mac is
+    /// locked and unlocked once (#423).
+    LockShieldStuck,
     /// The display ended or entered Takeover before the AX write ran.
     Cancelled,
     /// Sent off the Agent Displays, the window is still on one. It stays
@@ -2102,10 +2110,34 @@ impl std::fmt::Display for MoveError {
         f.write_str(match self {
             MoveError::NoWindow => "no such window",
             MoveError::Rejected => "the app rejected the change",
+            MoveError::ScreenLocked => "the screen is locked; unlock the Mac and retry",
+            MoveError::LockShieldStuck => {
+                "macOS Accessibility is blocked by a stuck lock-screen shield while unlocked (often after a WindowServer restart); lock and unlock the Mac once (Control-Command-Q) to restore Accessibility"
+            }
             MoveError::Cancelled => "the display ended",
             MoveError::StillOnAgentDisplay => "the window is still on an Agent Display",
         })
     }
+}
+
+fn lock_shield_move_error() -> Option<MoveError> {
+    match super::cg::lock_shield_state() {
+        agent_screen_model::diagnostics::LockShieldState::Clear => None,
+        agent_screen_model::diagnostics::LockShieldState::ScreenLocked => {
+            Some(MoveError::ScreenLocked)
+        }
+        agent_screen_model::diagnostics::LockShieldState::StuckShield { .. } => {
+            Some(MoveError::LockShieldStuck)
+        }
+    }
+}
+
+fn missing_window_error() -> MoveError {
+    lock_shield_move_error().unwrap_or(MoveError::NoWindow)
+}
+
+fn rejected_error() -> MoveError {
+    lock_shield_move_error().unwrap_or(MoveError::Rejected)
 }
 
 /// Fit the window inside `bounds` with a 40 pt margin, centered.
@@ -2210,7 +2242,7 @@ pub fn move_into_if(
     if !still_valid() {
         return Err(MoveError::Cancelled);
     }
-    let window = window_element(target).ok_or(MoveError::NoWindow)?;
+    let window = window_element(target).ok_or_else(missing_window_error)?;
     if !still_valid() {
         return Err(MoveError::Cancelled);
     }
@@ -2284,7 +2316,7 @@ fn fit_into_if(
         still_valid,
     ) {
         None if !still_valid() => return Err(MoveError::Cancelled),
-        None | Some(false) => return Err(MoveError::Rejected),
+        None | Some(false) => return Err(rejected_error()),
         Some(true) => {}
     }
     if fitted != (size.width, size.height)
@@ -2299,10 +2331,10 @@ fn fit_into_if(
 /// Move a window's top-left origin without writing `AXSize`, as a title-bar
 /// drag does.
 pub fn set_window_position(target: WindowTarget, x: f64, y: f64) -> Result<(), MoveError> {
-    let window = window_element(target).ok_or(MoveError::NoWindow)?;
+    let window = window_element(target).ok_or_else(missing_window_error)?;
     with_moves_direct(&window, None, || {
         if !set_position(&window, x, y) {
-            return Err(MoveError::Rejected);
+            return Err(rejected_error());
         }
         Ok(())
     })
@@ -2310,10 +2342,10 @@ pub fn set_window_position(target: WindowTarget, x: f64, y: f64) -> Result<(), M
 
 /// Put a window back at an exact global frame.
 pub fn set_frame(target: WindowTarget, frame: Rect) -> Result<(), MoveError> {
-    let window = window_element(target).ok_or(MoveError::NoWindow)?;
+    let window = window_element(target).ok_or_else(missing_window_error)?;
     with_moves_direct(&window, None, || {
         if !set_position(&window, frame.x, frame.y) {
-            return Err(MoveError::Rejected);
+            return Err(rejected_error());
         }
         set_size(&window, frame.width, frame.height);
         Ok(())
@@ -2372,7 +2404,7 @@ pub fn set_frame_asked_if(
     if !still_valid() {
         return Err(MoveError::Cancelled);
     }
-    let window = window_element(target).ok_or(MoveError::NoWindow)?;
+    let window = window_element(target).ok_or_else(missing_window_error)?;
     if !still_valid() {
         return Err(MoveError::Cancelled);
     }
@@ -2402,7 +2434,7 @@ pub fn set_frame_asked_if(
             answers[1].0,
             answers[2].0
         );
-        Err(MoveError::Rejected)
+        Err(rejected_error())
     }
 }
 
@@ -2480,12 +2512,12 @@ pub fn has_sheet(target: WindowTarget) -> bool {
 }
 
 pub fn close(target: WindowTarget) -> Result<(), MoveError> {
-    let window = window_element(target).ok_or(MoveError::NoWindow)?;
-    let button = element_attribute(&window, "AXCloseButton").ok_or(MoveError::Rejected)?;
+    let window = window_element(target).ok_or_else(missing_window_error)?;
+    let button = element_attribute(&window, "AXCloseButton").ok_or_else(rejected_error)?;
     if perform(&button, "AXPress") {
         Ok(())
     } else {
-        Err(MoveError::Rejected)
+        Err(rejected_error())
     }
 }
 

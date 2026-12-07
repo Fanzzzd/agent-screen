@@ -1075,6 +1075,41 @@ pub fn screen_locked() -> bool {
         .is_some_and(|n| n.boolValue())
 }
 
+const NOTIFY_STATUS_OK: u32 = 0;
+
+unsafe extern "C" {
+    fn notify_register_check(name: *const std::ffi::c_char, out_token: *mut i32) -> u32;
+    fn notify_get_state(token: i32, state64: *mut u64) -> u32;
+    fn notify_cancel(token: i32) -> u32;
+}
+
+/// Read a Darwin `notifyd` 64-bit state key without leaking a token.
+fn notify_state(name: &std::ffi::CStr) -> Option<u64> {
+    let mut token: i32 = 0;
+    if unsafe { notify_register_check(name.as_ptr(), &mut token) } != NOTIFY_STATUS_OK {
+        return None;
+    }
+    let mut state: u64 = 0;
+    let status = unsafe { notify_get_state(token, &mut state) };
+    unsafe {
+        notify_cancel(token);
+    }
+    (status == NOTIFY_STATUS_OK).then_some(state)
+}
+
+/// Detect whether the session is locked or macOS's `notifyd` lock-shield flags
+/// are stuck non-zero while unlocked (#423). Safe to call off the main thread.
+pub fn lock_shield_state() -> agent_screen_model::diagnostics::LockShieldState {
+    if screen_locked() {
+        return agent_screen_model::diagnostics::LockShieldState::ScreenLocked;
+    }
+    let shield_showing = notify_state(c"com.apple.sessionagent.shieldWindowIsShowing").unwrap_or(0);
+    let lock_ui_showing =
+        notify_state(c"com.apple.sessionagent.screenLockUIIsShowing").unwrap_or(0);
+    let locked = (shield_showing != 0 || lock_ui_showing != 0) && screen_locked();
+    agent_screen_model::diagnostics::classify_lock_shield(locked, shield_showing, lock_ui_showing)
+}
+
 #[cfg(all(test, debug_assertions))]
 mod stage_tests {
     use super::*;
@@ -1103,5 +1138,11 @@ mod stage_tests {
         assert!(!is_remote_service_path(
             "/System/Applications/System Settings.app/Contents/MacOS/System Settings"
         ));
+    }
+
+    #[test]
+    fn notify_state_reads_lock_shield_key_cleanly() {
+        let _ = notify_state(c"com.apple.sessionagent.shieldWindowIsShowing");
+        let _ = lock_shield_state();
     }
 }
