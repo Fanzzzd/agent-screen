@@ -126,6 +126,10 @@ pub struct Core {
     /// Window Turn was still due or in flight (#414). Removed one-shot once
     /// attempted so failed returns stay for dismissal and are never retried.
     deferred_end_handovers: HashSet<(DisplayId, u64, WindowId)>,
+    /// Handovers on an ended display whose automatic end-of-display return has
+    /// already been attempted (`give_back` ran) so a failed return stays for
+    /// dismissal and is never retried across later rollbacks or ticks (#414).
+    attempted_end_handovers: HashSet<(DisplayId, u64, WindowId)>,
     forwarders: HashMap<DisplayId, Forwarder>,
     /// Lifetime-scoped live flags flipped permanently to `false` the moment a
     /// display ends, enters Review, or is removed, so off-thread placement,
@@ -279,6 +283,7 @@ impl Core {
             autonomy_waiters: Vec::new(),
             returning_handovers: HashMap::new(),
             deferred_end_handovers: HashSet::new(),
+            attempted_end_handovers: HashSet::new(),
             forwarders: HashMap::new(),
             live_flags: HashMap::new(),
             elements: HashMap::new(),
@@ -1514,19 +1519,19 @@ impl Core {
     /// display closes once none is left.
     pub(crate) fn defer_end_handover(&mut self, id: DisplayId, window: WindowId) {
         if let Some(d) = self.displays.get(id)
-            && d.is_ended()
-            && self
-                .displays
-                .handovers_at_end(id)
-                .iter()
-                .any(|t| t.window_id == window)
+            && d.ended
+                .is_some_and(agent_screen_model::model::EndReason::returns_handovers)
+            && !self
+                .attempted_end_handovers
+                .contains(&(id, d.lifetime, window))
         {
             self.deferred_end_handovers.insert((id, d.lifetime, window));
         }
     }
 
     /// One-shot return for a specific Handover on ended display `id` ONLY if
-    /// its end-of-display return was deferred by Window Turn (#414).
+    /// its end-of-display return was deferred by Window Turn and never yet
+    /// attempted (#414).
     pub(crate) fn return_deferred_end_handover(
         &mut self,
         id: DisplayId,
@@ -1544,7 +1549,9 @@ impl Core {
         if !self.deferred_end_handovers.remove(&(id, lt, window)) {
             return;
         }
-        if self.is_returning_handover(id, lt, window) {
+        if self.attempted_end_handovers.contains(&(id, lt, window))
+            || self.is_returning_handover(id, lt, window)
+        {
             return;
         }
         let Some(target) = self
@@ -1559,8 +1566,9 @@ impl Core {
     }
 
     /// One-shot return for Handovers whose end-of-display return was deferred
-    /// only because a Window Turn was still due or in flight (#414). A failed
-    /// return is never re-queued and stays on the Review Display for dismissal.
+    /// only because a Window Turn was still due or in flight (#414). Checks
+    /// `turn_leaving` before `handovers_at_end` so an in-flight transfer whose
+    /// source record was temporarily removed is never pruned before rollback.
     pub(crate) fn return_deferred_end_handovers(&mut self, cx: &mut Context<Self>) {
         if self.deferred_end_handovers.is_empty() {
             return;
@@ -1573,23 +1581,25 @@ impl Core {
                 .displays
                 .get(id)
                 .is_some_and(|d| d.lifetime == lt && d.is_ended());
-            let target = still_ended
-                .then(|| {
-                    self.displays
-                        .handovers_at_end(id)
-                        .into_iter()
-                        .find(|t| t.window_id == w)
-                })
-                .flatten();
-            let Some(target) = target else {
+            if !still_ended {
                 self.deferred_end_handovers.remove(&(id, lt, w));
                 continue;
-            };
+            }
             if self.displays.turn_leaving(id).contains(&w) {
                 continue;
             }
             self.deferred_end_handovers.remove(&(id, lt, w));
-            if !self.is_returning_handover(id, lt, w) {
+            if self.attempted_end_handovers.contains(&(id, lt, w))
+                || self.is_returning_handover(id, lt, w)
+            {
+                continue;
+            }
+            if let Some(target) = self
+                .displays
+                .handovers_at_end(id)
+                .into_iter()
+                .find(|t| t.window_id == w)
+            {
                 ready.entry((id, lt)).or_default().push(target);
             }
         }
@@ -1604,14 +1614,43 @@ impl Core {
         moving: &[u32],
         cx: &mut Context<Self>,
     ) {
-        let from_lifetime = self.displays.get(id).map(|d| d.lifetime).unwrap_or(0);
+        let Some(d) = self.displays.get(id) else {
+            return;
+        };
+        let from_lifetime = d.lifetime;
+        let returns = d
+            .ended
+            .is_some_and(agent_screen_model::model::EndReason::returns_handovers);
+        if returns {
+            // Defer every Window Turn window leaving or arriving on `id` now,
+            // including one whose record was temporarily moved off `id` while
+            // its transfer is in flight (`Displays::transfer`), so a rollback
+            // onto ended `id` still knows its return was never attempted (#414).
+            for &w in moving {
+                if !self
+                    .attempted_end_handovers
+                    .contains(&(id, from_lifetime, w))
+                {
+                    self.deferred_end_handovers.insert((id, from_lifetime, w));
+                }
+            }
+        }
         let all = self.displays.handovers_at_end(id);
         let mut targets = Vec::new();
         for target in all {
             if moving.contains(&target.window_id) {
-                self.deferred_end_handovers
-                    .insert((id, from_lifetime, target.window_id));
-            } else if !self.is_returning_handover(id, from_lifetime, target.window_id) {
+                if !self
+                    .attempted_end_handovers
+                    .contains(&(id, from_lifetime, target.window_id))
+                {
+                    self.deferred_end_handovers
+                        .insert((id, from_lifetime, target.window_id));
+                }
+            } else if !self
+                .attempted_end_handovers
+                .contains(&(id, from_lifetime, target.window_id))
+                && !self.is_returning_handover(id, from_lifetime, target.window_id)
+            {
                 self.deferred_end_handovers
                     .remove(&(id, from_lifetime, target.window_id));
                 targets.push(target);
@@ -1677,6 +1716,8 @@ impl Core {
                         .then(|| core.displays.give_back(id, target))
                         .flatten();
                     if given.is_some() {
+                        core.attempted_end_handovers
+                            .insert((id, from_lifetime, window));
                         core.begin_returning_handover(id, from_lifetime, window);
                     }
                     given
