@@ -112,6 +112,10 @@ expect "Not needed nested in a list" pass "- Changeset
 expect "Not needed in a code block nested in a list" fail "- Notes
 
       - [x] Not needed" "$app"
+expect "Not needed after a code block nested in a list" pass "- Notes
+
+      code
+    - [x] Not needed" "$app"
 expect "Not needed in a list nested 2 deep" pass "- Notes
 
   - [x] Not needed" "$app"

@@ -93,7 +93,8 @@ function closer(s, n,   i, m) {
     else if (ch == "\t") w += 4 - w % 4
     else break
   }
-  if (!isblank && ((code && indented) || (blank && (!inlist ? indented : w >= cindent + 4)))) {
+  if (!isblank && ((code && w >= codecol) || (blank && (!inlist ? indented : w >= cindent + 4)))) {
+    if (!code) codecol = inlist ? cindent + 4 : 4
     code = 1
     print ""
     next
