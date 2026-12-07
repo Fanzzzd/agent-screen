@@ -368,6 +368,8 @@ pub struct Slot {
     pub waiters: Vec<Waiter>,
     /// A move runs: one at a time per window.
     pub moving: bool,
+    /// Destination display of the active move, when known (`turn_transfer`).
+    pub moving_to: Option<DisplayId>,
     /// Monotonic token for the active move so stale transfer cleanup cannot
     /// clear a newer turn slot's `moving` flag after Take Back.
     move_token: Option<u64>,
@@ -391,6 +393,7 @@ impl Slot {
             away: None,
             waiters: Vec::new(),
             moving: false,
+            moving_to: None,
             move_token: None,
             from_key: None,
         }
@@ -902,6 +905,7 @@ impl Turns {
         if let Some(slot) = self.slots.get_mut(&window) {
             slot.moving = moving;
             if !moving {
+                slot.moving_to = None;
                 slot.move_token = None;
             }
         }
@@ -910,12 +914,30 @@ impl Turns {
     /// Mark `window` as moving and return a unique token so only this transfer's
     /// cleanup can clear its `moving` flag.
     pub fn start_moving(&mut self, window: WindowId) -> Option<u64> {
+        self.start_moving_inner(window, None)
+    }
+
+    /// Like [`Self::start_moving`], recording the destination display `to` so
+    /// incoming transfers block overlapping input replay on `to` (#412).
+    pub fn start_moving_to(&mut self, window: WindowId, to: DisplayId) -> Option<u64> {
+        self.start_moving_inner(window, Some(to))
+    }
+
+    fn start_moving_inner(&mut self, window: WindowId, to: Option<DisplayId>) -> Option<u64> {
         let slot = self.slots.get_mut(&window)?;
         self.next_move_token += 1;
         let token = self.next_move_token;
         slot.moving = true;
+        slot.moving_to = to;
         slot.move_token = Some(token);
         Some(token)
+    }
+
+    /// Whether any Window Turn is currently moving a window off OR onto `display`.
+    pub fn moving_involving(&self, display: DisplayId) -> bool {
+        self.slots
+            .values()
+            .any(|s| s.moving && (s.holder == display || s.moving_to == Some(display)))
     }
 
     /// Whether `window`'s current turn slot is still the exact in-flight move
@@ -933,6 +955,7 @@ impl Turns {
             && slot.move_token == Some(token)
         {
             slot.moving = false;
+            slot.moving_to = None;
             slot.move_token = None;
         }
     }
@@ -1415,12 +1438,13 @@ impl<H> Displays<H> {
         let mut moved = self.transfer(from, to, target)?;
         let w = target.window_id;
         self.turns.ensure_slot(w, from, target.pid, app);
-        moved.move_token = self.turns.start_moving(w);
+        moved.move_token = self.turns.start_moving_to(w, to);
         Ok(moved)
     }
 
     /// Rules 2, 20, checked in the same step as a move of `window` from
-    /// `from`: no input call of its holder's runs, and the move the mover
+    /// `from`: no input call of its holder's runs, no input call on the
+    /// receiving display runs (for automatic moves), and the move the mover
     /// picked (`due`) is still what [`Displays::turn_next`] picks, with
     /// `from` still the holder. `None` for a move the user asked for.
     pub fn turn_still_due(
@@ -1436,6 +1460,13 @@ impl<H> Displays<H> {
         let Some(due) = due else {
             return Ok(());
         };
+        let dest = match due {
+            Next::To(to, _) | Next::Back(to, _) => Some(to),
+            Next::Stay => None,
+        };
+        if dest.is_some_and(|to| self.turns.usage_of(to, window).inputs > 0) {
+            return Err("its target session is sending input");
+        }
         let held = self
             .turns
             .slot(window)
@@ -1706,6 +1737,7 @@ impl<H> Displays<H> {
         slot.at_step_end = false;
         slot.waiters.retain(|w| w.display != to);
         slot.moving = false;
+        slot.moving_to = None;
         slot.move_token = None;
         // A return saved across a restart whose session is not back: the
         // window counted as done with its holder, which gave it on.
@@ -3393,5 +3425,37 @@ mod tests {
                 .and_then(|x| x.purpose.as_deref()),
             Some("long export")
         );
+    }
+
+    #[test]
+    fn incoming_transfer_and_target_input_are_mutually_exclusive() {
+        let mut d = sessions();
+        let w = 88;
+        let t = WindowTarget {
+            window_id: w,
+            pid: 30,
+        };
+        d.get_mut(7).unwrap().claim(t, Origin::Launched, None);
+        d.turns.set_turn(7, w, 30, "Outlook", Turn::Free);
+        d.turn_join_with_intent(w, 7, 30, "Outlook", 8, Intent::default(), 1_000);
+        let due = Next::To(8, Why::Free);
+        assert_eq!(d.turn_next(w, 1_000), due);
+
+        // While receiving display 8 runs a display-wide input call (e.g. queued
+        // front replay), an incoming Window Turn onto 8 must be deferred.
+        d.turns.call_start(8, None, Call::Input, 1_050);
+        assert!(d.turn_still_due(w, 7, Some(due), 1_050).is_err());
+        d.turns.call_end(8, None, Call::Input, 1_100);
+        assert!(d.turn_still_due(w, 7, Some(due), 1_100).is_ok());
+
+        // Once a transfer from 7 -> 8 is in flight, `moving_involving` flags
+        // BOTH source 7 and destination 8 until the move completes or stops.
+        let moved = d.turn_transfer(7, 8, t, "Outlook", 1_100).unwrap();
+        assert!(d.turns.moving_involving(7));
+        assert!(d.turns.moving_involving(8));
+        assert!(!d.turns.moving_involving(9));
+        d.turns.stop_moving(w, moved.move_token.unwrap());
+        assert!(!d.turns.moving_involving(7));
+        assert!(!d.turns.moving_involving(8));
     }
 }

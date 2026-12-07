@@ -21,8 +21,33 @@ use agent_screen_model::real_click;
 use agent_screen_model::shared_app::bound_click_reaches;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+thread_local! {
+    /// Front requests currently being probed (`look_kept`) before claiming
+    /// `start_front`, so two concurrent drivers cannot race `look_kept` while
+    /// keeping the request `Status::Queued` and withdrawable until replay.
+    static PROBING: RefCell<HashSet<RequestId>> = RefCell::new(HashSet::new());
+}
+
+struct ProbeGuard(RequestId);
+
+impl ProbeGuard {
+    fn try_acquire(request: RequestId) -> Option<Self> {
+        PROBING.with(|p| p.borrow_mut().insert(request).then_some(Self(request)))
+    }
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        PROBING.with(|p| {
+            p.borrow_mut().remove(&self.0);
+        });
+    }
+}
 
 /// How long one call waits for the user to leave the app before it
 /// answers `input_pending`: well under the tool timeouts of the MCP
@@ -384,58 +409,76 @@ async fn drive(
                     "the user took over display {id}, so your queued {action} (input request {request}) waits. Call wait_for_control, then take a screenshot before you act again."
                 )));
             }
-        } else if crate::mac::input::front() != Some(front.pid) {
-            // Atomically check no Window Turn is moving, verify the queue allows
-            // starting, claim `start_front` (Queued -> Running) so no concurrent
-            // retry or background driver can race `look_kept` or replay, and
-            // start `CallTurn` in the same synchronous step so no Window Turn
-            // can begin before `look_kept` and replay complete (#412).
-            let claimed = core.update(cx, |c, cx| {
-                let moving = c
-                    .displays
-                    .turns
-                    .slots()
-                    .any(|(_, s)| s.holder == id && s.moving);
-                if moving || !c.input_queue.may_start(id, front.pid) {
-                    return None;
+        } else if crate::mac::input::front() != Some(front.pid)
+            && core.read_with(cx, |c, _| {
+                !c.displays.turns.moving_involving(id) && c.input_queue.may_start(id, front.pid)
+            })
+            && let Some(_probe) = ProbeGuard::try_acquire(request)
+        {
+            // Keep the request `Queued` during `look_kept` so `input_queue withdraw`
+            // and `replaced_by` still cancel it before any input is sent, while
+            // `ProbeGuard` prevents a concurrent retry/driver from racing `look_kept`.
+            if let Some(look) = &front.look {
+                let kept = look_kept(look, cx).await;
+                let (still_live, still_queued) = core.read_with(cx, |c, _| {
+                    let live = initial
+                        .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime));
+                    let queued = c
+                        .input_queue
+                        .queue
+                        .request(request)
+                        .is_some_and(|r| r.status == Status::Queued);
+                    (live, queued)
+                });
+                if !still_live {
+                    return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
                 }
-                if !c.input_queue.start_front(request) {
-                    return None;
+                if !still_queued {
+                    continue;
                 }
-                let call_turn = super::turn::CallTurn::start_in(
-                    c,
-                    id,
-                    None,
-                    agent_screen_model::window_turn::Call::Input,
-                );
-                cx.notify();
-                let held = c
-                    .input_queue
-                    .hold()
-                    .is_some_and(|h| h.app == front.pid && h.display == id);
-                Some((call_turn, held))
-            });
+                if !kept {
+                    let refused = ControlError::failed(format!(
+                        "The click (input request {request}) waited until the user's window of {} lost focus, but {}, so it was not sent. Take a screenshot and click again.",
+                        front.app,
+                        real_click::CONTENT_CHANGED
+                    ));
+                    return settle(core, request, background, Err(refused), cx);
+                }
+            }
+            // Atomically recheck liveness, verify no Window Turn is moving off
+            // or onto `id`, verify the queue allows starting, claim `start_front`
+            // (Queued -> Running), and start `CallTurn` in the same synchronous
+            // step so no Window Turn can overlap replay (#412).
+            let claimed = if crate::mac::input::front() == Some(front.pid) {
+                Ok(None)
+            } else {
+                core.update(cx, |c, cx| {
+                    if !initial
+                        .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
+                    {
+                        return Err(super::agent::ended_during_lifetime_in(c, id, initial));
+                    }
+                    if c.displays.turns.moving_involving(id)
+                        || !c.input_queue.may_start(id, front.pid)
+                        || !c.input_queue.start_front(request)
+                    {
+                        return Ok(None);
+                    }
+                    let call_turn = super::turn::CallTurn::start_in(
+                        c,
+                        id,
+                        None,
+                        agent_screen_model::window_turn::Call::Input,
+                    );
+                    cx.notify();
+                    let held = c
+                        .input_queue
+                        .hold()
+                        .is_some_and(|h| h.app == front.pid && h.display == id);
+                    Ok(Some((call_turn, held)))
+                })
+            }?;
             if let Some((call_turn, held)) = claimed {
-                if let Some(look) = &front.look {
-                    let kept = look_kept(look, cx).await;
-                    let still_live = core.read_with(cx, |c, _| {
-                        initial.is_some_and(|(_, lifetime)| {
-                            c.displays.is_same_live_display(id, lifetime)
-                        })
-                    });
-                    if !still_live {
-                        return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
-                    }
-                    if !kept {
-                        call_turn.end(core, cx);
-                        let refused = ControlError::failed(format!(
-                            "The click (input request {request}) waited until the user's window of {} lost focus, but {}, so it was not sent. Take a screenshot and click again.",
-                            front.app,
-                            real_click::CONTENT_CHANGED
-                        ));
-                        return settle(core, request, background, Err(refused), cx);
-                    }
-                }
                 let params = front.params.as_object().cloned().unwrap_or_default();
                 // A posted click or key makes the agent's window the app's
                 // key window. The user's window gets that back after, with
