@@ -1263,12 +1263,26 @@ impl Core {
             struct ShiftGuard {
                 owner: Option<(DisplayId, u64, u64, Option<u64>)>,
                 reopen_token: Option<u64>,
+                /// Where the window was when this pass sampled it.
+                from: Option<crate::model::Rect>,
             }
+            let user_areas = stationary.clone();
             let Ok((shifts, shift_guards)) = this.update(cx, |core, _| {
                 let live_adopted = core.displays.parkable_ids();
                 let owners = core.displays.recorded_owners();
+                // `raw_windows` was sampled before `owners`: a Take Back or
+                // Keep in between cleared the record but left stale
+                // geometry. A window that is the user's never shifts, and a
+                // pending retry for it drops (its window is missing below).
+                // An unrecorded window already on a User Display stays
+                // there (#413).
                 let annotated: Vec<_> = raw_windows
                     .iter()
+                    .filter(|w| !windows::is_users(w.target.window_id))
+                    .filter(|w| {
+                        owners.contains_key(&w.target.window_id)
+                            || !stationary.iter().any(|r| r.contains(w.bounds.mid()))
+                    })
                     .map(|w| {
                         (
                             w.target,
@@ -1294,11 +1308,16 @@ impl Core {
                             Some((owner_id, d.lifetime, ser, d.handing_over_serial(wid)))
                         });
                         let reopen_token = crate::control::agent::reopened_token(*target);
+                        let from = raw_windows
+                            .iter()
+                            .find(|w| w.target == *target)
+                            .map(|w| w.bounds);
                         (
                             wid,
                             ShiftGuard {
                                 owner,
                                 reopen_token,
+                                from,
                             },
                         )
                     })
@@ -1336,15 +1355,20 @@ impl Core {
                             Duration::from_millis(1000),
                             || start.elapsed(),
                             |target, next| {
-                                let guard = shift_guards.get(&target.window_id).copied();
+                                let Some(guard) = shift_guards.get(&target.window_id).copied()
+                                else {
+                                    return Ok(());
+                                };
                                 // Serialize repark writes in the per-window
-                                // move lane and revalidate record serial and
-                                // reopen state before every AX write so a
-                                // Keep commit or Take Back is never undone (#413).
+                                // move lane and revalidate before every AX
+                                // write, retries included, so a Keep commit
+                                // or Take Back is never undone (#413). A
+                                // skipped write counts as done: its pending
+                                // retry drops.
                                 windows::in_window_lane(target.window_id, || {
                                     let still_valid = || {
-                                        guard.is_none_or(|g| {
-                                            g.owner.is_none_or(|(owner_id, lt, ser, ho)| {
+                                        !windows::is_users(target.window_id)
+                                            && guard.owner.is_none_or(|(owner_id, lt, ser, ho)| {
                                                 windows::has_record_serial(
                                                     owner_id,
                                                     lt,
@@ -1352,14 +1376,33 @@ impl Core {
                                                     ser,
                                                     ho,
                                                 )
-                                            }) && g.reopen_token.is_none_or(|t| {
+                                            })
+                                            && guard.reopen_token.is_none_or(|t| {
                                                 crate::control::agent::reopened_can_return(
                                                     target, t,
                                                 )
                                             })
-                                        })
                                     };
                                     if !still_valid() {
+                                        return Ok(());
+                                    }
+                                    // The window must still be where this pass
+                                    // saw it: one that left meanwhile, such as
+                                    // going home, isn't brought back. An
+                                    // unrecorded one now on a User Display
+                                    // stays there.
+                                    let Some(live) = windows::find(target.window_id) else {
+                                        return Ok(());
+                                    };
+                                    let moved_since = guard.from.is_none_or(|from| {
+                                        !agent_screen_model::arrangement::same_frame(
+                                            &live.bounds,
+                                            &from,
+                                        )
+                                    });
+                                    let on_users = guard.owner.is_none()
+                                        && user_areas.iter().any(|r| r.contains(live.bounds.mid()));
+                                    if moved_since || on_users || !still_valid() {
                                         return Ok(());
                                     }
                                     ax::set_frame_repark_if(target, next, 0.25, still_valid)

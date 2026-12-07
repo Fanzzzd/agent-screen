@@ -13816,10 +13816,20 @@ async fn settle_following(
             } else {
                 false
             };
-            if moved && let Some(kept) = off(cx, on_display).await {
-                return Ok(kept);
+            let settled = if moved && let Some(kept) = off(cx, on_display).await {
+                kept
+            } else {
+                placed
+            };
+            // Ownership may change while focus or the resize awaited: the
+            // worker then cancels them, and a reopen must not report
+            // success for a window that is no longer this display's (#413).
+            if reopen_token.is_some() && !still_owned() {
+                return Err(ControlError::failed(
+                    "the window's ownership changed before reopen settled",
+                ));
             }
-            return Ok(placed);
+            return Ok(settled);
         }
     }
     if let Some(tok) = reopen_token {

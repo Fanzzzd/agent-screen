@@ -1483,6 +1483,12 @@ impl Lanes {
         Some(out)
     }
 
+    /// Whether the user took the window back and nobody handed it over
+    /// since. Never waits for an OS call.
+    pub fn taken_back(&self, window: u32) -> bool {
+        self.state().returned.contains(&window)
+    }
+
     /// How many times a window went home so far. Never waits for an OS call.
     pub fn times_returned(&self, window: u32) -> u64 {
         self.state().count.get(&window).copied().unwrap_or(0)
@@ -1814,6 +1820,15 @@ pub fn return_home(window: u32, home: impl FnOnce() -> bool) -> bool {
 /// a move or frame write is decided. Doesn't wait for any OS call.
 pub fn times_returned(window: u32) -> u64 {
     LANES.times_returned(window)
+}
+
+/// Whether the window is the user's: taken back and not handed over since,
+/// or Kept (Take Back or a Keep answer, including `keep_reopened_with_user`).
+/// Both are published synchronously before any move home starts, so a
+/// background frame write decided earlier, such as a repark shift, checks
+/// this right before every AX write (#413). Never waits for an OS call.
+pub fn is_users(window: u32) -> bool {
+    LANES.taken_back(window) || crate::autonomy::is_kept_now(window)
 }
 
 /// Move a window handed over onto a display, unless it went home again
@@ -2178,6 +2193,28 @@ mod tests {
         assert!(lanes.home(8, || true));
         assert!(!lanes.home(8, || false));
         assert!(lanes.agent_move(8, || Ok(())).is_err());
+    }
+
+    #[test]
+    fn taken_back_holds_from_home_until_handed_over() {
+        let lanes = Lanes::default();
+        assert!(!lanes.taken_back(9));
+        // Marked before the move home finishes, so a frame write waiting
+        // in the lane sees it (#413).
+        lanes.home(9, || {
+            assert!(lanes.state().returned.contains(&9));
+            true
+        });
+        assert!(lanes.taken_back(9));
+        let seen = lanes.times_returned(9);
+        assert!(
+            lanes
+                .unless_returned_since(9, seen, true, || Ok(()))
+                .is_ok()
+        );
+        assert!(!lanes.taken_back(9));
+        assert!(!lanes.home(10, || false));
+        assert!(!lanes.taken_back(10));
     }
 
     #[test]
