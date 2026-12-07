@@ -48,8 +48,19 @@ jobs:
           bad=0
           for f in .changeset/*.md; do
             [[ "$(basename "$f")" == README.md ]] && continue
-            front="$(awk 'NR==1 && $0!="---" {exit} NR>1 && $0=="---" {exit} NR>1' "$f" | tr -d '\r')"
-            if ! [[ "$front" =~ ^default:[[:space:]]*(patch|minor|major)[[:space:]]*$ ]]; then
+            # CRLF from a Windows editor is fine: strip \r before parsing.
+            # Line 1 is ---, a later --- closes, and between them the only
+            # non-blank line is the default key.
+            front="$(tr -d '\r' < "$f" | awk '
+              NR == 1 { if ($0 != "---") exit 1; next }
+              $0 == "---" { closed = 1; exit }
+              $0 !~ /^[ \t]*$/ { print }
+              END { if (!closed) exit 1 }')" || {
+              echo "::error file=$f::The front matter must open with --- on line 1 and close with a --- line."
+              bad=1
+              continue
+            }
+            if [[ "$front" == *$'\n'* ]] || ! [[ "$front" =~ ^default:[[:blank:]]*(patch|minor|major)[[:blank:]]*$ ]]; then
               echo "::error file=$f::The front matter must be one line, 'default: patch', 'default: minor' or 'default: major', not '${front//$'\n'/; }'."
               bad=1
             fi

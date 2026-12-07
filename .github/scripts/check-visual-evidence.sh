@@ -7,6 +7,8 @@
 # Usage: PR_BODY="$(cat body.md)" check-visual-evidence.sh < files.txt
 set -euo pipefail
 
+here="$(cd "$(dirname "$0")" && pwd)"
+
 # Read every path first: an early exit would cut off the writer.
 files="$(cat)"
 ui="$(grep -E '^apps/macos/(src/ui|assets)/' <<<"$files" || true)"
@@ -15,26 +17,34 @@ if [[ -z "$ui" ]]; then
   exit 0
 fi
 
-# What GitHub renders: no HTML comments (an unclosed one hides the rest
-# of the description) and no fenced code blocks.
-visible="$(printf '%s\n' "${PR_BODY-}" | tr -d '\r' |
-  perl -0pe 's/<!--.*?(?:-->|\z)//gs' |
-  awk '/^[[:space:]]*(```|~~~)/ { fence = !fence; next } !fence')"
+# What GitHub renders: no fenced code blocks and no HTML comments.
+visible="$(printf '%s\n' "${PR_BODY-}" | "$here/visible-markdown.sh")"
 
-url_re='https://(github\.com/user-attachments/assets/|user-images\.githubusercontent\.com/|private-user-images\.githubusercontent\.com/)[A-Za-z0-9._~%/?&=+-]+'
-first_url() { grep -Eo "$url_re" <<<"$1" | sed -n 1p || true; }
+url_re='https://(github\.com/user-attachments/assets/|user-images\.githubusercontent\.com/|private-user-images\.githubusercontent\.com/)[A-Za-z0-9._~%/?&=+#-]+'
+# The first GitHub-hosted URL in a cell, without its query and fragment:
+# asset?a=1 and asset?a=2 are the same image.
+first_url() {
+  local u
+  u="$(grep -Eo "$url_re" <<<"$1" | sed -n 1p || true)"
+  printf '%s' "${u%%[?#]*}"
+}
 trim() {
   local s="$1"
   s="${s#"${s%%[![:space:]]*}"}"
   printf '%s' "${s%"${s##*[![:space:]]}"}"
 }
+plain() { trim "$(tr -d '`*_~' <<<"$1")"; }
 
 shopt -s nocasematch
 header_re='^[[:space:]]*\|?[[:space:]]*Surface[[:space:]]*\|[[:space:]]*Before[[:space:]]*\|[[:space:]]*After[[:space:]]*\|?[[:space:]]*$'
 delim_re='^[[:space:]]*\|?[[:space:]]*:?-+:?[[:space:]]*(\|[[:space:]]*:?-+:?[[:space:]]*)+\|?[[:space:]]*$'
 
+# Every row of every table must hold up, not only the first good one: a
+# surface listed without its screenshots fails the check.
 state=none # none, header (delimiter row next), rows
 tables=0
+rows=0
+shown=''
 problems=''
 while IFS= read -r line; do
   if [[ "$line" =~ ^Visual-exempt:[[:space:]]+(.*)$ ]]; then
@@ -70,35 +80,44 @@ while IFS= read -r line; do
     *) continue ;;
   esac
 
+  rows=$((rows + 1))
   row="$(trim "$line")"
   row="${row#|}"
   row="${row%|}"
-  IFS='|' read -r surface before after _ <<<"$row"
-  surface="$(trim "${surface-}")"
-  before="$(trim "${before-}")"
-  after="$(trim "${after-}")"
-  name="${surface:-a row with no surface}"
+  surface='' before='' after=''
+  IFS='|' read -r surface before after _ <<<"$row" || true
+  surface="$(plain "$surface")"
+  before="$(trim "$before")"
+  after="$(trim "$after")"
+  name="${surface:-row $rows}"
 
   after_url="$(first_url "$after")"
   before_url="$(first_url "$before")"
-  plain_before="$(trim "$(tr -d '`*_' <<<"$before")")"
+  if [[ -z "$surface" ]]; then
+    problems+="  - Row $rows doesn't name its surface."$'\n'
+  fi
   if [[ -z "$after_url" ]]; then
     problems+="  - $name: After has no screenshot uploaded to GitHub."$'\n'
   elif [[ -n "$before_url" ]]; then
     if [[ "$before_url" == "$after_url" ]]; then
       problems+="  - $name: Before and After are the same image."$'\n'
     else
-      echo "Before and After screenshots: $name"
-      exit 0
+      shown+="  $name: before and after"$'\n'
     fi
-  elif [[ "$plain_before" =~ ^new([^[:alnum:]].*)?$ ]]; then
-    echo "New surface with an After screenshot: $name"
-    exit 0
+  elif [[ "$(plain "$before")" =~ ^new([^[:alnum:]].*)?$ ]]; then
+    shown+="  $name: new, after"$'\n'
   else
     problems+="  - $name: Before has no screenshot uploaded to GitHub, and doesn't say new."$'\n'
   fi
 done <<<"$visible"
 
+if [[ -n "$shown" && -z "$problems" ]]; then
+  printf 'Screenshots:\n%s' "$shown"
+  exit 0
+fi
+if ((tables > 0 && rows == 0)) && [[ -z "$problems" ]]; then
+  problems='  - The | Surface | Before | After | table has no rows.'$'\n'
+fi
 if ((tables == 0)) && [[ -z "$problems" ]]; then
   problems='  - The description has no | Surface | Before | After | table and no Visual-exempt: line.'$'\n'
 fi

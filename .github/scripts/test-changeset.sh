@@ -53,6 +53,27 @@ expect "a changeset's old path after a rename" pass "" "$app
 .changeset/keep-window-2.md
 .changeset/keep-window.md"
 
+# File status from the GitHub API: status, path and old path, tab-separated.
+t=$'\t'
+expect "an added changeset" pass "" "modified${t}$app${t}
+added${t}.changeset/keep-window.md${t}"
+expect "a deleted changeset" fail "" "modified${t}$app${t}
+removed${t}.changeset/keep-window.md${t}"
+expect "a changeset renamed out of .changeset/" fail "" "modified${t}$app${t}
+renamed${t}docs/keep-window.md${t}.changeset/keep-window.md"
+expect "a changeset renamed into .changeset/" pass "" "modified${t}$app${t}
+renamed${t}.changeset/keep-window.md${t}docs/keep-window.md"
+expect "a changeset renamed within .changeset/" pass "" "modified${t}$app${t}
+renamed${t}.changeset/keep-window-2.md${t}.changeset/keep-window.md"
+expect "the README renamed into .changeset/" fail "" "modified${t}$app${t}
+renamed${t}.changeset/README.md${t}docs/README.md"
+expect "a deleted app file" fail "" "removed${t}$app${t}"
+expect "an app file renamed out of src/" fail "" "renamed${t}apps/macos/legacy/debug.rs${t}$app"
+expect "an app file renamed into src/" fail "" "renamed${t}$app${t}apps/macos/legacy/debug.rs"
+expect "a deleted app file, an added changeset" pass "" "removed${t}$app${t}
+added${t}.changeset/drop-debug.md${t}"
+expect "a doc renamed, no app file" pass "" "renamed${t}docs/b.md${t}docs/a.md"
+
 # Not needed.
 expect "the untouched template" fail "$template" "$app"
 expect "Not needed checked" pass "$checked" "$app"
@@ -65,6 +86,18 @@ expect "Not needed in an HTML comment" fail "<!-- - [x] Not needed -->" "$app"
 expect "Not needed after an unclosed comment" fail "<!--
 - [x] Not needed" "$app"
 expect "Not needed in a code block" fail "\`\`\`
+- [x] Not needed
+\`\`\`" "$app"
+expect "Not needed after <!-- in a fence" pass "\`\`\`html
+<!-- an example
+\`\`\`
+- [x] Not needed" "$app"
+expect "Not needed after a shorter fence in a fence" fail "\`\`\`\`
+\`\`\`
+- [x] Not needed
+\`\`\`\`" "$app"
+expect "Not needed after a tilde line in a backtick fence" fail "\`\`\`
+~~~
 - [x] Not needed
 \`\`\`" "$app"
 expect "Not needed mid-line" fail "I think - [x] Not needed" "$app"

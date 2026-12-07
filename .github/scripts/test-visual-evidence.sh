@@ -52,7 +52,15 @@ expect "an asset changed" pass "$(table "![b]($a)" "![a]($b)")" "$asset"
 expect "CRLF line endings from the web editor" pass "$(table "![b]($a)" "![a]($b)" | sed 's/$/\r/')" "$ui"
 expect "table without outer pipes" pass "$(printf 'Surface | Before | After\n--- | --- | ---\nViewer | ![b](%s) | ![a](%s)\n' "$a" "$b")" "$ui"
 expect "aligned delimiter row and case" pass "$(printf '| surface | BEFORE | after |\n|:---|:---:|---:|\n| Viewer | ![b](%s) | ![a](%s) |\n' "$a" "$b")" "$ui"
-expect "second row is the good one" pass "$(printf '| Surface | Before | After |\n| --- | --- | --- |\n| Viewer | | |\n| Peek | ![b](%s) | ![a](%s) |\n' "$a" "$b")" "$ui"
+expect "two good rows" pass "$(printf '| Surface | Before | After |\n| --- | --- | --- |\n| Viewer | ![b](%s) | ![a](%s) |\n| Peek | new | ![a](%s) |\n' "$a" "$b" "$a")" "$ui"
+expect "a good row, then an incomplete one" fail "$(printf '| Surface | Before | After |\n| --- | --- | --- |\n| Viewer | ![b](%s) | ![a](%s) |\n| Peek | | |\n' "$a" "$b")" "$ui"
+expect "an incomplete row, then a good one" fail "$(printf '| Surface | Before | After |\n| --- | --- | --- |\n| Viewer | | |\n| Peek | ![b](%s) | ![a](%s) |\n' "$a" "$b")" "$ui"
+expect "a good row with an empty Surface" fail "$(printf '| Surface | Before | After |\n| --- | --- | --- |\n|  | ![b](%s) | ![a](%s) |\n' "$a" "$b")" "$ui"
+expect "a Surface of only markup" fail "$(printf '| Surface | Before | After |\n| --- | --- | --- |\n| ** | ![b](%s) | ![a](%s) |\n' "$a" "$b")" "$ui"
+expect "a table with no rows" fail "$(printf '| Surface | Before | After |\n| --- | --- | --- |\n')" "$ui"
+expect "a second table with a bad row" fail "$(table "![b]($a)" "![a]($b)")
+
+$(bare_table "![b]($a)" '')" "$ui"
 
 # A new surface.
 expect "Before says new" pass "$(table new "![a]($b)")" "$ui"
@@ -65,6 +73,10 @@ expect "After says new" fail "$(table "![b]($a)" new)" "$ui"
 
 # Screenshots that don't count.
 expect "the same image twice" fail "$(table "![b]($a)" "![a]($a)")" "$ui"
+expect "the same image, different queries" fail "$(table "![b]($a?a=1)" "![a]($a?a=2)")" "$ui"
+expect "the same image, query on one side" fail "$(table "![b]($a)" "![a]($a?raw=true)")" "$ui"
+expect "the same image, different fragments" fail "$(table "![b]($a#before)" "![a]($a#after)")" "$ui"
+expect "the same private image, different tokens" fail "$(table "![b]($priv)" "![a](${priv%%\?*}?jwt=other)")" "$ui"
 expect "After empty" fail "$(table "![b]($a)" '')" "$ui"
 expect "images hosted elsewhere" fail "$(table '![b](https://example.com/b.png)' '![a](https://example.com/a.png)')" "$ui"
 expect "a lookalike host" fail "$(table '![b](https://github.com.evil.example/user-attachments/assets/1)' '![a](https://evil.example/github.com/user-attachments/assets/2)')" "$ui"
@@ -91,6 +103,34 @@ Visual-exempt: renames a private helper, no pixels change
 ~~~" "$ui"
 expect "a comment ends at its first -->" pass "<!-- note
 $(table "![b]($a)" "![a]($b)")" "$ui"
+expect "<!-- inside a fence hides nothing below" pass "\`\`\`html
+<!-- an example comment
+\`\`\`
+$(table "![b]($a)" "![a]($b)")" "$ui"
+expect "a shorter fence doesn't close a longer one" fail "\`\`\`\`markdown
+\`\`\`
+$(bare_table "![b]($a)" "![a]($b)")
+\`\`\`\`" "$ui"
+expect "a tilde line doesn't close a backtick fence" fail "\`\`\`
+~~~
+$(bare_table "![b]($a)" "![a]($b)")
+\`\`\`" "$ui"
+expect "a closing fence with text after doesn't close" fail "~~~
+~~~ not a close
+$(bare_table "![b]($a)" "![a]($b)")
+~~~" "$ui"
+expect "a longer closing fence closes" pass "\`\`\`
+x
+\`\`\`\`\`
+$(bare_table "![b]($a)" "![a]($b)")" "$ui"
+expect "a fence indented 4 spaces is no fence" pass "    \`\`\`
+$(bare_table "![b]($a)" "![a]($b)")" "$ui"
+expect "backticks in the info string are no fence" pass "\`\`\` a\`b
+$(bare_table "![b]($a)" "![a]($b)")" "$ui"
+expect "a fence inside a comment opens nothing" pass "<!--
+\`\`\`
+-->
+$(bare_table "![b]($a)" "![a]($b)")" "$ui"
 expect "a closed comment hides only itself" pass "<!-- note -->
 $(table "![b]($a)" "![a]($b)")" "$ui"
 
