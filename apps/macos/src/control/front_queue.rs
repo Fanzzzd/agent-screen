@@ -37,7 +37,8 @@ struct ProbeGuard(RequestId);
 
 impl ProbeGuard {
     fn try_acquire(request: RequestId) -> Option<Self> {
-        PROBING.with(|p| p.borrow_mut().insert(request).then_some(Self(request)))
+        let inserted = PROBING.with(|p| p.borrow_mut().insert(request));
+        inserted.then(|| Self(request))
     }
 }
 
@@ -410,8 +411,9 @@ async fn drive(
                 )));
             }
         } else if crate::mac::input::front() != Some(front.pid)
-            && core.read_with(cx, |c, _| {
-                !c.displays.turns.moving_involving(id) && c.input_queue.may_start(id, front.pid)
+            && let Some(epoch_before) = core.read_with(cx, |c, _| {
+                (!c.displays.turns.moving_involving(id) && c.input_queue.may_start(id, front.pid))
+                    .then(|| c.displays.turns.move_epoch())
             })
             && let Some(_probe) = ProbeGuard::try_acquire(request)
         {
@@ -445,10 +447,11 @@ async fn drive(
                     return settle(core, request, background, Err(refused), cx);
                 }
             }
-            // Atomically recheck liveness, verify no Window Turn is moving off
-            // or onto `id`, verify the queue allows starting, claim `start_front`
-            // (Queued -> Running), and start `CallTurn` in the same synchronous
-            // step so no Window Turn can overlap replay (#412).
+            // Atomically recheck liveness, verify no Window Turn started or
+            // completed during `look_kept` (which would invalidate the probed
+            // target), verify no Window Turn is moving off or onto `id`, verify
+            // the queue allows starting, claim `start_front` (Queued -> Running),
+            // and start `CallTurn` in the same synchronous step (#412).
             let claimed = if crate::mac::input::front() == Some(front.pid) {
                 Ok(None)
             } else {
@@ -458,7 +461,8 @@ async fn drive(
                     {
                         return Err(super::agent::ended_during_lifetime_in(c, id, initial));
                     }
-                    if c.displays.turns.moving_involving(id)
+                    if c.displays.turns.move_epoch() != epoch_before
+                        || c.displays.turns.moving_involving(id)
                         || !c.input_queue.may_start(id, front.pid)
                         || !c.input_queue.start_front(request)
                     {
@@ -643,4 +647,25 @@ fn forget(core: &Entity<Core>, request: RequestId, cx: &mut AsyncApp) {
         c.input_queue.forget(request);
         cx.notify();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_guard_contention_returns_none_without_panicking_or_releasing_winner() {
+        let first = ProbeGuard::try_acquire(42).expect("first acquires");
+        // Second contender must NOT panic on RefCell borrow and must NOT drop
+        // the winner's reservation.
+        assert!(ProbeGuard::try_acquire(42).is_none());
+        assert!(ProbeGuard::try_acquire(42).is_none());
+        // Unrelated request IDs remain independent.
+        let other = ProbeGuard::try_acquire(43).expect("other acquires");
+        drop(other);
+        drop(first);
+        // Once the winner drops, the ID can be acquired again.
+        let reacquired = ProbeGuard::try_acquire(42).expect("reacquires after drop");
+        drop(reacquired);
+    }
 }

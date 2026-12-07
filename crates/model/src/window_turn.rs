@@ -515,6 +515,10 @@ pub struct Turns {
     next_move_token: u64,
     next_slot_id: u64,
     next_call_token: u64,
+    /// Monotonic counter bumped whenever any Window Turn starts or completes,
+    /// so async pre-replay probes (`front_queue::look_kept`) invalidate if a
+    /// Window Turn crossed the display while probing (#412).
+    move_epoch: u64,
 }
 
 /// One saved turn: the holder, the window, its state and the session key
@@ -926,11 +930,18 @@ impl Turns {
     fn start_moving_inner(&mut self, window: WindowId, to: Option<DisplayId>) -> Option<u64> {
         let slot = self.slots.get_mut(&window)?;
         self.next_move_token += 1;
+        self.move_epoch += 1;
         let token = self.next_move_token;
         slot.moving = true;
         slot.moving_to = to;
         slot.move_token = Some(token);
         Some(token)
+    }
+
+    /// Monotonic Window Turn movement epoch (bumped on every transfer start
+    /// and completion).
+    pub fn move_epoch(&self) -> u64 {
+        self.move_epoch
     }
 
     /// Whether any Window Turn is currently moving a window off OR onto `display`.
@@ -1739,6 +1750,7 @@ impl<H> Displays<H> {
         slot.moving = false;
         slot.moving_to = None;
         slot.move_token = None;
+        self.turns.move_epoch += 1;
         // A return saved across a restart whose session is not back: the
         // window counted as done with its holder, which gave it on.
         slot.from_key = None;
@@ -3449,13 +3461,19 @@ mod tests {
         assert!(d.turn_still_due(w, 7, Some(due), 1_100).is_ok());
 
         // Once a transfer from 7 -> 8 is in flight, `moving_involving` flags
-        // BOTH source 7 and destination 8 until the move completes or stops.
+        // BOTH source 7 and destination 8 until the move completes or stops,
+        // and `move_epoch` advances on both transfer start and completion.
+        let epoch0 = d.turns.move_epoch();
         let moved = d.turn_transfer(7, 8, t, "Outlook", 1_100).unwrap();
+        let epoch1 = d.turns.move_epoch();
+        assert!(epoch1 > epoch0);
         assert!(d.turns.moving_involving(7));
         assert!(d.turns.moving_involving(8));
         assert!(!d.turns.moving_involving(9));
         d.turns.stop_moving(w, moved.move_token.unwrap());
         assert!(!d.turns.moving_involving(7));
         assert!(!d.turns.moving_involving(8));
+        d.turn_moved(w, 8, Why::Free, None, 1_150);
+        assert!(d.turns.move_epoch() > epoch1);
     }
 }
