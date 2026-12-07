@@ -5730,27 +5730,71 @@ async fn take_by_mode(
 
 /// Resolve a `where_now` snapshot into a `ByMode` result naming the current
 /// holder (or user window) so Auto In Use Hand Over fallbacks never show a
-/// stale holder (#414).
+/// stale holder, and honor YOLO/mode directly when the current state is
+/// already covered without opening a card (#414).
+#[allow(clippy::too_many_arguments)]
 async fn ask_from_now(
     now: Now,
-    app: &str,
+    window: &windows::Window,
+    id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
     index: usize,
     seq: u64,
     core: &Entity<Core>,
-    target: WindowTarget,
     cx: &mut AsyncApp,
 ) -> Result<ByMode, ControlError> {
+    let target = window.target;
+    let app = &window.app;
     match now {
         Now::Here => Ok(ByMode::Took(Map::new(), target)),
         Now::Held(current) => {
-            let why = if current.place == held::Place::Review {
+            if current.place == held::Place::Review {
                 let (mode, subject, hands) = window_autonomy_state(core, target, false, cx).await;
-                card_note(mode, autonomy::Crossing::ReviewWindow, subject, &hands, app)
-            } else {
-                let (_, subject, hands) = window_autonomy_state(core, target, false, cx).await;
-                (subject.protected && !hands.unrestricted)
-                    .then(|| crate::autonomy::CardNote::Protected(app.to_string()))
-            };
+                if autonomy::decide(mode, autonomy::Crossing::ReviewWindow, subject, &hands)
+                    == autonomy::Decision::Go
+                {
+                    let mut reply = transfer_window_inner(
+                        core,
+                        current.display,
+                        &current.label,
+                        id,
+                        initial,
+                        target,
+                        app,
+                        window_turn::Why::User,
+                        None,
+                        true,
+                        Some(seq),
+                        cx,
+                    )
+                    .await?;
+                    let line = format!(
+                        "autonomy: took {app} window {} from {} for display {id} ({}, review)",
+                        target.window_id,
+                        current.label,
+                        mode.as_str()
+                    );
+                    log::info!("{line}");
+                    crate::lifecycle::line(&line);
+                    crate::mac::recording::note(
+                        id,
+                        json!({ "action": "placeWindow", "by": "mode", "autonomyMode": mode.as_str(), "windowId": target.window_id }),
+                    );
+                    reply.insert("by".into(), json!("mode"));
+                    reply.insert("authority".into(), json!("mode"));
+                    reply.insert("autonomyMode".into(), json!(mode.as_str()));
+                    return Ok(ByMode::Took(reply, target));
+                }
+                return Ok(ByMode::Ask {
+                    index,
+                    why: card_note(mode, autonomy::Crossing::ReviewWindow, subject, &hands, app),
+                    held: Some(current),
+                    seq: Some(seq),
+                });
+            }
+            let (_, subject, hands) = window_autonomy_state(core, target, false, cx).await;
+            let why = (subject.protected && !hands.unrestricted)
+                .then(|| crate::autonomy::CardNote::Protected(app.to_string()));
             Ok(ByMode::Ask {
                 index,
                 why,
@@ -5760,6 +5804,13 @@ async fn ask_from_now(
         }
         Now::Users(_) => {
             let (mode, subject, hands) = window_autonomy_state(core, target, true, cx).await;
+            if autonomy::decide(mode, autonomy::Crossing::UserWindow, subject, &hands)
+                == autonomy::Decision::Go
+            {
+                let reply =
+                    take_by_mode(core, id, initial, window.clone(), mode, Some(seq), cx).await?;
+                return Ok(ByMode::Took(reply, target));
+            }
             Ok(ByMode::Ask {
                 index,
                 why: card_note(mode, autonomy::Crossing::UserWindow, subject, &hands, app),
@@ -5903,7 +5954,10 @@ async fn wait_for_window(
                                             || e.code == super::turn::HOLDER_ENDED =>
                                     {
                                         let now = where_now(core, id, target, cx).await;
-                                        ask_from_now(now, &app, index, seq, core, target, cx).await
+                                        ask_from_now(
+                                            now, &window, id, initial, index, seq, core, cx,
+                                        )
+                                        .await
                                     }
                                     Err(e) => Err(e),
                                 }
@@ -5961,14 +6015,18 @@ async fn wait_for_window(
                                                 || err.code == super::turn::HOLDER_ENDED =>
                                         {
                                             let now = where_now(core, id, target, cx).await;
-                                            ask_from_now(now, &app, index, seq, core, target, cx)
-                                                .await
+                                            ask_from_now(
+                                                now, &window, id, initial, index, seq, core, cx,
+                                            )
+                                            .await
                                         }
                                         Err(err) => Err(err),
                                     }
                                 }
                             }
-                            now => ask_from_now(now, &app, index, seq, core, target, cx).await,
+                            now => {
+                                ask_from_now(now, &window, id, initial, index, seq, core, cx).await
+                            }
                         }
                     }
                     Err(e) => Err(e),
