@@ -1493,6 +1493,7 @@ impl Core {
                     .detach();
             }
             self.return_handovers(id, &moving, cx);
+            crate::control::turn::reconcile_ended_handovers(self, cx);
         }
         cx.notify();
         schedule_sweep(cx);

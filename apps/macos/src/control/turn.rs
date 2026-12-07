@@ -529,6 +529,7 @@ pub(super) async fn take_turn(
         if initial.is_some_and(|(_, lt)| c.displays.get(id).is_some_and(|d| d.lifetime == lt)) {
             let now = c.elapsed_ms();
             if c.displays.turns.leave_call_token(w, id, wait_token, now) {
+                reconcile_ended_handovers(c, cx);
                 cx.notify();
             }
         }
@@ -581,12 +582,15 @@ pub(super) async fn user_move(
         Err(e) => Err(e),
     };
     if moved.is_err() {
-        core.update(cx, |c, _| {
+        core.update(cx, |c, cx| {
             if to_initial
                 .is_some_and(|(_, lt)| c.displays.get(id).is_some_and(|d| d.lifetime == lt))
             {
                 let now = c.elapsed_ms();
-                let _ = c.displays.turns.leave_call_token(w, id, wait_token, now);
+                if c.displays.turns.leave_call_token(w, id, wait_token, now) {
+                    reconcile_ended_handovers(c, cx);
+                    cx.notify();
+                }
             }
         });
     }
@@ -647,10 +651,11 @@ pub(super) fn ensure_mover(core: &Entity<Core>, cx: &mut AsyncApp) {
 async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
     loop {
         cx.background_executor().timer(TICK).await;
-        let (due, active) = core.update(cx, |c, _| {
+        let (due, active) = core.update(cx, |c, cx| {
             settle(c);
             let now = c.elapsed_ms();
             c.displays.turns.prune(now);
+            reconcile_ended_handovers(c, cx);
             (c.displays.turn_due(now), c.displays.turns.active())
         });
         for (window, from, next) in due {
@@ -729,6 +734,7 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
                         };
                         FAILED.with(|f| f.borrow_mut().insert((window, to, lt, tok), failed));
                     }
+                    reconcile_ended_handovers(c, cx);
                     cx.notify();
                 });
             }
@@ -802,6 +808,30 @@ pub fn display_ended(core: &mut Core, id: DisplayId) -> Vec<u32> {
         log::info!("display {id}: windows {due:?} move on by turn as it ends");
     }
     due
+}
+
+/// Return any Handover on an ended display that no longer owes a Window Turn
+/// (for example after its last queued waiter timed out, failed, or ended once
+/// `Core::end` deferred that Handover while a turn was due) (#414).
+pub(crate) fn reconcile_ended_handovers(c: &mut Core, cx: &mut gpui::Context<Core>) {
+    let ended: Vec<DisplayId> = c
+        .displays
+        .list
+        .iter()
+        .filter(|d| d.is_ended())
+        .map(|d| d.id)
+        .collect();
+    for id in ended {
+        let leaving = c.displays.turn_leaving(id);
+        let needs_return = c
+            .displays
+            .handovers_at_end(id)
+            .iter()
+            .any(|t| !leaving.contains(&t.window_id));
+        if needs_return {
+            c.return_handovers(id, &leaving, cx);
+        }
+    }
 }
 
 /// Kick the mover from a model change outside a call.
