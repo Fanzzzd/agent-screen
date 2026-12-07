@@ -1,6 +1,6 @@
 //! The Autonomy Mode on this Mac (ADR 0025): the user's setting, kept in
-//! `autonomy-<instance>.json` in the state folder, so the e2e instance
-//! never changes the developer's mode; the Kept Windows; and the apps the
+//! the instance's store (`state`, ADR 0035), so the e2e instance never
+//! changes the developer's mode; the Kept Windows; and the apps the
 //! connected sessions' clients run in, which are Protected Apps.
 //!
 //! Only the user changes the mode, in Settings or the menu bar. No tool
@@ -9,7 +9,6 @@
 use agent_screen_model::autonomy::{self, Kept, Mode, Setting, YoloEnd};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Instant;
@@ -47,24 +46,13 @@ struct Snapshot {
     since: Instant,
 }
 
-fn path() -> PathBuf {
-    let instance = agent_screen_mcp::endpoint::instance().unwrap_or_else(|| "default".into());
-    agent_screen_mcp::endpoint::state_dir().join(format!("autonomy-{instance}.json"))
-}
-
 fn load_setting() -> Setting {
-    std::fs::read_to_string(path())
-        .map(|text| Setting::from_json(&text))
-        .unwrap_or_default()
+    crate::state::store().get::<Setting>().unwrap_or_default()
 }
 
 fn save(setting: &Setting) {
-    let path = path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Err(error) = std::fs::write(&path, setting.to_json().to_string()) {
-        log::warn!("autonomy: {}: {error}", path.display());
+    if !crate::state::store().put(setting) {
+        log::warn!("autonomy: couldn't save the setting");
     }
 }
 
@@ -379,17 +367,23 @@ impl Autonomy {
         });
     }
 
-    fn changed(&mut self, before: Mode, note: &str) {
+    /// The one place a changed setting goes: saved, published to other
+    /// threads, and logged with `line`.
+    fn commit(&mut self, line: String) {
         self.since = Instant::now();
         save(&self.setting);
         self.publish();
-        let line = format!(
-            "autonomy: {} -> {}{note}",
-            before.as_str(),
-            self.mode().as_str()
-        );
         log::info!("{line}");
         crate::lifecycle::line(&line);
+    }
+
+    fn mode_line(&self, before: Mode, source: Source) -> String {
+        format!(
+            "autonomy: {} -> {} ({})",
+            before.as_str(),
+            self.mode().as_str(),
+            source.as_str()
+        )
     }
 
     /// The user picked `mode`. True when it changed anything.
@@ -400,7 +394,7 @@ impl Autonomy {
         if self.setting == old {
             return false;
         }
-        self.changed(before, &format!(" ({})", source.as_str()));
+        self.commit(self.mode_line(before, source));
         true
     }
 
@@ -411,7 +405,7 @@ impl Autonomy {
             return false;
         }
         self.setting.stop();
-        self.changed(before, &format!(" ({})", source.as_str()));
+        self.commit(self.mode_line(before, source));
         true
     }
 
@@ -425,11 +419,7 @@ impl Autonomy {
             why.as_str(),
             self.mode().as_str()
         );
-        self.since = Instant::now();
-        save(&self.setting);
-        self.publish();
-        log::info!("{line}");
-        crate::lifecycle::line(&line);
+        self.commit(line);
         true
     }
 
@@ -439,16 +429,11 @@ impl Autonomy {
             return false;
         }
         self.setting.set_user_displays(on);
-        self.since = Instant::now();
-        save(&self.setting);
-        self.publish();
-        let line = format!(
+        self.commit(format!(
             "autonomy: allowUserDisplays -> {} ({})",
             if on { "on" } else { "off" },
             source.as_str()
-        );
-        log::info!("{line}");
-        crate::lifecycle::line(&line);
+        ));
         true
     }
 
@@ -460,16 +445,11 @@ impl Autonomy {
             return false;
         }
         self.setting.set_unrestricted(on);
-        self.since = Instant::now();
-        save(&self.setting);
-        self.publish();
-        let line = format!(
+        self.commit(format!(
             "autonomy: unrestricted -> {} ({})",
             if on { "on" } else { "off" },
             source.as_str()
-        );
-        log::info!("{line}");
-        crate::lifecycle::line(&line);
+        ));
         true
     }
 

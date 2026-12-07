@@ -19,6 +19,7 @@ mod park_side;
 #[cfg(target_os = "macos")]
 mod phone;
 mod reports;
+mod state;
 mod transit;
 mod try_once;
 mod ui;
@@ -293,6 +294,9 @@ Usage:
   AgentScreen permissions reset [--yes]
                           clear Agent Screen's Screen Recording, Accessibility and Input
                           Monitoring entries, then reopen it at Settings (ends open displays)
+  AgentScreen state dump [--instance <name>]
+                          print the saved state's records and their databases' health as JSON,
+                          reading only
   AgentScreen diagnostics [--json]
                           report this CLI and the responding app without starting it
                           for the failing MCP process, use get_diagnostics in that session
@@ -486,6 +490,18 @@ fn main() {
         Some("permissions") => {
             let args: Vec<String> = lossy_args(std::env::args_os().skip(2));
             std::process::exit(permissions_cli(&args));
+        }
+        Some("state") => {
+            let args: Vec<String> = lossy_args(std::env::args_os().skip(2));
+            match args.split_first() {
+                Some((dump, rest)) if dump == "dump" => {
+                    std::process::exit(state::dump_command(rest));
+                }
+                _ => {
+                    eprint!("Agent Screen: state takes dump\n\n{USAGE}");
+                    std::process::exit(2);
+                }
+            }
         }
         Some(other) if other != "mcp" && other != "--setup" && !other.starts_with("-psn") => {
             eprint!("Agent Screen: unknown argument {other}\n\n{USAGE}");

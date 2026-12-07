@@ -24,6 +24,7 @@ log = "0.4"
 regex = "1"
 agent-screen-mcp = { path = "../../crates/mcp" }
 agent-screen-colorsync = { path = "../../crates/colorsync" }
+agent-screen-store = { path = "../../crates/store" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-video = { version = "0.5.2", features = ["metal"] }

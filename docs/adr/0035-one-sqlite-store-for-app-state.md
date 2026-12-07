@@ -1,0 +1,65 @@
+# One SQLite store for the app's state
+
+Accepted, 2026-12-08. Builds on [ADR 0021](0021-mcp-pipe-into-the-app.md), [ADR 0025](0025-autonomy-modes.md) and [ADR 0009](0009-colorsync-registry-reclaim.md).
+
+The app kept its state in about fifteen JSON files in the state folder, each with its own path rule, its own error handling, and for the shared ones a `flock` on a `.lock` sibling (`with_shared` in `mac/display.rs`, a copy in `mac/colorsync.rs`). Some wrote in place, some through a temp file and a rename, none with fsync. A torn write lost the setting with no trace, and every new record meant another file, another path helper and another place to get locking wrong.
+
+## The store
+
+`crates/store` keeps the state in two SQLite databases in the state folder:
+
+- `state-<instance>.sqlite3` (`state-default.sqlite3` for the user's app): this instance's records. The e2e instance never writes the user's.
+- `machine.sqlite3`: what every instance shares because WindowServer and ColorSync keep it for the whole Mac: `arrangements` and `identities`.
+
+Each holds one table, `record (key TEXT PRIMARY KEY, value TEXT NOT NULL, seal BLOB, updated_ms INTEGER NOT NULL) WITHOUT ROWID`, at `PRAGMA user_version = 1`. `seal` is unused for now and stays NULL; it is there so signing records needs no migration. The files are made with mode 0600, in WAL mode with `synchronous=FULL` and a 5 s busy timeout.
+
+The interface is a concrete `Store` and a `Record` trait. A record type names its key and scope and how it turns into text and back. `get` returns None for a missing or unreadable record, `put` replaces it, and `update` runs a pure closure on the record under `BEGIN IMMEDIATE`, so the write lock holds from the read to the write across processes, as the `.lock` files did. A closure that uses the store panics in a debug build. There is no trait over `Store`: tests use a temp folder or `Store::open_in_memory`.
+
+The store never fails its caller. `get` is None, `put` is false and `update` runs on the default and drops its write, as `with_shared` did when it couldn't read.
+
+`apps/macos/src/state.rs` holds the app's one `Store`, opened on first use for the current instance. Panic hooks never use it, since a panic may come while a thread holds its lock.
+
+## Migration
+
+The first time a database is made, inside the transaction that sets `user_version` to 1, every legacy file of its scope is copied verbatim into its key with `INSERT OR IGNORE`, without decoding, so the record types read the old text as they read the files:
+
+| Key | Scope | File |
+| --- | --- | --- |
+| `autonomy` | instance | `autonomy-<i>.json` |
+| `transit` | instance | `transit-<i>.json` |
+| `reports` | instance | `reports-<i>.json` |
+| `update-channel` | instance | `update-channel-<i>.json` |
+| `update-told` | instance | `update-<i>.json` |
+| `dismissed-phones` | instance | `dismissed-phones-<i>.json` |
+| `spaces-noticed` | instance | `spaces-noticed-<i>`, its presence as `{}` |
+| `desktop-picture` | instance | `desktop-picture-<i>.txt` |
+| `serials` | instance | `serials-<i>.json`, `serials.json` for the user's app |
+| `bad-units` | instance | `bad-units-<i>.json`, `bad-units.json` |
+| `mirrors` | instance | `mirrors-<i>.json`, `mirrors.json` |
+| `ledger` | instance | `ledger-<i>.json`, `ledger.json` |
+| `arrangements` | machine | `arrangements.json` |
+| `identities` | machine | `identities.json` |
+
+`<i>` is the instance, `default` for the user's app. The files stay on disk, untouched, so a downgraded app finds its state, and the store never reads them again. The version is read again after the write lock is taken, so two processes opening a new database import once. A database at a higher version is used as it is: later versions only add to the schema.
+
+The ledger record adds `savedMs`, the time it was written, which replaces the file's modification time for dropping a ledger from before the Mac booted. A bare list from `ledger.json` has no time and is read as current; the processes' identities still keep a stale pid from being adopted.
+
+## Corruption
+
+When SQLite says a database is not one or is damaged, or `PRAGMA quick_check` fails, the file and its `-wal` and `-shm` are renamed to `*.corrupt-<unix>`, keeping only the newest such copy, and the database is made again from the legacy files. Any other failure, such as permissions or a lock held past the timeout, leaves the file alone. When neither works, the scope lives in memory for this launch, with the legacy files imported, and reports `Health::Volatile`.
+
+`AgentScreen state dump [--instance <name>]` prints every record and each database's health as JSON. It opens the databases read-only and never makes or migrates one.
+
+## What stays a file
+
+- `connect-policy.json`: it is written from a panic hook, and `with_policy`'s `flock` with `LOCK_NB` is the only `flock` left in the app.
+- `park-side-<i>.json`: AeroSpace's closet reads it. `park_side::save` now writes it through a temp file and a rename.
+- `crash-*.json`, `running-*.json`, `web-*.json`, `iproxy-*.pids`, `control-*.sock`, AeroSpace's claims, `NSUserDefaults`, `Browser Profiles/`, `Display Pictures/` and `Wallpapers*/`: other processes read them, a panic hook writes them, or they are not records.
+
+## Consequences
+
+- A record is a type with a key; adding one is a `Record` impl, with no path helper or lock.
+- Writes are durable and atomic, and the shared records keep their cross-process lock without `.lock` files.
+- `crates/model` stays free of SQLite: the record impls for its types live in `crates/store`.
+- The app links SQLite, bundled through `rusqlite` and built with the app's `MACOSX_DEPLOYMENT_TARGET`.
+- E2e scripts that wrote an instance's JSON file to set up a test write the e2e instance's store instead.

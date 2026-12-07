@@ -4,8 +4,8 @@
 //!
 //! Entries belong to a run. A v1 process counts a run per control
 //! connection, since each new connection is a new app. The app counts two:
-//! the previous app run, read from its file at start, and its own, which it
-//! writes back on every change (ADR 0021). The app's own run follows its
+//! the previous app run, read from its store at start, and its own, which it
+//! writes back on every change (ADR 0021, ADR 0035). The app's own run follows its
 //! model (`Ledger::sync`): only displays still live, each with the apps
 //! still its own, so a display that ended or an app the user took back is
 //! never handed on after a restart (#285).
@@ -17,15 +17,15 @@
 
 use crate::process::{self, Identity};
 use agent_screen_model::model::DisplayKind;
+use agent_screen_store::{Record, Scope, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Mutex;
 
 pub struct Ledger {
     state: Mutex<State>,
-    /// The app's file; `None` for a v1 process, which keeps it in memory.
-    file: Option<PathBuf>,
+    /// The app's store; `None` for a v1 process, which keeps it in memory.
+    store: Option<&'static Store>,
     /// Who has a pid now; tests give their own.
     identify: fn(i64) -> Option<Identity>,
     /// The app keeps this run's displays with `sync`, from its model; the
@@ -69,7 +69,7 @@ impl Default for Ledger {
     fn default() -> Self {
         Self {
             state: Mutex::default(),
-            file: None,
+            store: None,
             identify: process::identity,
             kept_by_app: false,
         }
@@ -85,6 +85,9 @@ struct State {
     /// the app's model at a sync. One that ended in this run didn't end with
     /// the app, whatever an earlier run's entry for its id says.
     seen_this_run: HashSet<(u64, String)>,
+    /// The displays last written, so an unchanged ledger isn't written
+    /// again.
+    written: Option<String>,
 }
 
 #[derive(Clone)]
@@ -117,7 +120,7 @@ struct Started {
     process: Option<Identity>,
 }
 
-/// One display in the file.
+/// One display in the store.
 #[derive(Serialize, Deserialize)]
 struct Saved {
     display: u64,
@@ -129,28 +132,58 @@ struct Saved {
     turns: Vec<SavedTurn>,
 }
 
+/// The `ledger` record: the last run's displays and when it wrote them.
+/// `ledger.json` of earlier versions held the bare list, with no time.
+#[derive(Default)]
+struct Saving {
+    saved_ms: Option<u64>,
+    displays: Vec<Saved>,
+}
+
+impl Record for Saving {
+    const KEY: &'static str = "ledger";
+    const SCOPE: Scope = Scope::Instance;
+    fn decode(text: &str) -> Option<Self> {
+        if let Ok(displays) = serde_json::from_str::<Vec<Saved>>(text) {
+            return Some(Saving {
+                saved_ms: None,
+                displays,
+            });
+        }
+        let value: serde_json::Value = serde_json::from_str(text).ok()?;
+        Some(Saving {
+            saved_ms: value.get("savedMs").and_then(serde_json::Value::as_u64),
+            displays: serde_json::from_value(value.get("displays")?.clone()).ok()?,
+        })
+    }
+    fn encode(&self) -> String {
+        serde_json::json!({ "savedMs": self.saved_ms, "displays": self.displays }).to_string()
+    }
+}
+
+fn millis(at: std::time::SystemTime) -> u64 {
+    at.duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
 impl Ledger {
-    /// The app's ledger: the previous run's displays from `file`, then this
-    /// run's, written back to it.
-    pub fn persistent(file: PathBuf) -> Self {
-        Self::persistent_with(file, process::identity, process::boot_time())
+    /// The app's ledger: the previous run's displays from `store`, then
+    /// this run's, written back to it.
+    pub fn persistent(store: &'static Store) -> Self {
+        Self::persistent_with(store, process::identity, process::boot_time())
     }
 
     /// `persistent`, with who has a pid and when the Mac booted given. A
-    /// file from before the boot is the run before a restart, whose
+    /// ledger written before the boot is the run before a restart, whose
     /// displays and apps are long gone.
     pub fn persistent_with(
-        file: PathBuf,
+        store: &'static Store,
         identify: fn(i64) -> Option<Identity>,
         boot: Option<std::time::SystemTime>,
     ) -> Self {
-        let modified = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
-        let stale = matches!((modified, boot), (Some(m), Some(b)) if m < b);
-        let saved: Vec<Saved> = std::fs::read(&file)
-            .ok()
-            .filter(|_| !stale)
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let saving = store.get::<Saving>().unwrap_or_default();
+        let stale = matches!((saving.saved_ms, boot), (Some(m), Some(b)) if m < millis(b));
+        let saved = if stale { Vec::new() } else { saving.displays };
         let made = saved
             .into_iter()
             .map(|s| {
@@ -176,19 +209,20 @@ impl Ledger {
                 run: 1,
                 made,
                 seen_this_run: HashSet::new(),
+                written: None,
             }),
-            file: Some(file),
+            store: Some(store),
             identify,
             kept_by_app: true,
         };
-        ledger.save(&ledger.state.lock().unwrap());
+        ledger.save(&mut ledger.state.lock().unwrap());
         ledger
     }
 
     /// A v1 process opened another control connection: the app it reaches
     /// started anew. The app's own ledger has one run for its life.
     pub fn connected(&self) {
-        if self.file.is_none() {
+        if self.store.is_none() {
             let mut state = self.state.lock().unwrap();
             state.run += 1;
             state.seen_this_run.clear();
@@ -216,7 +250,7 @@ impl Ledger {
                 ..Made::default()
             };
         }
-        self.save(&state);
+        self.save(&mut state);
     }
 
     /// Note an app launch_app started for a display.
@@ -229,7 +263,7 @@ impl Ledger {
         let run = state.run;
         if let Some(made) = state.made.get_mut(&(display, run)) {
             made.started.push(Started { pid, process });
-            self.save(&state);
+            self.save(&mut state);
         }
     }
 
@@ -279,7 +313,7 @@ impl Ledger {
                 },
             );
         }
-        self.save(&state);
+        self.save(&mut state);
     }
 
     /// Whether any earlier run recorded display `id` for `session`. Limiting
@@ -385,8 +419,8 @@ impl Ledger {
 
     /// Write this run's displays, for the next app run. Earlier runs' are
     /// left out: the next run can't reach them either.
-    fn save(&self, state: &State) {
-        let Some(file) = &self.file else {
+    fn save(&self, state: &mut State) {
+        let Some(store) = self.store else {
             return;
         };
         let mut saved: Vec<Saved> = state
@@ -402,14 +436,18 @@ impl Ledger {
             })
             .collect();
         saved.sort_by_key(|s| s.display);
-        let Ok(bytes) = serde_json::to_vec(&saved) else {
+        let Ok(text) = serde_json::to_string(&saved) else {
             return;
         };
-        // Write beside it and rename, so an abort mid-write keeps the last
-        // whole ledger.
-        let partial = file.with_extension("json.partial");
-        if std::fs::write(&partial, bytes).is_ok() {
-            let _ = std::fs::rename(&partial, file);
+        if state.written.as_ref() == Some(&text) {
+            return;
+        }
+        let saving = Saving {
+            saved_ms: Some(millis(std::time::SystemTime::now())),
+            displays: saved,
+        };
+        if store.put(&saving) {
+            state.written = Some(text);
         }
     }
 }
@@ -441,13 +479,27 @@ mod tests {
         }
     }
 
+    /// A store for one test, shared by its runs as the app's would be.
+    fn store() -> &'static Store {
+        Box::leak(Box::new(Store::open_in_memory()))
+    }
+
+    /// The ledger record's text.
+    fn saved(store: &Store) -> String {
+        store
+            .dump()
+            .scopes
+            .into_iter()
+            .flat_map(|s| s.rows)
+            .find(|r| r.key == "ledger")
+            .map(|r| r.value)
+            .unwrap_or_default()
+    }
+
     #[test]
     fn turns_survive_a_restart_until_adopted() {
-        let dir = std::env::temp_dir().join(format!("as-ledger-turns-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("ledger.json");
-        let _ = std::fs::remove_file(&file);
-        let first = Ledger::persistent_with(file.clone(), identify, None);
+        let file = store();
+        let first = Ledger::persistent_with(file, identify, None);
         let turn = SavedTurn {
             window: 123,
             pid: 100,
@@ -459,19 +511,18 @@ mod tests {
         let mut l = live(7, "s", &[100]);
         l.turns = vec![turn.clone()];
         first.sync(&[l]);
-        let text = std::fs::read_to_string(&file).unwrap();
+        let text = saved(file);
         assert!(
             text.contains(
                 r#""turns":[{"window":123,"pid":100,"app":"WeCom","turn":"free","from":"watcher"}]"#
             ),
             "{text}"
         );
-        let second = Ledger::persistent_with(file.clone(), identify, None);
+        let second = Ledger::persistent_with(file, identify, None);
         assert_eq!(second.orphan_turns("s"), vec![turn]);
         assert!(second.orphan_turns("other").is_empty());
         second.adopted("s");
         assert!(second.orphan_turns("s").is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn live(display: u64, session: &str, apps: &[i64]) -> Live {
@@ -494,17 +545,10 @@ mod tests {
         }
     }
 
-    fn file(name: &str) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("as-ledger-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        (dir.join("displays-test.json"), dir)
-    }
-
     #[test]
     fn after_a_restart_no_display_adopts_an_app_the_user_took_back() {
-        let (file, dir) = file("taken-back");
-        let first = Ledger::persistent_with(file.clone(), identify, None);
+        let file = store();
+        let first = Ledger::persistent_with(file, identify, None);
         first.sync(&[live(7, "s", &[100, 101])]);
         // The user took TextEdit (100) back: the model's display 7 no
         // longer counts it as its own.
@@ -514,13 +558,12 @@ mod tests {
         let second = Ledger::persistent_with(file, identify, None);
         assert_eq!(second.ended_with_app(7, "s"), Some(DisplayKind::Virtual));
         assert_eq!(second.orphans("s"), Some(vec![(7, vec![101])]));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_display_that_ended_before_the_restart_is_not_said_to_end_with_the_app() {
-        let (file, dir) = file("ended");
-        let first = Ledger::persistent_with(file.clone(), identify, None);
+        let file = store();
+        let first = Ledger::persistent_with(file, identify, None);
         first.sync(&[live(7, "s", &[100]), live(8, "s", &[200])]);
         // The user closed display 8; its app stays theirs (ADR 0016).
         first.sync(&[live(7, "s", &[100])]);
@@ -530,13 +573,12 @@ mod tests {
         assert_eq!(second.ended_with_app(7, "s"), Some(DisplayKind::Virtual));
         assert_eq!(second.ended_with_app(8, "s"), None);
         assert_eq!(second.orphans("s"), Some(vec![(7, vec![100])]));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn orphans_wait_for_a_create_display_that_succeeds() {
-        let (file, dir) = file("failed-create");
-        let first = Ledger::persistent_with(file.clone(), identify, None);
+        let file = store();
+        let first = Ledger::persistent_with(file, identify, None);
         first.sync(&[live(7, "s", &[100])]);
         drop(first);
 
@@ -547,13 +589,12 @@ mod tests {
         assert_eq!(second.orphans("s"), Some(vec![(7, vec![100])]));
         second.adopted("s");
         assert_eq!(second.orphans("s"), None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn the_app_keeps_its_own_run_and_the_host_notes_are_left_out() {
-        let (file, dir) = file("kept");
-        let first = Ledger::persistent_with(file.clone(), identify, None);
+        let file = store();
+        let first = Ledger::persistent_with(file, identify, None);
         first.sync(&[live(7, "s", &[100])]);
         // The host's notes come after the model's and would undo them.
         first.made_display(7, DisplayKind::Virtual, "s", false);
@@ -566,7 +607,6 @@ mod tests {
         let second = Ledger::persistent_with(file, identify, None);
         assert_eq!(second.orphans("s"), Some(vec![(7, vec![100])]));
         assert_eq!(second.ended_with_app(9, "s"), None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -587,15 +627,14 @@ mod tests {
 
     #[test]
     fn a_user_display_ended_with_app_reports_user_kind_and_never_orphans() {
-        let (file, dir) = file("user-display");
-        let first = Ledger::persistent_with(file.clone(), identify, None);
+        let file = store();
+        let first = Ledger::persistent_with(file, identify, None);
         first.sync(&[live_user(1, "s")]);
         drop(first);
 
         let second = Ledger::persistent_with(file, identify, None);
         assert_eq!(second.ended_with_app(1, "s"), Some(DisplayKind::User));
         assert_eq!(second.orphans("s"), None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -670,34 +709,48 @@ mod tests {
     }
 
     #[test]
-    fn a_ledger_written_before_the_mac_booted_is_dropped() {
-        let dir = std::env::temp_dir().join(format!("as-ledger-boot-{}", std::process::id()));
+    fn the_ledger_json_of_an_earlier_version_is_read_once() {
+        let dir = std::env::temp_dir().join(format!("as-ledger-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("displays-test.json");
-        let first = Ledger::persistent_with(file.clone(), identify, None);
-        first.sync(&[live(3, "s", &[501])]);
+        std::fs::write(
+            dir.join("ledger-t.json"),
+            r#"[{"display":3,"session":"s","apps":[{"pid":501,"process":null}]}]"#,
+        )
+        .unwrap();
+        let store: &'static Store = Box::leak(Box::new(Store::open(&dir, Some("t"))));
+        let first = Ledger::persistent_with(store, identify, None);
+        assert_eq!(first.ended_with_app(3, "s"), Some(DisplayKind::Virtual));
         drop(first);
-
-        let booted_after = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
-        let after_boot = Ledger::persistent_with(file.clone(), identify, Some(booted_after));
-        assert_eq!(after_boot.ended_with_app(3, "s"), None);
-        assert_eq!(after_boot.orphans("s"), None);
+        // This run wrote its own, with none: the file is not read again.
+        let second = Ledger::persistent_with(store, identify, None);
+        assert_eq!(second.ended_with_app(3, "s"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn the_apps_ledger_outlives_its_run_and_only_one() {
-        let dir = std::env::temp_dir().join(format!("as-ledger-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("displays-test.json");
-        let _ = std::fs::remove_file(&file);
+    fn a_ledger_written_before_the_mac_booted_is_dropped() {
+        let file = store();
+        let first = Ledger::persistent_with(file, identify, None);
+        first.sync(&[live(3, "s", &[501])]);
+        drop(first);
 
-        let first = Ledger::persistent_with(file.clone(), identify, None);
+        let booted_after = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        let after_boot = Ledger::persistent_with(file, identify, Some(booted_after));
+        assert_eq!(after_boot.ended_with_app(3, "s"), None);
+        assert_eq!(after_boot.orphans("s"), None);
+    }
+
+    #[test]
+    fn the_apps_ledger_outlives_its_run_and_only_one() {
+        let file = store();
+
+        let first = Ledger::persistent_with(file, identify, None);
         first.sync(&[live(3, "claude-code:s", &[501])]);
         // The app aborts here: nothing else is written.
         drop(first);
 
-        let second = Ledger::persistent_with(file.clone(), identify, None);
+        let second = Ledger::persistent_with(file, identify, None);
         // A reconnecting pipe's connection is still this run.
         second.connected();
         assert_eq!(
@@ -710,19 +763,18 @@ mod tests {
         drop(second);
 
         // The run before last is gone; only the last run's displays stay.
-        let third = Ledger::persistent_with(file.clone(), identify, None);
+        let third = Ledger::persistent_with(file, identify, None);
         assert_eq!(third.ended_with_app(3, "claude-code:s"), None);
         assert_eq!(
             third.ended_with_app(4, "codex:t"),
             Some(DisplayKind::Virtual)
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_user_display_detached_in_this_run_did_not_end_with_the_app() {
-        let (file, dir) = file("detached");
-        let first = Ledger::persistent_with(file.clone(), identify, None);
+        let file = store();
+        let first = Ledger::persistent_with(file, identify, None);
         first.sync(&[live_user(1, "s")]);
         drop(first);
 
@@ -734,13 +786,12 @@ mod tests {
         // The user detaches it: the app's own error stands.
         second.sync(&[]);
         assert_eq!(second.ended_with_app(1, "s"), None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_virtual_display_ended_in_this_run_did_not_end_with_the_app() {
-        let (file, dir) = file("ended-virtual");
-        let first = Ledger::persistent_with(file.clone(), identify, None);
+        let file = store();
+        let first = Ledger::persistent_with(file, identify, None);
         first.sync(&[live(3, "s", &[501])]);
         drop(first);
 
@@ -748,13 +799,12 @@ mod tests {
         second.sync(&[live(3, "s", &[])]);
         second.sync(&[]);
         assert_eq!(second.ended_with_app(3, "s"), None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn orphans_stay_until_adopted_when_the_id_ended_in_this_run() {
-        let (file, dir) = file("orphans-kept");
-        let first = Ledger::persistent_with(file.clone(), identify, None);
+        let file = store();
+        let first = Ledger::persistent_with(file, identify, None);
         let turn = SavedTurn {
             window: 9,
             pid: 501,
@@ -777,7 +827,6 @@ mod tests {
         second.adopted("s");
         assert_eq!(second.orphans("s"), None);
         assert!(second.orphan_turns("s").is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

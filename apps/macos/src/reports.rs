@@ -1,31 +1,16 @@
 //! Bug reports agents file with `report_issue` (ADR 0024): the user's
-//! setting, consents and the reports opened, kept in
-//! `reports-<instance>.json` in the state folder, and the facts the app
-//! adds to a report.
+//! setting, consents and the reports opened, kept in the instance's
+//! store (`state`, ADR 0035), and the facts the app adds to a report.
 
 use agent_screen_model::report::Reports;
-use std::path::PathBuf;
-
-fn path() -> PathBuf {
-    let instance = agent_screen_mcp::endpoint::instance().unwrap_or_else(|| "default".into());
-    agent_screen_mcp::endpoint::state_dir().join(format!("reports-{instance}.json"))
-}
 
 pub fn load() -> Reports {
-    std::fs::read_to_string(path())
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .map(|value| Reports::from_json(&value))
-        .unwrap_or_default()
+    crate::state::store().get::<Reports>().unwrap_or_default()
 }
 
 pub fn save(reports: &Reports) {
-    let path = path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Err(error) = std::fs::write(&path, reports.to_json().to_string()) {
-        log::warn!("bug reports: {}: {error}", path.display());
+    if !crate::state::store().put(reports) {
+        log::warn!("bug reports: couldn't save them");
     }
 }
 

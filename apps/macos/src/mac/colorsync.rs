@@ -9,6 +9,7 @@
 //! Agent Screen's serials it keeps.
 
 use agent_screen_colorsync::{INSTALLED, VERSION, is_plain_user, sudoers_line, sudoers_path};
+use agent_screen_store::records::Identities;
 use core_foundation::base::TCFType;
 use core_foundation::string::{CFString, CFStringRef};
 use core_foundation::uuid::{CFUUID, CFUUIDRef};
@@ -297,17 +298,12 @@ pub fn uuid_of(display: u32) -> Option<String> {
     Some(text.to_string().to_ascii_uppercase())
 }
 
-/// Identities of serials, shared by every instance of the app, in
-/// `~/Library/Application Support/Agent Screen/identities.json`.
-fn identities_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Application Support/Agent Screen/identities.json"))
-}
-
+/// Identities of serials, shared by every instance of the app: the
+/// machine's `identities` record (ADR 0035).
 fn identities() -> BTreeMap<String, String> {
-    identities_path()
-        .and_then(|p| std::fs::read(p).ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    crate::state::store()
+        .get::<Identities>()
+        .map(|i| i.0)
         .unwrap_or_default()
 }
 
@@ -318,40 +314,17 @@ pub fn remember(serial: u32, slot: u32, display: u32) {
         return;
     }
     let Some(uuid) = uuid_of(display) else { return };
-    let Some(path) = identities_path() else {
-        return;
-    };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    // Every instance writes this file: the user's and a test one adopting
+    // Every instance writes this record: the user's and a test one adopting
     // displays at once would each write back what it read, and one serial's
     // identity would be lost, so the next reclaim unregisters it (#288).
-    // The lock holds from the read to the rename; it goes with its file.
-    use std::os::fd::AsRawFd;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path.with_extension("json.lock"));
-    let locked = lock
-        .as_ref()
-        .is_ok_and(|f| unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0);
-    if !locked {
-        log::warn!(
-            "colorsync: couldn't lock {}; writing anyway",
-            path.display()
-        );
-    }
-    let mut all = identities();
-    if all.get(&serial.to_string()) == Some(&uuid) {
-        return;
-    }
-    all.insert(serial.to_string(), uuid);
-    let temp = path.with_extension(format!("json.new.{}", std::process::id()));
-    if std::fs::write(&temp, serde_json::to_vec_pretty(&all).unwrap_or_default()).is_ok() {
-        let _ = std::fs::rename(&temp, &path);
-    }
+    // The store holds the write lock from the read to the write.
+    crate::state::store().update(|Identities(mut all)| {
+        if all.get(&serial.to_string()) == Some(&uuid) {
+            return ((), None);
+        }
+        all.insert(serial.to_string(), uuid);
+        ((), Some(Identities(all)))
+    });
 }
 
 /// The identities reclaim keeps.

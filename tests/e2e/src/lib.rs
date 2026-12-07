@@ -67,14 +67,46 @@ pub fn socket_of(instance: Option<&str>) -> PathBuf {
         .join(name)
 }
 
-/// The e2e instance's Autonomy Mode file. Only the e2e instance's: no
-/// script may write the user's (ADR 0025).
+/// The e2e instance's store (ADR 0035). Only the e2e instance's: no
+/// script may write the user's Autonomy Mode (ADR 0025) or any other
+/// record of theirs.
+pub fn e2e_store() -> Result<agent_screen_store::Store> {
+    if instance().as_deref() != Some("e2e") {
+        bail!("the store is written only for AGENTSCREEN_INSTANCE=e2e");
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dir = Path::new(&home).join("Library/Application Support/Agent Screen");
+    Ok(agent_screen_store::Store::open(&dir, Some("e2e")))
+}
+
+/// The e2e instance's `autonomy-e2e.json` of earlier versions. The app
+/// imported it once into its store and never reads it again: read the
+/// setting with `stored_autonomy`.
 pub fn autonomy_file() -> Result<PathBuf> {
     if instance().as_deref() != Some("e2e") {
         bail!("the Autonomy Mode file is written only for AGENTSCREEN_INSTANCE=e2e");
     }
     let home = std::env::var("HOME").unwrap_or_default();
     Ok(Path::new(&home).join("Library/Application Support/Agent Screen/autonomy-e2e.json"))
+}
+
+/// The Autonomy Mode record's text, verbatim.
+struct StoredAutonomy(String);
+
+impl agent_screen_store::Record for StoredAutonomy {
+    const KEY: &'static str = "autonomy";
+    const SCOPE: agent_screen_store::Scope = agent_screen_store::Scope::Instance;
+    fn decode(text: &str) -> Option<Self> {
+        Some(StoredAutonomy(text.into()))
+    }
+    fn encode(&self) -> String {
+        self.0.clone()
+    }
+}
+
+/// The e2e instance's stored Autonomy Mode, as the app saved it.
+pub fn stored_autonomy() -> Option<String> {
+    e2e_store().ok()?.get::<StoredAutonomy>().map(|s| s.0)
 }
 
 /// The e2e instance's side setting (ADR 0026). Only the e2e instance's:
@@ -88,30 +120,28 @@ pub fn park_side_file() -> Result<PathBuf> {
 }
 
 /// Give the e2e instance `setting` as its stored Autonomy Mode before it
-/// starts, and return what the file held, for `put_back_autonomy`.
+/// starts, and return what its store held, for `put_back_autonomy`.
 pub fn set_autonomy_file(setting: &Value) -> Result<Option<String>> {
-    let file = autonomy_file()?;
-    let before = std::fs::read_to_string(&file).ok();
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
+    let store = e2e_store()?;
+    let before = store.get::<StoredAutonomy>().map(|s| s.0);
+    if !store.put(&StoredAutonomy(setting.to_string())) {
+        bail!("couldn't write the e2e instance's Autonomy Mode");
     }
-    std::fs::write(&file, setting.to_string())?;
     Ok(before)
 }
 
-/// Put back what `set_autonomy_file` found, or remove the file it made.
+/// Put back what `set_autonomy_file` found. Without a record before, the
+/// default setting, which is what no record reads as.
 pub fn put_back_autonomy(before: Option<String>) {
-    let Ok(file) = autonomy_file() else {
+    let Ok(store) = e2e_store() else {
         return;
     };
-    match before {
-        Some(text) => {
-            let _ = std::fs::write(&file, text);
-        }
-        None => {
-            let _ = std::fs::remove_file(&file);
-        }
-    }
+    let text = before.unwrap_or_else(|| {
+        agent_screen_model::autonomy::Setting::default()
+            .to_json()
+            .to_string()
+    });
+    store.put(&StoredAutonomy(text));
 }
 
 pub fn debug_app() -> PathBuf {

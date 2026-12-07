@@ -7,6 +7,8 @@
 //! (`arrangement::ParkSetting`). `side` is always the side in effect:
 //! AeroSpace's closet reads it from the default instance's file and moves
 //! to the same side. No file, or one without `mode`, is Auto.
+//!
+//! It stays a file, outside the store (ADR 0035): AeroSpace reads it.
 
 use agent_screen_model::arrangement::{ParkSetting, Side};
 use agent_screen_model::uc::Diagnosis;
@@ -29,12 +31,18 @@ pub fn saved() -> bool {
     path().exists()
 }
 
+/// Write the setting beside the file and rename it in, so AeroSpace never
+/// reads half of one.
 pub fn save(setting: ParkSetting) {
     let path = path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Err(error) = std::fs::write(&path, setting.to_json()) {
+    let temp = path.with_extension(format!("json.{}", std::process::id()));
+    let written =
+        std::fs::write(&temp, setting.to_json()).and_then(|()| std::fs::rename(&temp, &path));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
         log::warn!("park side: {}: {error}", path.display());
     }
 }

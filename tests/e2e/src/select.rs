@@ -15,6 +15,7 @@ use Area::*;
 pub const PATHS: &[(&str, &[Area])] = &[
     // The app.
     ("apps/macos/src/main.rs", &[]),
+    ("apps/macos/src/state.rs", &[Settings, Autonomy, Displays]),
     (
         "apps/macos/src/autonomy.rs",
         &[Autonomy, WindowAccess, InputQueue],
@@ -244,6 +245,8 @@ pub const PATHS: &[(&str, &[Area])] = &[
     // registry short for new displays.
     ("crates/mcp/**", &[]),
     ("crates/colorsync/**", &[Displays]),
+    // The saved state: settings, Autonomy Mode, serials and landings.
+    ("crates/store/**", &[Settings, Autonomy, Displays]),
     // The scripts' fixtures, and the helpers every script runs on.
     ("tests/e2e/fixtures/**", &[]),
     ("tests/e2e/fixtures/web/**", &[Browser, Elements]),

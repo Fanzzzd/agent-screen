@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 agent-screen-model = { path = "../model" }
+agent-screen-store = { path = "../store" }
 rmcp = { version = "3.5", default-features = false, features = ["server", "transport-io"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
