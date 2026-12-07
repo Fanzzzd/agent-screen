@@ -5898,7 +5898,10 @@ async fn wait_for_window(
                                 .await
                                 {
                                     Ok(reply) => Ok(ByMode::Took(reply, target)),
-                                    Err(e) if e.code == super::turn::PROTECTED => {
+                                    Err(e)
+                                        if e.code == super::turn::PROTECTED
+                                            || e.code == super::turn::HOLDER_ENDED =>
+                                    {
                                         let now = where_now(core, id, target, cx).await;
                                         ask_from_now(now, &app, index, seq, core, target, cx).await
                                     }
@@ -5953,7 +5956,10 @@ async fn wait_for_window(
                                     .await
                                     {
                                         Ok(reply) => Ok(ByMode::Took(reply, target)),
-                                        Err(err) if err.code == super::turn::PROTECTED => {
+                                        Err(err)
+                                            if err.code == super::turn::PROTECTED
+                                                || err.code == super::turn::HOLDER_ENDED =>
+                                        {
                                             let now = where_now(core, id, target, cx).await;
                                             ask_from_now(now, &app, index, seq, core, target, cx)
                                                 .await
@@ -6084,6 +6090,36 @@ async fn request_window(
     intent: window_turn::Intent,
     cx: &mut AsyncApp,
 ) -> Result<Map<String, Value>, ControlError> {
+    request_window_with(
+        core,
+        id,
+        initial,
+        window,
+        held,
+        initial_note,
+        existing_seq,
+        timeout,
+        intent,
+        None,
+        cx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn request_window_with(
+    core: &Entity<Core>,
+    id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
+    window: windows::Window,
+    held: Option<Held>,
+    initial_note: Option<crate::autonomy::CardNote>,
+    existing_seq: Option<u64>,
+    timeout: Option<f64>,
+    intent: window_turn::Intent,
+    initial_asked: Option<Asked>,
+    cx: &mut AsyncApp,
+) -> Result<Map<String, Value>, ControlError> {
     let app = window.app.clone();
     let mut held = held;
     let total_seconds = timeout.unwrap_or(120.0).clamp(1.0, 600.0);
@@ -6120,6 +6156,7 @@ async fn request_window(
         deadline,
         &mut moved_holders,
         intent,
+        initial_asked,
         cx,
     )
     .await;
@@ -6143,6 +6180,7 @@ async fn request_window_loop(
     deadline: Instant,
     moved_holders: &mut usize,
     intent: window_turn::Intent,
+    initial_asked: Option<Asked>,
     cx: &mut AsyncApp,
 ) -> Result<Map<String, Value>, ControlError> {
     let app = window.app.clone();
@@ -6150,7 +6188,7 @@ async fn request_window_loop(
     // moved to another holder by the time they answer, a new card names
     // that one (ADR 0017). If the user switches Ask -> Auto while the window
     // is In Use, hand off to `wait_for_window` and return here if Auto stops.
-    let mut pending_asked: Option<Asked> = None;
+    let mut pending_asked: Option<Asked> = initial_asked;
     loop {
         let asked = match pending_asked.take() {
             Some(a) => a,
@@ -6375,6 +6413,23 @@ async fn request_window_loop(
                                         )));
                                     }
                                 }
+                            }
+                            Err(e) if e.code == super::turn::HOLDER_ENDED => {
+                                // The holder ended or lost the window before
+                                // waiter registration: re-resolve via `where_now`
+                                // so an ended source goes through Review rules
+                                // instead of Window Turn (#414).
+                                *moved_holders += 1;
+                                if *moved_holders > 3 {
+                                    return Err(ControlError::failed(format!(
+                                        "the {app} window moved between displays while waiting; call place_window again"
+                                    )));
+                                }
+                                let rem = deadline
+                                    .saturating_duration_since(Instant::now())
+                                    .as_secs_f64()
+                                    .max(1.0);
+                                pending_asked = Some(Asked::TakeTurn { remaining: rem });
                             }
                             Err(e) => return Err(e),
                         }
@@ -7502,6 +7557,27 @@ async fn take_held(
                         Some(seq),
                         timeout,
                         intent,
+                        cx,
+                    )
+                    .await?
+                }
+                Err(e) if e.code == super::turn::HOLDER_ENDED => {
+                    // The holder ended or lost the window before waiter
+                    // registration: re-resolve through `Asked::TakeTurn` so an
+                    // ended source goes through the Review Display decision
+                    // (card in Ask/Auto, direct in YOLO) (#414).
+                    let rem = timeout.unwrap_or(120.0).clamp(1.0, 600.0);
+                    request_window_with(
+                        core,
+                        id,
+                        initial,
+                        window,
+                        None,
+                        None,
+                        Some(seq),
+                        timeout,
+                        intent,
+                        Some(Asked::TakeTurn { remaining: rem }),
                         cx,
                     )
                     .await?

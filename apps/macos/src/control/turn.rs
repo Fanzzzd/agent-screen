@@ -425,6 +425,20 @@ pub(super) async fn take_turn(
                 format!("the {app} window belongs to a Protected App"),
             ));
         }
+        // Recheck atomically with waiter registration that `held.display` is
+        // still a live holder of `target`: if it ended meanwhile, route through
+        // the Review Display decision instead of letting `turn_next` move an
+        // ended display's window without Review consent (#414).
+        if !c
+            .displays
+            .get(held.display)
+            .is_some_and(|d| d.is_live() && d.holds(target))
+        {
+            return Err(ControlError::with_code(
+                HOLDER_ENDED,
+                format!("display {} no longer holds the {app} window", held.display),
+            ));
+        }
         let now = c.elapsed_ms();
         let tok =
             c.displays
@@ -750,6 +764,9 @@ pub(super) const NOT_DUE: &str = "not_due";
 /// A queued Window Turn waiter can no longer move a Protected App because
 /// `No restrictions` turned off while waiting (#414).
 pub(super) const PROTECTED: &str = "protected_app";
+/// The source display ended or stopped holding the window before the Window
+/// Turn waiter registered (#414).
+pub(super) const HOLDER_ENDED: &str = "holder_ended";
 
 /// One move of `window` from display `from`, which has it, to `to`, as
 /// the mover picked it (`next`).
