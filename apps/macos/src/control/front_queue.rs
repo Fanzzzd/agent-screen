@@ -422,7 +422,7 @@ async fn drive(
             // `ProbeGuard` prevents a concurrent retry/driver from racing `look_kept`.
             if let Some(look) = &front.look {
                 let kept = look_kept(look, cx).await;
-                let (still_live, still_queued) = core.read_with(cx, |c, _| {
+                let (still_live, still_queued, epoch_same) = core.read_with(cx, |c, _| {
                     let live = initial
                         .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime));
                     let queued = c
@@ -430,12 +430,13 @@ async fn drive(
                         .queue
                         .request(request)
                         .is_some_and(|r| r.status == Status::Queued);
-                    (live, queued)
+                    let same = c.displays.turns.move_epoch() == epoch_before;
+                    (live, queued, same)
                 });
                 if !still_live {
                     return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
                 }
-                if !still_queued {
+                if !still_queued || !epoch_same {
                     continue;
                 }
                 if !kept {
