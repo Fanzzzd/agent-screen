@@ -107,8 +107,14 @@ fn owned_phone(
             &caller_key,
             connection,
         ) {
+            let detail = match (phone.purpose.as_deref(), phone.expect_secs) {
+                (Some(p), Some(s)) => format!(" ({p}, ~{s}s)"),
+                (Some(p), None) => format!(" ({p})"),
+                (None, Some(s)) => format!(" (~{s}s)"),
+                (None, None) => String::new(),
+            };
             return Err(ControlError::invalid(format!(
-                "phone {handle} is attached to another agent session ({}); call use_display with phone to ask the user for it",
+                "phone {handle} is attached to another agent session ({}{detail}); call use_display with phone to ask the user for it",
                 owner.client
             )));
         }
@@ -225,12 +231,12 @@ pub(super) async fn use_phone(
         .transpose()
         .map_err(ControlError::invalid)?;
     let purpose = super::turn::purpose_arg(p.0)?;
-    let _expect_secs = super::turn::expect_seconds_arg(p.0)?;
+    let expect_secs = super::turn::expect_seconds_arg(p.0)?;
     let reason = p
         .string("reason")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or(purpose);
+        .or_else(|| purpose.clone());
     let timeout_secs = p.number("timeoutSeconds").unwrap_or(60.0).clamp(5.0, 300.0);
 
     let target: PhoneInfo = core
@@ -401,6 +407,10 @@ pub(super) async fn use_phone(
             let r = c
                 .phones
                 .attach(&target.id, owner.clone(), user_instruction.clone());
+            if r.is_ok() {
+                c.phones
+                    .set_intent(&target.id, purpose.clone(), expect_secs);
+            }
             cx.notify();
             Ok(r.map(|attachment_id| (c.phones.handle(&target.id), attachment_id)))
         });
@@ -444,8 +454,14 @@ pub(super) async fn use_phone(
             &caller_key,
             connection,
         ) {
+            let detail = match (phone.purpose.as_deref(), phone.expect_secs) {
+                (Some(p), Some(s)) => format!(" ({p}, ~{s}s)"),
+                (Some(p), None) => format!(" ({p})"),
+                (None, Some(s)) => format!(" (~{s}s)"),
+                (None, None) => String::new(),
+            };
             return Err(ControlError::invalid(format!(
-                "phone {handle} is attached to another agent session ({}); call use_display with phone to ask the user for it",
+                "phone {handle} is attached to another agent session ({}{detail}); call use_display with phone to ask the user for it",
                 owner.client
             )));
         }

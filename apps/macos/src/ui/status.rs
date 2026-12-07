@@ -225,7 +225,7 @@ pub fn with_waits(
     (status.waiting_by_mode(&agent, mode), wait)
 }
 
-fn intent_detail(purpose: Option<&str>, expect_secs: Option<u64>) -> Option<String> {
+pub(super) fn intent_detail(purpose: Option<&str>, expect_secs: Option<u64>) -> Option<String> {
     match (purpose, expect_secs) {
         (Some(p), Some(s)) => Some(tf!("{p}, ~{s}s", "{p}，约 {s} 秒")),
         (Some(p), None) => Some(p.to_string()),

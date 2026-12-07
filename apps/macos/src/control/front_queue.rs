@@ -48,6 +48,21 @@ fn wait_limit() -> Duration {
     }
 }
 
+/// Canonical operation identity for a front-queueable `click`, `key`, or `type`
+/// call: strips Agent Screen's internal popup marker and structured negotiation
+/// metadata so retries with or without intent fields rejoin the exact same
+/// queued request instead of sending input twice.
+pub fn operation(method: &str, p: &Args<'_>) -> String {
+    let mut sent = p.0.clone();
+    sent.remove(super::agent::AIMED_POPUP);
+    sent.remove("purpose");
+    sent.remove("expectSeconds");
+    sent.remove("turn");
+    sent.remove("inSeconds");
+    sent.remove("atStepEnd");
+    format!("{method} {}", Value::Object(sent))
+}
+
 /// `first`, the reply of a click, key or type call: unless the user's
 /// front app refused it before anything was sent, as it is. Else the
 /// action is queued, and this waits for it to run. `operation` names the
@@ -95,19 +110,7 @@ pub async fn queue_if_blocked(
         _ => None,
     };
     let params = Value::Object(p.0.clone());
-    // By what the agent sent: the same call again is the same operation,
-    // whatever Agent Screen added to it. Negotiation metadata does not change
-    // the underlying action identity.
-    let operation = operation.unwrap_or_else(|| {
-        let mut sent = p.0.clone();
-        sent.remove(super::agent::AIMED_POPUP);
-        sent.remove("purpose");
-        sent.remove("expectSeconds");
-        sent.remove("turn");
-        sent.remove("inSeconds");
-        sent.remove("atStepEnd");
-        format!("{method} {}", Value::Object(sent))
-    });
+    let operation = operation.unwrap_or_else(|| self::operation(method, p));
     let call_purpose = super::turn::purpose_arg(p.0)?;
     let call_expect = super::turn::expect_seconds_arg(p.0)?;
     let reason = format!(
@@ -358,11 +361,8 @@ async fn drive(
                 let kept = core.update(cx, |c, _| c.input_queue.take_outcome(request));
                 forget(core, request, cx);
                 if let Some(outcome) = kept {
-                    return outcome.map_err(|(code, message)| ControlError {
-                        code,
-                        message,
-                        blocked: None,
-                    });
+                    return outcome
+                        .map_err(|(code, message)| ControlError::with_code(code, message));
                 }
                 if matches!(ended, Status::Stopped(Stop::DisplayEnded)) || !same_live {
                     return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
@@ -385,7 +385,14 @@ async fn drive(
                 )));
             }
         } else if crate::mac::input::front() != Some(front.pid)
-            && core.read_with(cx, |c, _| c.input_queue.may_start(id, front.pid))
+            && core.read_with(cx, |c, _| {
+                c.input_queue.may_start(id, front.pid)
+                    && !c
+                        .displays
+                        .turns
+                        .slots()
+                        .any(|(_, s)| s.holder == id && s.moving)
+            })
         {
             if let Some(look) = &front.look {
                 let kept = look_kept(look, cx).await;
@@ -415,6 +422,15 @@ async fn drive(
                 (started, held)
             });
             if started_front {
+                // Count background replay as an in-flight input call so
+                // `window_turn` cannot transfer the window away mid-replay (#412).
+                let call_turn = super::turn::CallTurn::start(
+                    core,
+                    id,
+                    None,
+                    agent_screen_model::window_turn::Call::Input,
+                    cx,
+                );
                 let params = front.params.as_object().cloned().unwrap_or_default();
                 // A posted click or key makes the agent's window the app's
                 // key window. The user's window gets that back after, with
@@ -431,6 +447,7 @@ async fn drive(
                 }
                 let result = replay(core, connection, &front.method, &Args(&params), cx).await;
                 forwarder.keys_done().await;
+                call_turn.end(core, cx);
                 let still_live = core.read_with(cx, |c, _| {
                     initial
                         .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
@@ -496,24 +513,21 @@ async fn drive(
                 })
                 .detach();
             }
-            let queue_note = core.read_with(cx, |c, _| {
-                let entries = c.input_queue.queue_summary(&c.displays);
-                if entries.is_empty() {
-                    String::new()
-                } else {
-                    format!(" Input queue: {}.", json!(entries))
-                }
-            });
+            let entries = core.read_with(cx, |c, _| c.input_queue.queue_summary(&c.displays));
+            let queue_note = if entries.is_empty() {
+                String::new()
+            } else {
+                format!(" Input queue: {}.", json!(entries))
+            };
             let why = why.trim_end_matches('.');
-            return Err(ControlError {
-                blocked: None,
-                code: "input_pending",
-                message: format!(
+            return Err(ControlError::input_pending(
+                format!(
                     "{why}. It waits as input request {request} and runs by itself, through the background route, once the user's window of {app} no longer has focus, for up to {minutes} minutes from now; repeat the same call, or call input_queue wait with request_id {request}, to wait for it and read its result. Meanwhile reads still work. It also runs at once if the user presses Let the agent continue in Agent Screen. Any other action of yours on this display replaces it, and input_queue withdraw cancels it. Agent Screen won't switch apps for the user.{queue_note}",
                     app = front.app,
                     minutes = MAX_AGE.as_secs() / 60,
                 ),
-            });
+                Some(entries),
+            ));
         }
         if background && Duration::from_millis(age) >= MAX_AGE {
             let minutes = MAX_AGE.as_secs() / 60;

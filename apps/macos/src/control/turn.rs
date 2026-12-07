@@ -187,14 +187,13 @@ pub(super) fn away_error(
         }
         let now = c.elapsed_ms();
         let entries = c.displays.turn_entries(id, Some(window), now);
-        Some(ControlError {
-            code: "away",
-            message: format!(
+        Some(ControlError::with_code(
+            "away",
+            format!(
                 "window {window} is with another agent session for now and comes back to you by itself. Work on something else, or call wait_for_change on it to wait until it is back\n{}",
                 window_turn::line(&entries)
             ),
-            blocked: None,
-        })
+        ))
     })
 }
 
@@ -471,11 +470,7 @@ pub(super) async fn take_turn(
                 message.push('\n');
                 message.push_str(&window_turn::line(&entries));
             }
-            break Err(ControlError {
-                code: "window_pending",
-                message,
-                blocked: None,
-            });
+            break Err(ControlError::with_code("window_pending", message));
         }
         cx.background_executor().timer(TICK).await;
     };
@@ -569,14 +564,13 @@ pub(super) async fn inputs_done(
             return Ok(());
         }
         if Instant::now() >= until {
-            return Err(ControlError {
-                code: "window_pending",
-                message: format!(
+            return Err(ControlError::with_code(
+                "window_pending",
+                format!(
                     "window {w} is still taking input from the agent session that has it, after {} s. Repeat place_window once it is done",
                     INPUT_WAIT.as_secs()
                 ),
-                blocked: None,
-            });
+            ));
         }
         cx.background_executor().timer(TICK).await;
     }
@@ -697,11 +691,7 @@ async fn move_window(
                 label,
             ))
         })
-        .ok_or_else(|| ControlError {
-            code: NOT_DUE,
-            message: "it has no turn any more".into(),
-            blocked: None,
-        })?;
+        .ok_or_else(|| ControlError::with_code(NOT_DUE, "it has no turn any more"))?;
     super::agent::transfer_window(
         core,
         from,

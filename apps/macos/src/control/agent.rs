@@ -711,14 +711,12 @@ async fn handle_one(
             .spawn(async { cg::screen_locked() })
             .await
         {
-            return Err(ControlError {
-                blocked: None,
-                code: "locked",
-                message: "The Mac's screen is locked, so macOS blocks input and screenshots on \
-                          every display. Wait and retry after the user unlocks it, or call \
-                          request_help to ask for them."
-                    .into(),
-            });
+            return Err(ControlError::with_code(
+                "locked",
+                "The Mac's screen is locked, so macOS blocks input and screenshots on \
+                 every display. Wait and retry after the user unlocks it, or call \
+                 request_help to ask for them.",
+            ));
         }
         if let Some((id, binding, initial_ending)) = &initial_binding {
             match binding {
@@ -809,15 +807,20 @@ async fn handle_one(
     .flatten()
     .map(|id| id as DisplayId);
     let acting_user = acting.is_some_and(|id| is_user_display(&core, id, cx));
-    // The same element action again after input_pending: it waits on the
-    // queued click, or reads what came of it, and never presses twice.
+    // The same action again after input_pending: it waits on the queued front
+    // request, or reads what came of it, and never sends input twice.
     if !acting_user
-        && method == "elementAction"
+        && matches!(method, "elementAction" | "click" | "key" | "type")
         && let Some(id) = acting
-        && let Some(reply) =
-            super::front_queue::rejoin(&core, connection, id, &element_operation(&p), &p, cx).await
     {
-        return reply;
+        let op = if method == "elementAction" {
+            element_operation(&p)
+        } else {
+            super::front_queue::operation(method, &p)
+        };
+        if let Some(reply) = super::front_queue::rejoin(&core, connection, id, &op, &p, cx).await {
+            return reply;
+        }
     }
     if !acting_user && let Some(id) = acting {
         crate::mac::catch::agent_acted(id);
@@ -3930,17 +3933,15 @@ async fn permitted(cx: &mut AsyncApp) -> Result<(), ControlError> {
         let _ = shell.update(cx, |shell, cx| shell.setup_for_agent(state, cx));
     }
     if missing.is_empty() {
-        return Err(ControlError {
-            blocked: None,
-            code: "permission",
-            message: "The user turned on Screen Recording, and macOS applies it only once Agent Screen reopens. Agent Screen has put its Settings window on the user's screen: tell the user to press Reopen Agent Screen there, then retry.".into(),
-        });
+        return Err(ControlError::with_code(
+            "permission",
+            "The user turned on Screen Recording, and macOS applies it only once Agent Screen reopens. Agent Screen has put its Settings window on the user's screen: tell the user to press Reopen Agent Screen there, then retry.",
+        ));
     }
     let names: Vec<&str> = missing.iter().map(|p| p.english()).collect();
-    Err(ControlError {
-        blocked: None,
-        code: "permission",
-        message: format!(
+    Err(ControlError::with_code(
+        "permission",
+        format!(
             "Agent Screen is missing the macOS {} permission, and only the user can grant it. \
              Agent Screen has put its Settings window on the user's screen (also reachable from its \
              menu bar icon). Tell the user to press Turn On… beside it in that window: Agent Screen \
@@ -3949,7 +3950,7 @@ async fn permitted(cx: &mut AsyncApp) -> Result<(), ControlError> {
              call fails the same way.",
             names.join(" and ")
         ),
-    })
+    ))
 }
 
 /// A display the request's Agent Session may use for `method`: one it
@@ -4077,11 +4078,10 @@ fn live_user_display_guard_in(c: &Core, binding: &DisplayBinding) -> Result<(), 
         ));
     }
     if !crate::autonomy::user_displays() {
-        return Err(ControlError {
-            blocked: None,
-            code: "disabled",
-            message: "Access to the user's screens was turned off. Tell the user to enable \"Allow agents on your screens\" in Agent Screen Settings, then call use_display again.".into(),
-        });
+        return Err(ControlError::with_code(
+            "disabled",
+            "Access to the user's screens was turned off. Tell the user to enable \"Allow agents on your screens\" in Agent Screen Settings, then call use_display again.",
+        ));
     }
     Ok(())
 }
@@ -4111,11 +4111,7 @@ async fn authorize_user_display_pid_read(
         protected,
         crate::autonomy::unrestricted(),
     ) {
-        return Err(ControlError {
-            blocked: None,
-            code: "blocked",
-            message: why.into(),
-        });
+        return Err(ControlError::with_code("blocked", why));
     }
     Ok(())
 }
@@ -4150,11 +4146,7 @@ async fn verify_user_display_window_read(
         protected,
         crate::autonomy::unrestricted(),
     ) {
-        return Err(ControlError {
-            blocked: None,
-            code: "blocked",
-            message: why.into(),
-        });
+        return Err(ControlError::with_code("blocked", why));
     }
     Ok(())
 }
@@ -4177,36 +4169,32 @@ async fn hit_user_display_at(
     })
     .await;
     match hit {
-        Some((h, _)) if h.is_self_ui => Err(ControlError {
-            blocked: None,
-            code: "blocked",
-            message: "cannot send direct input to Agent Screen's own window".into(),
-        }),
+        Some((h, _)) if h.is_self_ui => Err(ControlError::with_code(
+            "blocked",
+            "cannot send direct input to Agent Screen's own window",
+        )),
         Some((h, Some(pids))) if h.owner_known => Ok(Some(pids)),
         Some(_) => {
             if front_self {
-                return Err(ControlError {
-                    blocked: None,
-                    code: "blocked",
-                    message: "cannot send direct input to Agent Screen's own window".into(),
-                });
+                return Err(ControlError::with_code(
+                    "blocked",
+                    "cannot send direct input to Agent Screen's own window",
+                ));
             }
             if !crate::autonomy::unrestricted() {
-                return Err(ControlError {
-                    blocked: None,
-                    code: "blocked",
-                    message: "cannot verify which app owns the menu bar or system area under the point while No restrictions is off".into(),
-                });
+                return Err(ControlError::with_code(
+                    "blocked",
+                    "cannot verify which app owns the menu bar or system area under the point while No restrictions is off",
+                ));
             }
             Ok(None)
         }
         None => {
             if !crate::autonomy::unrestricted() {
-                return Err(ControlError {
-                    blocked: None,
-                    code: "blocked",
-                    message: "cannot verify which app owns the target under the point while No restrictions is off".into(),
-                });
+                return Err(ControlError::with_code(
+                    "blocked",
+                    "cannot verify which app owns the target under the point while No restrictions is off",
+                ));
             }
             Ok(None)
         }
@@ -4218,11 +4206,10 @@ async fn direct_keyboard_target_pid(
 ) -> Result<Option<agent_screen_model::direct_input::EndpointPids>, ControlError> {
     let pid = off(cx, app::frontmost_pid).await;
     if pid == Some(std::process::id() as i32) {
-        return Err(ControlError {
-            blocked: None,
-            code: "blocked",
-            message: "cannot send direct keyboard input to Agent Screen's own window".into(),
-        });
+        return Err(ControlError::with_code(
+            "blocked",
+            "cannot send direct keyboard input to Agent Screen's own window",
+        ));
     }
     Ok(pid.map(agent_screen_model::direct_input::EndpointPids::host_only))
 }
@@ -4285,11 +4272,10 @@ fn screens_json(screens: &[agent_screen_model::physical_display::PhysicalScreen]
 
 /// `use_display` while "Allow agents on your screens" is off.
 fn user_displays_off() -> ControlError {
-    ControlError {
-        blocked: None,
-        code: "disabled",
-        message: "Access to the user's screens is off. Tell the user to enable \"Allow agents on your screens\" in Agent Screen Settings or under Autonomy in the menu bar icon, then call use_display again.".into(),
-    }
+    ControlError::with_code(
+        "disabled",
+        "Access to the user's screens is off. Tell the user to enable \"Allow agents on your screens\" in Agent Screen Settings or under Autonomy in the menu bar icon, then call use_display again.",
+    )
 }
 
 async fn use_display(
@@ -4506,14 +4492,13 @@ async fn queued_direct_input(
             } else {
                 "Input on the user's physical display runs through the Input Queue once allowed (or in Auto when hands are at rest). Retry to wait again, or use input_queue to inspect or withdraw it."
             };
-            return Err(ControlError {
-                blocked: None,
-                code: "input_pending",
-                message: format!(
+            return Err(ControlError::input_pending(
+                format!(
                     "Input on the user's screen waits in the Input Queue. Status: {state}. {}{next}",
                     mode_note(&state),
                 ),
-            });
+                state.get("queue").and_then(Value::as_array).cloned(),
+            ));
         }
     };
     core.update(cx, |c, cx| {
@@ -4564,11 +4549,7 @@ async fn user_element_action(
         secure_field,
         crate::autonomy::unrestricted(),
     ) {
-        return Err(ControlError {
-            blocked: None,
-            code: "blocked",
-            message: why.into(),
-        });
+        return Err(ControlError::with_code("blocked", why));
     }
     let e = ax::Sendable(element.clone());
     if kind == ElementOpKind::ReadOnly {
@@ -5789,13 +5770,12 @@ async fn wait_for_window(
             let ago = crate::mac::activity::unused_ms(target.window_id)
                 .map(|ms| format!(" (last used {} s ago)", ms / 1000))
                 .unwrap_or_default();
-            break Err(ControlError {
-                code: "window_in_use",
-                message: format!(
+            break Err(ControlError::with_code(
+                "window_in_use",
+                format!(
                     "the user is using this {app} window{ago}. In Auto it moves once they have not used it for 120 s. Work on something else and call place_window again, or ask the user in chat and pass their words as user_instruction"
                 ),
-                blocked: None,
-            });
+            ));
         }
         cx.background_executor()
             .timer(Duration::from_millis(
@@ -6325,11 +6305,10 @@ pub(super) async fn transfer_window(
         // In the same step as the move: no input of the holder's runs,
         // and the mover's pick still stands (rules 2, 20).
         if let Err(why_not) = c.displays.turn_still_due(w, from, due, now) {
-            return Err(ControlError {
-                code: super::turn::NOT_DUE,
-                message: format!("the {app} window did not move: {why_not}"),
-                blocked: None,
-            });
+            return Err(ControlError::with_code(
+                super::turn::NOT_DUE,
+                format!("the {app} window did not move: {why_not}"),
+            ));
         }
         cx.notify();
         let record = c
@@ -12456,10 +12435,8 @@ async fn queued_drag(
                 interrupted_note(&state),
             )))
         }
-        _ => Err(ControlError {
-            blocked: None,
-            code: "input_pending",
-            message: format!(
+        _ => Err(ControlError::input_pending(
+            format!(
                 "{why} No drag or press was sent. Input queue status: {state}. {}{}",
                 mode_note(&state),
                 if plan.is_some() {
@@ -12468,7 +12445,8 @@ async fn queued_drag(
                     "A press held across calls can't use the user's pointer. Once they allow it, use left_click_drag with real_input for the whole drag."
                 }
             ),
-        }),
+            state.get("queue").and_then(Value::as_array).cloned(),
+        )),
     }
 }
 
@@ -12661,15 +12639,14 @@ async fn queued_click(
             } else {
                 "The click runs with the user's pointer once they allow it and while your call waits: make the same click with real_input again to wait again, or use input_queue to inspect or withdraw it."
             };
-            return Err(ControlError {
-                blocked: None,
-                code: "input_pending",
-                message: format!(
+            return Err(ControlError::input_pending(
+                format!(
                     "The {} at ({x}, {y}) waits for the user to allow their pointer. No click was sent, not on the background route either. Input queue status: {state}. {}{next}",
                     verb.to_lowercase(),
                     mode_note(&state),
                 ),
-            });
+                state.get("queue").and_then(Value::as_array).cloned(),
+            ));
         }
     };
     // The session is done with the user's pointer unless it has more
@@ -12842,14 +12819,13 @@ async fn queued_menu_press(
             } else {
                 "The click runs with the user's pointer once they allow it and while your call waits: press the same item again to wait again, or use input_queue to inspect or withdraw it. To send it as the shortcut instead, withdraw the request and press the item with real_input: false."
             };
-            return Err(ControlError {
-                blocked: None,
-                code: "input_pending",
-                message: format!(
+            return Err(ControlError::input_pending(
+                format!(
                     "{label} needs a real click, as Electron takes an item pressed through accessibility for its shortcut. No click was sent, and the item was not pressed through accessibility either. Input queue status: {state}. {}{next}",
                     mode_note(&state),
                 ),
-            });
+                state.get("queue").and_then(Value::as_array).cloned(),
+            ));
         }
     };
     // The session is done with the user's pointer unless it has more

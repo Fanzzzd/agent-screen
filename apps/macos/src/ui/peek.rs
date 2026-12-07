@@ -845,14 +845,12 @@ fn phone_tile(
     } else if phone.help_reason.is_some() {
         (t("Needs help", "需要帮助").to_string(), theme.orange)
     } else if phone.owner.is_some() {
-        (
-            tf!(
-                "{} active",
-                "{} 使用中",
-                super::shell::shown_client(phone.agent_name())
-            ),
-            theme.accent,
-        )
+        let client = super::shell::shown_client(phone.agent_name());
+        let line = match super::status::intent_detail(phone.purpose.as_deref(), phone.expect_secs) {
+            Some(detail) => tf!("{client} active ({detail})", "{client} 使用中（{detail}）"),
+            None => tf!("{client} active", "{client} 使用中"),
+        };
+        (line, theme.accent)
     } else if phone.info.available {
         (
             tf!("{platform} · Ready", "{platform} · 已连接"),

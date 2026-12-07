@@ -1800,8 +1800,7 @@ impl<H> Displays<H> {
                 let mut e = Entry::bare(w, &slot.app, St::of(slot.turn));
                 e.n = others.len();
                 let next_waiter = self
-                    .pick_waiter(slot, now_ms)
-                    .and_then(|id| others.iter().copied().find(|w| w.display == id))
+                    .next_waiter(slot, now_ms)
                     .or_else(|| others.first().copied());
                 if let Some(first) = next_waiter {
                     let peer_label = self.peer_of(first.display);
@@ -3349,5 +3348,50 @@ mod tests {
         // When C finishes (`done`), the window returns to A (7), NOT long waiter D (10).
         d.turns.set_turn(9, w, 30, "Outlook", Turn::Done);
         assert_eq!(d.turn_next(w, 4_000), Next::Back(7, Why::Done));
+
+        // Even with NO calls in flight, holder's `turns.want` and `next_waiter`
+        // (Peek) agree on short-visit ordering and the 60 s starvation floor.
+        let mut d2 = sessions();
+        let w2 = 78;
+        let _ = d2.turn_join_with_intent(
+            w2,
+            7,
+            30,
+            "Outlook",
+            8,
+            Intent::from_raw(Some("long export"), Some(120)),
+            1_000,
+        );
+        let _ = d2.turn_join_with_intent(
+            w2,
+            7,
+            30,
+            "Outlook",
+            9,
+            Intent::from_raw(Some("quick check"), Some(10)),
+            1_500,
+        );
+        d2.turns.leave_call(w2, 8, 1_100);
+        d2.turns.leave_call(w2, 9, 1_600);
+        let slot2 = d2.turns.slot(w2).unwrap();
+        assert_eq!(d2.next_waiter(slot2, 2_000).map(|w| w.display), Some(9));
+        let holder2 = d2.turn_entries(7, Some(w2), 2_000);
+        assert_eq!(
+            holder2[0].want.as_ref().and_then(|x| x.purpose.as_deref()),
+            Some("quick check")
+        );
+        let slot2_starved = d2.turns.slot(w2).unwrap();
+        assert_eq!(
+            d2.next_waiter(slot2_starved, 62_000).map(|w| w.display),
+            Some(8)
+        );
+        let holder2_starved = d2.turn_entries(7, Some(w2), 62_000);
+        assert_eq!(
+            holder2_starved[0]
+                .want
+                .as_ref()
+                .and_then(|x| x.purpose.as_deref()),
+            Some("long export")
+        );
     }
 }
