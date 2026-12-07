@@ -411,6 +411,7 @@ impl<H> Displays<H> {
         let d = self.get_mut(to).expect("checked live");
         let to_lifetime = d.lifetime;
         let before_to = d.records.insert(window, record.clone());
+        d.bump_record_serial(window);
         let was_returned = d.returned.remove(&window);
         d.handover_serial += 1;
         let serial = d.handover_serial;
@@ -456,6 +457,19 @@ impl<H> Displays<H> {
     pub fn undo_transfer(&mut self, transfer: Transfer) {
         let window = transfer.target.window_id;
         self.finish_transfer(&transfer);
+        let to_returned = self
+            .get(transfer.to)
+            .is_some_and(|d| d.lifetime == transfer.to_lifetime && d.returned.contains(&window));
+        if to_returned {
+            if self
+                .get(transfer.from)
+                .is_some_and(|d| d.lifetime == transfer.from_lifetime)
+            {
+                let _ = self.give_back(transfer.from, transfer.target);
+            }
+            self.publish_recorded_owners();
+            return;
+        }
         if let Some(d) = self.get_mut(transfer.to)
             && d.lifetime == transfer.to_lifetime
             && let Some(left) = d
@@ -1626,5 +1640,21 @@ mod tests {
         assert!(msg.contains("autonomy_mode: auto"), "{msg}");
         assert!(msg.contains("asks_because: review_window_in_auto"), "{msg}");
         assert!(msg.contains("menu bar icon"), "{msg}");
+    }
+
+    #[test]
+    fn undo_transfer_does_not_restore_source_after_destination_take_back() {
+        let mut d = two_sessions();
+        d.get_mut(7)
+            .unwrap()
+            .claim(wechat(1), Origin::Launched, None);
+        let moved = d.transfer(7, 8, wechat(1)).unwrap();
+        // User takes the window back (or steps in on a reopened window) on `to`.
+        d.give_back(8, wechat(1)).unwrap();
+        d.undo_transfer(moved);
+        assert!(!d.get(7).unwrap().records.contains_key(&1));
+        assert!(d.get(7).unwrap().returned.contains(&1));
+        assert!(!d.get(8).unwrap().records.contains_key(&1));
+        assert!(d.get(8).unwrap().returned.contains(&1));
     }
 }

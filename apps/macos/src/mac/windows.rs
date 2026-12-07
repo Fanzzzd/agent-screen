@@ -1523,8 +1523,9 @@ pub fn put_back_unless_returned(
     put_back_unless_returned_if(target, bounds, seen, || true)
 }
 
-/// `put_back_unless_returned`, aborting inside the move lane before any native
-/// move if `still_valid()` turns false (#413). Blocking.
+/// `put_back_unless_returned`, aborting inside the move lane before any AX
+/// lookup, App Turn wait, or native write if `still_valid()` turns false
+/// (#413). Blocking.
 pub fn put_back_unless_returned_if(
     target: WindowTarget,
     bounds: Rect,
@@ -1535,7 +1536,30 @@ pub fn put_back_unless_returned_if(
         if !still_valid() {
             return Err("cancelled".into());
         }
-        ax::move_into(target, bounds).map_err(|e| format!("{e:?}"))
+        ax::move_into_if(target, bounds, &still_valid).map_err(|e| format!("{e:?}"))
+    })
+}
+
+/// If a partially-placed reopened window landed on `from_display` before
+/// `AXSize` cancelled, move it back to the user's main display inside the
+/// per-window move lane while `still_ours()` holds (so a newer Hand Over is
+/// never disturbed). Returns `true` when `still_ours()` holds and the window
+/// is confirmed off `from_display` (#413). Blocking.
+pub fn return_reopened_if(
+    target: WindowTarget,
+    from_display: DisplayId,
+    still_ours: impl Fn() -> bool,
+) -> bool {
+    LANES.in_lane(target.window_id, || {
+        if !still_ours() {
+            return false;
+        }
+        if !physically_on_display(from_display, target) {
+            return true;
+        }
+        let main = cg::display_bounds(cg::main_display());
+        let _ = ax::move_into_if(target, main, &still_ours);
+        still_ours() && !physically_on_display(from_display, target)
     })
 }
 
@@ -1554,10 +1578,11 @@ pub enum SpaceMove {
 
 /// Move a recorded window back to its Agent Display's Space inside the
 /// per-window move lane: serialized with Take Back (`seen`), and re-validated
-/// against canonical live/non-takeover ownership, the Space-change epoch, and
-/// a fresh SkyLight Space snapshot immediately before submission. Blocking.
+/// against canonical live/non-takeover ownership, the Space-change epoch,
+/// `still_valid()`, and a fresh SkyLight Space snapshot immediately before
+/// submission (#413). Blocking.
 #[allow(clippy::too_many_arguments)]
-pub fn move_to_space_unless_returned(
+pub fn move_to_space_unless_returned_if(
     window: u32,
     expected_display: DisplayId,
     expected_pid: i32,
@@ -1566,12 +1591,14 @@ pub fn move_to_space_unless_returned(
     seen: u64,
     epoch: &std::sync::atomic::AtomicU64,
     expected_epoch: u64,
+    still_valid: impl Fn() -> bool,
 ) -> SpaceMove {
     use agent_screen_model::spaces::{self, Candidate};
     use std::sync::atomic::Ordering;
 
     match LANES.unless_returned_since(window, seen, false, || {
-        if space_eligible_owner(window) != Some((expected_display, expected_pid)) {
+        if !still_valid() || space_eligible_owner(window) != Some((expected_display, expected_pid))
+        {
             return Ok(SpaceMove::Skipped);
         }
         if epoch.load(Ordering::SeqCst) != expected_epoch {
@@ -1594,7 +1621,8 @@ pub fn move_to_space_unless_returned(
         if !still_needed {
             return Ok(SpaceMove::Skipped);
         }
-        if space_eligible_owner(window) != Some((expected_display, expected_pid))
+        if !still_valid()
+            || space_eligible_owner(window) != Some((expected_display, expected_pid))
             || epoch.load(Ordering::SeqCst) != expected_epoch
         {
             return Ok(SpaceMove::Skipped);

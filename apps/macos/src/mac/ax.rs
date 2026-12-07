@@ -3236,7 +3236,10 @@ fn collect_new_window_entries(menus: &[Element]) -> (Vec<MenuEntry>, Vec<Element
 }
 
 /// Presses the item `pick_new_window` chooses in a running app's menus.
-pub fn press_new_window(pid: i32) -> NewWindow {
+/// Find and press the app's New Window menu item, calling `before_press`
+/// immediately before posting the shortcut or pressing the enabled item (never
+/// when menus are unread, disabled, or have no New Window item) (#413).
+pub fn press_new_window_with(pid: i32, before_press: impl FnOnce()) -> NewWindow {
     let Some(bar) = element_attribute(&application(pid), "AXMenuBar") else {
         return NewWindow::NotReady;
     };
@@ -3265,15 +3268,19 @@ pub fn press_new_window(pid: i32) -> NewWindow {
             if !enabled {
                 NewWindow::Disabled
             } else if let Some(chord) = chord {
+                before_press();
                 super::input::post_key_to_pid(pid, chord);
                 NewWindow::Pressed
-            } else if try_action(&elements[i], "AXPress") {
-                // A busy app may answer CannotComplete for a press that ran:
-                // pressing again could open a second window, so the catch
-                // decides whether one came.
-                NewWindow::Pressed
             } else {
-                NewWindow::NotReady
+                before_press();
+                if try_action(&elements[i], "AXPress") {
+                    // A busy app may answer CannotComplete for a press that ran:
+                    // pressing again could open a second window, so the catch
+                    // decides whether one came.
+                    NewWindow::Pressed
+                } else {
+                    NewWindow::NotReady
+                }
             }
         }
     }

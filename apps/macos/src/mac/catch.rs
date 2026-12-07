@@ -10,8 +10,8 @@ use agent_screen_model::new_window::{self, ACTION_WINDOW, Listing, Owner, Role, 
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::CFString;
 use std::ffi::c_void;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -157,6 +157,7 @@ fn drive(display: DisplayId, pid: Option<i32>, span: std::time::Duration) {
 
 /// Note a click or key press of the user's outside Agent Screen.
 pub fn user_acted(towards: Towards) {
+    crate::control::agent::note_reopen_user_input(towards);
     let now = std::time::Instant::now();
     let mut input = USER_INPUT.lock().unwrap_or_else(|e| e.into_inner());
     // Kept as long as the launch's watch may ask what came after a
@@ -640,8 +641,12 @@ struct Target {
     /// showed, as a busy app does (#270), by its number where the app
     /// gave even that: the launch's watch decides it.
     undescribed: Mutex<Option<Option<u32>>>,
-    /// Set while a launch of the same app runs its own catch.
-    paused: AtomicBool,
+    /// Set while a launch of the same app runs its own catch, or before a
+    /// running-app launch has confirmed a New Window menu item to press (#413).
+    paused: Arc<AtomicBool>,
+    /// Set by `Catch::stop` so any already-spawned AeroSpace follower stops
+    /// before moving a window (#413).
+    stopped: Arc<AtomicBool>,
     /// Take only a window that shows this file.
     document: Option<std::path::PathBuf>,
     /// Kept while the display lives, past the launch.
@@ -677,13 +682,24 @@ impl Catch {
         screen: Option<String>,
         limit: Option<usize>,
     ) -> Option<Catch> {
-        Self::start_with(pid, display, screen, limit, None, None).await
+        Self::start_with(pid, display, screen, limit, None, None, false).await
+    }
+
+    /// Like `start`, starting paused until the caller arms it right before
+    /// pressing a New Window command (#413).
+    pub async fn start_paused(
+        pid: i32,
+        display: DisplayId,
+        screen: Option<String>,
+        limit: Option<usize>,
+    ) -> Option<Catch> {
+        Self::start_with(pid, display, screen, limit, None, None, true).await
     }
 
     /// A catch for an app the user took back: it returns to `home` each new
     /// window that opens on the display while the agent isn't acting there.
     pub async fn returning(pid: i32, display: DisplayId, home: Rect) -> Option<Catch> {
-        Self::start_with(pid, display, None, None, None, Some(home)).await
+        Self::start_with(pid, display, None, None, None, Some(home), false).await
     }
 
     /// A catch for the one window that shows `document`, for a running app
@@ -694,7 +710,7 @@ impl Catch {
         screen: Option<String>,
         document: std::path::PathBuf,
     ) -> Option<Catch> {
-        Self::start_with(pid, display, screen, Some(1), Some(document), None).await
+        Self::start_with(pid, display, screen, Some(1), Some(document), None, false).await
     }
 
     async fn start_with(
@@ -704,6 +720,7 @@ impl Catch {
         limit: Option<usize>,
         document: Option<std::path::PathBuf>,
         home: Option<Rect>,
+        initially_paused: bool,
     ) -> Option<Catch> {
         let bounds = super::cg::display_bounds(display);
         from_catch_thread(move || {
@@ -719,7 +736,8 @@ impl Catch {
                 left: Mutex::new(limit),
                 taken: Mutex::new(None),
                 undescribed: Mutex::new(None),
-                paused: AtomicBool::new(false),
+                paused: Arc::new(AtomicBool::new(initially_paused)),
+                stopped: Arc::new(AtomicBool::new(false)),
                 document,
                 kept: AtomicBool::new(false),
                 skipped: Mutex::new(Vec::new()),
@@ -786,10 +804,20 @@ impl Catch {
         *lock(unsafe { &(*self.target).taken })
     }
 
-    /// Pause and await AX observer teardown on the catch thread so no
-    /// notification can move a window after this returns (#413).
+    /// Shared pause flag so an off-thread New Window press can unpause right
+    /// before pressing (#413).
+    pub fn pause_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(unsafe { &(*self.target).paused })
+    }
+
+    /// Pause and await AX observer teardown on the catch thread, and cancel
+    /// any already-spawned AeroSpace follower so nothing from this catch can
+    /// move a window after this returns (#413).
     pub async fn stop(self) {
-        unsafe { (*self.target).paused.store(true, Ordering::Release) };
+        unsafe {
+            (*self.target).paused.store(true, Ordering::Release);
+            (*self.target).stopped.store(true, Ordering::Release);
+        }
         let (observer, target) = (self.observer as usize, self.target as usize);
         std::mem::forget(self);
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -960,23 +988,30 @@ extern "C" fn created(
     let (Some(id), Some(screen)) = (ax::window_id(window), target.screen.clone()) else {
         return;
     };
-    follow_aerospace(
+    follow_aerospace_unless(
         WindowTarget {
             pid: target.pid,
             window_id: id,
         },
         target.display,
         screen,
+        Arc::clone(&target.stopped),
     );
 }
 
 /// Once AeroSpace registers a new window, which it files in the user's
 /// focused workspace whatever the window's position, move it to the
-/// display's workspace. Polls on a thread of its own, 6 times over 630 ms.
-pub fn follow_aerospace(target: WindowTarget, display: DisplayId, screen: String) {
+/// display's workspace unless `stopped` turns true (#413). Polls on a thread
+/// of its own, 6 times over 630 ms.
+fn follow_aerospace_unless(
+    target: WindowTarget,
+    display: DisplayId,
+    screen: String,
+    stopped: Arc<AtomicBool>,
+) {
     let id = target.window_id;
     // With ignored-monitors, AeroSpace leaves the window alone.
-    if super::aerospace::ignores_now() {
+    if stopped.load(Ordering::Acquire) || super::aerospace::ignores_now() {
         return;
     }
     let Some(aerospace) = super::aerospace::AeroSpace::current() else {
@@ -984,9 +1019,14 @@ pub fn follow_aerospace(target: WindowTarget, display: DisplayId, screen: String
     };
     std::thread::spawn(move || {
         for wait in [10, 20, 40, 80, 160, 320] {
+            if stopped.load(Ordering::Acquire) {
+                return;
+            }
             if let Ok(Some((monitor, _))) = aerospace.whereabouts(id) {
-                if monitor != screen {
-                    let _ = windows::place(target, display, Some(&screen));
+                if monitor != screen && !stopped.load(Ordering::Acquire) {
+                    let _ = windows::place_for_agent_if(target, display, Some(&screen), || {
+                        !stopped.load(Ordering::Acquire)
+                    });
                 }
                 log::debug!("catch: AeroSpace first had window {id} on {monitor}");
                 return;

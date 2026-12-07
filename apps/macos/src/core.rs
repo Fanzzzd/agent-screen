@@ -2585,6 +2585,7 @@ impl Core {
                 };
                 for w in closed {
                     log::info!("transit: window {w} closed or its app quit");
+                    crate::control::agent::forget_reopened(w);
                     core.displays.forget_on(t, w);
                     core.displays.transit.leave(w);
                     cx.notify();

@@ -2400,6 +2400,7 @@ pub fn watch_activations() {
         let previous = super::input::front();
         super::input::note_activation(pid);
         if let Some(pid) = pid {
+            crate::control::agent::note_reopen_pid_activated(pid);
             send(Native::Activated { pid, previous });
         }
     });

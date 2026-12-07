@@ -71,6 +71,42 @@ pub fn should_reopen_windowless(
         && !has_any_window
 }
 
+/// Decide from one coherent snapshot whether a running process currently has
+/// any open, minimized, hidden, other-Space, unclosed AX-listed, or
+/// display-recorded window, and collect the window IDs of its unrecorded
+/// `PutAway::Closed` windows that a background reopen may re-show (#413).
+///
+/// An AX-listed, unminimized retained window that classified as
+/// `PutAway::Closed` (zero Spaces, off-screen, unrecorded) does NOT veto
+/// reopening; any other AX-listed window (minimized, on-screen, hidden,
+/// other-Space, or small/unclassified) DOES veto reopening.
+pub fn reopen_windowless_eligibility(
+    on_screen: &[u32],
+    ax_listed: &[(u32, bool)],
+    away: &[(u32, crate::placement::PutAway)],
+    recorded: &std::collections::HashSet<u32>,
+) -> (bool, std::collections::HashSet<u32>) {
+    use crate::placement::PutAway;
+    use std::collections::HashSet;
+
+    if !on_screen.is_empty() {
+        return (true, HashSet::new());
+    }
+    let mut closed_away = HashSet::new();
+    for &(wid, why) in away {
+        if why != PutAway::Closed || recorded.contains(&wid) {
+            return (true, HashSet::new());
+        }
+        closed_away.insert(wid);
+    }
+    for &(wid, minimized) in ax_listed {
+        if minimized || recorded.contains(&wid) || !closed_away.contains(&wid) {
+            return (true, HashSet::new());
+        }
+    }
+    (false, closed_away)
+}
+
 /// Whether a process with this parent and `argv` is the instance `open`
 /// started with `asked` after `--args`.
 pub fn is_opened(parent: i32, argv: &[String], asked: &[String]) -> bool {
@@ -864,5 +900,50 @@ mod tests {
             "no_new_window",
             true
         ));
+    }
+
+    #[test]
+    fn reopen_windowless_eligibility_allows_retained_closed_and_rejects_open_or_recorded() {
+        use crate::placement::PutAway;
+        use std::collections::HashSet;
+
+        let empty = HashSet::new();
+        // No windows at all: eligible.
+        assert_eq!(
+            reopen_windowless_eligibility(&[], &[], &[], &empty),
+            (false, HashSet::new())
+        );
+        // Retained AX-listed, unminimized window classified as PutAway::Closed: eligible.
+        assert_eq!(
+            reopen_windowless_eligibility(&[], &[(42, false)], &[(42, PutAway::Closed)], &empty),
+            (false, HashSet::from([42]))
+        );
+        // Ordered-out window not listed by AX: eligible.
+        assert_eq!(
+            reopen_windowless_eligibility(&[], &[], &[(42, PutAway::Closed)], &empty),
+            (false, HashSet::from([42]))
+        );
+        // Minimized, hidden, OtherSpace, Unknown, or on-screen window: rejected.
+        assert!(reopen_windowless_eligibility(&[1], &[], &[], &empty).0);
+        assert!(
+            reopen_windowless_eligibility(&[], &[(42, true)], &[(42, PutAway::Closed)], &empty).0
+        );
+        assert!(
+            reopen_windowless_eligibility(&[], &[(42, false)], &[(42, PutAway::Hidden)], &empty).0
+        );
+        assert!(reopen_windowless_eligibility(&[], &[], &[(42, PutAway::OtherSpace)], &empty).0);
+        assert!(reopen_windowless_eligibility(&[], &[], &[(42, PutAway::Unknown)], &empty).0);
+        // AX-listed window not classified as PutAway::Closed: rejected.
+        assert!(reopen_windowless_eligibility(&[], &[(99, false)], &[], &empty).0);
+        // Closed window still recorded on some display: rejected.
+        assert!(
+            reopen_windowless_eligibility(
+                &[],
+                &[(42, false)],
+                &[(42, PutAway::Closed)],
+                &HashSet::from([42]),
+            )
+            .0
+        );
     }
 }
