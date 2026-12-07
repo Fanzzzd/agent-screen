@@ -38,6 +38,32 @@ use std::collections::{HashMap, VecDeque};
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
+/// Exact mouse button identity: `Button` for forwarding plus raw macOS button
+/// number (0 = left, 1 = right, 2 = middle, 3+ = auxiliary) so an unrelated
+/// button release never cancels a live drag or Give-menu dismissal press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PressedButton {
+    button: Button,
+    number: i64,
+}
+
+impl PressedButton {
+    const LEFT: Self = Self {
+        button: Button::Left,
+        number: 0,
+    };
+    const RIGHT: Self = Self {
+        button: Button::Right,
+        number: 1,
+    };
+    const fn other(number: i64) -> Self {
+        Self {
+            button: Button::Middle,
+            number,
+        }
+    }
+}
+
 struct State<F = Forwarder> {
     /// The Viewer's NSWindow.
     window: usize,
@@ -47,7 +73,7 @@ struct State<F = Forwarder> {
     /// The Dismissal sheet is up: everything goes to GPUI.
     blocked: bool,
     /// The button the user pressed on the image, until it comes up.
-    pressed: Option<Button>,
+    pressed: Option<PressedButton>,
     /// Private-tap epoch in which `pressed` started, so a deferred tap-disable
     /// recovery from before an epoch bump never releases a fresh press started
     /// in the new epoch.
@@ -136,7 +162,7 @@ fn report_input(s: &mut State) {
 /// Uses the current `Taken.epoch` when dispatching a private-tap event so a
 /// concurrent tap disable between `accept_taken` and `set_pressed` cannot
 /// stamp a pre-disable press with the post-disable epoch.
-fn set_pressed(s: &mut State, pressed: Option<Button>) {
+fn set_pressed(s: &mut State, pressed: Option<PressedButton>) {
     s.pressed = pressed;
     s.pressed_epoch = pressed.map(|_| {
         TAKEN_EPOCH
@@ -518,6 +544,7 @@ fn dropped_keys_from(dropped: &VecDeque<Held>) -> Vec<DroppedKey> {
 /// only after the borrow ends.
 struct ReleasePlan<F> {
     had_mouse: bool,
+    clear_menu: Option<Option<PressedButton>>,
     mouse_up: Option<PendingMouseUp<F>>,
     key_ups: Vec<(u32, F, u16, u64)>,
     flags_changed: Option<(F, u16)>,
@@ -531,6 +558,7 @@ impl<F> Default for ReleasePlan<F> {
     fn default() -> Self {
         Self {
             had_mouse: false,
+            clear_menu: None,
             mouse_up: None,
             key_ups: Vec::new(),
             flags_changed: None,
@@ -548,7 +576,7 @@ impl<F> Default for ReleasePlan<F> {
 fn plan_release_mouse_matching<F: Clone>(
     s: &mut State<F>,
     notify: bool,
-    only_button: Option<Button>,
+    only_button: Option<PressedButton>,
     plan: &mut ReleasePlan<F>,
 ) {
     if let Some(wanted) = only_button
@@ -556,7 +584,7 @@ fn plan_release_mouse_matching<F: Clone>(
     {
         return;
     }
-    let Some(button) = s.pressed.take() else {
+    let Some(pressed) = s.pressed.take() else {
         // Even if no press is currently tracked, a same-display transition
         // can leave a cached `reported = (display, true, _)` that must clear.
         if notify
@@ -576,13 +604,14 @@ fn plan_release_mouse_matching<F: Clone>(
         report_input_with(s, |d, held| plan.notify = Some((d, held)));
     }
     plan.had_mouse = true;
+    plan.clear_menu = Some(only_button);
     plan.mouse_up = at
         .zip(s.display.clone())
         .map(|(at, (display, forwarder))| PendingMouseUp {
             display,
             forwarder,
             at,
-            button,
+            button: pressed.button,
             click,
         });
     if after.is_some() {
@@ -669,30 +698,18 @@ fn execute_release_plan(plan: ReleasePlan<Forwarder>, reason: &str) {
         forwarder.flags_changed(code, modifiers_now());
     }
     drop(plan.after);
-    if plan.had_mouse {
-        clear_menu_press();
+    if let Some(only_button) = plan.clear_menu {
+        clear_menu_press_matching(only_button);
     }
 }
 
 /// Reset private-tap menu tracking after a synthetic mouse release.
-fn clear_menu_press() {
-    clear_menu_press_matching(None);
-}
-
-fn clear_menu_press_matching(only_button: Option<Button>) {
-    if let Some(wanted) = only_button
-        && MENU_BUTTON
-            .with(Cell::get)
-            .is_some_and(|held| held != wanted)
-    {
-        return;
-    }
+fn clear_menu_press_matching(only_button: Option<PressedButton>) {
     MENU.with(|m| {
         let mut menu = m.get();
-        menu.lost_release();
+        menu.lost_release(only_button.map(|b| b.number));
         m.set(menu);
     });
-    MENU_BUTTON.with(|b| b.set(None));
 }
 
 fn plan_release_after_takeover<F: Clone>(s: &mut State<F>, display: u32) -> ReleasePlan<F> {
@@ -1785,12 +1802,13 @@ fn handle(event: &NSEvent, mtm: MainThreadMarker) -> bool {
             }
         });
     }
-    // A release the handler let go, as with a sheet up mid-press, also releases
-    // any held mouse press and ends a list's key hold.
+    // A release the handler let go, as with a sheet up mid-press or an up on
+    // another Agent Screen window, only releases a matching held button so an
+    // unrelated local mouse-up never cancels a live Viewer drag or menu press.
     if is_release(event.r#type()) {
         if !handled {
             let epoch = PRIVATE_GATE.lock().unwrap_or_else(|e| e.into_inner()).epoch;
-            release_lost_press(epoch);
+            release_lost_press_matching(epoch, event_button(event));
         } else {
             drop_list_hold();
         }
@@ -1916,19 +1934,13 @@ fn handle_in(
             hold(&mut s, event);
             return true;
         }
-        let button = match kind {
-            NSEventType::LeftMouseDown
-            | NSEventType::LeftMouseDragged
-            | NSEventType::LeftMouseUp => Button::Left,
-            NSEventType::RightMouseDown
-            | NSEventType::RightMouseDragged
-            | NSEventType::RightMouseUp => Button::Right,
-            _ => Button::Middle,
-        };
         match kind {
             NSEventType::LeftMouseDown
             | NSEventType::RightMouseDown
             | NSEventType::OtherMouseDown => {
+                let Some(pressed) = event_button(event) else {
+                    return false;
+                };
                 let click = Click::begin();
                 let Some(at) = diagnostics::within(click, Phase::Down, || {
                     remote(event, &window, content, display, false, s.frame_pixels)
@@ -1954,7 +1966,7 @@ fn handle_in(
                 }
                 // The menu bar strip: only a click that opens a menu takes
                 // the display over, which the shell decides.
-                if button == Button::Left
+                if pressed.button == Button::Left
                     && at.1 - cg::display_bounds(display).y < menubar_height(display)
                 {
                     native::send(Native::MenuBarClick {
@@ -1977,10 +1989,16 @@ fn handle_in(
                 super::catch::agent_acted(display);
                 // The focus may move: a new wait may begin.
                 s.gave_up = false;
-                set_pressed(&mut s, Some(button));
+                set_pressed(&mut s, Some(pressed));
                 s.last_remote = Some(at);
                 s.click = click;
-                forwarder.mouse_down(at, button, event.clickCount() as i64, flags(event), click);
+                forwarder.mouse_down(
+                    at,
+                    pressed.button,
+                    event.clickCount() as i64,
+                    flags(event),
+                    click,
+                );
                 true
             }
             NSEventType::LeftMouseDragged
@@ -1989,18 +2007,22 @@ fn handle_in(
                 let Some(pressed) = s.pressed else {
                     return false;
                 };
+                if event_button(event) != Some(pressed) {
+                    return false;
+                }
                 if let Some(at) = remote(event, &window, content, display, true, s.frame_pixels) {
                     s.last_remote = Some(at);
-                    forwarder.mouse_dragged(at, pressed, flags(event));
+                    forwarder.mouse_dragged(at, pressed.button, flags(event));
                 }
                 true
             }
             NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp => {
-                // Release whatever went down, even if a modifier changed
-                // what the system calls this button meanwhile.
                 let Some(pressed) = s.pressed else {
                     return false;
                 };
+                if event_button(event) != Some(pressed) {
+                    return false;
+                }
                 set_pressed(&mut s, None);
                 let last_remote = s.last_remote.take();
                 let click = s.click.take();
@@ -2009,7 +2031,13 @@ fn handle_in(
                 })
                 .or(last_remote)
                 {
-                    forwarder.mouse_up(at, pressed, event.clickCount() as i64, flags(event), click);
+                    forwarder.mouse_up(
+                        at,
+                        pressed.button,
+                        event.clickCount() as i64,
+                        flags(event),
+                        click,
+                    );
                 }
                 if let Some(after) = s.front_after_release.take() {
                     // Once the release is delivered. Keys wait meanwhile,
@@ -2186,8 +2214,8 @@ fn input_context(window: &NSWindow) -> Option<&objc2::runtime::AnyObject> {
 struct PrivateTapGate {
     epoch: u64,
     picture: Option<(u32, [f64; 4])>,
-    held: u8,
-    button_epoch: [u64; 3],
+    held: u32,
+    button_epoch: [u64; 32],
 }
 
 impl PrivateTapGate {
@@ -2196,7 +2224,7 @@ impl PrivateTapGate {
             epoch: 1,
             picture: None,
             held: 0,
-            button_epoch: [0; 3],
+            button_epoch: [0; 32],
         }
     }
 
@@ -2210,16 +2238,16 @@ impl PrivateTapGate {
     fn bump_and_clear_held(&mut self) -> u64 {
         self.epoch = self.epoch.wrapping_add(1).max(1);
         self.held = 0;
-        self.button_epoch = [0; 3];
+        self.button_epoch = [0; 32];
         self.epoch
     }
 
-    fn clear_button(&mut self, slot: usize, bit: u8) {
+    fn clear_button(&mut self, slot: usize, bit: u32) {
         self.held &= !bit;
         self.button_epoch[slot] = 0;
     }
 
-    fn on_tap_down(&mut self, slot: usize, bit: u8, expected_epoch: u64) -> Option<u64> {
+    fn on_tap_down(&mut self, slot: usize, bit: u32, expected_epoch: u64) -> Option<u64> {
         self.clear_button(slot, bit);
         if self.epoch != expected_epoch || self.picture.is_none() {
             return None;
@@ -2229,7 +2257,7 @@ impl PrivateTapGate {
         Some(self.epoch)
     }
 
-    fn on_tap_follow(&mut self, slot: usize, bit: u8, is_up: bool) -> Option<u64> {
+    fn on_tap_follow(&mut self, slot: usize, bit: u32, is_up: bool) -> Option<u64> {
         if self.held & bit == 0 {
             return None;
         }
@@ -2317,8 +2345,9 @@ pub fn private_press() -> bool {
 /// and one window list call, so no mouse event on the Mac waits for Agent
 /// Screen's main thread. A press passes where another window covers the
 /// picture and while a menu is open, which the press then closes. Installed
-/// after `real_input::watch`, so this tap runs first; the main thread tells
-/// that observer about each press it takes.
+/// after `real_input::watch`, so this tap runs first; it tells that observer
+/// about each press it swallows right on the tap thread so stale main-thread
+/// drops can never hide a release from `real_input`.
 pub fn install_private_press() {
     use objc2_core_foundation::{CFMachPort, CFRunLoop, kCFRunLoopDefaultMode};
     use objc2_core_graphics::{
@@ -2388,12 +2417,12 @@ thread_local! {
     /// picture that closes it (`viewer_press::MenuPress`).
     static MENU: Cell<agent_screen_model::viewer_press::MenuPress> =
         Cell::new(Default::default());
-    /// Which mouse button started the active Give-menu dismissal press, so an
-    /// unrelated outside mouse-up in local-monitor fallback mode does not clear
-    /// a still-held dismissal press.
-    static MENU_BUTTON: Cell<Option<Button>> = const { Cell::new(None) };
     /// Epoch of the `Taken` event currently being dispatched by `private_taken`.
     static TAKEN_EPOCH: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Exact mouse button of the `Taken` event currently being dispatched by
+    /// `private_taken` (since `NSEvent::mouseEventWithType:...` cannot set
+    /// `buttonNumber` for auxiliary `OtherMouse*` buttons).
+    static TAKEN_BUTTON: Cell<Option<PressedButton>> = const { Cell::new(None) };
     /// Whether the Viewer was key right before the latest press on it,
     /// which makes it key: until the Give menu reads it.
     static KEY_AT_PRESS: Cell<Option<bool>> = const { Cell::new(None) };
@@ -2414,30 +2443,53 @@ pub fn key_before_press() -> Option<bool> {
     KEY_AT_PRESS.take()
 }
 
+fn event_button(event: &NSEvent) -> Option<PressedButton> {
+    match event.r#type() {
+        NSEventType::LeftMouseDown | NSEventType::LeftMouseDragged | NSEventType::LeftMouseUp => {
+            Some(PressedButton::LEFT)
+        }
+        NSEventType::RightMouseDown
+        | NSEventType::RightMouseDragged
+        | NSEventType::RightMouseUp => Some(PressedButton::RIGHT),
+        NSEventType::OtherMouseDown
+        | NSEventType::OtherMouseDragged
+        | NSEventType::OtherMouseUp => {
+            let number = TAKEN_BUTTON
+                .with(Cell::get)
+                .map(|b| b.number)
+                .unwrap_or_else(|| event.buttonNumber() as i64);
+            Some(PressedButton::other(number))
+        }
+        _ => None,
+    }
+}
+
 /// Whether the Give menu takes this mouse event: a press on the picture
 /// while it is open, which closes it, and that press's drags and release.
 fn menu_takes(event: &NSEvent, mtm: MainThreadMarker) -> bool {
     use agent_screen_model::viewer_press::{MenuTake, Phase};
-    let (phase, button) = match event.r#type() {
-        NSEventType::LeftMouseDown => (Phase::Down, Button::Left),
-        NSEventType::RightMouseDown => (Phase::Down, Button::Right),
-        NSEventType::OtherMouseDown => (Phase::Down, Button::Middle),
-        NSEventType::LeftMouseDragged => (Phase::Drag, Button::Left),
-        NSEventType::RightMouseDragged => (Phase::Drag, Button::Right),
-        NSEventType::OtherMouseDragged => (Phase::Drag, Button::Middle),
-        NSEventType::LeftMouseUp => (Phase::Up, Button::Left),
-        NSEventType::RightMouseUp => (Phase::Up, Button::Right),
-        NSEventType::OtherMouseUp => (Phase::Up, Button::Middle),
+    let Some(button) = event_button(event) else {
+        return false;
+    };
+    let phase = match event.r#type() {
+        NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown => {
+            Phase::Down
+        }
+        NSEventType::LeftMouseDragged
+        | NSEventType::RightMouseDragged
+        | NSEventType::OtherMouseDragged => Phase::Drag,
+        NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp => {
+            Phase::Up
+        }
         _ => return false,
     };
     let mut menu = MENU.with(Cell::get);
-    let take = menu.take(phase, || pressed_viewer(event, mtm).is_some());
+    let take = menu.take(phase, button.number, || {
+        pressed_viewer(event, mtm).is_some()
+    });
     MENU.with(|m| m.set(menu));
     if take == MenuTake::Close {
-        MENU_BUTTON.with(|b| b.set(Some(button)));
         native::send(native::Native::PressOutsideMenu);
-    } else if phase == Phase::Up && take != MenuTake::Pass {
-        MENU_BUTTON.with(|b| b.set(None));
     }
     take != MenuTake::Pass
 }
@@ -2445,8 +2497,8 @@ fn menu_takes(event: &NSEvent, mtm: MainThreadMarker) -> bool {
 /// A mouse event the private press took, for the main thread.
 #[derive(Clone, Copy)]
 struct Taken {
-    cg_kind: objc2_core_graphics::CGEventType,
     kind: NSEventType,
+    button: PressedButton,
     /// Global top-left points.
     at: (f64, f64),
     clicks: i64,
@@ -2502,7 +2554,7 @@ unsafe extern "C-unwind" fn private_press_seen(
         wait_for_presses();
         return event.as_ptr();
     }
-    let Some(press) = private_kind(kind) else {
+    let Some(press) = private_kind(kind, cg) else {
         return event.as_ptr();
     };
     let location = CGEvent::location(Some(cg));
@@ -2544,9 +2596,13 @@ unsafe extern "C-unwind" fn private_press_seen(
         };
         ep
     };
+    // Inform `real_input` right here in HID order before swallowing the event,
+    // so even a stale swallowed release dropped by `private_taken` still clears
+    // the observer's held-button bit and never blocks Input Loans.
+    super::real_input::user_event(kind);
     let taken = Taken {
-        cg_kind: kind,
         kind: press.kind,
+        button: press.button,
         at,
         clicks: CGEvent::integer_value_field(Some(cg), CGEventField::MouseEventClickState),
         flags: CGEvent::flags(Some(cg)).0,
@@ -2568,16 +2624,6 @@ fn is_release(kind: NSEventType) -> bool {
     )
 }
 
-/// The private tap (or local-monitor fallback) missed the release of the
-/// Viewer press still open: send the target its release where the press last
-/// was, and end a list's key hold, as the release would have. Retries on the
-/// main queue if `STATE` is currently borrowed, guarded by `epoch` so a stale
-/// retry never releases a newer press or clears a newer menu press. When
-/// `only_button` is `Some(b)`, only releases if `b` is the held button.
-fn release_lost_press(epoch: u64) {
-    release_lost_press_inner(epoch, None, true, false);
-}
-
 /// Recovery queued right after `on_tap_disabled()` already bumped `epoch` and
 /// cleared `held`: releases any pre-disable press without bumping `epoch` a
 /// second time (so a fresh press accepted in `epoch` after tap re-enable is
@@ -2586,13 +2632,13 @@ fn release_lost_press_after_disable(epoch: u64) {
     release_lost_press_inner(epoch, None, false, true);
 }
 
-fn release_lost_press_matching(epoch: u64, only_button: Option<Button>) {
+fn release_lost_press_matching(epoch: u64, only_button: Option<PressedButton>) {
     release_lost_press_inner(epoch, only_button, true, false);
 }
 
 fn release_lost_press_inner(
     epoch: u64,
-    only_button: Option<Button>,
+    only_button: Option<PressedButton>,
     bump_on_release: bool,
     skip_current_epoch_press: bool,
 ) {
@@ -2736,21 +2782,22 @@ fn private_taken(taken: Taken) {
     {
         return;
     }
-    super::real_input::user_event(taken.cg_kind);
     // AppKit drops a press outside a modal window, and so does this. A
-    // release dropped here still releases any held target button and list hold.
+    // release dropped here still releases a matching held button and list hold.
     let modal = objc2_app_kit::NSApplication::sharedApplication(mtm)
         .modalWindow()
         .is_some();
     let Some((window, ns)) = (!modal).then(|| viewer_event(&taken)).flatten() else {
         if is_release(taken.kind) {
-            release_lost_press(taken.epoch);
+            release_lost_press_matching(taken.epoch, Some(taken.button));
         }
         return;
     };
     super::native::report_mouse(&ns);
     TAKEN_EPOCH.with(|e| e.set(Some(taken.epoch)));
+    TAKEN_BUTTON.with(|b| b.set(Some(taken.button)));
     let handled = handle(&ns, mtm);
+    TAKEN_BUTTON.with(|b| b.set(None));
     TAKEN_EPOCH.with(|e| e.set(None));
     if !handled {
         window.sendEvent(&ns);
@@ -2760,29 +2807,45 @@ fn private_taken(taken: Taken) {
 /// One mouse event the private press may take.
 struct PrivateKind {
     kind: NSEventType,
+    button: PressedButton,
     slot: usize,
-    bit: u8,
+    bit: u32,
     down: bool,
 }
 
-fn private_kind(kind: objc2_core_graphics::CGEventType) -> Option<PrivateKind> {
-    use objc2_core_graphics::CGEventType as T;
-    let (kind, slot, bit, down) = match kind {
-        T::LeftMouseDown => (NSEventType::LeftMouseDown, 0, 1, true),
-        T::LeftMouseDragged => (NSEventType::LeftMouseDragged, 0, 1, false),
-        T::LeftMouseUp => (NSEventType::LeftMouseUp, 0, 1, false),
-        T::RightMouseDown => (NSEventType::RightMouseDown, 1, 2, true),
-        T::RightMouseDragged => (NSEventType::RightMouseDragged, 1, 2, false),
-        T::RightMouseUp => (NSEventType::RightMouseUp, 1, 2, false),
-        T::OtherMouseDown => (NSEventType::OtherMouseDown, 2, 4, true),
-        T::OtherMouseDragged => (NSEventType::OtherMouseDragged, 2, 4, false),
-        T::OtherMouseUp => (NSEventType::OtherMouseUp, 2, 4, false),
+fn private_kind(
+    kind: objc2_core_graphics::CGEventType,
+    cg: &objc2_core_graphics::CGEvent,
+) -> Option<PrivateKind> {
+    use objc2_core_graphics::{CGEvent, CGEventField, CGEventType as T};
+    let (kind, button, down) = match kind {
+        T::LeftMouseDown => (NSEventType::LeftMouseDown, PressedButton::LEFT, true),
+        T::LeftMouseDragged => (NSEventType::LeftMouseDragged, PressedButton::LEFT, false),
+        T::LeftMouseUp => (NSEventType::LeftMouseUp, PressedButton::LEFT, false),
+        T::RightMouseDown => (NSEventType::RightMouseDown, PressedButton::RIGHT, true),
+        T::RightMouseDragged => (NSEventType::RightMouseDragged, PressedButton::RIGHT, false),
+        T::RightMouseUp => (NSEventType::RightMouseUp, PressedButton::RIGHT, false),
+        T::OtherMouseDown | T::OtherMouseDragged | T::OtherMouseUp => {
+            let number =
+                CGEvent::integer_value_field(Some(cg), CGEventField::MouseEventButtonNumber);
+            let (ns, down) = match kind {
+                T::OtherMouseDown => (NSEventType::OtherMouseDown, true),
+                T::OtherMouseDragged => (NSEventType::OtherMouseDragged, false),
+                _ => (NSEventType::OtherMouseUp, false),
+            };
+            (ns, PressedButton::other(number), down)
+        }
         _ => return None,
     };
+    if !(0..32).contains(&button.number) {
+        return None;
+    }
+    let slot = button.number as usize;
     Some(PrivateKind {
         kind,
+        button,
         slot,
-        bit,
+        bit: 1u32 << slot,
         down,
     })
 }
@@ -2854,11 +2917,8 @@ pub fn install() {
         if super::real_input::is_ours(ev) || private_press() {
             return;
         }
-        let button = match ev.r#type() {
-            NSEventType::LeftMouseUp => Button::Left,
-            NSEventType::RightMouseUp => Button::Right,
-            NSEventType::OtherMouseUp => Button::Middle,
-            _ => return,
+        let Some(button) = event_button(ev) else {
+            return;
         };
         let epoch = PRIVATE_GATE.lock().unwrap_or_else(|e| e.into_inner()).epoch;
         release_lost_press_matching(epoch, Some(button));
@@ -3011,7 +3071,7 @@ mod held_release_tests {
     fn switching_displays_releases_held_mouse_and_preserves_repeat_and_modifier_cleanup() {
         let mut s: State<FakeForwarder> = State::default();
         let _ = apply_show_plan(&mut s, Some((10, 100)), &[]);
-        s.pressed = Some(Button::Left);
+        s.pressed = Some(PressedButton::LEFT);
         s.last_remote = Some((240.0, 310.0));
         // Key 49 was sent Raw earlier; a queued repeat KeyDown must NOT delete
         // Down::Raw before release_downs runs. Key 50 was also sent Raw and has
@@ -3049,7 +3109,7 @@ mod held_release_tests {
     fn closing_viewer_releases_held_mouse_and_keys() {
         let mut s: State<FakeForwarder> = State {
             display: Some((10, 100)),
-            pressed: Some(Button::Right),
+            pressed: Some(PressedButton::RIGHT),
             last_remote: Some((55.0, 88.0)),
             ..Default::default()
         };
@@ -3072,7 +3132,7 @@ mod held_release_tests {
     fn reshowing_same_display_releases_held_mouse_and_clears_takeover_watch() {
         let mut s: State<FakeForwarder> = State {
             display: Some((10, 100)),
-            pressed: Some(Button::Left),
+            pressed: Some(PressedButton::LEFT),
             last_remote: Some((12.0, 34.0)),
             reported: Some((10, true, Instant::now())),
             ..Default::default()
@@ -3103,7 +3163,7 @@ mod held_release_tests {
     fn modal_sheet_blocking_releases_held_mouse_and_keys_once_and_notifies() {
         let mut s: State<FakeForwarder> = State {
             display: Some((10, 100)),
-            pressed: Some(Button::Middle),
+            pressed: Some(PressedButton::other(2)),
             last_remote: Some((300.0, 400.0)),
             ..Default::default()
         };
@@ -3136,7 +3196,7 @@ mod held_release_tests {
     fn takeover_end_cleanup_checks_display_id_and_releases_mouse_and_keys() {
         let mut s: State<FakeForwarder> = State {
             display: Some((20, 200)),
-            pressed: Some(Button::Left),
+            pressed: Some(PressedButton::LEFT),
             last_remote: Some((80.0, 90.0)),
             reported: Some((20, true, Instant::now())),
             ..Default::default()
@@ -3148,7 +3208,7 @@ mod held_release_tests {
         assert!(!stale.had_mouse);
         assert!(stale.mouse_up.is_none());
         assert!(stale.key_ups.is_empty());
-        assert_eq!(s.pressed, Some(Button::Left));
+        assert_eq!(s.pressed, Some(PressedButton::LEFT));
 
         // Matching display 20 releases both mouse and keys and clears held watch.
         let plan = plan_release_after_takeover(&mut s, 20);
@@ -3198,28 +3258,34 @@ mod held_release_tests {
     }
 
     #[test]
-    fn fallback_global_mouse_up_ignores_mismatched_button() {
+    fn fallback_global_mouse_up_ignores_mismatched_button_and_auxiliary_numbers() {
         let mut s: State<FakeForwarder> = State {
             display: Some((10, 100)),
-            pressed: Some(Button::Left),
+            pressed: Some(PressedButton::other(2)),
             last_remote: Some((50.0, 60.0)),
             reported: Some((10, true, Instant::now())),
             ..Default::default()
         };
 
-        // An unrelated right mouse-up outside Agent Screen leaves the left drag intact.
-        let mut plan_right = ReleasePlan::default();
-        plan_release_mouse_matching(&mut s, true, Some(Button::Right), &mut plan_right);
-        assert!(!plan_right.had_mouse);
-        assert!(plan_right.mouse_up.is_none());
-        assert!(plan_right.notify.is_none());
-        assert_eq!(s.pressed, Some(Button::Left));
+        // An unrelated right mouse-up or auxiliary button 4 (number 3) leaves
+        // the middle-button (number 2) drag intact.
+        for unrelated in [PressedButton::RIGHT, PressedButton::other(3)] {
+            let mut plan = ReleasePlan::default();
+            plan_release_mouse_matching(&mut s, true, Some(unrelated), &mut plan);
+            assert!(!plan.had_mouse);
+            assert!(plan.mouse_up.is_none());
+            assert!(plan.notify.is_none());
+            assert!(plan.clear_menu.is_none());
+            assert_eq!(s.pressed, Some(PressedButton::other(2)));
+        }
 
-        // The matching left mouse-up releases the drag and clears Takeover held watch.
-        let mut plan_left = ReleasePlan::default();
-        plan_release_mouse_matching(&mut s, true, Some(Button::Left), &mut plan_left);
-        assert!(plan_left.had_mouse);
-        assert_eq!(plan_left.notify, Some((10, false)));
+        // The matching middle-button (number 2) up releases the drag and clears
+        // Takeover held watch while targeting only button 2 for menu cleanup.
+        let mut plan_mid = ReleasePlan::default();
+        plan_release_mouse_matching(&mut s, true, Some(PressedButton::other(2)), &mut plan_mid);
+        assert!(plan_mid.had_mouse);
+        assert_eq!(plan_mid.notify, Some((10, false)));
+        assert_eq!(plan_mid.clear_menu, Some(Some(PressedButton::other(2))));
         assert!(s.pressed.is_none());
     }
 
