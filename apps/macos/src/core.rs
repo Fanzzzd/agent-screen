@@ -1702,16 +1702,21 @@ impl Core {
                 // back while an earlier window moved, and a second give-back
                 // would race their move.
                 let Ok(given) = this.update(cx, |core, _| {
-                    let eligible = core
+                    let same_display = core
                         .displays
                         .get(id)
-                        .is_some_and(|d| {
-                            d.lifetime == from_lifetime && d.handovers().contains(&target)
-                        });
-                    if eligible && core.displays.turn_leaving(id).contains(&window) {
+                        .is_some_and(|d| d.lifetime == from_lifetime);
+                    if same_display && core.displays.turn_leaving(id).contains(&window) {
+                        // A Window Turn transfer (or late waiter) claimed this
+                        // window while an earlier window returned; defer it even
+                        // if `Displays::transfer` temporarily moved its record
+                        // off `id` so rollback still returns it once (#414).
                         core.defer_end_handover(id, window);
                         return None;
                     }
+                    let eligible = core.displays.get(id).is_some_and(|d| {
+                        d.lifetime == from_lifetime && d.handovers().contains(&target)
+                    });
                     let given = eligible
                         .then(|| core.displays.give_back(id, target))
                         .flatten();
