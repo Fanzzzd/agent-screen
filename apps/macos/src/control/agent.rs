@@ -8922,7 +8922,9 @@ async fn frame_window(
         // The frame written, when the app answered the write with an error.
         let mut refused = None;
         let constrained = apply_frame_request(asked, bounds, area, scale, reserved_top, |frame| {
-            windows::write_frame_unless_returned(target.window_id, seen, || {
+            // `true` when the window had no AX element: the lock shield is
+            // checked after the lane is released, as that may take 300 ms.
+            let no_window = windows::write_frame_unless_returned(target.window_id, seen, || {
                 let still_valid = || {
                     frame_live.load(std::sync::atomic::Ordering::Acquire)
                         && !frame_forwarder.agent_stopped()
@@ -8933,18 +8935,19 @@ async fn frame_window(
                 match ax::set_frame_asked_if(target, frame, still_valid) {
                     Err(ax::MoveError::Rejected) => refused = Some(frame),
                     Err(ax::MoveError::Cancelled) => return Err("the display ended".to_string()),
-                    // The primitive doesn't check the lock shield (the
-                    // Viewer's drag recovery calls it too): ask here (#423).
-                    Err(ax::MoveError::NoWindow) => {
-                        let why = ax::lock_shield_error_message()
-                            .unwrap_or("no such window");
-                        return Err(format!("could not set the window's frame: {why}"));
-                    }
+                    Err(ax::MoveError::NoWindow) => return Ok(true),
                     Err(e) => return Err(format!("could not set the window's frame: {e}")),
                     Ok(()) => {}
                 }
-                Ok(())
-            })
+                Ok(false)
+            })?;
+            if no_window {
+                // The primitive doesn't check the lock shield (the Viewer's
+                // drag recovery calls it too): ask here (#423).
+                let why = ax::lock_shield_error_message().unwrap_or("no such window");
+                return Err(format!("could not set the window's frame: {why}"));
+            }
+            Ok(())
         })?;
         if !asked.is_empty() {
             // Some apps, Electron's among them, answer a resize a moment
