@@ -767,7 +767,7 @@ impl Catch {
 
     /// Let a launch of the same app take its window alone.
     pub fn pause(&self, paused: bool) {
-        unsafe { (*self.target).paused.store(paused, Ordering::Relaxed) }
+        unsafe { (*self.target).paused.store(paused, Ordering::Release) }
     }
 
     pub fn pid(&self) -> i32 {
@@ -784,6 +784,27 @@ impl Catch {
     /// The window id of the last window taken, if any.
     pub fn taken(&self) -> Option<u32> {
         *lock(unsafe { &(*self.target).taken })
+    }
+
+    /// Pause and await AX observer teardown on the catch thread so no
+    /// notification can move a window after this returns (#413).
+    pub async fn stop(self) {
+        unsafe { (*self.target).paused.store(true, Ordering::Release) };
+        let (observer, target) = (self.observer as usize, self.target as usize);
+        std::mem::forget(self);
+        let (tx, rx) = futures::channel::oneshot::channel();
+        on_catch_thread(move || unsafe {
+            let observer = observer as Observer;
+            CFRunLoopRemoveSource(
+                CFRunLoopGetCurrent(),
+                AXObserverGetRunLoopSource(observer),
+                kCFRunLoopDefaultMode,
+            );
+            CFRelease(observer);
+            drop(Box::from_raw(target as *mut Target));
+            let _ = tx.send(());
+        });
+        let _ = rx.await;
     }
 }
 
@@ -814,7 +835,7 @@ extern "C" fn created(
         return;
     }
     let (window, target) = unsafe { (&*element, &*refcon.cast::<Target>()) };
-    if target.paused.load(Ordering::Relaxed) {
+    if target.paused.load(Ordering::Acquire) {
         return;
     }
     // Panels and sheets stay where the app puts them; Agent Screen places

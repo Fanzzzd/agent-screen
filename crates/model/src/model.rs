@@ -983,13 +983,34 @@ impl<H> Displays<H> {
         restored
     }
 
+    /// Whether `window` was taken back on `id` or any live display of its
+    /// session (#413).
+    fn returned_in_session(&self, id: DisplayId, window: WindowId) -> bool {
+        let Some(d) = self.get(id) else {
+            return false;
+        };
+        if d.returned.contains(&window) {
+            return true;
+        }
+        d.session().is_some_and(|key| {
+            self.of_session(key)
+                .into_iter()
+                .filter(|&o| o != id)
+                .filter_map(|o| self.get(o))
+                .any(|o| o.returned.contains(&window))
+        })
+    }
+
     /// A placement of `window` on `id` failed: put its record back as it
     /// was before, `record`. A mark a regather put on the record while the
     /// placement ran stays: the window left on its own meanwhile, and that
     /// regather may be over.
     pub fn restore_record_on(&mut self, id: DisplayId, window: WindowId, record: Option<Record>) {
+        let returned = self.returned_in_session(id, window);
         if let Some(d) = self.get_mut(id) {
             match record {
+                // The user took it back meanwhile: it stays theirs (#413).
+                Some(_) if returned => d.forget(window),
                 Some(mut record) => {
                     record.left |= d.records.get(&window).is_some_and(|r| r.left);
                     d.records.insert(window, record);
@@ -1811,10 +1832,22 @@ impl<H> Displays<H> {
         if let Some(d) = self.get_mut(id) {
             d.handing_over.remove(&ticket.target.window_id);
         }
-        if matches!(ticket.authority, Authority::User | Authority::Once)
-            && let Some(access) = self.access_mut(id)
-        {
-            access.excluded.remove(&ticket.target.window_id);
+        if matches!(ticket.authority, Authority::User | Authority::Once) {
+            if let Some(access) = self.access_mut(id) {
+                access.excluded.remove(&ticket.target.window_id);
+            }
+            // The user explicitly handed the window over again: clear stale
+            // take-back marks on the session's other live displays too (#413).
+            if let Some(key) = self.get(id).and_then(|d| d.session()).map(str::to_owned) {
+                for other in self.of_session(&key) {
+                    if other != id
+                        && let Some(d) = self.get_mut(other)
+                    {
+                        d.returned.remove(&ticket.target.window_id);
+                        d.returned_records.remove(&ticket.target.window_id);
+                    }
+                }
+            }
         }
         if let Some(window) = gave.filter(|_| ticket.authority == Authority::User) {
             self.user_gave(id, window);
@@ -1954,6 +1987,14 @@ impl<H> Displays<H> {
                     .filter_map(|o| self.get(o)),
             );
         }
+        // Taken back on one of the session's displays, it is the user's on
+        // all of them, even in an app the session started (#413).
+        if displays
+            .iter()
+            .any(|d| d.returned.contains(&target.window_id))
+        {
+            return false;
+        }
         displays
             .iter()
             .any(|d| d.is_stray_from(target, recorded_elsewhere, source, held_on_source))
@@ -2077,14 +2118,28 @@ impl<H> Displays<H> {
     /// were, unless a Take Back or another Placement changed them since.
     pub fn undo_move(&mut self, moved: Moved) {
         let window = moved.target.window_id;
-        let untouched = |d: &Display<H>| !d.returned.contains(&window);
         let to_same = self
             .get(moved.to)
             .is_some_and(|d| d.lifetime == moved.to_lifetime);
         let from_same = self
             .get(moved.from)
             .is_some_and(|d| d.lifetime == moved.from_lifetime);
-        if to_same && let Some(d) = self.get_mut(moved.to).filter(|d| untouched(d)) {
+        // If either display or another live display in the session recorded a
+        // Take Back meanwhile, the window is the user's and neither side gets
+        // its record back (#413).
+        let returned_any = (to_same && self.returned_in_session(moved.to, window))
+            || (from_same && self.returned_in_session(moved.from, window));
+        if returned_any {
+            if to_same && let Some(d) = self.get_mut(moved.to) {
+                d.forget(window);
+            }
+            if from_same && let Some(d) = self.get_mut(moved.from) {
+                d.forget(window);
+            }
+            self.publish_recorded_owners();
+            return;
+        }
+        if to_same && let Some(d) = self.get_mut(moved.to) {
             match moved.before_to {
                 Some(record) => {
                     d.records.insert(window, record);
@@ -2094,7 +2149,7 @@ impl<H> Displays<H> {
         }
         if from_same
             && let Some(record) = moved.record
-            && let Some(d) = self.get_mut(moved.from).filter(|d| untouched(d))
+            && let Some(d) = self.get_mut(moved.from)
             && !d.records.contains_key(&window)
         {
             d.records.insert(window, record);
@@ -3656,6 +3711,55 @@ mod tests {
         let window = launched(2);
         assert!(d.is_session_stray(8, window, false, DisplayRole::User, false));
         assert!(!d.is_session_stray(9, window, false, DisplayRole::User, false));
+    }
+
+    #[test]
+    fn a_window_taken_back_on_one_display_is_no_stray_of_the_session() {
+        let mut d = two_of_one_session();
+        // Display 7 still records a window display 8 placed, as after a
+        // move that failed and put the record back (#413).
+        d.get_mut(7)
+            .unwrap()
+            .claim(launched(1), Origin::Launched, None);
+        d.get_mut(8)
+            .unwrap()
+            .claim(launched(1), Origin::Launched, None);
+        let record = d.get(8).unwrap().records.get(&1).cloned();
+        assert!(d.is_session_stray(8, launched(1), false, DisplayRole::User, false));
+        d.give_back(8, launched(1)).unwrap();
+        assert!(!d.is_session_stray(8, launched(1), false, DisplayRole::User, false));
+        assert!(
+            !d.is_session_stray(7, launched(1), false, DisplayRole::User, false),
+            "nor of the session's other display"
+        );
+        // A failed move putting its record back doesn't make it the
+        // agent's again on either display.
+        d.restore_record_on(8, 1, record.clone());
+        assert!(!d.get(8).unwrap().records.contains_key(&1));
+        d.restore_record_on(7, 1, record);
+        assert!(!d.get(7).unwrap().records.contains_key(&1));
+
+        // Explicit user Hand Over clears the session's stale take-back mark.
+        let ticket = d.hand_over(7, launched(1), &Authority::User, None).unwrap();
+        assert!(d.commit_hand_over(7, &ticket, None));
+        assert!(!d.get(8).unwrap().returned.contains(&1));
+        assert!(d.is_session_stray(7, launched(1), false, DisplayRole::User, false));
+    }
+
+    #[test]
+    fn undo_move_does_not_restore_either_display_after_take_back() {
+        let mut d = two_of_one_session();
+        d.get_mut(7)
+            .unwrap()
+            .claim(launched(1), Origin::Launched, None);
+        let moved = d.move_between(7, 8, launched(1), false).unwrap();
+        // User takes the window back on the destination display before rollback.
+        d.give_back(8, launched(1)).unwrap();
+        d.undo_move(moved);
+        assert!(!d.get(7).unwrap().records.contains_key(&1));
+        assert!(!d.get(8).unwrap().records.contains_key(&1));
+        assert!(!d.is_session_stray(7, launched(1), false, DisplayRole::User, false));
+        assert!(!d.is_session_stray(8, launched(1), false, DisplayRole::User, false));
     }
 
     #[test]

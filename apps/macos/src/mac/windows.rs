@@ -1520,7 +1520,21 @@ pub fn put_back_unless_returned(
     bounds: Rect,
     seen: u64,
 ) -> Result<(), String> {
+    put_back_unless_returned_if(target, bounds, seen, || true)
+}
+
+/// `put_back_unless_returned`, aborting inside the move lane before any native
+/// move if `still_valid()` turns false (#413). Blocking.
+pub fn put_back_unless_returned_if(
+    target: WindowTarget,
+    bounds: Rect,
+    seen: u64,
+    still_valid: impl Fn() -> bool,
+) -> Result<(), String> {
     LANES.unless_returned_since(target.window_id, seen, false, || {
+        if !still_valid() {
+            return Err("cancelled".into());
+        }
         ax::move_into(target, bounds).map_err(|e| format!("{e:?}"))
     })
 }

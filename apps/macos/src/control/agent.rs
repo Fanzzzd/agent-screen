@@ -3366,7 +3366,19 @@ async fn place_window_action(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
             None
         }
     };
-    if let Err(e) = place_and_hold_for_lifetime(core, window.target, id, initial, cx).await {
+    if let Err(e) = place_and_hold_for_lifetime_with(
+        core,
+        window.target,
+        id,
+        initial,
+        None,
+        None,
+        None,
+        ReopenCheck::IfReopened,
+        cx,
+    )
+    .await
+    {
         // Still a stray, so the agent can try again.
         let ended_err = core.update(cx, |c, cx| {
             let same_lt = same_lifetime_in(c, id, initial);
@@ -7993,6 +8005,7 @@ async fn transfer_window_inner(
         move_auth.clone(),
         review_source,
         request_seq,
+        ReopenCheck::None,
         cx,
     )
     .await
@@ -8204,12 +8217,14 @@ async fn transfer_window_inner(
         "window {w} ({app}) moved from display {from} ({label}) to display {to}, another session's ({})",
         why.as_str()
     );
+    forget_reopened(w);
     guard_placed_with(
         core,
         target,
         to,
         move_auth.map(MoveAuth::for_retry),
         request_seq,
+        None,
         cx,
     );
     let mut reply = Map::from_iter([("takenFrom".into(), json!(label))]);
@@ -8478,7 +8493,8 @@ async fn hand_over(
             "the user took the {app_name} window back while it moved; it stays theirs"
         )));
     }
-    guard_placed_with(core, target, id, guard_auth, request_seq, cx);
+    forget_reopened(target.window_id);
+    guard_placed_with(core, target, id, guard_auth, request_seq, None, cx);
     Ok(Map::from_iter([
         ("handedOver".into(), Value::Bool(true)),
         ("by".into(), json!(by)),
@@ -9073,6 +9089,26 @@ impl MoveAuth {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ReopenCheck {
+    None,
+    Explicit((i32, Instant)),
+    IfReopened,
+}
+
+impl ReopenCheck {
+    fn resolve(self, window: u32) -> Option<(i32, Instant)> {
+        match self {
+            ReopenCheck::None => None,
+            ReopenCheck::Explicit(guard) => Some(guard),
+            ReopenCheck::IfReopened => reopened_guard(window),
+        }
+    }
+}
+
+const REOPEN_USER_TAKEN_MSG: &str =
+    "the user activated or used the app since its window was reopened; it stays with them";
+
 #[allow(clippy::too_many_arguments)]
 async fn place_once_for_lifetime(
     core: &Entity<Core>,
@@ -9082,6 +9118,7 @@ async fn place_once_for_lifetime(
     move_auth: Option<MoveAuth>,
     review_source: Option<(DisplayId, bool)>,
     request_seq: Option<u64>,
+    reopen_check: ReopenCheck,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
     let (forwarder, live_flag, seq_guard) = core.update(cx, |c, _| {
@@ -9095,7 +9132,9 @@ async fn place_once_for_lifetime(
         Ok((c.forwarder(id), live_flag, seq_guard))
     })?;
     let screen = MainThreadMarker::new().and_then(|mtm| app::screen_name(id, mtm));
-    cx.background_executor()
+    let reopen_guard = reopen_check.resolve(target.window_id);
+    let placed = cx
+        .background_executor()
         .spawn(async move {
             let valid = move || {
                 live_flag.load(std::sync::atomic::Ordering::Acquire)
@@ -9106,6 +9145,11 @@ async fn place_once_for_lifetime(
                     && move_auth
                         .as_ref()
                         .is_none_or(|auth| auth.allowed_now(target.window_id))
+                    // A reopened window stays with the user once they activate
+                    // or use its app, checked inside the move lane (#413).
+                    && reopen_guard.is_none_or(|(pid, since)| {
+                        app::frontmost_pid() != Some(pid) && !user_acted_in(pid, since)
+                    })
             };
             match review_source {
                 Some((src, true)) => {
@@ -9117,7 +9161,32 @@ async fn place_once_for_lifetime(
                 None => windows::place_for_agent_if(target, id, screen.as_deref(), valid),
             }
         })
-        .await
+        .await;
+    if placed.is_err()
+        && reopen_guard.is_some()
+        && off(cx, move || user_took_reopened(reopen_guard)).await
+    {
+        let stranded_on_id = off(cx, move || {
+            if !windows::physically_on_display(id, target) {
+                return false;
+            }
+            // AXPosition landed the window on `id` before AXSize cancelled:
+            // return it to the user's screen instead of stranding it invisibly.
+            !crate::dismissal::give_back(target, None, None)
+                && windows::physically_on_display(id, target)
+        })
+        .await;
+        if !stranded_on_id {
+            core.update(cx, |c, cx| {
+                if same_lifetime_in(c, id, initial) {
+                    keep_reopened_with_user(c, id, target);
+                    cx.notify();
+                }
+            });
+            return Err(REOPEN_USER_TAKEN_MSG.into());
+        }
+    }
+    placed
 }
 
 /// Move a window onto display `id` and keep it there, stopping immediately
@@ -9130,7 +9199,18 @@ async fn place_and_hold_for_lifetime(
     initial: Option<(crate::model::DisplayKind, u64)>,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
-    place_and_hold_for_lifetime_with(core, target, id, initial, None, None, None, cx).await
+    place_and_hold_for_lifetime_with(
+        core,
+        target,
+        id,
+        initial,
+        None,
+        None,
+        None,
+        ReopenCheck::None,
+        cx,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9142,6 +9222,7 @@ async fn place_and_hold_for_lifetime_with(
     move_auth: Option<MoveAuth>,
     review_source: Option<(DisplayId, bool)>,
     request_seq: Option<u64>,
+    reopen_check: ReopenCheck,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
     let mut outcome = place_once_for_lifetime(
@@ -9152,6 +9233,7 @@ async fn place_and_hold_for_lifetime_with(
         move_auth.clone(),
         review_source,
         request_seq,
+        reopen_check,
         cx,
     )
     .await;
@@ -9201,9 +9283,18 @@ async fn place_and_hold_for_lifetime_with(
         );
         moves += 1;
         stayed = 0;
-        outcome =
-            place_once_for_lifetime(core, target, id, initial, retry_auth, None, request_seq, cx)
-                .await;
+        outcome = place_once_for_lifetime(
+            core,
+            target,
+            id,
+            initial,
+            retry_auth,
+            None,
+            request_seq,
+            reopen_check,
+            cx,
+        )
+        .await;
     }
     if outcome.is_ok() {
         let still_live = core.read_with(cx, |c, _| {
@@ -12043,6 +12134,9 @@ async fn launch_now(
     // The page the agents' instance's pipe opened for this launch, and
     // whether it went into a window on the display that was open already.
     let mut pipe_page: Option<(String, PageWindow)> = None;
+    let mut reopen_started_at: Option<Instant> = None;
+    let mut reopen_outcome: Option<std::sync::mpsc::Receiver<bool>> = None;
+    let mut closed_reopenable: std::collections::HashSet<u32> = std::collections::HashSet::new();
     if asked_for_window {
         launching = Some(note_launching(id, pid));
         match request_running_window(
@@ -12063,100 +12157,158 @@ async fn launch_now(
                 // No window will take the user's focus: what was held goes to
                 // their window, which still has it.
                 finish_key_hold(&mut hold, agent_screen_model::key_hold::End::NoWindow, cx).await;
-                if let RunningWindowStop::Missing("no_new_window" | "menus_unreadable") = stop
-                    && is_url
+                let mut handled_reopen = false;
+                if let RunningWindowStop::Missing(reason) = stop
+                    && target.is_none()
                     && agents.is_none()
-                    && let Some(url) = target
-                    && let Some(window) = held_url_window(core, id, pid, cx).await
+                    && reason == "no_new_window"
                 {
-                    let opened = match open_in_background(
-                        path.clone(),
-                        Some(url.to_string()),
-                        false,
-                        &Start::default(),
-                        cx,
-                    )
-                    .await
-                    {
-                        Some(outcome) => {
-                            cx.background_executor()
-                                .spawn(async move {
-                                    outcome
-                                        .recv_timeout(Duration::from_secs(10))
-                                        .unwrap_or(false)
-                                })
-                                .await
-                        }
-                        None => false,
-                    };
-                    // Give the catch time to place a new window the URL opens.
-                    cx.background_executor()
-                        .timer(Duration::from_millis(500))
-                        .await;
-                    drop(catch);
-                    if !opened {
-                        return Err(ControlError::failed(format!(
-                            "{name} could not open the URL in its window on this display"
-                        )));
-                    }
-                    log::info!(
-                        "launch: {name} has no new window; opened the URL in its window {} on this display",
-                        window.target.window_id
-                    );
-                    return Ok(Launched {
-                        window: Some(window),
-                        was_running: true,
-                        reason: Some("display_window"),
-                        pid: None,
-                        shared: false,
-                        turns: None,
-                    });
-                }
-                drop(catch);
-                // Another session has the app's window: name it, so the
-                // agent asks for that window instead of the user to quit.
-                let turns = match stop {
-                    RunningWindowStop::Missing(
-                        "no_new_window" | "menus_unreadable" | "app_busy",
-                    ) => held_turn(core, id, pid, cx).await,
-                    _ => None,
-                };
-                return match stop {
-                    RunningWindowStop::Failed(err) => Err(err),
-                    RunningWindowStop::Missing(reason) if is_url => {
-                        let next = match (reason, &turns) {
-                            ("just_started" | "still_starting", _) => {
-                                "Wait a few seconds and call launch_app again".to_string()
-                            }
-                            (_, Some(turn)) => format!(
-                                "Another agent session has its window {}: call place_window with that window_id to ask for it, then call launch_app again with the same open to open the URL in that window. Don't ask the user to quit {name}",
-                                turn.w
-                            ),
-                            ("app_busy", None) => format!(
-                                "Ask the user to finish what {name} is showing, then call launch_app again"
-                            ),
-                            _ => format!(
-                                "Ask the user to hand its window over with place_window, then call launch_app again with the same open to open the URL in that window. Or ask the user to quit {name}, then call launch_app again"
-                            ),
+                    let before_snap = before.clone();
+                    let (has_any_window, closed_ids) = off(cx, move || {
+                        let on_screen = cg::on_screen_ids_where(|p, layer, b| {
+                            p == pid && layer == 0 && b.width > 40.0 && b.height > 40.0
+                        });
+                        let listed = ax::windows_minimized(pid);
+                        let away = windows::put_away(|w| w.target.pid == pid && w.layer == 0);
+                        let has_open_or_recorded = !on_screen.is_empty()
+                            || !listed.is_empty()
+                            || away.iter().any(|(w, why)| {
+                                *why != agent_screen_model::placement::PutAway::Closed
+                                    || before_snap.contains(&w.target.window_id)
+                            });
+                        let closed: std::collections::HashSet<u32> = if has_open_or_recorded {
+                            std::collections::HashSet::new()
+                        } else {
+                            away.into_iter().map(|(w, _)| w.target.window_id).collect()
                         };
-                        let mut text = format!(
-                            "{name} is running and can't open a new window now ({reason}), so the URL was not opened. {next}."
-                        );
-                        if let Some(turn) = turns {
-                            text.push('\n');
-                            text.push_str(&window_turn::line(&[turn]));
-                        }
-                        Err(ControlError::failed(text))
-                    }
-                    RunningWindowStop::Missing(reason) => Ok(Launched {
-                        window: None,
+                        (has_open_or_recorded, closed)
+                    })
+                    .await;
+                    if agent_screen_model::launch::should_reopen_windowless(
                         was_running,
-                        reason: Some(reason),
-                        pid: None,
-                        shared: false,
-                        turns,
-                    }),
-                };
+                        target.is_some(),
+                        agents.is_some(),
+                        reason,
+                        has_any_window,
+                    ) {
+                        // Disarm and await AX observer teardown before `open -g`
+                        // so no late notification moves a reopened window behind
+                        // `reopen_guard`, and start the user-activity window
+                        // before sending `open -g` (#413).
+                        if let Some(active_catch) = catch.take() {
+                            active_catch.stop().await;
+                        }
+                        let started_reopen = Instant::now();
+                        if let Some(outcome) =
+                            open_in_background(path.clone(), None, false, &Start::default(), cx)
+                                .await
+                        {
+                            log::info!(
+                                "launch: {name} is running with no open windows; sending background reopen"
+                            );
+                            reopen_started_at = Some(started_reopen);
+                            reopen_outcome = Some(outcome);
+                            closed_reopenable = closed_ids;
+                            handled_reopen = true;
+                        }
+                    }
+                }
+                if !handled_reopen {
+                    if let RunningWindowStop::Missing("no_new_window" | "menus_unreadable") = stop
+                        && is_url
+                        && agents.is_none()
+                        && let Some(url) = target
+                        && let Some(window) = held_url_window(core, id, pid, cx).await
+                    {
+                        let opened = match open_in_background(
+                            path.clone(),
+                            Some(url.to_string()),
+                            false,
+                            &Start::default(),
+                            cx,
+                        )
+                        .await
+                        {
+                            Some(outcome) => {
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        outcome
+                                            .recv_timeout(Duration::from_secs(10))
+                                            .unwrap_or(false)
+                                    })
+                                    .await
+                            }
+                            None => false,
+                        };
+                        // Give the catch time to place a new window the URL opens.
+                        cx.background_executor()
+                            .timer(Duration::from_millis(500))
+                            .await;
+                        drop(catch);
+                        if !opened {
+                            return Err(ControlError::failed(format!(
+                                "{name} could not open the URL in its window on this display"
+                            )));
+                        }
+                        log::info!(
+                            "launch: {name} has no new window; opened the URL in its window {} on this display",
+                            window.target.window_id
+                        );
+                        return Ok(Launched {
+                            window: Some(window),
+                            was_running: true,
+                            reason: Some("display_window"),
+                            pid: None,
+                            shared: false,
+                            turns: None,
+                        });
+                    }
+                    drop(catch);
+                    // Another session has the app's window: name it, so the
+                    // agent asks for that window instead of the user to quit.
+                    let turns = match stop {
+                        RunningWindowStop::Missing(
+                            "no_new_window" | "menus_unreadable" | "app_busy",
+                        ) => held_turn(core, id, pid, cx).await,
+                        _ => None,
+                    };
+                    return match stop {
+                        RunningWindowStop::Failed(err) => Err(err),
+                        RunningWindowStop::Missing(reason) if is_url => {
+                            let next = match (reason, &turns) {
+                                ("just_started" | "still_starting", _) => {
+                                    "Wait a few seconds and call launch_app again".to_string()
+                                }
+                                (_, Some(turn)) => format!(
+                                    "Another agent session has its window {}: call place_window with that window_id to ask for it, then call launch_app again with the same open to open the URL in that window. Don't ask the user to quit {name}",
+                                    turn.w
+                                ),
+                                ("app_busy", None) => format!(
+                                    "Ask the user to finish what {name} is showing, then call launch_app again"
+                                ),
+                                _ => format!(
+                                    "Ask the user to hand its window over with place_window, then call launch_app again with the same open to open the URL in that window. Or ask the user to quit {name}, then call launch_app again"
+                                ),
+                            };
+                            let mut text = format!(
+                                "{name} is running and can't open a new window now ({reason}), so the URL was not opened. {next}."
+                            );
+                            if let Some(turn) = turns {
+                                text.push('\n');
+                                text.push_str(&window_turn::line(&[turn]));
+                            }
+                            Err(ControlError::failed(text))
+                        }
+                        RunningWindowStop::Missing(reason) => Ok(Launched {
+                            window: None,
+                            was_running,
+                            reason: Some(reason),
+                            pid: None,
+                            shared: false,
+                            turns,
+                        }),
+                    };
+                }
             }
         }
     }
@@ -12167,8 +12319,14 @@ async fn launch_now(
     // are all Agent Screen's.
     // Off the main thread: reading a window's document asks the app, which
     // may be busy.
-    let find_ours = |taken: Option<u32>| {
-        let (before, document, page) = (before.clone(), document.clone(), pipe_page.clone());
+    let find_ours = |taken: Option<u32>, reopen_since: Option<Instant>| {
+        let (before, all_before, closed_reopenable, document, page) = (
+            before.clone(),
+            all_before.clone(),
+            closed_reopenable.clone(),
+            document.clone(),
+            pipe_page.clone(),
+        );
         let url = target.filter(|_| is_url).map(String::from);
         async move {
             // The frame of the window that shows the pipe's page now, read
@@ -12196,7 +12354,8 @@ async fn launch_now(
                     ),
                 };
             let in_open_window = matches!(kind, Some(PageWindow::Open | PageWindow::Frameless));
-            windows::all().into_iter().find(|w| {
+            let all = windows::all();
+            if let Some(found) = all.iter().find(|w| {
                 w.target.pid == pid
                     && w.layer == 0
                     && (in_open_window || !before.contains(&w.target.window_id))
@@ -12211,7 +12370,33 @@ async fn launch_now(
                                 .is_some_and(|d| shows_document(w.target, d))
                         },
                     )
-            })
+            }) {
+                return Some(found.clone());
+            }
+            // Background reopen fallback (#413): if the app had no open windows
+            // and created or ordered front a single main window without firing
+            // `AXWindowCreated`, claim it ONLY when the app stayed in the
+            // background (not frontmost), the user did not act in it since
+            // before `open -g`, and exactly one new or previously-closed
+            // layer-0 window appeared.
+            if let Some(since) = reopen_since
+                && taken.is_none()
+            {
+                let mut candidates = all.into_iter().filter(|w| {
+                    w.target.pid == pid
+                        && w.layer == 0
+                        && !before.contains(&w.target.window_id)
+                        && (!all_before.contains(&w.target.window_id)
+                            || closed_reopenable.contains(&w.target.window_id))
+                });
+                if let (Some(only), None) = (candidates.next(), candidates.next())
+                    && app::frontmost_pid() != Some(pid)
+                    && !user_acted_in(pid, since)
+                {
+                    return Some(only);
+                }
+            }
+            None
         }
     };
     let mut gave_up = false;
@@ -12279,6 +12464,16 @@ async fn launch_now(
         if open_failed && taken.is_none() {
             return Err(could_not_open());
         }
+        if let Some(rx) = reopen_outcome.as_ref()
+            && let Ok(ok) = rx.try_recv()
+        {
+            reopen_outcome = None;
+            if !ok && taken.is_none() {
+                catch = None;
+                gave_up = true;
+                break;
+            }
+        }
         // A running app had its chance: stop taking its windows, which may
         // now be the user's.
         if was_running
@@ -12302,7 +12497,11 @@ async fn launch_now(
             gave_up = true;
             break;
         }
-        if let Some(fresh) = cx.background_executor().spawn(find_ours(taken)).await {
+        if let Some(fresh) = cx
+            .background_executor()
+            .spawn(find_ours(taken, reopen_started_at))
+            .await
+        {
             let found = started.elapsed().as_millis();
             let detected = Instant::now();
             // A hold that ended before the window came, on a click or its
@@ -12351,7 +12550,20 @@ async fn launch_now(
                 )),
                 _ => None,
             };
-            let placed = settle(core, fresh.target, id, cx).await?;
+            let placed = if let Some(since) = reopen_started_at {
+                settle_following(
+                    core,
+                    fresh.target,
+                    id,
+                    Follow::Exact,
+                    None,
+                    Some((fresh.target.pid, since)),
+                    cx,
+                )
+                .await?
+            } else {
+                settle(core, fresh.target, id, cx).await?
+            };
             log::debug!(
                 "launch: {name} window at {found} ms, placed at {} ms",
                 started.elapsed().as_millis()
@@ -12645,7 +12857,7 @@ async fn settle(
     id: DisplayId,
     cx: &mut AsyncApp,
 ) -> Result<windows::Window, ControlError> {
-    settle_following(core, target, id, Follow::App, None, cx).await
+    settle_following(core, target, id, Follow::App, None, None, cx).await
 }
 
 /// `settle` for this window only, adopted after the action that started
@@ -12659,7 +12871,58 @@ async fn settle_exact(
     acted: Instant,
     cx: &mut AsyncApp,
 ) -> Result<windows::Window, ControlError> {
-    settle_following(core, target, id, Follow::Exact, Some(acted), cx).await
+    settle_following(core, target, id, Follow::Exact, Some(acted), None, cx).await
+}
+
+/// Windows `launch_app` reopened for a windowless app (#413), with the app's
+/// pid and when the reopen started: unconsented moves from the user's screen
+/// check inside the move lane that the user hasn't activated or used the app
+/// since.
+static REOPENED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<u32, (i32, Instant)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn note_reopened(window: u32, guard: (i32, Instant)) {
+    REOPENED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(window, guard);
+}
+
+pub(crate) fn forget_reopened(window: u32) {
+    REOPENED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&window);
+}
+
+fn reopened_guard(window: u32) -> Option<(i32, Instant)> {
+    REOPENED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&window)
+        .copied()
+}
+
+/// Whether `window` is a reopened window whose app the user has since
+/// activated or used. Blocking.
+pub(crate) fn reopened_user_took(window: u32) -> bool {
+    user_took_reopened(reopened_guard(window))
+}
+
+/// Whether the user activated or used the app of a reopened window since
+/// the reopen. Blocking.
+fn user_took_reopened(guard: Option<(i32, Instant)>) -> bool {
+    guard.is_some_and(|(pid, since)| app::frontmost_pid() == Some(pid) || user_acted_in(pid, since))
+}
+
+/// The user stepped in on a reopened window: it is theirs, as if they took
+/// it back, so no display of the session places it again and Autonomy Mode
+/// treats it as a Kept Window (#413).
+pub(crate) fn keep_reopened_with_user(c: &mut Core, id: DisplayId, target: WindowTarget) {
+    forget_reopened(target.window_id);
+    let _ = c.displays.give_back(id, target);
+    c.autonomy.keep(target.window_id);
 }
 
 async fn settle_following(
@@ -12668,11 +12931,17 @@ async fn settle_following(
     id: DisplayId,
     follow: Follow,
     action: Option<Instant>,
+    reopen_guard: Option<(i32, Instant)>,
     cx: &mut AsyncApp,
 ) -> Result<windows::Window, ControlError> {
-    if !takes_windows(core, id, cx) {
+    let Some(initial) = core.read_with(cx, |c, _| {
+        c.displays
+            .get(id)
+            .filter(|d| d.is_live() && !d.takeover)
+            .map(|d| (d.kind, d.lifetime))
+    }) else {
         return Err(ended_during(core, id, cx));
-    }
+    };
     let superseded = |window: u32| {
         ControlError::failed(format!(
             "a newer action on display {id} came before window {window} moved"
@@ -12682,7 +12951,15 @@ async fn settle_following(
     if !current(action) {
         return Err(superseded(target.window_id));
     }
+    if reopen_guard.is_some() && off(cx, move || user_took_reopened(reopen_guard)).await {
+        return Err(ControlError::failed(
+            "the user activated or interacted with the app before its window reached the display; it stays with them",
+        ));
+    }
     let origin = core.read_with(cx, |c, _| c.displays.adopted_origin(id, target.pid));
+    if let Some(guard) = reopen_guard {
+        note_reopened(target.window_id, guard);
+    }
     claim(core, id, target, origin, cx);
     // AeroSpace may take a placed window back to its own layout a moment
     // later; then look again a while after, and `guard_placed` keeps
@@ -12712,10 +12989,21 @@ async fn settle_following(
                     target.window_id,
                     other.window_id
                 );
+                forget_reopened(target.window_id);
                 target = other;
+                if let Some(guard) = reopen_guard {
+                    note_reopened(target.window_id, guard);
+                }
                 claim(core, id, target, origin, cx);
             }
             Next::Stop => {
+                forget_reopened(target.window_id);
+                core.update(cx, |c, cx| {
+                    if same_lifetime_in(c, id, Some(initial)) {
+                        c.displays.forget_on(id, target.window_id);
+                        cx.notify();
+                    }
+                });
                 return Err(ControlError::failed(format!(
                     "window {} closed before it reached the display",
                     target.window_id
@@ -12732,7 +13020,40 @@ async fn settle_following(
             }
             return Err(superseded(target.window_id));
         }
-        if let Err(e) = place(target, id, cx).await {
+        if reopen_guard.is_some()
+            && off(cx, move || user_took_reopened(reopen_guard)).await
+            && !held(target, id, cx).await
+        {
+            core.update(cx, |c, cx| {
+                if same_lifetime_in(c, id, Some(initial)) {
+                    keep_reopened_with_user(c, id, target);
+                    cx.notify();
+                }
+            });
+            return Err(ControlError::failed(
+                "the user activated or interacted with the app before its window reached the display; it stays with them",
+            ));
+        }
+        let place_res = if let Some(guard) = reopen_guard {
+            place_once_for_lifetime(
+                core,
+                target,
+                id,
+                Some(initial),
+                None,
+                None,
+                None,
+                ReopenCheck::Explicit(guard),
+                cx,
+            )
+            .await
+        } else {
+            place(target, id, cx).await
+        };
+        if let Err(e) = place_res {
+            if reopen_guard.is_some() && e == REOPEN_USER_TAKEN_MSG {
+                return Err(ControlError::failed(e));
+            }
             last_error = Some(e);
         }
         cx.background_executor()
@@ -12748,7 +13069,7 @@ async fn settle_following(
         };
         if let Some(placed) = off(cx, on_display).await {
             if aerospace_takes {
-                guard_placed(core, target, id, cx);
+                guard_placed_with(core, target, id, None, None, reopen_guard, cx);
             }
             // The new app's window takes the keys, not the last one clicked.
             let forwarder = core.update(cx, |c, _| c.forwarder(id));
@@ -12763,6 +13084,26 @@ async fn settle_following(
             }
             return Ok(placed);
         }
+    }
+    if reopen_guard.is_some() {
+        let user_took = off(cx, move || user_took_reopened(reopen_guard)).await;
+        core.update(cx, |c, cx| {
+            if same_lifetime_in(c, id, Some(initial)) {
+                if user_took {
+                    keep_reopened_with_user(c, id, target);
+                } else {
+                    c.displays.forget_on(id, target.window_id);
+                }
+                cx.notify();
+            }
+        });
+        if user_took {
+            return Err(ControlError::failed(REOPEN_USER_TAKEN_MSG));
+        }
+        return Err(ControlError::failed(format!(
+            "the window opened but could not be placed on the display; {}",
+            last_error.unwrap_or_else(|| "the app or window manager kept it elsewhere".into())
+        )));
     }
     // Left where it opened, it would sit on the user's screen.
     let minimized = cx
@@ -12825,15 +13166,17 @@ async fn replacement(
 /// moves it again after that, so it would stay on the user's screen. Stops
 /// once the user takes the window back.
 fn guard_placed(core: &Entity<Core>, target: WindowTarget, id: DisplayId, cx: &mut AsyncApp) {
-    guard_placed_with(core, target, id, None, None, cx);
+    guard_placed_with(core, target, id, None, None, None, cx);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn guard_placed_with(
     core: &Entity<Core>,
     target: WindowTarget,
     id: DisplayId,
     move_auth: Option<MoveAuth>,
     request_seq: Option<u64>,
+    reopen_guard: Option<(i32, Instant)>,
     cx: &mut AsyncApp,
 ) {
     let Some(initial) = core.read_with(cx, |c, _| {
@@ -12931,11 +13274,28 @@ fn guard_placed_with(
                         continue;
                     }
                 }
+                // A reopened window the user has since activated or used stays
+                // with them, and stops being this display's (#413).
+                if reopen_guard.is_some()
+                    && off(cx, move || user_took_reopened(reopen_guard)).await
+                {
+                    core.update(cx, |c, cx| {
+                        if still_ours(c) {
+                            keep_reopened_with_user(c, id, target);
+                            cx.notify();
+                        }
+                    });
+                    log::info!(
+                        "window {} left display {id} after placing; the user has used its app since the reopen, so it stays with them",
+                        target.window_id,
+                    );
+                    return;
+                }
                 log::info!(
                     "window {} left display {id} after placing, for {now:?}; placing again",
                     target.window_id,
                 );
-                let _ = place_once_for_lifetime(
+                let placed = place_once_for_lifetime(
                     &core,
                     target,
                     id,
@@ -12943,9 +13303,18 @@ fn guard_placed_with(
                     move_auth.clone(),
                     None,
                     request_seq,
+                    reopen_guard
+                        .map(ReopenCheck::Explicit)
+                        .unwrap_or(ReopenCheck::None),
                     cx,
                 )
                 .await;
+                if placed.is_err()
+                    && reopen_guard.is_some()
+                    && off(cx, move || user_took_reopened(reopen_guard)).await
+                {
+                    return;
+                }
             }
         }
     })

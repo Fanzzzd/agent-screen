@@ -7136,6 +7136,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Task<bool> {
         let given = self.core.update(cx, |core, cx| {
+            crate::control::agent::forget_reopened(target.window_id);
             let out = core.displays.give_back(id, target);
             // Taken back: no Autonomy Mode takes it again (ADR 0025).
             core.autonomy.keep(target.window_id);
@@ -10037,12 +10038,37 @@ open -a AeroSpace";
                     let Some(marked) = marked else {
                         continue;
                     };
-                    match state.step(window, id, regather::place(frame, own, &users), marked) {
+                    let place = regather::place(frame, own, &users);
+                    match state.step(window, id, place, marked) {
                         Step::Stay => {}
                         Step::Back => log::info!(
                             "window {window} is back on display {id} after the displays changed"
                         ),
                         Step::PutBack => {
+                            if place == regather::Place::Users
+                                && cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        crate::control::agent::reopened_user_took(window)
+                                    })
+                                    .await
+                            {
+                                let _ = this.update(cx, |shell, cx| {
+                                    if shell.regather_owns(generation, id, target, cx) == Some(true)
+                                    {
+                                        shell.core.update(cx, |core, cx| {
+                                            crate::control::agent::keep_reopened_with_user(
+                                                core, id, target,
+                                            );
+                                            cx.notify();
+                                        });
+                                    }
+                                });
+                                log::info!(
+                                    "regather: window {window} fell onto the user's screen; the user has used its app since the reopen, so it stays with them"
+                                );
+                                continue;
+                            }
                             // Decided with the times it went home so far: a
                             // Take Back in its lane meanwhile cancels the
                             // move, and one after it sends the window home.
@@ -10066,7 +10092,17 @@ open -a AeroSpace";
                             let (moved, after) = cx
                                 .background_executor()
                                 .spawn(async move {
-                                    let moved = windows::put_back_unless_returned(target, own, seen);
+                                    let moved = windows::put_back_unless_returned_if(
+                                        target,
+                                        own,
+                                        seen,
+                                        move || {
+                                            place != regather::Place::Users
+                                                || !crate::control::agent::reopened_user_took(
+                                                    window,
+                                                )
+                                        },
+                                    );
                                     let after = regather::place(
                                         cg::routing_window_bounds(target),
                                         cg::display_bounds(id),
@@ -10075,6 +10111,32 @@ open -a AeroSpace";
                                     (moved, after)
                                 })
                                 .await;
+                            if moved.is_err()
+                                && place == regather::Place::Users
+                                && after == regather::Place::Users
+                                && cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        crate::control::agent::reopened_user_took(window)
+                                    })
+                                    .await
+                            {
+                                let _ = this.update(cx, |shell, cx| {
+                                    if shell.regather_owns(generation, id, target, cx) == Some(true)
+                                    {
+                                        shell.core.update(cx, |core, cx| {
+                                            crate::control::agent::keep_reopened_with_user(
+                                                core, id, target,
+                                            );
+                                            cx.notify();
+                                        });
+                                    }
+                                });
+                                log::info!(
+                                    "regather: window {window} stayed on the user's screen; the user used its app since the reopen"
+                                );
+                                continue;
+                            }
                             state.after_put_back(window, id, after);
                             log::info!(
                                 "window {window} fell off display {id} as the displays changed, now at {frame:?}; put back (try {}): {moved:?}",
