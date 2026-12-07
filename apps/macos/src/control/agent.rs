@@ -9236,7 +9236,7 @@ async fn place_once_for_lifetime(
         .background_executor()
         .spawn(async move {
             let valid = move || {
-                let fast_ok = || {
+                let fast_state_ok = || {
                     live_flag.load(std::sync::atomic::Ordering::Acquire)
                         && !forwarder.agent_stopped()
                         && seq_guard
@@ -9251,20 +9251,21 @@ async fn place_once_for_lifetime(
                                 own_handover_serial,
                             )
                         })
-                        && move_auth
-                            .as_ref()
-                            .is_none_or(|auth| auth.allowed_now(target.window_id))
                 };
-                if !fast_ok() {
+                if !fast_state_ok() {
                     return false;
                 }
-                // A reopened window stays with the user once they activate
-                // or use its app, checked inside the move lane. Recheck token,
-                // Hand Over, and ownership record AFTER blocking click/OS
-                // probes so a concurrent Hand Over or onward transfer stops
-                // the next native write immediately (#413).
+                // Run any blocking autonomy/OS probes BEFORE the final
+                // fast ownership & reopen check so a Hand Over or onward
+                // transfer during those probes cancels immediately (#413).
+                if move_auth
+                    .as_ref()
+                    .is_some_and(|auth| !auth.allowed_now(target.window_id))
+                {
+                    return false;
+                }
                 let Some((tok, from_src, allow_from)) = reopen_spec else {
-                    return true;
+                    return fast_state_ok();
                 };
                 if !reopened_can_return(target, tok) {
                     return false;
@@ -9276,7 +9277,7 @@ async fn place_once_for_lifetime(
                             windows::physically_on_display(src, target)
                                 || windows::physically_on_display(id, target)
                         }));
-                allowed && reopened_can_return(target, tok) && fast_ok()
+                allowed && reopened_can_return(target, tok) && fast_state_ok()
             };
             match review_source {
                 Some((src, true)) => {
@@ -9295,40 +9296,58 @@ async fn place_once_for_lifetime(
     {
         // Lane-serialized check & return if AXPosition landed on `id` before
         // AXSize cancelled, gated on `reopened_can_return` + active record
-        // serial so an in-flight/committed Hand Over or onward transfer is
-        // never touched, and skipping if the window still sits on `from_src`
-        // or any Agent Display (#413).
+        // serial AFTER the source-display geometry check, and only returning
+        // `true` when positively confirmed on a physical User Display (#413).
         let off_id_and_ours = off(cx, move || {
             windows::return_reopened_if(target, id, || {
-                reopened_can_return(target, tok)
-                    && expected_record.is_none_or(|(lt, ser)| {
-                        windows::has_record_serial(
-                            id,
-                            lt,
-                            target.window_id,
-                            ser,
-                            own_handover_serial,
-                        )
-                    })
-                    && from_src.is_none_or(|src| !windows::physically_on_display(src, target))
+                let owns_now = || {
+                    reopened_can_return(target, tok)
+                        && expected_record.is_none_or(|(lt, ser)| {
+                            windows::has_record_serial(
+                                id,
+                                lt,
+                                target.window_id,
+                                ser,
+                                own_handover_serial,
+                            )
+                        })
+                };
+                if !owns_now() {
+                    return false;
+                }
+                if from_src.is_some_and(|src| windows::physically_on_display(src, target)) {
+                    return false;
+                }
+                owns_now()
             })
         })
         .await;
         if off_id_and_ours {
-            core.update(cx, |c, cx| {
-                if same_lifetime_in(c, id, initial)
-                    && reopened_can_return(target, tok)
-                    && c.displays.get(id).is_some_and(|d| {
-                        d.handing_over_serial(target.window_id) == own_handover_serial
-                            && expected_record_serial
-                                .is_none_or(|ser| d.record_serial(target.window_id) == Some(ser))
-                    })
-                {
-                    keep_reopened_with_user(c, id, target);
-                    cx.notify();
-                }
+            let committed = core.update(cx, |c, cx| {
+                windows::try_in_window_lane(target.window_id, || {
+                    if same_lifetime_in(c, id, initial)
+                        && reopened_can_return(target, tok)
+                        && c.displays.get(id).is_some_and(|d| {
+                            d.handing_over_serial(target.window_id) == own_handover_serial
+                                && expected_record_serial.is_none_or(|ser| {
+                                    d.record_serial(target.window_id) == Some(ser)
+                                })
+                        })
+                        && windows::confirmed_on_user_display(target)
+                        && reopened_can_return(target, tok)
+                    {
+                        keep_reopened_with_user(c, id, target);
+                        cx.notify();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false)
             });
-            return Err(REOPEN_USER_TAKEN_MSG.into());
+            if committed {
+                return Err(REOPEN_USER_TAKEN_MSG.into());
+            }
         }
     }
     placed
@@ -13710,16 +13729,20 @@ async fn settle_following(
                 .await;
                 if off_id {
                     core.update(cx, |c, cx| {
-                        if same_lifetime_in(c, id, Some(initial))
-                            && reopened_can_return(target, tok)
-                            && c.displays.get(id).is_some_and(|d| {
-                                !d.is_handing_over(target.window_id)
-                                    && d.record_serial(target.window_id) == claimed_serial
-                            })
-                        {
-                            keep_reopened_with_user(c, id, target);
-                            cx.notify();
-                        }
+                        windows::try_in_window_lane(target.window_id, || {
+                            if same_lifetime_in(c, id, Some(initial))
+                                && reopened_can_return(target, tok)
+                                && c.displays.get(id).is_some_and(|d| {
+                                    !d.is_handing_over(target.window_id)
+                                        && d.record_serial(target.window_id) == claimed_serial
+                                })
+                                && windows::confirmed_on_user_display(target)
+                                && reopened_can_return(target, tok)
+                            {
+                                keep_reopened_with_user(c, id, target);
+                                cx.notify();
+                            }
+                        });
                     });
                 }
                 return Err(ControlError::failed(REOPEN_USER_TAKEN_MSG));
@@ -13761,21 +13784,39 @@ async fn settle_following(
                 .find(|w| w.target == target)
         };
         if let Some(placed) = off(cx, on_display).await {
-            if aerospace_takes
-                && claimed_serial.is_none_or(|ser| {
+            let still_owned = move || {
+                claimed_serial.is_none_or(|ser| {
                     windows::has_record_serial(id, initial.1, target.window_id, ser, None)
-                })
-            {
+                }) && reopen_token.is_none_or(|tok| reopened_can_return(target, tok))
+            };
+            if !still_owned() {
+                if reopen_token.is_some() {
+                    return Err(ControlError::failed(
+                        "the window's ownership changed before reopen settled",
+                    ));
+                }
+                return Ok(placed);
+            }
+            if aerospace_takes {
                 guard_placed_with(core, target, id, None, None, reopen_token, cx);
             }
-            // The new app's window takes the keys, not the last one clicked.
-            let forwarder = core.update(cx, |c, _| c.forwarder(id));
-            forwarder.focus(target).await;
-            // A window bigger than the display gets pulled inside.
-            let moved = cx
-                .background_executor()
-                .spawn(async move { windows::keep_inside(id) })
-                .await;
+            // The new app's window takes the keys, not the last one clicked,
+            // only while this display still owns the window (#413).
+            if still_owned() {
+                let forwarder = core.update(cx, |c, _| c.forwarder(id));
+                if still_owned() {
+                    forwarder.focus(target).await;
+                }
+            }
+            // A window bigger than the display gets pulled inside only while
+            // this display still owns it, gated inside the move lane (#413).
+            let moved = if still_owned() {
+                cx.background_executor()
+                    .spawn(async move { windows::keep_inside_window_if(id, target, still_owned) })
+                    .await
+            } else {
+                false
+            };
             if moved && let Some(kept) = off(cx, on_display).await {
                 return Ok(kept);
             }
@@ -13797,16 +13838,20 @@ async fn settle_following(
             .await;
             if off_id {
                 core.update(cx, |c, cx| {
-                    if same_lifetime_in(c, id, Some(initial))
-                        && reopened_can_return(target, tok)
-                        && c.displays.get(id).is_some_and(|d| {
-                            !d.is_handing_over(target.window_id)
-                                && d.record_serial(target.window_id) == claimed_serial
-                        })
-                    {
-                        keep_reopened_with_user(c, id, target);
-                        cx.notify();
-                    }
+                    windows::try_in_window_lane(target.window_id, || {
+                        if same_lifetime_in(c, id, Some(initial))
+                            && reopened_can_return(target, tok)
+                            && c.displays.get(id).is_some_and(|d| {
+                                !d.is_handing_over(target.window_id)
+                                    && d.record_serial(target.window_id) == claimed_serial
+                            })
+                            && windows::confirmed_on_user_display(target)
+                            && reopened_can_return(target, tok)
+                        {
+                            keep_reopened_with_user(c, id, target);
+                            cx.notify();
+                        }
+                    });
                 });
             }
             return Err(ControlError::failed(REOPEN_USER_TAKEN_MSG));
@@ -14021,42 +14066,35 @@ fn guard_placed_with(
                     }
                 }
                 // A reopened window the user has since activated or used stays
-                // with them, and stops being this display's — only after
-                // re-confirming inside the move lane that it did not return to
-                // an Agent Display during the input probe (#413).
-                if let Some(tok) = reopen_token {
-                    let still_off_and_taken = off(cx, move || {
-                        if !reopened_user_took_for(target, Some(tok)) {
-                            return false;
-                        }
-                        windows::in_window_lane(target.window_id, || {
-                            reopened_can_return(target, tok)
-                                && expected_serial.is_none_or(|ser| {
-                                    windows::has_record_serial(
-                                        id,
-                                        initial.1,
-                                        target.window_id,
-                                        ser,
-                                        None,
-                                    )
-                                })
-                                && windows::physical_display_of(target).is_none()
-                        })
-                    })
-                    .await;
-                    if still_off_and_taken {
-                        core.update(cx, |c, cx| {
-                            if still_ours(c) {
+                // with them, and stops being this display's — checking live
+                // location and committing `keep_reopened_with_user` atomically
+                // while holding both `Core` and the per-window lane lock (#413).
+                if let Some(tok) = reopen_token
+                    && off(cx, move || reopened_user_took_for(target, Some(tok))).await
+                {
+                    let committed = core.update(cx, |c, cx| {
+                        windows::try_in_window_lane(target.window_id, || {
+                            if still_ours(c)
+                                && windows::confirmed_on_user_display(target)
+                                && still_ours(c)
+                            {
                                 keep_reopened_with_user(c, id, target);
                                 cx.notify();
+                                true
+                            } else {
+                                false
                             }
-                        });
+                        })
+                        .unwrap_or(false)
+                    });
+                    if committed {
                         log::info!(
                             "window {} left display {id} after placing; the user has used its app since the reopen, so it stays with them",
                             target.window_id,
                         );
                         return;
                     }
+                    continue;
                 }
                 log::info!(
                     "window {} left display {id} after placing, for {now:?}; placing again",

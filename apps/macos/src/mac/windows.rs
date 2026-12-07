@@ -1247,6 +1247,65 @@ pub fn keep_inside(display: DisplayId) -> bool {
     moved
 }
 
+/// Pull `target` inside `display`'s usable area if it overflows, serialized on
+/// `target`'s move lane and re-checking `still_valid()` before and inside the
+/// AX frame write so an ownership change stops the resize (#413). Blocking.
+pub fn keep_inside_window_if(
+    display: DisplayId,
+    target: WindowTarget,
+    still_valid: impl Fn() -> bool,
+) -> bool {
+    LANES.in_lane(target.window_id, || {
+        if !still_valid() {
+            return false;
+        }
+        let area = cg::display_bounds(display);
+        let local = crate::model::usable_area(
+            Rect::new(0.0, 0.0, area.width, area.height),
+            super::menubar_height(display),
+        );
+        let Some(window) = on_display(display)
+            .into_iter()
+            .find(|w| w.target == target && w.layer == 0 && !w.off_display)
+        else {
+            return false;
+        };
+        let kept = window.bounds.kept_inside(&local);
+        if kept == window.bounds || !still_valid() {
+            return false;
+        }
+        ax::set_frame_asked_if(target, kept.offset(area.x, area.y), &still_valid).is_ok()
+    })
+}
+
+/// Positively confirm that `target` (matching both `window_id` and `pid`) is
+/// currently visible on-screen on a physical User Display and NOT on any Agent
+/// Display, closet display, or hidden Space (#413).
+pub fn confirmed_on_user_display(target: WindowTarget) -> bool {
+    let Some(listed) = cg::listed(target.window_id) else {
+        return false;
+    };
+    if listed.pid != target.pid {
+        return false;
+    }
+    let Some(bounds) = cg::routing_window_bounds(target) else {
+        return false;
+    };
+    let online = online_display_areas();
+    if agent_screen_model::arrangement::effective_agent_display(&bounds, &online, None).is_some() {
+        return false;
+    }
+    let users: Vec<Rect> = online
+        .iter()
+        .filter(|&&(d, _, is_agent)| {
+            !is_agent && cg::window_display_role(d) == crate::model::DisplayRole::User
+        })
+        .map(|&(_, area, _)| area)
+        .collect();
+    agent_screen_model::regather::place(Some(bounds), Rect::default(), &users)
+        == agent_screen_model::regather::Place::Users
+}
+
 pub fn find(window_id: u32) -> Option<Window> {
     all().into_iter().find(|w| w.target.window_id == window_id)
 }
@@ -1392,6 +1451,35 @@ impl Lanes {
             lanes.remove(&window);
         }
         out
+    }
+
+    /// Non-blocking version of `in_lane`: acquires the per-window lane only if
+    /// no move is currently holding it, so main-thread model updates can check
+    /// live location and commit `keep_reopened_with_user` atomically without
+    /// ever blocking or deadlocking (#413).
+    fn try_in_lane<T>(&self, window: u32, f: impl FnOnce() -> T) -> Option<T> {
+        let lane = self
+            .lanes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(window)
+            .or_default()
+            .clone();
+        let held = match lane.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let out = f();
+        drop(held);
+        let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        if lanes
+            .get(&window)
+            .is_some_and(|l| std::sync::Arc::strong_count(l) == 2)
+        {
+            lanes.remove(&window);
+        }
+        Some(out)
     }
 
     /// How many times a window went home so far. Never waits for an OS call.
@@ -1569,10 +1657,10 @@ pub fn put_back_unless_returned_if(
 /// per-window move lane while `still_ours()` holds (so a newer Hand Over is
 /// never disturbed). Returns `true` when `still_ours()` holds and the window
 /// is confirmed off `from_display` (#413). Blocking.
-/// Run `f` serialized on `window`'s per-window move lane so location and
-/// ownership checks never race an in-flight move or Take Back (#413). Blocking.
-pub fn in_window_lane<T>(window: u32, f: impl FnOnce() -> T) -> T {
-    LANES.in_lane(window, f)
+/// Non-blocking per-window lane guard for main-thread ownership commits:
+/// returns `None` if a background move currently holds `window`'s lane (#413).
+pub fn try_in_window_lane<T>(window: u32, f: impl FnOnce() -> T) -> Option<T> {
+    LANES.try_in_lane(window, f)
 }
 
 /// Whether `window` (belonging to `expected_pid`) is still off `expected_space`
@@ -1607,9 +1695,9 @@ pub fn still_stray_on_space(
 /// inside the per-window move lane if an aborted placement landed on
 /// `from_display`, gated on `still_ours()` before and after the AX write so an
 /// in-flight or committed Hand Over is never touched. Returns `true` only when
-/// `still_ours()` still holds and the window is off `from_display` and off
-/// every Agent Display (never treating a window still on its source Agent
-/// Display as returned to the user's screen) (#413). Blocking.
+/// the window is positively confirmed on-screen on a physical User Display (and
+/// off `from_display` and every Agent Display) AND `still_ours()` holds right
+/// after (#413). Blocking.
 pub fn return_reopened_if(
     target: WindowTarget,
     from_display: DisplayId,
@@ -1620,13 +1708,13 @@ pub fn return_reopened_if(
             return false;
         }
         if !physically_on_display(from_display, target) {
-            return physical_display_of(target).is_none() && still_ours();
+            return confirmed_on_user_display(target) && still_ours();
         }
         let main = cg::display_bounds(cg::main_display());
         let _ = ax::move_into_if(target, main, &still_ours);
-        still_ours()
-            && !physically_on_display(from_display, target)
-            && physical_display_of(target).is_none()
+        !physically_on_display(from_display, target)
+            && confirmed_on_user_display(target)
+            && still_ours()
     })
 }
 
@@ -1892,9 +1980,9 @@ pub fn place_if(
             return Err("the display ended".into());
         }
         // AeroSpace doesn't manage panels, such as an Open panel, and
-        // learns of a new window a moment late: move those directly. Verify
-        // PID ownership right before moving by numeric window ID (#413).
-        let aero_valid = || still_valid() && pid_matches();
+        // learns of a new window a moment late: move those directly. Run the
+        // CG PID check BEFORE the final `still_valid()` ownership check (#413).
+        let aero_valid = || pid_matches() && still_valid();
         let Err(refused) = aerospace.move_to_monitor_if(target.window_id, &monitor, aero_valid)
         else {
             return Ok(());
