@@ -1503,9 +1503,11 @@ pub fn place_stranded_on_review_if(
         if !still_valid() {
             return Err("the display ended".into());
         }
-        place_if(target, display, screen_name, &still_valid)?;
-        LANES.state().returned.remove(&target.window_id);
-        Ok(())
+        let result = place_if(target, display, screen_name, &still_valid);
+        if result.is_ok() || physically_on_display(display, target) {
+            LANES.state().returned.remove(&target.window_id);
+        }
+        result
     })
 }
 
@@ -1618,7 +1620,17 @@ pub fn place_handed_over_if(
     seen: u64,
     still_valid: impl Fn() -> bool,
 ) -> Result<Option<Rect>, String> {
-    LANES.unless_returned_since(target.window_id, seen, true, || {
+    LANES.in_lane(target.window_id, || {
+        if LANES
+            .state()
+            .count
+            .get(&target.window_id)
+            .copied()
+            .unwrap_or(0)
+            != seen
+        {
+            return Err("the user took the window back meanwhile".into());
+        }
         if !still_valid() {
             return Err("the display ended".into());
         }
@@ -1644,6 +1656,9 @@ pub fn place_handed_over_if(
             if let Err(e) = put_back(target, home) {
                 log::warn!("window {}: {e}", target.window_id);
             }
+        }
+        if placed.is_ok() || physically_on_display(display, target) {
+            LANES.state().returned.remove(&target.window_id);
         }
         placed.map(|()| docked)
     })

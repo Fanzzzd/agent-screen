@@ -1547,7 +1547,9 @@ impl Core {
                         .displays
                         .get(id)
                         .is_some_and(|d| {
-                            d.lifetime == from_lifetime && d.handovers().contains(&target)
+                            d.lifetime == from_lifetime
+                                && d.handovers().contains(&target)
+                                && !core.displays.turn_leaving(id).contains(&window)
                         })
                         .then(|| core.displays.give_back(id, target))
                         .flatten();
@@ -1957,6 +1959,28 @@ impl Core {
             self.window_waits.remove(&id);
             cx.notify();
         }
+    }
+
+    /// Atomically remove wait `serial` on display `id` when Auto commits to
+    /// moving the window (#414). Returns `true` only if that exact wait was
+    /// still present and unanswered, so a `Keep`/`HandOver` answer or wait
+    /// replacement that landed earlier is still observed by the caller.
+    pub fn take_unanswered_window_wait(
+        &mut self,
+        id: DisplayId,
+        serial: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self
+            .window_waits
+            .get(&id)
+            .is_some_and(|w| w.serial == serial)
+        {
+            return false;
+        }
+        let removed = self.window_waits.remove(&id);
+        cx.notify();
+        removed.is_some_and(|w| !w.answered())
     }
 
     /// The user answered display `id`'s waiting line. When `expected_serial` is

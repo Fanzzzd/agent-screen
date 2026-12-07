@@ -1434,7 +1434,8 @@ impl<H> Displays<H> {
     }
 
     fn leaves_by_turn(&self, id: DisplayId, w: WindowId, s: &Slot) -> bool {
-        s.holder == id && (s.moving || self.turn_on_end(w, s, 0) != Next::Stay)
+        (s.holder == id && (s.moving || self.turn_on_end(w, s, 0) != Next::Stay))
+            || (s.moving && s.moving_to == Some(id))
     }
 
     /// Rule 15: display `id` still has windows that go on by turn, or one
@@ -3514,5 +3515,43 @@ mod tests {
         assert!(d.turns.move_epoch(7) > epoch7_1);
         assert!(d.turns.move_epoch(8) > epoch8_1);
         assert_eq!(d.turns.move_epoch(9), epoch9_0);
+    }
+
+    #[test]
+    fn ending_destination_during_inflight_visit_keeps_window_on_turn() {
+        let mut d = sessions();
+        let w = 91;
+        let t = WindowTarget {
+            window_id: w,
+            pid: 30,
+        };
+        d.get_mut(7).unwrap().claim(t, Origin::HandedOver, None);
+        d.turns.set_turn(7, w, 30, "WeCom", Turn::Free);
+        d.turn_join_with_intent(w, 7, 30, "WeCom", 8, Intent::default(), 1_000);
+        let moved = d.turn_transfer(7, 8, t, "WeCom", 1_100).unwrap();
+
+        // While the visit transfer 7 -> 8 is settling, ending display 8 must
+        // treat `w` as turn-leaving so `return_handovers` does not send it home
+        // or erase its visit return obligation.
+        assert!(d.turn_leaving(8).contains(&w));
+        assert!(d.turn_waits_on(8));
+
+        // Once `turn_moved_if` commits the landed visit onto ended display 8,
+        // `turn_next` immediately schedules its return back to display 7.
+        d.finish_transfer(&moved);
+        let _ = d.end(8, crate::model::EndReason::Finished);
+        d.turns.display_ended(8);
+        assert!(d.turn_moved_if(
+            w,
+            8,
+            Why::Free,
+            None,
+            1_200,
+            moved.move_token,
+            Some(moved.from_lifetime),
+        ));
+        assert_eq!(d.turn_next(w, 1_200), Next::Back(7, Why::End));
+        assert!(d.turn_leaving(8).contains(&w));
+        assert!(d.turn_waits_on(8));
     }
 }

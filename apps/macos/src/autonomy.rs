@@ -290,6 +290,10 @@ impl WindowWait {
     pub fn answer(&mut self, answer: WaitAnswer) -> bool {
         self.answer.take().is_some_and(|tx| tx.send(answer).is_ok())
     }
+
+    pub fn answered(&self) -> bool {
+        self.answer.is_none()
+    }
 }
 
 /// Why the mode left a Window Request to the user, for its card's line.

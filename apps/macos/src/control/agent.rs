@@ -6012,15 +6012,23 @@ async fn wait_for_window(
         }
         match autonomy::decide(mode, autonomy::Crossing::UserWindow, subject, &hands) {
             autonomy::Decision::Go => {
-                // Remove the wait synchronously on the main thread and check
-                // one last time for a Keep/HandOver answer before starting the
-                // move, so Keep can never be accepted once Auto commits (#414).
-                core.update(cx, |c, cx| c.end_window_wait(id, serial, cx));
-                match answer.try_recv() {
-                    Ok(None) => {}
-                    ready => {
-                        buffered_answer = Some(ready);
-                        continue;
+                // Remove the wait synchronously on the main thread before moving.
+                // Returns `true` only if `(id, serial)` was still present and
+                // unanswered; otherwise a Keep/HandOver answer or replacement
+                // already landed and must be handled instead (#414).
+                let unclaimed =
+                    core.update(cx, |c, cx| c.take_unanswered_window_wait(id, serial, cx));
+                if !unclaimed {
+                    match answer.try_recv() {
+                        Ok(None) => {
+                            break Err(ControlError::failed(format!(
+                                "your request for the {app} window was withdrawn: you asked for another window"
+                            )));
+                        }
+                        ready => {
+                            buffered_answer = Some(ready);
+                            continue;
+                        }
                     }
                 }
                 break take_by_mode(core, id, initial, window.clone(), mode, Some(seq), cx)
