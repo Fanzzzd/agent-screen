@@ -7136,6 +7136,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Task<bool> {
         let given = self.core.update(cx, |core, cx| {
+            crate::control::agent::forget_reopened(target.window_id);
             let out = core.displays.give_back(id, target);
             // Taken back: no Autonomy Mode takes it again (ADR 0025).
             core.autonomy.keep(target.window_id);
@@ -9561,6 +9562,10 @@ impl Shell {
                             .displays
                             .hand_over(id, target, &Authority::User, home)
                             .ok()?;
+                        // Block any in-flight reopen rollback from moving this
+                        // window while this explicit Hand Over is running (#413).
+                        let handover_guard =
+                            crate::control::agent::begin_reopen_handover(target.window_id);
                         cx.notify();
                         // A Take Back after this wins over the move.
                         Some((
@@ -9569,12 +9574,13 @@ impl Shell {
                             lt,
                             live_flag,
                             seq_guard,
+                            handover_guard,
                         ))
                     })
                 })
                 .ok()
                 .flatten();
-            let Some((ticket, seen, lt, live_flag, seq_guard)) = claimed else {
+            let Some((ticket, seen, lt, live_flag, seq_guard, _handover_guard)) = claimed else {
                 return;
             };
             let placed = cx
@@ -9611,8 +9617,10 @@ impl Shell {
                     }
                     let landed = core.displays.commit_hand_over(id, &ticket, named);
                     if landed {
-                        // The user's own Handover: no longer a Kept Window.
+                        // The user's own Handover: no longer a Kept Window or
+                        // an unconsented reopened window (#413).
                         core.autonomy.release(target.window_id);
+                        crate::control::agent::forget_reopened(target.window_id);
                         // Handed over again: the app's late windows are the
                         // agent's to have, not to send back.
                         core.returning
@@ -10018,6 +10026,79 @@ open -a AeroSpace";
                         })
                         .await;
                     if on_hidden_space {
+                        let (reopen_tok, expected_serial) = this
+                            .update(cx, |shell, cx| {
+                                let serial = shell
+                                    .core
+                                    .read(cx)
+                                    .displays
+                                    .get(id)
+                                    .and_then(|d| d.record_serial(window));
+                                (crate::control::agent::reopened_token(target), serial)
+                            })
+                            .unwrap_or((None, None));
+                        if let Some(tok) = reopen_tok
+                            && cx
+                                .background_executor()
+                                .spawn(async move {
+                                    crate::control::agent::reopened_user_took_for(target, Some(tok))
+                                })
+                                .await
+                        {
+                            // Verify live hidden-Space status and commit
+                            // `keep_reopened_with_user` atomically while
+                            // holding both `Core` and the per-window lane lock
+                            // so a returning window is never dropped (#413).
+                            let kept = this
+                                .update(cx, |shell, cx| {
+                                    windows::try_in_window_lane(window, || {
+                                        let owns = shell.regather_owns(generation, id, target, cx)
+                                            == Some(true)
+                                            && crate::control::agent::reopened_can_return(
+                                                target, tok,
+                                            )
+                                            && shell.core.read(cx).displays.get(id).is_some_and(
+                                                |d| {
+                                                    !d.is_handing_over(window)
+                                                        && d.record_serial(window)
+                                                            == expected_serial
+                                                },
+                                            );
+                                        if !owns {
+                                            return false;
+                                        }
+                                        let frame = cg::routing_window_bounds(target);
+                                        let (held, unshown) = cg::spaces(window);
+                                        let still_hidden = frame.is_none()
+                                            && held > 0
+                                            && unshown > 0
+                                            && windows::physical_display_of(target).is_none();
+                                        if still_hidden
+                                            && crate::control::agent::reopened_can_return(
+                                                target, tok,
+                                            )
+                                        {
+                                            shell.core.update(cx, |core, cx| {
+                                                crate::control::agent::keep_reopened_with_user(
+                                                    core, id, target,
+                                                );
+                                                cx.notify();
+                                            });
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    })
+                                    .unwrap_or(false)
+                                })
+                                .unwrap_or(false);
+                            if kept {
+                                log::info!(
+                                    "regather: window {window} is on a hidden Space; the user used its app since the reopen, so it stays with them"
+                                );
+                                continue;
+                            }
+                        }
                         log::debug!(
                             "regather: window {window} of display {id} is still on a hidden Space; keeping record"
                         );
@@ -10037,12 +10118,95 @@ open -a AeroSpace";
                     let Some(marked) = marked else {
                         continue;
                     };
-                    match state.step(window, id, regather::place(frame, own, &users), marked) {
+                    let place = regather::place(frame, own, &users);
+                    match state.step(window, id, place, marked) {
                         Step::Stay => {}
                         Step::Back => log::info!(
                             "window {window} is back on display {id} after the displays changed"
                         ),
                         Step::PutBack => {
+                            let (reopen_tok, expected_serial, display_lifetime) = this
+                                .update(cx, |shell, cx| {
+                                    let d = shell.core.read(cx).displays.get(id);
+                                    let serial = d.and_then(|d| d.record_serial(window));
+                                    let lifetime = d.map(|d| d.lifetime);
+                                    (crate::control::agent::reopened_token(target), serial, lifetime)
+                                })
+                                .unwrap_or((None, None, None));
+                            #[derive(Clone, Copy, PartialEq, Eq)]
+                            enum UsersReopenCheck {
+                                Proceed,
+                                KeepWithUser,
+                                Abort,
+                            }
+                            if place == regather::Place::Users
+                                && let Some(tok) = reopen_tok
+                                && cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        crate::control::agent::reopened_user_took_for(
+                                            target,
+                                            Some(tok),
+                                        )
+                                    })
+                                    .await
+                            {
+                                // Check live user-display location and commit
+                                // `keep_reopened_with_user` atomically while
+                                // holding both `Core` and the per-window lane
+                                // lock (#413).
+                                let decision = this
+                                    .update(cx, |shell, cx| {
+                                        windows::try_in_window_lane(window, || {
+                                            let owns = shell.regather_owns(
+                                                generation, id, target, cx,
+                                            ) == Some(true)
+                                                && crate::control::agent::reopened_can_return(
+                                                    target, tok,
+                                                )
+                                                && shell.core.read(cx).displays.get(id).is_some_and(
+                                                    |d| {
+                                                        !d.is_handing_over(window)
+                                                            && d.record_serial(window)
+                                                                == expected_serial
+                                                    },
+                                                );
+                                            if !owns {
+                                                return UsersReopenCheck::Abort;
+                                            }
+                                            if windows::confirmed_on_user_display(target)
+                                                && crate::control::agent::reopened_can_return(
+                                                    target, tok,
+                                                )
+                                            {
+                                                shell.core.update(cx, |core, cx| {
+                                                    crate::control::agent::keep_reopened_with_user(
+                                                        core, id, target,
+                                                    );
+                                                    cx.notify();
+                                                });
+                                                return UsersReopenCheck::KeepWithUser;
+                                            }
+                                            if windows::physical_display_of(target).is_some() {
+                                                UsersReopenCheck::Abort
+                                            } else {
+                                                UsersReopenCheck::Proceed
+                                            }
+                                        })
+                                        .unwrap_or(UsersReopenCheck::Abort)
+                                    })
+                                    .unwrap_or(UsersReopenCheck::Abort);
+                                match decision {
+                                    UsersReopenCheck::KeepWithUser => {
+                                        log::info!(
+                                            "regather: window {window} fell onto the user's screen; the user has used its app since the reopen, so it stays with them"
+                                        );
+                                        continue;
+                                    }
+                                    UsersReopenCheck::Abort => continue,
+                                    UsersReopenCheck::Proceed => {}
+                                }
+                            }
                             // Decided with the times it went home so far: a
                             // Take Back in its lane meanwhile cancels the
                             // move, and one after it sends the window home.
@@ -10063,10 +10227,65 @@ open -a AeroSpace";
                             // Where the move left it, read at once: home
                             // now and on the user's screen at a later pass,
                             // its app moved it away.
+                            let users_for_lane = users.clone();
                             let (moved, after) = cx
                                 .background_executor()
                                 .spawn(async move {
-                                    let moved = windows::put_back_unless_returned(target, own, seen);
+                                    let moved = windows::put_back_unless_returned_if(
+                                        target,
+                                        own,
+                                        seen,
+                                        move || {
+                                            let (Some(ser), Some(lt)) =
+                                                (expected_serial, display_lifetime)
+                                            else {
+                                                return false;
+                                            };
+                                            if !windows::has_record_serial(id, lt, window, ser, None)
+                                            {
+                                                return false;
+                                            }
+                                            let Some(tok) = reopen_tok else {
+                                                return true;
+                                            };
+                                            if !crate::control::agent::reopened_can_return(
+                                                target, tok,
+                                            ) {
+                                                return false;
+                                            }
+                                            let user_took =
+                                                crate::control::agent::reopened_user_took_for(
+                                                    target,
+                                                    Some(tok),
+                                                );
+                                            if !crate::control::agent::reopened_can_return(
+                                                target, tok,
+                                            ) || !windows::has_record_serial(
+                                                id, lt, window, ser, None,
+                                            ) {
+                                                return false;
+                                            }
+                                            if !user_took {
+                                                return true;
+                                            }
+                                            // Live location check inside the
+                                            // move lane so a window that moved
+                                            // onto the user's screen while
+                                            // waiting is never pulled away (#413).
+                                            let live_place = regather::place(
+                                                cg::routing_window_bounds(target),
+                                                cg::display_bounds(id),
+                                                &users_for_lane,
+                                            );
+                                            live_place != regather::Place::Users
+                                                && crate::control::agent::reopened_can_return(
+                                                    target, tok,
+                                                )
+                                                && windows::has_record_serial(
+                                                    id, lt, window, ser, None,
+                                                )
+                                        },
+                                    );
                                     let after = regather::place(
                                         cg::routing_window_bounds(target),
                                         cg::display_bounds(id),
@@ -10075,6 +10294,76 @@ open -a AeroSpace";
                                     (moved, after)
                                 })
                                 .await;
+                            if moved.is_err()
+                                && let (Some(tok), Some(ser), Some(lt)) =
+                                    (reopen_tok, expected_serial, display_lifetime)
+                                && cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        crate::control::agent::reopened_user_took_for(
+                                            target,
+                                            Some(tok),
+                                        )
+                                    })
+                                    .await
+                            {
+                                let off_id = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        windows::return_reopened_if(target, id, || {
+                                            crate::control::agent::reopened_can_return(target, tok)
+                                                && windows::has_record_serial(
+                                                    id, lt, window, ser, None,
+                                                )
+                                        })
+                                    })
+                                    .await;
+                                if off_id {
+                                    let committed = this
+                                        .update(cx, |shell, cx| {
+                                            windows::try_in_window_lane(window, || {
+                                                if shell.regather_owns(generation, id, target, cx)
+                                                    == Some(true)
+                                                    && crate::control::agent::reopened_can_return(
+                                                        target, tok,
+                                                    )
+                                                    && shell
+                                                        .core
+                                                        .read(cx)
+                                                        .displays
+                                                        .get(id)
+                                                        .is_some_and(|d| {
+                                                            !d.is_handing_over(window)
+                                                                && d.record_serial(window)
+                                                                    == expected_serial
+                                                        })
+                                                    && windows::confirmed_on_user_display(target)
+                                                    && crate::control::agent::reopened_can_return(
+                                                        target, tok,
+                                                    )
+                                                {
+                                                    shell.core.update(cx, |core, cx| {
+                                                        crate::control::agent::keep_reopened_with_user(
+                                                            core, id, target,
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            })
+                                            .unwrap_or(false)
+                                        })
+                                        .unwrap_or(false);
+                                    if committed {
+                                        log::info!(
+                                            "regather: window {window} stayed with the user; the user used its app since the reopen"
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
                             state.after_put_back(window, id, after);
                             log::info!(
                                 "window {window} fell off display {id} as the displays changed, now at {frame:?}; put back (try {}): {moved:?}",
@@ -10085,6 +10374,7 @@ open -a AeroSpace";
                             log::warn!(
                                 "window {window} of display {id} is gone after the displays changed, in no window list twice: its app closed it"
                             );
+                            crate::control::agent::forget_reopened_for_pid(target);
                             if owns(&this, cx) == Some(true) {
                                 let _ = this.update(cx, |shell, cx| shell.regather_forget(id, window, cx));
                             }
@@ -10327,12 +10617,128 @@ open -a AeroSpace";
                         let Some((id, pid, uuid, seen)) = entry else {
                             continue;
                         };
+                        let target = WindowTarget {
+                            pid,
+                            window_id: window,
+                        };
+                        let (reopen_tok, expected_serial, display_lifetime) = this
+                            .update(cx, |shell, cx| {
+                                let d = shell.core.read(cx).displays.get(id);
+                                let serial = d.and_then(|d| d.record_serial(window));
+                                let lifetime = d.map(|d| d.lifetime);
+                                (crate::control::agent::reopened_token(target), serial, lifetime)
+                            })
+                            .unwrap_or((None, None, None));
+                        if let Some(tok) = reopen_tok
+                            && cx
+                                .background_executor()
+                                .spawn(async move {
+                                    crate::control::agent::reopened_user_took_for(
+                                        target,
+                                        Some(tok),
+                                    )
+                                })
+                                .await
+                        {
+                            let uuid_check = uuid.clone();
+                            let kept = this
+                                .update(cx, |shell, cx| {
+                                    windows::try_in_window_lane(window, || {
+                                        let owns = crate::control::agent::reopened_can_return(
+                                            target, tok,
+                                        ) && shell
+                                            .core
+                                            .read(cx)
+                                            .displays
+                                            .space_eligible()
+                                            .get(&window)
+                                            == Some(&(id, pid))
+                                            && shell.core.read(cx).displays.get(id).is_some_and(
+                                                |d| {
+                                                    !d.is_handing_over(window)
+                                                        && d.record_serial(window)
+                                                            == expected_serial
+                                                },
+                                            );
+                                        if !owns {
+                                            return false;
+                                        }
+                                        let still_stray = windows::physical_display_of(target)
+                                            .is_none()
+                                            && windows::still_stray_on_space(
+                                                window,
+                                                pid,
+                                                &uuid_check,
+                                                space,
+                                            );
+                                        if still_stray
+                                            && crate::control::agent::reopened_can_return(
+                                                target, tok,
+                                            )
+                                        {
+                                            shell.space_moves.forget(window, space);
+                                            shell.core.update(cx, |core, cx| {
+                                                crate::control::agent::keep_reopened_with_user(
+                                                    core, id, target,
+                                                );
+                                                cx.notify();
+                                            });
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    })
+                                    .unwrap_or(false)
+                                })
+                                .unwrap_or(false);
+                            if kept {
+                                log::info!(
+                                    "spaces: window {window} stays on its Space; the user used its app since the reopen"
+                                );
+                                continue;
+                            }
+                        }
                         let epoch_ref = space_epoch.clone();
+                        let uuid_move = uuid.clone();
                         let outcome = cx
                             .background_executor()
                             .spawn(async move {
-                                windows::move_to_space_unless_returned(
-                                    window, id, pid, &uuid, space, seen, &epoch_ref, epoch,
+                                windows::move_to_space_unless_returned_if(
+                                    window,
+                                    id,
+                                    pid,
+                                    &uuid_move,
+                                    space,
+                                    seen,
+                                    &epoch_ref,
+                                    epoch,
+                                    move || {
+                                        let (Some(ser), Some(lt)) =
+                                            (expected_serial, display_lifetime)
+                                        else {
+                                            return false;
+                                        };
+                                        if !windows::has_record_serial(id, lt, window, ser, None) {
+                                            return false;
+                                        }
+                                        let Some(tok) = reopen_tok else {
+                                            return true;
+                                        };
+                                        if !crate::control::agent::reopened_can_return(target, tok)
+                                        {
+                                            return false;
+                                        }
+                                        let user_took =
+                                            crate::control::agent::reopened_user_took_for(
+                                                target,
+                                                Some(tok),
+                                            );
+                                        !user_took
+                                            && crate::control::agent::reopened_can_return(
+                                                target, tok,
+                                            )
+                                            && windows::has_record_serial(id, lt, window, ser, None)
+                                    },
                                 )
                             })
                             .await;
@@ -10343,8 +10749,60 @@ open -a AeroSpace";
                                 );
                             }
                             windows::SpaceMove::Skipped => {
-                                let _ = this.update(cx, |shell, _| {
+                                let user_took = if let Some(tok) = reopen_tok {
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            crate::control::agent::reopened_user_took_for(
+                                                target,
+                                                Some(tok),
+                                            )
+                                        })
+                                        .await
+                                } else {
+                                    false
+                                };
+                                let uuid_skip = uuid.clone();
+                                let _ = this.update(cx, |shell, cx| {
                                     shell.space_moves.forget(window, space);
+                                    if user_took && let Some(tok) = reopen_tok {
+                                        windows::try_in_window_lane(window, || {
+                                            let owns = crate::control::agent::reopened_can_return(
+                                                target, tok,
+                                            ) && shell
+                                                .core
+                                                .read(cx)
+                                                .displays
+                                                .space_eligible()
+                                                .get(&window)
+                                                == Some(&(id, pid))
+                                                && shell
+                                                    .core
+                                                    .read(cx)
+                                                    .displays
+                                                    .get(id)
+                                                    .is_some_and(|d| {
+                                                        !d.is_handing_over(window)
+                                                            && d.record_serial(window)
+                                                                == expected_serial
+                                                    });
+                                            if owns
+                                                && windows::physical_display_of(target).is_none()
+                                                && windows::still_stray_on_space(
+                                                    window, pid, &uuid_skip, space,
+                                                )
+                                                && crate::control::agent::reopened_can_return(
+                                                    target, tok,
+                                                )
+                                            {
+                                                shell.core.update(cx, |core, cx| {
+                                                    crate::control::agent::keep_reopened_with_user(
+                                                        core, id, target,
+                                                    );
+                                                    cx.notify();
+                                                });
+                                            }
+                                        });
+                                    }
                                 });
                             }
                             windows::SpaceMove::Unavailable => {

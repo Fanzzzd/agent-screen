@@ -778,12 +778,36 @@ static RECORDED_OWNERS: LazyLock<Arc<RwLock<BTreeMap<u32, DisplayId>>>> =
 static SPACE_ELIGIBLE: LazyLock<Arc<RwLock<agent_screen_model::model::SpaceEligibleMap>>> =
     LazyLock::new(|| Arc::new(RwLock::new(BTreeMap::new())));
 
+static RECORDED_SERIALS: LazyLock<Arc<RwLock<agent_screen_model::model::RecordSerialsMap>>> =
+    LazyLock::new(|| Arc::new(RwLock::new(BTreeMap::new())));
+
 pub fn recorded_owners_handle() -> Arc<RwLock<BTreeMap<u32, DisplayId>>> {
     RECORDED_OWNERS.clone()
 }
 
 pub fn space_eligible_handle() -> Arc<RwLock<agent_screen_model::model::SpaceEligibleMap>> {
     SPACE_ELIGIBLE.clone()
+}
+
+pub fn record_serials_handle() -> Arc<RwLock<agent_screen_model::model::RecordSerialsMap>> {
+    RECORDED_SERIALS.clone()
+}
+
+/// Whether `(display, window_id)` still holds an active (not returned, not
+/// given away) record on `lifetime` with `record_serial` and exact
+/// `handing_over_serial` (`None` when no Hand Over/transfer is in flight) (#413).
+pub fn has_record_serial(
+    display: DisplayId,
+    lifetime: u64,
+    window_id: u32,
+    record_serial: u64,
+    handing_over_serial: Option<u64>,
+) -> bool {
+    RECORDED_SERIALS
+        .read()
+        .ok()
+        .and_then(|g| g.get(&(display, window_id)).copied())
+        == Some((lifetime, record_serial, handing_over_serial))
 }
 
 pub fn space_eligible_owner(window_id: u32) -> Option<(DisplayId, i32)> {
@@ -1223,6 +1247,66 @@ pub fn keep_inside(display: DisplayId) -> bool {
     moved
 }
 
+/// Pull `target` inside `display`'s usable area if it overflows, serialized on
+/// `target`'s move lane and re-checking `still_valid()` before and inside the
+/// AX frame write so an ownership change stops the resize (#413). Blocking.
+pub fn keep_inside_window_if(
+    display: DisplayId,
+    target: WindowTarget,
+    still_valid: impl Fn() -> bool,
+) -> bool {
+    LANES.in_lane(target.window_id, || {
+        if !still_valid() {
+            return false;
+        }
+        let area = cg::display_bounds(display);
+        let local = crate::model::usable_area(
+            Rect::new(0.0, 0.0, area.width, area.height),
+            super::menubar_height(display),
+        );
+        let Some(window) = on_display(display)
+            .into_iter()
+            .find(|w| w.target == target && w.layer == 0 && !w.off_display)
+        else {
+            return false;
+        };
+        let kept = window.bounds.kept_inside(&local);
+        if kept == window.bounds || !still_valid() {
+            return false;
+        }
+        ax::set_frame_asked_if(target, kept.offset(area.x, area.y), &still_valid).is_ok()
+    })
+}
+
+/// Positively confirm that `target` (matching both `window_id` and `pid`) is
+/// currently visible on-screen on a physical User Display and NOT on any Agent
+/// Display, closet display, minimized, or on a hidden Space (#413).
+pub fn confirmed_on_user_display(target: WindowTarget) -> bool {
+    // Require a PID-matched ON-SCREEN window entry (excluding minimized and
+    // hidden-Space windows whose stale bounds remain in `cg::listed` /
+    // `routing_window_bounds`) (#413).
+    let Some(bounds) = cg::on_screen_where(|pid, _, _| pid == target.pid)
+        .into_iter()
+        .find(|w| w.target == target)
+        .map(|w| w.bounds)
+    else {
+        return false;
+    };
+    let online = online_display_areas();
+    if agent_screen_model::arrangement::effective_agent_display(&bounds, &online, None).is_some() {
+        return false;
+    }
+    let users: Vec<Rect> = online
+        .iter()
+        .filter(|&&(d, _, is_agent)| {
+            !is_agent && cg::window_display_role(d) == crate::model::DisplayRole::User
+        })
+        .map(|&(_, area, _)| area)
+        .collect();
+    agent_screen_model::regather::place(Some(bounds), Rect::default(), &users)
+        == agent_screen_model::regather::Place::Users
+}
+
 pub fn find(window_id: u32) -> Option<Window> {
     all().into_iter().find(|w| w.target.window_id == window_id)
 }
@@ -1368,6 +1452,41 @@ impl Lanes {
             lanes.remove(&window);
         }
         out
+    }
+
+    /// Non-blocking version of `in_lane`: acquires the per-window lane only if
+    /// no move is currently holding it, so main-thread model updates can check
+    /// live location and commit `keep_reopened_with_user` atomically without
+    /// ever blocking or deadlocking (#413).
+    fn try_in_lane<T>(&self, window: u32, f: impl FnOnce() -> T) -> Option<T> {
+        let lane = self
+            .lanes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(window)
+            .or_default()
+            .clone();
+        let held = match lane.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let out = f();
+        drop(held);
+        let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        if lanes
+            .get(&window)
+            .is_some_and(|l| std::sync::Arc::strong_count(l) == 2)
+        {
+            lanes.remove(&window);
+        }
+        Some(out)
+    }
+
+    /// Whether the user took the window back and nobody handed it over
+    /// since. Never waits for an OS call.
+    pub fn taken_back(&self, window: u32) -> bool {
+        self.state().returned.contains(&window)
     }
 
     /// How many times a window went home so far. Never waits for an OS call.
@@ -1520,8 +1639,96 @@ pub fn put_back_unless_returned(
     bounds: Rect,
     seen: u64,
 ) -> Result<(), String> {
+    put_back_unless_returned_if(target, bounds, seen, || true)
+}
+
+/// `put_back_unless_returned`, aborting inside the move lane before any AX
+/// lookup, App Turn wait, or native write if `still_valid()` turns false
+/// (#413). Blocking.
+pub fn put_back_unless_returned_if(
+    target: WindowTarget,
+    bounds: Rect,
+    seen: u64,
+    still_valid: impl Fn() -> bool,
+) -> Result<(), String> {
     LANES.unless_returned_since(target.window_id, seen, false, || {
-        ax::move_into(target, bounds).map_err(|e| format!("{e:?}"))
+        if !still_valid() {
+            return Err("cancelled".into());
+        }
+        ax::move_into_if(target, bounds, &still_valid).map_err(|e| format!("{e:?}"))
+    })
+}
+
+/// If a partially-placed reopened window landed on `from_display` before
+/// `AXSize` cancelled, move it back to the user's main display inside the
+/// per-window move lane while `still_ours()` holds (so a newer Hand Over is
+/// never disturbed). Returns `true` when `still_ours()` holds and the window
+/// is confirmed off `from_display` (#413). Blocking.
+/// Run `f` serialized on `window`'s per-window move lane so background frame
+/// writes (such as repark shifts) never race Take Back or `keep_reopened_with_user`
+/// commits (#413). Blocking.
+pub fn in_window_lane<T>(window: u32, f: impl FnOnce() -> T) -> T {
+    LANES.in_lane(window, f)
+}
+
+/// Non-blocking per-window lane guard for main-thread ownership commits:
+/// returns `None` if a background move currently holds `window`'s lane (#413).
+pub fn try_in_window_lane<T>(window: u32, f: impl FnOnce() -> T) -> Option<T> {
+    LANES.try_in_lane(window, f)
+}
+
+/// Whether `window` (belonging to `expected_pid`) is still off `expected_space`
+/// according to a fresh SkyLight Space snapshot (#413). Blocking.
+pub fn still_stray_on_space(
+    window: u32,
+    expected_pid: i32,
+    display_uuid: &str,
+    expected_space: u64,
+) -> bool {
+    use agent_screen_model::spaces::{self, Candidate};
+    if !cg::listed(window).is_some_and(|w| w.pid == expected_pid) {
+        return false;
+    }
+    let Some(displays) = cg::display_spaces() else {
+        return false;
+    };
+    let Some(window_spaces) = cg::window_spaces(window) else {
+        return false;
+    };
+    spaces::stray_moves(
+        &displays,
+        &[Candidate {
+            window,
+            display_uuid: display_uuid.to_string(),
+            window_spaces,
+        }],
+    ) == [(window, expected_space)]
+}
+
+/// Move a reopened window back off `from_display` to the user's main screen
+/// inside the per-window move lane if an aborted placement landed on
+/// `from_display`, gated on `still_ours()` before and after the AX write so an
+/// in-flight or committed Hand Over is never touched. Returns `true` only when
+/// the window is positively confirmed on-screen on a physical User Display (and
+/// off `from_display` and every Agent Display) AND `still_ours()` holds right
+/// after (#413). Blocking.
+pub fn return_reopened_if(
+    target: WindowTarget,
+    from_display: DisplayId,
+    still_ours: impl Fn() -> bool,
+) -> bool {
+    LANES.in_lane(target.window_id, || {
+        if !still_ours() {
+            return false;
+        }
+        if !physically_on_display(from_display, target) {
+            return confirmed_on_user_display(target) && still_ours();
+        }
+        let main = cg::display_bounds(cg::main_display());
+        let _ = ax::move_into_if(target, main, &still_ours);
+        !physically_on_display(from_display, target)
+            && confirmed_on_user_display(target)
+            && still_ours()
     })
 }
 
@@ -1540,10 +1747,11 @@ pub enum SpaceMove {
 
 /// Move a recorded window back to its Agent Display's Space inside the
 /// per-window move lane: serialized with Take Back (`seen`), and re-validated
-/// against canonical live/non-takeover ownership, the Space-change epoch, and
-/// a fresh SkyLight Space snapshot immediately before submission. Blocking.
+/// against canonical live/non-takeover ownership, the Space-change epoch,
+/// `still_valid()`, and a fresh SkyLight Space snapshot immediately before
+/// submission (#413). Blocking.
 #[allow(clippy::too_many_arguments)]
-pub fn move_to_space_unless_returned(
+pub fn move_to_space_unless_returned_if(
     window: u32,
     expected_display: DisplayId,
     expected_pid: i32,
@@ -1552,12 +1760,16 @@ pub fn move_to_space_unless_returned(
     seen: u64,
     epoch: &std::sync::atomic::AtomicU64,
     expected_epoch: u64,
+    still_valid: impl Fn() -> bool,
 ) -> SpaceMove {
     use agent_screen_model::spaces::{self, Candidate};
     use std::sync::atomic::Ordering;
 
     match LANES.unless_returned_since(window, seen, false, || {
-        if space_eligible_owner(window) != Some((expected_display, expected_pid)) {
+        if !still_valid()
+            || space_eligible_owner(window) != Some((expected_display, expected_pid))
+            || !cg::listed(window).is_some_and(|w| w.pid == expected_pid)
+        {
             return Ok(SpaceMove::Skipped);
         }
         if epoch.load(Ordering::SeqCst) != expected_epoch {
@@ -1580,7 +1792,8 @@ pub fn move_to_space_unless_returned(
         if !still_needed {
             return Ok(SpaceMove::Skipped);
         }
-        if space_eligible_owner(window) != Some((expected_display, expected_pid))
+        if !still_valid()
+            || space_eligible_owner(window) != Some((expected_display, expected_pid))
             || epoch.load(Ordering::SeqCst) != expected_epoch
         {
             return Ok(SpaceMove::Skipped);
@@ -1607,6 +1820,15 @@ pub fn return_home(window: u32, home: impl FnOnce() -> bool) -> bool {
 /// a move or frame write is decided. Doesn't wait for any OS call.
 pub fn times_returned(window: u32) -> u64 {
     LANES.times_returned(window)
+}
+
+/// Whether the window is the user's: taken back and not handed over since,
+/// or Kept (Take Back or a Keep answer, including `keep_reopened_with_user`).
+/// Both are published synchronously before any move home starts, so a
+/// background frame write decided earlier, such as a repark shift, checks
+/// this right before every AX write (#413). Never waits for an OS call.
+pub fn is_users(window: u32) -> bool {
+    LANES.taken_back(window) || crate::autonomy::is_kept_now(window)
 }
 
 /// Move a window handed over onto a display, unless it went home again
@@ -1770,7 +1992,9 @@ pub fn place_if(
     if !still_valid() {
         return Err("the display ended".into());
     }
-    if !super::aerospace::ignores_now()
+    let pid_matches = || cg::listed(target.window_id).is_some_and(|w| w.pid == target.pid);
+    if pid_matches()
+        && !super::aerospace::ignores_now()
         && let Some(aerospace) = AeroSpace::current()
         && let Some(name) = screen_name
         && let Ok(Some(monitor)) = aerospace.monitor_id(name)
@@ -1779,8 +2003,10 @@ pub fn place_if(
             return Err("the display ended".into());
         }
         // AeroSpace doesn't manage panels, such as an Open panel, and
-        // learns of a new window a moment late: move those directly.
-        let Err(refused) = aerospace.move_to_monitor_if(target.window_id, &monitor, &still_valid)
+        // learns of a new window a moment late: move those directly. Run the
+        // CG PID check BEFORE the final `still_valid()` ownership check (#413).
+        let aero_valid = || pid_matches() && still_valid();
+        let Err(refused) = aerospace.move_to_monitor_if(target.window_id, &monitor, aero_valid)
         else {
             return Ok(());
         };
@@ -1967,6 +2193,28 @@ mod tests {
         assert!(lanes.home(8, || true));
         assert!(!lanes.home(8, || false));
         assert!(lanes.agent_move(8, || Ok(())).is_err());
+    }
+
+    #[test]
+    fn taken_back_holds_from_home_until_handed_over() {
+        let lanes = Lanes::default();
+        assert!(!lanes.taken_back(9));
+        // Marked before the move home finishes, so a frame write waiting
+        // in the lane sees it (#413).
+        lanes.home(9, || {
+            assert!(lanes.state().returned.contains(&9));
+            true
+        });
+        assert!(lanes.taken_back(9));
+        let seen = lanes.times_returned(9);
+        assert!(
+            lanes
+                .unless_returned_since(9, seen, true, || Ok(()))
+                .is_ok()
+        );
+        assert!(!lanes.taken_back(9));
+        assert!(!lanes.home(10, || false));
+        assert!(!lanes.taken_back(10));
     }
 
     #[test]

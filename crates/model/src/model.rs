@@ -288,6 +288,13 @@ pub struct Moved {
     pub to: DisplayId,
     from_lifetime: u64,
     to_lifetime: u64,
+    /// Source display's per-window record serial left by `move_between`
+    /// (after forgetting `window` on `from`), so rollback never clobbers a
+    /// newer record or Hand Over on `from` (#413).
+    from_serial: u64,
+    /// Destination display's per-window record serial assigned by `move_between`,
+    /// so rollback never clobbers a newer Hand Over or placement (#413).
+    pub to_serial: u64,
     pub target: WindowTarget,
     /// The source display's record of the window, if it had one.
     record: Option<Record>,
@@ -377,6 +384,10 @@ pub struct Display<H> {
     keyboard_borrows: u32,
     pub pointer: Option<AgentPointer>,
     pub(crate) handover_serial: u64,
+    /// Monotonic per-window record version on this display, bumped whenever a
+    /// record is claimed, moved, handed over, transferred, or forgotten (#413).
+    record_serial: BTreeMap<WindowId, u64>,
+    next_record_serial: u64,
     /// The latest give-back of each window, by serial: only that one's
     /// failure may put the window's record back.
     given_back: BTreeMap<WindowId, u64>,
@@ -468,6 +479,13 @@ impl<H> Display<H> {
             .map(|o| o.session_key.as_str())
     }
 
+    /// The owning session's key even after this display entered Review, so
+    /// session-wide Take Back / user-made checks cover ended Review Displays
+    /// of the same session too (#413).
+    pub(crate) fn owner_session(&self) -> Option<&str> {
+        self.owner.as_ref().map(|o| o.session_key.as_str())
+    }
+
     /// Who has this display, as place_window names it to the session with
     /// key `asking`: the asking session's own live display is Mine, never
     /// another session's (ADR 0016).
@@ -484,6 +502,25 @@ impl<H> Display<H> {
         }
     }
 
+    pub(crate) fn bump_record_serial(&mut self, window: WindowId) -> u64 {
+        self.next_record_serial += 1;
+        let serial = self.next_record_serial;
+        self.record_serial.insert(window, serial);
+        serial
+    }
+
+    pub fn record_serial(&self, window: WindowId) -> Option<u64> {
+        self.record_serial.get(&window).copied()
+    }
+
+    pub fn is_handing_over(&self, window: WindowId) -> bool {
+        self.handing_over.contains_key(&window)
+    }
+
+    pub fn handing_over_serial(&self, window: WindowId) -> Option<u64> {
+        self.handing_over.get(&window).copied()
+    }
+
     /// Record a window Agent Screen put here. A Handover stays a Handover even
     /// if the agent places the same window again.
     pub fn claim(&mut self, target: WindowTarget, origin: Origin, home: Option<Home>) {
@@ -496,6 +533,7 @@ impl<H> Display<H> {
         {
             // Placed here again: no longer away on its own.
             handed.left = false;
+            self.bump_record_serial(target.window_id);
             return;
         }
         // Handed over again after a take-back: the agent's once more.
@@ -511,11 +549,13 @@ impl<H> Display<H> {
                 left: false,
             },
         );
+        self.bump_record_serial(target.window_id);
     }
 
     pub fn forget(&mut self, window: WindowId) {
         self.records.remove(&window);
         self.handing_over.remove(&window);
+        self.bump_record_serial(window);
     }
 
     /// The user takes a window back: it leaves the records for good.
@@ -564,6 +604,7 @@ impl<H> Display<H> {
         if let Some(record) = given.record {
             self.returned_records.remove(&window);
             self.records.insert(window, record);
+            self.bump_record_serial(window);
         }
         true
     }
@@ -628,6 +669,11 @@ impl<H> Display<H> {
 /// Canonical owners of windows eligible for Space regather (`window_id -> (display_id, pid)`).
 pub type SpaceEligibleMap = BTreeMap<WindowId, (DisplayId, i32)>;
 
+/// Snapshot of active records per `(display, window)`: `(display_lifetime,
+/// record_serial, handing_over_serial)` so off-thread move lanes can reject
+/// stale ownership or newer Hand Overs atomically (#413).
+pub type RecordSerialsMap = BTreeMap<(DisplayId, WindowId), (u64, u64, Option<u64>)>;
+
 pub struct Displays<H> {
     pub list: Vec<Display<H>>,
     next_lifetime: u64,
@@ -645,6 +691,10 @@ pub struct Displays<H> {
     /// canonical owner is a live virtual display not in Takeover, record not
     /// returned/given/left (`window_id -> (display_id, pid)`).
     space_eligible_sink: Option<std::sync::Arc<std::sync::RwLock<SpaceEligibleMap>>>,
+    /// Optional shared snapshot of active per-display record serials and
+    /// handover markers (`(display_id, window_id) -> (lifetime, record_serial,
+    /// handing_over_serial)`).
+    record_serials_sink: Option<std::sync::Arc<std::sync::RwLock<RecordSerialsMap>>>,
     /// Every window's Window Turn: its holder's state, the session it goes
     /// back to and the sessions in line for it (ADR 0030).
     pub turns: crate::window_turn::Turns,
@@ -661,6 +711,7 @@ impl<H> Default for Displays<H> {
             endings: Endings::new(),
             owners_sink: None,
             space_eligible_sink: None,
+            record_serials_sink: None,
             turns: Default::default(),
             transit: Default::default(),
         }
@@ -904,6 +955,16 @@ impl<H> Displays<H> {
         self.publish_recorded_owners();
     }
 
+    /// Bind a shared map of active `(display, window)` record serials and
+    /// handover markers, updated synchronously on every ownership mutation (#413).
+    pub fn bind_record_serials(
+        &mut self,
+        sink: std::sync::Arc<std::sync::RwLock<RecordSerialsMap>>,
+    ) {
+        self.record_serials_sink = Some(sink);
+        self.publish_recorded_owners();
+    }
+
     pub(crate) fn publish_recorded_owners(&self) {
         if let Some(sink) = &self.owners_sink
             && let Ok(mut guard) = sink.write()
@@ -915,6 +976,11 @@ impl<H> Displays<H> {
         {
             *guard = self.space_eligible();
         }
+        if let Some(sink) = &self.record_serials_sink
+            && let Ok(mut guard) = sink.write()
+        {
+            *guard = self.recorded_serials();
+        }
     }
 
     pub fn claim_on(
@@ -923,11 +989,12 @@ impl<H> Displays<H> {
         target: WindowTarget,
         origin: Origin,
         home: Option<Home>,
-    ) {
-        if let Some(d) = self.get_mut(id) {
-            d.claim(target, origin, home);
-            self.publish_recorded_owners();
-        }
+    ) -> Option<u64> {
+        let d = self.get_mut(id)?;
+        d.claim(target, origin, home);
+        let serial = d.record_serial(target.window_id);
+        self.publish_recorded_owners();
+        serial
     }
 
     /// The origin for a window of app `pid` that Agent Screen adopts or
@@ -983,16 +1050,65 @@ impl<H> Displays<H> {
         restored
     }
 
+    /// Display `id` lets `window` go only if its record serial still matches
+    /// `expected` (when provided) and no newer Hand Over is in flight (#413).
+    pub fn forget_on_if(&mut self, id: DisplayId, window: WindowId, expected: Option<u64>) {
+        let matches = self.get(id).is_some_and(|d| {
+            !d.handing_over.contains_key(&window)
+                && expected.is_none_or(|s| d.record_serial(window) == Some(s))
+        });
+        if matches {
+            self.forget_on(id, window);
+        }
+    }
+
+    /// Whether `window` was taken back on `id` or any display (live or Review)
+    /// of its session (#413).
+    pub(crate) fn returned_in_session(&self, id: DisplayId, window: WindowId) -> bool {
+        let Some(d) = self.get(id) else {
+            return false;
+        };
+        if d.returned.contains(&window) {
+            return true;
+        }
+        d.owner_session().is_some_and(|key| {
+            self.list.iter().any(|o| {
+                o.id != id && o.owner_session() == Some(key) && o.returned.contains(&window)
+            })
+        })
+    }
+
     /// A placement of `window` on `id` failed: put its record back as it
     /// was before, `record`. A mark a regather put on the record while the
     /// placement ran stays: the window left on its own meanwhile, and that
     /// regather may be over.
     pub fn restore_record_on(&mut self, id: DisplayId, window: WindowId, record: Option<Record>) {
+        self.restore_record_on_if(id, window, None, record);
+    }
+
+    /// Like `restore_record_on`, but refuses to overwrite a record whose
+    /// serial changed or that has a Hand Over in flight (#413).
+    pub fn restore_record_on_if(
+        &mut self,
+        id: DisplayId,
+        window: WindowId,
+        expected: Option<u64>,
+        record: Option<Record>,
+    ) {
+        let returned = self.returned_in_session(id, window);
         if let Some(d) = self.get_mut(id) {
+            if d.handing_over.contains_key(&window)
+                || expected.is_some_and(|s| d.record_serial(window) != Some(s))
+            {
+                return;
+            }
             match record {
+                // The user took it back meanwhile: it stays theirs (#413).
+                Some(_) if returned => d.forget(window),
                 Some(mut record) => {
                     record.left |= d.records.get(&window).is_some_and(|r| r.left);
                     d.records.insert(window, record);
+                    d.bump_record_serial(window);
                 }
                 None => d.forget(window),
             }
@@ -1054,6 +1170,8 @@ impl<H> Displays<H> {
             keyboard_borrows: 0,
             pointer: None,
             handover_serial: 0,
+            record_serial: BTreeMap::new(),
+            next_record_serial: 0,
             given_back: BTreeMap::new(),
             give_back_serial: 0,
             handing_over: BTreeMap::new(),
@@ -1102,6 +1220,8 @@ impl<H> Displays<H> {
             keyboard_borrows: 0,
             pointer: None,
             handover_serial: 0,
+            record_serial: BTreeMap::new(),
+            next_record_serial: 0,
             given_back: BTreeMap::new(),
             give_back_serial: 0,
             handing_over: BTreeMap::new(),
@@ -1356,7 +1476,22 @@ impl<H> Displays<H> {
         out
     }
 
-    /// Reconcile windows macOS restored onto a newly created display `id`
+    /// Active per-display record serials and handover markers for every window
+    /// currently held (not returned or given away) (#413).
+    pub fn recorded_serials(&self) -> RecordSerialsMap {
+        let mut out = BTreeMap::new();
+        for d in &self.list {
+            for &w in d.records.keys() {
+                if !d.returned.contains(&w)
+                    && !d.given.contains(&w)
+                    && let Some(serial) = d.record_serial(w)
+                {
+                    out.insert((d.id, w), (d.lifetime, serial, d.handing_over_serial(w)));
+                }
+            }
+        }
+        out
+    }
     /// (such as after an app restart or serial reuse). Windows of apps adopted
     /// into `d.started` are recorded as `Origin::Launched` on `id`; windows no
     /// display owns are returned so the caller can move them back to the user's
@@ -1811,10 +1946,25 @@ impl<H> Displays<H> {
         if let Some(d) = self.get_mut(id) {
             d.handing_over.remove(&ticket.target.window_id);
         }
-        if matches!(ticket.authority, Authority::User | Authority::Once)
-            && let Some(access) = self.access_mut(id)
-        {
-            access.excluded.remove(&ticket.target.window_id);
+        if matches!(ticket.authority, Authority::User | Authority::Once) {
+            if let Some(access) = self.access_mut(id) {
+                access.excluded.remove(&ticket.target.window_id);
+            }
+            // The user explicitly handed the window over again: clear stale
+            // take-back marks on the session's other displays (live and Review)
+            // too (#413).
+            if let Some(key) = self
+                .get(id)
+                .and_then(|d| d.owner_session())
+                .map(str::to_owned)
+            {
+                for d in &mut self.list {
+                    if d.id != id && d.owner_session() == Some(key.as_str()) {
+                        d.returned.remove(&ticket.target.window_id);
+                        d.returned_records.remove(&ticket.target.window_id);
+                    }
+                }
+            }
         }
         if let Some(window) = gave.filter(|_| ticket.authority == Authority::User) {
             self.user_gave(id, window);
@@ -1827,8 +1977,8 @@ impl<H> Displays<H> {
             && let Some(d) = self.get_mut(t)
         {
             d.forget(window);
-            self.publish_recorded_owners();
         }
+        self.publish_recorded_owners();
         true
     }
 
@@ -1859,6 +2009,7 @@ impl<H> Displays<H> {
         match ticket.before.clone() {
             Some(record) => {
                 d.records.insert(window, record);
+                d.bump_record_serial(window);
             }
             None => d.forget(window),
         }
@@ -1945,6 +2096,11 @@ impl<H> Displays<H> {
         let Some(d) = self.get(id) else {
             return false;
         };
+        // Taken back on any display (live or Review) of the session, it is the
+        // user's on all of them, even in an app the session started (#413).
+        if self.returned_in_session(id, target.window_id) {
+            return false;
+        }
         let mut displays = vec![d];
         if let Some(key) = d.session() {
             displays.extend(
@@ -2016,9 +2172,12 @@ impl<H> Displays<H> {
         });
         let from_lifetime = self.get(from).map_or(0, |d| d.lifetime);
         let to_lifetime = self.get(to).map_or(0, |d| d.lifetime);
+        let mut from_serial = 0;
         if let Some(d) = self.get_mut(from) {
             d.forget(target.window_id);
+            from_serial = d.record_serial(target.window_id).unwrap_or(0);
         }
+        let mut to_serial = 0;
         if let Some(d) = self.get_mut(to) {
             // Placed on `to` now, wherever it had gone from `from`.
             d.records.insert(
@@ -2031,6 +2190,7 @@ impl<H> Displays<H> {
             );
             // Its own window again on this display (ADR 0017).
             d.given.remove(&target.window_id);
+            to_serial = d.bump_record_serial(target.window_id);
         }
         self.turns.moved_within(target.window_id, from, to);
         self.publish_recorded_owners();
@@ -2039,19 +2199,30 @@ impl<H> Displays<H> {
             to,
             from_lifetime,
             to_lifetime,
+            from_serial,
+            to_serial,
             target,
             record,
             before_to,
         })
     }
 
-    /// Whether the user took window `window` back or made it, as display
-    /// `from` or `to` knows: then it is theirs, and no Placement moves it.
+    /// Whether the user took window `window` back or made it, on `from`, `to`,
+    /// or any other display (live or Review) of their session: then it is
+    /// theirs, and no Placement moves it (#413).
     fn users_window(&self, from: DisplayId, to: DisplayId, window: WindowId) -> bool {
-        [from, to].iter().any(|&d| {
-            self.get(d)
-                .is_some_and(|d| d.returned.contains(&window) || d.user_made.contains(&window))
-        })
+        self.returned_in_session(from, window)
+            || self.returned_in_session(to, window)
+            || [from, to].iter().any(|&d| {
+                self.get(d).is_some_and(|d| {
+                    d.user_made.contains(&window)
+                        || d.owner_session().is_some_and(|key| {
+                            self.list.iter().any(|o| {
+                                o.owner_session() == Some(key) && o.user_made.contains(&window)
+                            })
+                        })
+                })
+            })
     }
 
     /// Of an app's windows on the session's other displays, in the order
@@ -2074,30 +2245,85 @@ impl<H> Displays<H> {
     }
 
     /// The window didn't reach display `to`: put both records back as they
-    /// were, unless a Take Back or another Placement changed them since.
+    /// were, unless a Take Back or another Placement/Hand Over changed them
+    /// since (#413).
     pub fn undo_move(&mut self, moved: Moved) {
         let window = moved.target.window_id;
-        let untouched = |d: &Display<H>| !d.returned.contains(&window);
         let to_same = self
             .get(moved.to)
             .is_some_and(|d| d.lifetime == moved.to_lifetime);
         let from_same = self
             .get(moved.from)
             .is_some_and(|d| d.lifetime == moved.from_lifetime);
-        if to_same && let Some(d) = self.get_mut(moved.to).filter(|d| untouched(d)) {
+        // Validate destination and global ownership FIRST: if another display
+        // now owns or is handing over `window` (e.g. an onward transfer B->C),
+        // or if a newer Hand Over/placement replaced our record on `to`, never
+        // clobber `to` or resurrect `from` (#413).
+        let owned_elsewhere = self.list.iter().any(|d| {
+            d.id != moved.to
+                && (d.records.contains_key(&window) || d.handing_over.contains_key(&window))
+        });
+        let replaced_on_to = to_same
+            && self.get(moved.to).is_some_and(|d| {
+                d.handing_over.contains_key(&window)
+                    || d.given.contains(&window)
+                    || (d.records.contains_key(&window)
+                        && d.record_serial(window) != Some(moved.to_serial))
+            });
+        if owned_elsewhere || replaced_on_to {
+            return;
+        }
+        // If any display (live or Review) of the session recorded a Take Back
+        // meanwhile, the window is the user's and neither side gets its record
+        // back (#413).
+        let returned_any = (to_same && self.returned_in_session(moved.to, window))
+            || (from_same && self.returned_in_session(moved.from, window));
+        if returned_any {
+            if to_same
+                && let Some(d) = self.get_mut(moved.to)
+                && !d.handing_over.contains_key(&window)
+                && d.record_serial(window) == Some(moved.to_serial)
+            {
+                d.forget(window);
+            }
+            if from_same
+                && let Some(d) = self.get_mut(moved.from)
+                && !d.handing_over.contains_key(&window)
+                && d.record_serial(window) == Some(moved.from_serial)
+            {
+                d.forget(window);
+            }
+            self.publish_recorded_owners();
+            return;
+        }
+        // Without a session return, if `to` is still on `to_lifetime`, it must
+        // still hold this move's exact record and serial (if forgotten or
+        // transferred onward since, do not resurrect `from`).
+        if to_same
+            && self.get(moved.to).is_some_and(|d| {
+                !d.records.contains_key(&window) || d.record_serial(window) != Some(moved.to_serial)
+            })
+        {
+            return;
+        }
+        if to_same && let Some(d) = self.get_mut(moved.to) {
             match moved.before_to {
                 Some(record) => {
                     d.records.insert(window, record);
+                    d.bump_record_serial(window);
                 }
                 None => d.forget(window),
             }
         }
         if from_same
             && let Some(record) = moved.record
-            && let Some(d) = self.get_mut(moved.from).filter(|d| untouched(d))
+            && let Some(d) = self.get_mut(moved.from)
+            && !d.handing_over.contains_key(&window)
             && !d.records.contains_key(&window)
+            && d.record_serial(window) == Some(moved.from_serial)
         {
             d.records.insert(window, record);
+            d.bump_record_serial(window);
         }
         if to_same && from_same {
             self.turns.moved_within(window, moved.to, moved.from);
@@ -3659,6 +3885,127 @@ mod tests {
     }
 
     #[test]
+    fn a_window_taken_back_on_one_display_is_no_stray_of_the_session() {
+        let mut d = two_of_one_session();
+        // Display 7 still records a window display 8 placed, as after a
+        // move that failed and put the record back (#413).
+        d.get_mut(7)
+            .unwrap()
+            .claim(launched(1), Origin::Launched, None);
+        d.get_mut(8)
+            .unwrap()
+            .claim(launched(1), Origin::Launched, None);
+        let record = d.get(8).unwrap().records.get(&1).cloned();
+        assert!(d.is_session_stray(8, launched(1), false, DisplayRole::User, false));
+        d.give_back(8, launched(1)).unwrap();
+        assert!(!d.is_session_stray(8, launched(1), false, DisplayRole::User, false));
+        assert!(
+            !d.is_session_stray(7, launched(1), false, DisplayRole::User, false),
+            "nor of the session's other display"
+        );
+        // A failed move putting its record back doesn't make it the
+        // agent's again on either display.
+        d.restore_record_on(8, 1, record.clone());
+        assert!(!d.get(8).unwrap().records.contains_key(&1));
+        d.restore_record_on(7, 1, record);
+        assert!(!d.get(7).unwrap().records.contains_key(&1));
+
+        // Explicit user Hand Over clears the session's stale take-back mark.
+        let ticket = d.hand_over(7, launched(1), &Authority::User, None).unwrap();
+        assert!(d.commit_hand_over(7, &ticket, None));
+        assert!(!d.get(8).unwrap().returned.contains(&1));
+        assert!(d.is_session_stray(7, launched(1), false, DisplayRole::User, false));
+    }
+
+    #[test]
+    fn undo_move_does_not_restore_either_display_after_take_back() {
+        let mut d = two_of_one_session();
+        d.get_mut(7)
+            .unwrap()
+            .claim(launched(1), Origin::Launched, None);
+        let moved = d.move_between(7, 8, launched(1), false).unwrap();
+        // User takes the window back on the destination display before rollback.
+        d.give_back(8, launched(1)).unwrap();
+        d.undo_move(moved);
+        assert!(!d.get(7).unwrap().records.contains_key(&1));
+        assert!(!d.get(8).unwrap().records.contains_key(&1));
+        assert!(!d.is_session_stray(7, launched(1), false, DisplayRole::User, false));
+        assert!(!d.is_session_stray(8, launched(1), false, DisplayRole::User, false));
+    }
+
+    #[test]
+    fn review_display_take_back_and_third_sibling_return_cover_whole_session() {
+        let mut d = two_of_one_session();
+        d.add(
+            10,
+            "Agent Screen 4".into(),
+            DEFAULT_SIZE,
+            session_owner("s", 1, "Review"),
+            (),
+        );
+        // Take Back recorded on a Review Display blocks live siblings from
+        // treating the window as a stray, restoring records, or moving it.
+        d.get_mut(10)
+            .unwrap()
+            .claim(launched(1), Origin::Launched, None);
+        d.end(10, EndReason::Finished);
+        d.get_mut(7)
+            .unwrap()
+            .claim(launched(1), Origin::Launched, None);
+        let rec = d.get(7).unwrap().records.get(&1).cloned();
+        let moved = d.move_between(7, 8, launched(1), false).unwrap();
+        d.give_back(10, launched(1)).unwrap();
+
+        assert!(!d.is_session_stray(7, launched(1), false, DisplayRole::User, false));
+        assert!(!d.is_session_stray(8, launched(1), false, DisplayRole::User, false));
+        d.undo_move(moved);
+        assert!(!d.get(7).unwrap().records.contains_key(&1));
+        assert!(!d.get(8).unwrap().records.contains_key(&1));
+        d.restore_record_on(7, 1, rec);
+        assert!(!d.get(7).unwrap().records.contains_key(&1));
+
+        // A third live display's Take Back blocks move_between on the other two.
+        d.add(
+            11,
+            "Agent Screen 5".into(),
+            DEFAULT_SIZE,
+            session_owner("s", 1, "Third"),
+            (),
+        );
+        d.get_mut(7)
+            .unwrap()
+            .claim(launched(2), Origin::Launched, None);
+        d.give_back(11, launched(2)).unwrap();
+        assert!(d.move_between(7, 8, launched(2), true).is_err());
+        assert_eq!(d.first_movable(8, &[(7, launched(2))]), None);
+
+        // Stale rollback does not clobber a newer Hand Over.
+        let serial = d.claim_on(7, launched(3), Origin::Placed, None);
+        let ticket = d.hand_over(7, launched(3), &Authority::User, None).unwrap();
+        assert!(d.commit_hand_over(7, &ticket, None));
+        d.restore_record_on_if(7, 3, serial, None);
+        assert_eq!(
+            d.get(7).unwrap().records.get(&3).map(|r| r.origin),
+            Some(Origin::HandedOver)
+        );
+
+        // Stale `undo_move` does not clobber a newer replacement record on `to`
+        // even when a sibling display has a `returned` mark for that window.
+        d.get_mut(7)
+            .unwrap()
+            .claim(launched(4), Origin::Launched, None);
+        let stale_move = d.move_between(7, 8, launched(4), false).unwrap();
+        d.claim_on(8, launched(4), Origin::HandedOver, None);
+        d.get_mut(10).unwrap().returned.insert(4);
+        d.undo_move(stale_move);
+        assert_eq!(
+            d.get(8).unwrap().records.get(&4).map(|r| r.origin),
+            Some(Origin::HandedOver)
+        );
+        assert!(!d.get(7).unwrap().records.contains_key(&4));
+    }
+
+    #[test]
     fn a_window_moves_between_the_session_displays_with_its_record() {
         let mut d = two_of_one_session();
         let home = Home {
@@ -4143,5 +4490,46 @@ mod tests {
         assert!(d.end(1, EndReason::Finished));
         assert_eq!(d.user_displays().count(), 0);
         assert_eq!(d.of_session("s").len(), 4);
+    }
+
+    #[test]
+    fn undo_move_does_not_resurrect_source_after_onward_transfer() {
+        let mut d: Displays<()> = Displays::default();
+        d.add(
+            1,
+            "Agent Screen 1".into(),
+            DEFAULT_SIZE,
+            session_owner("s1", 1, "A"),
+            (),
+        );
+        d.add(
+            2,
+            "Agent Screen 2".into(),
+            DEFAULT_SIZE,
+            session_owner("s1", 1, "B"),
+            (),
+        );
+        d.add(
+            3,
+            "Agent Screen 3".into(),
+            DEFAULT_SIZE,
+            session_owner("s2", 2, "C"),
+            (),
+        );
+        let w = WindowTarget {
+            pid: 99,
+            window_id: 700,
+        };
+        d.claim_on(1, w, Origin::Launched, None);
+        let moved = d.move_between(1, 2, w, true).expect("A -> B move");
+        // Onward transfer from B (session s1) to C (session s2) removes B's
+        // record and bumps its serial; a late rollback of A -> B must leave C
+        // owning the window and never resurrect A's record (#413).
+        let _transferred = d.transfer(2, 3, w).expect("B -> C transfer");
+        d.undo_move(moved);
+        assert_eq!(d.recorded_display_of(700), Some(3));
+        assert!(!d.get(1).unwrap().records.contains_key(&700));
+        assert!(!d.get(2).unwrap().records.contains_key(&700));
+        assert!(d.get(3).unwrap().records.contains_key(&700));
     }
 }

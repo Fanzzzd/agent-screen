@@ -1022,12 +1022,6 @@ impl ReparkState {
         // Retry previously failed shifts only while the window still sits at
         // the frame it had when the shift failed (neither moved by the user /
         // `place_window` since, nor already at `dest`, `L1`).
-        let same_frame = |a: &Rect, b: &Rect| {
-            (a.x - b.x).abs() <= 2.0
-                && (a.y - b.y).abs() <= 2.0
-                && (a.width - b.width).abs() <= 4.0
-                && (a.height - b.height).abs() <= 4.0
-        };
         self.pending_shifts.retain(|&wid, ps| {
             if !adopted.contains(&ps.display) {
                 return false;
@@ -1113,6 +1107,16 @@ impl ReparkState {
         self.in_flight = false;
         (std::mem::take(&mut self.rerun), first_failures)
     }
+}
+
+/// Whether two samples of a window's frame are the same frame, within the
+/// rounding AX and CoreGraphics differ by. A repark shift runs only while
+/// the window is still at the frame its pass sampled (`L1`, #413).
+pub fn same_frame(a: &Rect, b: &Rect) -> bool {
+    (a.x - b.x).abs() <= 2.0
+        && (a.y - b.y).abs() <= 2.0
+        && (a.width - b.width).abs() <= 4.0
+        && (a.height - b.height).abs() <= 4.0
 }
 
 fn window_shifts_with_owner(

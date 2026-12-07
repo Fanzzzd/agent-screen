@@ -75,9 +75,24 @@ pub struct Transfer {
     /// The mark that keeps a second move of the window out until this one
     /// finishes or is undone.
     serial: u64,
+    /// Record serial assigned on `to` when this transfer started, so stale
+    /// rollback never overwrites a newer placement or Hand Over (#413).
+    to_serial: u64,
     /// Turn-slot move token owned by this transfer so stale cleanup never
     /// clears a newer turn's `moving` flag after Take Back.
     pub move_token: Option<u64>,
+}
+
+impl Transfer {
+    /// The handover marker serial installed on `to` for this transfer.
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// The record serial assigned on `to` when this transfer started (#413).
+    pub fn to_serial(&self) -> u64 {
+        self.to_serial
+    }
 }
 
 /// Whether the user's words, as the agent relayed them, name the app: one
@@ -352,6 +367,7 @@ impl<H> Displays<H> {
             let Some(d) = self.get_mut(id) else { continue };
             let lt = d.lifetime;
             if let Some(record) = d.records.remove(&window) {
+                d.bump_record_serial(window);
                 removed.push((id, lt, record));
             }
             let fresh = d.given.insert(window);
@@ -411,6 +427,7 @@ impl<H> Displays<H> {
         let d = self.get_mut(to).expect("checked live");
         let to_lifetime = d.lifetime;
         let before_to = d.records.insert(window, record.clone());
+        let to_serial = d.bump_record_serial(window);
         let was_returned = d.returned.remove(&window);
         d.handover_serial += 1;
         let serial = d.handover_serial;
@@ -433,6 +450,7 @@ impl<H> Displays<H> {
             from_returned_record,
             was_returned,
             serial,
+            to_serial,
             move_token: None,
         })
     }
@@ -445,6 +463,7 @@ impl<H> Displays<H> {
             && d.handing_over.get(&window) == Some(&transfer.serial)
         {
             d.handing_over.remove(&window);
+            self.publish_recorded_owners();
         }
     }
 
@@ -456,6 +475,44 @@ impl<H> Displays<H> {
     pub fn undo_transfer(&mut self, transfer: Transfer) {
         let window = transfer.target.window_id;
         self.finish_transfer(&transfer);
+        let owned_elsewhere = self.list.iter().any(|d| {
+            d.id != transfer.to
+                && (d.records.contains_key(&window) || d.handing_over.contains_key(&window))
+        });
+        let replaced_on_to = self.get(transfer.to).is_some_and(|d| {
+            d.lifetime == transfer.to_lifetime
+                && (d.handing_over.contains_key(&window)
+                    || d.given.contains(&window)
+                    || (d.records.contains_key(&window)
+                        && d.record_serial(window) != Some(transfer.to_serial)))
+        });
+        if owned_elsewhere || replaced_on_to {
+            self.publish_recorded_owners();
+            return;
+        }
+        let to_returned = self
+            .get(transfer.to)
+            .is_some_and(|d| d.lifetime == transfer.to_lifetime && d.returned.contains(&window));
+        if to_returned {
+            if self.get(transfer.from).is_some_and(|d| {
+                d.lifetime == transfer.from_lifetime
+                    && !d.records.contains_key(&window)
+                    && !d.handing_over.contains_key(&window)
+            }) {
+                let _ = self.give_back(transfer.from, transfer.target);
+            }
+            self.publish_recorded_owners();
+            return;
+        }
+        let to_still_ours = self.get(transfer.to).is_none_or(|d| {
+            d.lifetime != transfer.to_lifetime
+                || (d.records.contains_key(&window)
+                    && d.record_serial(window) == Some(transfer.to_serial))
+        });
+        if !to_still_ours {
+            self.publish_recorded_owners();
+            return;
+        }
         if let Some(d) = self.get_mut(transfer.to)
             && d.lifetime == transfer.to_lifetime
             && let Some(left) = d
@@ -474,6 +531,7 @@ impl<H> Displays<H> {
                 Some(mut record) => {
                     record.left |= left;
                     d.records.insert(window, record);
+                    d.bump_record_serial(window);
                 }
                 None => d.forget(window),
             }
@@ -499,6 +557,7 @@ impl<H> Displays<H> {
                 && !d.returned.contains(&window)
             {
                 d.records.insert(window, record);
+                d.bump_record_serial(window);
             }
         }
         if transfer.from_returned_removed
@@ -1626,5 +1685,21 @@ mod tests {
         assert!(msg.contains("autonomy_mode: auto"), "{msg}");
         assert!(msg.contains("asks_because: review_window_in_auto"), "{msg}");
         assert!(msg.contains("menu bar icon"), "{msg}");
+    }
+
+    #[test]
+    fn undo_transfer_does_not_restore_source_after_destination_take_back() {
+        let mut d = two_sessions();
+        d.get_mut(7)
+            .unwrap()
+            .claim(wechat(1), Origin::Launched, None);
+        let moved = d.transfer(7, 8, wechat(1)).unwrap();
+        // User takes the window back (or steps in on a reopened window) on `to`.
+        d.give_back(8, wechat(1)).unwrap();
+        d.undo_transfer(moved);
+        assert!(!d.get(7).unwrap().records.contains_key(&1));
+        assert!(d.get(7).unwrap().returned.contains(&1));
+        assert!(!d.get(8).unwrap().records.contains_key(&1));
+        assert!(d.get(8).unwrap().returned.contains(&1));
     }
 }
