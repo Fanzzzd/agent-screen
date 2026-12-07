@@ -940,6 +940,26 @@ pub fn on_display(display: DisplayId) -> Vec<Window> {
     on
 }
 
+/// Whether `target` is physically located on `display` by on-screen geometry
+/// alone, ignoring `RECORDED_OWNERS` (#414).
+pub fn physically_on_display(display: DisplayId, target: WindowTarget) -> bool {
+    let windows = all();
+    let online = online_display_areas();
+    let owners = BTreeMap::new();
+    filter_on_display(display, &windows, &online, &owners)
+        .into_iter()
+        .any(|w| w.target == target)
+}
+
+/// Which virtual Agent Display `target` physically sits on right now, purely
+/// from window and display geometry (ignoring `RECORDED_OWNERS`).
+pub fn physical_display_of(target: WindowTarget) -> Option<DisplayId> {
+    let window = all().into_iter().find(|w| w.target == target)?;
+    let online = online_display_areas();
+    agent_screen_model::arrangement::effective_agent_display(&window.bounds, &online, None)
+        .map(|(id, _)| id)
+}
+
 /// Windows on a physical User Display, including system permission dialogs,
 /// alerts and modal panels above layer 8 (excluding the menu bar and status
 /// items at layers 24-25).
@@ -1214,10 +1234,14 @@ pub fn on_virtual_display(window_id: u32) -> bool {
 }
 
 pub fn display_role(window: &Window) -> crate::model::DisplayRole {
-    let mid = window.bounds.mid();
-    cg::active_displays()
+    // The rule `physical_display_of` uses, so a window whose center is off
+    // every screen but which still overlaps a Review Display is that
+    // display's, not the user's, when place_window picks candidates (#414).
+    let displays: Vec<(DisplayId, Rect)> = cg::active_displays()
         .into_iter()
-        .find(|&id| cg::display_bounds(id).contains(mid))
+        .map(|id| (id, cg::display_bounds(id)))
+        .collect();
+    agent_screen_model::arrangement::display_holding(&window.bounds, &displays)
         .map(cg::window_display_role)
         .unwrap_or(crate::model::DisplayRole::User)
 }
@@ -1432,6 +1456,31 @@ pub fn place_for_agent_if(
             return Err("the display ended".into());
         }
         place_if(target, display, screen_name, &still_valid)
+    })
+}
+
+/// Recover a window physically stranded on an ended Review Display `from`
+/// inside the per-window move lane (#414). Runs even if an earlier return
+/// left `window` marked in `LANES.returned`, verifies `physically_on_display`
+/// and `still_valid()` atomically in the lane, and clears `LANES.returned`
+/// once the move lands so settling retries succeed.
+pub fn place_stranded_on_review_if(
+    target: WindowTarget,
+    display: DisplayId,
+    screen_name: Option<&str>,
+    from: DisplayId,
+    still_valid: impl Fn() -> bool,
+) -> Result<(), String> {
+    LANES.in_lane(target.window_id, || {
+        if !still_valid() {
+            return Err("the display ended".into());
+        }
+        if !physically_on_display(from, target) {
+            return Err(format!("display {from} no longer has the window"));
+        }
+        place_if(target, display, screen_name, &still_valid)?;
+        LANES.state().returned.remove(&target.window_id);
+        Ok(())
     })
 }
 

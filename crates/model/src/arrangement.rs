@@ -804,6 +804,28 @@ pub fn window_belongs_to_area(bounds: &Rect, area: &Rect, others: &[Rect]) -> bo
     bounds.intersects(area) && (area.contains(center) || !others.iter().any(|o| o.contains(center)))
 }
 
+/// The display a window with global `bounds` belongs to among `displays`:
+/// the one holding its center, or else, with its center off every display,
+/// the first it overlaps. The same rule `effective_agent_display` applies by
+/// geometry, so asking whose window it is and moving it agree (#414).
+pub fn display_holding(bounds: &Rect, displays: &[(DisplayId, Rect)]) -> Option<DisplayId> {
+    let center = bounds.mid();
+    if let Some(&(id, _)) = displays
+        .iter()
+        .find(|(_, area)| area.contains(center) && bounds.intersects(area))
+    {
+        return Some(id);
+    }
+    displays.iter().find_map(|&(id, area)| {
+        let others: Vec<Rect> = displays
+            .iter()
+            .filter(|&&(other, _)| other != id)
+            .map(|&(_, r)| r)
+            .collect();
+        window_belongs_to_area(bounds, &area, &others).then_some(id)
+    })
+}
+
 /// Single source of truth for which virtual Agent Display owns a window
 /// (#204, ADR 0018), plus the display rect its local coordinates are relative
 /// to. `displays` lists every online display as `(id, area, is_agent_virtual)`.
@@ -1221,6 +1243,42 @@ fn shares_edge(a: &Rect, b: &Rect) -> bool {
     let overlap = |a0: f64, a1: f64, b0: f64, b1: f64| a1.min(b1) > a0.max(b0);
     ((a.x == b.max_x() || a.max_x() == b.x) && overlap(a.y, a.max_y(), b.y, b.max_y()))
         || ((a.y == b.max_y() || a.max_y() == b.y) && overlap(a.x, a.max_x(), b.x, b.max_x()))
+}
+
+#[cfg(test)]
+mod display_holding_tests {
+    use super::*;
+
+    const MAIN: Rect = Rect::new(0., 0., 1728., 1117.);
+    const REVIEW: Rect = Rect::new(-1440., -900., 1440., 900.);
+
+    #[test]
+    fn the_display_with_the_center_holds_the_window() {
+        let displays = [(1, MAIN), (2309, REVIEW)];
+        let on_review = Rect::new(-1440., -868., 1440., 865.);
+        assert_eq!(display_holding(&on_review, &displays), Some(2309));
+        let on_main = Rect::new(100., 60., 1440., 865.);
+        assert_eq!(display_holding(&on_main, &displays), Some(1));
+    }
+
+    #[test]
+    fn a_window_with_its_center_off_every_display_belongs_to_the_one_it_overlaps() {
+        let displays = [(1, MAIN), (2309, REVIEW)];
+        // Center at (-1500, -500): left of the review display, on no display.
+        let straddling = Rect::new(-2300., -700., 1600., 400.);
+        assert_eq!(display_holding(&straddling, &displays), Some(2309));
+        let effective =
+            effective_agent_display(&straddling, &[(1, MAIN, false), (2309, REVIEW, true)], None)
+                .map(|(id, _)| id);
+        assert_eq!(effective, Some(2309), "the same display as the owner rule");
+    }
+
+    #[test]
+    fn a_window_on_no_display_belongs_to_none() {
+        let displays = [(1, MAIN), (2309, REVIEW)];
+        let lost = Rect::new(-5000., -5000., 400., 300.);
+        assert_eq!(display_holding(&lost, &displays), None);
+    }
 }
 
 #[cfg(test)]

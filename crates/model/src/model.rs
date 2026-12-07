@@ -356,6 +356,9 @@ pub struct Display<H> {
     /// Windows the user took back. They are the user's from then on, even
     /// in an app the agent started.
     pub returned: std::collections::BTreeSet<WindowId>,
+    /// Original records of windows removed by `give_back`, retained so
+    /// stranded Review Display recovery preserves exact origin and home (#414).
+    pub returned_records: BTreeMap<WindowId, Record>,
     /// Windows an app the agent started made with no agent action just
     /// before: the user's doing.
     pub user_made: std::collections::BTreeSet<WindowId>,
@@ -497,6 +500,7 @@ impl<H> Display<H> {
         }
         // Handed over again after a take-back: the agent's once more.
         self.returned.remove(&target.window_id);
+        self.returned_records.remove(&target.window_id);
         self.records.insert(
             target.window_id,
             Record {
@@ -523,6 +527,9 @@ impl<H> Display<H> {
         let record = self.records.get(&target.window_id).cloned();
         self.forget(target.window_id);
         let was_returned = !self.returned.insert(target.window_id);
+        if let Some(ref r) = record {
+            self.returned_records.insert(target.window_id, r.clone());
+        }
         if self.started.remove(&target.pid) {
             self.released.insert(target.pid);
         }
@@ -555,6 +562,7 @@ impl<H> Display<H> {
             return false;
         }
         if let Some(record) = given.record {
+            self.returned_records.remove(&window);
             self.records.insert(window, record);
         }
         true
@@ -1037,6 +1045,7 @@ impl<H> Displays<H> {
             records: BTreeMap::new(),
             started: Default::default(),
             returned: Default::default(),
+            returned_records: BTreeMap::new(),
             user_made: Default::default(),
             released: Default::default(),
             takeover: false,
@@ -1084,6 +1093,7 @@ impl<H> Displays<H> {
             records: BTreeMap::new(),
             started: Default::default(),
             returned: Default::default(),
+            returned_records: BTreeMap::new(),
             user_made: Default::default(),
             released: Default::default(),
             takeover: false,
