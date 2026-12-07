@@ -4,7 +4,7 @@ Agent Screen gives each AI agent a virtual display of its own on a Mac. The agen
 
 ## Where to talk
 
-Use [GitHub Issues](https://github.com/Fanzzzd/agent-screen/issues) for bugs, feature ideas and questions. The repo has no Discussions. Open an issue before a large change, so we agree on the behavior before you write it. Report a vulnerability privately, as [SECURITY.md](SECURITY.md) says, and not in an issue.
+Use [GitHub Issues](https://github.com/Fanzzzd/agent-screen/issues) for bugs and feature requests, and [Discussions](https://github.com/Fanzzzd/agent-screen/discussions) for questions and ideas that aren't a concrete change yet. Open an issue before a large change, so we agree on the behavior before you write it. Report a vulnerability privately, as [SECURITY.md](SECURITY.md) says, and not in an issue.
 
 For a bug report or a fix-verification report, follow [Reporting bugs](docs/REPORTING_BUGS.md). Keep the failing session's diagnostics and the reproduction result.
 
@@ -46,7 +46,7 @@ Every script shows a countdown sign on your main screen before it starts. Orange
 
 ## Commits and pull requests
 
-Pull requests merge by squash. The pull request's title becomes the commit's subject on `main`, and its description becomes the commit's body. Both follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/):
+Pull requests merge by squash. The commit on `main` takes its subject from the pull request's title (from the one commit's subject when the branch has one) and its body from the messages of the branch's commits. The description stays on GitHub and never enters the history, so screenshots and checklists belong there. Titles and commit messages follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/):
 
 ```
 fix(mcp): keep a placed window on the display
@@ -65,17 +65,46 @@ Fixes #123
 - A footer `Fixes #N` closes the issue.
 - A breaking change to the control socket's protocol ([ADR 0005](docs/adr/0005-rust-app-and-mcp.md)) or to an MCP tool's schema gets `!` after the type or scope, as in `feat(mcp)!: rename place_window's frame arguments`, and a `BREAKING CHANGE:` footer that says what callers must change.
 
-CI checks the title on every pull request. Commits inside a branch can read however you like, since the squash replaces them.
+CI checks the title on every pull request. The branch's commit messages become the squash commit's body, so write them in the same form. The maintainer may tidy the message when merging.
 
-The pull request template asks what changed and why, how you checked it, and whether it has a changeset. For a bug fix, show the repro failing before the fix and passing after it, with the command and the end of its output. Name the e2e scripts you ran. Add screenshots for a UI change.
+The pull request template asks what changed and why, how you checked it, and whether it has a changeset. For a bug fix, show the repro failing before the fix and passing after it, with the command and the end of its output. Name the e2e scripts you ran.
+
+### Before and after
+
+A pull request that changes `apps/macos/src/ui` or `apps/macos/assets` shows the change. Fill in the template's table with a row per surface you changed:
+
+```markdown
+| Surface | Before | After |
+| --- | --- | --- |
+| Settings · Autonomy | ![before](./before.png) | ![after](./after.png) |
+```
+
+- In the browser, drag each PNG into its cell. GitHub uploads it and writes the link.
+- From a shell, as agents do, write the description into `body.md` with references like the ones above and run `gh pr edit <number> --body-file body.md --attach ./before.png --attach ./after.png`. gh uploads the files and points the references at them.
+- For a surface that didn't exist, write `new` under Before.
+- When the UI code changed but nothing on screen did, replace the table with a line that says why, at least 10 characters: `Visual-exempt: moves the Viewer's hit testing into a helper, no pixels change`.
+
+The PR evidence workflow checks the description. Screenshots count only when GitHub hosts them, and Before and After must be different images. A table or line inside an HTML comment or a code block doesn't count. Editing the description runs the check again.
 
 ## Changesets
 
-A change users will notice comes with a changeset. Run `knope document-change`, pick patch, minor or major, and write the summary for users: what they saw before and what happens now. [knope](https://knope.tech) builds the version and `CHANGELOG.md` from changesets only and reads no commit messages. Tests, refactors and docs need none. CI warns when the app changes without one. Release steps are in docs/DEVELOPMENT.md, Release.
+A change users will notice comes with a changeset: a file `.changeset/<slug>.md` that names the change type and says, for users, what they saw before and what happens now.
+
+```markdown
+---
+default: patch
+---
+
+place_window now waits until the window has stayed on the display, so the next screenshot shows it.
+```
+
+`default` is knope's package name and takes `patch`, `minor` or `major`. Write the file by hand, or run `knope document-change`, which asks for the same. [knope](https://knope.tech) builds the version and `CHANGELOG.md` from changesets only and reads no commit messages.
+
+Tests, refactors and docs need none. When a pull request changes the shipped sources (`src/` or `resources/` of `apps/macos`, `crates/mcp`, `crates/model` or `crates/store`) and users won't notice, check `- [x] Not needed` in the description. CI fails a pull request that has neither, and checks every changeset's front matter. Release steps are in docs/DEVELOPMENT.md, Release.
 
 ## Review and merge
 
-The maintainer reviews every pull request. CI must pass: formatting, clippy, unit tests, the macOS 15 start check and the title check. The maintainer squash merges, and the branch is deleted after the merge.
+The maintainer reviews every pull request. CI must pass: formatting, clippy, unit tests, the macOS 15 start check, the title check, and the Before and after and changeset checks. Until branch protection or a ruleset on `main` requires them, the checks are maintainer policy: the maintainer merges only when they pass. `.github/CODEOWNERS` requests the maintainer's review on changes to `/.github/` and the other paths it lists. `pr-evidence.yml` runs on `pull_request`, with a read-only token and no secrets, and runs the checker scripts from the base commit, so a pull request's own edits to them don't judge it. The maintainer squash merges, and the branch is deleted after the merge.
 
 ## Pull requests written with AI
 

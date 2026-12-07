@@ -13,9 +13,23 @@ Fixes #
 
 ## Changeset
 
-- [ ] Added with `knope document-change`, written for users
+- [ ] Added as `.changeset/<slug>.md` (`default: patch`, `minor` or `major`), written for users
 - [ ] Not needed: users won't notice this change
 
-## Screenshots
+## Before and after
 
-For a UI change, before and after. Delete this section otherwise.
+<!-- A change under apps/macos/src/ui or apps/macos/assets needs a row per
+surface you changed. Drag each PNG into its cell, or attach it with
+`gh pr edit <number> --body-file body.md --attach before.png --attach after.png`.
+Write new under Before for a surface that didn't exist. Delete this section
+when no UI file changed. -->
+
+<!-- visual:begin -->
+| Surface | Before | After |
+| --- | --- | --- |
+| <!-- e.g. Settings · Autonomy --> | <!-- Before screenshot or `new` --> | <!-- After screenshot --> |
+<!-- visual:end -->
+
+<!-- When the UI code changed but nothing on screen did, replace the table with
+a line like this one, outside the comment:
+Visual-exempt: moves the Viewer's hit testing into a helper, no pixels change -->

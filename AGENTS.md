@@ -28,7 +28,7 @@ This file is for agents working on Agent Screen's code. `docs/agents/AGENTS.md` 
 The developer's Agent Screen, AeroSpace and apps are running while you work.
 
 - Run scripts beside the user's app with `AGENTSCREEN_INSTANCE=e2e`. It is a separate instance with its own socket and displays.
-- The e2e instance keeps its Autonomy Mode in `autonomy-e2e.json`. Never write the default instance's file from a test, and never put the installed app into Auto or YOLO to try something: use the e2e instance and `debugActivity`.
+- The e2e instance keeps its own Autonomy Mode. Never change the default instance's mode from a test, and never put the installed app into Auto or YOLO to try something: use the e2e instance and `debugActivity`.
 - `autoinput`, `autofront` and `yoloinput` move the real pointer, and `yoloinput` holds the keyboard for up to 3 s at a time. Run them only when the user is away or asks. Test the lock rule with `autonomy-lock`, never by locking the Mac.
 - `cargo e2e run` moves the real pointer. Run it only when the user is away or asks for it.
 - TextEdit, Safari and Preview may be the user's. The scripts skip when they are running; don't work around that. Quit Calculator after a script that opens it.
@@ -50,9 +50,10 @@ For a change under `apps/macos` or `crates`, run `AGENTSCREEN_INSTANCE=e2e cargo
 
 ## Delivery
 
-- A change users will notice gets a changeset in `.changeset/`, written for users (see `docs/DEVELOPMENT.md`, Release).
+- A change users will notice gets a changeset, `.changeset/<slug>.md`, written for users: front matter `default: patch`, `minor` or `major`, then what users saw before and what happens now (see `docs/DEVELOPMENT.md`, Release). A pull request that changes the shipped sources of `apps/macos` or `crates/{mcp,model,store}` without one needs `- [x] Not needed` checked in its description.
 - Commits follow Conventional Commits: `type(scope): summary`, at most 72 characters, imperative, lowercase after the colon, no period. The body, wrapped at 72, says what changed for users and why. A footer `Fixes #N` closes an issue. Types, scopes and breaking changes are in `CONTRIBUTING.md`, Commits and pull requests.
-- Pull requests merge by squash, and the title becomes the commit's subject, so the title follows the same rule (CI checks it). The body becomes the commit's body.
+- Pull requests merge by squash. The commit on `main` takes its subject from the title (from the one commit's subject when the branch has one) and its body from the branch's commit messages. The description stays on GitHub. So the title and every commit on the branch follow the same rule (CI checks the title).
+- A pull request that changes `apps/macos/src/ui` or `apps/macos/assets` shows the change in its description: a `| Surface | Before | After |` table with a row per changed surface. Write the table into a body file with `![before](./before.png)` references and run `gh pr edit <number> --body-file body.md --attach ./before.png --attach ./after.png`, which uploads the PNGs and points the references at them. Write `new` under Before for a new surface. When nothing on screen changed, add a line `Visual-exempt: <reason>` instead. `.github/workflows/pr-evidence.yml` checks both rules.
 - knope ignores commit messages: versions and the changelog come from changesets only.
 - A new test script gets an entry in `tests/e2e/src/manifest.rs` and a line under its first area in `docs/DEVELOPMENT.md`'s test list. A new or renamed debug surface goes in its `debugShow` list.
 

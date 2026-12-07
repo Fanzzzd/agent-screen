@@ -38,8 +38,9 @@ jobs:
 
       # knope's single [package] is named default. Any other key leaves the
       # change out of the release without an error (0.1.18 and 0.1.19 lost
-      # seven notes that way), so a wrong key fails here.
-      - name: Does every changeset name the default package?
+      # seven notes that way), so a wrong key fails here, and so does a
+      # change type knope doesn't know.
+      - name: Does every changeset name the default package and a change type?
         run: |
           set -euo pipefail
           # A release PR has consumed every changeset: no file is no error.
@@ -47,9 +48,27 @@ jobs:
           bad=0
           for f in .changeset/*.md; do
             [[ "$(basename "$f")" == README.md ]] && continue
-            keys="$(awk 'NR==1 && $0!="---" {exit} NR>1 && $0=="---" {exit} NR>1' "$f" | cut -d: -f1)"
-            if [[ "$keys" != "default" ]]; then
-              echo "::error file=$f::The front matter must be 'default: patch|minor|major', not '$keys'."
+            # CRLF from a Windows editor is fine: awk strips \r itself and
+            # reads the file directly, since a pipe into an awk that exits
+            # early dies of SIGPIPE under pipefail on a long body. As in
+            # knope's parser, line 1 is ---, the next --- closes, and the
+            # single line between them, with no blank line, is the key.
+            # The . after the last line keeps $(...) from dropping a
+            # blank line just above the closing ---.
+            front="$(awk '
+              { sub(/\r$/, "") }
+              NR == 1 { if ($0 != "---") exit 1; next }
+              $0 == "---" { closed = 1; exit }
+              { print }
+              END { if (!closed) exit 1; print "." }' "$f")" || {
+              echo "::error file=$f::The front matter must open with --- on line 1 and close with a --- line."
+              bad=1
+              continue
+            }
+            front="${front%.}"
+            front="${front%$'\n'}"
+            if [[ "$front" == *$'\n'* ]] || ! [[ "$front" =~ ^default:[[:blank:]]*(patch|minor|major)[[:blank:]]*$ ]]; then
+              echo "::error file=$f::The front matter must be exactly one line, 'default: patch', 'default: minor' or 'default: major', with no blank line, not '${front//$'\n'/; }'."
               bad=1
             fi
           done
@@ -68,7 +87,13 @@ jobs:
       - name: Do the nightly version and feed hold?
         run: .github/scripts/test-nightly.sh
 
-      # A reminder, not a gate: tests and refactors need no changeset.
+      # The checks behind pr-evidence.yml.
+      - name: Do the before and after screenshot rules hold?
+        run: .github/scripts/test-visual-evidence.sh
+      - name: Do the changeset rules hold?
+        run: .github/scripts/test-changeset.sh
+
+      # A reminder on main, not a gate: pr-evidence.yml gates pull requests.
       - name: Does the app change come with a changeset?
         if: github.event_name == 'push'
         env:
@@ -78,7 +103,7 @@ jobs:
           set -euo pipefail
           git cat-file -e "$BEFORE" 2>/dev/null || exit 0
           changed="$(git diff --name-only "$BEFORE" "$AFTER")"
-          app="$(grep -E '^(apps/macos|crates/(mcp|model))/(src|resources)/' <<<"$changed" || true)"
+          app="$(grep -E '^(apps/macos|crates/(mcp|model|store))/(src|resources)/' <<<"$changed" || true)"
           notes="$(grep -E '^\.changeset/.+\.md$' <<<"$changed" || true)"
           if [[ -n "$app" && -z "$notes" ]]; then
             echo "::warning::The app changed without a changeset. If users will notice, run \`knope document-change\`."
