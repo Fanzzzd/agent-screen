@@ -287,7 +287,7 @@ fn send_on(held: Vec<(Kind, Held)>, why: End, started: Instant, to: Destination)
         if sent || sent_on_discard(*kind) {
             CGEvent::set_integer_value_field(Some(event), CGEventField::EventSourceUserData, TAG);
             if matches!(kind, Kind::MouseDown | Kind::MouseUp) {
-                super::real_input::user_buttons(CGEvent::r#type(Some(event)));
+                super::real_input::user_buttons_event(event);
             }
             super::ime::note_posted();
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(event));
