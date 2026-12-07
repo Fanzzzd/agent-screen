@@ -778,12 +778,36 @@ static RECORDED_OWNERS: LazyLock<Arc<RwLock<BTreeMap<u32, DisplayId>>>> =
 static SPACE_ELIGIBLE: LazyLock<Arc<RwLock<agent_screen_model::model::SpaceEligibleMap>>> =
     LazyLock::new(|| Arc::new(RwLock::new(BTreeMap::new())));
 
+static RECORDED_SERIALS: LazyLock<Arc<RwLock<agent_screen_model::model::RecordSerialsMap>>> =
+    LazyLock::new(|| Arc::new(RwLock::new(BTreeMap::new())));
+
 pub fn recorded_owners_handle() -> Arc<RwLock<BTreeMap<u32, DisplayId>>> {
     RECORDED_OWNERS.clone()
 }
 
 pub fn space_eligible_handle() -> Arc<RwLock<agent_screen_model::model::SpaceEligibleMap>> {
     SPACE_ELIGIBLE.clone()
+}
+
+pub fn record_serials_handle() -> Arc<RwLock<agent_screen_model::model::RecordSerialsMap>> {
+    RECORDED_SERIALS.clone()
+}
+
+/// Whether `(display, window_id)` still holds an active (not returned, not
+/// given away) record on `lifetime` with `record_serial` and exact
+/// `handing_over_serial` (`None` when no Hand Over/transfer is in flight) (#413).
+pub fn has_record_serial(
+    display: DisplayId,
+    lifetime: u64,
+    window_id: u32,
+    record_serial: u64,
+    handing_over_serial: Option<u64>,
+) -> bool {
+    RECORDED_SERIALS
+        .read()
+        .ok()
+        .and_then(|g| g.get(&(display, window_id)).copied())
+        == Some((lifetime, record_serial, handing_over_serial))
 }
 
 pub fn space_eligible_owner(window_id: u32) -> Option<(DisplayId, i32)> {
@@ -1545,6 +1569,47 @@ pub fn put_back_unless_returned_if(
 /// per-window move lane while `still_ours()` holds (so a newer Hand Over is
 /// never disturbed). Returns `true` when `still_ours()` holds and the window
 /// is confirmed off `from_display` (#413). Blocking.
+/// Run `f` serialized on `window`'s per-window move lane so location and
+/// ownership checks never race an in-flight move or Take Back (#413). Blocking.
+pub fn in_window_lane<T>(window: u32, f: impl FnOnce() -> T) -> T {
+    LANES.in_lane(window, f)
+}
+
+/// Whether `window` (belonging to `expected_pid`) is still off `expected_space`
+/// according to a fresh SkyLight Space snapshot (#413). Blocking.
+pub fn still_stray_on_space(
+    window: u32,
+    expected_pid: i32,
+    display_uuid: &str,
+    expected_space: u64,
+) -> bool {
+    use agent_screen_model::spaces::{self, Candidate};
+    if !cg::listed(window).is_some_and(|w| w.pid == expected_pid) {
+        return false;
+    }
+    let Some(displays) = cg::display_spaces() else {
+        return false;
+    };
+    let Some(window_spaces) = cg::window_spaces(window) else {
+        return false;
+    };
+    spaces::stray_moves(
+        &displays,
+        &[Candidate {
+            window,
+            display_uuid: display_uuid.to_string(),
+            window_spaces,
+        }],
+    ) == [(window, expected_space)]
+}
+
+/// Move a reopened window back off `from_display` to the user's main screen
+/// inside the per-window move lane if an aborted placement landed on
+/// `from_display`, gated on `still_ours()` before and after the AX write so an
+/// in-flight or committed Hand Over is never touched. Returns `true` only when
+/// `still_ours()` still holds and the window is off `from_display` and off
+/// every Agent Display (never treating a window still on its source Agent
+/// Display as returned to the user's screen) (#413). Blocking.
 pub fn return_reopened_if(
     target: WindowTarget,
     from_display: DisplayId,
@@ -1555,11 +1620,13 @@ pub fn return_reopened_if(
             return false;
         }
         if !physically_on_display(from_display, target) {
-            return true;
+            return physical_display_of(target).is_none() && still_ours();
         }
         let main = cg::display_bounds(cg::main_display());
         let _ = ax::move_into_if(target, main, &still_ours);
-        still_ours() && !physically_on_display(from_display, target)
+        still_ours()
+            && !physically_on_display(from_display, target)
+            && physical_display_of(target).is_none()
     })
 }
 
@@ -1597,7 +1664,9 @@ pub fn move_to_space_unless_returned_if(
     use std::sync::atomic::Ordering;
 
     match LANES.unless_returned_since(window, seen, false, || {
-        if !still_valid() || space_eligible_owner(window) != Some((expected_display, expected_pid))
+        if !still_valid()
+            || space_eligible_owner(window) != Some((expected_display, expected_pid))
+            || !cg::listed(window).is_some_and(|w| w.pid == expected_pid)
         {
             return Ok(SpaceMove::Skipped);
         }
@@ -1812,7 +1881,9 @@ pub fn place_if(
     if !still_valid() {
         return Err("the display ended".into());
     }
-    if !super::aerospace::ignores_now()
+    let pid_matches = || cg::listed(target.window_id).is_some_and(|w| w.pid == target.pid);
+    if pid_matches()
+        && !super::aerospace::ignores_now()
         && let Some(aerospace) = AeroSpace::current()
         && let Some(name) = screen_name
         && let Ok(Some(monitor)) = aerospace.monitor_id(name)
@@ -1821,8 +1892,10 @@ pub fn place_if(
             return Err("the display ended".into());
         }
         // AeroSpace doesn't manage panels, such as an Open panel, and
-        // learns of a new window a moment late: move those directly.
-        let Err(refused) = aerospace.move_to_monitor_if(target.window_id, &monitor, &still_valid)
+        // learns of a new window a moment late: move those directly. Verify
+        // PID ownership right before moving by numeric window ID (#413).
+        let aero_valid = || still_valid() && pid_matches();
+        let Err(refused) = aerospace.move_to_monitor_if(target.window_id, &monitor, aero_valid)
         else {
             return Ok(());
         };

@@ -88,6 +88,11 @@ impl Transfer {
     pub fn serial(&self) -> u64 {
         self.serial
     }
+
+    /// The record serial assigned on `to` when this transfer started (#413).
+    pub fn to_serial(&self) -> u64 {
+        self.to_serial
+    }
 }
 
 /// Whether the user's words, as the agent relayed them, name the app: one
@@ -362,6 +367,7 @@ impl<H> Displays<H> {
             let Some(d) = self.get_mut(id) else { continue };
             let lt = d.lifetime;
             if let Some(record) = d.records.remove(&window) {
+                d.bump_record_serial(window);
                 removed.push((id, lt, record));
             }
             let fresh = d.given.insert(window);
@@ -457,6 +463,7 @@ impl<H> Displays<H> {
             && d.handing_over.get(&window) == Some(&transfer.serial)
         {
             d.handing_over.remove(&window);
+            self.publish_recorded_owners();
         }
     }
 
@@ -468,12 +475,18 @@ impl<H> Displays<H> {
     pub fn undo_transfer(&mut self, transfer: Transfer) {
         let window = transfer.target.window_id;
         self.finish_transfer(&transfer);
+        let owned_elsewhere = self.list.iter().any(|d| {
+            d.id != transfer.to
+                && (d.records.contains_key(&window) || d.handing_over.contains_key(&window))
+        });
         let replaced_on_to = self.get(transfer.to).is_some_and(|d| {
             d.lifetime == transfer.to_lifetime
-                && d.records.contains_key(&window)
-                && d.record_serial(window) != Some(transfer.to_serial)
+                && (d.handing_over.contains_key(&window)
+                    || d.given.contains(&window)
+                    || (d.records.contains_key(&window)
+                        && d.record_serial(window) != Some(transfer.to_serial)))
         });
-        if replaced_on_to {
+        if owned_elsewhere || replaced_on_to {
             self.publish_recorded_owners();
             return;
         }
@@ -488,6 +501,15 @@ impl<H> Displays<H> {
             }) {
                 let _ = self.give_back(transfer.from, transfer.target);
             }
+            self.publish_recorded_owners();
+            return;
+        }
+        let to_still_ours = self.get(transfer.to).is_none_or(|d| {
+            d.lifetime != transfer.to_lifetime
+                || (d.records.contains_key(&window)
+                    && d.record_serial(window) == Some(transfer.to_serial))
+        });
+        if !to_still_ours {
             self.publish_recorded_owners();
             return;
         }
@@ -509,6 +531,7 @@ impl<H> Displays<H> {
                 Some(mut record) => {
                     record.left |= left;
                     d.records.insert(window, record);
+                    d.bump_record_serial(window);
                 }
                 None => d.forget(window),
             }
@@ -534,6 +557,7 @@ impl<H> Displays<H> {
                 && !d.returned.contains(&window)
             {
                 d.records.insert(window, record);
+                d.bump_record_serial(window);
             }
         }
         if transfer.from_returned_removed
