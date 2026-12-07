@@ -7522,6 +7522,33 @@ async fn take_held(
 
 /// Move a window another session holds from display `from` onto display
 /// `to`: on the user's answer or their words, or by Window Turn (ADR 0030).
+/// Reconcile a window that settled or rolled back onto an already-ended
+/// display: return `true` when Window Turn still owes a move off `holder`,
+/// or schedule `return_handovers` when a Handover was skipped while in flight
+/// and now has no turn left (#414).
+fn settle_ended_holder(
+    c: &mut Core,
+    holder: DisplayId,
+    window: u32,
+    cx: &mut gpui::Context<Core>,
+) -> bool {
+    if !c.displays.get(holder).is_some_and(|d| d.is_ended()) {
+        return false;
+    }
+    let leaving = c.displays.turn_leaving(holder);
+    if leaving.contains(&window) {
+        return true;
+    }
+    if c.displays
+        .handovers_at_end(holder)
+        .iter()
+        .any(|t| t.window_id == window)
+    {
+        c.return_handovers(holder, &leaving, cx);
+    }
+    false
+}
+
 /// The holder's records let it go; a Handover the user gave the holder
 /// still returns to the user (ADR 0017). A window coming back from a visit
 /// gets the record its session had. Both sessions hear it once in `turns`.
@@ -7748,7 +7775,7 @@ async fn transfer_window_inner(
             same_lt_now && off(cx, move || windows::physically_on_display(to, target)).await;
         if !physically_on_to {
             let still_on_from = !same_lt_now && held(target, from, cx).await;
-            let (ended_err, became_protected) = core.update(cx, |c, cx| {
+            let (ended_err, became_protected, kick_turn) = core.update(cx, |c, cx| {
                 let same_lt = same_lifetime_in(c, to, to_initial);
                 let same_live =
                     to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt));
@@ -7758,7 +7785,8 @@ async fn transfer_window_inner(
                     .displays
                     .get(from)
                     .is_some_and(|d| d.lifetime == moved.from_lifetime);
-                if same_move && (same_lt || still_on_from) {
+                let restored_from = same_move && (same_lt || still_on_from);
+                if restored_from {
                     c.displays.undo_transfer(moved);
                 } else if same_lt {
                     c.displays.finish_transfer(&moved);
@@ -7774,6 +7802,11 @@ async fn transfer_window_inner(
                         let _ = c.displays.turns.leave_call_token(w, to, wtok, now);
                     }
                 }
+                let kick_turn = if restored_from && from_same_lt {
+                    settle_ended_holder(c, from, w, cx)
+                } else {
+                    false
+                };
                 cx.notify();
                 let became_protected = matches!(
                     move_auth,
@@ -7782,8 +7815,12 @@ async fn transfer_window_inner(
                 (
                     (!same_live).then(|| ended_during_lifetime_in(c, to, to_initial)),
                     became_protected,
+                    kick_turn,
                 )
             });
+            if kick_turn {
+                super::turn::kick(core, cx);
+            }
             if let Some(err) = ended_err {
                 return Err(err);
             }
@@ -7843,17 +7880,7 @@ async fn transfer_window_inner(
                     Some(from_lifetime),
                 );
                 committed = true;
-                let leaving = c.displays.turn_leaving(to);
-                if leaving.contains(&w) {
-                    kick_turn = true;
-                } else if c
-                    .displays
-                    .handovers_at_end(to)
-                    .iter()
-                    .any(|t| t.window_id == w)
-                {
-                    c.return_handovers(to, &leaving, cx);
-                }
+                kick_turn = settle_ended_holder(c, to, w, cx);
             } else {
                 if let Some(tok) = move_token {
                     c.displays.turns.stop_moving(w, tok);
@@ -7862,6 +7889,7 @@ async fn transfer_window_inner(
                     c.displays.turns.forget(w);
                 } else if same_move && from_same_lt {
                     c.displays.undo_transfer(moved);
+                    kick_turn = settle_ended_holder(c, from, w, cx);
                 }
             }
             cx.notify();
