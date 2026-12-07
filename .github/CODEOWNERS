@@ -1,0 +1,6 @@
+# The maintainer reviews changes to CI and the checks that judge pull
+# requests, the ADRs, the install and release scripts, and crates/store.
+/.github/              @Fanzzzd
+/docs/adr/             @Fanzzzd
+/apps/macos/scripts/   @Fanzzzd
+/crates/store/         @Fanzzzd

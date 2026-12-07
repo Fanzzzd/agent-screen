@@ -1,0 +1,87 @@
+# Checks what a pull request's description must show: Before and After
+# screenshots for a UI change, and a changeset (or a checked "Not needed")
+# for an app change. CONTRIBUTING.md, Commits and pull requests, says how.
+name: PR evidence
+
+# No paths filter: a required check whose workflow never starts stays
+# pending forever. The scripts pass at once when nothing they cover changed.
+# pull_request, never pull_request_target: the job gets a read-only token
+# and no secrets, whoever opened the pull request.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pr-evidence-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+# The scripts come from the base commit, not the pull request's head, so a
+# pull request can't rewrite the check that judges it. While a script is
+# not on the base yet (the pull request that adds it), its job passes.
+# Drafts, the release pull request (knope writes it) and bots are skipped.
+jobs:
+  visual-evidence:
+    name: Before and after screenshots
+    if: >-
+      github.event.pull_request.draft == false &&
+      !(github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'release') &&
+      !endsWith(github.event.pull_request.user.login, '[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Does a UI change show before and after?
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          check=.github/scripts/check-visual-evidence.sh
+          if [[ ! -f "$check" ]]; then
+            echo "$check is not on the base commit yet: nothing to check."
+            exit 0
+          fi
+          files="$(mktemp)"
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --paginate \
+            --jq '.[].filename, (.[].previous_filename // empty)' > "$files"
+          "$check" < "$files"
+
+  changeset:
+    name: Changeset
+    if: >-
+      github.event.pull_request.draft == false &&
+      !(github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'release') &&
+      !endsWith(github.event.pull_request.user.login, '[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Does an app change come with a changeset?
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          check=.github/scripts/check-changeset.sh
+          if [[ ! -f "$check" ]]; then
+            echo "$check is not on the base commit yet: nothing to check."
+            exit 0
+          fi
+          files="$(mktemp)"
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --paginate \
+            --jq '.[].filename, (.[].previous_filename // empty)' > "$files"
+          "$check" < "$files"

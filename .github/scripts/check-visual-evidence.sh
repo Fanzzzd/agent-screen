@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# Checks that a pull request which changes the app's UI shows the change:
+# a Before and After table of screenshots hosted on GitHub, or a
+# Visual-exempt: line that says why nothing visible changed.
+# Reads the description from PR_BODY and the changed paths, one per line,
+# from stdin. pr-evidence.yml passes a rename's old path too.
+# Usage: PR_BODY="$(cat body.md)" check-visual-evidence.sh < files.txt
+set -euo pipefail
+
+# Read every path first: an early exit would cut off the writer.
+files="$(cat)"
+ui="$(grep -E '^apps/macos/(src/ui|assets)/' <<<"$files" || true)"
+if [[ -z "$ui" ]]; then
+  echo "No file under apps/macos/src/ui or apps/macos/assets changed: no screenshots needed."
+  exit 0
+fi
+
+# What GitHub renders: no HTML comments (an unclosed one hides the rest
+# of the description) and no fenced code blocks.
+visible="$(printf '%s\n' "${PR_BODY-}" | tr -d '\r' |
+  perl -0pe 's/<!--.*?(?:-->|\z)//gs' |
+  awk '/^[[:space:]]*(```|~~~)/ { fence = !fence; next } !fence')"
+
+url_re='https://(github\.com/user-attachments/assets/|user-images\.githubusercontent\.com/|private-user-images\.githubusercontent\.com/)[A-Za-z0-9._~%/?&=+-]+'
+first_url() { grep -Eo "$url_re" <<<"$1" | sed -n 1p || true; }
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  printf '%s' "${s%"${s##*[![:space:]]}"}"
+}
+
+shopt -s nocasematch
+header_re='^[[:space:]]*\|?[[:space:]]*Surface[[:space:]]*\|[[:space:]]*Before[[:space:]]*\|[[:space:]]*After[[:space:]]*\|?[[:space:]]*$'
+delim_re='^[[:space:]]*\|?[[:space:]]*:?-+:?[[:space:]]*(\|[[:space:]]*:?-+:?[[:space:]]*)+\|?[[:space:]]*$'
+
+state=none # none, header (delimiter row next), rows
+tables=0
+problems=''
+while IFS= read -r line; do
+  if [[ "$line" =~ ^Visual-exempt:[[:space:]]+(.*)$ ]]; then
+    reason="$(trim "${BASH_REMATCH[1]}")"
+    if ((${#reason} >= 10)); then
+      echo "Visual-exempt: $reason"
+      exit 0
+    fi
+    problems+="  - The Visual-exempt reason \"$reason\" is shorter than 10 characters."$'\n'
+    continue
+  fi
+
+  if [[ "$line" =~ $header_re ]]; then
+    state=header
+    continue
+  fi
+  case "$state" in
+    header)
+      if [[ "$line" =~ $delim_re ]]; then
+        state=rows
+        tables=$((tables + 1))
+      else
+        state=none
+      fi
+      continue
+      ;;
+    rows)
+      if [[ "$line" != *'|'* ]]; then
+        state=none
+        continue
+      fi
+      ;;
+    *) continue ;;
+  esac
+
+  row="$(trim "$line")"
+  row="${row#|}"
+  row="${row%|}"
+  IFS='|' read -r surface before after _ <<<"$row"
+  surface="$(trim "${surface-}")"
+  before="$(trim "${before-}")"
+  after="$(trim "${after-}")"
+  name="${surface:-a row with no surface}"
+
+  after_url="$(first_url "$after")"
+  before_url="$(first_url "$before")"
+  plain_before="$(trim "$(tr -d '`*_' <<<"$before")")"
+  if [[ -z "$after_url" ]]; then
+    problems+="  - $name: After has no screenshot uploaded to GitHub."$'\n'
+  elif [[ -n "$before_url" ]]; then
+    if [[ "$before_url" == "$after_url" ]]; then
+      problems+="  - $name: Before and After are the same image."$'\n'
+    else
+      echo "Before and After screenshots: $name"
+      exit 0
+    fi
+  elif [[ "$plain_before" =~ ^new([^[:alnum:]].*)?$ ]]; then
+    echo "New surface with an After screenshot: $name"
+    exit 0
+  else
+    problems+="  - $name: Before has no screenshot uploaded to GitHub, and doesn't say new."$'\n'
+  fi
+done <<<"$visible"
+
+if ((tables == 0)) && [[ -z "$problems" ]]; then
+  problems='  - The description has no | Surface | Before | After | table and no Visual-exempt: line.'$'\n'
+fi
+
+if [[ "${GITHUB_ACTIONS-}" == true ]]; then
+  echo "::error title=No before and after screenshots::This pull request changes the app's UI. Add a Before and After table to the description, or a Visual-exempt: line."
+fi
+problems="${problems%$'\n'}"
+ui_list="$(sed -n '1,10s/^/  /p' <<<"$ui")"
+count="$(wc -l <<<"$ui" | tr -d ' ')"
+if ((count > 10)); then ui_list+=$'\n'"  and $((count - 10)) more"; fi
+cat >&2 <<MSG
+This pull request changes the app's UI:
+$ui_list
+but its description doesn't show the change:
+$problems
+
+Add one of these to the description, outside HTML comments and code
+blocks:
+
+1. A table with a screenshot of each surface you changed:
+
+   | Surface | Before | After |
+   | --- | --- | --- |
+   | Settings · Autonomy | ![before](./before.png) | ![after](./after.png) |
+
+   On github.com, drag each PNG into its cell. From a shell, write the
+   table into body.md and run
+   gh pr edit <number> --body-file body.md --attach before.png --attach after.png
+   which uploads the files and points the references at them.
+   Write new under Before for a surface that didn't exist.
+
+2. A line that says why nothing visible changed, at least 10 characters:
+
+   Visual-exempt: moves the Viewer's hit testing into a helper, no pixels change
+
+Editing the description runs this check again.
+MSG
+exit 1
