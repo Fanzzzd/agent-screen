@@ -109,23 +109,31 @@ impl Setup {
         ));
     }
 
-    /// Compact summary of which crossings still require a click across Ask,
-    /// Auto and YOLO (#414).
+    /// Compact summary of which crossings still require a click or stay blocked
+    /// across Ask, Auto and YOLO (#414).
     fn rules_matrix(&self, theme: &Theme) -> AnyElement {
         let unrestricted = self.unrestricted;
         let ask = t("Asks", "询问");
         let auto_go = t("Runs", "自动");
+        let blocked = t("Blocked", "已阻止");
         let guarded = if unrestricted { auto_go } else { ask };
+        let password_ask = if unrestricted { ask } else { blocked };
+        let password_auto = if unrestricted { auto_go } else { blocked };
         let rows: [(&str, &str, &str, &str); 4] = [
             (
-                t("Windows waiting for review", "待审核窗口"),
+                t("Windows waiting for review", "待查看窗口"),
                 ask,
                 ask,
                 auto_go,
             ),
             (t("Protected apps", "受保护的 app"), ask, guarded, guarded),
             (t("macOS prompts", "系统弹窗"), ask, guarded, guarded),
-            (t("Password fields", "密码框"), ask, guarded, guarded),
+            (
+                t("Password fields", "密码框"),
+                password_ask,
+                password_auto,
+                password_auto,
+            ),
         ];
         let header = div()
             .flex()
