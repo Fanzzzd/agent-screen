@@ -1506,13 +1506,22 @@ impl Core {
     /// user's screen, stays where the user has it. A window that can't
     /// leave stays a Handover there, for the dismissal to return. The
     /// display closes once none is left.
-    fn return_handovers(&mut self, id: DisplayId, moving: &[u32], cx: &mut Context<Self>) {
+    pub(crate) fn return_handovers(
+        &mut self,
+        id: DisplayId,
+        moving: &[u32],
+        cx: &mut Context<Self>,
+    ) {
         use agent_screen_model::transit::{Dest, ReturnCause, dest};
         let Some(shell) = crate::ui::shell::current() else {
             return;
         };
+        let from_lifetime = self.displays.get(id).map(|d| d.lifetime).unwrap_or(0);
         let mut targets = self.displays.handovers_at_end(id);
-        targets.retain(|t| !moving.contains(&t.window_id));
+        targets.retain(|t| {
+            !moving.contains(&t.window_id)
+                && !self.is_returning_handover(id, from_lifetime, t.window_id)
+        });
         if targets.is_empty() {
             return;
         }
@@ -1526,7 +1535,6 @@ impl Core {
                 dest(true, ReturnCause::SessionStopped, home, true) == Dest::Transit
             });
         let from_label = self.displays.get(id).map(|d| d.label()).unwrap_or_default();
-        let from_lifetime = self.displays.get(id).map(|d| d.lifetime).unwrap_or(0);
         // After this update: sending a window home updates Core too.
         cx.spawn(async move |this, cx| {
             let Some(core) = this.upgrade() else {

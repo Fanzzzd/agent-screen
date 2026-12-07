@@ -7819,11 +7819,14 @@ async fn transfer_window_inner(
                 .get(from)
                 .is_some_and(|d| d.lifetime == from_lifetime);
             let mut kick_turn = false;
+            let mut committed = false;
             if same_move && same_lt {
                 // The window physically landed on `to` before `to` ended during
                 // settling: commit `turn_moved_if` onto `to` so its return
                 // obligation (`away`) is preserved and the mover immediately
-                // sends the visit back to `from` (ADR 0030, #414).
+                // sends the visit back to `from` (ADR 0030, #414). If it was a
+                // permanent Handover (`Stay`) skipped by `Core::end`'s initial
+                // `return_handovers`, return it home now.
                 if let Some(record) = back
                     && let Some(d) = c.displays.get_mut(to)
                 {
@@ -7839,7 +7842,18 @@ async fn transfer_window_inner(
                     move_token,
                     Some(from_lifetime),
                 );
-                kick_turn = true;
+                committed = true;
+                let leaving = c.displays.turn_leaving(to);
+                if leaving.contains(&w) {
+                    kick_turn = true;
+                } else if c
+                    .displays
+                    .handovers_at_end(to)
+                    .iter()
+                    .any(|t| t.window_id == w)
+                {
+                    c.return_handovers(to, &leaving, cx);
+                }
             } else {
                 if let Some(tok) = move_token {
                     c.displays.turns.stop_moving(w, tok);
@@ -7854,7 +7868,7 @@ async fn transfer_window_inner(
             return (
                 Some(ended_during_lifetime_in(c, to, to_initial)),
                 kick_turn,
-                kick_turn && from_same_lt,
+                committed && from_same_lt,
             );
         }
         if !same_move {
