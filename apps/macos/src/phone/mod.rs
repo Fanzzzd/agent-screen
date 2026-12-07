@@ -460,6 +460,33 @@ impl<T> Default for ScrollQueueState<T> {
 }
 
 impl<T> ScrollQueueState<T> {
+    fn make_room(&mut self) {
+        use window_input::ScrollPhase;
+        if self.items.len() < 4 {
+            return;
+        }
+        // Drop an entire unstarted gesture (`Began` + its `Changed`/`Ended`)
+        // atomically rather than evicting `Began` alone and leaving orphaned
+        // `Changed`/`Ended` packets behind.
+        if let Some(began_idx) = self
+            .items
+            .iter()
+            .position(|i| i.phase == ScrollPhase::Began)
+        {
+            self.items.truncate(began_idx);
+            return;
+        }
+        if self
+            .items
+            .front()
+            .is_some_and(|i| i.phase == ScrollPhase::Ended)
+        {
+            self.items.remove(1);
+        } else {
+            self.items.pop_front();
+        }
+    }
+
     fn push(&mut self, item: PendingScroll) {
         use window_input::ScrollPhase;
         match item.phase {
@@ -492,17 +519,7 @@ impl<T> ScrollQueueState<T> {
                     back.on_done = item.on_done;
                     return;
                 }
-                if self.items.len() >= 4 {
-                    if self
-                        .items
-                        .front()
-                        .is_some_and(|i| i.phase == ScrollPhase::Ended)
-                    {
-                        self.items.remove(1);
-                    } else {
-                        self.items.pop_front();
-                    }
-                }
+                self.make_room();
                 self.items.push_back(item);
             }
             ScrollPhase::Ended => {
@@ -512,17 +529,7 @@ impl<T> ScrollQueueState<T> {
                     *back = item;
                     return;
                 }
-                if self.items.len() >= 4 {
-                    if self
-                        .items
-                        .front()
-                        .is_some_and(|i| i.phase == ScrollPhase::Ended)
-                    {
-                        self.items.remove(1);
-                    } else {
-                        self.items.pop_front();
-                    }
-                }
+                self.make_room();
                 self.items.push_back(item);
             }
         }
@@ -652,11 +659,12 @@ fn dispatch_scroll_with_tracking<T: Copy>(
                     None => {}
                 }
             }
-            let target = resolve_live()?;
+            let resolved = resolve_live();
             let g = state.lock().unwrap_or_else(|e| e.into_inner());
             if g.generation != popped_gen {
                 return Ok(());
             }
+            let target = resolved?;
             send(target, input)
         }
         ScrollPhase::Ended => {
@@ -677,11 +685,12 @@ fn dispatch_scroll_with_tracking<T: Copy>(
                 }
                 g.active = None;
             }
-            let target = resolve_live()?;
+            let resolved = resolve_live();
             let g = state.lock().unwrap_or_else(|e| e.into_inner());
             if g.generation != popped_gen {
                 return Ok(());
             }
+            let target = resolved?;
             send(target, input)
         }
     }
@@ -1482,6 +1491,26 @@ mod tests {
         assert_eq!(q.items.len(), 1);
         assert_eq!(q.items[0].phase, ScrollPhase::Began);
 
+        // Disconnect mid-failed lookup on discrete Changed/None suppresses the
+        // stale lookup error rather than flashing a refusal after release.
+        let gen_before_fail = state.lock().unwrap().generation;
+        state.lock().unwrap().active = None;
+        for phase in [ScrollPhase::Changed, ScrollPhase::None] {
+            let g_now = state.lock().unwrap().generation;
+            dispatch_scroll_with_tracking(
+                &state,
+                g_now,
+                scroll(phase, -4.0),
+                || {
+                    state.lock().unwrap().clear_and_bump();
+                    Err("stale lookup failure after disconnect".into())
+                },
+                |_, _| panic!("must not send on failed lookup"),
+            )
+            .unwrap();
+        }
+        assert!(state.lock().unwrap().generation > gen_before_fail);
+
         // Already-started gesture (Began popped, Changed + Ended queued): a new
         // Began preserves the pending Ended so Simulator finishes gesture 1 first.
         let _started = q.items.pop_front().unwrap();
@@ -1491,5 +1520,17 @@ mod tests {
         assert_eq!(q.items.len(), 2);
         assert_eq!(q.items[0].phase, ScrollPhase::Ended);
         assert_eq!(q.items[1].phase, ScrollPhase::Began);
+
+        // Overflow behind [Ended1, Began2, Changed2, Ended2] drops the entire
+        // unstarted gesture 2 atomically (keeping Ended1) rather than evicting
+        // Began2 alone and leaving orphaned Changed2/Ended2 packets.
+        q.push(mk(ScrollPhase::Changed, 0.0, -3.0));
+        q.push(mk(ScrollPhase::Ended, 0.0, 0.0));
+        assert_eq!(q.items.len(), 4);
+        q.push(mk(ScrollPhase::Changed, 0.0, -9.0));
+        assert_eq!(q.items.len(), 2);
+        assert_eq!(q.items[0].phase, ScrollPhase::Ended);
+        assert_eq!(q.items[1].phase, ScrollPhase::Changed);
+        assert_eq!(q.items[1].dy, -9.0);
     }
 }
