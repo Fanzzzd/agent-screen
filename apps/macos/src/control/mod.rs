@@ -1,5 +1,6 @@
 pub mod agent;
 mod debug;
+mod debug_visual;
 
 /// Test hooks: debug builds, or AGENTSCREEN_DEBUG=1.
 pub(crate) use debug::enabled as debug_methods;

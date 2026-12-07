@@ -11,6 +11,7 @@ pub mod manifest;
 pub mod mcp;
 pub mod plan;
 pub mod select;
+pub mod visual;
 
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};

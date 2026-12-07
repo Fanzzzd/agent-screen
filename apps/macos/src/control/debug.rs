@@ -33,6 +33,11 @@ pub(super) async fn handle(
     if !enabled() {
         return None;
     }
+    // debugLocale, debugAppearance and debugSnapshot: the e2e instance's
+    // visual snapshots.
+    if let Some(result) = super::debug_visual::handle(method, p, cx).await {
+        return Some(result);
+    }
     let result = match method {
         // Test hook: stands in for the user's input in the Viewer.
         "debugTakeover" => {

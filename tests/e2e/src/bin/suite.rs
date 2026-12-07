@@ -110,7 +110,12 @@ fn suite(options: &Options) -> Result<bool> {
     )?;
     println!("\n{}", plan::table(&rows));
     println!("Each script's output is in {}.", logs().display());
-    Ok(plan::passed(&rows))
+    println!("{}", plan::verified(&rows));
+    let passed = plan::passed(&rows, options.require_all);
+    if !passed && plan::passed(&rows, false) {
+        println!("--require-all: a skipped script checked nothing, so the run fails");
+    }
+    Ok(passed)
 }
 
 // MARK: The plan

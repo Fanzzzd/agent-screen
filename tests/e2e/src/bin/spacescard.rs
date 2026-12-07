@@ -2,42 +2,47 @@
 //! one macOS Space ("Displays have separate Spaces" off), shown with
 //! `debugShow` in English and Chinese: it drops from the menu bar icon at
 //! the Help Card's width, its two buttons fit it, Not Now hides it, and a
-//! preview marks nothing as seen. It never opens System Settings. No
-//! display; the card shows on your screen for a few seconds. Captures it
-//! under target/e2e.
+//! preview marks nothing as seen. It never opens System Settings. The
+//! card drops on a stage display, out of your sight; `debugLocale` switches
+//! the language in place. Captures it under target/e2e with
+//! `debugSnapshot`. Makes 1 display.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e spacescard
 
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Frame, Value, capture, card_of, check, debug_pid, instance, json, run, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, Frame, Value, card_of, check, debug_pid, instance, json, open_stage, out, run,
+    sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
+use base64::Engine;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
+    if instance().as_deref() != Some("e2e") {
         eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
-        let mut result = Ok(());
-        for lang in ["en", "zh-Hans"] {
-            stop_test_app();
-            start_test_app(&[("AGENTSCREEN_LANG", lang)])?;
+        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+        let result = (|| {
             let pid = debug_pid().context("no test app")?;
             let control = Control::connect()?;
-            agent_screen_tests::countdown();
-            result = result.and(test(&control, pid, lang));
-            drop(control);
-        }
+            let stage = open_stage(&control)?;
+            let mut result = Ok(());
+            for lang in ["en", "zh"] {
+                control.call("debugLocale", json!({ "lang": lang }))?;
+                result = result.and(test(&control, pid, stage, lang));
+            }
+            let _ = control.call("debugLocale", json!({ "lang": "en" }));
+            result
+        })();
         stop_test_app();
         result
     })
 }
 
-fn test(control: &Control, pid: u32, lang: &str) -> Result<()> {
+fn test(control: &Control, pid: u32, stage: u64, lang: &str) -> Result<()> {
     let card = || -> Option<Frame> { card_of(pid, 320.0) };
     let state = || -> Result<Value> { control.call("debugCard", json!({})) };
     let noticed = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
@@ -69,11 +74,22 @@ fn test(control: &Control, pid: u32, lang: &str) -> Result<()> {
             format!("{b} in {width}×{height}"),
         );
     }
-    if let Some(c) = &shown {
-        println!(
-            "  captured {}",
-            capture(&format!("spacescard-{lang}"), [c.x, c.y, c.width, c.height])?.display()
-        );
+    let snapshot = control.call("debugSnapshot", json!({ "displayId": stage }));
+    match snapshot {
+        Ok(snapshot) => {
+            let file = out().join(format!("spacescard-{lang}.png"));
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(snapshot["data"].as_str().unwrap_or_default())?;
+            std::fs::write(&file, data)?;
+            println!("  captured {}", file.display());
+        }
+        Err(e) => {
+            check(
+                &format!("{lang}: the stage shows the card"),
+                false,
+                format!("{e:#}"),
+            );
+        }
     }
     control.call("debugShow", json!({ "surface": "spaces-card-later" }))?;
     sleep_ms(500);

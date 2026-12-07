@@ -6333,6 +6333,8 @@ impl Shell {
                     cg::clear_user_stage(old);
                 }
                 self.stage = (id != 0).then_some(id);
+                let uses = self.display_uses(cx);
+                update::set_agents_using(agent_screen_model::update::agents_using(&uses));
             }
             "select" => self.select(id, cx),
             "quit" => self.quit(cx),
@@ -7695,10 +7697,12 @@ impl Shell {
             .then_some(self.viewer_phone.as_ref())
             .flatten();
         let core = self.core.read(cx);
+        // A test's stage stands in for the user's screen: no agent uses it.
         let displays = core
             .displays
             .list
             .iter()
+            .filter(|d| Some(d.id) != self.stage)
             .map(|d| agent_screen_model::update::DisplayUse {
                 agent: d.is_live(),
                 user_made: d.owner.is_none() && !d.is_ended(),
@@ -7972,19 +7976,14 @@ impl Shell {
         if activate {
             cx.set_activation_policy(gpui::ActivationPolicy::Regular);
         }
-        let visible = cx
-            .primary_display()
-            .map(|d| d.bounds().size)
-            .unwrap_or(size(
-                px(super::displays::WIDTH),
-                px(super::displays::HEIGHT),
-            ));
-        let fitted = size(
-            px(super::displays::WIDTH).min(visible.width - px(40.)),
-            px(super::displays::HEIGHT).min(visible.height - px(80.)),
+        let (display_id, bounds) = self.window_home(
+            size(px(super::displays::WIDTH), px(super::displays::HEIGHT)),
+            size(px(40.), px(80.)),
+            cx,
         );
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, fitted, cx))),
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
             titlebar: Some(TitlebarOptions {
                 title: Some(t("Displays", "显示器").into()),
                 appears_transparent: true,
@@ -8043,6 +8042,75 @@ impl Shell {
             .ok()
     }
 
+    /// Where Settings, Recordings or the Displays window opens: centered
+    /// on the stage while a test set one, out of the user's sight, or on
+    /// the main screen. `wanted` shrinks to leave `room` free on that screen.
+    fn window_home(
+        &self,
+        wanted: gpui::Size<gpui::Pixels>,
+        room: gpui::Size<gpui::Pixels>,
+        cx: &App,
+    ) -> (Option<gpui::DisplayId>, Bounds<gpui::Pixels>) {
+        let display = self
+            .stage
+            .map(|id| gpui::DisplayId::new(id as u64))
+            .filter(|id| cx.find_display(*id).is_some());
+        let screen = display
+            .and_then(|id| cx.find_display(id))
+            .or_else(|| cx.primary_display())
+            .map(|d| d.bounds().size);
+        let fitted = screen.map_or(wanted, |screen| {
+            size(
+                wanted.width.min(screen.width - room.width),
+                wanted.height.min(screen.height - room.height),
+            )
+        });
+        (display, Bounds::centered(display, fitted, cx))
+    }
+
+    /// Tests: close every window and panel the shell shows, and drop what
+    /// previews put up, so the next ones open anew in the language and
+    /// appearance `debugLocale` and `debugAppearance` set: an open window
+    /// keeps its title. Real requests stay, and their cards come back on
+    /// the next sync.
+    pub fn close_all_for_snapshot(&mut self, cx: &mut Context<Self>) {
+        self.hide_peek(cx);
+        if self.viewer_open {
+            self.close_viewer(By::User, cx);
+        }
+        self.close_picker(true, cx);
+        self.close_setup(cx);
+        for handle in [
+            self.recordings.take().map(gpui::AnyWindowHandle::from),
+            self.displays.take().map(gpui::AnyWindowHandle::from),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            });
+        }
+        self.dismiss_device_card(cx);
+        if self.spaces_preview {
+            self.dismiss_spaces_card(cx);
+        }
+        if self.crash_preview {
+            self.dismiss_crash(cx);
+        }
+        for id in self.report_previews.clone() {
+            self.decline_report(id, cx);
+        }
+        while let Some(display) = self.notices.front().map(|n| n.display) {
+            self.notices.dismiss(display);
+        }
+        self.update_later(cx);
+        if !self.dock_windows_open() {
+            leave_dock(cx);
+        }
+        self.sync_card(cx);
+    }
+
     fn open_recordings(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.recordings
             && handle
@@ -8053,12 +8121,11 @@ impl Shell {
             return;
         }
         cx.set_activation_policy(gpui::ActivationPolicy::Regular);
+        let (display_id, bounds) =
+            self.window_home(size(px(1060.), px(680.)), size(px(0.), px(0.)), cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(1060.), px(680.)),
-                cx,
-            ))),
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
             titlebar: Some(TitlebarOptions {
                 title: Some(t("Recordings", "录制列表").into()),
                 ..Default::default()
@@ -8092,9 +8159,14 @@ impl Shell {
         cx.set_activation_policy(gpui::ActivationPolicy::Regular);
         let weak = cx.entity().downgrade();
         let status = self.permissions;
-        let bounds = Bounds::centered(None, size(px(setup::WIDTH), px(setup::HEIGHT)), cx);
+        let (display_id, bounds) = self.window_home(
+            size(px(setup::WIDTH), px(setup::HEIGHT)),
+            size(px(0.), px(0.)),
+            cx,
+        );
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
             titlebar: Some(TitlebarOptions {
                 title: Some(t("Agent Screen Settings", "Agent Screen 设置").into()),
                 appears_transparent: true,

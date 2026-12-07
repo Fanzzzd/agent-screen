@@ -30,6 +30,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/try_once.rs", &[]),
     ("apps/macos/src/control/agent.rs", &[]),
     ("apps/macos/src/control/debug.rs", &[]),
+    ("apps/macos/src/control/debug_visual.rs", &[Settings]),
     (
         "apps/macos/src/control/front_hold.rs",
         &[InputQueue, AgentInput],

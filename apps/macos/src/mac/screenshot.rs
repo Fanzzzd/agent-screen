@@ -352,6 +352,41 @@ pub fn display(
     }
 }
 
+/// `region` of display `id`, in its points, at `scale` pixels per point,
+/// as PNG: the wallpaper and the windows over it as they show, without
+/// the menu bar macOS draws on an Agent Display or the cursor. For
+/// `debugSnapshot`, which compares two in a row byte for byte. Blocking.
+pub fn region_as_shown(
+    id: DisplayId,
+    region: crate::model::Rect,
+    scale: f64,
+) -> Result<Shot, String> {
+    let capture = || -> Result<CGImage, String> {
+        let (filter, _) = filter_counting(id, true, false)?;
+        let mut config = SCStreamConfiguration::new()
+            .with_width((region.width * scale).round() as u32)
+            .with_height((region.height * scale).round() as u32)
+            .with_shows_cursor(false);
+        config.set_source_rect(screencapturekit::cg::CGRect::new(
+            region.x,
+            region.y,
+            region.width,
+            region.height,
+        ));
+        SCScreenshotManager::capture_image(&filter, &config).map_err(|e| e.to_string())
+    };
+    let mut result = capture();
+    for wait in [100, 300] {
+        if result.is_ok() {
+            break;
+        }
+        forget();
+        std::thread::sleep(Duration::from_millis(wait));
+        result = capture();
+    }
+    encode(&result?, Format::Png)
+}
+
 /// Red, green and blue of `source`, a display-local rect in points, one
 /// three-byte sample per point, rows top to bottom. What lies there, as an
 /// agent's screenshot shows it:
