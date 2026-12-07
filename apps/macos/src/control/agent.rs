@@ -5904,23 +5904,22 @@ async fn wait_for_window(
                 if let Some(other) = held_now {
                     break match other.place {
                         // The Auto In Use waiting line never named a Review
-                        // Display holder: show a named-holder Window Request
-                        // card before moving it (ADR 0017).
+                        // Display holder: route through `ask_from_now` so YOLO
+                        // moves an eligible Review window directly while Ask /
+                        // Auto shows a named-holder Window Request card
+                        // (ADR 0017, #414).
                         held::Place::Review => {
-                            let (mode, subject, hands) =
-                                window_autonomy_state(core, target, false, cx).await;
-                            Ok(ByMode::Ask {
+                            ask_from_now(
+                                Now::Held(other),
+                                &window,
+                                id,
+                                initial,
                                 index,
-                                why: card_note(
-                                    mode,
-                                    autonomy::Crossing::ReviewWindow,
-                                    subject,
-                                    &hands,
-                                    &app,
-                                ),
-                                held: Some(other),
-                                seq: Some(seq),
-                            })
+                                seq,
+                                core,
+                                cx,
+                            )
+                            .await
                         }
                         held::Place::Display | held::Place::UserScreen => {
                             let (_, subject, hands) =
@@ -7053,15 +7052,41 @@ async fn ask_window(
     let initial = initial
         .or_else(|| core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime))));
     let seconds = timeout.unwrap_or(120.0).clamp(1.0, 600.0);
+    let until = Instant::now() + Duration::from_secs_f64(seconds);
     let review_held = held
         .as_ref()
         .is_some_and(|h| h.place == held::Place::Review);
     let live_held = held.is_some() && !review_held;
-    let live_bundle = if live_held {
-        Some(off(cx, move || app::bundle_id(target.pid)).await)
+    let crossing = if review_held {
+        autonomy::Crossing::ReviewWindow
     } else {
-        None
+        autonomy::Crossing::UserWindow
     };
+    let check_activity = held.is_none();
+    let (init_bundle, init_hands, init_in_use, init_pressed) = off(cx, move || {
+        let bundle = app::bundle_id(target.pid);
+        let hands = crate::mac::activity::hands();
+        let (in_use, pressed) = if check_activity {
+            (
+                crate::mac::activity::in_use(target.window_id),
+                crate::mac::activity::pressed_on(target.window_id),
+            )
+        } else {
+            (false, false)
+        };
+        (bundle, hands, in_use, pressed)
+    })
+    .await;
+    enum Open {
+        TakeTurn,
+        Go,
+        WaitInAuto,
+        Card(
+            agent_screen_model::request::RequestId,
+            futures::channel::oneshot::Receiver<Resolution>,
+            futures::channel::oneshot::Receiver<()>,
+        ),
+    }
     let opened = core.update(cx, |c, cx| {
         if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
             return Err(ended_during_lifetime_in(c, id, initial));
@@ -7071,15 +7096,47 @@ async fn ask_window(
                 "your request for the {app} window was withdrawn: you asked for another window"
             )));
         }
-        if let Some(ref b) = live_bundle
-            && !c.autonomy.protected(b.as_deref())
-        {
-            // `No restrictions` turned back on before the card opened: go
-            // straight to Window Turn instead of leaving an unnecessary card
-            // open (#414).
-            c.window_notes.remove(&id);
-            cx.notify();
-            return Ok(None);
+        if live_held {
+            if !c.autonomy.protected(init_bundle.as_deref()) {
+                // `No restrictions` turned back on before the card opened: go
+                // straight to Window Turn instead of leaving an unnecessary card
+                // open (#414).
+                c.window_notes.remove(&id);
+                cx.notify();
+                return Ok(Open::TakeTurn);
+            }
+        } else {
+            let live_mode = crate::autonomy::mode();
+            let mut live_hands = init_hands;
+            live_hands.unrestricted = crate::autonomy::unrestricted();
+            let subject = autonomy::Subject {
+                protected: c.autonomy.protected(init_bundle.as_deref()),
+                kept: c.autonomy.kept.contains(target.window_id),
+                in_use: if check_activity {
+                    transit_in_use(c, target.window_id).unwrap_or(init_in_use)
+                } else {
+                    false
+                },
+                pressed: init_pressed,
+            };
+            match autonomy::decide(live_mode, crossing, subject, &live_hands) {
+                autonomy::Decision::Go => {
+                    c.window_notes.remove(&id);
+                    cx.notify();
+                    return Ok(Open::Go);
+                }
+                autonomy::Decision::WaitWindow if held.is_none() => {
+                    c.window_notes.remove(&id);
+                    cx.notify();
+                    return Ok(Open::WaitInAuto);
+                }
+                _ => {
+                    match card_note(live_mode, crossing, subject, &live_hands, &app) {
+                        Some(n) => c.window_notes.insert(id, n),
+                        None => c.window_notes.remove(&id),
+                    };
+                }
+            }
         }
         let watch = c.watch_autonomy();
         let (request, answer) = c
@@ -7087,18 +7144,29 @@ async fn ask_window(
             .request_window(id, named, held.clone())
             .ok_or_else(|| ended_during_lifetime_in(c, id, initial))?;
         cx.notify();
-        Ok(Some((request, answer, watch)))
+        Ok(Open::Card(request, answer, watch))
     })?;
-    let Some((request, answer, mode_watch)) = opened else {
-        return Ok(Asked::TakeTurn {
-            remaining: seconds.max(1.0),
-        });
-    };
-    let until = Instant::now() + Duration::from_secs_f64(seconds);
-    let crossing = if review_held {
-        autonomy::Crossing::ReviewWindow
-    } else {
-        autonomy::Crossing::UserWindow
+    let (request, answer, mode_watch) = match opened {
+        Open::TakeTurn => {
+            return Ok(Asked::TakeTurn {
+                remaining: until
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f64()
+                    .max(1.0),
+            });
+        }
+        Open::Go => {
+            return after_mode_grant(core, id, initial, target, &app, seq, until, cx).await;
+        }
+        Open::WaitInAuto => {
+            return Ok(Asked::WaitInAuto {
+                remaining: until
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f64()
+                    .max(1.0),
+            });
+        }
+        Open::Card(request, answer, mode_watch) => (request, answer, mode_watch),
     };
     let mut answer = answer.fuse();
     let mut mode_watch = mode_watch.fuse();
