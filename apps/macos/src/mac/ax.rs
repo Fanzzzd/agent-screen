@@ -2133,7 +2133,11 @@ impl MoveError {
 }
 
 /// Human-readable reason when macOS Accessibility is blocked by a locked screen
-/// or a sustained stuck lock-screen shield (#423). Blocking (only on mismatch).
+/// or a sustained stuck lock-screen shield (#423). Blocking: a suspected
+/// stuck shield waits up to 300 ms to confirm. The window primitives here
+/// never call it, since the Viewer input worker and background tidies call
+/// them and discard their errors; only agent-facing callers ask it once a
+/// move or lookup has failed.
 pub fn lock_shield_error_message() -> Option<&'static str> {
     lock_shield_move_error().and_then(MoveError::lock_message)
 }
@@ -2148,14 +2152,6 @@ fn lock_shield_move_error() -> Option<MoveError> {
             Some(MoveError::LockShieldStuck)
         }
     }
-}
-
-fn missing_window_error() -> MoveError {
-    lock_shield_move_error().unwrap_or(MoveError::NoWindow)
-}
-
-fn rejected_error() -> MoveError {
-    lock_shield_move_error().unwrap_or(MoveError::Rejected)
 }
 
 /// Fit the window inside `bounds` with a 40 pt margin, centered.
@@ -2260,7 +2256,7 @@ pub fn move_into_if(
     if !still_valid() {
         return Err(MoveError::Cancelled);
     }
-    let window = window_element(target).ok_or_else(missing_window_error)?;
+    let window = window_element(target).ok_or(MoveError::NoWindow)?;
     if !still_valid() {
         return Err(MoveError::Cancelled);
     }
@@ -2334,7 +2330,7 @@ fn fit_into_if(
         still_valid,
     ) {
         None if !still_valid() => return Err(MoveError::Cancelled),
-        None | Some(false) => return Err(rejected_error()),
+        None | Some(false) => return Err(MoveError::Rejected),
         Some(true) => {}
     }
     if fitted != (size.width, size.height)
@@ -2425,7 +2421,7 @@ pub fn set_frame_asked_if(
     if !still_valid() {
         return Err(MoveError::Cancelled);
     }
-    let window = window_element(target).ok_or_else(missing_window_error)?;
+    let window = window_element(target).ok_or(MoveError::NoWindow)?;
     if !still_valid() {
         return Err(MoveError::Cancelled);
     }
@@ -2533,7 +2529,7 @@ pub fn has_sheet(target: WindowTarget) -> bool {
 }
 
 pub fn close(target: WindowTarget) -> Result<(), MoveError> {
-    let window = window_element(target).ok_or_else(missing_window_error)?;
+    let window = window_element(target).ok_or(MoveError::NoWindow)?;
     let button = element_attribute(&window, "AXCloseButton").ok_or(MoveError::Rejected)?;
     if perform(&button, "AXPress") {
         Ok(())

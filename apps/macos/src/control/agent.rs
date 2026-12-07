@@ -8933,6 +8933,13 @@ async fn frame_window(
                 match ax::set_frame_asked_if(target, frame, still_valid) {
                     Err(ax::MoveError::Rejected) => refused = Some(frame),
                     Err(ax::MoveError::Cancelled) => return Err("the display ended".to_string()),
+                    // The primitive doesn't check the lock shield (the
+                    // Viewer's drag recovery calls it too): ask here (#423).
+                    Err(ax::MoveError::NoWindow) => {
+                        let why = ax::lock_shield_error_message()
+                            .unwrap_or("no such window");
+                        return Err(format!("could not set the window's frame: {why}"));
+                    }
                     Err(e) => return Err(format!("could not set the window's frame: {e}")),
                     Ok(()) => {}
                 }
@@ -9227,7 +9234,15 @@ async fn place_and_hold_for_lifetime_with(
             return Err("the display ended".into());
         }
     }
-    outcome
+    // The window primitives don't check the lock shield (the Viewer and
+    // background tidies call them too): ask once here, for the agent (#423).
+    match outcome {
+        Err(e) if e != "the display ended" => match off(cx, ax::lock_shield_error_message).await {
+            Some(why) => Err(format!("{e}: {why}")),
+            None => Err(e),
+        },
+        outcome => outcome,
+    }
 }
 
 /// Move a window onto display `id` and keep it there. AeroSpace can lay
@@ -11539,11 +11554,13 @@ async fn request_running_window(
         ax::NewWindow::Missing => Some("no_new_window"),
         ax::NewWindow::NotReady => Some("menus_unreadable"),
     };
-    if missing == Some("menus_unreadable")
+    // A locked screen or a stuck lock-screen shield hides every window and
+    // menu from Accessibility, which reads as a busy or starting app (#423).
+    if missing.is_some()
         && let Some(why) = off(cx, ax::lock_shield_error_message).await
     {
         return Err(RunningWindowStop::Failed(ControlError::failed(format!(
-            "could not read {name}'s menus to open a new window: {why}"
+            "could not open a new window of {name}: {why}"
         ))));
     }
     match missing {
@@ -11944,9 +11961,16 @@ async fn launch_now(
     if pid.is_none() && other.is_some() {
         log::info!("launch: no new instance of {name} matched its launch; taking {other:?}");
     }
-    let pid = pid
-        .or(other)
-        .ok_or_else(|| ControlError::failed(format!("{name} did not start")))?;
+    let Some(pid) = pid.or(other) else {
+        // Name a locked screen or a stuck lock-screen shield, which can
+        // keep the launch from finishing (#423).
+        return Err(ControlError::failed(
+            match off(cx, ax::lock_shield_error_message).await {
+                Some(why) => format!("{name} did not start: {why}"),
+                None => format!("{name} did not start"),
+            },
+        ));
+    };
     if single_instance_risk && off(cx, quit(pid)).await {
         return already_running(core, id, name, &instances_before, cx).await;
     }
