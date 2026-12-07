@@ -1793,7 +1793,7 @@ async fn debug_show(
                     app,
                     title: String::new(),
                 };
-                let _ = c.wait_for_window(id, named, cx);
+                let _ = c.wait_for_window(id, named, None, cx);
             }
             let Some(wait) = c.window_waits.get(&id) else {
                 return Err(ControlError::invalid("no Window Request is waiting"));
@@ -1873,6 +1873,7 @@ async fn debug_show(
         });
         let _answer = core
             .update(cx, |c, cx| {
+                c.begin_window_request(id);
                 let rx = c
                     .displays
                     .request_window(id, NamedWindow { target, app, title }, held);

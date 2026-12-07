@@ -1459,11 +1459,36 @@ pub fn place_for_agent_if(
     })
 }
 
+/// Move a recorded window from Review Display `from` onto `display` inside
+/// the per-window move lane (#414). Verifies `physically_on_display(from)`
+/// once before `AXPosition` (never inside `still_valid`, which AX re-checks
+/// before `AXSize` after the window has already left `from`), then checks
+/// `still_valid()` right after the blocking source lookup and before the
+/// native write.
+pub fn place_from_review_if(
+    target: WindowTarget,
+    display: DisplayId,
+    screen_name: Option<&str>,
+    from: DisplayId,
+    still_valid: impl Fn() -> bool,
+) -> Result<(), String> {
+    LANES.agent_move(target.window_id, || {
+        if !physically_on_display(from, target) {
+            return Err(format!("display {from} no longer has the window"));
+        }
+        if !still_valid() {
+            return Err("the display ended".into());
+        }
+        place_if(target, display, screen_name, &still_valid)
+    })
+}
+
 /// Recover a window physically stranded on an ended Review Display `from`
 /// inside the per-window move lane (#414). Runs even if an earlier return
 /// left `window` marked in `LANES.returned`, verifies `physically_on_display`
-/// and `still_valid()` atomically in the lane, and clears `LANES.returned`
-/// once the move lands so settling retries succeed.
+/// first and `still_valid()` right after (atomically in the lane before the
+/// native write), and clears `LANES.returned` once the move lands so settling
+/// retries succeed.
 pub fn place_stranded_on_review_if(
     target: WindowTarget,
     display: DisplayId,
@@ -1472,11 +1497,11 @@ pub fn place_stranded_on_review_if(
     still_valid: impl Fn() -> bool,
 ) -> Result<(), String> {
     LANES.in_lane(target.window_id, || {
-        if !still_valid() {
-            return Err("the display ended".into());
-        }
         if !physically_on_display(from, target) {
             return Err(format!("display {from} no longer has the window"));
+        }
+        if !still_valid() {
+            return Err("the display ended".into());
         }
         place_if(target, display, screen_name, &still_valid)?;
         LANES.state().returned.remove(&target.window_id);

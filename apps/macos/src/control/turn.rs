@@ -26,12 +26,17 @@ const TICK: Duration = Duration::from_millis(250);
 /// when.
 type Dropped = (DisplayId, Option<u32>, Call, Instant);
 
+enum Failed {
+    Error(String),
+    Protected(String),
+}
+
 thread_local! {
     /// The mover runs.
     static MOVING: Cell<bool> = const { Cell::new(false) };
     /// A move to a waiter that failed, by `(window, waiter, display_lifetime, wait_token)`:
     /// only the exact matching `place_window` call consumes or clears it.
-    static FAILED: RefCell<HashMap<(u32, DisplayId, u64, u64), String>> =
+    static FAILED: RefCell<HashMap<(u32, DisplayId, u64, u64), Failed>> =
         RefCell::new(HashMap::new());
     /// Calls that ended without [`CallTurn::end`]: an early return or a
     /// cancelled call, with when. [`settle`] counts them as ended then.
@@ -395,9 +400,16 @@ pub(super) async fn take_turn(
     let until = Instant::now() + Duration::from_secs_f64(seconds);
     let initial = initial
         .or_else(|| core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime))));
+    let bundle = off(cx, move || crate::mac::app::bundle_id(target.pid)).await;
     let wait_token = core.update(cx, |c, cx| {
         if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
             return Err(super::agent::ended_during_lifetime_in(c, id, initial));
+        }
+        if c.autonomy.protected(bundle.as_deref()) {
+            return Err(ControlError::with_code(
+                PROTECTED,
+                format!("the {app} window belongs to a Protected App"),
+            ));
         }
         let now = c.elapsed_ms();
         let tok =
@@ -418,14 +430,18 @@ pub(super) async fn take_turn(
         })
     };
     let outcome = loop {
-        let (arrived, live, known) = core.read_with(cx, |c, _| {
+        let (arrived, live, known, protected, moving_to_us) = core.read_with(cx, |c, _| {
             let slot = c.displays.turns.slot(w);
             let live =
                 initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime));
+            let protected = c.autonomy.protected(bundle.as_deref());
+            let moving_to_us = slot.is_some_and(|s| s.moving && s.moving_to == Some(id));
             (
                 slot.is_some_and(|s| s.holder == id && !s.moving),
                 live,
                 slot.is_some(),
+                protected,
+                moving_to_us,
             )
         });
         if !live {
@@ -435,9 +451,18 @@ pub(super) async fn take_turn(
             break Ok(Map::from_iter([("takenFrom".into(), json!(held.label))]));
         }
         if let Some((_, lt)) = initial
-            && let Some(message) = FAILED.with(|f| f.borrow_mut().remove(&(w, id, lt, wait_token)))
+            && let Some(failed) = FAILED.with(|f| f.borrow_mut().remove(&(w, id, lt, wait_token)))
         {
-            break Err(ControlError::failed(message));
+            break Err(match failed {
+                Failed::Error(message) => ControlError::failed(message),
+                Failed::Protected(message) => ControlError::with_code(PROTECTED, message),
+            });
+        }
+        if protected && !moving_to_us {
+            break Err(ControlError::with_code(
+                PROTECTED,
+                format!("the {app} window belongs to a Protected App"),
+            ));
         }
         if !known {
             break Err(ControlError::not_found(format!(
@@ -627,7 +652,7 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
                 );
                 continue;
             }
-            if let Err(ControlError { message, .. }) = moved {
+            if let Err(ControlError { code, message, .. }) = moved {
                 log::warn!(
                     "turn: window {window} could not move from display {from} to display {to}: {message}"
                 );
@@ -652,7 +677,12 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
                             .turns
                             .leave_call_token(window, to, tok, c.elapsed_ms())
                     {
-                        FAILED.with(|f| f.borrow_mut().insert((window, to, lt, tok), message));
+                        let failed = if code == PROTECTED {
+                            Failed::Protected(message)
+                        } else {
+                            Failed::Error(message)
+                        };
+                        FAILED.with(|f| f.borrow_mut().insert((window, to, lt, tok), failed));
                     }
                     cx.notify();
                 });
@@ -666,6 +696,9 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
 
 /// A move the mover picked that no longer stands when it starts.
 pub(super) const NOT_DUE: &str = "not_due";
+/// A queued Window Turn waiter can no longer move a Protected App because
+/// `No restrictions` turned off while waiting (#414).
+pub(super) const PROTECTED: &str = "protected_app";
 
 /// One move of `window` from display `from`, which has it, to `to`, as
 /// the mover picked it (`next`).

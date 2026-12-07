@@ -107,6 +107,10 @@ pub struct Core {
     /// Window Requests waiting in Auto for a window In Use, by display.
     pub window_waits: HashMap<DisplayId, crate::autonomy::WindowWait>,
     window_wait_serial: u64,
+    /// Per-display monotonic sequence for active Window Requests / Auto waits
+    /// so an older withdrawn request never replaces a newer card (#414).
+    window_request_seq: HashMap<DisplayId, u64>,
+    next_window_request_seq: u64,
     /// Why the mode left a display's Window Request to the user, for its
     /// card's line.
     pub window_notes: HashMap<DisplayId, crate::autonomy::CardNote>,
@@ -263,6 +267,8 @@ impl Core {
             autonomy: crate::autonomy::Autonomy::load(),
             window_waits: HashMap::new(),
             window_wait_serial: 0,
+            window_request_seq: HashMap::new(),
+            next_window_request_seq: 0,
             window_notes: HashMap::new(),
             autonomy_waiters: Vec::new(),
             returning_handovers: HashMap::new(),
@@ -1876,23 +1882,46 @@ impl Core {
         ended
     }
 
+    /// Claim the active Window Request / Auto-wait slot on `id` and return
+    /// its sequence token (#414).
+    pub fn begin_window_request(&mut self, id: DisplayId) -> u64 {
+        self.next_window_request_seq += 1;
+        let seq = self.next_window_request_seq;
+        self.window_request_seq.insert(id, seq);
+        seq
+    }
+
+    /// Whether `seq` is still the latest Window Request / Auto-wait owner on `id`.
+    pub fn is_current_window_request(&self, id: DisplayId, seq: u64) -> bool {
+        self.window_request_seq.get(&id) == Some(&seq)
+    }
+
     /// Wait in Auto for window `window` to be no longer In Use, as a line
-    /// on display `id`. A newer wait on the display replaces it.
+    /// on display `id`. When `expected_seq` is `Some`, fails with `None` if a
+    /// newer Window Request or wait superseded `expected_seq`; otherwise claims
+    /// a new sequence token (#414).
     pub fn wait_for_window(
         &mut self,
         id: DisplayId,
         window: agent_screen_model::request::NamedWindow,
+        expected_seq: Option<u64>,
         cx: &mut Context<Self>,
-    ) -> (
+    ) -> Option<(
+        u64,
         u64,
         futures::channel::oneshot::Receiver<crate::autonomy::WaitAnswer>,
-    ) {
+    )> {
+        let seq = match expected_seq {
+            Some(seq) if !self.is_current_window_request(id, seq) => return None,
+            Some(seq) => seq,
+            None => self.begin_window_request(id),
+        };
         self.window_wait_serial += 1;
         let serial = self.window_wait_serial;
         let (wait, rx) = crate::autonomy::WindowWait::new(serial, window);
         self.window_waits.insert(id, wait);
         cx.notify();
-        (serial, rx)
+        Some((seq, serial, rx))
     }
 
     /// The wait `serial` on display `id` ended.
