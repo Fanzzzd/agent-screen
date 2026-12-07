@@ -1806,7 +1806,7 @@ async fn debug_show(
                 "preview": preview,
             });
             let serial = wait.serial;
-            let answered = answer.is_some_and(|a| c.answer_window_wait(id, a, cx));
+            let answered = answer.is_some_and(|a| c.answer_window_wait(id, Some(serial), a, cx));
             if answer.is_some() && preview {
                 c.end_window_wait(id, serial, cx);
             }

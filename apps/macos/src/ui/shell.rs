@@ -2822,11 +2822,13 @@ impl Shell {
     pub fn answer_window_wait(
         &mut self,
         id: DisplayId,
+        expected_serial: Option<u64>,
         answer: crate::autonomy::WaitAnswer,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.core
-            .update(cx, |core, cx| core.answer_window_wait(id, answer, cx))
+        self.core.update(cx, |core, cx| {
+            core.answer_window_wait(id, expected_serial, answer, cx)
+        })
     }
 
     /// "Let the agent continue" on the "Waiting for your mouse" line: opens a
@@ -9499,6 +9501,18 @@ impl Shell {
         gave: bool,
         cx: &mut Context<Self>,
     ) {
+        self.hand_over_with_seq(target, frame, id, gave, None, cx);
+    }
+
+    pub fn hand_over_with_seq(
+        &mut self,
+        target: WindowTarget,
+        frame: Option<Rect>,
+        id: DisplayId,
+        gave: bool,
+        request_seq: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         let mtm = MainThreadMarker::new().expect("main thread");
         let screen = app::screen_name(id, mtm);
         cx.spawn(async move |this, cx| {
@@ -9520,31 +9534,56 @@ impl Shell {
             let claimed = this
                 .update(cx, |shell, cx| {
                     shell.core.update(cx, |core, cx| {
+                        if request_seq.is_some_and(|s| !core.is_current_window_request(id, s)) {
+                            return None;
+                        }
+                        let lt = core.displays.get(id)?.lifetime;
+                        let live_flag = core.live_flag(id, lt)?;
+                        let seq_guard = request_seq.map(|s| (core.window_request_atomic(id), s));
                         let ticket = core
                             .displays
                             .hand_over(id, target, &Authority::User, home)
                             .ok()?;
                         cx.notify();
                         // A Take Back after this wins over the move.
-                        Some((ticket, windows::times_returned(target.window_id)))
+                        Some((
+                            ticket,
+                            windows::times_returned(target.window_id),
+                            lt,
+                            live_flag,
+                            seq_guard,
+                        ))
                     })
                 })
                 .ok()
                 .flatten();
-            let Some((ticket, seen)) = claimed else {
+            let Some((ticket, seen, lt, live_flag, seq_guard)) = claimed else {
                 return;
             };
             let placed = cx
                 .background_executor()
-                .spawn(
-                    async move { windows::place_handed_over(target, id, screen.as_deref(), seen) },
-                )
+                .spawn(async move {
+                    windows::place_handed_over_if(target, id, screen.as_deref(), seen, || {
+                        live_flag.load(std::sync::atomic::Ordering::Acquire)
+                            && seq_guard.as_ref().is_none_or(|(a, s)| {
+                                a.load(std::sync::atomic::Ordering::Acquire) == *s
+                            })
+                    })
+                })
                 .await;
+            let physically_on_id = if placed.is_err() {
+                cx.background_executor()
+                    .spawn(async move { windows::physically_on_display(id, target) })
+                    .await
+            } else {
+                false
+            };
             let docked = placed.as_ref().ok().copied().flatten();
             let _ = this.update(cx, |shell, cx| {
                 let landed = shell.core.update(cx, |core, cx| {
                     cx.notify();
-                    if placed.is_err() {
+                    let same_lt = core.displays.get(id).is_some_and(|d| d.lifetime == lt);
+                    if placed.is_err() && !(physically_on_id && same_lt) {
                         // Put back what the claim changed, unless a Take
                         // Back came since.
                         core.displays.abandon_hand_over(id, &ticket);
@@ -9571,6 +9610,7 @@ impl Shell {
                 match placed {
                     Ok(_) if landed => shell.flash(cx),
                     Ok(_) => {}
+                    Err(_) if landed => shell.flash(cx),
                     Err(error) => {
                         log::warn!("handover of window {} failed: {error}", target.window_id);
                         beep();

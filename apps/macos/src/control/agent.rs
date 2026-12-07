@@ -5747,7 +5747,9 @@ async fn ask_from_now(
                 let (mode, subject, hands) = window_autonomy_state(core, target, false, cx).await;
                 card_note(mode, autonomy::Crossing::ReviewWindow, subject, &hands, app)
             } else {
-                Some(crate::autonomy::CardNote::Protected(app.to_string()))
+                let (_, subject, hands) = window_autonomy_state(core, target, false, cx).await;
+                (subject.protected && !hands.unrestricted)
+                    .then(|| crate::autonomy::CardNote::Protected(app.to_string()))
             };
             Ok(ByMode::Ask {
                 index,
@@ -5824,11 +5826,13 @@ async fn wait_for_window(
             initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
         })
     };
+    let mut buffered_answer = None;
     let outcome = loop {
         if !same_live(cx) {
             break Err(ended_during_lifetime(core, id, initial, cx));
         }
-        match answer.try_recv() {
+        let received = buffered_answer.take().unwrap_or_else(|| answer.try_recv());
+        match received {
             Ok(Some(crate::autonomy::WaitAnswer::HandOver)) => {
                 if !core.read_with(cx, |c, _| c.is_current_window_request(id, seq)) {
                     break Err(ControlError::failed(format!(
@@ -5996,6 +6000,15 @@ async fn wait_for_window(
             break Err(ControlError::failed(format!(
                 "your request for the {app} window was withdrawn: you asked for another window"
             )));
+        }
+        // Re-check for Keep / HandOver / replacement that landed during the
+        // off-thread activity reads before letting Auto move the window (#414).
+        match answer.try_recv() {
+            Ok(None) => {}
+            ready => {
+                buffered_answer = Some(ready);
+                continue;
+            }
         }
         match autonomy::decide(mode, autonomy::Crossing::UserWindow, subject, &hands) {
             autonomy::Decision::Go => {
@@ -6491,6 +6504,7 @@ async fn where_now(
 /// let it go, as when its display ended and sent a Handover home: it is the
 /// user's again, and goes over as their Handover, keeping its return
 /// location. Another holder has it: ask again.
+#[allow(clippy::too_many_arguments)]
 async fn after_hand_over(
     core: &Entity<Core>,
     id: DisplayId,
@@ -6498,6 +6512,7 @@ async fn after_hand_over(
     target: WindowTarget,
     app: &str,
     named: Option<&Held>,
+    seq: u64,
     cx: &mut AsyncApp,
 ) -> Result<Asked, ControlError> {
     let same_live = |cx: &AsyncApp| {
@@ -6505,6 +6520,16 @@ async fn after_hand_over(
             initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
         })
     };
+    let still_current =
+        |cx: &AsyncApp| core.read_with(cx, |c, _| c.is_current_window_request(id, seq));
+    let replaced_err = || {
+        ControlError::failed(format!(
+            "your request for the {app} window was withdrawn: you asked for another window"
+        ))
+    };
+    if !still_current(cx) {
+        return Err(replaced_err());
+    }
     let state = match where_now(core, id, target, cx).await {
         Now::Here => held::NowState::Here,
         Now::Held(now) => held::NowState::Held(now),
@@ -6515,9 +6540,12 @@ async fn after_hand_over(
     if !same_live(cx) {
         return Err(ended_during_lifetime(core, id, initial, cx));
     }
+    if !still_current(cx) {
+        return Err(replaced_err());
+    }
     let result = match held::decide_after_hand_over(state, named) {
         held::HandOverAction::AlreadyHere => Ok(Asked::Done(Map::new())),
-        held::HandOverAction::Transfer(now) => transfer_window(
+        held::HandOverAction::Transfer(now) => transfer_window_with_seq(
             core,
             now.display,
             &now.label,
@@ -6527,16 +6555,24 @@ async fn after_hand_over(
             app,
             window_turn::Why::User,
             None,
+            Some(seq),
             cx,
         )
         .await
         .map(Asked::Done),
         held::HandOverAction::AskAgain(now) => Ok(Asked::Again(now)),
-        held::HandOverAction::FromUser(window) => {
-            hand_over(core, id, initial, window, Authority::User, None, None, cx)
-                .await
-                .map(Asked::Done)
-        }
+        held::HandOverAction::FromUser(window) => hand_over(
+            core,
+            id,
+            initial,
+            window,
+            Authority::User,
+            None,
+            Some(seq),
+            cx,
+        )
+        .await
+        .map(Asked::Done),
         held::HandOverAction::MovedUnheld => Err(ControlError::failed(format!(
             "the {app} window moved to another display while the user decided, so nothing moved. Call list_windows on your displays, then place_window again"
         ))),
@@ -6884,7 +6920,17 @@ async fn ask_window(
     };
     let initial = initial
         .or_else(|| core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime))));
-    let (request, answer, mode_watch) = core.update(cx, |c, cx| {
+    let seconds = timeout.unwrap_or(120.0).clamp(1.0, 600.0);
+    let review_held = held
+        .as_ref()
+        .is_some_and(|h| h.place == held::Place::Review);
+    let live_held = held.is_some() && !review_held;
+    let live_bundle = if live_held {
+        Some(off(cx, move || app::bundle_id(target.pid)).await)
+    } else {
+        None
+    };
+    let opened = core.update(cx, |c, cx| {
         if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
             return Err(ended_during_lifetime_in(c, id, initial));
         }
@@ -6893,20 +6939,30 @@ async fn ask_window(
                 "your request for the {app} window was withdrawn: you asked for another window"
             )));
         }
+        if let Some(ref b) = live_bundle
+            && !c.autonomy.protected(b.as_deref())
+        {
+            // `No restrictions` turned back on before the card opened: go
+            // straight to Window Turn instead of leaving an unnecessary card
+            // open (#414).
+            c.window_notes.remove(&id);
+            cx.notify();
+            return Ok(None);
+        }
         let watch = c.watch_autonomy();
         let (request, answer) = c
             .displays
             .request_window(id, named, held.clone())
             .ok_or_else(|| ended_during_lifetime_in(c, id, initial))?;
         cx.notify();
-        Ok((request, answer, watch))
+        Ok(Some((request, answer, watch)))
     })?;
-    let seconds = timeout.unwrap_or(120.0).clamp(1.0, 600.0);
+    let Some((request, answer, mode_watch)) = opened else {
+        return Ok(Asked::TakeTurn {
+            remaining: seconds.max(1.0),
+        });
+    };
     let until = Instant::now() + Duration::from_secs_f64(seconds);
-    let review_held = held
-        .as_ref()
-        .is_some_and(|h| h.place == held::Place::Review);
-    let live_held = held.is_some() && !review_held;
     let crossing = if review_held {
         autonomy::Crossing::ReviewWindow
     } else {
@@ -7087,24 +7143,33 @@ async fn ask_window(
     };
     match (resolution, &held) {
         (Resolution::HandedOver(_), Some(held)) => {
-            return after_hand_over(core, id, initial, target, &app, Some(held), cx).await;
+            return after_hand_over(core, id, initial, target, &app, Some(held), seq, cx).await;
         }
         // The user's window, which another session took while they decided.
         (Resolution::Claimed, _) => {
-            return after_hand_over(core, id, initial, target, &app, None, cx).await;
+            return after_hand_over(core, id, initial, target, &app, None, seq, cx).await;
         }
         (Resolution::HandedOver(_), None) => {}
         (Resolution::Declined, Some(held)) => {
             // A Review Display's window is the user's to keep: no mode
-            // takes it on a repeat (ADR 0025).
+            // takes it on a repeat (ADR 0025). `Core::answer` also records
+            // Keep synchronously; guard this fallback with `seq` (#414).
             if held.place == held::Place::Review {
-                core.update(cx, |c, _| c.autonomy.keep(target.window_id));
+                core.update(cx, |c, _| {
+                    if c.is_current_window_request(id, seq) {
+                        c.autonomy.keep(target.window_id);
+                    }
+                });
             }
             return Err(ControlError::failed(held::declined_message(&app, held)));
         }
         (Resolution::Declined, None) => {
             // Keep: no Autonomy Mode takes it again (ADR 0025).
-            core.update(cx, |c, _| c.autonomy.keep(target.window_id));
+            core.update(cx, |c, _| {
+                if c.is_current_window_request(id, seq) {
+                    c.autonomy.keep(target.window_id);
+                }
+            });
             return Err(ControlError::failed(format!(
                 "the user declined to hand over the {app} window; it stays theirs. Work without it, or launch the app yourself with launch_app"
             )));
@@ -7449,8 +7514,39 @@ pub(super) async fn transfer_window(
     due: Option<window_turn::Next>,
     cx: &mut AsyncApp,
 ) -> Result<Map<String, Value>, ControlError> {
+    transfer_window_with_seq(
+        core, from, label, to, to_initial, target, app, why, due, None, cx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn transfer_window_with_seq(
+    core: &Entity<Core>,
+    from: DisplayId,
+    label: &str,
+    to: DisplayId,
+    to_initial: Option<(crate::model::DisplayKind, u64)>,
+    target: WindowTarget,
+    app: &str,
+    why: window_turn::Why,
+    due: Option<window_turn::Next>,
+    request_seq: Option<u64>,
+    cx: &mut AsyncApp,
+) -> Result<Map<String, Value>, ControlError> {
     transfer_window_inner(
-        core, from, label, to, to_initial, target, app, why, due, false, None, cx,
+        core,
+        from,
+        label,
+        to,
+        to_initial,
+        target,
+        app,
+        why,
+        due,
+        false,
+        request_seq,
+        cx,
     )
     .await
 }
@@ -7626,28 +7722,18 @@ async fn transfer_window_inner(
         let same_lt_now = core.read_with(cx, |c, _| same_lifetime_in(c, to, to_initial));
         let physically_on_to =
             same_lt_now && off(cx, move || windows::physically_on_display(to, target)).await;
-        let still_on_from = !same_lt_now && held(target, from, cx).await;
-        let (ended_err, became_protected) = core.update(cx, |c, cx| {
-            let same_lt = same_lifetime_in(c, to, to_initial);
-            let same_live =
-                to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt));
-            let same_move = move_token.is_none_or(|tok| c.displays.turns.is_moving_token(w, tok));
-            let from_same_lt = c
-                .displays
-                .get(from)
-                .is_some_and(|d| d.lifetime == moved.from_lifetime);
-            if physically_on_to && same_lt {
-                // Window physically landed on `to` before `to` ended, entered
-                // Takeover, or failed settling: keep ownership matching physical
-                // placement and clear `handing_over` so `from` does not claim it.
-                c.displays.finish_transfer(&moved);
-                if let Some(tok) = move_token {
-                    c.displays.turns.stop_moving(w, tok);
-                }
-                if same_move {
-                    c.displays.turns.forget(w);
-                }
-            } else {
+        if !physically_on_to {
+            let still_on_from = !same_lt_now && held(target, from, cx).await;
+            let (ended_err, became_protected) = core.update(cx, |c, cx| {
+                let same_lt = same_lifetime_in(c, to, to_initial);
+                let same_live =
+                    to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt));
+                let same_move =
+                    move_token.is_none_or(|tok| c.displays.turns.is_moving_token(w, tok));
+                let from_same_lt = c
+                    .displays
+                    .get(from)
+                    .is_some_and(|d| d.lifetime == moved.from_lifetime);
                 if same_move && (same_lt || still_on_from) {
                     c.displays.undo_transfer(moved);
                 } else if same_lt {
@@ -7664,27 +7750,33 @@ async fn transfer_window_inner(
                         let _ = c.displays.turns.leave_call_token(w, to, wtok, now);
                     }
                 }
+                cx.notify();
+                let became_protected = matches!(
+                    move_auth,
+                    Some(MoveAuth::TurnWaiter(ref b)) if c.autonomy.protected(b.as_deref())
+                );
+                (
+                    (!same_live).then(|| ended_during_lifetime_in(c, to, to_initial)),
+                    became_protected,
+                )
+            });
+            if let Some(err) = ended_err {
+                return Err(err);
             }
-            cx.notify();
-            let became_protected = !physically_on_to
-                && matches!(move_auth, Some(MoveAuth::TurnWaiter(ref b)) if c.autonomy.protected(b.as_deref()));
-            (
-                (!same_live).then(|| ended_during_lifetime_in(c, to, to_initial)),
-                became_protected,
-            )
-        });
-        if let Some(err) = ended_err {
-            return Err(err);
+            if became_protected {
+                return Err(ControlError::with_code(
+                    super::turn::PROTECTED,
+                    format!("the {app} window belongs to a Protected App"),
+                ));
+            }
+            return Err(ControlError::failed(format!(
+                "the {app} window could not move from {label}: {e}"
+            )));
         }
-        if became_protected {
-            return Err(ControlError::with_code(
-                super::turn::PROTECTED,
-                format!("the {app} window belongs to a Protected App"),
-            ));
-        }
-        return Err(ControlError::failed(format!(
-            "the {app} window could not move from {label}: {e}"
-        )));
+        // Window physically landed on `to` (e.g. `AXPosition` moved it before
+        // `AXSize` was cancelled or settling exited): fall through to the
+        // standard commit block so ownership and Window Turn visit return
+        // state (`turn_moved_if`) both match physical placement (ADR 0030, #414).
     }
     let ended_err = core.update(cx, |c, cx| {
         let same_lt = same_lifetime_in(c, to, to_initial);
@@ -7769,7 +7861,7 @@ async fn transfer_window_inner(
         "window {w} ({app}) moved from display {from} ({label}) to display {to}, another session's ({})",
         why.as_str()
     );
-    guard_placed_with(core, target, to, move_auth, cx);
+    guard_placed_with(core, target, to, move_auth.map(MoveAuth::for_retry), cx);
     let mut reply = Map::from_iter([("takenFrom".into(), json!(label))]);
     if handed_over {
         reply.insert("handedOver".into(), Value::Bool(true));
@@ -8585,14 +8677,28 @@ async fn frame_window(
 enum MoveAuth {
     /// Automatic Review Display transfer under YOLO (#414).
     Review(Option<String>),
+    /// Post-placement retry of a Review Display transfer: also refuses to pull
+    /// a bounced window while the user is pressing on it (ADR 0025, #414).
+    ReviewRetry(Option<String>),
     /// Mover-driven Window Turn transfer to a waiting session (#414).
     TurnWaiter(Option<String>),
 }
 
 impl MoveAuth {
+    fn for_retry(self) -> Self {
+        match self {
+            MoveAuth::Review(b) | MoveAuth::ReviewRetry(b) => MoveAuth::ReviewRetry(b),
+            MoveAuth::TurnWaiter(b) => MoveAuth::TurnWaiter(b),
+        }
+    }
+
     fn allowed_now(&self, window: u32) -> bool {
         match self {
             MoveAuth::Review(b) => crate::autonomy::review_window_allowed_now(window, b.as_deref()),
+            MoveAuth::ReviewRetry(b) => {
+                !crate::mac::activity::pressed_on(window)
+                    && crate::autonomy::review_window_allowed_now(window, b.as_deref())
+            }
             MoveAuth::TurnWaiter(b) => {
                 crate::autonomy::unrestricted() || !crate::autonomy::is_protected_raw(b.as_deref())
             }
@@ -8703,12 +8809,18 @@ async fn place_and_hold_for_lifetime_with(
             stayed += 1;
             continue;
         }
-        if let Some(ref auth) = move_auth {
+        let retry_auth = move_auth.clone().map(MoveAuth::for_retry);
+        if let Some(ref auth) = retry_auth {
             let auth = auth.clone();
             let allowed = off(cx, move || auth.allowed_now(target.window_id)).await;
             if !allowed {
                 return Err("the Autonomy Mode or window protection changed".into());
             }
+        }
+        if request_seq
+            .is_some_and(|s| !core.read_with(cx, |c, _| c.is_current_window_request(id, s)))
+        {
+            return Err("your request was withdrawn: you asked for another window".into());
         }
         if moves == 4 {
             return Err(
@@ -8723,7 +8835,7 @@ async fn place_and_hold_for_lifetime_with(
         moves += 1;
         stayed = 0;
         outcome =
-            place_once_for_lifetime(core, target, id, initial, move_auth.clone(), None, None, cx)
+            place_once_for_lifetime(core, target, id, initial, retry_auth, None, request_seq, cx)
                 .await;
     }
     if outcome.is_ok() {

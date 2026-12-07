@@ -38,6 +38,11 @@ thread_local! {
     /// only the exact matching `place_window` call consumes or clears it.
     static FAILED: RefCell<HashMap<(u32, DisplayId, u64, u64), Failed>> =
         RefCell::new(HashMap::new());
+    /// Active display request sequence owned by a queued `take_turn` waiter so
+    /// the mover enforces supersession inside `transfer_window` and the move
+    /// lane (#414).
+    static WAIT_SEQ: RefCell<HashMap<(u32, DisplayId, u64, u64), u64>> =
+        RefCell::new(HashMap::new());
     /// Calls that ended without [`CallTurn::end`]: an early return or a
     /// cancelled call, with when. [`settle`] counts them as ended then.
     static ENDED: RefCell<Vec<Dropped>> = const { RefCell::new(Vec::new()) };
@@ -427,6 +432,9 @@ pub(super) async fn take_turn(
         cx.notify();
         Ok(tok)
     })?;
+    if let (Some((_, lt)), Some(seq)) = (initial, request_seq) {
+        WAIT_SEQ.with(|m| m.borrow_mut().insert((w, id, lt, wait_token), seq));
+    }
     log::info!(
         "display {id}: in line for window {w} ({app}), which display {} has",
         held.display
@@ -527,6 +535,7 @@ pub(super) async fn take_turn(
     });
     if let Some((_, lt)) = initial {
         FAILED.with(|f| f.borrow_mut().remove(&(w, id, lt, wait_token)));
+        WAIT_SEQ.with(|m| m.borrow_mut().remove(&(w, id, lt, wait_token)));
     }
     outcome
 }
@@ -658,7 +667,27 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
                         c.displays.turns.waiter_token(window, to),
                     )
                 });
-            let moved = move_window(core, window, from, to, to_initial, why, next, cx).await;
+            let request_seq = (!back)
+                .then(|| {
+                    to_initial
+                        .zip(expected_waiter_token)
+                        .and_then(|((_, lt), tok)| {
+                            WAIT_SEQ.with(|m| m.borrow().get(&(window, to, lt, tok)).copied())
+                        })
+                })
+                .flatten();
+            let moved = move_window(
+                core,
+                window,
+                from,
+                to,
+                to_initial,
+                why,
+                next,
+                request_seq,
+                cx,
+            )
+            .await;
             if let Err(e) = &moved
                 && e.code == NOT_DUE
             {
@@ -727,6 +756,7 @@ async fn move_window(
     to_initial: Option<(crate::model::DisplayKind, u64)>,
     why: Why,
     next: Next,
+    request_seq: Option<u64>,
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
     let (target, app, label) = core
@@ -743,7 +773,7 @@ async fn move_window(
             ))
         })
         .ok_or_else(|| ControlError::with_code(NOT_DUE, "it has no turn any more"))?;
-    super::agent::transfer_window(
+    super::agent::transfer_window_with_seq(
         core,
         from,
         &label,
@@ -753,6 +783,7 @@ async fn move_window(
         &app,
         why,
         Some(next),
+        request_seq,
         cx,
     )
     .await

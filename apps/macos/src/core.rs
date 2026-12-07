@@ -1959,17 +1959,32 @@ impl Core {
         }
     }
 
-    /// The user answered display `id`'s waiting line.
+    /// The user answered display `id`'s waiting line. When `expected_serial` is
+    /// `Some`, refuses a stale button click from a replaced wait (#414).
+    /// Marks `Keep` synchronously so Auto cannot take the window during an
+    /// in-flight activity read.
     pub fn answer_window_wait(
         &mut self,
         id: DisplayId,
+        expected_serial: Option<u64>,
         answer: crate::autonomy::WaitAnswer,
         cx: &mut Context<Self>,
     ) -> bool {
-        let answered = self
-            .window_waits
-            .get_mut(&id)
-            .is_some_and(|w| w.answer(answer));
+        let mut kept_window = None;
+        let answered = self.window_waits.get_mut(&id).is_some_and(|w| {
+            if expected_serial.is_some_and(|s| w.serial != s) {
+                return false;
+            }
+            let wid = w.window.target.window_id;
+            let ok = w.answer(answer);
+            if ok && answer == crate::autonomy::WaitAnswer::Keep {
+                kept_window = Some(wid);
+            }
+            ok
+        });
+        if let Some(wid) = kept_window {
+            self.autonomy.keep(wid);
+        }
         cx.notify();
         answered
     }
@@ -2060,7 +2075,31 @@ impl Core {
             Answer::Give => "give",
             Answer::Keep => "keep",
         };
+        let kept_window = if kind == Kind::Window && matches!(answer, Answer::Keep) {
+            self.displays
+                .get(id)
+                .and_then(|d| d.requests.get(Kind::Window))
+                .filter(|r| request.is_none_or(|rid| r.id == rid))
+                .and_then(|r| match &r.ask {
+                    agent_screen_model::request::Ask::Window { window, held }
+                        if held.is_none()
+                            || held.as_ref().is_some_and(|h| {
+                                h.place == agent_screen_model::held::Place::Review
+                            }) =>
+                    {
+                        Some(window.target.window_id)
+                    }
+                    _ => None,
+                })
+        } else {
+            None
+        };
         let effects = self.displays.answer(id, kind, request, answer)?;
+        if let Some(wid) = kept_window {
+            // Mark Keep synchronously with acceptance so a concurrent Auto/YOLO
+            // check or replacement cannot act before `ask_window` resumes (#414).
+            self.autonomy.keep(wid);
+        }
         log::info!(
             "display {id}: the user answered its {} request: {what}",
             kind.as_str()
@@ -2088,12 +2127,14 @@ impl Core {
                     }
                 }
                 // The Shell moves windows; it may be the caller, so after
-                // this update.
+                // this update. Carry the display's request sequence so a
+                // replacement request cancels a stale deferred Hand Over (#414).
                 Effect::HandOver { display, target } => {
+                    let req_seq = self.window_request_seq.get(&display).copied();
                     if let Some(shell) = crate::ui::shell::current() {
                         cx.defer(move |cx| {
                             let _ = shell.update(cx, |shell, cx| {
-                                shell.hand_over(target, None, display, false, cx)
+                                shell.hand_over_with_seq(target, None, display, false, req_seq, cx)
                             });
                         });
                     }

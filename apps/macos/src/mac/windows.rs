@@ -1649,19 +1649,6 @@ pub fn place_handed_over_if(
     })
 }
 
-/// Move a window handed over onto a display, unless it went home again
-/// since the hand-over was decided (`seen` from `times_returned`). It is
-/// the agent's to keep there from now on. The frame it had in the Dock, when
-/// it came out of there: the one place that is decided. Blocking.
-pub fn place_handed_over(
-    target: WindowTarget,
-    display: DisplayId,
-    screen_name: Option<&str>,
-    seen: u64,
-) -> Result<Option<Rect>, String> {
-    place_handed_over_if(target, display, screen_name, seen, || true)
-}
-
 /// Write a window's frame for the agent, unless it went home since `seen`.
 /// Blocking.
 pub fn write_frame_unless_returned<T>(

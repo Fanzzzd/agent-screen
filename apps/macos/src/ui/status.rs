@@ -170,7 +170,9 @@ pub enum Wait {
     #[default]
     None,
     Front,
-    Window,
+    /// Carries the rendered `WindowWait.serial` so a stale button click cannot
+    /// answer a replacement request (#414).
+    Window(u64),
     Hands,
 }
 
@@ -199,6 +201,7 @@ pub fn with_waits(
         let wait = if working { Wait::Front } else { Wait::None };
         return (status.waiting_for(&agent, Some(app)), wait);
     }
+    let wait_serial = core.window_waits.get(&id).map(|w| w.serial);
     let mode = match core.window_waits.get(&id) {
         Some(w) => Some(ModeWait::Window(w.window.app.clone())),
         None if core.input_queue.hands_line(id) => Some(ModeWait::Hands),
@@ -217,9 +220,9 @@ pub fn with_waits(
             Wait::None,
         );
     }
-    let wait = match &mode {
-        Some(ModeWait::Window(_)) if working => Wait::Window,
-        Some(ModeWait::Hands) if working => Wait::Hands,
+    let wait = match (&mode, wait_serial) {
+        (Some(ModeWait::Window(_)), Some(serial)) if working => Wait::Window(serial),
+        (Some(ModeWait::Hands), _) if working => Wait::Hands,
         _ => Wait::None,
     };
     (status.waiting_by_mode(&agent, mode), wait)
