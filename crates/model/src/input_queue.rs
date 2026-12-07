@@ -102,6 +102,41 @@ pub struct Request {
     pub each: bool,
     /// The user's Allow covered it while it waited (`allow`).
     pub approved: bool,
+    /// Short structured purpose declared by the agent (<= 40 chars, #412).
+    pub purpose: Option<String>,
+    /// Expected duration in seconds declared by the agent (#412).
+    pub expect_secs: Option<u64>,
+    /// Peer label this request explicitly deferred behind (`after: <peer>`, #412).
+    pub deferred_after: Option<String>,
+}
+
+/// Compact read-only queue summary item exposed to every session (`queue: [...]`, #412).
+/// `s` is always elapsed seconds waiting/running; `expect_s` is the optional
+/// agent-declared expected duration (`expectS` in JSON).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueEntry {
+    pub id: RequestId,
+    pub peer: String,
+    pub purpose: Option<String>,
+    pub s: u64,
+    pub expect_s: Option<u64>,
+    pub state: &'static str,
+}
+
+impl QueueEntry {
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("peer".into(), serde_json::json!(self.peer));
+        if let Some(purpose) = &self.purpose {
+            obj.insert("purpose".into(), serde_json::json!(purpose));
+        }
+        obj.insert("s".into(), serde_json::json!(self.s));
+        if let Some(expect_s) = self.expect_s {
+            obj.insert("expectS".into(), serde_json::json!(expect_s));
+        }
+        obj.insert("state".into(), serde_json::json!(self.state));
+        serde_json::Value::Object(obj)
+    }
 }
 
 /// Milliseconds on the clock the queue is given as `now`.
@@ -229,6 +264,7 @@ pub enum Action {
     Wait(RequestId),
     Status(Option<RequestId>),
     Withdraw(RequestId),
+    Defer(RequestId),
     Done,
 }
 
@@ -239,14 +275,17 @@ impl Action {
             ("wait", Some(id)) => Ok(Self::Wait(id)),
             ("status", id) => Ok(Self::Status(id)),
             ("withdraw", Some(id)) => Ok(Self::Withdraw(id)),
-            ("wait" | "withdraw", None) => Err("wait and withdraw need a request id"),
+            ("defer", Some(id)) => Ok(Self::Defer(id)),
+            ("wait" | "withdraw" | "defer", None) => {
+                Err("wait, withdraw and defer need a request id")
+            }
             // done forgets the session's results: a request id with it
             // would name a request that is gone once done has succeeded.
             ("done", None) => Ok(Self::Done),
             ("done", Some(_)) => Err(
                 "done covers all of this session's requests and clears their results; call it without a request id",
             ),
-            _ => Err("action is request, wait, status, withdraw or done"),
+            _ => Err("action is request, wait, status, withdraw, defer or done"),
         }
     }
 }
@@ -423,6 +462,154 @@ impl Queue {
         self.refresh_idle(now);
         self.tick(now);
         true
+    }
+
+    /// Attach or update structured negotiation intent (`purpose` <= 40 chars,
+    /// `expect_secs`) on an existing request owned by `owner` (#412).
+    pub fn set_intent(
+        &mut self,
+        id: RequestId,
+        owner: &Owner,
+        purpose: Option<&str>,
+        expect_secs: Option<u64>,
+    ) -> bool {
+        let Some(r) = self.requests.get_mut(&id) else {
+            return false;
+        };
+        if r.owner != *owner {
+            return false;
+        }
+        if let Some(clean) = purpose.and_then(crate::window_turn::clean_purpose) {
+            r.purpose = Some(clean);
+        }
+        if let Some(secs) = expect_secs.and_then(crate::window_turn::clean_expect_secs) {
+            r.expect_secs = Some(secs);
+        }
+        true
+    }
+
+    /// Move a queued request owned by `owner` behind all currently queued
+    /// requests matching `peer_matches` (`after: <peer>`, #412). Returns `true`
+    /// if a matching peer was found and the request is now ordered after it.
+    pub fn defer_after(
+        &mut self,
+        id: RequestId,
+        owner: &Owner,
+        after_peer: String,
+        peer_matches: impl Fn(&Owner) -> bool,
+    ) -> bool {
+        let Some(r) = self.requests.get(&id) else {
+            return false;
+        };
+        if r.owner != *owner || r.status != Status::Queued || r.front {
+            return false;
+        }
+        let Some(my_pos) = self.waiting.iter().position(|&q| q == id) else {
+            return false;
+        };
+        let last_target = self
+            .waiting
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|&(_, &q)| {
+                q != id
+                    && self
+                        .requests
+                        .get(&q)
+                        .is_some_and(|other| peer_matches(&other.owner))
+            })
+            .map(|(idx, _)| idx);
+        let Some(target_pos) = last_target else {
+            return false;
+        };
+        if my_pos < target_pos {
+            self.waiting.remove(my_pos);
+            // After removing `my_pos`, `target_pos` shifted left by 1, so
+            // inserting at `target_pos` places `id` immediately after it.
+            self.waiting.insert(target_pos, id);
+            if self.approval != u64::MAX {
+                self.approval = self.approval.saturating_add(1);
+            }
+        }
+        if let Some(r) = self.requests.get_mut(&id) {
+            r.deferred_after = Some(after_peer);
+        }
+        true
+    }
+
+    /// Compact shared read-only view of every running and queued real-input
+    /// request across all sessions (`queue: [{peer, purpose?, s, expectS?, state}]`, #412).
+    pub fn entries(&self, now: u64, peer_of: impl Fn(&Owner) -> String) -> Vec<QueueEntry> {
+        let mut out = Vec::new();
+        if let Some(active_id) = self.active
+            && let Some(r) = self.requests.get(&active_id)
+        {
+            out.push(QueueEntry {
+                id: r.id,
+                peer: peer_of(&r.owner),
+                purpose: r.purpose.clone(),
+                s: r.times.elapsed_ms(now) / 1000,
+                expect_s: r.expect_secs,
+                state: "running",
+            });
+        }
+        // Running front requests execute outside the single pointer-grant slot
+        // (`self.active`), so include them alongside `self.active` as `running`.
+        let mut front_running: Vec<&Request> = self
+            .requests
+            .values()
+            .filter(|r| r.status == Status::Running && r.front && Some(r.id) != self.active)
+            .collect();
+        front_running.sort_by_key(|r| r.id);
+        for r in front_running {
+            out.push(QueueEntry {
+                id: r.id,
+                peer: peer_of(&r.owner),
+                purpose: r.purpose.clone(),
+                s: r.times.elapsed_ms(now) / 1000,
+                expect_s: r.expect_secs,
+                state: "running",
+            });
+        }
+        for &id in &self.waiting {
+            if let Some(r) = self.requests.get(&id) {
+                let state = if r.deferred_after.is_some() {
+                    "deferred"
+                } else {
+                    "waiting"
+                };
+                out.push(QueueEntry {
+                    id: r.id,
+                    peer: peer_of(&r.owner),
+                    purpose: r.purpose.clone(),
+                    s: r.times.elapsed_ms(now) / 1000,
+                    expect_s: r.expect_secs,
+                    state,
+                });
+            }
+        }
+        // Front-blocked requests bypass the pointer-grant FIFO (`waiting`)
+        // because they run in the background once the user's window blurs,
+        // but they are still queued in the Input Queue and belong in the
+        // shared read-only summary.
+        let mut front_queued: Vec<&Request> = self
+            .requests
+            .values()
+            .filter(|r| r.status == Status::Queued && r.front && Some(r.id) != self.active)
+            .collect();
+        front_queued.sort_by_key(|r| r.id);
+        for r in front_queued {
+            out.push(QueueEntry {
+                id: r.id,
+                peer: peer_of(&r.owner),
+                purpose: r.purpose.clone(),
+                s: r.times.elapsed_ms(now) / 1000,
+                expect_s: r.expect_secs,
+                state: "waiting_for_app",
+            });
+        }
+        out
     }
 
     /// A retry returns the newest request with the same token, including a
@@ -606,6 +793,9 @@ impl Queue {
                     ask_only: false,
                     each: false,
                     approved: false,
+                    purpose: None,
+                    expect_secs: None,
+                    deferred_after: None,
                 },
             );
             return Ok(id);
@@ -640,6 +830,9 @@ impl Queue {
                 ask_only,
                 each,
                 approved: false,
+                purpose: None,
+                expect_secs: None,
+                deferred_after: None,
             },
         );
         self.waiting.push_back(id);
@@ -3532,5 +3725,89 @@ mod tests {
         assert!(!q.allow_matching(q.approval(), 340, |_| true));
         assert_eq!(q.mode_grant(), Some(Mode::Auto));
         assert_eq!(q.popup_hold().map(|h| h.request), Some(click));
+    }
+
+    #[test]
+    fn shared_queue_entries_intent_and_defer_after_peer() {
+        let mut q = queue();
+        let r1 = add(&mut q, "a", 1, "dock click", 1_000);
+        let r2 = add(&mut q, "b", 2, "outlook drag", 2_000);
+        assert!(q.set_intent(r1, &owner("a", 1), Some("1 Dock click"), Some(5)));
+        assert!(q.set_intent(r2, &owner("b", 2), Some("30 s in Outlook"), Some(30)));
+
+        let peer = |o: &Owner| format!("Peer-{}", o.display);
+        let before = q.entries(5_000, peer);
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[0].peer, "Peer-1");
+        assert_eq!(before[0].purpose.as_deref(), Some("1 Dock click"));
+        assert_eq!(before[0].s, 4);
+        assert_eq!(before[0].expect_s, Some(5));
+        assert_eq!(before[0].state, "waiting");
+        assert_eq!(before[0].to_json()["s"], 4);
+        assert_eq!(before[0].to_json()["expectS"], 5);
+
+        // Session A defers behind Peer-2.
+        let card_before = q.approval();
+        assert!(q.defer_after(r1, &owner("a", 1), "Peer-2".into(), |o| o.display == 2));
+        assert_ne!(q.approval(), card_before);
+        let after = q.entries(6_000, peer);
+        assert_eq!(after[0].peer, "Peer-2");
+        assert_eq!(after[1].peer, "Peer-1");
+        assert_eq!(after[1].state, "deferred");
+
+        // Allow + start executes Peer-2 first, then deferred Peer-1.
+        assert!(q.allow(q.approval(), 6_000));
+        assert_eq!(q.start(6_000), Some(r2));
+        let running = q.entries(7_000, peer);
+        assert_eq!(running[0].peer, "Peer-2");
+        assert_eq!(running[0].state, "running");
+        assert_eq!(running[1].peer, "Peer-1");
+        assert_eq!(running[1].state, "deferred");
+
+        // Front-blocked requests (which bypass the grant FIFO) also appear in
+        // the shared queue summary as `waiting_for_app`.
+        let front_id = q
+            .enqueue_front(
+                owner("c", 3),
+                "op-front".into(),
+                "click front".into(),
+                7_000,
+            )
+            .unwrap();
+        assert!(q.set_intent(front_id, &owner("c", 3), Some("front click"), Some(5)));
+        let with_front = q.entries(9_000, peer);
+        let front_entry = with_front
+            .iter()
+            .find(|e| e.peer == "Peer-3")
+            .expect("front-blocked entry present");
+        assert_eq!(front_entry.state, "waiting_for_app");
+        assert_eq!(front_entry.purpose.as_deref(), Some("front click"));
+        assert_eq!(front_entry.s, 2);
+        assert_eq!(front_entry.expect_s, Some(5));
+
+        // Once the front request starts, it remains visible as `running`.
+        assert!(q.start_front(front_id, 10_000));
+        let front_running = q.entries(11_000, peer);
+        let running_entry = front_running
+            .iter()
+            .find(|e| e.peer == "Peer-3")
+            .expect("running front entry present");
+        assert_eq!(running_entry.state, "running");
+        assert_eq!(running_entry.purpose.as_deref(), Some("front click"));
+        assert_eq!(running_entry.expect_s, Some(5));
+
+        // Requeueing returns it to `waiting_for_app`; finishing removes it.
+        q.requeue_front(front_id);
+        let requeued = q.entries(12_000, peer);
+        assert_eq!(
+            requeued
+                .iter()
+                .find(|e| e.peer == "Peer-3")
+                .map(|e| e.state),
+            Some("waiting_for_app")
+        );
+        assert!(q.start_front(front_id, 13_000));
+        q.finish_front(front_id, true, 14_000);
+        assert!(!q.entries(14_000, peer).iter().any(|e| e.peer == "Peer-3"));
     }
 }

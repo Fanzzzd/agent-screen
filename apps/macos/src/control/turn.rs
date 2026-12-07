@@ -12,7 +12,7 @@ use crate::core::Core;
 use crate::mac::windows;
 use crate::model::{DisplayId, WindowTarget};
 use agent_screen_model::held::Held;
-use agent_screen_model::window_turn::{self, Call, Next, Turn, Why};
+use agent_screen_model::window_turn::{self, Call, Intent, Next, Promise, Turn, Why};
 use gpui::{AsyncApp, Entity};
 use serde_json::{Map, Value, json};
 use std::cell::{Cell, RefCell};
@@ -90,6 +90,85 @@ pub(super) fn turn_arg(p: &Map<String, Value>) -> Result<Option<Turn>, ControlEr
     }
 }
 
+pub(super) fn purpose_arg(p: &Map<String, Value>) -> Result<Option<String>, ControlError> {
+    let Some(raw) = p.get("purpose") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let text = raw
+        .as_str()
+        .ok_or_else(|| ControlError::invalid("purpose must be a string"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > window_turn::PURPOSE_MAX {
+        return Err(ControlError::invalid(format!(
+            "purpose must be at most {} characters",
+            window_turn::PURPOSE_MAX
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+pub(super) fn expect_seconds_arg(p: &Map<String, Value>) -> Result<Option<u64>, ControlError> {
+    let Some(raw) = p.get("expectSeconds") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let secs = raw
+        .as_u64()
+        .ok_or_else(|| ControlError::invalid("expectSeconds must be a positive integer"))?;
+    window_turn::clean_expect_secs(secs)
+        .map(Some)
+        .ok_or_else(|| {
+            ControlError::invalid(format!(
+                "expectSeconds must be between 1 and {}",
+                window_turn::MAX_NEGOTIATION_SECS
+            ))
+        })
+}
+
+pub(super) fn promise_arg(
+    p: &Map<String, Value>,
+    turn: Option<Turn>,
+) -> Result<Promise, ControlError> {
+    let in_seconds = match p.get("inSeconds") {
+        None | Some(Value::Null) => None,
+        Some(raw) => {
+            let secs = raw
+                .as_u64()
+                .ok_or_else(|| ControlError::invalid("inSeconds must be a positive integer"))?;
+            let clean = window_turn::clean_expect_secs(secs).ok_or_else(|| {
+                ControlError::invalid(format!(
+                    "inSeconds must be between 1 and {}",
+                    window_turn::MAX_NEGOTIATION_SECS
+                ))
+            })?;
+            Some(clean)
+        }
+    };
+    let at_step_end = match p.get("atStepEnd") {
+        None | Some(Value::Null) => false,
+        Some(raw) => raw
+            .as_bool()
+            .ok_or_else(|| ControlError::invalid("atStepEnd must be a boolean"))?,
+    };
+    if (in_seconds.is_some() || at_step_end) && turn != Some(Turn::Free) {
+        return Err(ControlError::invalid(
+            "inSeconds and atStepEnd require turn free",
+        ));
+    }
+    Ok(Promise {
+        in_seconds,
+        at_step_end,
+    })
+}
+
 /// The call on display `id` names window `window`, which is away from it
 /// on a visit: it fails at once with the entry (place_window and
 /// wait_for_change excepted, which the caller leaves out).
@@ -108,14 +187,13 @@ pub(super) fn away_error(
         }
         let now = c.elapsed_ms();
         let entries = c.displays.turn_entries(id, Some(window), now);
-        Some(ControlError {
-            code: "away",
-            message: format!(
+        Some(ControlError::with_code(
+            "away",
+            format!(
                 "window {window} is with another agent session for now and comes back to you by itself. Work on something else, or call wait_for_change on it to wait until it is back\n{}",
                 window_turn::line(&entries)
             ),
-            blocked: None,
-        })
+        ))
     })
 }
 
@@ -130,6 +208,18 @@ pub(super) struct CallTurn {
 }
 
 impl CallTurn {
+    pub(super) fn start_in(c: &mut Core, id: DisplayId, window: Option<u32>, call: Call) -> Self {
+        settle(c);
+        let now = c.elapsed_ms();
+        c.displays.turns.call_start(id, window, call, now);
+        Self {
+            id,
+            window,
+            call,
+            ended: false,
+        }
+    }
+
     pub(super) fn start(
         core: &Entity<Core>,
         id: DisplayId,
@@ -137,17 +227,7 @@ impl CallTurn {
         call: Call,
         cx: &mut AsyncApp,
     ) -> Self {
-        core.update(cx, |c, _| {
-            settle(c);
-            let now = c.elapsed_ms();
-            c.displays.turns.call_start(id, window, call, now);
-        });
-        Self {
-            id,
-            window,
-            call,
-            ended: false,
-        }
+        core.update(cx, |c, _| Self::start_in(c, id, window, call))
     }
 
     pub(super) fn end(mut self, core: &Entity<Core>, cx: &mut AsyncApp) {
@@ -188,29 +268,49 @@ pub(crate) fn settle(c: &mut Core) {
     }
 }
 
-/// Display `id` says `turn` for `window`, or for every window on it.
+/// Display `id` says `turn` / `purpose` / `promise` for `window`, or for every window on it.
 pub(super) async fn apply_turn(
     core: &Entity<Core>,
     id: DisplayId,
     window: Option<u32>,
-    turn: Turn,
+    turn: Option<Turn>,
+    purpose: Option<String>,
+    promise: Promise,
     cx: &mut AsyncApp,
 ) {
     let here = off(cx, move || windows::on_display(id)).await;
     let changed = core.update(cx, |c, cx| {
+        let now = c.elapsed_ms();
         let mut changed = false;
         for w in here
             .iter()
             .filter(|w| w.layer == 0 && window.is_none_or(|x| x == w.target.window_id))
         {
-            changed |=
-                c.displays
-                    .turns
-                    .set_turn(id, w.target.window_id, w.target.pid, &w.app, turn);
+            if let Some(t) = turn {
+                changed |= c.displays.turns.set_turn_with(
+                    id,
+                    w.target.window_id,
+                    w.target.pid,
+                    &w.app,
+                    t,
+                    promise,
+                    purpose.as_deref(),
+                    now,
+                );
+            } else if let Some(purpose) = purpose.as_deref() {
+                changed |= c.displays.turns.set_purpose(
+                    id,
+                    w.target.window_id,
+                    w.target.pid,
+                    &w.app,
+                    purpose,
+                );
+            }
         }
         // A window away from this display: only `done` means anything,
         // and gives up its return (rule 12).
-        if let Some(w) = window
+        if let Some(t) = turn
+            && let Some(w) = window
             && !here.iter().any(|x| x.target.window_id == w)
             && c.displays
                 .turns
@@ -218,12 +318,12 @@ pub(super) async fn apply_turn(
                 .and_then(|s| s.away.as_ref())
                 .is_some_and(|a| a.from == id)
         {
-            changed |= c.displays.turns.set_turn(id, w, 0, "", turn);
+            changed |= c.displays.turns.set_turn(id, w, 0, "", t);
         }
         if changed {
             log::info!(
                 "display {id}: turn {} for {}",
-                turn.as_str(),
+                turn.map_or("purpose", Turn::as_str),
                 window.map_or("every window".to_string(), |w| format!("window {w}"))
             );
             cx.notify();
@@ -277,6 +377,7 @@ pub(super) fn attach(
 /// 10): a place in line, kept while the call waits. The window comes when
 /// the holder is done with it, marks it free or stops using it, and the
 /// mover takes it here; until then, `window_pending` at `timeout`.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn take_turn(
     core: &Entity<Core>,
     id: DisplayId,
@@ -284,6 +385,7 @@ pub(super) async fn take_turn(
     window: windows::Window,
     held: Held,
     timeout: Option<f64>,
+    intent: Intent,
     cx: &mut AsyncApp,
 ) -> Result<Map<String, Value>, ControlError> {
     let target = window.target;
@@ -298,9 +400,9 @@ pub(super) async fn take_turn(
             return Err(super::agent::ended_during_lifetime_in(c, id, initial));
         }
         let now = c.elapsed_ms();
-        let tok = c
-            .displays
-            .turn_join(w, held.display, target.pid, &app, id, now);
+        let tok =
+            c.displays
+                .turn_join_with_intent(w, held.display, target.pid, &app, id, intent, now);
         cx.notify();
         Ok(tok)
     })?;
@@ -370,11 +472,7 @@ pub(super) async fn take_turn(
                 message.push('\n');
                 message.push_str(&window_turn::line(&entries));
             }
-            break Err(ControlError {
-                code: "window_pending",
-                message,
-                blocked: None,
-            });
+            break Err(ControlError::with_code("window_pending", message));
         }
         cx.background_executor().timer(TICK).await;
     };
@@ -468,14 +566,13 @@ pub(super) async fn inputs_done(
             return Ok(());
         }
         if Instant::now() >= until {
-            return Err(ControlError {
-                code: "window_pending",
-                message: format!(
+            return Err(ControlError::with_code(
+                "window_pending",
+                format!(
                     "window {w} is still taking input from the agent session that has it, after {} s. Repeat place_window once it is done",
                     INPUT_WAIT.as_secs()
                 ),
-                blocked: None,
-            });
+            ));
         }
         cx.background_executor().timer(TICK).await;
     }
@@ -596,11 +693,7 @@ async fn move_window(
                 label,
             ))
         })
-        .ok_or_else(|| ControlError {
-            code: NOT_DUE,
-            message: "it has no turn any more".into(),
-            blocked: None,
-        })?;
+        .ok_or_else(|| ControlError::with_code(NOT_DUE, "it has no turn any more"))?;
     super::agent::transfer_window(
         core,
         from,

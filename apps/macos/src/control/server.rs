@@ -36,6 +36,8 @@ pub struct ControlError {
     /// For `front_blocked`: the app whose front state refused the action,
     /// its pid and name, for the queue (`super::front_queue`).
     pub blocked: Option<(i32, String)>,
+    /// For `input_pending`: structured shared Input Queue summary across sessions (#412).
+    pub queue: Option<Vec<Value>>,
 }
 
 impl ControlError {
@@ -44,72 +46,61 @@ impl ControlError {
     /// Serialized on the wire as `"code": "ended", "currentRun": true`.
     const ENDED_CURRENT_SESSION: &'static str = "ended_current_session";
 
-    pub fn invalid(m: impl Into<String>) -> Self {
+    pub fn with_code(code: &'static str, m: impl Into<String>) -> Self {
         Self {
-            code: "invalid",
+            code,
             message: m.into(),
             blocked: None,
+            queue: None,
         }
     }
-    pub fn not_found(m: impl Into<String>) -> Self {
+
+    pub fn input_pending(m: impl Into<String>, queue: Option<Vec<Value>>) -> Self {
         Self {
-            code: "not_found",
+            code: "input_pending",
             message: m.into(),
             blocked: None,
+            queue,
         }
+    }
+
+    pub fn invalid(m: impl Into<String>) -> Self {
+        Self::with_code("invalid", m)
+    }
+    pub fn not_found(m: impl Into<String>) -> Self {
+        Self::with_code("not_found", m)
     }
     /// The window the call names is the display's and still open, but
     /// shows nowhere: minimized, of a hidden app, or on another Space.
     pub fn off_screen(m: impl Into<String>) -> Self {
-        Self {
-            code: "off_screen",
-            message: m.into(),
-            blocked: None,
-        }
+        Self::with_code("off_screen", m)
     }
     pub fn ended_for(m: impl Into<String>, current_session: bool) -> Self {
-        Self {
-            code: if current_session {
+        Self::with_code(
+            if current_session {
                 Self::ENDED_CURRENT_SESSION
             } else {
                 "ended"
             },
-            message: m.into(),
-            blocked: None,
-        }
+            m,
+        )
     }
     /// Refused only because the user's window of the target app has
     /// focus, before anything was sent: `front_queue` queues the action.
     /// Never sent to an agent with this code.
     pub fn front_blocked(m: impl Into<String>) -> Self {
-        Self {
-            code: "front_blocked",
-            message: m.into(),
-            blocked: None,
-        }
+        Self::with_code("front_blocked", m)
     }
     pub fn takeover(m: impl Into<String>) -> Self {
-        Self {
-            code: "takeover",
-            message: m.into(),
-            blocked: None,
-        }
+        Self::with_code("takeover", m)
     }
     /// Another display's App Turn at the app kept the input out, and
     /// nothing was sent (ADR 0030).
     pub fn app_busy(m: impl Into<String>) -> Self {
-        Self {
-            code: "app_busy",
-            message: m.into(),
-            blocked: None,
-        }
+        Self::with_code("app_busy", m)
     }
     pub fn failed(m: impl Into<String>) -> Self {
-        Self {
-            code: "failed",
-            message: m.into(),
-            blocked: None,
-        }
+        Self::with_code("failed", m)
     }
 }
 
@@ -250,6 +241,7 @@ pub fn keep_ledger<H>(displays: &crate::model::Displays<H>) {
                     app: t.app.clone(),
                     turn: t.turn.as_str().into(),
                     from: t.from.clone(),
+                    purpose: t.purpose.clone(),
                 })
                 .collect(),
         })
@@ -653,6 +645,9 @@ async fn serve<R, W>(
                     let mut err = json!({ "code": code, "message": error.message });
                     if current_run {
                         err["currentRun"] = json!(true);
+                    }
+                    if let Some(queue) = error.queue {
+                        err["queue"] = json!(queue);
                     }
                     json!({ "id": id, "error": err })
                 }

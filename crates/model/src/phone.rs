@@ -156,6 +156,10 @@ pub struct PhoneSession {
     pub control_request: Option<String>,
     pub pointer: Option<PhonePointer>,
     pub user_instruction: Option<String>,
+    /// Optional declared purpose from `use_display` (#412).
+    pub purpose: Option<String>,
+    /// Optional declared expected duration in seconds from `use_display` (#412).
+    pub expect_secs: Option<u64>,
     /// Monotonic attachment generation bumped on every fresh `attach` (from
     /// detached or from another session) and cleared on `detach`, so an
     /// in-flight call can detect a detach+reattach even by the same session.
@@ -174,6 +178,8 @@ impl PhoneSession {
             control_request: None,
             pointer: None,
             user_instruction: None,
+            purpose: None,
+            expect_secs: None,
             attachment_id: 0,
         }
     }
@@ -222,10 +228,19 @@ impl PhoneSession {
             "statusNote": self.info.status_note,
             "isPhysical": self.info.is_physical,
             "attached": self.owner.is_some(),
-            "attachedTo": self.owner.as_ref().map(|o| json!({
-                "client": o.client,
-                "title": o.title,
-            })),
+            "attachedTo": self.owner.as_ref().map(|o| {
+                let mut attached = json!({
+                    "client": o.client,
+                    "title": o.title,
+                });
+                if let Some(purpose) = &self.purpose {
+                    attached["purpose"] = json!(purpose);
+                }
+                if let Some(expect_secs) = self.expect_secs {
+                    attached["expectSeconds"] = json!(expect_secs);
+                }
+                attached
+            }),
             "takeover": self.takeover,
             "helpRequested": self.help_reason.is_some(),
             "helpReason": self.help_reason,
@@ -1233,12 +1248,32 @@ impl Phones {
             phone.control_request = None;
             phone.pointer = None;
             phone.user_instruction = None;
+            phone.purpose = None;
+            phone.expect_secs = None;
         }
         if user_instruction.is_some() {
             phone.user_instruction = user_instruction;
         }
         self.kept.remove(phone_id);
         Ok(phone.attachment_id)
+    }
+
+    /// Update structured negotiation intent declared on `use_display` (#412).
+    pub fn set_intent(
+        &mut self,
+        phone_id: &str,
+        purpose: Option<String>,
+        expect_secs: Option<u64>,
+    ) {
+        let Some(phone) = self.devices.get_mut(phone_id) else {
+            return;
+        };
+        if purpose.is_some() {
+            phone.purpose = purpose;
+        }
+        if expect_secs.is_some() {
+            phone.expect_secs = expect_secs;
+        }
     }
 
     /// Detach `phone_id`. When `by_user` is true, marks the phone as Kept so
@@ -1256,6 +1291,8 @@ impl Phones {
         phone.control_request = None;
         phone.pointer = None;
         phone.user_instruction = None;
+        phone.purpose = None;
+        phone.expect_secs = None;
         if by_user {
             self.kept.insert(phone_id.to_string());
         }
@@ -4302,5 +4339,61 @@ mod tests {
         assert!(!with_ipad.is_dismissed(&ipad.id));
         assert_eq!(with_ipad.shown().len(), 1);
         assert_eq!(with_ipad.shown()[0].info.id, ipad.id);
+    }
+
+    #[test]
+    fn phone_attachment_persists_and_clears_negotiation_intent() {
+        let mut phones = Phones::default();
+        let info = PhoneInfo {
+            id: "android:emu-5554".into(),
+            platform: PhonePlatform::Android,
+            name: "Pixel".into(),
+            serial: "emu-5554".into(),
+            os_version: Some("15".into()),
+            screen_size: (1080, 2400),
+            available: true,
+            status_note: None,
+            is_physical: false,
+        };
+        phones.sync(vec![info.clone()]);
+        let o1 = Owner {
+            session_key: "s1".into(),
+            client: "Codex".into(),
+            title: "Run".into(),
+            connection: 1,
+        };
+        phones.attach(&info.id, o1.clone(), None).unwrap();
+        phones.set_intent(&info.id, Some("login check".into()), Some(15));
+        let p = phones.get(&info.id).unwrap();
+        assert_eq!(p.purpose.as_deref(), Some("login check"));
+        assert_eq!(p.expect_secs, Some(15));
+        let j = p.to_json();
+        assert_eq!(j["attachedTo"]["purpose"], "login check");
+        assert_eq!(j["attachedTo"]["expectSeconds"], 15);
+
+        // Same-session reattach preserves prior intent if not overwritten.
+        phones.attach(&info.id, o1, None).unwrap();
+        let p = phones.get(&info.id).unwrap();
+        assert_eq!(p.purpose.as_deref(), Some("login check"));
+        assert_eq!(p.expect_secs, Some(15));
+
+        // New session clears previous session's intent.
+        let o2 = Owner {
+            session_key: "s2".into(),
+            client: "Claude".into(),
+            title: "Next".into(),
+            connection: 2,
+        };
+        phones.attach(&info.id, o2, None).unwrap();
+        let p = phones.get(&info.id).unwrap();
+        assert_eq!(p.purpose, None);
+        assert_eq!(p.expect_secs, None);
+
+        // Detach also clears intent.
+        phones.set_intent(&info.id, Some("tap".into()), Some(5));
+        phones.detach(&info.id, false);
+        let p = phones.get(&info.id).unwrap();
+        assert_eq!(p.purpose, None);
+        assert_eq!(p.expect_secs, None);
     }
 }

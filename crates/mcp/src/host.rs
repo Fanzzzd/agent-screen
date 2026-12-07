@@ -220,7 +220,17 @@ impl ServerHandler for Host {
                 "structuredContent": object
             }),
             // Domain failures go back to the model as tool errors it can act on.
-            Err(error) => json!({ "isError": true, "content": [text(error.to_string())] }),
+            Err(error) => {
+                let mut reply = json!({ "isError": true, "content": [text(error.to_string())] });
+                if let Some(queue) = &error.queue {
+                    reply["structuredContent"] = json!({
+                        "code": error.code,
+                        "message": error.message,
+                        "queue": queue,
+                    });
+                }
+                reply
+            }
         };
         let mut result = from_json::<CallToolResult>(result);
         result.result_type = Some(ResultType::COMPLETE);
@@ -366,5 +376,32 @@ mod tests {
         let missing = control::ControlError::new("not_found", "screen 1 is not attached");
         let mapped_missing = map_ended_with_app(missing, Some(1), "s", &ledger);
         assert!(mapped_missing.message.contains("Agent Screen app quit"));
+    }
+
+    #[test]
+    fn input_pending_error_carries_structured_queue_summary() {
+        let queue = vec![json!({
+            "id": 1,
+            "peer": "Codex · Main",
+            "purpose": "1 Dock click",
+            "s": 3,
+            "expectS": 5,
+            "state": "waiting_for_app"
+        })];
+        let error = control::ControlError::new("input_pending", "waiting in queue")
+            .with_queue(Some(queue.clone()));
+        let mut reply = json!({ "isError": true, "content": [text(error.to_string())] });
+        if let Some(q) = &error.queue {
+            reply["structuredContent"] = json!({
+                "code": error.code,
+                "message": error.message,
+                "queue": q,
+            });
+        }
+        let call_result: CallToolResult = from_json(reply);
+        let wire = serde_json::to_value(&call_result).unwrap();
+        assert_eq!(wire["isError"], true);
+        assert_eq!(wire["structuredContent"]["code"], "input_pending");
+        assert_eq!(wire["structuredContent"]["queue"], json!(queue));
     }
 }

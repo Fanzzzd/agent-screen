@@ -21,8 +21,34 @@ use agent_screen_model::real_click;
 use agent_screen_model::shared_app::bound_click_reaches;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+thread_local! {
+    /// Front requests currently being probed (`look_kept`) before claiming
+    /// `start_front`, so two concurrent drivers cannot race `look_kept` while
+    /// keeping the request `Status::Queued` and withdrawable until replay.
+    static PROBING: RefCell<HashSet<RequestId>> = RefCell::new(HashSet::new());
+}
+
+struct ProbeGuard(RequestId);
+
+impl ProbeGuard {
+    fn try_acquire(request: RequestId) -> Option<Self> {
+        let inserted = PROBING.with(|p| p.borrow_mut().insert(request));
+        inserted.then(|| Self(request))
+    }
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        PROBING.with(|p| {
+            p.borrow_mut().remove(&self.0);
+        });
+    }
+}
 
 /// How long one call waits for the user to leave the app before it
 /// answers `input_pending`: well under the tool timeouts of the MCP
@@ -46,6 +72,21 @@ fn wait_limit() -> Duration {
         0 => WAIT,
         ms => Duration::from_millis(ms),
     }
+}
+
+/// Canonical operation identity for a front-queueable `click`, `key`, or `type`
+/// call: strips Agent Screen's internal popup marker and structured negotiation
+/// metadata so retries with or without intent fields rejoin the exact same
+/// queued request instead of sending input twice.
+pub fn operation(method: &str, p: &Args<'_>) -> String {
+    let mut sent = p.0.clone();
+    sent.remove(super::agent::AIMED_POPUP);
+    sent.remove("purpose");
+    sent.remove("expectSeconds");
+    sent.remove("turn");
+    sent.remove("inSeconds");
+    sent.remove("atStepEnd");
+    format!("{method} {}", Value::Object(sent))
 }
 
 /// `first`, the reply of a click, key or type call: unless the user's
@@ -95,13 +136,9 @@ pub async fn queue_if_blocked(
         _ => None,
     };
     let params = Value::Object(p.0.clone());
-    // By what the agent sent: the same call again is the same operation,
-    // whatever Agent Screen added to it.
-    let operation = operation.unwrap_or_else(|| {
-        let mut sent = p.0.clone();
-        sent.remove(super::agent::AIMED_POPUP);
-        format!("{method} {}", Value::Object(sent))
-    });
+    let operation = operation.unwrap_or_else(|| self::operation(method, p));
+    let call_purpose = super::turn::purpose_arg(p.0)?;
+    let call_expect = super::turn::expect_seconds_arg(p.0)?;
     let reason = format!(
         "{} in {app} once the user's window there no longer has focus",
         verb(method)
@@ -115,7 +152,17 @@ pub async fn queue_if_blocked(
     };
     let request = core
         .update(cx, |c, cx| {
-            let result = c.input_queue.submit_front(owner, operation, reason, front);
+            let result = c
+                .input_queue
+                .submit_front(owner.clone(), operation, reason, front);
+            if let Ok(req_id) = result {
+                let (purpose, expect_secs) =
+                    super::agent::resolve_queue_intent(c, id, call_purpose.as_deref(), call_expect);
+                if purpose.is_some() || expect_secs.is_some() {
+                    c.input_queue
+                        .set_intent(&owner, req_id, purpose.as_deref(), expect_secs);
+                }
+            }
             cx.notify();
             result
         })
@@ -132,13 +179,28 @@ pub async fn rejoin(
     connection: u64,
     id: DisplayId,
     operation: &str,
+    p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Option<Reply> {
-    let request = core.read_with(cx, |c, _| {
+    let call_purpose = super::turn::purpose_arg(p.0).ok().flatten();
+    let call_expect = super::turn::expect_seconds_arg(p.0).ok().flatten();
+    let (owner, request) = core.read_with(cx, |c, _| {
         let owner = c.input_queue.owner(id, connection).ok()?;
-        c.input_queue.retry_front(&owner, operation)
+        let req = c.input_queue.retry_front(&owner, operation)?;
+        Some((owner, req))
     })?;
-    core.update(cx, |c, _| c.input_queue.attach(request));
+    core.update(cx, |c, cx| {
+        c.input_queue.attach(request);
+        if call_purpose.is_some() || call_expect.is_some() {
+            let (purpose, expect_secs) =
+                super::agent::resolve_queue_intent(c, id, call_purpose.as_deref(), call_expect);
+            if c.input_queue
+                .set_intent(&owner, request, purpose.as_deref(), expect_secs)
+            {
+                cx.notify();
+            }
+        }
+    });
     Some(
         run(
             core,
@@ -250,9 +312,11 @@ pub async fn wait(
         cx,
     )
     .await?;
+    let queue = core.read_with(cx, |c, _| c.input_queue.queue_summary(&c.displays));
     Ok(json!({
         "requests": [{ "requestId": request, "state": "completed" }],
         "result": result,
+        "queue": queue,
     }))
 }
 
@@ -323,11 +387,8 @@ async fn drive(
                 let kept = core.update(cx, |c, _| c.input_queue.take_outcome(request));
                 forget(core, request, cx);
                 if let Some(outcome) = kept {
-                    return outcome.map_err(|(code, message)| ControlError {
-                        code,
-                        message,
-                        blocked: None,
-                    });
+                    return outcome
+                        .map_err(|(code, message)| ControlError::with_code(code, message));
                 }
                 if matches!(ended, Status::Stopped(Stop::DisplayEnded)) || !same_live {
                     return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
@@ -350,18 +411,40 @@ async fn drive(
                 )));
             }
         } else if crate::mac::input::front() != Some(front.pid)
-            && core.read_with(cx, |c, _| c.input_queue.may_start(id, front.pid))
+            && let Some(epoch_before) = core.read_with(cx, |c, _| {
+                (!c.displays.turns.moving_involving(id) && c.input_queue.may_start(id, front.pid))
+                    .then(|| c.displays.turns.move_epoch(id))
+            })
+            && let Some(_probe) = ProbeGuard::try_acquire(request)
         {
+            // Keep the request `Queued` during `look_kept` so `input_queue withdraw`
+            // and `replaced_by` still cancel it before any input is sent, while
+            // `ProbeGuard` prevents a concurrent retry/driver from racing `look_kept`.
+            let mut probe_valid = true;
             if let Some(look) = &front.look {
                 let kept = look_kept(look, cx).await;
-                let still_live = core.read_with(cx, |c, _| {
-                    initial
-                        .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
+                let (still_live, still_queued, epoch_same) = core.read_with(cx, |c, _| {
+                    let live = initial
+                        .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime));
+                    let queued = c
+                        .input_queue
+                        .queue
+                        .request(request)
+                        .is_some_and(|r| r.status == Status::Queued);
+                    let same = c.displays.turns.move_epoch(id) == epoch_before;
+                    (live, queued, same)
                 });
                 if !still_live {
                     return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
                 }
-                if !kept {
+                if !still_queued {
+                    continue;
+                }
+                if !epoch_same {
+                    // Fall through to the foreground wait-limit and background
+                    // expiry checks instead of bypassing deadlines with `continue`.
+                    probe_valid = false;
+                } else if !kept {
                     let refused = ControlError::failed(format!(
                         "The click (input request {request}) waited until the user's window of {} lost focus, but {}, so it was not sent. Take a screenshot and click again.",
                         front.app,
@@ -370,16 +453,49 @@ async fn drive(
                     return settle(core, request, background, Err(refused), cx);
                 }
             }
-            let (started_front, held) = core.update(cx, |c, cx| {
-                let started = c.input_queue.start_front(request);
-                cx.notify();
-                let held = c
-                    .input_queue
-                    .hold()
-                    .is_some_and(|h| h.app == front.pid && h.display == id);
-                (started, held)
-            });
-            if started_front {
+            // Atomically recheck liveness, verify no Window Turn involving `id`
+            // started or completed during `look_kept` (which would invalidate
+            // the probed target), verify no Window Turn is moving off or onto
+            // `id`, verify expiry and queue eligibility, claim `start_front`
+            // (Queued -> Running), and start `CallTurn` in the same synchronous
+            // step (#412).
+            let claimed = if !probe_valid || crate::mac::input::front() == Some(front.pid) {
+                Ok(None)
+            } else {
+                core.update(cx, |c, cx| {
+                    if !initial
+                        .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
+                    {
+                        return Err(super::agent::ended_during_lifetime_in(c, id, initial));
+                    }
+                    let expired = background
+                        && c.input_queue.queue.request(request).is_some_and(|r| {
+                            Duration::from_millis(c.input_queue.now().saturating_sub(r.times.asked))
+                                >= MAX_AGE
+                        });
+                    if expired
+                        || c.displays.turns.move_epoch(id) != epoch_before
+                        || c.displays.turns.moving_involving(id)
+                        || !c.input_queue.may_start(id, front.pid)
+                        || !c.input_queue.start_front(request)
+                    {
+                        return Ok(None);
+                    }
+                    let call_turn = super::turn::CallTurn::start_in(
+                        c,
+                        id,
+                        None,
+                        agent_screen_model::window_turn::Call::Input,
+                    );
+                    cx.notify();
+                    let held = c
+                        .input_queue
+                        .hold()
+                        .is_some_and(|h| h.app == front.pid && h.display == id);
+                    Ok(Some((call_turn, held)))
+                })
+            }?;
+            if let Some((call_turn, held)) = claimed {
                 let params = front.params.as_object().cloned().unwrap_or_default();
                 // A posted click or key makes the agent's window the app's
                 // key window. The user's window gets that back after, with
@@ -396,6 +512,7 @@ async fn drive(
                 }
                 let result = replay(core, connection, &front.method, &Args(&params), cx).await;
                 forwarder.keys_done().await;
+                call_turn.end(core, cx);
                 let still_live = core.read_with(cx, |c, _| {
                     initial
                         .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
@@ -461,31 +578,44 @@ async fn drive(
                 })
                 .detach();
             }
+            let entries = core.read_with(cx, |c, _| c.input_queue.queue_summary(&c.displays));
+            let queue_note = if entries.is_empty() {
+                String::new()
+            } else {
+                format!(" Input queue: {}.", json!(entries))
+            };
             let why = why.trim_end_matches('.');
-            return Err(ControlError {
-                blocked: None,
-                code: "input_pending",
-                message: format!(
-                    "{why}. It waits as input request {request} and runs by itself, through the background route, once the user's window of {app} no longer has focus, for up to {minutes} minutes from now; repeat the same call, or call input_queue wait with request_id {request}, to wait for it and read its result. Meanwhile reads still work. It also runs at once if the user presses Let the agent continue in Agent Screen. Any other action of yours on this display replaces it, and input_queue withdraw cancels it. Agent Screen won't switch apps for the user.",
+            return Err(ControlError::input_pending(
+                format!(
+                    "{why}. It waits as input request {request} and runs by itself, through the background route, once the user's window of {app} no longer has focus, for up to {minutes} minutes from now; repeat the same call, or call input_queue wait with request_id {request}, to wait for it and read its result. Meanwhile reads still work. It also runs at once if the user presses Let the agent continue in Agent Screen. Any other action of yours on this display replaces it, and input_queue withdraw cancels it. Agent Screen won't switch apps for the user.{queue_note}",
                     app = front.app,
                     minutes = MAX_AGE.as_secs() / 60,
                 ),
-            });
-        }
-        if background && Duration::from_millis(age) >= MAX_AGE {
-            let minutes = MAX_AGE.as_secs() / 60;
-            let why = if paused {
-                format!("the user still had display {id} in a Takeover after {minutes} minutes")
-            } else {
-                format!(
-                    "the user's window of {} kept focus for {minutes} minutes",
-                    front.app
-                )
-            };
-            let lapsed = ControlError::failed(format!(
-                "the queued {action} (input request {request}) was not sent: {why}. Take a screenshot before you act again."
+                Some(entries),
             ));
-            return settle(core, request, true, Err(lapsed), cx);
+        }
+        if background {
+            let age_now = core.read_with(cx, |c, _| {
+                c.input_queue
+                    .queue
+                    .request(request)
+                    .map_or(age, |r| c.input_queue.now().saturating_sub(r.times.asked))
+            });
+            if Duration::from_millis(age_now) >= MAX_AGE {
+                let minutes = MAX_AGE.as_secs() / 60;
+                let why = if paused {
+                    format!("the user still had display {id} in a Takeover after {minutes} minutes")
+                } else {
+                    format!(
+                        "the user's window of {} kept focus for {minutes} minutes",
+                        front.app
+                    )
+                };
+                let lapsed = ControlError::failed(format!(
+                    "the queued {action} (input request {request}) was not sent: {why}. Take a screenshot before you act again."
+                ));
+                return settle(core, request, true, Err(lapsed), cx);
+            }
         }
         cx.background_executor()
             .timer(Duration::from_millis(100))
@@ -538,4 +668,25 @@ fn forget(core: &Entity<Core>, request: RequestId, cx: &mut AsyncApp) {
         c.input_queue.forget(request);
         cx.notify();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_guard_contention_returns_none_without_panicking_or_releasing_winner() {
+        let first = ProbeGuard::try_acquire(42).expect("first acquires");
+        // Second contender must NOT panic on RefCell borrow and must NOT drop
+        // the winner's reservation.
+        assert!(ProbeGuard::try_acquire(42).is_none());
+        assert!(ProbeGuard::try_acquire(42).is_none());
+        // Unrelated request IDs remain independent.
+        let other = ProbeGuard::try_acquire(43).expect("other acquires");
+        drop(other);
+        drop(first);
+        // Once the winner drops, the ID can be acquired again.
+        let reacquired = ProbeGuard::try_acquire(42).expect("reacquires after drop");
+        drop(reacquired);
+    }
 }

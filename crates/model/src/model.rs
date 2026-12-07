@@ -339,6 +339,10 @@ pub struct Display<H> {
     pub height: f64,
     /// None for displays the user created from Peek.
     pub owner: Option<Owner>,
+    /// Optional declared purpose for this display (`use_display`, #412).
+    pub purpose: Option<String>,
+    /// Optional declared duration in seconds (`use_display`, #412).
+    pub expect_secs: Option<u64>,
     /// Monotonic timestamp (ms) when `owner.connection` closed, while waiting
     /// out the disconnect grace period before ending (#189).
     pub disconnected_at_ms: Option<u64>,
@@ -1026,6 +1030,8 @@ impl<H> Displays<H> {
             width: size.0,
             height: size.1,
             owner,
+            purpose: None,
+            expect_secs: None,
             disconnected_at_ms: None,
             ended: None,
             records: BTreeMap::new(),
@@ -1071,6 +1077,8 @@ impl<H> Displays<H> {
             width: size.0,
             height: size.1,
             owner: Some(owner),
+            purpose: None,
+            expect_secs: None,
             disconnected_at_ms: None,
             ended: None,
             records: BTreeMap::new(),

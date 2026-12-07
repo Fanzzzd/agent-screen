@@ -410,9 +410,9 @@ impl InputQueue {
     }
 
     /// The front request a retry of `operation` by `owner` joins
-    /// (`Queue::retry_of`), with the operation cut as `submit_front` cuts it.
+    /// (`Queue::retry_of`), using the same collision-free key as `submit_front`.
     pub fn retry_front(&self, owner: &Owner, operation: &str) -> Option<RequestId> {
-        let operation: String = operation.chars().take(OPERATION_CHARS).collect();
+        let operation = compact_front_operation(operation);
         self.queue.retry_of(owner, &operation, true)
     }
 
@@ -510,7 +510,7 @@ impl InputQueue {
         front: Front,
     ) -> Result<RequestId, String> {
         let reason: String = reason.trim().chars().take(REASON_CHARS).collect();
-        let operation: String = operation.chars().take(OPERATION_CHARS).collect();
+        let operation = compact_front_operation(&operation);
         let now = self.now();
         let id = self
             .queue
@@ -1046,6 +1046,59 @@ impl InputQueue {
         Ok(changed)
     }
 
+    /// Attach or update structured negotiation intent (`purpose` <= 40 chars,
+    /// `expect_secs`) on an existing request owned by `owner` (#412).
+    #[allow(dead_code)]
+    pub fn set_intent(
+        &mut self,
+        owner: &Owner,
+        id: RequestId,
+        purpose: Option<&str>,
+        expect_secs: Option<u64>,
+    ) -> bool {
+        self.queue.set_intent(id, owner, purpose, expect_secs)
+    }
+
+    /// Move a queued request owned by `owner` behind all currently queued
+    /// requests whose display's peer label equals `after` (#412).
+    #[allow(dead_code)]
+    pub fn defer_after<H>(
+        &mut self,
+        displays: &Displays<H>,
+        owner: &Owner,
+        id: RequestId,
+        after: &str,
+    ) -> Result<(), String> {
+        self.request_for(owner, id)?;
+        let after_clean = after.trim();
+        if after_clean.is_empty() {
+            return Err("after peer label is required".into());
+        }
+        let moved = self
+            .queue
+            .defer_after(id, owner, after_clean.to_string(), |other| {
+                peer_label(displays, other) == after_clean
+            });
+        if !moved {
+            return Err(format!(
+                "no queued request found for peer \"{after_clean}\" to defer behind"
+            ));
+        }
+        self.tick();
+        Ok(())
+    }
+
+    /// Compact shared read-only queue summary across all sessions (`queue: [...]`, #412).
+    /// Never exposes other sessions' raw `reason` or `operation` tokens.
+    #[allow(dead_code)]
+    pub fn queue_summary<H>(&self, displays: &Displays<H>) -> Vec<Value> {
+        self.queue
+            .entries(self.now(), |owner| peer_label(displays, owner))
+            .into_iter()
+            .map(|e| e.to_json())
+            .collect()
+    }
+
     /// The session is done with real input, on every display it has.
     pub fn done(&mut self, owner: &Owner) {
         let pending: Vec<_> = self
@@ -1377,8 +1430,31 @@ impl InputQueue {
     }
 
     /// Only this owner's requests cross the agent protocol. Other agents'
-    /// identities, reasons and operation tokens stay in the user's UI.
+    /// raw reasons and operation tokens stay in the user's UI; `status_with_queue`
+    /// adds the compact shared `queue` summary (peer, opt-in purpose <=40 chars, s, state).
+    #[allow(dead_code)]
     pub fn status(&self, owner: &Owner, request_id: Option<RequestId>, paused: bool) -> Value {
+        self.status_inner::<()>(None, owner, request_id, paused)
+    }
+
+    #[allow(dead_code)]
+    pub fn status_with_queue<H>(
+        &self,
+        displays: &Displays<H>,
+        owner: &Owner,
+        request_id: Option<RequestId>,
+        paused: bool,
+    ) -> Value {
+        self.status_inner(Some(displays), owner, request_id, paused)
+    }
+
+    fn status_inner<H>(
+        &self,
+        displays: Option<&Displays<H>>,
+        owner: &Owner,
+        request_id: Option<RequestId>,
+        paused: bool,
+    ) -> Value {
         let requests: Vec<_> = self
             .queue
             .requests()
@@ -1449,6 +1525,7 @@ impl InputQueue {
                 "secondsLeft": seconds(hold.until_ms.saturating_sub(self.now())),
             })),
             "waiting": self.queue.waiting().count(),
+            "queue": displays.map(|d| self.queue_summary(d)).unwrap_or_default(),
             "requests": requests,
             "note": "Only completed means the action ran: with the user's pointer, or for waiting_for_app through the background route once the user's window of that app no longer had focus. waiting_for_app waits for that, for up to 10 minutes from its ask, and keeps its result for wait. approved means allowed and waiting its turn; a request made with input_queue's request action is then answered: retry the drag or click with real_input while the approval lasts. elapsedSeconds at the top is how long the current approval has lasted, null with none; popupHold names the pop-up a real_input click opened while Agent Screen keeps its app in front for it, until the next input on that display, null with none; a request's elapsedSeconds runs from your ask to its end, or to now. timing gives when it was asked, allowed, started and ended, in milliseconds since 1970: approvalMs is the user's time, turnMs the wait for its turn, runMs the run with the user's pointer. In Auto or YOLO, waitingOn of a queued request says what keeps the mode from running it: userActive, composing, secureInput, systemPrompt or locked from the last look at the user's hands; observerUnavailable, armedHoldUnavailable or inputBusy while Agent Screen can't open a grant yet, and it looks again by itself; pending before the first look; detached when no call waits on it, so nothing runs it until you call input_queue wait or retry the same action.",
         })
@@ -1458,6 +1535,103 @@ impl InputQueue {
 /// Milliseconds as seconds with one decimal.
 fn seconds(ms: u64) -> f64 {
     (ms / 100) as f64 / 10.0
+}
+
+#[allow(dead_code)]
+fn peer_label<H>(displays: &Displays<H>, owner: &Owner) -> String {
+    displays
+        .get(owner.display)
+        .and_then(|d| {
+            d.owner
+                .as_ref()
+                .map(|o| agent_screen_model::window_turn::peer(&o.client, &o.title))
+        })
+        .unwrap_or_else(|| format!("display-{}", owner.display))
+}
+
+/// Bound a front-queue operation key to `OPERATION_CHARS` without losing
+/// trailing content: operations longer than `OPERATION_CHARS` keep a prefix
+/// plus a SHA-256 digest of the full payload so distinct long `type` calls
+/// sharing a >2,048-char prefix can never rejoin each other.
+fn compact_front_operation(operation: &str) -> String {
+    if operation.chars().count() <= OPERATION_CHARS {
+        return operation.to_string();
+    }
+    let digest = sha256_hex(operation.as_bytes());
+    let header = format!("sha256:{digest}:");
+    let prefix_len = OPERATION_CHARS.saturating_sub(header.len());
+    let prefix: String = operation.chars().take(prefix_len).collect();
+    format!("{header}{prefix}")
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            *word = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2089,5 +2263,33 @@ mod tests {
             input.status(&a, Some(id_a), false)["requests"][0]["state"],
             "approval_lapsed"
         );
+    }
+
+    #[test]
+    fn long_front_operations_with_same_prefix_never_collide() {
+        let mut input = InputQueue::default();
+        input.register(1, &display_owner(1));
+        let owner = input.owner(1, 1).unwrap();
+        let prefix = "a".repeat(OPERATION_CHARS + 100);
+        let op1 = format!("type {{\"text\":\"{prefix}FIRST\"}}");
+        let op2 = format!("type {{\"text\":\"{prefix}SECOND\"}}");
+        assert_ne!(compact_front_operation(&op1), compact_front_operation(&op2));
+        assert!(compact_front_operation(&op1).chars().count() <= OPERATION_CHARS);
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let front = Front {
+            method: "type".into(),
+            params: serde_json::json!({}),
+            pid: 100,
+            app: "Notes".into(),
+            look: None,
+        };
+        let req1 = input
+            .submit_front(owner.clone(), op1.clone(), "Typing".into(), front)
+            .unwrap();
+        assert_eq!(input.retry_front(&owner, &op1), Some(req1));
+        assert_eq!(input.retry_front(&owner, &op2), None);
     }
 }

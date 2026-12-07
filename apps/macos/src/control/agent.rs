@@ -137,9 +137,12 @@ pub async fn handle(
             })
         })
         .flatten();
-    // Window Turn (ADR 0030): the state the call says for its windows,
-    // and what it does to them.
+    // Window Turn (ADR 0030) and structured negotiation (#412): the state,
+    // purpose, promise, and expected duration the call carries.
     let turn = super::turn::turn_arg(&p)?;
+    let purpose = super::turn::purpose_arg(&p)?;
+    let promise = super::turn::promise_arg(&p, turn)?;
+    let _expect_secs = super::turn::expect_seconds_arg(&p)?;
     let turn_window = Args(&p).int("windowId").map(|w| w as u32);
     let agent_call = !method.starts_with("debug") && !user_disp;
     let only_turn = method == "setDisposition" && !p.contains_key("disposition");
@@ -223,13 +226,17 @@ pub async fn handle(
             .map(|w| w as u32)
             .filter(|_| method == "placeWindow")
     });
-    // The turn takes effect as the call ends: for the window it names, or
-    // every window on the display for computer's calls.
-    if let (Some(turn), Some(id)) = (turn, shown) {
+    // The turn, purpose, and yield promise take effect as the call ends: for
+    // the window it names, or every window on the display for computer's calls.
+    // `inputQueue` carries `purpose` for its queue request, not Window Turns.
+    if method != "inputQueue"
+        && (turn.is_some() || purpose.is_some())
+        && let Some(id) = shown
+    {
         let every = turn_window.is_none()
             && (super::turn::reply_scope(method, None).is_none() || method == "setDisposition");
         if turn_window.is_some() || every {
-            super::turn::apply_turn(&core, id, turn_window, turn, cx).await;
+            super::turn::apply_turn(&core, id, turn_window, turn, purpose, promise, cx).await;
         }
     }
     // A call that names a window without reading or acting on it, as
@@ -704,14 +711,12 @@ async fn handle_one(
             .spawn(async { cg::screen_locked() })
             .await
         {
-            return Err(ControlError {
-                blocked: None,
-                code: "locked",
-                message: "The Mac's screen is locked, so macOS blocks input and screenshots on \
-                          every display. Wait and retry after the user unlocks it, or call \
-                          request_help to ask for them."
-                    .into(),
-            });
+            return Err(ControlError::with_code(
+                "locked",
+                "The Mac's screen is locked, so macOS blocks input and screenshots on \
+                 every display. Wait and retry after the user unlocks it, or call \
+                 request_help to ask for them.",
+            ));
         }
         if let Some((id, binding, initial_ending)) = &initial_binding {
             match binding {
@@ -802,15 +807,20 @@ async fn handle_one(
     .flatten()
     .map(|id| id as DisplayId);
     let acting_user = acting.is_some_and(|id| is_user_display(&core, id, cx));
-    // The same element action again after input_pending: it waits on the
-    // queued click, or reads what came of it, and never presses twice.
+    // The same action again after input_pending: it waits on the queued front
+    // request, or reads what came of it, and never sends input twice.
     if !acting_user
-        && method == "elementAction"
+        && matches!(method, "elementAction" | "click" | "key" | "type")
         && let Some(id) = acting
-        && let Some(reply) =
-            super::front_queue::rejoin(&core, connection, id, &element_operation(&p), cx).await
     {
-        return reply;
+        let op = if method == "elementAction" {
+            element_operation(&p)
+        } else {
+            super::front_queue::operation(method, &p)
+        };
+        if let Some(reply) = super::front_queue::rejoin(&core, connection, id, &op, &p, cx).await {
+            return reply;
+        }
     }
     if !acting_user && let Some(id) = acting {
         crate::mac::catch::agent_acted(id);
@@ -1141,6 +1151,7 @@ async fn handle_one(
                     &core,
                     connection,
                     &binding,
+                    &p,
                     format!("direct-move:{id}:{x}:{y}:{}", modifier_bits(modifiers)),
                     format!("Move pointer to ({x}, {y}) on the user's screen"),
                     target_pid,
@@ -1264,6 +1275,7 @@ async fn handle_one(
                     &core,
                     connection,
                     &binding,
+                    &p,
                     format!(
                         "direct-scroll:{id}:{x}:{y}:{}:{}:{}",
                         delta.0.round() as i64,
@@ -1327,6 +1339,7 @@ async fn handle_one(
                     &core,
                     connection,
                     &binding,
+                    &p,
                     format!("direct-hold-key:{id}:{keys}:{duration_ms}"),
                     format!("Hold {keys} for {duration_ms} ms on the user's screen"),
                     target_pid,
@@ -1532,10 +1545,13 @@ async fn handle_one(
         }
         "setDisposition" => {
             let id = display(&core, &p, true, cx)?;
-            // Only a turn: `handle` applies it as the call ends (ADR 0030).
+            // Only a turn or purpose: `handle` applies it as the call ends (ADR 0030, #412).
             if !p.0.contains_key("disposition") {
-                if p.string("turn").is_none() {
-                    return Err(ControlError::invalid("disposition or turn is required"));
+                if super::turn::turn_arg(p.0)?.is_none() && super::turn::purpose_arg(p.0)?.is_none()
+                {
+                    return Err(ControlError::invalid(
+                        "disposition, turn, or purpose is required",
+                    ));
                 }
                 return Ok(Map::new());
             }
@@ -2127,6 +2143,7 @@ async fn click_action(
                 core,
                 connection,
                 &binding,
+                p,
                 format!(
                     "direct-click:{id}:{x}:{y}:{:?}:{count}:{}",
                     click.button,
@@ -2407,6 +2424,7 @@ async fn drag_action(
                 core,
                 connection,
                 &binding,
+                p,
                 format!(
                     "direct-drag:{id}:{fx}:{fy}:{tx}:{ty}:{button_tag}:{}",
                     modifier_bits(modifiers)
@@ -2749,6 +2767,7 @@ async fn type_action(
                 core,
                 connection,
                 &binding,
+                p,
                 op,
                 reason,
                 target_pid,
@@ -2863,6 +2882,7 @@ async fn key_action(
                 core,
                 connection,
                 &binding,
+                p,
                 format!("direct-key:{id}:{keys}:{repeat}"),
                 format!("Press {keys} on the user's screen"),
                 target_pid,
@@ -3110,6 +3130,10 @@ async fn place_window_action(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
         .transpose()
         .map_err(ControlError::invalid)?;
     let timeout = p.number("timeoutSeconds");
+    let intent = window_turn::Intent {
+        purpose: super::turn::purpose_arg(p.0)?,
+        expect_secs: super::turn::expect_seconds_arg(p.0)?,
+    };
     // A window of an app the agent started is its own to place.
     let mut ids = AppIds::default();
     let stray = strays(core, id, cx)
@@ -3151,7 +3175,10 @@ async fn place_window_action(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
             // only the user gives it (ADR 0017).
             if let Some((theirs, held)) = held_window(core, id, wanted, matcher.clone(), cx).await {
                 ensure_same_live(cx)?;
-                return take_held(core, id, initial, theirs, held, words, timeout, asked, cx).await;
+                return take_held(
+                    core, id, initial, theirs, held, words, timeout, intent, asked, cx,
+                )
+                .await;
             }
             // One the user minimized, or whose app they hid: the
             // same consent brings it out onto the display (#221).
@@ -3250,7 +3277,10 @@ async fn place_window_action(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
                 });
                 return match held {
                     Some(held) => {
-                        take_held(core, id, initial, theirs, held, words, timeout, asked, cx).await
+                        take_held(
+                            core, id, initial, theirs, held, words, timeout, intent, asked, cx,
+                        )
+                        .await
                     }
                     None => Err(ControlError::failed(
                         Refusal::Elsewhere.message(&theirs.app),
@@ -3497,6 +3527,7 @@ async fn element_action(
                 core,
                 connection,
                 &binding,
+                p,
                 window.target,
                 index as u64,
                 &action,
@@ -3605,7 +3636,7 @@ async fn element_action(
         {
             let path = path.clone();
             return Ok(Arm::Early(
-                queued_menu_press(core, connection, id, window.target, path, cx).await,
+                queued_menu_press(core, connection, id, p, window.target, path, cx).await,
             ));
         }
         // While a real click on the item waits or runs, a press
@@ -3832,6 +3863,12 @@ async fn element_click(
     if let Some(key) = p.0.get("sessionKey") {
         params.insert("sessionKey".into(), key.clone());
     }
+    if let Some(purpose) = p.0.get("purpose") {
+        params.insert("purpose".into(), purpose.clone());
+    }
+    if let Some(expect_secs) = p.0.get("expectSeconds") {
+        params.insert("expectSeconds".into(), expect_secs.clone());
+    }
     Ok(params)
 }
 
@@ -3896,17 +3933,15 @@ async fn permitted(cx: &mut AsyncApp) -> Result<(), ControlError> {
         let _ = shell.update(cx, |shell, cx| shell.setup_for_agent(state, cx));
     }
     if missing.is_empty() {
-        return Err(ControlError {
-            blocked: None,
-            code: "permission",
-            message: "The user turned on Screen Recording, and macOS applies it only once Agent Screen reopens. Agent Screen has put its Settings window on the user's screen: tell the user to press Reopen Agent Screen there, then retry.".into(),
-        });
+        return Err(ControlError::with_code(
+            "permission",
+            "The user turned on Screen Recording, and macOS applies it only once Agent Screen reopens. Agent Screen has put its Settings window on the user's screen: tell the user to press Reopen Agent Screen there, then retry.",
+        ));
     }
     let names: Vec<&str> = missing.iter().map(|p| p.english()).collect();
-    Err(ControlError {
-        blocked: None,
-        code: "permission",
-        message: format!(
+    Err(ControlError::with_code(
+        "permission",
+        format!(
             "Agent Screen is missing the macOS {} permission, and only the user can grant it. \
              Agent Screen has put its Settings window on the user's screen (also reachable from its \
              menu bar icon). Tell the user to press Turn On… beside it in that window: Agent Screen \
@@ -3915,7 +3950,7 @@ async fn permitted(cx: &mut AsyncApp) -> Result<(), ControlError> {
              call fails the same way.",
             names.join(" and ")
         ),
-    })
+    ))
 }
 
 /// A display the request's Agent Session may use for `method`: one it
@@ -4043,11 +4078,10 @@ fn live_user_display_guard_in(c: &Core, binding: &DisplayBinding) -> Result<(), 
         ));
     }
     if !crate::autonomy::user_displays() {
-        return Err(ControlError {
-            blocked: None,
-            code: "disabled",
-            message: "Access to the user's screens was turned off. Tell the user to enable \"Allow agents on your screens\" in Agent Screen Settings, then call use_display again.".into(),
-        });
+        return Err(ControlError::with_code(
+            "disabled",
+            "Access to the user's screens was turned off. Tell the user to enable \"Allow agents on your screens\" in Agent Screen Settings, then call use_display again.",
+        ));
     }
     Ok(())
 }
@@ -4077,11 +4111,7 @@ async fn authorize_user_display_pid_read(
         protected,
         crate::autonomy::unrestricted(),
     ) {
-        return Err(ControlError {
-            blocked: None,
-            code: "blocked",
-            message: why.into(),
-        });
+        return Err(ControlError::with_code("blocked", why));
     }
     Ok(())
 }
@@ -4116,11 +4146,7 @@ async fn verify_user_display_window_read(
         protected,
         crate::autonomy::unrestricted(),
     ) {
-        return Err(ControlError {
-            blocked: None,
-            code: "blocked",
-            message: why.into(),
-        });
+        return Err(ControlError::with_code("blocked", why));
     }
     Ok(())
 }
@@ -4143,36 +4169,32 @@ async fn hit_user_display_at(
     })
     .await;
     match hit {
-        Some((h, _)) if h.is_self_ui => Err(ControlError {
-            blocked: None,
-            code: "blocked",
-            message: "cannot send direct input to Agent Screen's own window".into(),
-        }),
+        Some((h, _)) if h.is_self_ui => Err(ControlError::with_code(
+            "blocked",
+            "cannot send direct input to Agent Screen's own window",
+        )),
         Some((h, Some(pids))) if h.owner_known => Ok(Some(pids)),
         Some(_) => {
             if front_self {
-                return Err(ControlError {
-                    blocked: None,
-                    code: "blocked",
-                    message: "cannot send direct input to Agent Screen's own window".into(),
-                });
+                return Err(ControlError::with_code(
+                    "blocked",
+                    "cannot send direct input to Agent Screen's own window",
+                ));
             }
             if !crate::autonomy::unrestricted() {
-                return Err(ControlError {
-                    blocked: None,
-                    code: "blocked",
-                    message: "cannot verify which app owns the menu bar or system area under the point while No restrictions is off".into(),
-                });
+                return Err(ControlError::with_code(
+                    "blocked",
+                    "cannot verify which app owns the menu bar or system area under the point while No restrictions is off",
+                ));
             }
             Ok(None)
         }
         None => {
             if !crate::autonomy::unrestricted() {
-                return Err(ControlError {
-                    blocked: None,
-                    code: "blocked",
-                    message: "cannot verify which app owns the target under the point while No restrictions is off".into(),
-                });
+                return Err(ControlError::with_code(
+                    "blocked",
+                    "cannot verify which app owns the target under the point while No restrictions is off",
+                ));
             }
             Ok(None)
         }
@@ -4184,11 +4206,10 @@ async fn direct_keyboard_target_pid(
 ) -> Result<Option<agent_screen_model::direct_input::EndpointPids>, ControlError> {
     let pid = off(cx, app::frontmost_pid).await;
     if pid == Some(std::process::id() as i32) {
-        return Err(ControlError {
-            blocked: None,
-            code: "blocked",
-            message: "cannot send direct keyboard input to Agent Screen's own window".into(),
-        });
+        return Err(ControlError::with_code(
+            "blocked",
+            "cannot send direct keyboard input to Agent Screen's own window",
+        ));
     }
     Ok(pid.map(agent_screen_model::direct_input::EndpointPids::host_only))
 }
@@ -4251,11 +4272,10 @@ fn screens_json(screens: &[agent_screen_model::physical_display::PhysicalScreen]
 
 /// `use_display` while "Allow agents on your screens" is off.
 fn user_displays_off() -> ControlError {
-    ControlError {
-        blocked: None,
-        code: "disabled",
-        message: "Access to the user's screens is off. Tell the user to enable \"Allow agents on your screens\" in Agent Screen Settings or under Autonomy in the menu bar icon, then call use_display again.".into(),
-    }
+    ControlError::with_code(
+        "disabled",
+        "Access to the user's screens is off. Tell the user to enable \"Allow agents on your screens\" in Agent Screen Settings or under Autonomy in the menu bar icon, then call use_display again.",
+    )
 }
 
 async fn use_display(
@@ -4299,6 +4319,8 @@ async fn use_display(
     let size = (chosen.width, chosen.height);
     let scale = shot_scale(size);
     let title = p.string("title").unwrap_or_else(|| name.clone());
+    let purpose = super::turn::purpose_arg(p.0)?;
+    let expect_secs = super::turn::expect_seconds_arg(p.0)?;
     let owner = Owner {
         session_key,
         client: p.string("client").unwrap_or_else(|| "Agent".into()),
@@ -4307,7 +4329,7 @@ async fn use_display(
     };
     let reused = core
         .update(cx, |c, cx| {
-            c.attach_user_display(id, name.clone(), size, owner, cx)
+            c.attach_user_display(id, name.clone(), size, owner, purpose, expect_secs, cx)
         })
         .map_err(ControlError::failed)?;
     let updated_screens = collect_physical_screens(core, cx);
@@ -4327,11 +4349,28 @@ async fn use_display(
     }))
 }
 
+/// Resolve queue intent for an action on display `id`: per-call `purpose` /
+/// `expect_secs` win, falling back to the intent declared on `use_display` (#412).
+pub(super) fn resolve_queue_intent(
+    c: &Core,
+    id: DisplayId,
+    purpose: Option<&str>,
+    expect_secs: Option<u64>,
+) -> (Option<String>, Option<u64>) {
+    let display = c.displays.get(id);
+    let resolved_purpose = purpose
+        .map(String::from)
+        .or_else(|| display.and_then(|d| d.purpose.clone()));
+    let resolved_expect = expect_secs.or_else(|| display.and_then(|d| d.expect_secs));
+    (resolved_purpose, resolved_expect)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn queued_direct_input(
     core: &Entity<Core>,
     connection: u64,
     binding: &DisplayBinding,
+    p: &Args<'_>,
     operation: String,
     reason: String,
     target_pids: Option<agent_screen_model::direct_input::EndpointPids>,
@@ -4346,6 +4385,20 @@ async fn queued_direct_input(
     let release_on_err = |token: Option<u64>| {
         if let Some(token) = token {
             crate::loan::release_direct_element(token);
+        }
+    };
+    let purpose = match super::turn::purpose_arg(p.0) {
+        Ok(v) => v,
+        Err(err) => {
+            release_on_err(element_token);
+            return Err(err);
+        }
+    };
+    let expect_secs = match super::turn::expect_seconds_arg(p.0) {
+        Ok(v) => v,
+        Err(err) => {
+            release_on_err(element_token);
+            return Err(err);
         }
     };
     if let Err(err) = live_user_display_guard(core, binding, cx) {
@@ -4402,6 +4455,12 @@ async fn queued_direct_input(
             .input_queue
             .submit(owner.clone(), operation, reason, Some(plan))
             .map_err(ControlError::invalid)?;
+        let (eff_purpose, eff_expect) =
+            resolve_queue_intent(c, id, purpose.as_deref(), expect_secs);
+        if eff_purpose.is_some() || eff_expect.is_some() {
+            c.input_queue
+                .set_intent(&owner, req, eff_purpose.as_deref(), eff_expect);
+        }
         for tok in c.input_queue.drain_retired_element_tokens() {
             crate::loan::release_direct_element(tok);
         }
@@ -4433,14 +4492,13 @@ async fn queued_direct_input(
             } else {
                 "Input on the user's physical display runs through the Input Queue once allowed (or in Auto when hands are at rest). Retry to wait again, or use input_queue to inspect or withdraw it."
             };
-            return Err(ControlError {
-                blocked: None,
-                code: "input_pending",
-                message: format!(
+            return Err(ControlError::input_pending(
+                format!(
                     "Input on the user's screen waits in the Input Queue. Status: {state}. {}{next}",
                     mode_note(&state),
                 ),
-            });
+                state.get("queue").and_then(Value::as_array).cloned(),
+            ));
         }
     };
     core.update(cx, |c, cx| {
@@ -4467,6 +4525,7 @@ async fn user_element_action(
     core: &Entity<Core>,
     connection: u64,
     binding: &DisplayBinding,
+    p: &Args<'_>,
     window: WindowTarget,
     element_num: u64,
     action: &str,
@@ -4490,11 +4549,7 @@ async fn user_element_action(
         secure_field,
         crate::autonomy::unrestricted(),
     ) {
-        return Err(ControlError {
-            blocked: None,
-            code: "blocked",
-            message: why.into(),
-        });
+        return Err(ControlError::with_code("blocked", why));
     }
     let e = ax::Sendable(element.clone());
     if kind == ElementOpKind::ReadOnly {
@@ -4524,6 +4579,7 @@ async fn user_element_action(
         core,
         connection,
         binding,
+        p,
         op,
         format!("Act on element ({action}) on the user's screen"),
         Some(agent_screen_model::direct_input::EndpointPids::host_only(
@@ -4827,6 +4883,7 @@ fn restore_turns(core: &Entity<Core>, id: DisplayId, p: &Args, cx: &mut AsyncApp
                     app: t["app"].as_str().unwrap_or_default().to_string(),
                     turn: t["turn"].as_str().and_then(window_turn::Turn::parse)?,
                     from: t["from"].as_str().map(str::to_string),
+                    purpose: t["purpose"].as_str().map(str::to_string),
                 })
             })
             .collect();
@@ -5713,13 +5770,12 @@ async fn wait_for_window(
             let ago = crate::mac::activity::unused_ms(target.window_id)
                 .map(|ms| format!(" (last used {} s ago)", ms / 1000))
                 .unwrap_or_default();
-            break Err(ControlError {
-                code: "window_in_use",
-                message: format!(
+            break Err(ControlError::with_code(
+                "window_in_use",
+                format!(
                     "the user is using this {app} window{ago}. In Auto it moves once they have not used it for 120 s. Work on something else and call place_window again, or ask the user in chat and pass their words as user_instruction"
                 ),
-                blocked: None,
-            });
+            ));
         }
         cx.background_executor()
             .timer(Duration::from_millis(
@@ -6096,6 +6152,7 @@ async fn take_held(
     held: Held,
     words: Option<String>,
     timeout: Option<f64>,
+    intent: window_turn::Intent,
     asked: FrameRequest,
     cx: &mut AsyncApp,
 ) -> Reply {
@@ -6196,7 +6253,8 @@ async fn take_held(
         }
         _ => {
             let mut reply =
-                super::turn::take_turn(core, id, initial, window, held, timeout, cx).await?;
+                super::turn::take_turn(core, id, initial, window, held, timeout, intent, cx)
+                    .await?;
             reply.insert("by".into(), json!("turn"));
             reply.insert("windowId".into(), json!(target.window_id));
             reply
@@ -6247,11 +6305,10 @@ pub(super) async fn transfer_window(
         // In the same step as the move: no input of the holder's runs,
         // and the mover's pick still stands (rules 2, 20).
         if let Err(why_not) = c.displays.turn_still_due(w, from, due, now) {
-            return Err(ControlError {
-                code: super::turn::NOT_DUE,
-                message: format!("the {app} window did not move: {why_not}"),
-                blocked: None,
-            });
+            return Err(ControlError::with_code(
+                super::turn::NOT_DUE,
+                format!("the {app} window did not move: {why_not}"),
+            ));
         }
         cx.notify();
         let record = c
@@ -12079,6 +12136,8 @@ async fn input_queue_action_as(
         request,
     )
     .map_err(ControlError::invalid)?;
+    let purpose = super::turn::purpose_arg(p.0)?;
+    let expect_secs = super::turn::expect_seconds_arg(p.0)?;
     let wait_for = match action {
         Action::Request => {
             let operation = p
@@ -12089,9 +12148,17 @@ async fn input_queue_action_as(
                 .ok_or_else(|| ControlError::invalid("reason is required"))?;
             Some(
                 core.update(cx, |c, cx| {
-                    let result = c.input_queue.submit(owner.clone(), operation, reason, None);
+                    let req = c
+                        .input_queue
+                        .submit(owner.clone(), operation, reason, None)?;
+                    let (eff_purpose, eff_expect) =
+                        resolve_queue_intent(c, id, purpose.as_deref(), expect_secs);
+                    if eff_purpose.is_some() || eff_expect.is_some() {
+                        c.input_queue
+                            .set_intent(&owner, req, eff_purpose.as_deref(), eff_expect);
+                    }
                     cx.notify();
-                    result
+                    Ok::<_, String>(req)
                 })
                 .map_err(ControlError::invalid)?,
             )
@@ -12099,6 +12166,21 @@ async fn input_queue_action_as(
         Action::Withdraw(request) => {
             core.update(cx, |c, cx| {
                 let result = c.input_queue.withdraw(&owner, request);
+                cx.notify();
+                result
+            })
+            .map_err(ControlError::invalid)?;
+            Some(request)
+        }
+        Action::Defer(request) => {
+            let after = p
+                .string("after")
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| ControlError::invalid("after peer label is required for defer"))?;
+            core.update(cx, |c, cx| {
+                let result = c
+                    .input_queue
+                    .defer_after(&c.displays, &owner, request, &after);
                 cx.notify();
                 result
             })
@@ -12118,6 +12200,15 @@ async fn input_queue_action_as(
     if let Some(request) = wait_for {
         core.read_with(cx, |c, _| c.input_queue.request_for(&owner, request))
             .map_err(ControlError::invalid)?;
+        if matches!(action, Action::Wait(_)) && (purpose.is_some() || expect_secs.is_some()) {
+            core.update(cx, |c, cx| {
+                if c.input_queue
+                    .set_intent(&owner, request, purpose.as_deref(), expect_secs)
+                {
+                    cx.notify();
+                }
+            });
+        }
     }
     // A front request runs once its app leaves the front, while a call
     // waits for it: this one.
@@ -12179,7 +12270,9 @@ async fn input_queue_action_as(
                 waiter.request = None;
             }
             // After a detach, so a call that leaves reads what it left.
-            let state = c.input_queue.status(&owner, wait_for, paused);
+            let state = c
+                .input_queue
+                .status_with_queue(&c.displays, &owner, wait_for, paused);
             if changed {
                 cx.notify();
             }
@@ -12280,19 +12373,27 @@ async fn queued_drag(
         target.window_id,
         modifier_bits(modifiers)
     );
+    let purpose = super::turn::purpose_arg(p.0)?;
+    let expect_secs = super::turn::expect_seconds_arg(p.0)?;
     let owner = core
         .read_with(cx, |c, _| c.input_queue.owner(id, connection))
         .map_err(ControlError::invalid)?;
     let request = core
         .update(cx, |c, cx| {
-            let result = c.input_queue.submit(
+            let req = c.input_queue.submit(
                 owner.clone(),
                 operation,
                 reason,
                 plan.map(crate::input_queue::Plan::Drag),
-            );
+            )?;
+            let (eff_purpose, eff_expect) =
+                resolve_queue_intent(c, id, purpose.as_deref(), expect_secs);
+            if eff_purpose.is_some() || eff_expect.is_some() {
+                c.input_queue
+                    .set_intent(&owner, req, eff_purpose.as_deref(), eff_expect);
+            }
             cx.notify();
-            result
+            Ok::<_, String>(req)
         })
         .map_err(ControlError::invalid)?;
     let params = json!({ "displayId": id, "action": "wait", "requestId": request, "timeout": 60 });
@@ -12334,10 +12435,8 @@ async fn queued_drag(
                 interrupted_note(&state),
             )))
         }
-        _ => Err(ControlError {
-            blocked: None,
-            code: "input_pending",
-            message: format!(
+        _ => Err(ControlError::input_pending(
+            format!(
                 "{why} No drag or press was sent. Input queue status: {state}. {}{}",
                 mode_note(&state),
                 if plan.is_some() {
@@ -12346,7 +12445,8 @@ async fn queued_drag(
                     "A press held across calls can't use the user's pointer. Once they allow it, use left_click_drag with real_input for the whole drag."
                 }
             ),
-        }),
+            state.get("queue").and_then(Value::as_array).cloned(),
+        )),
     }
 }
 
@@ -12488,6 +12588,8 @@ async fn queued_click(
     };
     let operation = real_click::operation(target.window_id, at, click, modifier_bits(modifiers));
     let token = operation.clone();
+    let purpose = super::turn::purpose_arg(p.0)?;
+    let expect_secs = super::turn::expect_seconds_arg(p.0)?;
     let (owner, request) = core.update(cx, |c, cx| {
         if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
             return Err(ended_during_lifetime_in(c, id, initial));
@@ -12509,6 +12611,12 @@ async fn queued_click(
                 Some(crate::input_queue::Plan::Click(plan)),
             )
             .map_err(ControlError::invalid)?;
+        let (eff_purpose, eff_expect) =
+            resolve_queue_intent(c, id, purpose.as_deref(), expect_secs);
+        if eff_purpose.is_some() || eff_expect.is_some() {
+            c.input_queue
+                .set_intent(&owner, request, eff_purpose.as_deref(), eff_expect);
+        }
         cx.notify();
         Ok((owner, request))
     })?;
@@ -12531,15 +12639,14 @@ async fn queued_click(
             } else {
                 "The click runs with the user's pointer once they allow it and while your call waits: make the same click with real_input again to wait again, or use input_queue to inspect or withdraw it."
             };
-            return Err(ControlError {
-                blocked: None,
-                code: "input_pending",
-                message: format!(
+            return Err(ControlError::input_pending(
+                format!(
                     "The {} at ({x}, {y}) waits for the user to allow their pointer. No click was sent, not on the background route either. Input queue status: {state}. {}{next}",
                     verb.to_lowercase(),
                     mode_note(&state),
                 ),
-            });
+                state.get("queue").and_then(Value::as_array).cloned(),
+            ));
         }
     };
     // The session is done with the user's pointer unless it has more
@@ -12652,10 +12759,13 @@ async fn queued_menu_press(
     core: &Entity<Core>,
     connection: u64,
     id: DisplayId,
+    p: &Args<'_>,
     target: WindowTarget,
     path: Vec<(usize, String)>,
     cx: &mut AsyncApp,
 ) -> Reply {
+    let purpose = super::turn::purpose_arg(p.0)?;
+    let expect_secs = super::turn::expect_seconds_arg(p.0)?;
     let area = cg::display_bounds(id);
     let app = off(cx, move || app::name(target.pid))
         .await
@@ -12674,14 +12784,20 @@ async fn queued_menu_press(
         .map_err(ControlError::invalid)?;
     let request = core
         .update(cx, |c, cx| {
-            let result = c.input_queue.submit(
+            let req = c.input_queue.submit(
                 owner.clone(),
                 operation,
                 reason,
                 Some(crate::input_queue::Plan::MenuItem(item)),
-            );
+            )?;
+            let (eff_purpose, eff_expect) =
+                resolve_queue_intent(c, id, purpose.as_deref(), expect_secs);
+            if eff_purpose.is_some() || eff_expect.is_some() {
+                c.input_queue
+                    .set_intent(&owner, req, eff_purpose.as_deref(), eff_expect);
+            }
             cx.notify();
-            result
+            Ok::<_, String>(req)
         })
         .map_err(ControlError::invalid)?;
     let params = json!({ "displayId": id, "action": "wait", "requestId": request, "timeout": 60 });
@@ -12703,14 +12819,13 @@ async fn queued_menu_press(
             } else {
                 "The click runs with the user's pointer once they allow it and while your call waits: press the same item again to wait again, or use input_queue to inspect or withdraw it. To send it as the shortcut instead, withdraw the request and press the item with real_input: false."
             };
-            return Err(ControlError {
-                blocked: None,
-                code: "input_pending",
-                message: format!(
+            return Err(ControlError::input_pending(
+                format!(
                     "{label} needs a real click, as Electron takes an item pressed through accessibility for its shortcut. No click was sent, and the item was not pressed through accessibility either. Input queue status: {state}. {}{next}",
                     mode_note(&state),
                 ),
-            });
+                state.get("queue").and_then(Value::as_array).cloned(),
+            ));
         }
     };
     // The session is done with the user's pointer unless it has more

@@ -35,6 +35,8 @@ pub struct ControlError {
     /// applies to the calling session (its own display or closed by the user),
     /// so a surviving v1 host must not rewrite it as a prior-run app quit.
     pub current_run: bool,
+    /// For `input_pending`: structured shared Input Queue summary across sessions (#412).
+    pub queue: Option<Vec<Value>>,
 }
 
 impl ControlError {
@@ -43,11 +45,17 @@ impl ControlError {
             code: code.into(),
             message: message.into(),
             current_run: false,
+            queue: None,
         }
     }
 
     pub fn with_current_run(mut self, current_run: bool) -> Self {
         self.current_run = current_run;
+        self
+    }
+
+    pub fn with_queue(mut self, queue: Option<Vec<Value>>) -> Self {
+        self.queue = queue;
         self
     }
 
@@ -472,7 +480,8 @@ async fn receive(
                     .get("currentRun")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
-            )),
+            )
+            .with_queue(error.get("queue").and_then(Value::as_array).cloned())),
             (Some(Value::Object(result)), None) => Ok(result.clone()),
             _ => Ok(Object::new()),
         };

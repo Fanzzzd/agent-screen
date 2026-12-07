@@ -369,9 +369,18 @@ pub fn request_text(
     input: &crate::input_queue::InputQueue,
     request: &agent_screen_model::input_queue::Request,
 ) -> String {
-    match input.plan(request.id) {
+    let base = match input.plan(request.id) {
         Some(plan) => plan_text(plan),
         None => request.reason.clone(),
+    };
+    match (&request.purpose, request.expect_secs) {
+        (Some(purpose), Some(s)) => tf!(
+            "{base} · {purpose} (~{s} s)",
+            "{base} · {purpose}（约 {s} 秒）"
+        ),
+        (Some(purpose), None) => format!("{base} · {purpose}"),
+        (None, Some(s)) => tf!("{base} (~{s} s)", "{base}（约 {s} 秒）"),
+        (None, None) => base,
     }
 }
 
