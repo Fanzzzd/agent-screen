@@ -2412,15 +2412,19 @@ pub enum ReparkMoveError {
     Failed,
 }
 
-/// Bounded-timeout Accessibility frame write for `Core::repark` shifts (`M3`, `L2`).
-/// Uses `timeout_secs` on both the app root and window elements so a hung app
-/// reports `TimedOut` promptly, and verifies `cg::window_bounds` on non-timeout
-/// `AXError` answers so Chromium's spurious error codes (#167) still count as moved.
-pub fn set_frame_repark(
+/// Bounded-timeout Accessibility frame write for `Core::repark` shifts (`M3`, `L2`),
+/// re-checking `still_valid()` before lookup, after App Turn acquisition, and
+/// before each `AXPosition`/`AXSize` write so a Take Back, Hand Over, or
+/// `keep_reopened_with_user` commit cancels the shift cleanly (#413).
+pub fn set_frame_repark_if(
     target: WindowTarget,
     frame: Rect,
     timeout_secs: f32,
+    still_valid: impl Fn() -> bool,
 ) -> Result<(), ReparkMoveError> {
+    if !still_valid() {
+        return Ok(());
+    }
     let app = application(target.pid);
     unsafe { app.set_messaging_timeout(timeout_secs) };
     let list = try_elements_attribute(&app, "AXWindows").map_err(|err| {
@@ -2439,21 +2443,29 @@ pub fn set_frame_repark(
         }
     }
     let window = found.ok_or(ReparkMoveError::Failed)?;
-    let write = |name: &str, value: Option<CFRetained<AXValue>>| match value {
-        Some(value) => set_attribute_answer(&window, name, &value),
-        None => AXError::IllegalArgument,
+    if !still_valid() {
+        return Ok(());
+    }
+    let write = |name: &str, value: Option<CFRetained<AXValue>>| -> Result<AXError, MoveError> {
+        let Some(value) = value else {
+            return Ok(AXError::IllegalArgument);
+        };
+        set_attribute_answer_if(&window, name, &value, &still_valid).ok_or(MoveError::Cancelled)
     };
     let at = || ax_value(AXValueType::CGPoint, &CGPoint::new(frame.x, frame.y));
-    let answers = with_moves_direct(&window, Some(timeout_secs), || {
-        [
-            write("AXPosition", at()),
-            write(
-                "AXSize",
-                ax_value(AXValueType::CGSize, &CGSize::new(frame.width, frame.height)),
-            ),
-            write("AXPosition", at()),
-        ]
-    });
+    let answers = match with_moves_direct_if(&window, Some(timeout_secs), &still_valid, || {
+        let first = write("AXPosition", at())?;
+        let second = write(
+            "AXSize",
+            ax_value(AXValueType::CGSize, &CGSize::new(frame.width, frame.height)),
+        )?;
+        let third = write("AXPosition", at())?;
+        Ok([first, second, third])
+    }) {
+        Ok(answers) => answers,
+        Err(MoveError::Cancelled) => return Ok(()),
+        Err(_) => return Err(ReparkMoveError::Failed),
+    };
     if answers.contains(&AXError::CannotComplete) {
         return Err(ReparkMoveError::TimedOut);
     }

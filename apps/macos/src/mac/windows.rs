@@ -1280,15 +1280,16 @@ pub fn keep_inside_window_if(
 
 /// Positively confirm that `target` (matching both `window_id` and `pid`) is
 /// currently visible on-screen on a physical User Display and NOT on any Agent
-/// Display, closet display, or hidden Space (#413).
+/// Display, closet display, minimized, or on a hidden Space (#413).
 pub fn confirmed_on_user_display(target: WindowTarget) -> bool {
-    let Some(listed) = cg::listed(target.window_id) else {
-        return false;
-    };
-    if listed.pid != target.pid {
-        return false;
-    }
-    let Some(bounds) = cg::routing_window_bounds(target) else {
+    // Require a PID-matched ON-SCREEN window entry (excluding minimized and
+    // hidden-Space windows whose stale bounds remain in `cg::listed` /
+    // `routing_window_bounds`) (#413).
+    let Some(bounds) = cg::on_screen_where(|pid, _, _| pid == target.pid)
+        .into_iter()
+        .find(|w| w.target == target)
+        .map(|w| w.bounds)
+    else {
         return false;
     };
     let online = online_display_areas();
@@ -1657,6 +1658,13 @@ pub fn put_back_unless_returned_if(
 /// per-window move lane while `still_ours()` holds (so a newer Hand Over is
 /// never disturbed). Returns `true` when `still_ours()` holds and the window
 /// is confirmed off `from_display` (#413). Blocking.
+/// Run `f` serialized on `window`'s per-window move lane so background frame
+/// writes (such as repark shifts) never race Take Back or `keep_reopened_with_user`
+/// commits (#413). Blocking.
+pub fn in_window_lane<T>(window: u32, f: impl FnOnce() -> T) -> T {
+    LANES.in_lane(window, f)
+}
+
 /// Non-blocking per-window lane guard for main-thread ownership commits:
 /// returns `None` if a background move currently holds `window`'s lane (#413).
 pub fn try_in_window_lane<T>(window: u32, f: impl FnOnce() -> T) -> Option<T> {

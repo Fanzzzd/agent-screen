@@ -13801,12 +13801,11 @@ async fn settle_following(
                 guard_placed_with(core, target, id, None, None, reopen_token, cx);
             }
             // The new app's window takes the keys, not the last one clicked,
-            // only while this display still owns the window (#413).
+            // only while this display still owns the window (rechecked inside
+            // the input worker after App Turn acquisition) (#413).
             if still_owned() {
                 let forwarder = core.update(cx, |c, _| c.forwarder(id));
-                if still_owned() {
-                    forwarder.focus(target).await;
-                }
+                forwarder.focus_if(target, still_owned).await;
             }
             // A window bigger than the display gets pulled inside only while
             // this display still owns it, gated inside the move lane (#413).

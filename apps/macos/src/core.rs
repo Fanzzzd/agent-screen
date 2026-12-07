@@ -1259,7 +1259,12 @@ impl Core {
                     (settled_rects, stationary, raw_windows)
                 })
                 .await;
-            let Ok(shifts) = this.update(cx, |core, _| {
+            #[derive(Clone, Copy)]
+            struct ShiftGuard {
+                owner: Option<(DisplayId, u64, u64, Option<u64>)>,
+                reopen_token: Option<u64>,
+            }
+            let Ok((shifts, shift_guards)) = this.update(cx, |core, _| {
                 let live_adopted = core.displays.parkable_ids();
                 let owners = core.displays.recorded_owners();
                 let annotated: Vec<_> = raw_windows
@@ -1279,6 +1284,25 @@ impl Core {
                     &stationary,
                     &annotated,
                 );
+                let shift_guards: std::collections::HashMap<u32, ShiftGuard> = shifts
+                    .iter()
+                    .map(|(target, _)| {
+                        let wid = target.window_id;
+                        let owner = owners.get(&wid).copied().and_then(|owner_id| {
+                            let d = core.displays.get(owner_id)?;
+                            let ser = d.record_serial(wid)?;
+                            Some((owner_id, d.lifetime, ser, d.handing_over_serial(wid)))
+                        });
+                        let reopen_token = crate::control::agent::reopened_token(*target);
+                        (
+                            wid,
+                            ShiftGuard {
+                                owner,
+                                reopen_token,
+                            },
+                        )
+                    })
+                    .collect();
                 for (id, old, now) in active_moves {
                     let on_old = raw_windows
                         .iter()
@@ -1297,7 +1321,7 @@ impl Core {
                         shifts.len()
                     );
                 }
-                shifts
+                (shifts, shift_guards)
             }) else {
                 return;
             };
@@ -1311,7 +1335,36 @@ impl Core {
                             &shifts,
                             Duration::from_millis(1000),
                             || start.elapsed(),
-                            |target, next| ax::set_frame_repark(target, next, 0.25),
+                            |target, next| {
+                                let guard = shift_guards.get(&target.window_id).copied();
+                                // Serialize repark writes in the per-window
+                                // move lane and revalidate record serial and
+                                // reopen state before every AX write so a
+                                // Keep commit or Take Back is never undone (#413).
+                                windows::in_window_lane(target.window_id, || {
+                                    let still_valid = || {
+                                        guard.is_none_or(|g| {
+                                            g.owner.is_none_or(|(owner_id, lt, ser, ho)| {
+                                                windows::has_record_serial(
+                                                    owner_id,
+                                                    lt,
+                                                    target.window_id,
+                                                    ser,
+                                                    ho,
+                                                )
+                                            }) && g.reopen_token.is_none_or(|t| {
+                                                crate::control::agent::reopened_can_return(
+                                                    target, t,
+                                                )
+                                            })
+                                        })
+                                    };
+                                    if !still_valid() {
+                                        return Ok(());
+                                    }
+                                    ax::set_frame_repark_if(target, next, 0.25, still_valid)
+                                })
+                            },
                         )
                     })
                     .await

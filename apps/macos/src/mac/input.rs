@@ -1439,9 +1439,21 @@ impl Forwarder {
     }
 
     pub async fn focus(&self, target: WindowTarget) {
+        self.focus_if(target, || true).await;
+    }
+
+    /// Like `focus`, also checking `still_valid()` before and after
+    /// `app_turn::take` and inside `focus_waking_checked` so a Take Back,
+    /// Hand Over, or onward transfer while queued cancels focus/wake (#413).
+    pub async fn focus_if(
+        &self,
+        target: WindowTarget,
+        still_valid: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
         let stopped = self.stopped.clone();
         self.run(move |w| {
-            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            let is_stopped =
+                || stopped.load(std::sync::atomic::Ordering::Relaxed) || !still_valid();
             if is_stopped() {
                 return;
             }
