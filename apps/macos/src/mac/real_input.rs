@@ -604,6 +604,7 @@ pub fn debug_observer_timeout() {
 /// that they took input while a grant is armed. The Viewer's private press
 /// calls [`user_event_at`] with the event's button number and HID timestamp so
 /// passed and swallowed events stay ordered per physical button across threads.
+#[cfg(test)]
 pub fn user_event(kind: CGEventType) {
     user_event_at(kind, default_button_number(kind), 0);
 }
@@ -664,15 +665,21 @@ fn button_slot_change(kind: CGEventType, button_number: i64) -> Option<(bool, us
 /// Note a button change the armed hold swallowed: macOS has not seen it, so
 /// a loan still releases its own button. Lock-free so callers invoke it inside
 /// `armed_hold`'s `STATE` critical section alongside `held.push`.
-pub fn held_user_buttons(kind: CGEventType) {
-    if let Some((down, slot)) = button_slot_change(kind, default_button_number(kind)) {
+pub fn held_user_buttons(event: &CGEvent) {
+    let kind = CGEvent::r#type(Some(event));
+    let button_number =
+        CGEvent::integer_value_field(Some(event), CGEventField::MouseEventButtonNumber);
+    if let Some((down, slot)) = button_slot_change(kind, button_number) {
         USER_DOWN.on_held(slot, down);
     }
 }
 
 /// The armed hold posted a held button change to macOS.
-pub fn replayed_user_buttons(kind: CGEventType) {
-    if let Some((down, slot)) = button_slot_change(kind, default_button_number(kind)) {
+pub fn replayed_user_buttons(event: &CGEvent) {
+    let kind = CGEvent::r#type(Some(event));
+    let button_number =
+        CGEvent::integer_value_field(Some(event), CGEventField::MouseEventButtonNumber);
+    if let Some((down, slot)) = button_slot_change(kind, button_number) {
         USER_DOWN.on_replayed(slot, down);
     }
 }
@@ -2700,13 +2707,23 @@ mod tests {
         state.on_delivered_at(2, false, 405);
         assert_eq!(state.snapshot().delivered, 0);
 
-        // Held/replayed/clear_held operate cleanly alongside timestamps.
+        // Held/replayed/clear_held operate cleanly alongside timestamps,
+        // including auxiliary button 4 held -> replayed -> delivered up.
         state.on_held(1, true);
         assert_eq!(state.snapshot().held, RIGHT);
         state.clear_held();
         assert_eq!(state.snapshot().held, 0);
-        state.on_replayed(2, true);
+        let (down4, slot4) = button_slot_change(CGEventType::OtherMouseDown, 4).unwrap();
+        let (up4, slot4_up) = button_slot_change(CGEventType::OtherMouseUp, 4).unwrap();
+        assert_eq!((down4, up4, slot4, slot4_up), (true, false, 4, 4));
+        state.on_held(slot4, down4);
+        assert_eq!(state.snapshot().held, OTHER);
+        state.on_replayed(slot4, down4);
+        assert_eq!(state.snapshot().held, 0);
         assert_eq!(state.snapshot().delivered, OTHER);
+        state.on_delivered_at(slot4_up, up4, 500);
+        assert_eq!(state.snapshot().delivered, 0);
+        assert_eq!(state.snapshot().held, 0);
     }
 
     #[test]

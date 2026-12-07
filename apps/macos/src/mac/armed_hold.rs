@@ -968,7 +968,7 @@ fn send_with(
                         *saw_mouse_down = true;
                     }
                     if matches!(kind, Kind::MouseDown | Kind::MouseUp) {
-                        super::real_input::replayed_user_buttons(CGEvent::r#type(Some(event)));
+                        super::real_input::replayed_user_buttons(event);
                     }
                     post_locked(event);
                     *pending_tail = pending_tail.saturating_sub(1);
@@ -1080,7 +1080,7 @@ fn send_with(
                 } else {
                     if *kind == Kind::MouseDown {
                         *saw_mouse_down = true;
-                        super::real_input::replayed_user_buttons(CGEvent::r#type(Some(event)));
+                        super::real_input::replayed_user_buttons(event);
                     }
                     post_locked(event);
                     true
@@ -1101,7 +1101,7 @@ fn send_with(
                 && *id == drain_id
             {
                 if *kind == Kind::MouseUp {
-                    super::real_input::replayed_user_buttons(CGEvent::r#type(Some(event)));
+                    super::real_input::replayed_user_buttons(event);
                 }
                 post_locked(event);
                 *pending_tail = pending_tail.saturating_sub(1);
@@ -1403,7 +1403,7 @@ unsafe extern "C-unwind" fn seen(
 fn handle_seen_with(
     kind: CGEventType,
     cg: &CGEvent,
-    mut account_held: impl FnMut(CGEventType),
+    mut account_held: impl FnMut(&CGEvent),
 ) -> bool {
     let mark = CGEvent::integer_value_field(Some(cg), CGEventField::EventSourceUserData);
     let ours = super::real_input::is_agent_screen_tag(mark);
@@ -1455,7 +1455,7 @@ fn handle_seen_with(
                     held.push(Queued::post_expiry(input, Held(copy)));
                     *pending_tail += 1;
                     super::real_input::note_user_input();
-                    account_held(kind);
+                    account_held(cg);
                     drop(guard);
                     return true;
                 }
@@ -1479,7 +1479,7 @@ fn handle_seen_with(
                     *pending_tail += 1;
                 }
                 super::real_input::note_user_input();
-                account_held(kind);
+                account_held(cg);
                 drop(guard);
                 return true;
             }
@@ -1534,7 +1534,7 @@ fn handle_seen_with(
             {
                 held.push(Queued::post_expiry(input, Held(copy)));
                 super::real_input::note_user_input();
-                account_held(kind);
+                account_held(cg);
                 drop(guard);
                 return true;
             }
@@ -1583,7 +1583,7 @@ fn handle_seen_with(
             });
             held.push(Queued::pre_expiry(input, Held(copy)));
             super::real_input::note_user_input();
-            account_held(kind);
+            account_held(cg);
             let id = *id;
             drop(guard);
             if !was_holding {
@@ -1658,12 +1658,12 @@ mod tests {
         let seq = super::super::real_input::user_input_seq();
         let noted = super::super::real_input::noted_here();
         let mut noted_under_lock = 0;
-        let swallowed = handle_seen_with(CGEventType::LeftMouseDown, &ev, |k| {
+        let swallowed = handle_seen_with(CGEventType::LeftMouseDown, &ev, |cg_ev| {
             // `STATE` is non-reentrant: `WouldBlock` proves `account_held`
             // ran strictly inside the `STATE` critical section.
             called_under_lock = matches!(STATE.try_lock(), Err(TryLockError::WouldBlock));
             noted_under_lock = super::super::real_input::noted_here();
-            super::super::real_input::held_user_buttons(k);
+            super::super::real_input::held_user_buttons(cg_ev);
         });
         assert!(swallowed);
         assert!(
@@ -1729,10 +1729,10 @@ mod tests {
                 triggered = true;
                 // STATE is now State::Draining; queue a user LeftMouseDown into it.
                 let mouse_ev = synthetic_event(CGEventType::LeftMouseDown);
-                swallowed = handle_seen_with(CGEventType::LeftMouseDown, &mouse_ev, |k| {
+                swallowed = handle_seen_with(CGEventType::LeftMouseDown, &mouse_ev, |cg_ev| {
                     called_under_lock = matches!(STATE.try_lock(), Err(TryLockError::WouldBlock));
                     noted_under_lock = super::super::real_input::noted_here();
-                    super::super::real_input::held_user_buttons(k);
+                    super::super::real_input::held_user_buttons(cg_ev);
                 });
             }
         });
