@@ -7524,23 +7524,27 @@ async fn take_held(
 /// `to`: on the user's answer or their words, or by Window Turn (ADR 0030).
 /// Reconcile a window that settled or rolled back onto an already-ended
 /// display: return `true` when Window Turn still owes a move off `holder`,
-/// or schedule `return_handovers` when a Handover was skipped while in flight
-/// and now has no turn left (#414).
+/// or schedule its one-shot deferred return when no turn remains (#414).
+/// `newly_landed` is true only when the window arrived on ended `to` (never yet
+/// attempted to return home); rollback onto `from` returns only if `from`'s
+/// end-of-display return had actually been deferred by Window Turn.
 fn settle_ended_holder(
     c: &mut Core,
     holder: DisplayId,
     window: u32,
+    newly_landed: bool,
     cx: &mut gpui::Context<Core>,
 ) -> bool {
     if !c.displays.get(holder).is_some_and(|d| d.is_ended()) {
         return false;
     }
-    let leaving = c.displays.turn_leaving(holder);
-    if leaving.contains(&window) {
+    if newly_landed {
         c.defer_end_handover(holder, window);
+    }
+    if c.displays.turn_leaving(holder).contains(&window) {
         return true;
     }
-    c.return_handover_window(holder, window, cx);
+    c.return_deferred_end_handover(holder, window, cx);
     false
 }
 
@@ -7798,7 +7802,7 @@ async fn transfer_window_inner(
                     }
                 }
                 let kick_turn = if restored_from && from_same_lt {
-                    settle_ended_holder(c, from, w, cx)
+                    settle_ended_holder(c, from, w, false, cx)
                 } else {
                     false
                 };
@@ -7875,7 +7879,7 @@ async fn transfer_window_inner(
                     Some(from_lifetime),
                 );
                 committed = true;
-                kick_turn = settle_ended_holder(c, to, w, cx);
+                kick_turn = settle_ended_holder(c, to, w, true, cx);
             } else {
                 if let Some(tok) = move_token {
                     c.displays.turns.stop_moving(w, tok);
@@ -7884,7 +7888,7 @@ async fn transfer_window_inner(
                     c.displays.turns.forget(w);
                 } else if same_move && from_same_lt {
                     c.displays.undo_transfer(moved);
-                    kick_turn = settle_ended_holder(c, from, w, cx);
+                    kick_turn = settle_ended_holder(c, from, w, false, cx);
                 }
             }
             cx.notify();

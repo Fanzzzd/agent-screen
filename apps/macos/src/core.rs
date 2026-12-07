@@ -1525,7 +1525,9 @@ impl Core {
         }
     }
 
-    pub(crate) fn return_handover_window(
+    /// One-shot return for a specific Handover on ended display `id` ONLY if
+    /// its end-of-display return was deferred by Window Turn (#414).
+    pub(crate) fn return_deferred_end_handover(
         &mut self,
         id: DisplayId,
         window: WindowId,
@@ -1539,7 +1541,9 @@ impl Core {
         else {
             return;
         };
-        self.deferred_end_handovers.remove(&(id, lt, window));
+        if !self.deferred_end_handovers.remove(&(id, lt, window)) {
+            return;
+        }
         if self.is_returning_handover(id, lt, window) {
             return;
         }
@@ -1659,14 +1663,17 @@ impl Core {
                 // back while an earlier window moved, and a second give-back
                 // would race their move.
                 let Ok(given) = this.update(cx, |core, _| {
-                    let given = core
+                    let eligible = core
                         .displays
                         .get(id)
                         .is_some_and(|d| {
-                            d.lifetime == from_lifetime
-                                && d.handovers().contains(&target)
-                                && !core.displays.turn_leaving(id).contains(&window)
-                        })
+                            d.lifetime == from_lifetime && d.handovers().contains(&target)
+                        });
+                    if eligible && core.displays.turn_leaving(id).contains(&window) {
+                        core.defer_end_handover(id, window);
+                        return None;
+                    }
+                    let given = eligible
                         .then(|| core.displays.give_back(id, target))
                         .flatten();
                     if given.is_some() {
