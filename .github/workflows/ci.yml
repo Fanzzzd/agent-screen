@@ -48,20 +48,27 @@ jobs:
           bad=0
           for f in .changeset/*.md; do
             [[ "$(basename "$f")" == README.md ]] && continue
-            # CRLF from a Windows editor is fine: strip \r before parsing.
-            # Line 1 is ---, a later --- closes, and between them the only
-            # non-blank line is the default key.
-            front="$(tr -d '\r' < "$f" | awk '
+            # CRLF from a Windows editor is fine: awk strips \r itself and
+            # reads the file directly, since a pipe into an awk that exits
+            # early dies of SIGPIPE under pipefail on a long body. As in
+            # knope's parser, line 1 is ---, the next --- closes, and the
+            # single line between them, with no blank line, is the key.
+            # The . after the last line keeps $(...) from dropping a
+            # blank line just above the closing ---.
+            front="$(awk '
+              { sub(/\r$/, "") }
               NR == 1 { if ($0 != "---") exit 1; next }
               $0 == "---" { closed = 1; exit }
-              $0 !~ /^[ \t]*$/ { print }
-              END { if (!closed) exit 1 }')" || {
+              { print }
+              END { if (!closed) exit 1; print "." }' "$f")" || {
               echo "::error file=$f::The front matter must open with --- on line 1 and close with a --- line."
               bad=1
               continue
             }
+            front="${front%.}"
+            front="${front%$'\n'}"
             if [[ "$front" == *$'\n'* ]] || ! [[ "$front" =~ ^default:[[:blank:]]*(patch|minor|major)[[:blank:]]*$ ]]; then
-              echo "::error file=$f::The front matter must be one line, 'default: patch', 'default: minor' or 'default: major', not '${front//$'\n'/; }'."
+              echo "::error file=$f::The front matter must be exactly one line, 'default: patch', 'default: minor' or 'default: major', with no blank line, not '${front//$'\n'/; }'."
               bad=1
             fi
           done

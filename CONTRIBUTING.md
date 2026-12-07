@@ -104,7 +104,7 @@ Tests, refactors and docs need none. When a pull request changes the shipped sou
 
 ## Review and merge
 
-The maintainer reviews every pull request. CI must pass: formatting, clippy, unit tests, the macOS 15 start check, the title check, and the Before and after and changeset checks. `.github/CODEOWNERS` requests the maintainer's review on changes to `/.github/` and the other paths it lists. `pr-evidence.yml` runs on `pull_request`, with a read-only token and no secrets, and runs the checker scripts from the base commit, so a pull request's own edits to them don't judge it. The maintainer squash merges, and the branch is deleted after the merge.
+The maintainer reviews every pull request. CI must pass: formatting, clippy, unit tests, the macOS 15 start check, the title check, and the Before and after and changeset checks. Until branch protection or a ruleset on `main` requires them, the checks are maintainer policy: the maintainer merges only when they pass. `.github/CODEOWNERS` requests the maintainer's review on changes to `/.github/` and the other paths it lists. `pr-evidence.yml` runs on `pull_request`, with a read-only token and no secrets, and runs the checker scripts from the base commit, so a pull request's own edits to them don't judge it. The maintainer squash merges, and the branch is deleted after the merge.
 
 ## Pull requests written with AI
 

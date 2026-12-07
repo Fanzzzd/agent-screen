@@ -43,12 +43,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_BODY: ${{ github.event.pull_request.body }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
         run: |
           set -euo pipefail
           check=.github/scripts/check-visual-evidence.sh
           if [[ ! -f "$check" ]]; then
             echo "$check is not on the base commit yet: nothing to check."
             exit 0
+          fi
+          # The files API lists at most 3,000 files: past that the list is
+          # cut short, and a file the check needs may be missing.
+          if ((CHANGED_FILES > 3000)); then
+            echo "::error::This pull request changes $CHANGED_FILES files. GitHub lists only 3,000, so the check can't see them all. Split it."
+            exit 1
           fi
           files="$(mktemp)"
           gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --paginate \
@@ -74,12 +81,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_BODY: ${{ github.event.pull_request.body }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
         run: |
           set -euo pipefail
           check=.github/scripts/check-changeset.sh
           if [[ ! -f "$check" ]]; then
             echo "$check is not on the base commit yet: nothing to check."
             exit 0
+          fi
+          # The files API lists at most 3,000 files: past that the list is
+          # cut short, and a file the check needs may be missing.
+          if ((CHANGED_FILES > 3000)); then
+            echo "::error::This pull request changes $CHANGED_FILES files. GitHub lists only 3,000, so the check can't see them all. Split it."
+            exit 1
           fi
           # Status, path and a rename's old path: a deleted changeset, or
           # one renamed out of .changeset/, must not count.

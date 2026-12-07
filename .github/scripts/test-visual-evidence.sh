@@ -85,6 +85,14 @@ expect "an image only under Surface" fail "$(printf '| Surface | Before | After 
 expect "no delimiter row" fail "$(printf '| Surface | Before | After |\n| Viewer | ![b](%s) | ![a](%s) |\n' "$a" "$b")" "$ui"
 expect "rows after a break don't belong" fail "$(printf '| Surface | Before | After |\n| --- | --- | --- |\n\n| Viewer | ![b](%s) | ![a](%s) |\n' "$a" "$b")" "$ui"
 expect "other column headers" fail "$(printf '| Surface | Old | New |\n| --- | --- | --- |\n| Viewer | ![b](%s) | ![a](%s) |\n' "$a" "$b")" "$ui"
+expect "an attachment URL with only a query" fail "$(table '![b](https://github.com/user-attachments/assets/?x=1)' '![a](https://github.com/user-attachments/assets/?x=2)')" "$ui"
+expect "an attachment URL with only a fragment" fail "$(table '![b](https://github.com/user-attachments/assets/#b)' '![a](https://user-images.githubusercontent.com/#a)')" "$ui"
+expect "a surface of empty HTML tags" fail "$(printf '| Surface | Before | After |\n| --- | --- | --- |\n| <span></span> | ![b](%s) | ![a](%s) |\n' "$a" "$b")" "$ui"
+expect "a delimiter row of 2 cells" fail "$(printf '| Surface | Before | After |\n| --- | --- |\n| Viewer | ![b](%s) | ![a](%s) |\n' "$a" "$b")" "$ui"
+expect "a line with no pipe is still a row" fail "$(bare_table "![b]($a)" "![a]($b)")
+Peek without screenshots" "$ui"
+expect "a heading ends the table" pass "$(bare_table "![b]($a)" "![a]($b)")
+## Notes" "$ui"
 
 # Hidden from the rendered description.
 expect "the untouched template" fail "$(cat "$(dirname "$check")/../PULL_REQUEST_TEMPLATE.md")" "$ui"
@@ -133,6 +141,19 @@ expect "a fence inside a comment opens nothing" pass "<!--
 $(bare_table "![b]($a)" "![a]($b)")" "$ui"
 expect "a closed comment hides only itself" pass "<!-- note -->
 $(table "![b]($a)" "![a]($b)")" "$ui"
+expect "<!-- in an inline code span hides nothing below" pass "Write \`<!--\` to hide a note.
+$(bare_table "![b]($a)" "![a]($b)")" "$ui"
+expect "<!-- in a double-backtick span hides nothing" pass "Use \`\`a <!-- b\`\` here.
+$(bare_table "![b]($a)" "![a]($b)")" "$ui"
+expect "an unmatched backtick doesn't shield <!--" fail "A \` then <!-- note
+$(bare_table "![b]($a)" "![a]($b)")" "$ui"
+expect "table in an indented code block" fail "Example:
+
+$(bare_table "![b]($a)" "![a]($b)" | sed 's/^/    /')" "$ui"
+expect "exempt line in an indented code block" fail "Example:
+
+    Visual-exempt: renames a private helper, no pixels change" "$ui"
+expect "exempt line after a tab" fail "$(printf '\tVisual-exempt: renames a private helper, no pixels change')" "$ui"
 
 # Visual-exempt.
 expect "exempt with a reason" pass "Visual-exempt: renames a private helper, no pixels change" "$ui"

@@ -100,6 +100,15 @@ expect "Not needed after a tilde line in a backtick fence" fail "\`\`\`
 ~~~
 - [x] Not needed
 \`\`\`" "$app"
+expect "Not needed after <!-- in an inline code span" pass "Write \`<!--\` to hide a note.
+- [x] Not needed" "$app"
+expect "Not needed in an indented code block" fail "Example:
+
+    - [x] Not needed" "$app"
+expect "Not needed in a tab-indented code block" fail "$(printf '\t- [x] Not needed')" "$app"
+expect "Not needed nested in a list" pass "- Changeset
+
+    - [x] Not needed" "$app"
 expect "Not needed mid-line" fail "I think - [x] Not needed" "$app"
 expect "Not needed with no box" fail "- Not needed" "$app"
 expect "no description" fail "" "$app"
