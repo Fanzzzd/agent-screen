@@ -384,53 +384,58 @@ async fn drive(
                     "the user took over display {id}, so your queued {action} (input request {request}) waits. Call wait_for_control, then take a screenshot before you act again."
                 )));
             }
-        } else if crate::mac::input::front() != Some(front.pid)
-            && core.read_with(cx, |c, _| {
-                c.input_queue.may_start(id, front.pid)
-                    && !c
-                        .displays
-                        .turns
-                        .slots()
-                        .any(|(_, s)| s.holder == id && s.moving)
-            })
-        {
-            if let Some(look) = &front.look {
-                let kept = look_kept(look, cx).await;
-                let still_live = core.read_with(cx, |c, _| {
-                    initial
-                        .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
-                });
-                if !still_live {
-                    return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
+        } else if crate::mac::input::front() != Some(front.pid) {
+            // Atomically check no Window Turn is moving, verify the queue allows
+            // starting, claim `start_front` (Queued -> Running) so no concurrent
+            // retry or background driver can race `look_kept` or replay, and
+            // start `CallTurn` in the same synchronous step so no Window Turn
+            // can begin before `look_kept` and replay complete (#412).
+            let claimed = core.update(cx, |c, cx| {
+                let moving = c
+                    .displays
+                    .turns
+                    .slots()
+                    .any(|(_, s)| s.holder == id && s.moving);
+                if moving || !c.input_queue.may_start(id, front.pid) {
+                    return None;
                 }
-                if !kept {
-                    let refused = ControlError::failed(format!(
-                        "The click (input request {request}) waited until the user's window of {} lost focus, but {}, so it was not sent. Take a screenshot and click again.",
-                        front.app,
-                        real_click::CONTENT_CHANGED
-                    ));
-                    return settle(core, request, background, Err(refused), cx);
+                if !c.input_queue.start_front(request) {
+                    return None;
                 }
-            }
-            let (started_front, held) = core.update(cx, |c, cx| {
-                let started = c.input_queue.start_front(request);
+                let call_turn = super::turn::CallTurn::start_in(
+                    c,
+                    id,
+                    None,
+                    agent_screen_model::window_turn::Call::Input,
+                );
                 cx.notify();
                 let held = c
                     .input_queue
                     .hold()
                     .is_some_and(|h| h.app == front.pid && h.display == id);
-                (started, held)
+                Some((call_turn, held))
             });
-            if started_front {
-                // Count background replay as an in-flight input call so
-                // `window_turn` cannot transfer the window away mid-replay (#412).
-                let call_turn = super::turn::CallTurn::start(
-                    core,
-                    id,
-                    None,
-                    agent_screen_model::window_turn::Call::Input,
-                    cx,
-                );
+            if let Some((call_turn, held)) = claimed {
+                if let Some(look) = &front.look {
+                    let kept = look_kept(look, cx).await;
+                    let still_live = core.read_with(cx, |c, _| {
+                        initial.is_some_and(|(_, lifetime)| {
+                            c.displays.is_same_live_display(id, lifetime)
+                        })
+                    });
+                    if !still_live {
+                        return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
+                    }
+                    if !kept {
+                        call_turn.end(core, cx);
+                        let refused = ControlError::failed(format!(
+                            "The click (input request {request}) waited until the user's window of {} lost focus, but {}, so it was not sent. Take a screenshot and click again.",
+                            front.app,
+                            real_click::CONTENT_CHANGED
+                        ));
+                        return settle(core, request, background, Err(refused), cx);
+                    }
+                }
                 let params = front.params.as_object().cloned().unwrap_or_default();
                 // A posted click or key makes the agent's window the app's
                 // key window. The user's window gets that back after, with

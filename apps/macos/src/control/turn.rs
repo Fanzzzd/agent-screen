@@ -208,6 +208,18 @@ pub(super) struct CallTurn {
 }
 
 impl CallTurn {
+    pub(super) fn start_in(c: &mut Core, id: DisplayId, window: Option<u32>, call: Call) -> Self {
+        settle(c);
+        let now = c.elapsed_ms();
+        c.displays.turns.call_start(id, window, call, now);
+        Self {
+            id,
+            window,
+            call,
+            ended: false,
+        }
+    }
+
     pub(super) fn start(
         core: &Entity<Core>,
         id: DisplayId,
@@ -215,17 +227,7 @@ impl CallTurn {
         call: Call,
         cx: &mut AsyncApp,
     ) -> Self {
-        core.update(cx, |c, _| {
-            settle(c);
-            let now = c.elapsed_ms();
-            c.displays.turns.call_start(id, window, call, now);
-        });
-        Self {
-            id,
-            window,
-            call,
-            ended: false,
-        }
+        core.update(cx, |c, _| Self::start_in(c, id, window, call))
     }
 
     pub(super) fn end(mut self, core: &Entity<Core>, cx: &mut AsyncApp) {

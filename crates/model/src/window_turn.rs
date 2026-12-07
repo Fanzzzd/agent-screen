@@ -1799,20 +1799,20 @@ impl<H> Displays<H> {
                     .collect();
                 let mut e = Entry::bare(w, &slot.app, St::of(slot.turn));
                 e.n = others.len();
-                let next_waiter = self
-                    .next_waiter(slot, now_ms)
-                    .or_else(|| others.first().copied());
-                if let Some(first) = next_waiter {
+                let live_next = self.next_waiter(slot, now_ms);
+                if let Some(first) = live_next.or_else(|| others.first().copied()) {
                     let peer_label = self.peer_of(first.display);
                     e.peer = peer_label.clone();
                     e.s = Some(secs(first.since_ms));
-                    if first.purpose.is_some() || first.expect_secs.is_some() {
-                        e.want = Some(Want {
-                            peer: peer_label.unwrap_or_default(),
-                            purpose: first.purpose.clone(),
-                            s: first.expect_secs,
-                        });
-                    }
+                }
+                if let Some(next) = live_next
+                    && (next.purpose.is_some() || next.expect_secs.is_some())
+                {
+                    e.want = Some(Want {
+                        peer: self.peer_of(next.display).unwrap_or_default(),
+                        purpose: next.purpose.clone(),
+                        s: next.expect_secs,
+                    });
                 }
                 e.from = slot
                     .away
