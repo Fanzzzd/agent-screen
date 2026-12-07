@@ -19,7 +19,7 @@ use objc2_core_graphics::{
     CGScrollEventUnit,
 };
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -35,11 +35,109 @@ const STEP: f64 = 4.0;
 
 static ARMED: AtomicBool = AtomicBool::new(false);
 static TOUCHED: AtomicBool = AtomicBool::new(false);
+/// Lock-free per-button tracker packing `(last_ts << 2) | (held << 1) | delivered`
+/// into one `AtomicU64` per physical mouse button (0 = Left, 1 = Right,
+/// 2 = Middle, 3..31 = auxiliary buttons). Separating physical button numbers
+/// and comparing HID event timestamps prevents an auxiliary button release from
+/// clearing a still-held middle press, and prevents an older passed event on
+/// the passive `ListenOnly` observer thread from clobbering a newer swallowed
+/// event reported from the active `private-press` tap thread.
+struct UserButtonState {
+    slots: [AtomicU64; 32],
+}
+
+impl UserButtonState {
+    const DELIVERED: u64 = 1;
+    const HELD: u64 = 2;
+    const MAX_TS: u64 = (1u64 << 62) - 1;
+
+    const fn new() -> Self {
+        Self {
+            slots: [const { AtomicU64::new(0) }; 32],
+        }
+    }
+
+    const fn slot_bit(slot: usize) -> u8 {
+        match slot {
+            0 => LEFT,
+            1 => RIGHT,
+            _ => OTHER,
+        }
+    }
+
+    const fn pack(ts: u64, delivered: bool, held: bool) -> u64 {
+        (ts << 2) | if held { Self::HELD } else { 0 } | if delivered { Self::DELIVERED } else { 0 }
+    }
+
+    fn update_slot(&self, slot: usize, timestamp: Option<u64>, change: impl Fn(&mut UserButtons)) {
+        if slot >= self.slots.len() {
+            return;
+        }
+        let bit = Self::slot_bit(slot);
+        let ts = timestamp.map(|t| t.min(Self::MAX_TS));
+        let _ = self.slots[slot].fetch_update(Ordering::SeqCst, Ordering::SeqCst, |raw| {
+            let prev_ts = raw >> 2;
+            let new_ts = match ts {
+                Some(t) if t != 0 && t < prev_ts => return None,
+                Some(t) => t.max(prev_ts),
+                None => prev_ts,
+            };
+            let mut buttons = UserButtons {
+                delivered: if (raw & Self::DELIVERED) != 0 { bit } else { 0 },
+                held: if (raw & Self::HELD) != 0 { bit } else { 0 },
+            };
+            change(&mut buttons);
+            Some(Self::pack(
+                new_ts,
+                (buttons.delivered & bit) != 0,
+                (buttons.held & bit) != 0,
+            ))
+        });
+    }
+
+    fn on_delivered_at(&self, slot: usize, down: bool, timestamp: u64) {
+        let bit = Self::slot_bit(slot);
+        self.update_slot(slot, Some(timestamp), |b| b.on_delivered(bit, down));
+    }
+
+    fn on_held(&self, slot: usize, down: bool) {
+        let bit = Self::slot_bit(slot);
+        self.update_slot(slot, None, |b| b.on_held(bit, down));
+    }
+
+    fn on_replayed(&self, slot: usize, down: bool) {
+        let bit = Self::slot_bit(slot);
+        self.update_slot(slot, None, |b| b.on_replayed(bit, down));
+    }
+
+    fn clear_held(&self) {
+        for slot in &self.slots {
+            slot.fetch_and(!Self::HELD, Ordering::SeqCst);
+        }
+    }
+
+    fn snapshot(&self) -> UserButtons {
+        let mut delivered = 0u8;
+        let mut held = 0u8;
+        for (idx, slot) in self.slots.iter().enumerate() {
+            let raw = slot.load(Ordering::SeqCst);
+            let bit = Self::slot_bit(idx);
+            if (raw & Self::DELIVERED) != 0 {
+                delivered |= bit;
+            }
+            if (raw & Self::HELD) != 0 {
+                held |= bit;
+            }
+        }
+        UserButtons { delivered, held }
+    }
+}
+
 /// The user's mouse buttons as `UserButtons` packs them: a press macOS has
 /// takes precedence over releasing our synthetic button, and one the armed
 /// hold swallowed does not. Lock-free, as the observer tap's callback
 /// updates it.
-static USER_DOWN: AtomicU16 = AtomicU16::new(0);
+static USER_DOWN: UserButtonState = UserButtonState::new();
 const LEFT: u8 = UserButtons::LEFT;
 const RIGHT: u8 = UserButtons::RIGHT;
 const OTHER: u8 = UserButtons::OTHER;
@@ -50,16 +148,8 @@ pub(crate) fn is_agent_screen_tag(mark: i64) -> bool {
     mark == TAG || mark == super::key_hold::TAG || mark == super::armed_hold::TAG
 }
 
-fn update_buttons(change: impl Fn(&mut UserButtons)) {
-    let _ = USER_DOWN.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |bits| {
-        let mut buttons = UserButtons::from_bits(bits);
-        change(&mut buttons);
-        Some(buttons.to_bits())
-    });
-}
-
 fn buttons() -> UserButtons {
-    UserButtons::from_bits(USER_DOWN.load(Ordering::SeqCst))
+    USER_DOWN.snapshot()
 }
 
 /// The user holds a mouse button, as the observer saw it or the armed hold
@@ -510,12 +600,18 @@ pub fn debug_observer_timeout() {
     observer_disabled();
 }
 
-/// Note one event of the user's: that it came, the buttons they hold, and
-/// that they took input while a grant is armed. The Viewer's private press
-/// calls it for the presses it takes before this observer could see them.
+/// Test helper for noting one user event without a live `CGEvent`.
+#[cfg(test)]
 pub fn user_event(kind: CGEventType) {
+    user_event_at(kind, default_button_number(kind), 0);
+}
+
+/// Note one event of the user's: that it came, the buttons they hold (tracked
+/// per physical `button_number` and ordered by HID `timestamp`, `0` applying
+/// unconditionally), and that they took input while a grant is armed.
+pub fn user_event_at(kind: CGEventType, button_number: i64, timestamp: u64) {
     note_user_input();
-    user_buttons(kind);
+    user_buttons_at(kind, button_number, timestamp);
     note_user_touch(kind);
 }
 
@@ -531,22 +627,52 @@ pub fn note_user_touch(kind: CGEventType) {
     }
 }
 
-/// Note the buttons the user holds, from one event of theirs, and nothing
-/// else: in YOLO a held press doesn't end the grant at once.
+/// Test helper: note one delivered mouse button transition by event type alone.
+#[cfg(test)]
 pub fn user_buttons(kind: CGEventType) {
-    if let Some((down, bit)) = button_change(kind) {
-        update_buttons(|b| b.on_delivered(bit, down));
+    user_buttons_at(kind, default_button_number(kind), 0);
+}
+
+/// Note the button transition carried by a real or held `CGEvent`, preserving
+/// its physical `MouseEventButtonNumber` and HID timestamp.
+pub fn user_buttons_event(event: &CGEvent) {
+    if let Some((down, slot)) = event_button_slot(event) {
+        let timestamp = CGEvent::timestamp(Some(event));
+        USER_DOWN.on_delivered_at(slot, down, timestamp);
     }
 }
 
-fn button_change(kind: CGEventType) -> Option<(bool, u8)> {
+#[cfg(test)]
+fn default_button_number(kind: CGEventType) -> i64 {
+    match kind {
+        CGEventType::LeftMouseDown | CGEventType::LeftMouseUp => 0,
+        CGEventType::RightMouseDown | CGEventType::RightMouseUp => 1,
+        CGEventType::OtherMouseDown | CGEventType::OtherMouseUp => 2,
+        _ => 0,
+    }
+}
+
+fn user_buttons_at(kind: CGEventType, button_number: i64, timestamp: u64) {
+    if let Some((down, slot)) = button_slot_change(kind, button_number) {
+        USER_DOWN.on_delivered_at(slot, down, timestamp);
+    }
+}
+
+fn event_button_slot(event: &CGEvent) -> Option<(bool, usize)> {
+    let kind = CGEvent::r#type(Some(event));
+    let button_number =
+        CGEvent::integer_value_field(Some(event), CGEventField::MouseEventButtonNumber);
+    button_slot_change(kind, button_number)
+}
+
+fn button_slot_change(kind: CGEventType, button_number: i64) -> Option<(bool, usize)> {
     Some(match kind {
-        CGEventType::LeftMouseDown => (true, LEFT),
-        CGEventType::LeftMouseUp => (false, LEFT),
-        CGEventType::RightMouseDown => (true, RIGHT),
-        CGEventType::RightMouseUp => (false, RIGHT),
-        CGEventType::OtherMouseDown => (true, OTHER),
-        CGEventType::OtherMouseUp => (false, OTHER),
+        CGEventType::LeftMouseDown => (true, 0),
+        CGEventType::LeftMouseUp => (false, 0),
+        CGEventType::RightMouseDown => (true, 1),
+        CGEventType::RightMouseUp => (false, 1),
+        CGEventType::OtherMouseDown => (true, (button_number.max(2) as usize).min(31)),
+        CGEventType::OtherMouseUp => (false, (button_number.max(2) as usize).min(31)),
         _ => return None,
     })
 }
@@ -554,22 +680,22 @@ fn button_change(kind: CGEventType) -> Option<(bool, u8)> {
 /// Note a button change the armed hold swallowed: macOS has not seen it, so
 /// a loan still releases its own button. Lock-free so callers invoke it inside
 /// `armed_hold`'s `STATE` critical section alongside `held.push`.
-pub fn held_user_buttons(kind: CGEventType) {
-    if let Some((down, bit)) = button_change(kind) {
-        update_buttons(|b| b.on_held(bit, down));
+pub fn held_user_buttons(event: &CGEvent) {
+    if let Some((down, slot)) = event_button_slot(event) {
+        USER_DOWN.on_held(slot, down);
     }
 }
 
 /// The armed hold posted a held button change to macOS.
-pub fn replayed_user_buttons(kind: CGEventType) {
-    if let Some((down, bit)) = button_change(kind) {
-        update_buttons(|b| b.on_replayed(bit, down));
+pub fn replayed_user_buttons(event: &CGEvent) {
+    if let Some((down, slot)) = event_button_slot(event) {
+        USER_DOWN.on_replayed(slot, down);
     }
 }
 
 /// The armed hold is over: presses it never replayed are gone.
 pub fn clear_held_user_buttons() {
-    update_buttons(|b| b.clear_held());
+    USER_DOWN.clear_held();
 }
 
 /// Detach the mouse from the cursor for a YOLO loan, so the user's hand
@@ -599,10 +725,15 @@ pub fn associate_mouse(connected: bool) -> bool {
 /// Process one non-disable event seen by the HID observer tap. Ignores all
 /// Agent Screen tags (synthetic posts and key/armed-hold replays) so delayed
 /// replays never count as fresh user input.
-fn observe_tap_event(kind: CGEventType, mark: i64) {
+fn observe_tap_event_at(kind: CGEventType, mark: i64, button_number: i64, timestamp: u64) {
     if !is_agent_screen_tag(mark) {
-        user_event(kind);
+        user_event_at(kind, button_number, timestamp);
     }
+}
+
+#[cfg(test)]
+fn observe_tap_event(kind: CGEventType, mark: i64) {
+    observe_tap_event_at(kind, mark, default_button_number(kind), 0);
 }
 
 pub fn watch() {
@@ -628,11 +759,12 @@ pub fn watch() {
             observer_disabled();
             return event.as_ptr();
         }
-        let mark = CGEvent::integer_value_field(
-            Some(unsafe { event.as_ref() }),
-            CGEventField::EventSourceUserData,
-        );
-        observe_tap_event(kind, mark);
+        let cg = unsafe { event.as_ref() };
+        let mark = CGEvent::integer_value_field(Some(cg), CGEventField::EventSourceUserData);
+        let button_number =
+            CGEvent::integer_value_field(Some(cg), CGEventField::MouseEventButtonNumber);
+        let timestamp = CGEvent::timestamp(Some(cg));
+        observe_tap_event_at(kind, mark, button_number, timestamp);
         // A listen-only callback never replaces the original event.
         event.as_ptr()
     }
@@ -2554,6 +2686,70 @@ mod tests {
         let here = noted_here();
         observe_tap_event(CGEventType::KeyDown, 0);
         assert_eq!(noted_here(), here + 1, "untagged user event must count");
+    }
+
+    #[test]
+    fn timestamped_user_buttons_ignore_older_out_of_order_events() {
+        let state = UserButtonState::new();
+        // Newer swallowed LeftDown (slot 0, ts = 200) runs before an older
+        // passed LeftUp (slot 0, ts = 100) delivered asynchronously on the
+        // ListenOnly thread: the older Up must NOT clear the held Left bit.
+        state.on_delivered_at(0, true, 200);
+        assert_eq!(state.snapshot().delivered, LEFT);
+        state.on_delivered_at(0, false, 100);
+        assert_eq!(state.snapshot().delivered, LEFT);
+
+        // A newer LeftUp (ts = 300) clears it, and an older LeftDown (ts = 250)
+        // cannot re-set it.
+        state.on_delivered_at(0, false, 300);
+        assert_eq!(state.snapshot().delivered, 0);
+        state.on_delivered_at(0, true, 250);
+        assert_eq!(state.snapshot().delivered, 0);
+
+        // Middle (slot 2) and auxiliary button 4 (slot 3) track independently:
+        // releasing button 4 cannot clear a held middle press, and button 4's
+        // newer timestamp cannot discard a delayed middle transition.
+        state.on_delivered_at(2, true, 400);
+        state.on_delivered_at(3, true, 410);
+        state.on_delivered_at(3, false, 420);
+        assert_eq!(state.snapshot().delivered, OTHER);
+        state.on_delivered_at(2, false, 405);
+        assert_eq!(state.snapshot().delivered, 0);
+
+        // Held/replayed/clear_held + CGEvent button-number extraction operate
+        // on the exact auxiliary slot (button 4 held -> replayed -> delivered up
+        // via observer or key_hold replay clears OTHER completely).
+        state.on_held(1, true);
+        assert_eq!(state.snapshot().held, RIGHT);
+        state.clear_held();
+        assert_eq!(state.snapshot().held, 0);
+        let down_ev = CGEvent::new_mouse_event(
+            None,
+            CGEventType::OtherMouseDown,
+            CGPoint::new(0.0, 0.0),
+            CGMouseButton(4),
+        )
+        .expect("aux down CGEvent");
+        CGEvent::set_integer_value_field(Some(&down_ev), CGEventField::MouseEventButtonNumber, 4);
+        let up_ev = CGEvent::new_mouse_event(
+            None,
+            CGEventType::OtherMouseUp,
+            CGPoint::new(0.0, 0.0),
+            CGMouseButton(4),
+        )
+        .expect("aux up CGEvent");
+        CGEvent::set_integer_value_field(Some(&up_ev), CGEventField::MouseEventButtonNumber, 4);
+        let (down4, slot4) = event_button_slot(&down_ev).expect("aux down slot");
+        let (up4, slot4_up) = event_button_slot(&up_ev).expect("aux up slot");
+        assert_eq!((down4, up4, slot4, slot4_up), (true, false, 4, 4));
+        state.on_held(slot4, down4);
+        assert_eq!(state.snapshot().held, OTHER);
+        state.on_replayed(slot4, down4);
+        assert_eq!(state.snapshot().held, 0);
+        assert_eq!(state.snapshot().delivered, OTHER);
+        state.on_delivered_at(slot4_up, up4, 500);
+        assert_eq!(state.snapshot().delivered, 0);
+        assert_eq!(state.snapshot().held, 0);
     }
 
     #[test]

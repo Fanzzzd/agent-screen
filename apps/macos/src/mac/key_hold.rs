@@ -287,7 +287,7 @@ fn send_on(held: Vec<(Kind, Held)>, why: End, started: Instant, to: Destination)
         if sent || sent_on_discard(*kind) {
             CGEvent::set_integer_value_field(Some(event), CGEventField::EventSourceUserData, TAG);
             if matches!(kind, Kind::MouseDown | Kind::MouseUp) {
-                super::real_input::user_buttons(CGEvent::r#type(Some(event)));
+                super::real_input::user_buttons_event(event);
             }
             super::ime::note_posted();
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(event));
@@ -416,7 +416,10 @@ unsafe extern "C-unwind" fn seen(
             let Some(copy) = CGEvent::new_copy(Some(cg)) else {
                 return event.as_ptr();
             };
-            super::real_input::user_event(kind);
+            let button_number =
+                CGEvent::integer_value_field(Some(cg), CGEventField::MouseEventButtonNumber);
+            let timestamp = CGEvent::timestamp(Some(cg));
+            super::real_input::user_event_at(kind, button_number, timestamp);
             CGEvent::set_integer_value_field(Some(&copy), CGEventField::EventSourceUserData, TAG);
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&copy));
             std::ptr::null_mut()

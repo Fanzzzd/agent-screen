@@ -254,8 +254,9 @@ pub enum MenuTake {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MenuPress {
     open: bool,
-    /// The press that closed the menu is still down.
-    held: bool,
+    /// The mouse button number (0 = left, 1 = right, 2 = middle, 3+ =
+    /// auxiliary) of the press that closed the menu, while it is still down.
+    held: Option<i64>,
 }
 
 impl MenuPress {
@@ -264,32 +265,46 @@ impl MenuPress {
         self.open = open;
     }
 
-    /// What happens to one mouse event. `on_picture`: the press lands on
-    /// the Viewer's picture, asked only for a press while the menu is open.
-    pub fn take(&mut self, phase: Phase, on_picture: impl FnOnce() -> bool) -> MenuTake {
+    /// What happens to one mouse event for `button`. `on_picture`: the press
+    /// lands on the Viewer's picture, asked only for a press while the menu is
+    /// open. Unrelated buttons pass through without clearing a still-held
+    /// dismissal press.
+    pub fn take(
+        &mut self,
+        phase: Phase,
+        button: i64,
+        on_picture: impl FnOnce() -> bool,
+    ) -> MenuTake {
         match phase {
             Phase::Down => {
-                // A new press starts anew, though a release went missing.
-                self.held = false;
                 if self.open && on_picture() {
                     self.open = false;
-                    self.held = true;
+                    self.held = Some(button);
                     return MenuTake::Close;
+                }
+                // A new press of the same button starts anew, though its
+                // earlier release went missing.
+                if self.held == Some(button) {
+                    self.held = None;
                 }
                 MenuTake::Pass
             }
-            Phase::Drag if self.held => MenuTake::Swallow,
-            Phase::Up if self.held => {
-                self.held = false;
+            Phase::Drag if self.held == Some(button) => MenuTake::Swallow,
+            Phase::Up if self.held == Some(button) => {
+                self.held = None;
                 MenuTake::Swallow
             }
             Phase::Drag | Phase::Up => MenuTake::Pass,
         }
     }
 
-    /// The release of the press still down went missing.
-    pub fn lost_release(&mut self) {
-        self.held = false;
+    /// The release of the press still down went missing. When `only_button` is
+    /// `Some(button)`, only clear if that exact button started the dismissal
+    /// press.
+    pub fn lost_release(&mut self, only_button: Option<i64>) {
+        if only_button.is_none() || self.held == only_button {
+            self.held = None;
+        }
     }
 }
 
@@ -301,51 +316,80 @@ mod menu_press_tests {
     fn a_press_on_the_picture_closes_the_menu_and_its_drags_and_release_go_nowhere() {
         let mut menu = MenuPress::default();
         menu.set_open(true);
-        assert_eq!(menu.take(Phase::Down, || true), MenuTake::Close);
-        assert_eq!(menu.take(Phase::Drag, || true), MenuTake::Swallow);
-        assert_eq!(menu.take(Phase::Up, || true), MenuTake::Swallow);
+        assert_eq!(menu.take(Phase::Down, 0, || true), MenuTake::Close);
+        assert_eq!(menu.take(Phase::Drag, 0, || true), MenuTake::Swallow);
+        assert_eq!(menu.take(Phase::Up, 0, || true), MenuTake::Swallow);
     }
 
     #[test]
     fn only_the_one_press_that_closes_it() {
         let mut menu = MenuPress::default();
         menu.set_open(true);
-        assert_eq!(menu.take(Phase::Down, || true), MenuTake::Close);
+        assert_eq!(menu.take(Phase::Down, 0, || true), MenuTake::Close);
         // The app hasn't closed the menu yet: the next press reaches the
         // display all the same.
-        assert_eq!(menu.take(Phase::Down, || true), MenuTake::Pass);
-        assert_eq!(menu.take(Phase::Drag, || true), MenuTake::Pass);
-        assert_eq!(menu.take(Phase::Up, || true), MenuTake::Pass);
+        assert_eq!(menu.take(Phase::Down, 0, || true), MenuTake::Pass);
+        assert_eq!(menu.take(Phase::Drag, 0, || true), MenuTake::Pass);
+        assert_eq!(menu.take(Phase::Up, 0, || true), MenuTake::Pass);
     }
 
     #[test]
     fn a_press_off_the_picture_or_with_the_menu_closed_passes() {
         let mut menu = MenuPress::default();
         assert_eq!(
-            menu.take(Phase::Down, || panic!("not asked while closed")),
+            menu.take(Phase::Down, 0, || panic!("not asked while closed")),
             MenuTake::Pass
         );
         menu.set_open(true);
-        assert_eq!(menu.take(Phase::Down, || false), MenuTake::Pass);
-        assert_eq!(menu.take(Phase::Up, || false), MenuTake::Pass);
+        assert_eq!(menu.take(Phase::Down, 0, || false), MenuTake::Pass);
+        assert_eq!(menu.take(Phase::Up, 0, || false), MenuTake::Pass);
         // Still open for a press on the picture.
-        assert_eq!(menu.take(Phase::Down, || true), MenuTake::Close);
+        assert_eq!(menu.take(Phase::Down, 0, || true), MenuTake::Close);
     }
 
     #[test]
     fn a_lost_release_or_a_new_press_ends_the_swallowing() {
         let mut menu = MenuPress::default();
         menu.set_open(true);
-        menu.take(Phase::Down, || true);
-        menu.lost_release();
-        assert_eq!(menu.take(Phase::Drag, || true), MenuTake::Pass);
+        menu.take(Phase::Down, 0, || true);
+        menu.lost_release(None);
+        assert_eq!(menu.take(Phase::Drag, 0, || true), MenuTake::Pass);
 
         menu.set_open(true);
-        menu.take(Phase::Down, || true);
+        menu.take(Phase::Down, 0, || true);
         menu.set_open(false);
         // Its release never came; the next press is the user's own.
-        assert_eq!(menu.take(Phase::Down, || true), MenuTake::Pass);
-        assert_eq!(menu.take(Phase::Up, || true), MenuTake::Pass);
+        assert_eq!(menu.take(Phase::Down, 0, || true), MenuTake::Pass);
+        assert_eq!(menu.take(Phase::Up, 0, || true), MenuTake::Pass);
+    }
+
+    #[test]
+    fn unrelated_button_events_and_lost_releases_leave_dismissal_press_intact() {
+        let mut menu = MenuPress::default();
+        menu.set_open(true);
+        // Middle button (buttonNumber = 2) dismisses the Give menu.
+        assert_eq!(menu.take(Phase::Down, 2, || true), MenuTake::Close);
+
+        // An unrelated local Right (1) or auxiliary button 4 (3) press/drag/up
+        // must pass through and leave the middle-button dismissal press armed.
+        assert_eq!(menu.take(Phase::Down, 1, || false), MenuTake::Pass);
+        assert_eq!(menu.take(Phase::Drag, 1, || false), MenuTake::Pass);
+        assert_eq!(menu.take(Phase::Up, 1, || false), MenuTake::Pass);
+        assert_eq!(menu.take(Phase::Up, 3, || false), MenuTake::Pass);
+
+        // A filtered lost_release for button 4 (3) does not clear middle (2).
+        menu.lost_release(Some(3));
+        assert_eq!(menu.take(Phase::Drag, 2, || true), MenuTake::Swallow);
+
+        // Matching local up or filtered lost_release for middle (2) clears it.
+        assert_eq!(menu.take(Phase::Up, 2, || true), MenuTake::Swallow);
+        assert_eq!(menu.take(Phase::Drag, 2, || true), MenuTake::Pass);
+
+        // And filtered lost_release(Some(2)) clears a held middle dismissal.
+        menu.set_open(true);
+        assert_eq!(menu.take(Phase::Down, 2, || true), MenuTake::Close);
+        menu.lost_release(Some(2));
+        assert_eq!(menu.take(Phase::Up, 2, || true), MenuTake::Pass);
     }
 }
 
