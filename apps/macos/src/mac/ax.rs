@@ -2347,23 +2347,26 @@ fn fit_into_if(
 }
 
 /// Move a window's top-left origin without writing `AXSize`, as a title-bar
-/// drag does.
+/// drag does. Called on every Viewer drag tick, which discards the error,
+/// so it never waits on the lock-shield check (#423).
 pub fn set_window_position(target: WindowTarget, x: f64, y: f64) -> Result<(), MoveError> {
-    let window = window_element(target).ok_or_else(missing_window_error)?;
+    let window = window_element(target).ok_or(MoveError::NoWindow)?;
     with_moves_direct(&window, None, || {
         if !set_position(&window, x, y) {
-            return Err(rejected_error());
+            return Err(MoveError::Rejected);
         }
         Ok(())
     })
 }
 
-/// Put a window back at an exact global frame.
+/// Put a window back at an exact global frame. Its callers (hand-back,
+/// keep-inside tidy) only log or discard the error, so it never waits on
+/// the lock-shield check (#423).
 pub fn set_frame(target: WindowTarget, frame: Rect) -> Result<(), MoveError> {
-    let window = window_element(target).ok_or_else(missing_window_error)?;
+    let window = window_element(target).ok_or(MoveError::NoWindow)?;
     with_moves_direct(&window, None, || {
         if !set_position(&window, frame.x, frame.y) {
-            return Err(rejected_error());
+            return Err(MoveError::Rejected);
         }
         set_size(&window, frame.width, frame.height);
         Ok(())

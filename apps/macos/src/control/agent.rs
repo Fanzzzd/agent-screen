@@ -12467,6 +12467,13 @@ async fn launch_now(
     drop(launch_turn);
     keep_catch(core, id, catch, cx);
     log::debug!("launch: {name} made no window of Agent Screen's (gave up early: {gave_up})");
+    // A locked screen or a stuck lock-screen shield makes Accessibility
+    // hide every window, which reads as a busy or still-starting app
+    // (#423): say so instead. The watches below still adopt a late window.
+    let lock_why = off(cx, ax::lock_shield_error_message).await;
+    let lock_error = |why: &str| {
+        ControlError::failed(format!("{name} has no window Agent Screen can see: {why}"))
+    };
     if let Some(window) = undescribed {
         finish_key_hold(&mut hold, agent_screen_model::key_hold::End::NoWindow, cx).await;
         adopt_undescribed(
@@ -12480,6 +12487,9 @@ async fn launch_now(
             user_window,
             cx,
         );
+        if let Some(why) = lock_why {
+            return Err(lock_error(why));
+        }
         return Err(ControlError::failed(format!(
             "{name} made a new window but was too busy to say what it is within {} s{}. Agent Screen moves that window onto this display once {name} answers, unless the user acts in {name} first: call list_windows in a few seconds, then act in it",
             UNDESCRIBED_WAIT.as_secs(),
@@ -12519,6 +12529,9 @@ async fn launch_now(
             screen.clone(),
             cx,
         );
+    }
+    if let Some(why) = lock_why {
+        return Err(lock_error(why));
     }
     // Another session may have the app's window: name it, as the early
     // stop does, instead of advising the user to quit the app.
