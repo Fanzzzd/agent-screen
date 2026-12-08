@@ -100,14 +100,31 @@ fi
 # Builds take the shared build lock. A failed build stops the script
 # (set -e): no run ever falls back to a bundle from another commit.
 build() { CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 nice -n 19 lockf -k /tmp/agent-screen-build.lock "$@"; }
-run_shots() { # checkout, output folder
-  local checkout="$1" out="$2"
+run_shots() { # checkout, output folder, [ids]
+  local checkout="$1" out="$2" ids="${3-}"
+  local args=(${only_args[@]+"${only_args[@]}"})
+  [[ -n "$ids" ]] && args=(--only "$ids")
   cd "$checkout"
   build apps/macos/scripts/bundle.sh debug >/dev/null
   build cargo build -q -p agent-screen-tests --bin shots
   AGENTSCREEN_E2E_PREBUILT=1 cargo run -q -p agent-screen-tests --bin shots -- \
-    --out "$out" ${only_args[@]+"${only_args[@]}"}
+    --out "$out" ${args[@]+"${args[@]}"}
   cd "$root"
+}
+# The ids of --only the checkout's catalog has, comma-separated: `shots
+# --list` needs neither the app nor the e2e instance.
+known_ids() { # checkout
+  local checkout="$1" listed id known=()
+  cd "$checkout"
+  build cargo build -q -p agent-screen-tests --bin shots
+  listed="$(cargo run -q -p agent-screen-tests --bin shots -- --list | sed '$d' | awk '{print $1}')"
+  cd "$root"
+  IFS=',' read -r -a wanted <<<"$only"
+  for id in "${wanted[@]}"; do
+    id="${id//[[:space:]]/}"
+    [[ -n "$id" ]] && grep -qxF -- "$id" <<<"$listed" && known+=("$id")
+  done
+  (IFS=','; echo "${known[*]-}")
 }
 
 # The base's pictures.
@@ -127,7 +144,18 @@ else
   mkdir -p "$CARGO_TARGET_DIR"
   ln -s "$CARGO_TARGET_DIR" "$worktree/target"
   partial="$(mktemp -d "$shots_root/.partial.$base.XXXXXX")"
-  run_shots "$worktree" "$partial"
+  base_ids=""
+  if [[ -n "$only" ]]; then
+    # Shots the base lacks count as new: the base's app isn't built for
+    # them, and none at all skips its build.
+    base_ids="$(known_ids "$worktree")"
+    if [[ "$base_ids" != "$only" ]]; then
+      echo "base $base has ${base_ids:-none} of $only: the rest count as new"
+    fi
+  fi
+  if [[ -z "$only" || -n "$base_ids" ]]; then
+    run_shots "$worktree" "$partial" "$base_ids"
+  fi
   unset CARGO_TARGET_DIR
   git worktree remove --force "$worktree"
   worktree=""

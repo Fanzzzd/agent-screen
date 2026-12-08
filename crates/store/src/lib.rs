@@ -494,6 +494,34 @@ impl Store {
         taken.unwrap_or(Sealed::Missing)
     }
 
+    /// Remove the sealed record and retire its domain, in one `BEGIN
+    /// IMMEDIATE` transaction, so no seal made earlier checks again, even
+    /// on a copy of the row put back, and no `put_sealed` or `take_sealed`
+    /// lands between them. False when the row couldn't be removed or the
+    /// domain couldn't be retired.
+    pub fn retire_sealed<R: Record>(&self, sealer: &dyn Sealer) -> bool {
+        not_in_job();
+        debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
+        let domain = self.domain::<R>();
+        self.part(R::SCOPE)
+            .with_durable(R::KEY, |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute("DELETE FROM record WHERE key = ?1", [R::KEY])?;
+                let retired = sealer.retire(&domain);
+                if !retired {
+                    log::warn!("store: couldn't retire {}", R::KEY);
+                }
+                tx.commit()?;
+                Ok(retired)
+            })
+            .unwrap_or_else(|| {
+                // The row may still be there: retire anyway, so it never
+                // checks again.
+                sealer.retire(&domain);
+                false
+            })
+    }
+
     /// Remove the record. False when it couldn't be removed.
     pub fn remove<R: Record>(&self) -> bool {
         not_in_job();

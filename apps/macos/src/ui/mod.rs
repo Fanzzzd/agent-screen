@@ -21,3 +21,4 @@ pub mod theme;
 pub mod update_card;
 pub mod viewer;
 pub mod window_picker;
+pub mod yolo_card;

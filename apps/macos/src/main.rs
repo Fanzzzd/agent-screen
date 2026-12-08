@@ -294,6 +294,9 @@ Usage:
   AgentScreen permissions reset [--yes]
                           clear Agent Screen's Screen Recording, Accessibility and Input
                           Monitoring entries, then reopen it at Settings (ends open displays)
+  AgentScreen quit --for-install
+                          quit the running app to replace it; YOLO that is on comes back once
+                          when the new copy starts within 2 minutes
   AgentScreen state dump [--instance <name>]
                           print the saved state's records and their databases' health as JSON,
                           reading only
@@ -428,6 +431,55 @@ fn permissions_cli(args: &[String]) -> i32 {
     }
 }
 
+/// `AgentScreen quit --for-install`: quit the running app before a script
+/// replaces it (`scripts/install.sh`). YOLO that is on comes back once at
+/// the next launch (ADR 0037). 0 once the app has quit; 1 when no app
+/// answers, it refuses, or it is still running after 5 s.
+fn quit_cli(args: &[String]) -> i32 {
+    use std::io::{BufRead, Write};
+    if !matches!(args, [flag] if flag == "--for-install") {
+        eprintln!("Usage: AgentScreen quit --for-install");
+        return 2;
+    }
+    let path = agent_screen_mcp::endpoint::socket_path();
+    let mut socket = match std::os::unix::net::UnixStream::connect(&path) {
+        Ok(socket) => socket,
+        Err(error) => {
+            eprintln!("Agent Screen quit: no running app answers ({error})");
+            return 1;
+        }
+    };
+    let _ = socket.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let request = serde_json::json!({ "id": 1, "method": "quitForInstall", "params": {} });
+    let mut line = String::new();
+    let replied = writeln!(socket, "{request}")
+        .and_then(|()| std::io::BufReader::new(&socket).read_line(&mut line));
+    let reply: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+    if replied.is_err() || reply["result"]["quitting"] != true {
+        eprintln!(
+            "Agent Screen quit: the running app refused: {}",
+            reply["error"]["message"].as_str().unwrap_or("no reply")
+        );
+        return 1;
+    }
+    drop(socket);
+    let resuming = reply["result"]["resumingYolo"] == true;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if std::os::unix::net::UnixStream::connect(&path).is_err() {
+            if resuming {
+                println!("Agent Screen quit; YOLO comes back when the new copy starts.");
+            } else {
+                println!("Agent Screen quit.");
+            }
+            return 0;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    eprintln!("Agent Screen quit: the app is still running after 5 s");
+    1
+}
+
 gpui::actions!(agent_screen, [OpenSetup, HideApp, QuitApp]);
 
 /// The menu bar macOS shows while Agent Screen is the active app, as with
@@ -490,6 +542,10 @@ fn main() {
         Some("permissions") => {
             let args: Vec<String> = lossy_args(std::env::args_os().skip(2));
             std::process::exit(permissions_cli(&args));
+        }
+        Some("quit") => {
+            let args: Vec<String> = lossy_args(std::env::args_os().skip(2));
+            std::process::exit(quit_cli(&args));
         }
         Some("state") => {
             let args: Vec<String> = lossy_args(std::env::args_os().skip(2));

@@ -8,6 +8,7 @@ use agent_screen_model::landing::{BadUnits, RecentMirrors, StoredSets};
 use agent_screen_model::model::SerialSizes;
 use agent_screen_model::report::Reports;
 use agent_screen_model::update::Channel;
+use agent_screen_model::yolo_resume::Ticket;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -21,6 +22,19 @@ impl Record for Setting {
     const SCOPE: Scope = Scope::Instance;
     fn decode(text: &str) -> Option<Self> {
         Some(Setting::from_json(text))
+    }
+    fn encode(&self) -> String {
+        self.to_json().to_string()
+    }
+}
+
+/// YOLO's ticket across Agent Screen's own update restart (ADR 0037),
+/// sealed, taken once at the next launch.
+impl Record for Ticket {
+    const KEY: &'static str = "yolo-resume";
+    const SCOPE: Scope = Scope::Instance;
+    fn decode(text: &str) -> Option<Self> {
+        Ticket::from_json(text)
     }
     fn encode(&self) -> String {
         self.to_json().to_string()

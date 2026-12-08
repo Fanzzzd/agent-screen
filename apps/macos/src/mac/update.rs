@@ -288,6 +288,16 @@ define_class!(
             finish_disarming();
         }
 
+        /// Sparkle installed the update and relaunches the app now, on the
+        /// main thread, right before it quits it: YOLO that is on comes
+        /// back once at the relaunch (ADR 0037). Reads the mode other
+        /// threads read, so it never borrows `Core` from inside AppKit.
+        #[unsafe(method(updaterWillRelaunchApplication:))]
+        fn will_relaunch(&self, _updater: &AnyObject) {
+            log::info!("update: relaunching to install");
+            crate::autonomy::issue_resume_now(agent_screen_model::yolo_resume::Reason::Update);
+        }
+
         /// The user chose Install and Relaunch in Sparkle's own window.
         /// While agents use displays, the ready card warns first.
         #[unsafe(method(updater:shouldPostponeRelaunchForUpdate:untilInvokingBlock:))]

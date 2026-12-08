@@ -98,30 +98,6 @@ fn runs_agent_screen(marker: &Marker) -> bool {
     })
 }
 
-/// This boot's session id, `kern.bootsessionuuid`: fixed for a boot,
-/// whatever NTP or sleep do to the clock. Empty when macOS won't say.
-fn boot_session() -> String {
-    let name = c"kern.bootsessionuuid";
-    let mut buf = [0u8; 64];
-    let mut size = buf.len();
-    // SAFETY: sysctlbyname writes at most `size` bytes into `buf`.
-    let result = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr(),
-            buf.as_mut_ptr().cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if result != 0 {
-        return String::new();
-    }
-    let bytes = &buf[..size.min(buf.len())];
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    String::from_utf8_lossy(&bytes[..end]).trim().to_string()
-}
-
 /// The marker's path for the SIGTERM handler, set before it is installed
 /// and never freed: an atomic load is all the handler does to find it.
 static MARKER_C: std::sync::atomic::AtomicPtr<libc::c_char> =
@@ -256,7 +232,7 @@ fn catch_sigterm() {
 pub fn at_launch() {
     let own = std::process::id();
     let record = read(&record_path()).and_then(|v| Record::from_json(&v));
-    let boot = boot_session();
+    let boot = crate::mac::cg::boot_session();
     let marker = read(&marker_path())
         .and_then(|v| Marker::from_json(&v))
         .filter(|m| {

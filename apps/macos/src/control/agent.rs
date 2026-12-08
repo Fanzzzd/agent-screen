@@ -1776,6 +1776,29 @@ async fn handle_one(
                 }
             }
         }
+        // `AgentScreen quit --for-install`: a script replacing the app
+        // (scripts/install.sh) quits it. YOLO the user turned on in this
+        // sitting comes back once at the relaunch (ADR 0037); with YOLO
+        // off this is a plain quit. Never turns YOLO on.
+        "quitForInstall" => {
+            let resuming = core.update(cx, |c, _| {
+                c.autonomy
+                    .issue_resume(agent_screen_model::yolo_resume::Reason::Install)
+            });
+            log::info!(
+                "quitting for an install (resuming yolo: {})",
+                if resuming { "yes" } else { "no" }
+            );
+            // Quits the way the menu does, after this reply goes out.
+            cx.spawn(async |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+            Ok(json!({ "quitting": true, "resumingYolo": resuming }))
+        }
         // The MCP server of an agent session listed the tools.
         "agentReady" => {
             // Stored and logged in English; `shell::shown_client` says it
@@ -3967,6 +3990,7 @@ fn needs_permissions(method: &str) -> bool {
             | "cancelWaitForChange"
             // The way out of a permission macOS won't turn on.
             | "resetPermissions"
+            | "quitForInstall"
     ) && !method.starts_with("debug")
 }
 
