@@ -446,31 +446,16 @@ pub fn set_channel(channel: Channel) -> bool {
     true
 }
 
-/// `update-channel-<instance>.json` in the state folder, as the park side
-/// and Autonomy Mode keep theirs: the e2e instance never writes the
-/// user's. It holds `{"channel": "stable"}` or `{"channel": "nightly"}`;
-/// a value this version doesn't know reads as Stable.
-fn channel_path() -> std::path::PathBuf {
-    let instance = agent_screen_mcp::endpoint::instance().unwrap_or_else(|| "default".into());
-    agent_screen_mcp::endpoint::state_dir().join(format!("update-channel-{instance}.json"))
-}
-
+/// The channel in the instance's store (ADR 0035), as Autonomy Mode keeps
+/// its setting: the e2e instance never writes the user's. A value this
+/// version doesn't know reads as Stable.
 fn load_channel() -> Channel {
-    std::fs::read_to_string(channel_path())
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|v| v.get("channel")?.as_str().and_then(Channel::parse))
-        .unwrap_or_default()
+    crate::state::store().get::<Channel>().unwrap_or_default()
 }
 
 fn save_channel(channel: Channel) {
-    let path = channel_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let text = serde_json::json!({ "channel": channel.as_str() }).to_string();
-    if let Err(error) = std::fs::write(&path, text) {
-        log::warn!("update: {}: {error}", path.display());
+    if !crate::state::store().put(&channel) {
+        log::warn!("update: couldn't save the channel");
     }
 }
 
@@ -678,27 +663,17 @@ pub fn agents_using() -> usize {
     AGENTS_USING.load(Ordering::Relaxed)
 }
 
-/// The last version the Update card told the user about, in
-/// `update-<instance>.json` in the state folder, so the card shows once
-/// per version across restarts and the e2e instance keeps its own.
-fn told_path() -> std::path::PathBuf {
-    let instance = agent_screen_mcp::endpoint::instance().unwrap_or_else(|| "default".into());
-    agent_screen_mcp::endpoint::state_dir().join(format!("update-{instance}.json"))
-}
-
+/// The last version the Update card told the user about, in the
+/// instance's store, so the card shows once per version across restarts
+/// and the e2e instance keeps its own.
 pub fn load_told() -> Option<String> {
-    let text = std::fs::read_to_string(told_path()).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value.get("told")?.as_str().map(str::to_string)
+    use agent_screen_store::records::UpdateTold;
+    crate::state::store().get::<UpdateTold>().map(|told| told.0)
 }
 
 pub fn save_told(version: &str) {
-    let path = told_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let text = serde_json::json!({ "told": version }).to_string();
-    if let Err(error) = std::fs::write(&path, text) {
-        log::warn!("update: {}: {error}", path.display());
+    use agent_screen_store::records::UpdateTold;
+    if !crate::state::store().put(&UpdateTold(version.into())) {
+        log::warn!("update: couldn't save the version told");
     }
 }

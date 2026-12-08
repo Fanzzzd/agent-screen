@@ -41,24 +41,17 @@ pub fn shared() -> bool {
     shared
 }
 
-fn noticed_path() -> std::path::PathBuf {
-    let instance = agent_screen_mcp::endpoint::instance().unwrap_or_else(|| "default".into());
-    agent_screen_mcp::endpoint::state_dir().join(format!("spaces-noticed-{instance}"))
-}
-
 /// Whether the user has seen the Spaces card on this instance.
 pub fn noticed() -> bool {
-    noticed_path().exists()
+    crate::state::store()
+        .get::<agent_screen_store::records::SpacesNoticed>()
+        .is_some()
 }
 
 /// Remember that the user has seen the Spaces card: it doesn't come back.
 pub fn set_noticed() {
-    let path = noticed_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Err(error) = std::fs::write(&path, b"") {
-        log::warn!("spaces: {}: {error}", path.display());
+    if !crate::state::store().put(&agent_screen_store::records::SpacesNoticed) {
+        log::warn!("spaces: couldn't remember the card was seen");
     }
 }
 

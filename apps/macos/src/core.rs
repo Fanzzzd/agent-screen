@@ -232,27 +232,19 @@ struct Reclaim {
 const RECLAIM_DELAY: Duration = Duration::from_secs(3);
 const RECLAIM_EVERY: Duration = Duration::from_secs(30 * 60);
 
-fn dismissed_phones_path() -> std::path::PathBuf {
-    let instance = agent_screen_mcp::endpoint::instance().unwrap_or_else(|| "default".into());
-    agent_screen_mcp::endpoint::state_dir().join(format!("dismissed-phones-{instance}.json"))
-}
-
+/// The phones the user dismissed, from the instance's store (ADR 0035).
 fn load_dismissed_phones_into(phones: &mut Phones) {
-    if let Ok(text) = std::fs::read_to_string(dismissed_phones_path()) {
-        phones.load_dismissed_json(&text);
+    use agent_screen_store::records::DismissedPhones;
+    if let Some(DismissedPhones(saved)) = crate::state::store().get::<DismissedPhones>() {
+        phones.load_dismissed_json(&saved.to_string());
     }
 }
 
 fn save_dismissed_phones(phones: &Phones) {
-    let path = dismissed_phones_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    let body = phones.dismissed_to_json().to_string();
-    if let Err(err) = std::fs::write(&tmp, body).and_then(|()| std::fs::rename(&tmp, &path)) {
-        let _ = std::fs::remove_file(&tmp);
-        log::warn!("phones: {}: {err}", path.display());
+    use agent_screen_store::records::DismissedPhones;
+    let record = DismissedPhones(phones.dismissed_to_json());
+    if !crate::state::store().put(&record) {
+        log::warn!("phones: couldn't save the dismissed phones");
     }
 }
 

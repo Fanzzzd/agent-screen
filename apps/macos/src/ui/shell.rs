@@ -995,6 +995,8 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
             // Finishes what the terminate handler hasn't, and does nothing
             // when it already has.
             crate::mac::recording::stop_all();
+            // A Stop just before the quit is what the next launch reads.
+            crate::autonomy::drain_saves();
             let plans: Vec<Item> = core
                 .read(cx)
                 .displays

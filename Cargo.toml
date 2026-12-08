@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["apps/macos", "crates/model", "crates/mcp", "crates/colorsync", "tests/e2e"]
+members = ["apps/macos", "crates/model", "crates/mcp", "crates/store", "crates/colorsync", "tests/e2e"]
 # Zed's code, patched in below; linted upstream, not here.
 exclude = ["vendor"]
 

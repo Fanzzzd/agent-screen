@@ -1,6 +1,6 @@
 //! The Autonomy Mode on this Mac (ADR 0025): the user's setting, kept in
-//! `autonomy-<instance>.json` in the state folder, so the e2e instance
-//! never changes the developer's mode; the Kept Windows; and the apps the
+//! the instance's store (`state`, ADR 0035), so the e2e instance never
+//! changes the developer's mode; the Kept Windows; and the apps the
 //! connected sessions' clients run in, which are Protected Apps.
 //!
 //! Only the user changes the mode, in Settings or the menu bar. No tool
@@ -9,10 +9,9 @@
 use agent_screen_model::autonomy::{self, Kept, Mode, Setting, YoloEnd};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// The mode now, for threads that can't read `Core`: the event taps, the
 /// monitor, diagnostics.
@@ -47,25 +46,112 @@ struct Snapshot {
     since: Instant,
 }
 
-fn path() -> PathBuf {
-    let instance = agent_screen_mcp::endpoint::instance().unwrap_or_else(|| "default".into());
-    agent_screen_mcp::endpoint::state_dir().join(format!("autonomy-{instance}.json"))
-}
-
 fn load_setting() -> Setting {
-    std::fs::read_to_string(path())
-        .map(|text| Setting::from_json(&text))
-        .unwrap_or_default()
+    crate::state::store().get::<Setting>().unwrap_or_default()
 }
 
-fn save(setting: &Setting) {
-    let path = path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+/// The setting's changes, counted: a save of one that isn't the latest is
+/// dropped, so a save that waited never writes back an older setting.
+static CHANGE: AtomicU64 = AtomicU64::new(0);
+/// Held while a save writes, so saves land in the order of their changes.
+static SAVING: Mutex<()> = Mutex::new(());
+/// Saves still running off the main thread, for `flush`.
+static PENDING: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// How long Stop waits for its save before the main thread goes on; the
+/// save finishes off it.
+const STOP_SAVE_WAIT: Duration = Duration::from_millis(100);
+
+/// The latest change not known to be saved: a save that failed, such as
+/// Stop's after the store waited seconds for another process, is saved
+/// again as the app quits, so the next launch never reads the mode Stop
+/// took away.
+static UNSAVED: Mutex<Unsaved> = Mutex::new(Unsaved(None));
+
+/// The change still to save, and its setting.
+struct Unsaved(Option<(u64, Setting)>);
+
+impl Unsaved {
+    /// `change` is the latest; nothing earlier needs saving after it.
+    fn mark(&mut self, change: u64, setting: Setting) {
+        self.0 = Some((change, setting));
     }
-    if let Err(error) = std::fs::write(&path, setting.to_json().to_string()) {
-        log::warn!("autonomy: {}: {error}", path.display());
+
+    /// `change` is on disk.
+    fn saved(&mut self, change: u64) {
+        if self.0.as_ref().is_some_and(|(c, _)| *c == change) {
+            self.0 = None;
+        }
     }
+
+    /// What still needs saving, when it is change `latest`.
+    fn pending(&self, latest: u64) -> Option<(u64, Setting)> {
+        self.0.clone().filter(|(c, _)| *c == latest)
+    }
+}
+
+fn unsaved() -> std::sync::MutexGuard<'static, Unsaved> {
+    UNSAVED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Save `setting`, change `change`, unless a later change came since,
+/// which saves itself. False when the store couldn't write it.
+fn save(setting: &Setting, change: u64) -> bool {
+    let _turn = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+    if CHANGE.load(Ordering::Acquire) != change {
+        return true;
+    }
+    if crate::state::store().put(setting) {
+        unsaved().saved(change);
+        true
+    } else {
+        log::warn!("autonomy: couldn't save the setting; it is saved again on quit");
+        false
+    }
+}
+
+/// Save off the calling thread, waiting at most `STOP_SAVE_WAIT` for it:
+/// the store may wait seconds for another process's lock, and Stop must
+/// never wait that long. The save goes on after the wait.
+fn save_soon(setting: Setting, change: u64) {
+    let (done, finished) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("autonomy-save".into())
+        .spawn(move || {
+            save(&setting, change);
+            let _ = done.send(());
+        });
+    match spawned {
+        Ok(handle) => {
+            if finished.recv_timeout(STOP_SAVE_WAIT).is_err() {
+                log::warn!("autonomy: the save is still waiting for the store");
+            }
+            let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            pending.retain(|h| !h.is_finished());
+            pending.push(handle);
+        }
+        Err(error) => log::warn!("autonomy: couldn't start the save: {error}"),
+    }
+}
+
+/// Wait for the saves still running, as the app quits, then save again
+/// the latest change none of them saved, so a Stop just before the quit is
+/// what the next launch reads.
+pub fn drain_saves() {
+    let pending = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+    for handle in pending {
+        let _ = handle.join();
+    }
+    let Some((change, setting)) = unsaved().pending(CHANGE.load(Ordering::Acquire)) else {
+        return;
+    };
+    log::info!("autonomy: saving the setting again before quitting");
+    for _ in 0..2 {
+        if save(&setting, change) {
+            return;
+        }
+    }
+    log::warn!("autonomy: the setting couldn't be saved before quitting");
 }
 
 fn encode(mode: Mode) -> u8 {
@@ -338,6 +424,13 @@ impl Source {
     }
 }
 
+/// When `commit` saves.
+#[derive(Clone, Copy)]
+enum Save {
+    Now,
+    Soon,
+}
+
 /// The setting, in `Core`, and the Kept Windows of every session.
 pub struct Autonomy {
     pub setting: Setting,
@@ -379,17 +472,32 @@ impl Autonomy {
         });
     }
 
-    fn changed(&mut self, before: Mode, note: &str) {
+    /// The one place a changed setting goes: published to other threads
+    /// first, so it takes effect at once, logged with `line`, then saved.
+    /// `Save::Soon` saves off the main thread, for what takes power away
+    /// (Stop, YOLO ending), which must never wait on the store.
+    fn commit(&mut self, line: String, when: Save) {
         self.since = Instant::now();
-        save(&self.setting);
         self.publish();
-        let line = format!(
-            "autonomy: {} -> {}{note}",
-            before.as_str(),
-            self.mode().as_str()
-        );
         log::info!("{line}");
         crate::lifecycle::line(&line);
+        let change = CHANGE.fetch_add(1, Ordering::AcqRel) + 1;
+        unsaved().mark(change, self.setting.clone());
+        match when {
+            Save::Now => {
+                save(&self.setting, change);
+            }
+            Save::Soon => save_soon(self.setting.clone(), change),
+        }
+    }
+
+    fn mode_line(&self, before: Mode, source: Source) -> String {
+        format!(
+            "autonomy: {} -> {} ({})",
+            before.as_str(),
+            self.mode().as_str(),
+            source.as_str()
+        )
     }
 
     /// The user picked `mode`. True when it changed anything.
@@ -400,7 +508,7 @@ impl Autonomy {
         if self.setting == old {
             return false;
         }
-        self.changed(before, &format!(" ({})", source.as_str()));
+        self.commit(self.mode_line(before, source), Save::Now);
         true
     }
 
@@ -411,7 +519,7 @@ impl Autonomy {
             return false;
         }
         self.setting.stop();
-        self.changed(before, &format!(" ({})", source.as_str()));
+        self.commit(self.mode_line(before, source), Save::Soon);
         true
     }
 
@@ -425,11 +533,7 @@ impl Autonomy {
             why.as_str(),
             self.mode().as_str()
         );
-        self.since = Instant::now();
-        save(&self.setting);
-        self.publish();
-        log::info!("{line}");
-        crate::lifecycle::line(&line);
+        self.commit(line, Save::Soon);
         true
     }
 
@@ -439,16 +543,14 @@ impl Autonomy {
             return false;
         }
         self.setting.set_user_displays(on);
-        self.since = Instant::now();
-        save(&self.setting);
-        self.publish();
-        let line = format!(
-            "autonomy: allowUserDisplays -> {} ({})",
-            if on { "on" } else { "off" },
-            source.as_str()
+        self.commit(
+            format!(
+                "autonomy: allowUserDisplays -> {} ({})",
+                if on { "on" } else { "off" },
+                source.as_str()
+            ),
+            Save::Now,
         );
-        log::info!("{line}");
-        crate::lifecycle::line(&line);
         true
     }
 
@@ -460,16 +562,14 @@ impl Autonomy {
             return false;
         }
         self.setting.set_unrestricted(on);
-        self.since = Instant::now();
-        save(&self.setting);
-        self.publish();
-        let line = format!(
-            "autonomy: unrestricted -> {} ({})",
-            if on { "on" } else { "off" },
-            source.as_str()
+        self.commit(
+            format!(
+                "autonomy: unrestricted -> {} ({})",
+                if on { "on" } else { "off" },
+                source.as_str()
+            ),
+            Save::Now,
         );
-        log::info!("{line}");
-        crate::lifecycle::line(&line);
         true
     }
 
@@ -524,5 +624,38 @@ impl Autonomy {
             "unrestricted": self.setting.unrestricted,
             "sinceS": self.since.elapsed().as_secs(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Unsaved;
+    use agent_screen_model::autonomy::{Mode, Setting};
+
+    fn setting(mode: Mode) -> Setting {
+        let mut setting = Setting::default();
+        setting.choose(mode);
+        setting
+    }
+
+    #[test]
+    fn a_failed_save_stays_to_save_until_a_later_one_lands() {
+        let mut unsaved = Unsaved(None);
+        unsaved.mark(1, setting(Mode::Auto));
+        unsaved.saved(1);
+        assert!(unsaved.pending(1).is_none());
+
+        // Stop's save failed: what Stop chose is still to save on quit.
+        unsaved.mark(2, setting(Mode::Ask));
+        assert_eq!(unsaved.pending(2).map(|(_, s)| s.mode()), Some(Mode::Ask));
+        // An earlier save landing late doesn't clear it.
+        unsaved.saved(1);
+        assert!(unsaved.pending(2).is_some());
+
+        // A later change supersedes it, and its save clears both.
+        unsaved.mark(3, setting(Mode::Ask));
+        assert!(unsaved.pending(2).is_none());
+        unsaved.saved(3);
+        assert!(unsaved.pending(3).is_none());
     }
 }

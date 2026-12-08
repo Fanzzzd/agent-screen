@@ -32,8 +32,8 @@ pub fn is_dev_exe(exe: &std::path::Path) -> bool {
     exe.components().any(|c| c.as_os_str() == DEV_BUNDLE)
 }
 
-/// The per-user directory where the app keeps its control socket and web
-/// preview state file.
+/// The per-user directory where the app keeps its control socket, web
+/// preview state file and its store (ADR 0035).
 pub fn state_dir() -> std::path::PathBuf {
     use std::path::PathBuf;
     let home = std::env::var_os("HOME")
@@ -78,15 +78,6 @@ pub fn web_state_path_for(base: &std::path::Path, instance: Option<&str>) -> std
     match instance {
         Some(instance) => base.join(format!("web-{instance}.json")),
         None => base.join("web.json"),
-    }
-}
-
-/// The app's display ledger (`crate::ledger`), named per instance like
-/// `socket_path`.
-pub fn ledger_path() -> std::path::PathBuf {
-    match instance() {
-        Some(instance) => state_dir().join(format!("ledger-{instance}.json")),
-        None => state_dir().join("ledger.json"),
     }
 }
 

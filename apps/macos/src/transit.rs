@@ -3,38 +3,26 @@
 //! hidden display instead of moving onto the user's screen unasked. The
 //! rules are in `agent_screen_model::transit`.
 //!
-//! The setting is kept in `transit-<instance>.json` in the state folder,
+//! The setting is kept in the instance's store (`state`, ADR 0035),
 //! `{"on": true}`, so the e2e instance never changes the developer's.
 
 use crate::core::Core;
 use crate::model::{DEFAULT_SIZE, DisplayId, GivenBack, Home, Origin, WindowTarget};
 use agent_screen_model::transit::{InTransit, Source};
+use agent_screen_store::records::Transit as Setting;
 use gpui::{AsyncApp, Entity};
-use serde_json::{Value, json};
-use std::path::PathBuf;
 use std::time::Duration;
 
-fn path() -> PathBuf {
-    let instance = agent_screen_mcp::endpoint::instance().unwrap_or_else(|| "default".into());
-    agent_screen_mcp::endpoint::state_dir().join(format!("transit-{instance}.json"))
-}
-
-/// The setting in the file, off without one.
+/// The setting, off without one.
 pub fn load() -> bool {
-    std::fs::read_to_string(path())
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|v| v.get("on").and_then(Value::as_bool))
-        .unwrap_or(false)
+    crate::state::store()
+        .get::<Setting>()
+        .is_some_and(|setting| setting.on)
 }
 
 pub fn save(on: bool) {
-    let path = path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Err(error) = std::fs::write(&path, json!({ "on": on }).to_string()) {
-        log::warn!("transit: {}: {error}", path.display());
+    if !crate::state::store().put(&Setting { on }) {
+        log::warn!("transit: couldn't save the setting");
     }
 }
 

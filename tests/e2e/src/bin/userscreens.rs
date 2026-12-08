@@ -6,7 +6,7 @@
 //! - On the User Display, window tools (`placeWindow`, `setDisposition`,
 //!   `recordStart`) are refused.
 //! - No restrictions turns on only after its confirmation; Cancel leaves it
-//!   off. Once on it is saved in the e2e file and stays on through
+//!   off. Once on it is saved in the e2e store and stays on through
 //!   `autonomy-lock`, Stop and a restart of the app. Only its own switch
 //!   turns it off.
 //! - Turning "Allow agents on your screens" off detaches the screen.
@@ -18,8 +18,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, autonomy_file, check, instance, json, put_back_autonomy, run,
-    set_autonomy_file, sleep_ms, start_test_app, stop_test_app,
+    Control, Value, check, instance, json, put_back_autonomy, run, set_autonomy_file, sleep_ms,
+    start_test_app, stop_test_app, stored_autonomy,
 };
 use anyhow::Result;
 
@@ -59,10 +59,9 @@ fn show(control: &Control, surface: &str) -> Result<Value> {
     Ok(reply)
 }
 
+/// The e2e instance's Autonomy Mode record, as the app saved it.
 fn stored() -> Value {
-    autonomy_file()
-        .ok()
-        .and_then(|f| std::fs::read_to_string(f).ok())
+    stored_autonomy()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or(Value::Null)
 }
@@ -172,7 +171,7 @@ fn test() -> Result<()> {
     );
     let file = stored();
     check(
-        "the file stores it on",
+        "the store keeps it on",
         file["unrestricted"] == true && file.get("unrestrictedEnded").is_none(),
         file.to_string(),
     );
@@ -230,7 +229,7 @@ fn test() -> Result<()> {
         r.to_string(),
     );
     check(
-        "the file stores it off",
+        "the store keeps it off",
         stored()["unrestricted"] == false,
         stored().to_string(),
     );

@@ -884,26 +884,23 @@ pub const BUILT_IN_PICTURES: [(&str, &[u8], &[u8]); 5] = [
     ),
 ];
 
-/// Where this instance keeps its wallpaper choice. The e2e instance has
-/// its own, so a test never changes the user's.
-fn choice_file() -> Option<std::path::PathBuf> {
-    let instance = agent_screen_mcp::endpoint::instance().unwrap_or_else(|| "default".into());
-    Some(support_folder()?.join(format!("desktop-picture-{instance}.txt")))
-}
-
-/// The picture Agent Displays wear (`wallpaper::Choice::load`).
+/// The picture Agent Displays wear (`wallpaper::Choice::load`), kept in
+/// the instance's store: the e2e instance has its own, so a test never
+/// changes the user's.
 pub fn wallpaper_choice() -> Choice {
-    let stored = choice_file().and_then(|file| std::fs::read_to_string(file).ok());
+    use agent_screen_store::records::DesktopPicture;
+    let stored = crate::state::store().get::<DesktopPicture>().map(|p| p.0);
     Choice::load(stored.as_deref(), custom_wallpaper().is_some())
 }
 
 /// Keep `choice` for Agent Displays. Showing it is `label_display`'s job.
 pub fn choose_wallpaper(choice: Choice) -> Result<(), String> {
-    let file = choice_file().ok_or("no home folder")?;
-    if let Some(folder) = file.parent() {
-        std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    use agent_screen_store::records::DesktopPicture;
+    if crate::state::store().put(&DesktopPicture(choice.as_str().into())) {
+        Ok(())
+    } else {
+        Err("couldn't save the choice".into())
     }
-    std::fs::write(&file, choice.as_str()).map_err(|e| format!("{}: {e}", file.display()))
 }
 
 /// The copy of built-in picture `id` that `setDesktopImageURL` takes, in

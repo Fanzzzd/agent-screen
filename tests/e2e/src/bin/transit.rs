@@ -25,16 +25,16 @@
 //! Three displays at most at once: the stage, an agent's display and the
 //! Transit Display; empty ones are reused as Spares. No real pointer or
 //! keyboard input, and nothing shows on the user's screens. Writes only the
-//! e2e instance's `autonomy-e2e.json` and `transit-e2e.json`, and puts
-//! them back.
+//! e2e instance's `autonomy` and `transit` records, and puts them back.
 
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use agent_screen_store::records::Transit;
 use agent_screen_tests::{
     Control, McpClient, Value, check, field_app, instance, json, open_user_stage, probe,
-    put_back_autonomy, run, set_autonomy_file, sh_lenient, sign_step, sleep_ms, start_test_app,
-    stop_test_app, windows_of,
+    put_back_autonomy, put_back_record, run, set_autonomy_file, sh_lenient, sign_step, sleep_ms,
+    start_test_app, stop_test_app, swap_record, windows_of,
 };
 use anyhow::{Context, Result};
 
@@ -47,9 +47,7 @@ fn main() -> ExitCode {
     run(|| {
         stop_test_app();
         let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
-        let setting = transit_file();
-        let had = std::fs::read_to_string(&setting).ok();
-        let _ = std::fs::write(&setting, json!({ "on": false }).to_string());
+        let had = swap_record(Some(&Transit { on: false }))?;
         let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test(&tag));
         if let Ok(control) = Control::connect() {
             let _ = control.call("debugActivity", json!({ "clear": true }));
@@ -62,22 +60,9 @@ fn main() -> ExitCode {
         sleep_ms(500);
         stop_test_app();
         put_back_autonomy(before);
-        match had {
-            Some(text) => {
-                let _ = std::fs::write(&setting, text);
-            }
-            None => {
-                let _ = std::fs::remove_file(&setting);
-            }
-        }
+        put_back_record(had);
         result
     })
-}
-
-/// The e2e instance's Transit Display setting.
-fn transit_file() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    std::path::Path::new(&home).join("Library/Application Support/Agent Screen/transit-e2e.json")
 }
 
 /// A display's bounds in global points.

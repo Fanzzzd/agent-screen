@@ -103,32 +103,18 @@ static SERIALS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
 /// say why), and the first of its instance's range.
 pub struct Serial(u32, u32);
 
-/// `~/Library/Application Support/Agent Screen/serials.json`, or
-/// `serials-<instance>.json`: the size each of the instance's serials was
-/// last leased for (`SerialSizes`).
-fn serial_sizes_path() -> std::path::PathBuf {
-    bad_units_path().with_file_name(match agent_screen_mcp::endpoint::instance() {
-        Some(instance) => format!("serials-{instance}.json"),
-        None => "serials.json".into(),
-    })
-}
-
 impl Serial {
     /// The serial from `first` for a display of `size`, in points, that no
     /// display of this app holds: the one last leased at that size where
-    /// it can (`SerialSizes::serial_for`).
+    /// it can (`SerialSizes::serial_for`). The sizes are the instance's
+    /// `serials` record.
     pub fn lease(first: u32, size: (u32, u32)) -> Serial {
         let mut taken = SERIALS.lock().unwrap_or_else(|e| e.into_inner());
-        let serial = with_shared(
-            &serial_sizes_path(),
-            SerialSizes::from_json,
-            SerialSizes::to_json,
-            |mut sizes| {
-                let serial = sizes.serial_for(first, &taken, size);
-                sizes.leased(serial, size, wall());
-                (serial, Some(sizes))
-            },
-        );
+        let serial = crate::state::store().update(|mut sizes: SerialSizes| {
+            let serial = sizes.serial_for(first, &taken, size);
+            sizes.leased(serial, size, wall());
+            (serial, Some(sizes))
+        });
         taken.insert(serial);
         Serial(serial, first)
     }
@@ -615,7 +601,7 @@ fn this_holder() -> Option<Holder> {
 /// `~/Library/Application Support/Agent Screen/connect-policy.json`, one
 /// for every instance: they share WindowServer's policy.
 fn connect_policy_path() -> std::path::PathBuf {
-    stored_sets_path().with_file_name("connect-policy.json")
+    agent_screen_mcp::endpoint::state_dir().join("connect-policy.json")
 }
 
 /// Run `job` on the record, holding an exclusive lock on its `.lock`
@@ -773,101 +759,12 @@ fn end_policy_hold(me: Option<&Holder>, wait: bool) {
 /// recorded before a restart come from its file at each decision.
 static GUARD: std::sync::Mutex<CreationGuard> = std::sync::Mutex::new(CreationGuard::new());
 
-/// `~/Library/Application Support/Agent Screen/bad-units.json`, or
-/// `bad-units-<instance>.json`: one per instance, so a test instance's
-/// refusal doesn't refuse the user's agents. Another instance's landing is
-/// unmirrored before it could refuse anything (`unmirror`).
-fn bad_units_path() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let name = match agent_screen_mcp::endpoint::instance() {
-        Some(instance) => format!("bad-units-{instance}.json"),
-        None => "bad-units.json".into(),
-    };
-    std::path::Path::new(&home)
-        .join("Library/Application Support/Agent Screen")
-        .join(name)
-}
-
-/// Run `job` on the instance's file's record, holding an exclusive lock
-/// on its `.lock` sibling. A record
-/// `job` returns replaces the file: written beside it, then renamed in.
+/// Run `job` on the instance's `bad-units` record (ADR 0035): one per
+/// instance, so a test instance's refusal doesn't refuse the user's
+/// agents. Another instance's landing is unmirrored before it could refuse
+/// anything (`unmirror`). A record `job` returns replaces it.
 fn with_bad_units<T>(job: impl FnOnce(BadUnits) -> (T, Option<BadUnits>)) -> T {
-    with_shared(
-        &bad_units_path(),
-        BadUnits::from_json,
-        BadUnits::to_json,
-        job,
-    )
-}
-
-/// `~/Library/Application Support/Agent Screen/arrangements.json`, one for
-/// every instance: the arrangements it records are WindowServer's.
-fn stored_sets_path() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    std::path::Path::new(&home).join("Library/Application Support/Agent Screen/arrangements.json")
-}
-
-/// `~/Library/Application Support/Agent Screen/mirrors.json`, or
-/// `mirrors-<instance>.json`: when this instance's displays landed on the
-/// user's screen lately (`RecentMirrors`).
-fn recent_mirrors_path() -> std::path::PathBuf {
-    bad_units_path().with_file_name(match agent_screen_mcp::endpoint::instance() {
-        Some(instance) => format!("mirrors-{instance}.json"),
-        None => "mirrors.json".into(),
-    })
-}
-
-/// `with_bad_units` for the sets Agent Screen stored an arrangement for.
-fn with_stored_sets<T>(job: impl FnOnce(StoredSets) -> (T, Option<StoredSets>)) -> T {
-    with_shared(
-        &stored_sets_path(),
-        StoredSets::from_json,
-        StoredSets::to_json,
-        job,
-    )
-}
-
-/// Run `job` on the record in the JSON file at `path`, holding an
-/// exclusive lock on the file's `.lock` sibling. A record `job` returns
-/// replaces the file: written beside it, then renamed in.
-fn with_shared<R: Default, T>(
-    path: &std::path::Path,
-    parse: fn(&serde_json::Value) -> Option<R>,
-    to_json: fn(&R) -> serde_json::Value,
-    job: impl FnOnce(R) -> (T, Option<R>),
-) -> T {
-    use std::os::fd::AsRawFd;
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path.with_extension("lock"));
-    let locked = lock
-        .as_ref()
-        .is_ok_and(|f| unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0);
-    if !locked {
-        log::warn!("couldn't lock {}", path.with_extension("lock").display());
-    }
-    let record = std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .and_then(|v| parse(&v))
-        .unwrap_or_default();
-    let (out, write) = job(record);
-    if let Some(record) = write {
-        let temp = path.with_extension(format!("json.{}", std::process::id()));
-        let written = std::fs::write(&temp, to_json(&record).to_string())
-            .and_then(|()| std::fs::rename(&temp, path));
-        if let Err(e) = written {
-            log::warn!("couldn't write {}: {e}", path.display());
-        }
-    }
-    // Dropping the file releases the lock.
-    drop(lock);
-    out
+    crate::state::store().update(job)
 }
 
 /// The login session's unique id, which a logout or restart changes along
@@ -924,12 +821,7 @@ pub fn allow_new_displays() {
         .unwrap_or_else(|e| e.into_inner())
         .clear_bad_units();
     with_bad_units(|_| ((), Some(BadUnits::new())));
-    with_shared(
-        &recent_mirrors_path(),
-        RecentMirrors::from_json,
-        RecentMirrors::to_json,
-        |_| ((), Some(RecentMirrors::new())),
-    );
+    crate::state::store().update(|_: RecentMirrors| ((), Some(RecentMirrors::new())));
     crate::lifecycle::line("new displays allowed again by the user");
 }
 
@@ -1090,30 +982,29 @@ fn unmirror(new: &[u32], others: &[u32], before: &[arrangement::Screen]) -> bool
         return false;
     };
     let now = wall();
-    let set = with_stored_sets(|stored| match stored.on_landing(&key, now) {
-        OnLanding::Release => {
-            let mut stored = stored;
-            stored.forget(&key);
-            (OnLanding::Release, Some(stored))
-        }
-        OnLanding::Unmirror => (OnLanding::Unmirror, None),
-    });
+    // The machine's `arrangements`: the arrangements are WindowServer's, so
+    // every instance shares them.
+    let set =
+        crate::state::store().update(|stored: StoredSets| match stored.on_landing(&key, now) {
+            OnLanding::Release => {
+                let mut stored = stored;
+                stored.forget(&key);
+                (OnLanding::Release, Some(stored))
+            }
+            OnLanding::Unmirror => (OnLanding::Unmirror, None),
+        });
     if set == OnLanding::Release {
         crate::lifecycle::line(&format!(
             "displays {new:?} landed on the user's screen although Agent Screen stored this arrangement less than 30 min ago, or unmirrored this set twice in 30 min; releasing"
         ));
     }
     // Every landing counts, a released one too: each flashed the screen.
-    let decision = with_shared(
-        &recent_mirrors_path(),
-        RecentMirrors::from_json,
-        RecentMirrors::to_json,
-        |mut mirrors| {
-            let decision = mirrors.on_landing(set, now);
-            mirrors.landed(now);
-            (decision, Some(mirrors))
-        },
-    );
+    // The instance's `mirrors`: when its displays landed lately.
+    let decision = crate::state::store().update(|mut mirrors: RecentMirrors| {
+        let decision = mirrors.on_landing(set, now);
+        mirrors.landed(now);
+        (decision, Some(mirrors))
+    });
     if decision == OnLanding::Release {
         if set == OnLanding::Unmirror {
             crate::lifecycle::line(&format!(
@@ -1208,7 +1099,7 @@ fn unmirror(new: &[u32], others: &[u32], before: &[arrangement::Screen]) -> bool
         return false;
     }
     let stored = arrangement_key(&[]).unwrap_or(key);
-    with_stored_sets(|mut sets| {
+    crate::state::store().update(|mut sets: StoredSets| {
         sets.stored(&stored, wall());
         ((), Some(sets))
     });

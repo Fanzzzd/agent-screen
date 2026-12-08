@@ -278,7 +278,7 @@ pub fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     std_listener.set_nonblocking(true)?;
     let (events, rx) = mpsc::unbounded();
-    let ledger = Arc::new(Ledger::persistent(agent_screen_mcp::endpoint::ledger_path()));
+    let ledger = Arc::new(Ledger::persistent(crate::state::store()));
     let _ = LEDGER.set((ledger.clone(), Mutex::default()));
     let shared = Arc::new(Shared::new(events, ledger, Box::new(Mac)));
     std::thread::Builder::new()
@@ -916,7 +916,9 @@ mod tests {
     #[test]
     fn a_session_adopts_only_apps_whose_pid_still_has_the_same_process() {
         let dir = std::env::temp_dir().join(format!("as-server-ledger-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        // An earlier version's ledger file, which the store imports.
         let file = dir.join("ledger-test.json");
         let then =
             json!({ "start_us": 1, "executable": "/Applications/App.app/Contents/MacOS/App" });
@@ -937,7 +939,8 @@ mod tests {
                 executable: "/Applications/App.app/Contents/MacOS/App".into(),
             })
         }
-        let ledger = Ledger::persistent_with(file, identify, None);
+        let store = agent_screen_store::Store::open(&dir, Some("test"));
+        let ledger = Ledger::persistent_with(Box::leak(Box::new(store)), identify, None);
         runtime().block_on(async {
             let fake = Arc::new(Fake::default());
             let (shared, mut events) = shared(&fake, ledger);
