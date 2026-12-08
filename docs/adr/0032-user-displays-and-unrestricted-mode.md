@@ -22,7 +22,7 @@ A **User Display** is an Agent Session's handle to one of the user's active phys
 
 ## Unrestricted option
 
-**No restrictions** (不拦截任何弹窗与 app) is a separate opt-in toggle under Autonomy in Settings and the menu bar, off by default. The menu item and Settings' button open a confirmation in Settings that warns it is dangerous and names what it lifts, and only its Turn On turns it on. Once on it stays on until the user turns it off: it is saved in the instance's autonomy file as `"unrestricted": true`, and a lock, sleep, a user switch, a restart or Stop (⌃⌥⌘.) leaves it on. Stop switches to Ask, and Ask stops input on its own. A damaged or incomplete file loads it off, as it does Allow agents on your screens. Unlike YOLO it does not end by itself: the user chose to lift these blocks for their own screens, and turning it off again on every lock would make them confirm the warning several times a day.
+**No restrictions** (不拦截任何弹窗与 app) is a separate opt-in toggle under Autonomy in Settings and the menu bar, off by default. The menu item and Settings' button open a confirmation in Settings that warns it is dangerous and names what it lifts, and only its Turn On turns it on. Once on it stays on until the user turns it off: it is saved in the instance's autonomy file as `"unrestricted": true`, and a lock, sleep, a user switch, a restart or Stop (⌃⌥⌘.) leaves it on. Stop switches to Ask, and Ask stops input on its own. A damaged or incomplete file loads it off, as it does Allow agents on your screens. Like YOLO it does not end by itself: the user chose to lift these blocks for their own screens, and turning it off again on every lock would make them confirm the warning several times a day.
 
 When enabled, Agent Screen disables its own blocks on:
 

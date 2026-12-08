@@ -61,9 +61,6 @@ pub enum Native {
     PressOutsideMenu,
     /// The user touched the mouse or keyboard during an Input Grant.
     UserTookInput,
-    /// The Mac locked or slept, or the session was switched out: YOLO
-    /// ends (ADR 0025).
-    YoloEnds(agent_screen_model::autonomy::YoloEnd),
     /// The Stop chord, ⌃⌥⌘.: Stop, and the mode goes to Ask.
     StopChord,
     /// In YOLO, `HELD_GRACE_MS` passed since the user's first held key or

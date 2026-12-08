@@ -3,10 +3,10 @@
 //!
 //! - Each segment sets its mode; YOLO needs the confirmation, and Cancel
 //!   leaves the mode as it was.
-//! - The e2e instance's store holds `auto` and never `yolo`.
-//! - `autonomy-lock` and `autonomy-sleep` return YOLO to the stored mode,
-//!   with the line saying why.
-//! - `autonomy-stop`, as the Stop chord, gives Ask and unregisters it.
+//! - The e2e instance's store holds the mode, `yolo` too, and YOLO is
+//!   still on after the app restarts.
+//! - `autonomy-stop`, as the Stop chord, gives Ask, unregisters it, and
+//!   Ask is still the mode after the next restart.
 //! - The menu bar icon's `tint` is red only in YOLO, and the menu's items
 //!   follow the mode.
 //!
@@ -45,6 +45,13 @@ fn show(control: &Control, surface: &str) -> Result<Value> {
     let reply = control.call("debugShow", json!({ "surface": surface }))?;
     sleep_ms(200);
     Ok(reply)
+}
+
+/// Quit the e2e app and start it again, as a restart.
+fn restart() -> Result<Control> {
+    stop_test_app();
+    start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+    Control::connect()
 }
 
 /// The e2e instance's Autonomy Mode record, as the app saved it.
@@ -124,17 +131,12 @@ fn test() -> Result<()> {
         r["mode"] == "yolo",
         r.to_string(),
     );
-    let s = state(&control)?;
     check(
-        "YOLO keeps Auto as the stored mode",
-        s["stored"] == "auto",
-        s.to_string(),
-    );
-    check(
-        "the store never holds yolo as the mode",
-        serde_json::from_str::<Value>(&stored()).is_ok_and(|v| v["mode"] == "auto"),
+        "the store holds yolo",
+        serde_json::from_str::<Value>(&stored()).is_ok_and(|v| v["mode"] == "yolo"),
         stored(),
     );
+    let s = state(&control)?;
     let i = icon(&control)?;
     check("the icon is red in YOLO", i["tint"] == "red", i.to_string());
     check(
@@ -143,37 +145,25 @@ fn test() -> Result<()> {
         s["menu"].to_string(),
     );
 
-    show(&control, "autonomy-lock")?;
+    let control = restart()?;
     let s = state(&control)?;
     check(
-        "a lock returns YOLO to the stored mode",
-        s["mode"] == "auto" && s["yoloEnded"] == "locked",
+        "YOLO is still on after a restart",
+        s["mode"] == "yolo" && s["seal"] == "good",
         s.to_string(),
     );
     check(
-        "the menu says why YOLO ended",
-        s["menu"]["ended"] == "YOLO turned off when your Mac locked.",
-        s["menu"].to_string(),
+        "YOLO registers the Stop chord again",
+        s["hotkey"] == true,
+        "",
     );
     let i = icon(&control)?;
     check(
-        "the icon is not red after",
-        i["tint"].is_null(),
+        "the icon is red after the restart",
+        i["tint"] == "red",
         i.to_string(),
     );
 
-    show(&control, "autonomy-yolo")?;
-    show(&control, "autonomy-yolo-confirm")?;
-    show(&control, "autonomy-sleep")?;
-    let s = state(&control)?;
-    check(
-        "sleep returns YOLO to the stored mode",
-        s["mode"] == "auto" && s["yoloEnded"] == "slept",
-        s.to_string(),
-    );
-
-    show(&control, "autonomy-yolo")?;
-    show(&control, "autonomy-yolo-confirm")?;
     show(&control, "autonomy-stop")?;
     let s = state(&control)?;
     check(
@@ -192,6 +182,21 @@ fn test() -> Result<()> {
         s["menu"]["stop"].is_null(),
         s["menu"].to_string(),
     );
+    let i = icon(&control)?;
+    check(
+        "the icon is not red after Stop",
+        i["tint"].is_null(),
+        i.to_string(),
+    );
+
+    let control = restart()?;
+    let s = state(&control)?;
+    check(
+        "Ask is still the mode after a restart",
+        s["mode"] == "ask",
+        s.to_string(),
+    );
+    show(&control, "setup-autonomy")?;
 
     show(&control, "autonomy-auto")?;
     show(&control, "autonomy-ask")?;

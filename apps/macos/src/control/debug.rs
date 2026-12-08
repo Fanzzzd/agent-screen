@@ -1167,11 +1167,7 @@ fn debug_card(cx: &mut AsyncApp) -> Result<Value, ControlError> {
     let update = crate::ui::shell::current()
         .and_then(|shell| shell.read_with(cx, |shell, _| shell.debug_update()).ok())
         .unwrap_or(Value::Null);
-    let yolo_resumed = crate::ui::shell::current()
-        .and_then(|shell| shell.read_with(cx, |shell, _| shell.debug_yolo_card()).ok())
-        .unwrap_or(Value::Null);
     Ok(json!({
-        "yoloResumed": yolo_resumed,
         "report": report,
         "crash": crash,
         "resumed": resumed,
@@ -1260,12 +1256,6 @@ fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncApp) -> Value
         reply["sealer"] = json!(crate::state::sealer_kind().as_str());
         reply["keychainCalls"] = json!(crate::mac::keychain::keychain_calls());
         reply["notice"] = json!(crate::autonomy::seal_notice().map(|n| n.line()));
-        // What launch did with a ticket to resume YOLO (ADR 0037).
-        if let Value::Object(resume) = a.resume_json() {
-            for (key, value) in resume {
-                reply[key] = value;
-            }
-        }
         reply["hotkey"] = json!(crate::mac::hotkey::registered());
         reply["kept"] = json!(a.kept.ids().collect::<Vec<_>>());
         reply["protected"] = json!(a.protected_list());
@@ -1305,7 +1295,6 @@ fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncApp) -> Value
                 "modes": items.modes.iter().map(|(mode, title, checked)| json!({
                     "mode": mode.as_str(), "title": title, "checked": checked,
                 })).collect::<Vec<_>>(),
-                "ended": items.ended,
                 "userDisplays": items.user_displays,
                 "unrestricted": items.unrestricted,
             });
@@ -1668,7 +1657,6 @@ async fn debug_show(
     // a test never changes the developer's mode (ADR 0025).
     if let Some(change) = autonomy_surface(&surface) {
         use crate::autonomy::Source;
-        use agent_screen_model::autonomy::YoloEnd;
         let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
         let before = (
             crate::autonomy::mode(),
@@ -1716,8 +1704,6 @@ async fn debug_show(
                     }
                     AutonomyChange::UserDisplaysCancel => shell.close_confirm(cx),
                     AutonomyChange::Stop => shell.stop_autonomy(Source::Chord, cx),
-                    AutonomyChange::Lock => shell.yolo_ends(YoloEnd::Locked, cx),
-                    AutonomyChange::Sleep => shell.yolo_ends(YoloEnd::Slept, cx),
                 }
                 Ok(())
             })
@@ -1901,8 +1887,6 @@ enum AutonomyChange {
     UserDisplaysConfirm,
     UserDisplaysCancel,
     Stop,
-    Lock,
-    Sleep,
 }
 
 fn autonomy_surface(surface: &str) -> Option<AutonomyChange> {
@@ -1923,8 +1907,6 @@ fn autonomy_surface(surface: &str) -> Option<AutonomyChange> {
         "autonomy-yolo-confirm" => AutonomyChange::Confirm,
         "autonomy-yolo-cancel" => AutonomyChange::Cancel,
         "autonomy-stop" => AutonomyChange::Stop,
-        "autonomy-lock" => AutonomyChange::Lock,
-        "autonomy-sleep" => AutonomyChange::Sleep,
         _ => return None,
     })
 }

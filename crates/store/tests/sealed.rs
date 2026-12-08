@@ -299,105 +299,67 @@ fn a_take_and_a_put_at_once_never_retire_the_new_row() {
     }
 }
 
-fn ticket(issued_ms: u64) -> agent_screen_model::yolo_resume::Ticket {
-    agent_screen_model::yolo_resume::Ticket {
-        issued_ms,
-        boot: "boot-a".into(),
-        session: "session-a".into(),
-        from_version: "0.9.0".into(),
-        reason: agent_screen_model::yolo_resume::Reason::Update,
+#[derive(Debug, PartialEq, Eq, Clone)]
+struct Other(String);
+
+impl Record for Other {
+    const KEY: &'static str = "other";
+    const SCOPE: Scope = Scope::Instance;
+    fn decode(text: &str) -> Option<Self> {
+        Some(Other(text.into()))
+    }
+    fn encode(&self) -> String {
+        self.0.clone()
     }
 }
 
-fn ticket_row(dir: &std::path::Path) -> Option<(String, Option<Vec<u8>>)> {
+fn grant_row(dir: &std::path::Path) -> Option<(String, Option<Vec<u8>>)> {
     db(dir)
         .query_row(
-            "SELECT value, seal FROM record WHERE key = 'yolo-resume'",
+            "SELECT value, seal FROM record WHERE key = 'grant'",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .ok()
 }
 
-fn put_ticket_row(dir: &std::path::Path, value: &str, seal: Option<&[u8]>) {
-    db(dir)
-        .execute(
-            "INSERT INTO record (key, value, seal, updated_ms) VALUES ('yolo-resume', ?1, ?2, 0)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, seal = excluded.seal",
-            rusqlite::params![value, seal],
-        )
-        .unwrap();
-}
-
 #[test]
-fn a_yolo_ticket_is_taken_once_and_a_copy_put_back_is_stale() {
-    use agent_screen_model::yolo_resume::Ticket;
-    let dir = folder("ticket-take");
-    let store = Store::open(&dir, Some("t"));
-    let sealer = FileSealer::open(&dir, Some("t"));
-    assert_eq!(store.take_sealed::<Ticket>(&sealer), Sealed::Missing);
-    let t = ticket(1_800_000_000_000);
-    assert!(store.put_sealed(&t, &sealer));
-    let (value, seal) = ticket_row(&dir).expect("the ticket's row");
-    assert!(seal.is_some());
-    assert_eq!(Ticket::from_json(&value), Some(t.clone()));
-    // A new handle, as the next launch, reads it once.
-    let next = Store::open(&dir, Some("t"));
-    let next_sealer = FileSealer::open(&dir, Some("t"));
-    assert_eq!(next.take_sealed::<Ticket>(&next_sealer), Sealed::Good(t));
-    assert_eq!(ticket_row(&dir), None);
-    assert_eq!(next.take_sealed::<Ticket>(&next_sealer), Sealed::Missing);
-    // The row copied back before the launch replays as stale.
-    put_ticket_row(&dir, &value, seal.as_deref());
-    assert_eq!(
-        next.take_sealed::<Ticket>(&next_sealer),
-        Sealed::Rejected {
-            why: Check::Stale,
-            raw: value
-        }
-    );
-    assert_eq!(ticket_row(&dir), None);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn retiring_a_yolo_ticket_removes_it_and_voids_every_copy() {
-    use agent_screen_model::yolo_resume::Ticket;
-    let dir = folder("ticket-retire");
+fn retiring_a_sealed_record_removes_it_and_voids_every_copy() {
+    let dir = folder("retire");
     let store = Store::open(&dir, Some("t"));
     let sealer = FileSealer::open(&dir, Some("t"));
     // Nothing to retire still retires the domain.
-    assert!(store.retire_sealed::<Ticket>(&sealer));
-    assert!(store.put_sealed(&ticket(1), &sealer));
-    let (value, seal) = ticket_row(&dir).expect("the ticket's row");
-    assert!(store.retire_sealed::<Ticket>(&sealer));
-    assert_eq!(ticket_row(&dir), None);
-    assert_eq!(store.get_sealed::<Ticket>(&sealer), Sealed::Missing);
-    put_ticket_row(&dir, &value, seal.as_deref());
+    assert!(store.retire_sealed::<Grant>(&sealer));
+    assert!(store.put_sealed(&Grant("one".into()), &sealer));
+    let (value, seal) = grant_row(&dir).expect("the record's row");
+    assert!(store.retire_sealed::<Grant>(&sealer));
+    assert_eq!(grant_row(&dir), None);
+    assert_eq!(store.get_sealed::<Grant>(&sealer), Sealed::Missing);
+    // A copy of the row put back is stale.
+    put_row(&dir, &value, seal.as_deref());
     assert_eq!(
-        store.take_sealed::<Ticket>(&sealer),
-        Sealed::Rejected {
-            why: Check::Stale,
-            raw: value
-        }
+        store.take_sealed::<Grant>(&sealer),
+        rejected(Check::Stale, &value)
     );
-    // A ticket written after the retire is good again.
-    let fresh = ticket(2);
-    assert!(store.put_sealed(&fresh, &sealer));
-    assert_eq!(store.take_sealed::<Ticket>(&sealer), Sealed::Good(fresh));
-    // Retiring leaves other records alone.
-    assert!(store.put_sealed(&Grant("auto".into()), &sealer));
-    assert!(store.retire_sealed::<Ticket>(&sealer));
+    // A record written after the retire is good again.
+    assert!(store.put_sealed(&Grant("two".into()), &sealer));
     assert_eq!(
-        store.get_sealed::<Grant>(&sealer),
-        Sealed::Good(Grant("auto".into()))
+        store.take_sealed::<Grant>(&sealer),
+        Sealed::Good(Grant("two".into()))
+    );
+    // Retiring leaves other records alone.
+    assert!(store.put_sealed(&Other("auto".into()), &sealer));
+    assert!(store.retire_sealed::<Grant>(&sealer));
+    assert_eq!(
+        store.get_sealed::<Other>(&sealer),
+        Sealed::Good(Other("auto".into()))
     );
     // Without a key the row still goes, and the answer says it failed.
-    assert!(store.put_sealed(&ticket(3), &sealer));
+    assert!(store.put_sealed(&Grant("three".into()), &sealer));
     let blocked = dir.join("blocked");
     std::fs::write(&blocked, b"").unwrap();
     let keyless = FileSealer::open(&blocked, Some("t"));
-    assert!(!store.retire_sealed::<Ticket>(&keyless));
-    assert_eq!(ticket_row(&dir), None);
+    assert!(!store.retire_sealed::<Grant>(&keyless));
+    assert_eq!(grant_row(&dir), None);
     let _ = std::fs::remove_dir_all(&dir);
 }

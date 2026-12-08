@@ -2,7 +2,7 @@
 
 Accepted, 2026-12-08. Builds on [ADR 0025](0025-autonomy-modes.md), [ADR 0032](0032-user-displays-and-unrestricted-mode.md) and [ADR 0035](0035-one-sqlite-store-for-app-state.md).
 
-The Autonomy Mode, Allow agents on your screens and No restrictions live in the `autonomy` record of the instance's store. Anything running as the user could write that row: an agent's shell with `sqlite3`, a script, a copy of an older database. One write gave the next launch Auto with No restrictions on, and no tool call ever crossed Agent Screen. ADR 0025 accepted that as the trust MCP config files already rest on. No restrictions (ADR 0032) raised the stakes: the row now lifts every block Agent Screen has.
+The Autonomy Mode (YOLO included, which stays on across restarts), Allow agents on your screens and No restrictions live in the `autonomy` record of the instance's store. Anything running as the user could write that row: an agent's shell with `sqlite3`, a script, a copy of an older database. One write gave the next launch Auto with No restrictions on, and no tool call ever crossed Agent Screen. ADR 0025 accepted that as the trust MCP config files already rest on. No restrictions (ADR 0032) raised the stakes: the row now lifts every block Agent Screen has.
 
 Release builds could also be started with `AGENTSCREEN_DEBUG=1`, which turned on every debug control method, among them `debugAutonomy` and the `autonomy-*` and `input-queue-allow` surfaces of `debugShow`, which stand in for the user's own clicks.
 
@@ -38,7 +38,7 @@ At launch the app reads the record with `get_sealed`:
 
 - `Good`: the setting as saved.
 - `Missing`: the default, Ask.
-- `Rejected`: `Setting::unsealed`: Ask, both switches off, YOLO off, keeping only the apps the user added to the Protected Apps, which only ever protect more. Unless the key is missing, the reset is saved sealed at once. When the rejected row granted more than that, Settings' Autonomy pane says so this launch: "reset to Ask after this update" for a row from before seals, "couldn't be verified and were reset to Ask" for a forged or stale row or a missing key.
+- `Rejected`: `Setting::unsealed`: Ask, both switches off, never Auto or YOLO whatever the row says, keeping only the apps the user added to the Protected Apps, which only ever protect more. Unless the key is missing, the reset is saved sealed at once. When the rejected row granted more than that, Settings' Autonomy pane says so this launch: "reset to Ask after this update" for a row from before seals, "couldn't be verified and were reset to Ask" for a forged or stale row or a missing key.
 
 So the first launch after this change turns Auto, Allow agents on your screens and No restrictions off once: earlier versions wrote no seal, and an unsealed row can't be told from one an agent wrote.
 

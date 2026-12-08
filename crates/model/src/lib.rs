@@ -80,7 +80,6 @@ pub mod viewer_press;
 pub mod wallpaper;
 pub mod watch;
 pub mod window_turn;
-pub mod yolo_resume;
 
 pub mod diagnostics;
 pub mod peek;

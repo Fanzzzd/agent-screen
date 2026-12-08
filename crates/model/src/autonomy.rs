@@ -5,8 +5,9 @@
 //! and uses the pointer and keyboard while the hands are At Rest. YOLO
 //! takes them at once.
 //!
-//! Only the user changes the mode, in Agent Screen's own UI. Ask and Auto
-//! are stored; YOLO lives in memory and ends with the sitting.
+//! Only the user changes the mode, in Agent Screen's own UI. Every mode is
+//! stored sealed (ADR 0036), YOLO too, and stays until the user picks
+//! another or presses Stop.
 
 use crate::model::WindowId;
 use crate::user_activity::Hands;
@@ -46,69 +47,12 @@ impl Mode {
     }
 }
 
-/// What is stored: never YOLO.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum Base {
-    #[default]
-    Ask,
-    Auto,
-}
-
-impl Base {
-    pub fn mode(self) -> Mode {
-        match self {
-            Base::Ask => Mode::Ask,
-            Base::Auto => Mode::Auto,
-        }
-    }
-}
-
-/// Why YOLO ended, for one line of copy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum YoloEnd {
-    Locked,
-    Slept,
-    SwitchedOut,
-    Restarted,
-    Stopped,
-}
-
-impl YoloEnd {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            YoloEnd::Locked => "locked",
-            YoloEnd::Slept => "slept",
-            YoloEnd::SwitchedOut => "switchedOut",
-            YoloEnd::Restarted => "restarted",
-            YoloEnd::Stopped => "stopped",
-        }
-    }
-
-    pub fn parse(name: &str) -> Option<YoloEnd> {
-        match name {
-            "locked" => Some(YoloEnd::Locked),
-            "slept" => Some(YoloEnd::Slept),
-            "switchedOut" => Some(YoloEnd::SwitchedOut),
-            "restarted" => Some(YoloEnd::Restarted),
-            "stopped" => Some(YoloEnd::Stopped),
-            _ => None,
-        }
-    }
-
-    /// YOLO ended by itself, which Settings says once: not on Stop, which
-    /// the user did.
-    pub fn by_itself(self) -> bool {
-        self != YoloEnd::Stopped
-    }
-}
-
-/// The user's setting.
+/// The user's setting, saved sealed (ADR 0036). Every mode is saved,
+/// YOLO too: it stays on across a lock, sleep, a user switch and a
+/// restart until the user picks another mode or presses Stop.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Setting {
-    pub base: Base,
-    /// Memory only.
-    pub yolo: bool,
-    pub yolo_ended: Option<YoloEnd>,
+    pub mode: Mode,
     /// The bundle ids the user added to the Protected Apps.
     pub protected: BTreeSet<String>,
     /// Whether agents may attach to the user's physical screens (`use_display`).
@@ -122,31 +66,13 @@ pub struct Setting {
 
 impl Setting {
     pub fn mode(&self) -> Mode {
-        if self.yolo {
-            Mode::Yolo
-        } else {
-            self.base.mode()
-        }
+        self.mode
     }
 
-    /// The user picked `mode`. YOLO keeps the stored mode under it; only
-    /// the confirmation in Settings calls it with YOLO.
+    /// The user picked `mode`. Only the confirmation in Settings calls it
+    /// with YOLO.
     pub fn choose(&mut self, mode: Mode) {
-        match mode {
-            Mode::Ask | Mode::Auto => {
-                self.base = if mode == Mode::Ask {
-                    Base::Ask
-                } else {
-                    Base::Auto
-                };
-                self.yolo = false;
-                self.yolo_ended = None;
-            }
-            Mode::Yolo => {
-                self.yolo = true;
-                self.yolo_ended = None;
-            }
-        }
+        self.mode = mode;
     }
 
     pub fn set_user_displays(&mut self, on: bool) {
@@ -159,56 +85,25 @@ impl Setting {
 
     /// Stop: the chord, the Input Bar's Stop or the menu's. Always Ask.
     pub fn stop(&mut self) {
-        if self.yolo {
-            self.yolo_ended = Some(YoloEnd::Stopped);
-        }
-        self.yolo = false;
-        self.base = Base::Ask;
+        self.mode = Mode::Ask;
     }
 
-    /// YOLO ended by itself: the stored mode applies again. False when it
-    /// was not on.
-    pub fn end_yolo(&mut self, why: YoloEnd) -> bool {
-        if !self.yolo {
-            return false;
-        }
-        self.yolo = false;
-        self.yolo_ended = Some(why);
-        true
-    }
-
-    /// YOLO comes back on after Agent Screen's own update restart (ADR
-    /// 0037), as the user left it: on, with the stored mode under it. The
-    /// record it writes is the one it wrote while YOLO was on before.
-    pub fn resume_yolo(&mut self) {
-        self.yolo = true;
-        self.yolo_ended = None;
-    }
-
-    /// What the file holds. `yolo` is never written: while it is on the
-    /// file says it ended on a restart, which a clean end overwrites, so
-    /// after a crash or an update that line is true.
+    /// What the record holds.
     pub fn to_json(&self) -> Value {
-        let ended = if self.yolo {
-            Some(YoloEnd::Restarted)
-        } else {
-            self.yolo_ended
-        };
         json!({
-            "mode": self.base.mode().as_str(),
+            "mode": self.mode.as_str(),
             "protected": self.protected.iter().collect::<Vec<_>>(),
-            "yoloEnded": ended.map(YoloEnd::as_str),
             "allowUserDisplays": self.user_displays,
             "unrestricted": self.unrestricted,
         })
     }
 
-    /// A file that says YOLO, an unknown mode or unreadable JSON loads as
-    /// Ask. So does one whose Protected Apps can't be read, with only the
-    /// built-in ones: a damaged list never leaves Auto acting on apps the
-    /// user protected. Auto also needs its whole record, as `to_json`
-    /// writes it: a file missing `protected` or `yoloEnded`, or with
-    /// `yoloEnded` unreadable, loads as Ask.
+    /// An unknown mode or unreadable JSON loads as Ask. So does a record
+    /// whose Protected Apps can't be read, with only the built-in ones: a
+    /// damaged list never leaves Auto or YOLO acting on apps the user
+    /// protected. Auto and YOLO also need `protected`, as `to_json` writes
+    /// it: a record without it loads as Ask with both switches off. The
+    /// `yoloEnded` field of older versions is ignored.
     pub fn from_json(text: &str) -> Setting {
         let Ok(value) = serde_json::from_str::<Value>(text) else {
             return Setting::default();
@@ -240,43 +135,27 @@ impl Setting {
         let Some(user_displays) = user_displays else {
             return Setting::default();
         };
-        let Some(mode_str) = value.get("mode").and_then(Value::as_str) else {
+        let Some(mode) = value
+            .get("mode")
+            .and_then(Value::as_str)
+            .and_then(Mode::parse)
+        else {
             return Setting::default();
         };
-        if !matches!(mode_str, "ask" | "auto" | "yolo") {
-            return Setting::default();
-        }
-        let yolo_ended = match value.get("yoloEnded") {
-            None => None,
-            Some(Value::Null) => Some(None),
-            Some(Value::String(end)) => match YoloEnd::parse(end) {
-                Some(parsed) => Some(Some(parsed)),
-                None => return Setting::default(),
-            },
-            Some(_) => return Setting::default(),
-        };
-        let whole = value.get("protected").is_some() && yolo_ended.is_some();
-        let base = match mode_str {
-            "auto" if whole => Base::Auto,
-            _ => Base::Ask,
-        };
-        let user_displays = matches!(mode_str, "ask" | "auto") && whole && user_displays;
-        let unrestricted = matches!(mode_str, "ask" | "auto") && whole && unrestricted;
-        let yolo_ended = yolo_ended.flatten();
+        let whole = value.get("protected").is_some();
+        let mode = if whole { mode } else { Mode::Ask };
         Setting {
-            base,
-            yolo: false,
-            yolo_ended,
+            mode,
             protected,
-            user_displays,
-            unrestricted,
+            user_displays: whole && user_displays,
+            unrestricted: whole && unrestricted,
         }
     }
 
     /// The setting for a record whose seal didn't check (ADR 0036): Ask,
-    /// agents off the user's screens, restrictions on, YOLO off. Only the
-    /// apps the user added to the Protected Apps stay, when `raw` names
-    /// them: they only ever protect more.
+    /// agents off the user's screens, restrictions on. Never Auto or YOLO,
+    /// whatever `raw` says. Only the apps the user added to the Protected
+    /// Apps stay, when `raw` names them: they only ever protect more.
     pub fn unsealed(raw: Option<&str>) -> Setting {
         let protected = raw
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
@@ -766,9 +645,7 @@ mod tests {
         let raw = r#"{"mode":"auto","protected":["com.example.bank"," ",7],"yoloEnded":null,"allowUserDisplays":true,"unrestricted":true}"#;
         let setting = Setting::unsealed(Some(raw));
         assert_eq!(setting.mode(), Mode::Ask);
-        assert_eq!(setting.base, Base::Ask);
-        assert!(!setting.yolo && !setting.user_displays && !setting.unrestricted);
-        assert_eq!(setting.yolo_ended, None);
+        assert!(!setting.user_displays && !setting.unrestricted);
         assert_eq!(
             setting.protected.iter().collect::<Vec<_>>(),
             ["com.example.bank"]
@@ -784,25 +661,15 @@ mod tests {
     }
 
     #[test]
-    fn resumed_yolo_writes_what_yolo_wrote_before_the_restart() {
-        let mut before = Setting::default();
-        before.choose(Mode::Auto);
-        before.choose(Mode::Yolo);
-        let on_disk = before.to_json();
-        assert_eq!(on_disk["yoloEnded"], "restarted");
-        assert_eq!(on_disk["mode"], "auto");
-
-        // The next launch reads the record without YOLO, then resumes it.
-        let mut after = Setting::from_json(&on_disk.to_string());
-        assert_eq!(after.mode(), Mode::Auto);
-        assert_eq!(after.yolo_ended, Some(YoloEnd::Restarted));
-        after.resume_yolo();
-        assert_eq!(after.mode(), Mode::Yolo);
-        assert_eq!(after.yolo_ended, None);
-        // The record never says YOLO, and a plain quit still reads as a
-        // restart that ended it.
-        assert_eq!(after.to_json(), on_disk);
-        assert_eq!(after, before);
+    fn an_unsealed_yolo_record_never_loads_as_yolo() {
+        let raw = r#"{"mode":"yolo","allowUserDisplays":true,"unrestricted":true,"protected":["com.example.bank"]}"#;
+        let setting = Setting::unsealed(Some(raw));
+        assert_eq!(setting.mode(), Mode::Ask);
+        assert!(!setting.user_displays && !setting.unrestricted);
+        assert_eq!(
+            setting.protected.iter().collect::<Vec<_>>(),
+            ["com.example.bank"]
+        );
     }
 
     #[test]
@@ -1195,26 +1062,40 @@ mod tests {
     }
 
     #[test]
-    fn yolo_is_never_stored() {
+    fn yolo_is_stored_and_survives_a_restart() {
         let mut s = Setting::default();
         s.choose(Mode::Auto);
         s.choose(Mode::Yolo);
         let text = s.to_json().to_string();
-        assert!(!text.contains("yolo\""), "{text}");
-        assert_eq!(s.to_json()["mode"], "auto");
-        // While YOLO is on, the file says it ended on a restart.
-        assert_eq!(s.to_json()["yoloEnded"], "restarted");
-        let loaded = Setting::from_json(&text);
-        assert_eq!(loaded.mode(), Mode::Auto);
-        assert_eq!(loaded.yolo_ended, Some(YoloEnd::Restarted));
+        assert_eq!(s.to_json()["mode"], "yolo");
+        assert!(s.to_json().get("yoloEnded").is_none(), "{text}");
+        assert_eq!(Setting::from_json(&text), s);
+        assert_eq!(Setting::from_json(&text).mode(), Mode::Yolo);
     }
 
     #[test]
-    fn a_file_that_says_yolo_loads_as_ask() {
-        let s = Setting::from_json(r#"{"mode":"yolo","protected":["com.example.bank"]}"#);
-        assert_eq!(s.mode(), Mode::Ask);
-        assert!(s.protected.contains("com.example.bank"));
-        assert_eq!(Setting::from_json(r#"{"mode":"turbo"}"#).mode(), Mode::Ask);
+    fn a_record_with_the_old_yolo_ended_field_still_loads() {
+        for text in [
+            r#"{"mode":"auto","protected":["com.example.bank"],"yoloEnded":"restarted"}"#,
+            r#"{"mode":"auto","protected":["com.example.bank"],"yoloEnded":null}"#,
+            r#"{"mode":"auto","protected":["com.example.bank"],"yoloEnded":"later"}"#,
+        ] {
+            let s = Setting::from_json(text);
+            assert_eq!(s.mode(), Mode::Auto, "{text}");
+            assert!(s.protected.contains("com.example.bank"), "{text}");
+        }
+    }
+
+    #[test]
+    fn unknown_modes_load_as_ask() {
+        for text in [
+            r#"{"mode":"turbo","protected":["com.example.bank"]}"#,
+            r#"{"mode":"YOLO","protected":[]}"#,
+            r#"{"mode":7,"protected":[]}"#,
+            r#"{"protected":[]}"#,
+        ] {
+            assert_eq!(Setting::from_json(text), Setting::default(), "{text}");
+        }
     }
 
     #[test]
@@ -1226,59 +1107,14 @@ mod tests {
 
     #[test]
     fn stop_returns_to_ask_from_auto_and_from_yolo() {
-        let mut s = Setting::default();
-        s.choose(Mode::Auto);
-        s.stop();
-        assert_eq!(s.mode(), Mode::Ask);
-        assert_eq!(s.yolo_ended, None);
-        s.choose(Mode::Auto);
-        s.choose(Mode::Yolo);
-        s.stop();
-        assert_eq!(s.mode(), Mode::Ask);
-        assert_eq!(s.base, Base::Ask);
-        assert_eq!(s.yolo_ended, Some(YoloEnd::Stopped));
-        let loaded = Setting::from_json(&s.to_json().to_string());
-        assert_eq!(loaded.yolo_ended, Some(YoloEnd::Stopped));
-        // Settings shows no line for it: the user did it.
-        assert!(!YoloEnd::Stopped.by_itself());
-    }
-
-    #[test]
-    fn yolo_ends_on_lock_sleep_and_switch_and_keeps_the_stored_mode() {
-        for (base, why) in [
-            (Mode::Ask, YoloEnd::Locked),
-            (Mode::Auto, YoloEnd::Slept),
-            (Mode::Auto, YoloEnd::SwitchedOut),
-        ] {
+        for mode in [Mode::Auto, Mode::Yolo] {
             let mut s = Setting::default();
-            s.choose(base);
-            s.choose(Mode::Yolo);
-            assert!(s.end_yolo(why));
-            assert_eq!(s.mode(), base);
-            assert_eq!(s.yolo_ended, Some(why));
-            assert_eq!(s.to_json()["yoloEnded"], why.as_str());
-            // Not on: nothing ends.
-            assert!(!s.end_yolo(YoloEnd::Locked));
-            assert_eq!(s.yolo_ended, Some(why));
+            s.choose(mode);
+            s.stop();
+            assert_eq!(s.mode(), Mode::Ask);
+            let loaded = Setting::from_json(&s.to_json().to_string());
+            assert_eq!(loaded.mode(), Mode::Ask);
         }
-        // The line stays until the next change of mode.
-        let mut s = Setting::default();
-        s.choose(Mode::Yolo);
-        s.end_yolo(YoloEnd::Locked);
-        s.choose(Mode::Ask);
-        assert_eq!(s.yolo_ended, None);
-    }
-
-    #[test]
-    fn choosing_yolo_keeps_the_stored_mode() {
-        let mut s = Setting::default();
-        s.choose(Mode::Auto);
-        s.choose(Mode::Yolo);
-        assert_eq!(s.mode(), Mode::Yolo);
-        assert_eq!(s.base, Base::Auto);
-        s.choose(Mode::Ask);
-        assert_eq!(s.mode(), Mode::Ask);
-        assert!(!s.yolo);
     }
 
     #[test]
@@ -1317,22 +1153,11 @@ mod tests {
         for mode in [Mode::Ask, Mode::Auto, Mode::Yolo] {
             assert_eq!(Mode::parse(mode.as_str()), Some(mode));
         }
-        for end in [
-            YoloEnd::Locked,
-            YoloEnd::Slept,
-            YoloEnd::SwitchedOut,
-            YoloEnd::Restarted,
-            YoloEnd::Stopped,
-        ] {
-            assert_eq!(YoloEnd::parse(end.as_str()), Some(end));
-        }
     }
 
     #[test]
     fn a_damaged_protected_list_fails_closed() {
-        let ok = Setting::from_json(
-            r#"{"mode":"auto","protected":["com.example.bank"," "],"yoloEnded":null}"#,
-        );
+        let ok = Setting::from_json(r#"{"mode":"auto","protected":["com.example.bank"," "]}"#);
         assert_eq!(ok.mode(), Mode::Auto);
         assert_eq!(ok.protected.len(), 1);
         for text in [
@@ -1342,6 +1167,7 @@ mod tests {
             r#"{"mode":"auto","protected":{"a":1}}"#,
             r#"{"mode":"auto"}"#,
             r#"{"mode":"auto","yoloEnded":null}"#,
+            r#"{"mode":"yolo","allowUserDisplays":true}"#,
             r#"["auto"]"#,
             "{\"mode\":\"auto\"",
             r#"{"mode":"yolo"}"#,
@@ -1351,8 +1177,6 @@ mod tests {
             assert_eq!(s.mode(), Mode::Ask, "{text}");
             assert!(s.protected.is_empty(), "{text}");
         }
-        let odd = Setting::from_json(r#"{"mode":"auto","protected":["x"],"yoloEnded":"later"}"#);
-        assert_eq!(odd.mode(), Mode::Ask);
     }
 
     #[test]
@@ -1574,25 +1398,26 @@ mod tests {
         assert_eq!(legacy.mode(), Mode::Auto);
         assert!(!legacy.user_displays);
         assert!(!legacy.unrestricted);
-        // Malformed boolean, unknown mode, or malformed yoloEnded fails closed across all fields.
+        // Malformed boolean or unknown mode fails closed across all fields.
         for bad in [
             r#"{"mode":"auto","protected":[],"yoloEnded":null,"allowUserDisplays":"yes"}"#,
             r#"{"mode":"auto","protected":[],"yoloEnded":null,"userDisplays":"yes"}"#,
             r#"{"mode":"auto","protected":[],"yoloEnded":null,"unrestricted":1}"#,
             r#"{"mode":"turbo","protected":[],"yoloEnded":null,"allowUserDisplays":true,"unrestricted":true}"#,
-            r#"{"mode":"auto","protected":[],"yoloEnded":"later","allowUserDisplays":true,"unrestricted":true}"#,
-            r#"{"mode":"auto","protected":[],"yoloEnded":123,"allowUserDisplays":true,"unrestricted":true}"#,
         ] {
             let loaded = Setting::from_json(bad);
             assert_eq!(loaded, Setting::default(), "{bad}");
         }
-        // Incomplete/yolo records also clear user_displays and unrestricted.
+        // A whole YOLO record keeps both switches; one without `protected`
+        // loads as Ask with both off.
         let yolo_file = Setting::from_json(
-            r#"{"mode":"yolo","protected":[],"yoloEnded":null,"allowUserDisplays":true,"unrestricted":true}"#,
+            r#"{"mode":"yolo","protected":[],"allowUserDisplays":true,"unrestricted":true}"#,
         );
-        assert_eq!(yolo_file.mode(), Mode::Ask);
-        assert!(!yolo_file.user_displays);
-        assert!(!yolo_file.unrestricted);
+        assert_eq!(yolo_file.mode(), Mode::Yolo);
+        assert!(yolo_file.user_displays && yolo_file.unrestricted);
+        let partial =
+            Setting::from_json(r#"{"mode":"yolo","allowUserDisplays":true,"unrestricted":true}"#);
+        assert_eq!(partial, Setting::default());
     }
 
     #[test]
@@ -1600,17 +1425,10 @@ mod tests {
         let mut s = Setting::default();
         s.choose(Mode::Yolo);
         s.set_unrestricted(true);
-        // YOLO ends by itself; No restrictions does not.
-        for why in [YoloEnd::Locked, YoloEnd::Slept, YoloEnd::SwitchedOut] {
-            s.choose(Mode::Yolo);
-            // A restart while YOLO is on keeps it too; YOLO itself ends.
-            let saved = Setting::from_json(&s.to_json().to_string());
-            assert_eq!(saved.mode(), Mode::Ask);
-            assert_eq!(saved.yolo_ended, Some(YoloEnd::Restarted));
-            assert!(saved.unrestricted);
-            assert!(s.end_yolo(why));
-            assert!(s.unrestricted);
-        }
+        // A restart keeps both.
+        let saved = Setting::from_json(&s.to_json().to_string());
+        assert_eq!(saved.mode(), Mode::Yolo);
+        assert!(saved.unrestricted);
         // Stop leaves it on: Ask still stops input on its own.
         s.stop();
         assert_eq!(s.mode(), Mode::Ask);

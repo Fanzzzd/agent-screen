@@ -6,9 +6,8 @@
 //! - On the User Display, window tools (`placeWindow`, `setDisposition`,
 //!   `recordStart`) are refused.
 //! - No restrictions turns on only after its confirmation; Cancel leaves it
-//!   off. Once on it is saved in the e2e store and stays on through
-//!   `autonomy-lock`, Stop and a restart of the app. Only its own switch
-//!   turns it off.
+//!   off. Once on it is saved in the e2e store and stays on through Stop
+//!   and a restart of the app. Only its own switch turns it off.
 //! - Turning "Allow agents on your screens" off detaches the screen.
 //!
 //! Settings shows on the user's screen. No virtual display, no input.
@@ -33,7 +32,7 @@ fn main() -> ExitCode {
     run(|| {
         stop_test_app();
         let before = set_autonomy_file(&json!({
-            "mode": "ask", "protected": [], "yoloEnded": null,
+            "mode": "ask", "protected": [],
         }))?;
         let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test());
         if let Ok(control) = Control::connect() {
@@ -174,15 +173,6 @@ fn test() -> Result<()> {
         "the store keeps it on",
         file["unrestricted"] == true && file.get("unrestrictedEnded").is_none(),
         file.to_string(),
-    );
-
-    // A lock leaves it on.
-    show(&control, "autonomy-lock")?;
-    let s = state(&control)?;
-    check(
-        "a lock leaves No restrictions on",
-        s["unrestricted"] == true && s.get("unrestrictedEnded").is_none(),
-        s.to_string(),
     );
 
     // Stop switches to Ask and leaves it on.

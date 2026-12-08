@@ -261,8 +261,6 @@ impl Typed {
 const STOP_NONE: u8 = 0;
 /// The user pressed Stop on the Input Bar, menu, or Stop chord.
 const STOP_USER: u8 = 1;
-/// YOLO ended because the Mac locked, slept, or switched sessions.
-const STOP_REVOKED: u8 = 2;
 
 /// Stop signal during a Keyboard Borrow: `type_keys` reads it during setup
 /// and before each key.
@@ -277,14 +275,6 @@ pub fn stop_typing() {
     });
 }
 
-/// YOLO ended (lock, sleep, or session switch): stop the borrow without
-/// blaming it on a user Stop press. Never overwrites a user Stop press.
-pub fn stop_typing_revoked() {
-    super::armed_hold::with_state_lock(|| {
-        let _ = STOP.compare_exchange(STOP_NONE, STOP_REVOKED, Ordering::SeqCst, Ordering::SeqCst);
-    });
-}
-
 /// A borrow begins, before the bar shows its Stop: a Stop from an earlier
 /// one doesn't stop it.
 pub fn clear_stop() {
@@ -296,7 +286,6 @@ pub fn clear_stop() {
 fn stop_signal() -> Option<BorrowStop> {
     match STOP.load(Ordering::SeqCst) {
         STOP_USER => Some(BorrowStop::Halted),
-        STOP_REVOKED => Some(BorrowStop::Revoked),
         _ => None,
     }
 }
@@ -1655,13 +1644,12 @@ impl Desk for Mac {
     }
 
     fn revoked(&mut self) -> bool {
-        STOP.load(Ordering::SeqCst) == STOP_REVOKED
+        false
     }
 
     fn stop_flags(&mut self) -> (bool, bool) {
         match STOP.load(Ordering::SeqCst) {
             STOP_USER => (true, false),
-            STOP_REVOKED => (false, true),
             _ => (false, false),
         }
     }
@@ -1770,9 +1758,8 @@ impl Desk for Mac {
             return Ok(());
         }
         // Even without an armed hold (Ask mode), hold `armed_hold::STATE`
-        // across `authorize` + `CGEvent::post` so `stop_typing()` /
-        // `stop_typing_revoked()` can never race between loading `STOP` and
-        // posting the key-down event.
+        // across `authorize` + `CGEvent::post` so `stop_typing()` can never
+        // race between loading `STOP` and posting the key-down event.
         let mut stop_out = None;
         super::armed_hold::with_state_lock(|| {
             if let Some(stop) = authorize(self, true, false, false) {

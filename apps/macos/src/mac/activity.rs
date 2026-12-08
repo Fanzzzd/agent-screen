@@ -4,11 +4,9 @@
 //! which windows are In Use and whether the hands are At Rest. It runs only
 //! while the mode is Auto; Ask and YOLO read one sample at decision time.
 //!
-//! Also here: the lock, sleep and session observers that end YOLO, and the
-//! e2e instance's override of the sample (`debugActivity`).
+//! Also here: the e2e instance's override of the sample (`debugActivity`).
 // The crossings that read it arrive in the next commits.
 
-use agent_screen_model::autonomy::YoloEnd;
 use agent_screen_model::user_activity::{Hands, SAMPLE_MS, Sample, Tracker, WAITING_SAMPLE_MS};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -526,51 +524,4 @@ fn display_sleep_pids() -> BTreeSet<i32> {
         }
     }
     pids
-}
-
-/// Observe the screen locking, the Mac sleeping and the user session being
-/// switched out: each ends YOLO.
-pub fn watch_session() {
-    use super::native::{Native, send};
-    use block2::RcBlock;
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2_foundation::{NSNotification, NSOperationQueue, NSString};
-    use std::ptr::NonNull;
-    let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace().notificationCenter();
-    for (name, why) in [
-        (
-            unsafe { objc2_app_kit::NSWorkspaceWillSleepNotification },
-            YoloEnd::Slept,
-        ),
-        (
-            unsafe { objc2_app_kit::NSWorkspaceSessionDidResignActiveNotification },
-            YoloEnd::SwitchedOut,
-        ),
-    ] {
-        let block = RcBlock::new(move |_: NonNull<NSNotification>| send(Native::YoloEnds(why)));
-        let observer = unsafe {
-            workspace.addObserverForName_object_queue_usingBlock(
-                Some(name),
-                None,
-                Some(&NSOperationQueue::mainQueue()),
-                &block,
-            )
-        };
-        let observer: Retained<AnyObject> = observer.into();
-        super::native::keep(observer);
-    }
-    let distributed = objc2_foundation::NSDistributedNotificationCenter::defaultCenter();
-    let locked = NSString::from_str("com.apple.screenIsLocked");
-    let block = RcBlock::new(|_: NonNull<NSNotification>| send(Native::YoloEnds(YoloEnd::Locked)));
-    let observer = unsafe {
-        distributed.addObserverForName_object_queue_usingBlock(
-            Some(&locked),
-            None,
-            Some(&NSOperationQueue::mainQueue()),
-            &block,
-        )
-    };
-    let observer: Retained<AnyObject> = observer.into();
-    super::native::keep(observer);
 }
