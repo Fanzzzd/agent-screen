@@ -3199,6 +3199,12 @@ fn launch_reason(reply: &Value) -> Value {
                 "no_new_window" => {
                     "The app was already running with a window open on the user's screen, and its menus have no command that opens a plain new window, as in Calculator or Notes; nothing was created or moved. Call place_window with the app's name: Agent Screen asks the user for that window. A closed, minimized, hidden or other-Space window would have come onto your display by itself. Once all its windows are on your display, launch_app with open opens a URL in its window."
                 }
+                "reopen_failed" => {
+                    "The app is running with no window open anywhere, and reopening it in the background (the reopen event, open -g, then its Window menu) showed none; nothing moved. Call launch_app again in a few seconds, or launch_app with open to have it open a file or URL in a new window."
+                }
+                "reopen_needs_consent" => {
+                    "The app is running with no window open, and its window is a Protected App's or one the user keeps or took back, so Agent Screen didn't reopen it without their word; nothing moved. Ask the user to open it, then call place_window with the app's name: Agent Screen asks them for it."
+                }
                 "menus_unreadable" => {
                     "The app was already running with a window open on the user's screen, and Agent Screen couldn't read or use its menus, so it didn't ask for a window; nothing moved. Call place_window with the app's name: Agent Screen asks the user for that window. Once all its windows are on your display, launch_app with open opens a URL in its window."
                 }
@@ -3879,6 +3885,8 @@ mod tests {
             "menus_unreadable",
             "still_opening",
             "just_started",
+            "reopen_failed",
+            "reopen_needs_consent",
         ] {
             let none = launch_output(
                 &json!({ "wasRunning": reason != "still_starting", "reason": reason }),
@@ -3904,6 +3912,13 @@ mod tests {
                 "{note}"
             );
         }
+        // A failed reopen says the app has no open window, and never sends
+        // the agent to the user.
+        let reopen = launch_output(&json!({ "wasRunning": true, "reason": "reopen_failed" }));
+        let note = reopen["note"].as_str().unwrap();
+        assert!(note.contains("no window open"), "{note}");
+        assert!(!note.contains("on the user's screen"), "{note}");
+        assert!(!note.to_lowercase().contains("ask the user"), "{note}");
         let alone = launch_output(&json!({ "wasRunning": true, "reason": "no_new_window" }));
         assert!(alone.get("turns").is_none());
         let shared = launch_output(&json!({

@@ -664,21 +664,28 @@ fn in_place_steps_if(
 
 /// Bring a window on another macOS Space onto `display`'s Space, as the
 /// window server's bridged move does, without switching the user's Space
-/// (#413), then onto the display. A window that doesn't come on screen
-/// there is one its app keeps closed, as WeChat's dead login window: it
-/// goes back to the Space it was on. Blocking.
+/// (#413), then onto the display. The Space is the one the display shows
+/// (`spaces::target_space`): matched by UUID, or the one "Main" entry while
+/// the displays share one Space, and never a fullscreen Space or one an app
+/// made. A window that doesn't come on screen there is one its app keeps
+/// closed, as WeChat's dead login window; it goes back to the Space and
+/// frame it had, as does one that can't be moved onto the display or whose
+/// display ended meanwhile. The Space it came from, when it left one.
+/// Blocking.
 pub fn from_other_space_if(
     target: WindowTarget,
     display: DisplayId,
     still_valid: &dyn Fn() -> bool,
-) -> Result<(), String> {
+) -> Result<Option<u64>, String> {
     let window = target.window_id;
     let uuid = cg::display_uuid(display).ok_or("the display has no Spaces list entry")?;
-    let space = cg::display_spaces()
-        .and_then(|all| all.into_iter().find(|d| d.uuid == uuid))
-        .map(|d| d.current)
-        .ok_or("macOS didn't say which Space the display shows")?;
+    let all = cg::display_spaces().ok_or("macOS didn't say which Space the display shows")?;
+    let space = agent_screen_model::spaces::target_space(&all, &uuid).ok_or(
+        "the display shows a fullscreen Space now, or macOS doesn't list it: the window stays where it is",
+    )?;
     let before = cg::window_spaces(window).unwrap_or_default();
+    let back = before.first().copied().filter(|&s| s != space);
+    let frame_before = cg::window_bounds(window);
     if !still_valid() {
         return Err("the display ended".into());
     }
@@ -688,13 +695,22 @@ pub fn from_other_space_if(
     if !cg::move_window_to_space(window, space) {
         return Err("this macOS can't move another app's window between Spaces".into());
     }
+    // Back to the Space and frame it had, after a failed step.
+    let roll_back = |moved: bool| {
+        if moved
+            && let Some(frame) = frame_before
+            && let Err(e) = ax::set_frame(target, frame)
+        {
+            log::info!("recover: window {window}'s frame not restored: {e:?}");
+        }
+        if let Some(back) = back {
+            let ok = cg::move_window_to_space(window, back);
+            log::info!("recover: window {window} back to Space {back}: {ok}");
+        }
+    };
     let on_screen = || cg::on_screen_ids().contains(&window);
     if !wait_for_ms_if(800, on_screen, still_valid) {
-        if let Some(&back) = before.first()
-            && back != space
-        {
-            cg::move_window_to_space(window, back);
-        }
+        roll_back(false);
         if !still_valid() {
             return Err("the display ended".into());
         }
@@ -705,27 +721,105 @@ pub fn from_other_space_if(
     // On the display's Space it stands at its old frame: onto the display
     // at once.
     let bounds = cg::display_bounds(display);
-    ax::move_into_if(target, bounds, still_valid).map_err(|e| e.to_string())?;
-    Ok(())
+    if let Err(e) = ax::move_into_if(target, bounds, still_valid) {
+        roll_back(true);
+        return Err(e.to_string());
+    }
+    if !still_valid() {
+        roll_back(true);
+        return Err("the display ended".into());
+    }
+    Ok(back)
+}
+
+/// What `recover_if` changed to bring a window onto a display, so it can
+/// be undone, or remembered for the window's way home.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Recovered {
+    /// The frame it had in the Dock, when it came from there.
+    pub docked: Option<Rect>,
+    /// The macOS Space it came from, when it moved from another one.
+    pub space: Option<u64>,
+}
+
+impl Recovered {
+    /// Put the window back where the recovery found it: into the Dock, or
+    /// onto the Space it came from. Blocking.
+    pub fn undo(self, target: WindowTarget) {
+        if let Some(home) = self.docked
+            && let Err(e) = put_back(target, home)
+        {
+            log::warn!("window {}: {e}", target.window_id);
+        }
+        if let Some(space) = self.space {
+            let ok = cg::move_window_to_space(target.window_id, space);
+            log::info!("window {} back to Space {space}: {ok}", target.window_id);
+        }
+    }
 }
 
 /// Bring a window that isn't on the user's screen onto `display` for an
 /// agent's recovery (ADR 0007): minimized or hidden with its app, it comes
 /// out unseen (`bring_out_if`); on another Space, it moves to the display's
-/// Space (`from_other_space_if`). The frame it had in the Dock, when it came
-/// from there. Blocking.
+/// Space (`from_other_space_if`). What changed, to undo it. Blocking.
 pub fn recover_if(
     target: WindowTarget,
     display: DisplayId,
     still_valid: &dyn Fn() -> bool,
-) -> Result<Option<Rect>, String> {
+) -> Result<Recovered, String> {
     let hidden = super::app::is_hidden(target.pid);
     let minimized = ax::window_element(target).map(|w| ax::is_minimized(&w));
     match minimized {
-        Some(minimized) if hidden || minimized => bring_out_if(target, display, still_valid),
+        Some(minimized) if hidden || minimized => {
+            bring_out_if(target, display, still_valid).map(|docked| Recovered {
+                docked,
+                space: None,
+            })
+        }
         None if hidden => Err(Refusal::AppHidden.reason().into()),
-        _ => from_other_space_if(target, display, still_valid).map(|()| None),
+        _ => from_other_space_if(target, display, still_valid).map(|space| Recovered {
+            docked: None,
+            space,
+        }),
     }
+}
+
+/// Bring display `display`'s own window back onto it from out of sight
+/// (minimized, its app hidden, or on another Space), in the window's lane:
+/// not once the user took it back since `seen` (`times_returned`), while
+/// it is taken back or Kept, or once `still_valid()` turns false. A
+/// recovery that leaves it off the display, or whose display ended
+/// meanwhile, is undone. Blocking.
+pub fn recover_own_if(
+    target: WindowTarget,
+    display: DisplayId,
+    seen: u64,
+    still_valid: impl Fn() -> bool,
+) -> Result<Recovered, String> {
+    let window = target.window_id;
+    LANES.in_lane(window, || {
+        if LANES.state().count.get(&window).copied().unwrap_or(0) != seen
+            || LANES.taken_back(window)
+        {
+            return Err("the user took the window back meanwhile".into());
+        }
+        if crate::autonomy::is_kept_now(window) {
+            return Err("the user keeps the window on their screen".into());
+        }
+        if !still_valid() {
+            return Err("the display ended".into());
+        }
+        let recovered = recover_if(target, display, &still_valid)?;
+        if !still_valid() {
+            recovered.undo(target);
+            return Err("the display ended".into());
+        }
+        if !physically_on_display(display, target) {
+            recovered.undo(target);
+            return Err("it didn't come onto the display".into());
+        }
+        Ok(recovered)
+    })
 }
 
 /// The steps of `bring_out`, each recorded in `reached` before it is
@@ -2046,17 +2140,24 @@ pub fn is_users(window: u32) -> bool {
     LANES.taken_back(window) || crate::autonomy::is_kept_now(window)
 }
 
+/// place_handed_over_if's error when a recovery's window came onto the
+/// user's screen since it was chosen: it needs the user's consent now.
+pub const NOW_ON_SCREEN: &str = "the window came onto the user's screen meanwhile";
+
 /// Move a window handed over onto a display, unless it went home again
 /// since the hand-over was decided (`seen` from `times_returned`) or
 /// `still_valid()` turns false before placement (e.g. the display ended).
-/// Blocking.
+/// With `require_off_screen`, a recovery's, a window now on the user's
+/// screen stays there (`NOW_ON_SCREEN`). What the recovery of an off-screen
+/// window changed, kept for its way home. Blocking.
 pub fn place_handed_over_if(
     target: WindowTarget,
     display: DisplayId,
     screen_name: Option<&str>,
     seen: u64,
+    require_off_screen: bool,
     still_valid: impl Fn() -> bool,
-) -> Result<Option<Rect>, String> {
+) -> Result<Recovered, String> {
     LANES.in_lane(target.window_id, || {
         if LANES
             .state()
@@ -2072,33 +2173,34 @@ pub fn place_handed_over_if(
             return Err("the display ended".into());
         }
         // Off screen: minimized, hidden or on another Space, it comes onto
-        // the display (`recover_if`); from the Dock, it goes back there if
-        // it can't be placed.
-        let docked = if cg::on_screen_ids().contains(&target.window_id) {
-            None
-        } else {
+        // the display (`recover_if`); it goes back where it was if it can't
+        // be placed. A recovery's window the user can see now is theirs to
+        // give.
+        let recovered = if !cg::on_screen_ids().contains(&target.window_id) {
             recover_if(target, display, &still_valid)?
+        } else if require_off_screen && !physically_on_display(display, target) {
+            return Err(NOW_ON_SCREEN.into());
+        } else {
+            Recovered::default()
         };
         if !still_valid() {
-            if let Some(home) = docked {
-                let _ = put_back(target, home);
-            }
+            recovered.undo(target);
             return Err("the display ended".into());
         }
         let placed = place_if(target, display, screen_name, &still_valid);
-        if let (Err(error), Some(home)) = (&placed, docked) {
+        if let Err(error) = &placed
+            && recovered != Recovered::default()
+        {
             log::info!(
-                "window {} not placed ({error}); back to the Dock",
+                "window {} not placed ({error}); back where it was",
                 target.window_id
             );
-            if let Err(e) = put_back(target, home) {
-                log::warn!("window {}: {e}", target.window_id);
-            }
+            recovered.undo(target);
         }
         if placed.is_ok() || physically_on_display(display, target) {
             LANES.state().returned.remove(&target.window_id);
         }
-        placed.map(|()| docked)
+        placed.map(|()| recovered)
     })
 }
 

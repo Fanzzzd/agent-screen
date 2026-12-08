@@ -7,8 +7,10 @@
 //! 1. place_window names Field on display A: Field reopens its window
 //!    there.
 //! 2. Field closes it again (SIGHUP) while A still has its record;
-//!    launch_app names Field on display B: it reopens there.
-//! 3. Field closes it again and A ends; place_window on B reopens it.
+//!    launch_app names Field on display B: it reopens there, and A's
+//!    record moves to B.
+//! 3. Field closes it again while B has its record, and B ends with that
+//!    record; place_window on A reopens it there.
 //!
 //! Each time the front app stays the same and the reply names the window.
 //!
@@ -96,21 +98,29 @@ fn test(pid: &mut Option<u64>) -> Result<()> {
     )?;
     came("B, launch_app", &client, b, &launched, &state, &front)?;
 
-    // Closed again, and the display that first had it ends.
+    // A's record went to B with the reopen: B holds it now.
+    let on_a = client.call("list_windows", json!({ "display_id": a }))?;
+    check(
+        "after B's reopen, A no longer lists the window",
+        !on_a.text().contains("\"Field\""),
+        on_a.text(),
+    );
+    // Closed again while B keeps the window's record, and B, the display
+    // that holds that record, ends with it.
     close(field, &state)?;
-    let ended = client.call("end_display", json!({ "display_id": a }))?;
-    check("A ends", !ended.is_error, ended.text());
-    let placed = client.tool("place_window", json!({ "display_id": b, "app": "Field" }))?;
+    let ended = client.call("end_display", json!({ "display_id": b }))?;
+    check("B ends holding the record", !ended.is_error, ended.text());
+    let placed = client.tool("place_window", json!({ "display_id": a, "app": "Field" }))?;
     came(
-        "B after A ended, place_window",
+        "A after B ended, place_window",
         &client,
-        b,
+        a,
         &placed,
         &state,
         &front,
     )?;
 
-    client.call("end_display", json!({ "display_id": b }))?;
+    client.call("end_display", json!({ "display_id": a }))?;
     client.close();
     Ok(())
 }

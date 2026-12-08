@@ -279,10 +279,26 @@ pub fn give_back(target: WindowTarget, home: Option<&Home>, main_name: Option<&s
         let screen_there = cg::active_displays()
             .into_iter()
             .any(|d| cg::display_bounds(d).contains(home.frame.mid()));
-        if screen_there
-            && claims::release_once_off(window, ax::set_frame(target, home.frame).is_ok())
-        {
-            return true;
+        if screen_there {
+            let moved = ax::set_frame(target, home.frame).is_ok();
+            // One an agent recovered from another macOS Space, and not
+            // AeroSpace's to file, goes back to that Space with its frame
+            // (#413), while it is still one of the user's desktops.
+            if moved
+                && let Some(space) = cg::display_spaces().and_then(|all| {
+                    let user: Vec<u64> = all
+                        .iter()
+                        .flat_map(|d| d.user_spaces.iter().copied())
+                        .collect();
+                    home.space_to_restore(&user)
+                })
+            {
+                let back = cg::move_window_to_space(window, space);
+                log::info!("window {window} back to Space {space} it came from: {back}");
+            }
+            if claims::release_once_off(window, moved) {
+                return true;
+            }
         }
     }
     match windows::place(target, cg::main_display(), main_name) {
@@ -339,6 +355,7 @@ pub fn home_of(target: WindowTarget, frame: Option<Rect>) -> Option<Home> {
         frame,
         workspace,
         minimized,
+        space: None,
     })
 }
 
@@ -351,6 +368,7 @@ mod stage_tests {
             frame: Rect::new(x, y, 600.0, 332.0),
             workspace: Some("2".into()),
             minimized: false,
+            space: None,
         }
     }
 

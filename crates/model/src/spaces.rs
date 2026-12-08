@@ -38,7 +38,7 @@ impl Facts {
 }
 
 /// create_display's `spaces` note when the displays share one Space.
-pub const SHARED_NOTE: &str = "\"Displays have separate Spaces\" is off on this Mac, so this display shares one macOS Space with the user's screens. When the user switches desktops, Agent Screen moves your windows to the desktop the display then shows. One it can't move, as while the user is on a fullscreen Space, leaves the display until they switch back: tools then report it as on another Space, not closed. Agent Screen doesn't switch Spaces. If that happens, ask the user to switch back. The user can turn the setting on in System Settings > Desktop & Dock > Mission Control, then log out and back in";
+pub const SHARED_NOTE: &str = "\"Displays have separate Spaces\" is off on this Mac, so this display shares one macOS Space with the user's screens. When the user switches desktops, Agent Screen moves your windows to the desktop the display then shows, and place_window brings a window on another desktop onto the display without switching Spaces. While the user is on a fullscreen Space, a window stays off the display until they leave fullscreen: tools then report it as on another Space, not closed. Agent Screen doesn't switch Spaces. The user can turn the setting on in System Settings > Desktop & Dock > Mission Control, then log out and back in";
 
 /// One display's Spaces as the window server lists them: its identifier
 /// (a display UUID, or "Main" for every display while they share one
@@ -71,25 +71,32 @@ pub struct Candidate {
 /// a fullscreen Space or one an app made, where it would be lost.
 pub fn stray_moves(displays: &[DisplaySpaces], candidates: &[Candidate]) -> Vec<(u32, u64)> {
     let shown: std::collections::HashSet<u64> = displays.iter().map(|d| d.current).collect();
-    let main = match displays {
-        [only] if only.uuid.eq_ignore_ascii_case("main") => Some(only),
-        _ => None,
-    };
     candidates
         .iter()
         .filter(|c| !c.window_spaces.is_empty())
         .filter(|c| !c.window_spaces.iter().any(|s| shown.contains(s)))
-        .filter_map(|c| {
-            let target = displays
-                .iter()
-                .find(|d| d.uuid.eq_ignore_ascii_case(&c.display_uuid))
-                .or(main)?;
-            target
-                .user_spaces
-                .contains(&target.current)
-                .then_some((c.window, target.current))
-        })
+        .filter_map(|c| Some((c.window, target_space(displays, &c.display_uuid)?)))
         .collect()
+}
+
+/// The Space a window moves to so it shows on the display `display_uuid`:
+/// the one that display shows, matched by UUID in any case, or the one
+/// "Main" entry while the displays share one Space. None when the window
+/// server doesn't list the display, or when the display shows a fullscreen
+/// Space or one an app made, where the window would be lost.
+pub fn target_space(displays: &[DisplaySpaces], display_uuid: &str) -> Option<u64> {
+    let main = match displays {
+        [only] if only.uuid.eq_ignore_ascii_case("main") => Some(only),
+        _ => None,
+    };
+    let target = displays
+        .iter()
+        .find(|d| d.uuid.eq_ignore_ascii_case(display_uuid))
+        .or(main)?;
+    target
+        .user_spaces
+        .contains(&target.current)
+        .then_some(target.current)
 }
 
 /// The moves asked of the window server, so that a window macOS won't
@@ -208,6 +215,34 @@ mod tests {
     }
 
     #[test]
+    fn the_target_space_is_the_one_the_display_shows() {
+        // Separate Spaces, matched in any case.
+        assert_eq!(target_space(&separate(), "AGENT-UUID"), Some(10));
+        assert_eq!(target_space(&separate(), "agent-uuid"), Some(10));
+        assert_eq!(target_space(&separate(), "builtin-uuid"), Some(1));
+        // One shared Space: "Main" stands for every display.
+        let shared = vec![display("main", 3, &[3, 4])];
+        assert_eq!(target_space(&shared, "AGENT-UUID"), Some(3));
+        // Unlisted, with more than one entry.
+        assert_eq!(target_space(&separate(), "OTHER-UUID"), None);
+        let two = vec![display("Main", 3, &[3]), display("B-UUID", 8, &[8])];
+        assert_eq!(target_space(&two, "AGENT-UUID"), None);
+        assert_eq!(target_space(&[], "AGENT-UUID"), None);
+    }
+
+    #[test]
+    fn the_target_space_is_never_a_fullscreen_one() {
+        let displays = vec![
+            display("BUILTIN-UUID", 1, &[1]),
+            display("AGENT-UUID", 12, &[10, 11]),
+        ];
+        assert_eq!(target_space(&displays, "AGENT-UUID"), None);
+        assert_eq!(target_space(&displays, "BUILTIN-UUID"), Some(1));
+        let shared = vec![display("Main", 5, &[3, 4])];
+        assert_eq!(target_space(&shared, "AGENT-UUID"), None);
+    }
+
+    #[test]
     fn the_tracker_asks_each_move_once() {
         let mut tracker = MoveTracker::default();
         assert_eq!(tracker.wanted(&[(7, 10), (8, 10)]), vec![(7, 10), (8, 10)]);
@@ -273,5 +308,8 @@ mod tests {
         assert!(SHARED_NOTE.contains("Desktop & Dock > Mission Control"));
         assert!(SHARED_NOTE.contains("doesn't switch Spaces"));
         assert!(SHARED_NOTE.contains("log out"));
+        // Agents never send the user to switch desktops.
+        assert!(!SHARED_NOTE.contains("ask the user"));
+        assert!(SHARED_NOTE.contains("without switching Spaces"));
     }
 }
