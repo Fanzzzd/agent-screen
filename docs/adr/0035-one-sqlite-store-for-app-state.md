@@ -11,7 +11,7 @@ The app kept its state in about fifteen JSON files in the state folder, each wit
 - `state.sqlite3` for the user's app and `state-<instance>.sqlite3` for a named instance, as `control.sock` and `control-<instance>.sock`: this instance's records. An instance named `default` is not the user's app and gets `state-default.sqlite3`. The e2e instance never writes the user's.
 - `machine.sqlite3`: what every instance shares because WindowServer and ColorSync keep it for the whole Mac: `arrangements` and `identities`.
 
-Each holds one table, `record (key TEXT PRIMARY KEY, value TEXT NOT NULL, seal BLOB, updated_ms INTEGER NOT NULL) WITHOUT ROWID`, at `PRAGMA user_version = 1`. `seal` is unused for now and stays NULL; it is there so signing records needs no migration. The state folder, when the store makes it, gets mode 0700. Each database is made with mode 0600, and one found readable by others, with its `-wal` and `-shm`, is set back to 0600 when opened. They run in WAL mode with `synchronous=FULL`. Opening waits 200 ms at a time for another process's lock and gives up after 2 s in all; once open, a write waits up to 5 s.
+Each holds one table, `record (key TEXT PRIMARY KEY, value TEXT NOT NULL, seal BLOB, updated_ms INTEGER NOT NULL) WITHOUT ROWID`, at `PRAGMA user_version = 1`. `seal` holds the seal of a sealed record (ADR 0036), today only `autonomy`, and is NULL for every other record. The state folder, when the store makes it, gets mode 0700. Each database is made with mode 0600, and one found readable by others, with its `-wal` and `-shm`, is set back to 0600 when opened. They run in WAL mode with `synchronous=FULL`. Opening waits 200 ms at a time for another process's lock and gives up after 2 s in all; once open, a write waits up to 5 s.
 
 The interface is a concrete `Store` and a `Record` trait. A record type names its key and scope and how it turns into text and back. `get` returns None for a missing or unreadable record, `put` replaces it, and `update` runs a pure closure on the record under `BEGIN IMMEDIATE`, so the write lock holds from the read to the write across processes, as the `.lock` files did. A closure that uses the store panics in a debug build. There is no trait over `Store`: tests use a temp folder or `Store::open_in_memory`.
 
@@ -56,9 +56,10 @@ Stop takes effect in memory before it is saved: the Autonomy Mode is published t
 
 ## What stays a file
 
-- `connect-policy.json`: it is written from a panic hook, and `with_policy`'s `flock` with `LOCK_NB` is the only `flock` left in the app.
+- `connect-policy.json`: it is written from a panic hook, and `with_policy`'s `flock` with `LOCK_NB` is the only `flock` on a state file outside `crates/store`, which locks `seal.key`'s `.lock` and `<name>.recover.lock`.
 - `park-side-<i>.json`: AeroSpace's closet reads it. `park_side::save` now writes it through a temp file and a rename.
 - `crash-*.json`, `running-*.json`, `web-*.json`, `iproxy-*.pids`, `control-*.sock`, AeroSpace's claims, `NSUserDefaults`, `Browser Profiles/`, `Display Pictures/` and `Wallpapers*/`: other processes read them, a panic hook writes them, or they are not records.
+- `seal.key` (`seal-<instance>.key`) and its `.lock`, in debug and unsigned builds (ADR 0036): the key must stay out of the database it seals.
 
 ## Consequences
 

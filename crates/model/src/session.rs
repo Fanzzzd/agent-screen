@@ -42,7 +42,7 @@ pub struct Session {
     /// Its live displays, oldest first.
     pub displays: Vec<DisplayId>,
     /// The session's Window Authorization: what it may take of the user's
-    /// windows on their word, onto any of its displays (ADR 0013).
+    /// windows on their word, onto any of its displays (ADR 0011).
     pub access: Access,
     /// Monotonic timestamp (ms) when a call last started or finished.
     pub last_active_ms: Option<u64>,

@@ -1,8 +1,8 @@
 # The user picks how far agents cross into their territory: Ask, Auto or YOLO
 
-Accepted, 2026-11-27.
+Accepted, 2026-11-27. Amended by [ADR 0032](0032-user-displays-and-unrestricted-mode.md): User Displays take real input on the user's screens, the Stop chord is registered during every grant, and No restrictions lifts the Protected App and Kept Window rules.
 
-An Agent Session crosses into the user's territory in three ways: it takes one of their windows (ADR 0013, conversation), it uses their pointer or keyboard (ADR 0008, ADR 0013, input queue), or it takes the front from the app they are in (the front hold). Each crossing had its own consent: a card, a button, or a rule of quiet. A user running several agents answered the same cards all day for windows they were not using and a mouse they had let go of. A user who had decided to let the agents run could not say so.
+An Agent Session crosses into the user's territory in three ways: it takes one of their windows (ADR 0011), it uses their pointer or keyboard (ADR 0008, ADR 0013), or it takes the front from the app they are in (the front hold). Each crossing had its own consent: a card, a button, or a rule of quiet. A user running several agents answered the same cards all day for windows they were not using and a mouse they had let go of. A user who had decided to let the agents run could not say so.
 
 So the user sets one Autonomy Mode for the whole app. Ask is the behavior before this ADR, unchanged at every crossing. Auto watches what the user is using: it takes a window that is not In Use and uses the pointer and keyboard while they are At Rest, and it stops at the user's touch. YOLO takes them at once.
 
@@ -31,7 +31,7 @@ Background input stays first (ADR 0001): a mode removes the asking, never the re
 
 ## Only the user sets it, and it stays until the user changes it
 
-The mode is changed in Settings and the menu bar. No tool sets it and a relayed `user_instruction` does not either: ADR 0013's relay has never reached the user's input, and an agent that could relay "turn on YOLO" could give itself the pointer. The mode is global. The pointer, the keyboard and the front are one resource, and one answer is what the icon and the glow can show.
+The mode is changed in Settings and the menu bar. No tool sets it and a relayed `user_instruction` does not either: ADR 0011's relay has never reached the user's input, and an agent that could relay "turn on YOLO" could give itself the pointer. The mode is global. The pointer, the keyboard and the front are one resource, and one answer is what the icon and the glow can show.
 
 Every mode is stored, YOLO too, in the sealed setting ([ADR 0036](0036-seal-autonomy-settings.md)). YOLO stays on across a lock, sleep, a user switch, an update and a restart until the user picks another mode or presses Stop. While it is on, the menu bar icon is red. A lock, sleep or user switch ends any grant, front hold and Keyboard Borrow in every mode, and a locked or sleeping Mac, or one showing another user's session, sends no real input: each step and each borrowed key checks first. The mode stays, so YOLO waits there and goes on once the user is back. Only a record Agent Screen sealed loads as YOLO: one edited outside it, put back from before, or unsealed loads as Ask.
 

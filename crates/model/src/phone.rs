@@ -673,7 +673,7 @@ impl Phones {
         self.devices.get_mut(id)
     }
 
-    /// Load persisted dismissed phone IDs (e.g. from `dismissed-phones-<instance>.json`).
+    /// Load persisted dismissed phone IDs (e.g. from the `dismissed-phones` record).
     pub fn load_dismissed(&mut self, ids: impl IntoIterator<Item = PhoneId>) {
         self.dismissed = ids.into_iter().filter(|id| !id.is_empty()).collect();
         self.dismissed_mirroring_names
