@@ -8,9 +8,13 @@
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e shots -- [--list] [--out DIR] [--only ID,ID]
 //!
-//! Writes `DIR/<id>.<lang>.<appearance>.png` and `DIR/manifest.json` (the
-//! commit, the macOS build, the scale and each file's sha256 and size).
-//! DIR is target/e2e/shots unless given. Makes 1 display.
+//! Writes `DIR/<id>.<lang>.<appearance>.png` and, once every picture and
+//! every check passed, `DIR/manifest.json` (the commit, the macOS build,
+//! the scale and each file's sha256 and size). Before it starts, it
+//! removes only what an earlier run wrote there: files named as above and
+//! the manifest. DIR is target/e2e/shots unless given. Takes
+//! /tmp/agent-screen-e2e.lock for the run (`AGENTSCREEN_E2E_LOCKED=1`
+//! when a caller holds it). Makes 1 display.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -18,8 +22,8 @@ use std::process::ExitCode;
 
 use agent_screen_tests::visual::{self, APPEARANCES, Entry, LANGS, Manifest, Shot};
 use agent_screen_tests::{
-    Control, Value, check, instance, json, open_stage, out, root, run, sh, start_test_app,
-    stop_test_app,
+    Control, Value, check, failed, hold_e2e_lock, instance, json, open_stage, out, root, run, sh,
+    start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -83,14 +87,25 @@ fn main() -> ExitCode {
         eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
+    // One run of the e2e app at a time, before touching it or its wallpaper.
+    let _lock = match hold_e2e_lock() {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("{e:#}");
+            return ExitCode::FAILURE;
+        }
+    };
     // The e2e instance keeps its wallpaper choice; put back what was there.
     let choice = support().join("desktop-picture-e2e.txt");
     let saved = std::fs::read(&choice).ok();
+    let mut made = None;
     let code = run(|| {
+        clean(&args.out)?;
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         let result = test(&shots, &args.out);
         stop_test_app();
-        result
+        made = Some(result?);
+        Ok(())
     });
     match saved {
         Some(bytes) => {
@@ -100,7 +115,51 @@ fn main() -> ExitCode {
             let _ = std::fs::remove_file(&choice);
         }
     }
-    code
+    // The manifest says the folder is whole: only once every check passed,
+    // the sightings of the user's screen included.
+    match made {
+        Some(manifest) if failed() == 0 => match manifest.write(&args.out) {
+            Ok(()) => {
+                println!(
+                    "     {} pictures and manifest.json in {}",
+                    manifest.files.len(),
+                    args.out.display()
+                );
+                code
+            }
+            Err(e) => {
+                eprintln!("manifest.json: {e:#}");
+                ExitCode::FAILURE
+            }
+        },
+        _ => {
+            println!(
+                "     no manifest.json in {}: the run didn't pass",
+                args.out.display()
+            );
+            code
+        }
+    }
+}
+
+/// Remove what an earlier run wrote in `dir`: its shot files and its
+/// manifest. Anything else there stays.
+fn clean(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let listed: Vec<String> = Manifest::read(dir)
+        .map(|m| m.files.into_keys().collect())
+        .unwrap_or_default();
+    let mut gone = visual::shot_files(dir)?;
+    gone.extend(listed.into_iter().filter(|f| visual::is_shot_file(f)));
+    gone.push("manifest.json".into());
+    for name in gone {
+        match std::fs::remove_file(dir.join(&name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("remove {name}")),
+        }
+    }
+    Ok(())
 }
 
 fn support() -> PathBuf {
@@ -108,14 +167,9 @@ fn support() -> PathBuf {
         .join("Library/Application Support/Agent Screen")
 }
 
-fn test(shots: &[Shot], dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
-    for entry in std::fs::read_dir(dir)?.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".png") || name == "manifest.json" {
-            std::fs::remove_file(entry.path())?;
-        }
-    }
+/// Take every shot into `dir`; the manifest of what it wrote, for `main`
+/// to write once the run passed.
+fn test(shots: &[Shot], dir: &Path) -> Result<Manifest> {
     let control = Control::connect()?;
     // Before the stage exists, so it starts with the picture.
     control.call("debugShow", json!({ "surface": "wallpaper-default" }))?;
@@ -215,7 +269,9 @@ fn test(shots: &[Shot], dir: &Path) -> Result<()> {
     );
     result?;
 
-    hash(dir, &mut files)?;
+    for (name, entry) in &mut files {
+        entry.sha256 = visual::sha256_hex(&std::fs::read(dir.join(name))?);
+    }
     let manifest = Manifest {
         sha: sh(
             "git",
@@ -229,13 +285,6 @@ fn test(shots: &[Shot], dir: &Path) -> Result<()> {
         scale: 2.0,
         files,
     };
-    manifest.write(dir)?;
-    println!(
-        "     {} pictures and manifest.json in {}",
-        manifest.files.len(),
-        dir.display()
-    );
-
     // Each language and each appearance shows in the picture.
     let sha = |id: &str, lang: &str, appearance: &str| {
         by_variant
@@ -264,32 +313,5 @@ fn test(shots: &[Shot], dir: &Path) -> Result<()> {
             format!("languages differ {languages}, appearances differ {appearances}"),
         );
     }
-    Ok(())
-}
-
-/// Each file's sha256, from one `shasum` run.
-fn hash(dir: &Path, files: &mut BTreeMap<String, Entry>) -> Result<()> {
-    if files.is_empty() {
-        return Ok(());
-    }
-    let paths: Vec<String> = files
-        .keys()
-        .map(|f| dir.join(f).to_string_lossy().into_owned())
-        .collect();
-    let mut args = vec!["-a", "256"];
-    args.extend(paths.iter().map(String::as_str));
-    let listed = sh("/usr/bin/shasum", &args)?;
-    for line in listed.lines() {
-        let Some((sum, path)) = line.split_once("  ") else {
-            continue;
-        };
-        let name = Path::new(path)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if let Some(entry) = files.get_mut(&name) {
-            entry.sha256 = sum.to_string();
-        }
-    }
-    Ok(())
+    Ok(manifest)
 }

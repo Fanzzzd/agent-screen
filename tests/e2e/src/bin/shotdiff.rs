@@ -6,11 +6,19 @@
 //!     cargo e2e shotdiff -- BASE_DIR HEAD_DIR --out OUT_DIR [--fail-on-change]
 //!
 //! Writes `OUT_DIR/diff/<file>` (the after picture dimmed, changed pixels
-//! red), `OUT_DIR/report.md` and `OUT_DIR/report.json`. Refuses folders
-//! taken on different macOS builds or at different scales. Exits 0 once
-//! the report is written, whatever changed; with `--fail-on-change`, 1
-//! when anything changed, was added or was removed. 2 is an error: no
-//! report.
+//! red), `OUT_DIR/report.md`, `OUT_DIR/report.json`, and for a pull
+//! request's body `OUT_DIR/pr-section.md` with the pictures it names in
+//! `OUT_DIR/before/`, `OUT_DIR/after/` and listed in
+//! `OUT_DIR/attachments.txt` (`visual::pr_section`).
+//!
+//! Reads only the pictures each folder's `manifest.json` lists, and
+//! refuses a folder where one is missing, differs from its sha256, or a
+//! picture lies unlisted. A BASE_DIR with no manifest and no pictures
+//! stands for a base from before `shots`: every picture is new. Refuses
+//! folders taken on different macOS builds or at different scales. Exits
+//! 0 once the report is written, whatever changed; with
+//! `--fail-on-change`, 1 when anything changed, was added or was removed.
+//! 2 is an error: no report.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -78,31 +86,42 @@ fn main() -> ExitCode {
     }
 }
 
-fn pictures(dir: &Path) -> Result<BTreeSet<String>> {
-    Ok(std::fs::read_dir(dir)
-        .with_context(|| format!("read {}", dir.display()))?
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.ends_with(".png"))
-        .collect())
+/// The folder's manifest once it checks out against the files, or None
+/// for a base from before `shots`: no manifest and no shot files.
+fn manifest(dir: &Path, may_be_empty: bool) -> Result<Option<Manifest>> {
+    if !dir.join("manifest.json").exists() {
+        let files = visual::shot_files(dir)?;
+        if may_be_empty && files.is_empty() {
+            return Ok(None);
+        }
+        bail!(
+            "{} has no manifest.json{}: `shots` didn't finish there",
+            dir.display(),
+            if files.is_empty() {
+                String::new()
+            } else {
+                format!(" beside {} pictures", files.len())
+            }
+        );
+    }
+    let manifest = Manifest::read(dir)?;
+    manifest.verify(dir)?;
+    Ok(Some(manifest))
 }
 
 fn compare(args: &Args) -> Result<Vec<Row>> {
-    // A base from before `shots` existed has no folder: every picture is new.
-    let base_exists = args.base.join("manifest.json").exists();
-    let head = Manifest::read(&args.head)?;
-    if base_exists {
-        let base = Manifest::read(&args.base)?;
-        if let Some(why) = base.incomparable(&head) {
-            bail!("the two runs can't be compared: {why}");
-        }
+    let base = manifest(&args.base, true)?;
+    let head = manifest(&args.head, false)?.context("no head manifest")?;
+    if let Some(base) = &base
+        && let Some(why) = base.incomparable(&head)
+    {
+        bail!("the two runs can't be compared: {why}");
     }
-    let before = if base_exists {
-        pictures(&args.base)?
-    } else {
-        BTreeSet::new()
-    };
-    let after = pictures(&args.head)?;
+    let before: BTreeSet<String> = base
+        .as_ref()
+        .map(|m| m.files.keys().cloned().collect())
+        .unwrap_or_default();
+    let after: BTreeSet<String> = head.files.keys().cloned().collect();
     let diff_dir = args.out.join("diff");
     std::fs::create_dir_all(&diff_dir)?;
     let mut rows = Vec::new();
@@ -151,11 +170,40 @@ fn compare(args: &Args) -> Result<Vec<Row>> {
         serde_json::to_string_pretty(&json!({
             "base": absolute(&args.base),
             "head": absolute(&args.head),
-            "baseSha": base_exists.then(|| Manifest::read(&args.base).map(|m| m.sha).ok()).flatten(),
+            "baseSha": base.as_ref().map(|m| m.sha.clone()),
             "headSha": head.sha,
             "summary": visual::summary(&rows),
             "rows": rows,
         }))? + "\n",
+    )?;
+    let section = visual::pr_section(
+        &rows,
+        base.as_ref().map_or("none", |m| m.sha.as_str()),
+        &head.sha,
+    );
+    for kind in ["before", "after"] {
+        let dir = args.out.join(kind);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+    }
+    for path in &section.attachments {
+        let (kind, file) = path.split_once('/').context("attachment path")?;
+        let from = if kind == "before" {
+            &args.base
+        } else {
+            &args.head
+        };
+        std::fs::copy(from.join(file), args.out.join(path))
+            .with_context(|| format!("copy {file} into {}", args.out.join(kind).display()))?;
+    }
+    std::fs::write(args.out.join("pr-section.md"), &section.markdown)?;
+    std::fs::write(
+        args.out.join("attachments.txt"),
+        section
+            .attachments
+            .iter()
+            .map(|p| format!("./{p}\n"))
+            .collect::<String>(),
     )?;
     Ok(rows)
 }

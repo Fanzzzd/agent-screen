@@ -116,6 +116,9 @@ pub fn shown_client(name: &str) -> String {
 /// `Shell::agents_busy` for a Connect of every detected client.
 const ALL_CLIENTS: &str = "all";
 
+/// Tests: the session whose display may become the stage (`open_stage`).
+const STAGE_SESSION: &str = "stage";
+
 /// Where the Agents section reads and writes clients' configs: the home
 /// AGENTSCREEN_AGENTS_HOME names in a build with test hooks, so a test
 /// never touches the user's configs; otherwise this user's.
@@ -6328,6 +6331,9 @@ impl Shell {
                 }
             }
             "stage" => {
+                if id != 0 {
+                    self.check_stage(id, cx)?;
+                }
                 #[cfg(debug_assertions)]
                 if let Some(old) = self.stage {
                     cg::clear_user_stage(old);
@@ -7696,13 +7702,15 @@ impl Shell {
             .viewer_open
             .then_some(self.viewer_phone.as_ref())
             .flatten();
-        let core = self.core.read(cx);
         // A test's stage stands in for the user's screen: no agent uses it.
+        // Only the display a script made for it counts, never a real one.
+        let stage = self.test_stage(cx);
+        let core = self.core.read(cx);
         let displays = core
             .displays
             .list
             .iter()
-            .filter(|d| Some(d.id) != self.stage)
+            .filter(|d| Some(d.id) != stage)
             .map(|d| agent_screen_model::update::DisplayUse {
                 agent: d.is_live(),
                 user_made: d.owner.is_none() && !d.is_ended(),
@@ -8068,6 +8076,7 @@ impl Shell {
         (display, Bounds::centered(display, fitted, cx))
     }
 
+    #[cfg(debug_assertions)]
     /// Tests: close every window and panel the shell shows, and drop what
     /// previews put up, so the next ones open anew in the language and
     /// appearance `debugLocale` and `debugAppearance` set: an open window
@@ -8108,7 +8117,28 @@ impl Shell {
         if !self.dock_windows_open() {
             leave_dock(cx);
         }
+        self.reset_help_card(cx);
         self.sync_card(cx);
+    }
+
+    #[cfg(debug_assertions)]
+    /// Hide the Help Card and forget what it showed, so the next sync
+    /// draws it anew for a request still open, in the new language.
+    fn reset_help_card(&mut self, cx: &mut Context<Self>) {
+        let Some((card, window)) = self.card.clone() else {
+            return;
+        };
+        if let Some((old, _, _)) = self.card_shown.take() {
+            self.streams
+                .update(cx, |s, cx| s.want(old, "card", 0, (0, 0), cx));
+        }
+        if matches!(self.card_phone, Some(PhoneCard::Help(_))) {
+            self.stop_phone_subscriber("card", cx);
+        }
+        self.card_phone = None;
+        self.card_input = false;
+        let _ = card.update(cx, |card, window, cx| card.close_reply(window, cx));
+        native::order_out(&window);
     }
 
     fn open_recordings(&mut self, cx: &mut Context<Self>) {
@@ -9556,9 +9586,57 @@ impl Shell {
 
     // MARK: Handover
 
+    /// Tests: the stage, while it is still the display a script made for
+    /// it as session `stage` on an isolated instance, and the agent hasn't
+    /// ended it. None for anything else.
     #[cfg(debug_assertions)]
-    pub fn stage_display(&self) -> Option<DisplayId> {
-        self.stage
+    pub fn stage_display(&self, cx: &App) -> Option<DisplayId> {
+        let id = self.test_stage(cx)?;
+        let core = self.core.read(cx);
+        core.displays
+            .get(id)
+            .is_some_and(|d| d.is_live() && self.known.contains(&id))
+            .then_some(id)
+    }
+
+    /// Tests: the stage, while `debugShow stage` named a virtual display
+    /// that session `stage` made. Ended or not: a script may end it.
+    fn test_stage(&self, cx: &App) -> Option<DisplayId> {
+        let id = self.stage?;
+        let core = self.core.read(cx);
+        let d = core.displays.get(id)?;
+        let made_for_stage = d
+            .owner
+            .as_ref()
+            .is_some_and(|o| o.session_key == STAGE_SESSION);
+        (d.kind == crate::model::DisplayKind::Virtual && made_for_stage).then_some(id)
+    }
+
+    /// Tests: Err unless display `id` may become the stage: a live virtual
+    /// Agent Display of this isolated instance that session `stage` made
+    /// (`open_stage`). Never one of the user's screens or an agent's
+    /// display, which the update gate and panels must keep seeing as such.
+    fn check_stage(&self, id: DisplayId, cx: &App) -> Result<(), String> {
+        if agent_screen_mcp::endpoint::instance().is_none() {
+            return Err("a stage needs an isolated instance (AGENTSCREEN_INSTANCE)".into());
+        }
+        let core = self.core.read(cx);
+        let d = core
+            .displays
+            .get(id)
+            .ok_or_else(|| format!("no display {id}"))?;
+        if d.kind != crate::model::DisplayKind::Virtual || !self.known.contains(&id) {
+            return Err(format!("display {id} is not an Agent Display"));
+        }
+        if !d.is_live() {
+            return Err(format!("display {id} has ended"));
+        }
+        if d.owner.as_ref().map(|o| o.session_key.as_str()) != Some(STAGE_SESSION) {
+            return Err(format!(
+                "display {id} wasn't made by session {STAGE_SESSION}"
+            ));
+        }
+        Ok(())
     }
 
     /// Place one of the user's windows onto a display, remembering where

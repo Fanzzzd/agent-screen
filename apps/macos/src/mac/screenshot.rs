@@ -352,6 +352,7 @@ pub fn display(
     }
 }
 
+#[cfg(debug_assertions)]
 /// `region` of display `id`, in its points, at `scale` pixels per point,
 /// as PNG: the wallpaper and the windows over it as they show, without
 /// the menu bar macOS draws on an Agent Display or the cursor. For

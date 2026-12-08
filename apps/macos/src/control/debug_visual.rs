@@ -1,7 +1,9 @@
 //! Test-only control methods for visual snapshots: `debugLocale`,
 //! `debugAppearance` and `debugSnapshot`. Debug builds on the e2e instance
 //! only, even with `AGENTSCREEN_DEBUG=1`: they switch the whole app's
-//! language and appearance, and capture the stage display.
+//! language and appearance, and capture the stage display. Each needs the
+//! live stage (`debugShow stage`), so no window on the user's screen
+//! closes or changes.
 //!
 //! The app knows no catalog of surfaces. A script opens one with
 //! `debugShow` on the stage (`debugShow stage`) and asks for its picture:
@@ -38,7 +40,7 @@ pub(super) async fn handle(
     if !matches!(method, "debugLocale" | "debugAppearance" | "debugSnapshot") {
         return None;
     }
-    if !cfg!(debug_assertions) || agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
+    if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
         return Some(Err(ControlError::invalid(format!(
             "{method} requires a debug build on the isolated e2e instance"
         ))));
@@ -50,8 +52,23 @@ pub(super) async fn handle(
     })
 }
 
+/// The live stage display, or Err: every method here works on it alone.
+fn stage(cx: &mut AsyncApp) -> Result<DisplayId, ControlError> {
+    let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
+    shell
+        .update(cx, |shell, cx| shell.stage_display(cx))
+        .map_err(|e| ControlError::failed(e.to_string()))?
+        .ok_or_else(|| {
+            ControlError::invalid(
+                "no live stage: make one with createDisplay as session stage, then debugShow stage",
+            )
+        })
+}
+
 /// Close every window and panel of the app, so the next ones open anew.
+/// Only with a live stage: the panels open there, off the user's screen.
 fn close_all(cx: &mut AsyncApp) -> Result<(), ControlError> {
+    stage(cx)?;
     let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
     shell
         .update(cx, |shell, cx| shell.close_all_for_snapshot(cx))
@@ -128,64 +145,94 @@ async fn settle_closing(cx: &mut AsyncApp) {
 /// the wallpaper behind them, once two captures `SETTLE_GAP` apart match.
 async fn snapshot(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, ControlError> {
     let id = p.int("displayId").unwrap_or(0) as DisplayId;
-    let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
-    let stage = shell
-        .update(cx, |shell, _| shell.stage_display())
-        .map_err(|e| ControlError::failed(e.to_string()))?;
-    if id == 0 || stage != Some(id) {
+    if id == 0 || stage(cx)? != id {
         return Err(ControlError::invalid(
-            "displayId must be the stage display (debugShow stage)",
+            "displayId must be the live stage display (debugShow stage)",
         ));
     }
-    let scale = cx.update(|_| native::backing_scale(id));
-    if scale != Some(SCALE) {
-        return Err(ControlError::invalid(format!(
-            "the stage must be HiDPI at 2 pixels per point, not {scale:?}"
-        )));
-    }
     let start = Instant::now();
-    let mut last: Option<(Rect, Vec<u8>)> = None;
+    let mut previous: Option<(Rect, Vec<u8>)> = None;
+    let mut seen = false;
+    let mut failure: Option<String> = None;
     loop {
+        // The stage must still be this display, HiDPI, on every round.
+        if stage(cx)? != id {
+            return Err(ControlError::failed(
+                "the stage changed during the snapshot",
+            ));
+        }
+        let scale = cx.update(|_| native::backing_scale(id));
+        if scale != Some(SCALE) {
+            return Err(ControlError::invalid(format!(
+                "the stage must be HiDPI at 2 pixels per point, not {scale:?}"
+            )));
+        }
+        if start.elapsed() >= SETTLE_LIMIT {
+            return Err(not_settled(seen, failure.as_deref()));
+        }
         let bounds = cg::display_bounds(id);
         let windows = cx.update(|_| native::own_windows_over(bounds));
-        if let Some(region) = crop(bounds, &windows) {
-            let shot = off(cx, move || screenshot::region_as_shown(id, region, SCALE))
+        let shot = match crop(bounds, &windows) {
+            Some(region) => off(cx, move || screenshot::region_as_shown(id, region, SCALE))
                 .await
-                .map_err(ControlError::failed)?;
-            if let Some((before, data)) = &last
-                && *before == region
-                && *data == shot.data
-            {
-                return Ok(json!({
-                    "data": base64::engine::general_purpose::STANDARD.encode(&shot.data),
-                    "mimeType": shot.mime_type,
-                    "width": shot.width,
-                    "height": shot.height,
-                    "scale": SCALE,
-                    "frame": [region.x, region.y, region.width, region.height],
-                    "windows": windows
-                        .iter()
-                        .map(|w| json!({
-                            "number": w.number,
-                            "title": w.title,
-                            "frame": [w.frame.x, w.frame.y, w.frame.width, w.frame.height],
-                        }))
-                        .collect::<Vec<_>>(),
-                    "lang": i18n::lang().code(),
-                    "appearance": cx.update(|_| native::forced_appearance()),
-                    "dark": cx.update(|_| native::draws_dark()),
-                }));
-            }
-            last = Some((region, shot.data));
+                .map(|shot| (region, shot)),
+            None => Err("no Agent Screen window shows on the stage".to_string()),
+        };
+        // A picture that came after the deadline proves nothing.
+        if start.elapsed() >= SETTLE_LIMIT {
+            return Err(not_settled(seen, failure.as_deref()));
         }
-        if start.elapsed() > SETTLE_LIMIT {
-            return Err(ControlError::failed(if last.is_some() {
-                "not settled: the picture still changed after 3 s"
-            } else {
-                "no Agent Screen window shows on the stage"
-            }));
+        match shot {
+            Ok((region, shot)) => {
+                seen = true;
+                failure = None;
+                if previous
+                    .as_ref()
+                    .is_some_and(|(before, data)| *before == region && *data == shot.data)
+                {
+                    return Ok(json!({
+                        "data": base64::engine::general_purpose::STANDARD.encode(&shot.data),
+                        "mimeType": shot.mime_type,
+                        "width": shot.width,
+                        "height": shot.height,
+                        "scale": SCALE,
+                        "frame": [region.x, region.y, region.width, region.height],
+                        "windows": windows
+                            .iter()
+                            .map(|w| json!({
+                                "number": w.number,
+                                "title": w.title,
+                                "frame": [w.frame.x, w.frame.y, w.frame.width, w.frame.height],
+                            }))
+                            .collect::<Vec<_>>(),
+                        "lang": i18n::lang().code(),
+                        "appearance": cx.update(|_| native::forced_appearance()),
+                        "dark": cx.update(|_| native::draws_dark()),
+                    }));
+                }
+                previous = Some((region, shot.data));
+            }
+            // An empty or failed capture breaks the run: the picture
+            // before it may not match one after.
+            Err(e) => {
+                previous = None;
+                failure = Some(e);
+            }
         }
         cx.background_executor().timer(SETTLE_GAP).await;
+    }
+}
+
+/// The error at the deadline: the picture kept changing, or the last
+/// capture's own failure.
+fn not_settled(seen: bool, failure: Option<&str>) -> ControlError {
+    match failure {
+        Some(why) if !seen => ControlError::failed(why.to_string()),
+        Some(why) => {
+            ControlError::failed(format!("not settled after 3 s; the last capture: {why}"))
+        }
+        None if seen => ControlError::failed("not settled: the picture still changed after 3 s"),
+        None => ControlError::failed("no Agent Screen window shows on the stage"),
     }
 }
 

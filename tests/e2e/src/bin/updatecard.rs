@@ -16,7 +16,8 @@
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e updatecard
 //!
 //! The card drops on a stage display, out of your sight; the stage stands
-//! in for your screen and holds no install. Makes 2 displays. Skips while
+//! in for your screen and holds no install. Makes 3 displays: a stage
+//! before and after the restart, and the agent's. Skips while
 //! Calculator runs, since it may be yours; quits it after.
 
 use std::process::ExitCode;

@@ -1,5 +1,6 @@
 pub mod agent;
 mod debug;
+#[cfg(debug_assertions)]
 mod debug_visual;
 
 /// Test hooks: debug builds, or AGENTSCREEN_DEBUG=1.

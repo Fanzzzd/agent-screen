@@ -2296,6 +2296,7 @@ pub fn forced_appearance() -> &'static str {
     }
 }
 
+#[cfg(debug_assertions)]
 /// Whether this process's windows draw dark now, forced or by the system.
 pub fn draws_dark() -> bool {
     let Some(mtm) = MainThreadMarker::new() else {
@@ -2308,6 +2309,7 @@ pub fn draws_dark() -> bool {
         .contains("Dark")
 }
 
+#[cfg(debug_assertions)]
 /// Pixels per point of the screen for display `id`, or None for no such
 /// screen. Main thread.
 pub fn backing_scale(id: u32) -> Option<f64> {
@@ -2323,6 +2325,7 @@ pub fn backing_scale(id: u32) -> Option<f64> {
         })
 }
 
+#[cfg(debug_assertions)]
 /// One of this process's windows on screen.
 #[derive(Clone, Debug)]
 pub struct OwnWindow {
@@ -2333,6 +2336,7 @@ pub struct OwnWindow {
     pub frame: crate::model::Rect,
 }
 
+#[cfg(debug_assertions)]
 /// This process's windows that show over `area`, in global top-left
 /// points: ordered in, not faded out, below the Red Glow's level, and more
 /// than a few points across. The status item macOS draws in `area`'s menu

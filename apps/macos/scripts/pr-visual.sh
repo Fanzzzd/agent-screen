@@ -11,34 +11,77 @@
 #   --only IDS   only these shots, comma-separated (`cargo e2e shots -- --list`)
 #   --no-attach  edit the body only, attach no pictures
 #
-# Base pictures are cached in ${AGENTSCREEN_SHOTS_DIR:-~/.factory/agent-screen/shots}/<base sha>.
-# On a miss the base is built in a detached worktree there, with its own
-# shared target folder, and the worktree is removed after.
-set -euo pipefail
+# The body gets a `| Surface | Before | After |` table between
+# <!-- visual:begin --> and <!-- visual:end --> (shotdiff's pr-section.md),
+# and `gh pr edit --attach` uploads each before and after picture, which
+# is what .github/scripts/check-visual-evidence.sh asks for. With nothing
+# changed it gets a Visual-exempt: line instead.
+#
+# The whole run holds /tmp/agent-screen-e2e.lock: the base build and the
+# e2e app are one at a time. Base pictures are cached in
+# ${AGENTSCREEN_SHOTS_DIR:-~/.factory/agent-screen/shots}/<base sha>. On a
+# miss the base is built in a temporary detached worktree there with a
+# shared target folder; the worktree and any half-written cache go when
+# the script exits, on failure and interrupt too.
+set -Eeuo pipefail
 
 usage() {
   sed -n '7,12p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
+given=("$@")
 pr=""
 base_ref=""
 only=""
 attach=1
+for arg in "$@"; do
+  [[ "$arg" == -h || "$arg" == --help ]] && usage
+done
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --pr) pr="${2:?--pr needs a number}"; shift 2 ;;
     --base) base_ref="${2:?--base needs a ref}"; shift 2 ;;
     --only) only="${2:?--only needs ids}"; shift 2 ;;
     --no-attach) attach=0; shift ;;
-    -h | --help) usage ;;
     *) echo "unknown argument $1" >&2; usage ;;
   esac
 done
 
+e2e_lock=/tmp/agent-screen-e2e.lock
+if [[ "${AGENTSCREEN_E2E_LOCKED-}" != 1 ]]; then
+  # Run again under the lock. `shots` sees AGENTSCREEN_E2E_LOCKED=1 and
+  # doesn't wait on it a second time.
+  exec env AGENTSCREEN_E2E_LOCKED=1 lockf "$e2e_lock" "$0" ${given[@]+"${given[@]}"}
+fi
+
 export AGENTSCREEN_INSTANCE=e2e
 root="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 cd "$root"
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/pr-visual.XXXXXX")"
+worktree=""
+partial=""
+cleanup() {
+  local status=$?
+  trap - EXIT INT TERM ERR
+  if [[ -n "$worktree" ]]; then
+    git -C "$root" worktree remove --force "$worktree" >/dev/null 2>&1 || true
+    rm -rf "$worktree"
+    git -C "$root" worktree prune >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$partial" ]]; then
+    rm -rf "$partial"
+  fi
+  if ((status != 0)); then
+    echo "pr-visual: failed ($status); what it made so far is in $work" >&2
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'echo "pr-visual: line $LINENO: \"$BASH_COMMAND\" failed" >&2' ERR
 
 if [[ -n "$base_ref" ]]; then
   base="$(git rev-parse "$base_ref^{commit}")"
@@ -49,20 +92,22 @@ fi
 head="$(git rev-parse HEAD)"
 shots_root="${AGENTSCREEN_SHOTS_DIR:-$HOME/.factory/agent-screen/shots}"
 mkdir -p "$shots_root"
-work="$(mktemp -d /tmp/pr-visual.XXXXXX)"
 only_args=()
-[[ -n "$only" ]] && only_args=(--only "$only")
+if [[ -n "$only" ]]; then
+  only_args=(--only "$only")
+fi
 
-# Builds take the shared build lock; runs of the e2e instance its own.
+# Builds take the shared build lock. A failed build stops the script
+# (set -e): no run ever falls back to a bundle from another commit.
 build() { CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 nice -n 19 lockf /tmp/agent-screen-build.lock "$@"; }
-shots() { # checkout, output folder
-  (
-    cd "$1"
-    build apps/macos/scripts/bundle.sh debug >/dev/null
-    build cargo build -q -p agent-screen-tests --bin shots
-    AGENTSCREEN_E2E_PREBUILT=1 lockf /tmp/agent-screen-e2e.lock \
-      cargo run -q -p agent-screen-tests --bin shots -- --out "$2" ${only_args[@]+"${only_args[@]}"}
-  )
+run_shots() { # checkout, output folder
+  local checkout="$1" out="$2"
+  cd "$checkout"
+  build apps/macos/scripts/bundle.sh debug >/dev/null
+  build cargo build -q -p agent-screen-tests --bin shots
+  AGENTSCREEN_E2E_PREBUILT=1 cargo run -q -p agent-screen-tests --bin shots -- \
+    --out "$out" ${only_args[@]+"${only_args[@]}"}
+  cd "$root"
 }
 
 # The base's pictures.
@@ -74,82 +119,47 @@ elif ! git cat-file -e "$base:tests/e2e/src/bin/shots.rs" 2>/dev/null; then
   base_dir="$work/base-none"
   mkdir -p "$base_dir"
 else
-  [[ -n "$only" ]] && base_dir="$work/base"
-  worktree="$shots_root/worktree"
-  # A stable path and target folder: later bases rebuild only what changed.
+  worktree="$(mktemp -d "$shots_root/worktree.XXXXXX")"
+  git worktree add -q --detach "$worktree" "$base"
+  # A stable target folder: later bases rebuild only what changed.
+  # bundle.sh and the scripts read the checkout's own target folder.
   export CARGO_TARGET_DIR="$shots_root/target"
   mkdir -p "$CARGO_TARGET_DIR"
-  git worktree remove --force "$worktree" 2>/dev/null || true
-  git worktree add -q --detach "$worktree" "$base"
-  # bundle.sh and the scripts read the checkout's own target folder.
   ln -s "$CARGO_TARGET_DIR" "$worktree/target"
-  status=0
-  shots "$worktree" "$base_dir.partial" || status=$?
-  git worktree remove --force "$worktree"
+  partial="$(mktemp -d "$shots_root/.partial.$base.XXXXXX")"
+  run_shots "$worktree" "$partial"
   unset CARGO_TARGET_DIR
-  if [[ $status -ne 0 ]]; then
-    echo "error: shots failed at the base ($status); its output is in $base_dir.partial" >&2
-    exit 1
+  git worktree remove --force "$worktree"
+  worktree=""
+  if [[ -n "$only" ]]; then
+    # A subset isn't cached.
+    mv "$partial" "$work/base"
+    partial=""
+    base_dir="$work/base"
+  elif [[ -f "$base_dir/manifest.json" ]]; then
+    echo "base $base: another run cached it meanwhile; using that"
+  else
+    # An incomplete folder from a run cut short before this script
+    # renamed atomically.
+    if [[ -e "$base_dir" ]]; then
+      rm -rf "$base_dir"
+    fi
+    # rename(2): the cache appears whole or not at all.
+    mv "$partial" "$base_dir"
+    partial=""
   fi
-  rm -rf "$base_dir"
-  mv "$base_dir.partial" "$base_dir"
 fi
 
-# HEAD's pictures, then the comparison.
+# HEAD's pictures, then the comparison and the body's section.
 head_dir="$work/head"
-shots "$root" "$head_dir" || {
-  echo "error: shots failed at HEAD; its output is in $head_dir" >&2
-  exit 1
-}
+run_shots "$root" "$head_dir"
 diff_dir="$work/diff"
-status=0
 build cargo build -q -p agent-screen-tests --bin shotdiff
-cargo run -q -p agent-screen-tests --bin shotdiff -- "$base_dir" "$head_dir" --out "$diff_dir" || status=$?
-if [[ $status -ne 0 ]]; then
-  echo "error: shotdiff failed ($status)" >&2
-  exit 1
-fi
-
-# The body's section, from report.json.
-section="$work/section.md"
-attachments="$work/attachments.txt"
-/usr/bin/python3 -I - "$diff_dir/report.json" "$base" "$head" "$section" "$attachments" "$head_dir" "$diff_dir" <<'PY'
-import json, os, sys
-report, base, head, section, attachments, head_dir, diff_dir = sys.argv[1:]
-data = json.load(open(report))
-rows = [r for r in data["rows"] if r["status"] != "same"]
-s = data["summary"]
-lines = ["<!-- visual:begin -->"]
-if not rows:
-    lines.append(
-        f"Visual-exempt: no surface changed ({s['same']} pictures compared with {base[:9]})"
-    )
-    files = []
-else:
-    lines += [
-        "### Visual changes",
-        "",
-        f"{s['changed']} changed, {s['new']} new, {s['removed']} removed, {s['same']} same, "
-        f"from {base[:9]} to {head[:9]}.",
-        "",
-        "| Surface | Status | Changed pixels |",
-        "| --- | --- | --- |",
-    ]
-    files = []
-    for r in rows[:24]:
-        lines.append(f"| `{r['file']}` | {r['status']} | {r['changed_pixels']} |")
-        if r["status"] != "removed":
-            files.append(os.path.join(head_dir, r["file"]))
-        if r.get("diff"):
-            files.append(os.path.join(diff_dir, r["diff"]))
-    if len(rows) > 24:
-        lines.append(f"\n{len(rows) - 24} more in report.md")
-lines.append("<!-- visual:end -->")
-open(section, "w").write("\n".join(lines) + "\n")
-open(attachments, "w").write("\n".join(files) + ("\n" if files else ""))
-PY
-
+cargo run -q -p agent-screen-tests --bin shotdiff -- "$base_dir" "$head_dir" --out "$diff_dir"
+section="$diff_dir/pr-section.md"
 echo "report: $diff_dir/report.md"
+echo "section: $section (base $base, head $head)"
+
 if [[ -z "$pr" ]]; then
   pr="$(gh pr view --json number -q .number 2>/dev/null || true)"
 fi
@@ -158,7 +168,9 @@ if [[ -z "$pr" ]]; then
   exit 0
 fi
 
-body="$work/body.md"
+# The body sits beside before/ and after/: gh reads the body's ./before/…
+# and ./after/… references relative to its folder.
+body="$diff_dir/body.md"
 gh pr view "$pr" --json body -q .body >"$work/old-body.md"
 /usr/bin/python3 -I - "$work/old-body.md" "$section" "$body" <<'PY'
 import re, sys
@@ -173,15 +185,24 @@ else:
 open(out, "w").write(text.rstrip("\n") + "\n")
 PY
 
-args=(--body-file "$body")
-if [[ $attach -eq 1 && -s "$attachments" ]]; then
-  if gh pr edit --help 2>&1 | grep -q -- '--attach'; then
-    while IFS= read -r file; do
-      args+=(--attach "$file")
-    done <"$attachments"
+args=(--body-file body.md)
+attachments=()
+while IFS= read -r file; do
+  [[ -n "$file" ]] && attachments+=("$file")
+done <"$diff_dir/attachments.txt"
+if ((${#attachments[@]} > 0)); then
+  help="$(gh pr edit --help 2>&1 || true)"
+  if ((attach == 0)); then
+    echo "note: --no-attach: the table points at local pictures, so the PR evidence check fails until they're attached" >&2
+  elif [[ "$help" != *--attach* ]]; then
+    echo "error: this gh has no 'pr edit --attach'; update gh, or attach the pictures in $diff_dir by hand" >&2
+    exit 1
   else
-    echo "note: this gh has no 'pr edit --attach'; the pictures stay in $work" >&2
+    for file in "${attachments[@]}"; do
+      args+=(--attach "$file")
+    done
   fi
 fi
+cd "$diff_dir"
 gh pr edit "$pr" "${args[@]}"
-echo "updated the visual section of PR #$pr"
+echo "updated the visual section of PR #$pr (${#attachments[@]} pictures)"

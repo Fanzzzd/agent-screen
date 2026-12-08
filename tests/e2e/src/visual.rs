@@ -134,6 +134,34 @@ pub fn shot_id(file: &str) -> &str {
     file.split('.').next().unwrap_or(file)
 }
 
+/// Whether `name` is one `file_name` could make: `<id>.<lang>.<appearance>.png`
+/// with a language of `LANGS` and an appearance of `APPEARANCES`. The only
+/// PNGs `shots` writes, removes or `shotdiff` reads in a folder.
+pub fn is_shot_file(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".png") else {
+        return false;
+    };
+    let parts: Vec<&str> = stem.split('.').collect();
+    let [id, lang, appearance] = parts[..] else {
+        return false;
+    };
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && LANGS.contains(&lang)
+        && APPEARANCES.contains(&appearance)
+}
+
+/// The sha256 of `bytes`, in lowercase hex.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// What `shots` writes beside the pictures as `manifest.json`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -162,11 +190,54 @@ impl Manifest {
         serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
     }
 
+    /// Write `manifest.json` whole or not at all: a temporary file, then
+    /// a rename over the old one.
     pub fn write(&self, dir: &Path) -> Result<()> {
-        std::fs::write(
-            dir.join("manifest.json"),
-            serde_json::to_string_pretty(self)? + "\n",
-        )?;
+        let path = dir.join("manifest.json");
+        let partial = dir.join(format!(".manifest.json.{}.partial", std::process::id()));
+        std::fs::write(&partial, serde_json::to_string_pretty(self)? + "\n")
+            .with_context(|| format!("write {}", partial.display()))?;
+        std::fs::rename(&partial, &path).with_context(|| {
+            let _ = std::fs::remove_file(&partial);
+            format!("rename {} to {}", partial.display(), path.display())
+        })
+    }
+
+    /// Err unless every file the manifest lists is a shot file in `dir`
+    /// with the recorded sha256, and every shot file in `dir` is listed:
+    /// a run cut short or a picture changed after leaves no rows to trust.
+    pub fn verify(&self, dir: &Path) -> Result<()> {
+        let mut problems = Vec::new();
+        for (name, entry) in &self.files {
+            if !is_shot_file(name) {
+                problems.push(format!("{name}: not a shot file name"));
+                continue;
+            }
+            match std::fs::read(dir.join(name)) {
+                Ok(bytes) => {
+                    let sum = sha256_hex(&bytes);
+                    if sum != entry.sha256 {
+                        problems.push(format!(
+                            "{name}: sha256 {sum}, the manifest says {}",
+                            entry.sha256
+                        ));
+                    }
+                }
+                Err(e) => problems.push(format!("{name}: {e}")),
+            }
+        }
+        for name in shot_files(dir)? {
+            if !self.files.contains_key(&name) {
+                problems.push(format!("{name}: on disk but not in the manifest"));
+            }
+        }
+        if !problems.is_empty() {
+            bail!(
+                "{} doesn't match its manifest.json:\n  {}",
+                dir.display(),
+                problems.join("\n  ")
+            );
+        }
         Ok(())
     }
 
@@ -186,6 +257,19 @@ impl Manifest {
         }
         None
     }
+}
+
+/// The shot files in `dir` (`is_shot_file`), sorted. Other files stay
+/// out of every listing.
+pub fn shot_files(dir: &Path) -> Result<Vec<String>> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .with_context(|| format!("read {}", dir.display()))?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| is_shot_file(name))
+        .collect();
+    names.sort();
+    Ok(names)
 }
 
 /// An 8-bit RGBA picture.
@@ -397,6 +481,127 @@ pub fn report_markdown(rows: &[Row], base: &str, head: &str) -> String {
     text
 }
 
+/// Files `gh pr edit --attach` takes in one call.
+pub const MAX_ATTACHMENTS: usize = 50;
+
+/// The pull request body's visual section: Markdown between
+/// `<!-- visual:begin -->` and `<!-- visual:end -->`, and the pictures to
+/// attach, `before/<file>` and `after/<file>` relative to the folder the
+/// body file sits in. `gh pr edit --body-file` rewrites each `./before/…`
+/// and `./after/…` reference into the uploaded picture's URL, which is what
+/// `.github/scripts/check-visual-evidence.sh` looks for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrSection {
+    pub markdown: String,
+    pub attachments: Vec<String>,
+}
+
+/// The visual section for `rows`, the pictures of `base` against `head`
+/// (commit shas). A changed picture is a row with its before and after;
+/// a new one says `new` under Before. A removed picture has no After to
+/// show, so it is listed under the table. With nothing changed or new, a
+/// `Visual-exempt:` line takes the table's place. Rows past what
+/// `MAX_ATTACHMENTS` can carry are counted under the table.
+pub fn pr_section(rows: &[Row], base: &str, head: &str) -> PrSection {
+    let short = |sha: &str| sha.chars().take(9).collect::<String>();
+    let counts = summary(rows);
+    let stem = |file: &str| file.strip_suffix(".png").unwrap_or(file).to_string();
+    let mut table = Vec::new();
+    let mut attachments = Vec::new();
+    let mut left_out = Vec::new();
+    for row in rows {
+        let cost = match row.status {
+            Status::Changed => 2,
+            Status::New => 1,
+            Status::Same | Status::Removed => continue,
+        };
+        if attachments.len() + cost > MAX_ATTACHMENTS {
+            left_out.push(row.file.as_str());
+            continue;
+        }
+        let after = format!("after/{}", row.file);
+        if row.status == Status::Changed {
+            let before = format!("before/{}", row.file);
+            table.push(format!(
+                "| {} ({} px) | ![before](./{before}) | ![after](./{after}) |",
+                stem(&row.file),
+                row.changed_pixels
+            ));
+            attachments.push(before);
+        } else {
+            table.push(format!(
+                "| {} | new | ![after](./{after}) |",
+                stem(&row.file)
+            ));
+        }
+        attachments.push(after);
+    }
+    let removed: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.status == Status::Removed)
+        .map(|r| r.file.as_str())
+        .collect();
+    let compared = rows.len() - counts["new"];
+    let mut lines = vec!["<!-- visual:begin -->".to_string()];
+    if table.is_empty() && removed.is_empty() {
+        lines.push(format!(
+            "Visual-exempt: pr-visual.sh verified {compared} visual snapshots with 0 pixel differences"
+        ));
+    } else {
+        lines.push("### Visual changes".into());
+        lines.push(String::new());
+        lines.push(format!(
+            "{} changed, {} new, {} removed, {} same, from {} to {} (`cargo e2e shots`).",
+            counts["changed"],
+            counts["new"],
+            counts["removed"],
+            counts["same"],
+            short(base),
+            short(head)
+        ));
+        lines.push(String::new());
+        if table.is_empty() {
+            // Only removals: the checker's table needs an After in every row.
+            lines.push(format!(
+                "Visual-exempt: pr-visual.sh verified {compared} visual snapshots: no surface changed or was added, {} removed",
+                removed.len()
+            ));
+        } else {
+            lines.push("| Surface | Before | After |".into());
+            lines.push("| --- | --- | --- |".into());
+            lines.extend(table);
+        }
+        if !removed.is_empty() {
+            lines.push(String::new());
+            lines.push(format!(
+                "Removed: {}.",
+                removed
+                    .iter()
+                    .map(|f| format!("`{f}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !left_out.is_empty() {
+            lines.push(String::new());
+            lines.push(format!(
+                "{} more changed or new, past the {MAX_ATTACHMENTS} pictures one edit attaches: {}.",
+                left_out.len(),
+                left_out
+                    .iter()
+                    .map(|f| format!("`{f}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    lines.push("<!-- visual:end -->".into());
+    PrSection {
+        markdown: lines.join("\n") + "\n",
+        attachments,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,6 +692,197 @@ mod tests {
             ..a.clone()
         };
         assert!(a.incomparable(&one_x).unwrap().contains("scales differ"));
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("agent-screen-visual-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn manifest_of(dir: &Path, files: &[(&str, &[u8])]) -> Manifest {
+        let mut manifest = Manifest {
+            macos_build: "25C56".into(),
+            scale: 2.0,
+            ..Manifest::default()
+        };
+        for (name, bytes) in files {
+            std::fs::write(dir.join(name), bytes).unwrap();
+            manifest.files.insert(
+                name.to_string(),
+                Entry {
+                    sha256: sha256_hex(bytes),
+                    width: 1,
+                    height: 1,
+                },
+            );
+        }
+        manifest
+    }
+
+    #[test]
+    fn only_catalog_shaped_names_are_shot_files() {
+        assert!(is_shot_file("spaces-card.en.light.png"));
+        assert!(is_shot_file("setup-wizard-1.zh.dark.png"));
+        for name in [
+            "spaces-card.png",
+            "spaces-card.fr.light.png",
+            "spaces-card.en.dim.png",
+            "screenshot.png",
+            "a.b.en.light.png",
+            ".en.light.png",
+            "../x.en.light.png",
+            "spaces-card.en.light.jpg",
+        ] {
+            assert!(!is_shot_file(name), "{name}");
+        }
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn a_manifest_verifies_every_listed_file_and_only_shot_files() {
+        let dir = temp_dir("verify");
+        let manifest = manifest_of(
+            &dir,
+            &[("a.en.light.png", b"one"), ("a.en.dark.png", b"two")],
+        );
+        // Someone else's picture in the folder isn't the run's business.
+        std::fs::write(dir.join("notes.png"), b"mine").unwrap();
+        manifest.write(&dir).unwrap();
+        let read = Manifest::read(&dir).unwrap();
+        assert_eq!(read, manifest);
+        read.verify(&dir).unwrap();
+        assert_eq!(
+            shot_files(&dir).unwrap(),
+            ["a.en.dark.png", "a.en.light.png"]
+        );
+        // No temporary file is left beside it.
+        let left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("partial"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+
+        // A corrupted picture.
+        std::fs::write(dir.join("a.en.dark.png"), b"changed").unwrap();
+        let e = read.verify(&dir).unwrap_err().to_string();
+        assert!(e.contains("a.en.dark.png: sha256"), "{e}");
+        // A missing one.
+        std::fs::remove_file(dir.join("a.en.dark.png")).unwrap();
+        let e = read.verify(&dir).unwrap_err().to_string();
+        assert!(e.contains("a.en.dark.png:"), "{e}");
+        // One on disk the manifest doesn't list.
+        let dir2 = temp_dir("verify-extra");
+        let m2 = manifest_of(&dir2, &[("a.en.light.png", b"one")]);
+        std::fs::write(dir2.join("b.en.light.png"), b"stray").unwrap();
+        let e = m2.verify(&dir2).unwrap_err().to_string();
+        assert!(
+            e.contains("b.en.light.png: on disk but not in the manifest"),
+            "{e}"
+        );
+        // A name that could reach outside the folder.
+        let mut m3 = m2.clone();
+        m3.files
+            .insert("../x.en.light.png".into(), Entry::default());
+        assert!(
+            m3.verify(&dir2)
+                .unwrap_err()
+                .to_string()
+                .contains("not a shot file name")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    fn row(file: &str, status: Status) -> Row {
+        Row {
+            file: file.into(),
+            status,
+            changed_pixels: 12,
+            total_pixels: 100,
+            diff: None,
+        }
+    }
+
+    #[test]
+    fn the_pr_section_shows_before_and_after_in_three_columns() {
+        let rows = [
+            row("a.en.light.png", Status::Same),
+            row("b.en.light.png", Status::Changed),
+            row("c.zh.dark.png", Status::New),
+            row("d.en.dark.png", Status::Removed),
+        ];
+        let section = pr_section(&rows, "0123456789abc", "fedcba9876543");
+        let md = &section.markdown;
+        assert!(md.starts_with("<!-- visual:begin -->\n"), "{md}");
+        assert!(md.ends_with("<!-- visual:end -->\n"), "{md}");
+        assert!(md.contains("\n| Surface | Before | After |\n| --- | --- | --- |\n"));
+        assert!(md.contains(
+            "\n| b.en.light (12 px) | ![before](./before/b.en.light.png) | ![after](./after/b.en.light.png) |\n"
+        ));
+        assert!(md.contains("\n| c.zh.dark | new | ![after](./after/c.zh.dark.png) |\n"));
+        assert!(!md.contains("a.en.light"));
+        // The removed picture is under the table, after a blank line.
+        assert!(md.contains("|\n\nRemoved: `d.en.dark.png`."), "{md}");
+        assert!(md.contains("from 012345678 to fedcba987"));
+        assert!(!md.contains("Visual-exempt"));
+        assert_eq!(
+            section.attachments,
+            [
+                "before/b.en.light.png",
+                "after/b.en.light.png",
+                "after/c.zh.dark.png"
+            ]
+        );
+        // Every table row has exactly three cells.
+        for line in md.lines().filter(|l| l.starts_with('|')) {
+            assert_eq!(line.matches('|').count(), 4, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_pr_section_is_exempt_when_nothing_changed() {
+        let rows = [
+            row("a.en.light.png", Status::Same),
+            row("a.en.dark.png", Status::Same),
+        ];
+        let section = pr_section(&rows, "base", "head");
+        assert_eq!(
+            section.markdown,
+            "<!-- visual:begin -->\nVisual-exempt: pr-visual.sh verified 2 visual snapshots with 0 pixel differences\n<!-- visual:end -->\n"
+        );
+        assert!(section.attachments.is_empty());
+        let removed = pr_section(&[row("a.en.light.png", Status::Removed)], "b", "h");
+        assert!(removed.markdown.contains("\nVisual-exempt: pr-visual.sh verified 1 visual snapshots: no surface changed or was added, 1 removed\n"));
+        assert!(!removed.markdown.contains("| Surface |"));
+    }
+
+    #[test]
+    fn the_pr_section_attaches_at_most_fifty_pictures() {
+        let rows: Vec<Row> = (0..30)
+            .map(|i| row(&format!("s{i:02}.en.light.png"), Status::Changed))
+            .chain([row("n.en.light.png", Status::New)])
+            .collect();
+        let section = pr_section(&rows, "b", "h");
+        assert_eq!(section.attachments.len(), MAX_ATTACHMENTS);
+        let shown = section
+            .markdown
+            .lines()
+            .filter(|l| l.starts_with("| s"))
+            .count();
+        assert_eq!(shown, 25);
+        assert!(
+            section
+                .markdown
+                .contains("\n6 more changed or new, past the 50 pictures")
+        );
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub enum Lang {
 }
 
 impl Lang {
+    #[cfg(debug_assertions)]
     /// `en` or `zh`, as `AGENTSCREEN_LANG` and `debugLocale` take them.
     pub fn code(self) -> &'static str {
         match self {
@@ -60,6 +61,7 @@ pub fn lang() -> Lang {
     Lang::from_bits(LANG.load(Ordering::Relaxed)).unwrap_or(first)
 }
 
+#[cfg(debug_assertions)]
 /// Switch the language from here on; whether it changed. Text already
 /// drawn keeps its words until it draws again, and windows keep their
 /// titles: `debugLocale` closes them first.
