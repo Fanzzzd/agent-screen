@@ -85,11 +85,11 @@ impl SealNotice {
         match self {
             SealNotice::Updated => t(
                 "Autonomy settings were reset to Ask after this update.",
-                "本次更新后，自治模式已重置为「询问」。",
+                "本次更新后，自主模式已重置为「询问」",
             ),
             SealNotice::Unverified => t(
                 "Autonomy settings couldn't be verified and were reset to Ask.",
-                "无法校验自治设置，已重置为「询问」。",
+                "无法校验自主模式设置，已重置为「询问」",
             ),
         }
     }
