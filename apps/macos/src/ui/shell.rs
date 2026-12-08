@@ -13,7 +13,6 @@ use super::recordings::Recordings;
 use super::report_card::{self, ReportCard};
 use super::resumed_card::{self, ResumedCard};
 use super::setup::{self, Setup};
-use super::spaces_card::{self, SpacesCard};
 use super::stream::Streams;
 use super::update_card::{self, UpdateCard};
 use super::viewer::{self, Sheet, Viewer, WindowMenu};
@@ -344,21 +343,10 @@ pub struct Shell {
     resumed_card: Option<(WindowHandle<ResumedCard>, Retained<NSWindow>)>,
     notices: Notices,
     resumed_card_shown: bool,
-    /// The Spaces card, and whether it shows.
-    spaces_card: Option<(WindowHandle<SpacesCard>, Retained<NSWindow>)>,
-    spaces_card_shown: bool,
     /// The Add Device card, whether the user opened it, and whether it shows.
     device_card: Option<(WindowHandle<DeviceCard>, Retained<NSWindow>)>,
     device_card_wanted: bool,
     device_card_shown: bool,
-    /// Every display shares one macOS Space now ("Displays have separate
-    /// Spaces" off): Settings says so.
-    spaces_shared: bool,
-    /// The Spaces card waits to show: the first time the displays shared
-    /// one Space while an Agent Display was up, or a debugShow preview.
-    spaces_wanted: bool,
-    /// The card is a preview: Not Now marks nothing as seen.
-    spaces_preview: bool,
     /// Counts wallpaper picks, so a pick made while the displays still get
     /// the last one stops that (`show_wallpaper`).
     wallpaper_turn: u64,
@@ -829,19 +817,6 @@ fn open_panels(
     native::style_panel(&update_ns, native::LEVEL_POP_UP_MENU);
     native::own_shadow(&update_ns, super::theme::PANEL_MARGIN);
     native::set_keyable(&update_ns, false);
-    let spaces = {
-        let weak = weak.clone();
-        cx.open_window(panel_options(), move |_, cx| {
-            cx.new(|_| SpacesCard::new(weak))
-        })?
-    };
-    let spaces_ns = spaces
-        .update(cx, |_, window, _| native::ns_window(window))?
-        .expect("Spaces card window");
-    // Never takes the keyboard: its buttons leave the user's app in front.
-    native::style_panel(&spaces_ns, native::LEVEL_POP_UP_MENU);
-    native::own_shadow(&spaces_ns, super::theme::PANEL_MARGIN);
-    native::set_keyable(&spaces_ns, false);
     let device_card = {
         let weak = weak.clone();
         let core = core.clone();
@@ -918,7 +893,6 @@ fn open_panels(
         shell.viewer = Some((viewer, viewer_ns));
         shell.card = Some((card, card_ns));
         shell.report_card = Some((report, report_ns));
-        shell.spaces_card = Some((spaces, spaces_ns));
         shell.device_card = Some((device_card, device_card_ns));
         shell.resumed_card = Some((resumed, resumed_ns));
         shell.crash_card = Some((crash, crash_ns));
@@ -1245,7 +1219,6 @@ impl Shell {
             resumed_card: None,
             notices: Notices::default(),
             resumed_card_shown: false,
-            spaces_card: None,
             device_card: None,
             device_card_wanted: false,
             device_card_shown: false,
@@ -1253,10 +1226,6 @@ impl Shell {
             picker_at: None,
             picker_from_viewer: false,
             picker_closed: None,
-            spaces_card_shown: false,
-            spaces_shared: false,
-            spaces_wanted: false,
-            spaces_preview: false,
             wallpaper_turn: 0,
             crash_card: None,
             crash: crate::crash::pending(),
@@ -1460,7 +1429,6 @@ impl Shell {
                 self.streams.update(cx, |s, cx| s.restart_misrouted(cx));
                 self.schedule_guard(cx);
                 self.schedule_regather(cx);
-                self.check_spaces(cx);
             }
             Native::SpaceChanged => {
                 self.space_epoch
@@ -1745,7 +1713,6 @@ impl Shell {
         self.sync_crash_card(cx);
         self.sync_update_card(cx);
         self.sync_device_card(cx);
-        self.sync_spaces_card(cx);
     }
 
     // MARK: Resumed card
@@ -1874,69 +1841,18 @@ impl Shell {
         })
     }
 
-    // MARK: Spaces card
+    // MARK: Spaces
 
-    /// Read whether every display shares one Space, off the main thread,
-    /// and note it (`note_spaces`).
+    /// Record whether every display shares one Space ("Displays have
+    /// separate Spaces" off), off the main thread. Only the log hears it:
+    /// the Space gather moves stray windows either way.
     fn check_spaces(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let shared = cx
-                .background_executor()
-                .spawn(async { crate::mac::spaces::shared() })
-                .await;
-            let _ = this.update(cx, |shell, cx| shell.note_spaces(shared, cx));
-        })
-        .detach();
-    }
-
-    /// Every display shares one Space now, or not: Settings says so, and
-    /// the Spaces card shows once, while an Agent Display is up.
-    pub fn note_spaces(&mut self, shared: bool, cx: &mut Context<Self>) {
-        let changed = self.spaces_shared != shared;
-        self.spaces_shared = shared;
-        let displays = self
-            .core
-            .read(cx)
-            .displays
-            .virtual_displays()
-            .next()
-            .is_some();
-        if shared && displays && !self.spaces_wanted && !crate::mac::spaces::noticed() {
-            self.spaces_wanted = true;
-            self.spaces_preview = false;
-        }
-        self.sync_card(cx);
-        if changed {
-            self.push_setup(cx);
-        }
-    }
-
-    /// The Spaces card for `debugShow`, and its row in Settings. Marks
-    /// nothing as seen.
-    fn preview_spaces_card(&mut self, cx: &mut Context<Self>) {
-        self.spaces_wanted = true;
-        self.spaces_preview = true;
-        self.sync_card(cx);
-        self.push_setup(cx);
-    }
-
-    /// Not Now on the Spaces card: it doesn't come back.
-    pub fn dismiss_spaces_card(&mut self, cx: &mut Context<Self>) {
-        if !self.spaces_preview {
-            crate::mac::spaces::set_noticed();
-        }
-        self.spaces_wanted = false;
-        self.spaces_preview = false;
-        self.sync_card(cx);
-        self.push_setup(cx);
-    }
-
-    /// Open Desktop & Dock on the user's click, from the card or Settings.
-    pub fn open_spaces_settings(&mut self, cx: &mut Context<Self>) {
-        crate::mac::spaces::open_settings();
-        if self.spaces_wanted {
-            self.dismiss_spaces_card(cx);
-        }
+        cx.background_executor()
+            .spawn(async {
+                let shared = crate::mac::spaces::shared();
+                log::info!("spaces: displays share one Space: {shared}");
+            })
+            .detach();
     }
 
     /// Open the Add Device card under the menu bar icon and scan for connected
@@ -2007,54 +1923,6 @@ impl Shell {
             return;
         }
         self.device_card_shown = true;
-        native::later(move || {
-            native::set_alpha(&window, 0.0);
-            native::set_frame(&window, offset(frame, 10.0));
-            native::order_front(&window);
-            native::animate(&window, frame, 1.0, 0.24);
-        });
-    }
-
-    /// Show the Spaces card when it waits and no other card or Peek shows,
-    /// or hide it.
-    fn sync_spaces_card(&mut self, _cx: &mut Context<Self>) {
-        let Some((_, window)) = self.spaces_card.clone() else {
-            return;
-        };
-        let want = self.spaces_wanted
-            && self.card_shown.is_none()
-            && !self.resumed_card_shown
-            && self.report_shown.is_none()
-            && !self.crash_card_shown
-            && !self.update_card_shown
-            && !self.device_card_shown
-            && !self.peek_shown;
-        if want == self.spaces_card_shown {
-            return;
-        }
-        self.spaces_card_shown = want;
-        if !want {
-            native::order_out(&window);
-            return;
-        }
-        let Some((screen, _)) = self.host_screen() else {
-            log::debug!("spaces card: no screen to show it on");
-            self.spaces_card_shown = false;
-            return;
-        };
-        let (w, h) = (
-            f64::from(help_card::WIDTH),
-            f64::from(spaces_card::height()),
-        );
-        let anchor = self.anchor();
-        let (mid, top) = (
-            anchor.origin.x + anchor.size.width / 2.0,
-            anchor.origin.y - 6.0,
-        );
-        let x = (mid - w / 2.0)
-            .min(screen.origin.x + screen.size.width - w - 8.0)
-            .max(screen.origin.x + 8.0);
-        let frame = rect(x.round(), (top - h).round(), w, h);
         native::later(move || {
             native::set_alpha(&window, 0.0);
             native::set_frame(&window, offset(frame, 10.0));
@@ -2173,16 +2041,6 @@ impl Shell {
             "pending": self.crash.is_some(),
             "preview": self.crash_preview,
             "record": self.crash.as_ref().map(|r| r.to_json()),
-        })
-    }
-
-    /// The Spaces card for `debugCard`.
-    pub fn debug_spaces(&self) -> serde_json::Value {
-        serde_json::json!({
-            "shown": self.spaces_card_shown,
-            "wanted": self.spaces_wanted,
-            "shared": self.spaces_shared,
-            "preview": self.spaces_preview,
         })
     }
 
@@ -2721,7 +2579,6 @@ impl Shell {
         self.core.update(cx, |core, cx| core.read_uc(cx));
         self.probe_agents(cx);
         self.check_aerospace(cx);
-        self.check_spaces(cx);
     }
 
     /// Auto, Left or Right, as Settings' and the Displays window's
@@ -4892,7 +4749,7 @@ impl Shell {
             let top = native::primary_height() - f.origin.y - f.size.height;
             serde_json::json!([f.origin.x, top, f.size.width, f.size.height])
         };
-        let panels: [(&str, Option<&Retained<NSWindow>>); 11] = [
+        let panels: [(&str, Option<&Retained<NSWindow>>); 10] = [
             ("peek", self.peek.as_ref().map(|(_, w)| w)),
             ("viewer", self.viewer.as_ref().map(|(_, w)| w)),
             ("help", self.card.as_ref().map(|(_, w)| w)),
@@ -4900,7 +4757,6 @@ impl Shell {
             ("resumed", self.resumed_card.as_ref().map(|(_, w)| w)),
             ("update", self.update_card.as_ref().map(|(_, w)| w)),
             ("device", self.device_card.as_ref().map(|(_, w)| w)),
-            ("spaces", self.spaces_card.as_ref().map(|(_, w)| w)),
             ("crash", self.crash_card.as_ref().map(|(_, w)| w)),
             ("picker", self.picker.as_ref().map(|(_, w)| w)),
             ("bar", self.bar.as_ref().map(|(_, w)| w)),
@@ -5998,11 +5854,10 @@ impl Shell {
                 self.show_setup_pane(agent_screen_model::settings::Pane::Updates, cx);
             }
             // Overview's Needs You with made-up faults: broken clients,
-            // notifications denied, shared Spaces. Nothing is fixed.
+            // notifications denied. Nothing is fixed.
             "setup-attention" => {
                 self.agents_preview = Some("setup-agents-mixed");
                 self.notifications_preview = true;
-                self.spaces_preview = true;
                 self.show_setup_pane(agent_screen_model::settings::Pane::Overview, cx);
             }
             // A click on a row of Needs You: its pane, the row scrolled to
@@ -6199,7 +6054,6 @@ impl Shell {
             "update-card-later" => self.update_later(cx),
             // Restart to Update in the menu, as a click picks it.
             "update-menu-restart" => self.install_update(cx),
-            "spaces-card" => self.preview_spaces_card(cx),
             "add-device" => self.open_device_card(cx),
             "add-device-close" => self.dismiss_device_card(cx),
             // The crash card, with a sample crash, or its buttons as a click
@@ -6216,7 +6070,6 @@ impl Shell {
                     self.dismiss_crash(cx);
                 }
             }
-            "spaces-card-later" => self.dismiss_spaces_card(cx),
             "report-card-open" | "report-card-later" => {
                 let id = self
                     .reports
@@ -8103,9 +7956,6 @@ impl Shell {
             });
         }
         self.dismiss_device_card(cx);
-        if self.spaces_preview {
-            self.dismiss_spaces_card(cx);
-        }
         if self.crash_preview {
             self.dismiss_crash(cx);
         }
@@ -8335,10 +8185,6 @@ impl Shell {
         self.notifications_preview = false;
         self.confirm = None;
         self.snippet_copied = None;
-        // setup-attention's shared Spaces, unless the card waits for it.
-        if !self.spaces_wanted {
-            self.spaces_preview = false;
-        }
         assist::hide();
         if !self.dock_windows_open() {
             leave_dock(cx);
@@ -8959,7 +8805,6 @@ impl Shell {
         let update_channel = update::channel();
         let reports_on = self.reports.automatic;
         let transit_on = self.core.read(cx).displays.transit.enabled;
-        let spaces_shared = self.spaces_shared || self.spaces_preview;
         let temporary = if self.location_preview {
             Some(agent_screen_model::location::Temporary::DiskImage)
         } else {
@@ -9003,7 +8848,6 @@ impl Shell {
                 setup.update_channel = update_channel;
                 setup.reports_on = reports_on;
                 setup.transit_on = transit_on;
-                setup.spaces_shared = spaces_shared;
                 setup.temporary = temporary;
                 setup.moving = moving;
                 setup.reset = reset;

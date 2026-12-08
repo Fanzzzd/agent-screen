@@ -157,7 +157,6 @@ const PREVIEW_SURFACES: &[&str] = &[
     "setup-wizard-1",
     "setup-wizard-2",
     "setup-wizard-3",
-    "spaces-card",
     "transitSetting",
     "transitTile",
     "turn-line",
@@ -203,7 +202,6 @@ const CONSENT_SURFACES: &[&str] = &[
     "quit",
     "resumed-ok",
     "resumed-take-over",
-    "spaces-card-later",
     "stage",
     "take-back",
     "update-card-later",
@@ -215,7 +213,7 @@ const CONSENT_SURFACES: &[&str] = &[
 ];
 
 /// The rows `setup-jump:` scrolls Settings to: navigation only.
-const JUMP_ROWS: &[&str] = &["aerospace", "colorsync", "notifications", "spaces"];
+const JUMP_ROWS: &[&str] = &["aerospace", "colorsync", "notifications"];
 
 /// Whether `row` is a Settings row `setup-jump:` may scroll to: a listed
 /// row, or a client's, `client-<id>` with a lowercase id.
@@ -469,7 +467,7 @@ mod tests {
         }
         assert!(!show("userStage", None));
         assert!(show("userStage", Some("dev")));
-        for surface in ["viewer", "peek", "setup-pane-autonomy", "spaces-card"] {
+        for surface in ["viewer", "peek", "setup-pane-autonomy", "update-card"] {
             assert!(show(surface, None), "{surface}");
         }
     }
@@ -584,7 +582,7 @@ mod tests {
             "setup-pane-overview",
             "setup-pane-autonomy",
             "setup-jump:notifications",
-            "setup-jump:spaces",
+            "setup-jump:aerospace",
             "setup-jump:client-claude-code",
         ] {
             assert_eq!(

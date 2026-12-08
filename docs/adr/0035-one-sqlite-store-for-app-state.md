@@ -31,7 +31,6 @@ The first time a database is made, inside the transaction that sets `user_versio
 | `update-channel` | instance | `update-channel-<i>.json` |
 | `update-told` | instance | `update-<i>.json` |
 | `dismissed-phones` | instance | `dismissed-phones-<i>.json` |
-| `spaces-noticed` | instance | `spaces-noticed-<i>`, its presence as `{}` |
 | `desktop-picture` | instance | `desktop-picture-<i>.txt` |
 | `serials` | instance | `serials-<i>.json`, `serials.json` for the user's app |
 | `bad-units` | instance | `bad-units-<i>.json`, `bad-units.json` |

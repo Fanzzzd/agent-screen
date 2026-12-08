@@ -100,6 +100,12 @@ fn test() -> Result<()> {
         diagnostics["updateChannel"] == "nightly",
         diagnostics["updateChannel"].to_string(),
     );
+    // "Displays have separate Spaces" off or on, recorded only.
+    check(
+        "the app's diagnostics record whether the displays share one Space",
+        diagnostics["sharedSpaces"].is_boolean(),
+        diagnostics["sharedSpaces"].to_string(),
+    );
     drop(control);
 
     stop_test_app();

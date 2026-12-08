@@ -609,6 +609,9 @@ async fn serve<R, W>(
             // The displays' classes and Universal Control's stored link,
             // in English, with no UUID and no name.
             reply["result"]["displays"] = crate::mac::uc::diagnostics();
+            // "Displays have separate Spaces" off, recorded only: Agent
+            // Screen moves stray windows itself and warns nobody.
+            reply["result"]["sharedSpaces"] = json!(crate::mac::spaces::shared());
             let mut bytes = serde_json::to_vec(&reply).unwrap_or_default();
             bytes.push(b'\n');
             let _ = lines.send(bytes);

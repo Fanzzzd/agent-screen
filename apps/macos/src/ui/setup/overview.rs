@@ -125,15 +125,6 @@ impl Setup {
                             .detail(notifications_detail(notify::Auth::Denied))
                             .action(self.notifications_action(theme)),
                     ),
-                    Attention::Spaces => (
-                        theme.orange,
-                        base.title(t("Displays Have Separate Spaces", "显示器具有单独的空间"))
-                            .detail(t(
-                                "Off: switching desktops moves agents' windows away",
-                                "已关闭：切换桌面会移走 agent 的窗口",
-                            ))
-                            .action(self.spaces_action(theme)),
-                    ),
                     Attention::AeroSpace => (
                         theme.orange,
                         base.title(t(

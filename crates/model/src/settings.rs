@@ -148,8 +148,6 @@ pub fn pending(rows: &[(&str, Pill)]) -> usize {
 pub struct Facts {
     /// macOS refuses Agent Screen's notifications.
     pub notifications_denied: bool,
-    /// Every display shares one macOS Space.
-    pub spaces_shared: bool,
     /// AeroSpace runs, could ignore Agent Displays and doesn't.
     pub aerospace_unset: bool,
     /// One of the user's AeroSpace workspaces is pinned to a monitor
@@ -173,7 +171,6 @@ pub enum Attention {
     /// copy.
     Client(usize),
     Notifications,
-    Spaces,
     AeroSpace,
     Park,
     ColorSync,
@@ -184,9 +181,7 @@ impl Attention {
         match self {
             Attention::Client(_) => Pane::Agents,
             Attention::Notifications => Pane::Permissions,
-            Attention::Spaces | Attention::AeroSpace | Attention::Park | Attention::ColorSync => {
-                Pane::Displays
-            }
+            Attention::AeroSpace | Attention::Park | Attention::ColorSync => Pane::Displays,
         }
     }
 
@@ -196,7 +191,6 @@ impl Attention {
         match self {
             Attention::Client(i) => client_row(rows.get(*i).map_or("", |r| r.0)),
             Attention::Notifications => "notifications".into(),
-            Attention::Spaces => "spaces".into(),
             Attention::AeroSpace => "aerospace".into(),
             Attention::Park => "park".into(),
             Attention::ColorSync => "colorsync".into(),
@@ -219,9 +213,6 @@ pub fn attention(facts: &Facts, rows: &[(&str, Pill)]) -> Vec<Attention> {
         .collect();
     if facts.notifications_denied {
         out.push(Attention::Notifications);
-    }
-    if facts.spaces_shared {
-        out.push(Attention::Spaces);
     }
     if facts.aerospace_pinned || facts.aerospace_unset {
         out.push(Attention::AeroSpace);
@@ -482,7 +473,6 @@ mod tests {
         assert!(attention(&Facts::default(), &[("a", Pill::NotConnected)]).is_empty());
         let facts = Facts {
             notifications_denied: true,
-            spaces_shared: true,
             aerospace_pinned: true,
             park_conflict: true,
             colorsync_failed: true,
@@ -495,7 +485,6 @@ mod tests {
                 Attention::Client(4),
                 Attention::Client(3),
                 Attention::Notifications,
-                Attention::Spaces,
                 Attention::AeroSpace,
                 Attention::Park,
                 Attention::ColorSync,
@@ -504,7 +493,7 @@ mod tests {
         assert_eq!(all[0].pane(), Pane::Agents);
         assert_eq!(all[0].row(&MIXED), "client-zed");
         assert_eq!(all[2].pane(), Pane::Permissions);
-        assert_eq!(all[6].row(&MIXED), "colorsync");
+        assert_eq!(all[5].row(&MIXED), "colorsync");
         // An outdated helper counts; a missing one is an option.
         let outdated = Facts {
             colorsync_outdated: true,
@@ -525,7 +514,7 @@ mod tests {
         let facts = Facts {
             notifications_denied: true,
             unrestricted: true,
-            spaces_shared: true,
+            aerospace_unset: true,
             ..Facts::default()
         };
         assert_eq!(mark(Pane::Permissions, &facts, &[]), Mark::Orange);

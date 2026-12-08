@@ -151,6 +151,23 @@ pub struct AppReport {
     /// The update channel the app reads ("stable" or "nightly"). None from
     /// an app built before it said.
     pub update_channel: Option<String>,
+    /// Whether every display shares one macOS Space ("Displays have
+    /// separate Spaces" off). Recorded only; nothing warns about it. None
+    /// from an app built before it said.
+    pub shared_spaces: Option<bool>,
+}
+
+impl AppReport {
+    fn without(status: AppStatus) -> Self {
+        AppReport {
+            status,
+            identity: None,
+            ended_displays: Vec::new(),
+            displays: Vec::new(),
+            update_channel: None,
+            shared_spaces: None,
+        }
+    }
 }
 
 /// One display's end as the app reports it: its id, the reason's tag and
@@ -202,6 +219,11 @@ fn update_channel(result: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .and_then(agent_screen_model::update::Channel::parse)
         .map(|c| c.as_str().to_string())
+}
+
+/// The app's `sharedSpaces`, only a bool.
+fn shared_spaces(result: &Value) -> Option<bool> {
+    result.get("sharedSpaces").and_then(Value::as_bool)
 }
 
 /// The app's `endedDisplays`, dropping any entry it wouldn't write.
@@ -257,27 +279,9 @@ async fn collect_with(
     })
     .await
     {
-        Ok(Ok((identity, ended_displays, displays, update_channel))) => AppReport {
-            status: AppStatus::Available,
-            identity: Some(identity),
-            ended_displays,
-            displays,
-            update_channel,
-        },
-        Ok(Err(status)) => AppReport {
-            status,
-            identity: None,
-            ended_displays: Vec::new(),
-            displays: Vec::new(),
-            update_channel: None,
-        },
-        Err(_) => AppReport {
-            status: AppStatus::Timeout,
-            identity: None,
-            ended_displays: Vec::new(),
-            displays: Vec::new(),
-            update_channel: None,
-        },
+        Ok(Ok(report)) => report,
+        Ok(Err(status)) => AppReport::without(status),
+        Err(_) => AppReport::without(AppStatus::Timeout),
     };
     let local = process_identity(package_version);
     let comparison = match app
@@ -374,18 +378,7 @@ fn identity_summary(build: &BuildIdentity) -> String {
     )
 }
 
-async fn request(
-    reader: Reader,
-    mut writer: Writer,
-) -> Result<
-    (
-        ProcessIdentity,
-        Vec<EndedDisplay>,
-        Vec<String>,
-        Option<String>,
-    ),
-    AppStatus,
-> {
+async fn request(reader: Reader, mut writer: Writer) -> Result<AppReport, AppStatus> {
     writer
         .write_all(b"{\"id\":1,\"method\":\"getDiagnostics\",\"params\":{}}\n")
         .await
@@ -430,16 +423,18 @@ async fn request(
     if !build.valid() {
         return Err(AppStatus::Malformed);
     }
-    Ok((
-        ProcessIdentity {
+    Ok(AppReport {
+        status: AppStatus::Available,
+        identity: Some(ProcessIdentity {
             build,
             bundle_version: None,
             bundle_version_status: "not_collected".into(),
-        },
-        ended_displays(result),
-        display_lines(result),
-        update_channel(result),
-    ))
+        }),
+        ended_displays: ended_displays(result),
+        displays: display_lines(result),
+        update_channel: update_channel(result),
+        shared_spaces: shared_spaces(result),
+    })
 }
 
 #[cfg(test)]
@@ -625,6 +620,15 @@ mod tests {
         assert_eq!(channel(json!("/Users/x/PRIVATE")), None);
         assert_eq!(channel(json!(3)), None);
         assert_eq!(update_channel(&json!({})), None);
+    }
+
+    #[test]
+    fn shared_spaces_keeps_only_a_bool() {
+        let shared = |v: Value| shared_spaces(&json!({ "sharedSpaces": v }));
+        assert_eq!(shared(json!(true)), Some(true));
+        assert_eq!(shared(json!(false)), Some(false));
+        assert_eq!(shared(json!("yes")), None);
+        assert_eq!(shared_spaces(&json!({})), None);
     }
 
     #[test]

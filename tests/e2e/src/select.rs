@@ -118,7 +118,6 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/ui/crash_card.rs", &[Settings]),
     ("apps/macos/src/ui/report_card.rs", &[Settings]),
     ("apps/macos/src/ui/resumed_card.rs", &[Takeover]),
-    ("apps/macos/src/ui/spaces_card.rs", &[Settings, Displays]),
     ("apps/macos/src/ui/update_card.rs", &[Displays]),
     ("apps/macos/src/ui/setup/**", &[Settings]),
     ("apps/macos/src/ui/status.rs", &[Peek, Viewer]),

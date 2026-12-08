@@ -130,9 +130,6 @@ impl Setup {
         if self.aerospace.is_some() || !self.pinned.is_empty() {
             system.push(self.aerospace_row(theme));
         }
-        if self.spaces_shared {
-            system.push(self.spaces_row(theme));
-        }
         blocks.add_with(
             widgets::section(
                 t("System", "系统与性能"),
@@ -142,7 +139,7 @@ impl Setup {
                 Frame::default(),
                 theme,
             ),
-            ["colorsync", "aerospace", "spaces"].map(String::from),
+            ["colorsync", "aerospace"].map(String::from),
         );
         blocks.add(widgets::section(
             t("Experimental", "实验性"),
@@ -483,40 +480,6 @@ impl Setup {
             row = row.note(self.pinned_line(), theme.orange);
         }
         row.render(theme, false)
-    }
-
-    pub(super) fn spaces_action(&self, theme: &Theme) -> AnyElement {
-        let shell = self.shell.clone();
-        widgets::key_button(
-            "setup-spaces",
-            t("Open Settings…", "打开设置…"),
-            Some(theme.orange),
-            theme,
-            move |cx| tell(&shell, cx, |shell, cx| shell.open_spaces_settings(cx)),
-        )
-        .into_any_element()
-    }
-
-    /// "Displays have separate Spaces" off, while it is: a desktop switch
-    /// takes agents' windows off their displays. Open Settings… opens
-    /// Desktop & Dock; Agent Screen never changes the setting.
-    fn spaces_row(&self, theme: &Theme) -> AnyElement {
-        widgets::row()
-            .title(t("Displays Have Separate Spaces", "显示器具有单独的空间"))
-            .detail(t(
-                "Off: switching desktops moves agents' windows away",
-                "已关闭：切换桌面会移走 agent 的窗口",
-            ))
-            .note(
-                t(
-                    "Turn it on in Desktop & Dock > Mission Control, then log out",
-                    "请在“桌面与程序坞 > 调度中心”中打开，然后注销",
-                ),
-                theme.orange,
-            )
-            .action(self.spaces_action(theme))
-            .flash(self.flashing("spaces"))
-            .render(theme, false)
     }
 
     /// The Transit Display's experimental setting (ADR 0031): a Handover

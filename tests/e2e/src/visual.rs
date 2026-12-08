@@ -53,7 +53,6 @@ fn shot(id: &'static str, steps: &[&'static str], reset: &[&'static str]) -> Sho
 /// live state (Peek, Permissions, Add Device) wait for a fake of their own.
 pub fn catalog() -> Vec<Shot> {
     vec![
-        shot("spaces-card", &["spaces-card"], &["spaces-card-later"]),
         shot("update-card", &["update-card"], &["update-card-later"]),
         shot("crash-card", &["crash-card"], &["crash-card-dismiss"]),
         shot("report-card", &["report-card"], &["report-card-later"]),
@@ -647,9 +646,9 @@ mod tests {
 
     #[test]
     fn only_picks_in_catalog_order_and_refuses_unknown_ids() {
-        let picked = select(Some("displays-ok, spaces-card")).unwrap();
+        let picked = select(Some("displays-ok, update-card")).unwrap();
         let ids: Vec<&str> = picked.iter().map(|s| s.id).collect();
-        assert_eq!(ids, ["spaces-card", "displays-ok"]);
+        assert_eq!(ids, ["update-card", "displays-ok"]);
         assert!(select(Some("peek")).is_err());
         assert_eq!(select(None).unwrap().len(), catalog().len());
     }
@@ -737,21 +736,21 @@ mod tests {
 
     #[test]
     fn only_catalog_shaped_names_are_shot_files() {
-        assert!(is_shot_file("spaces-card.en.light.png"));
+        assert!(is_shot_file("update-card.en.light.png"));
         assert!(is_shot_file("setup-wizard-1.zh.dark.png"));
         for name in [
-            "spaces-card.png",
-            "spaces-card.fr.light.png",
-            "spaces-card.en.dim.png",
+            "update-card.png",
+            "update-card.fr.light.png",
+            "update-card.en.dim.png",
             "screenshot.png",
             "a.b.en.light.png",
             ".en.light.png",
             "../x.en.light.png",
-            "spaces-card.en.light.jpg",
+            "update-card.en.light.jpg",
         ] {
             assert!(!is_shot_file(name), "{name}");
         }
-        assert!(is_catalog_file("spaces-card.en.light.png"));
+        assert!(is_catalog_file("update-card.en.light.png"));
         assert!(is_catalog_file("displays-mirror.zh.dark.png"));
         assert!(!is_catalog_file("not-a-shot.en.light.png"));
         assert!(!is_catalog_file("mine.zh.dark.png"));

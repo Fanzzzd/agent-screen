@@ -2,7 +2,7 @@
 //! two handles at once, the legacy import, corruption and newer schemas.
 
 use agent_screen_model::autonomy::{Mode, Setting};
-use agent_screen_store::records::{DesktopPicture, Identities, SpacesNoticed, Transit};
+use agent_screen_store::records::{DesktopPicture, Identities, Transit};
 use agent_screen_store::{Health, Record, Scope, Store};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
@@ -179,12 +179,6 @@ fn legacy(instance: Option<&str>) -> Vec<(&'static str, Scope, String, &'static 
             r#"["usb:1"]"#,
         ),
         (
-            "spaces-noticed",
-            Scope::Instance,
-            format!("spaces-noticed-{named}"),
-            "",
-        ),
-        (
             "desktop-picture",
             Scope::Instance,
             format!("desktop-picture-{named}.txt"),
@@ -249,10 +243,7 @@ fn expected(instance: Option<&str>, scope: Scope) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = legacy(instance)
         .into_iter()
         .filter(|(key, s, _, _)| *s == scope && *key != "ledger")
-        .map(|(key, _, _, text)| {
-            let text = if key == "spaces-noticed" { "{}" } else { text };
-            (key.to_string(), text.to_string())
-        })
+        .map(|(key, _, _, text)| (key.to_string(), text.to_string()))
         .collect();
     rows.sort();
     rows
@@ -270,7 +261,6 @@ fn every_legacy_file_is_imported_verbatim() {
             store.get::<Identities>().unwrap().0.get("10001"),
             Some(&"ABC".to_string())
         );
-        assert_eq!(store.get::<SpacesNoticed>(), Some(SpacesNoticed));
         assert_eq!(
             store.get::<DesktopPicture>(),
             Some(DesktopPicture("indigo".into()))
@@ -411,6 +401,38 @@ fn a_newer_schema_is_used_as_it_is() {
     let dump = store.dump();
     assert_eq!(dump.scopes[0].version, Some(99));
     assert_eq!(dump.scopes[0].health, Health::Ok);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_row_no_record_reads_any_more_leaves_the_store_healthy() {
+    // An earlier version's `spaces-noticed`, and its legacy file, stay on
+    // an upgraded Mac: nothing reads them and nothing breaks.
+    let dir = folder("retired");
+    std::fs::write(dir.join("spaces-noticed-t"), "").unwrap();
+    {
+        let store = Store::open(&dir, Some("t"));
+        assert!(store.put(&Count(1)));
+    }
+    {
+        let conn = Connection::open(dir.join("state-t.sqlite3")).unwrap();
+        conn.execute(
+            "INSERT INTO record (key, value, updated_ms) VALUES ('spaces-noticed', '{}', 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let store = Store::open(&dir, Some("t"));
+    assert_eq!(store.get::<Count>(), Some(Count(1)));
+    store.update(|c: Count| ((), Some(Count(c.0 + 1))));
+    assert_eq!(store.get::<Count>(), Some(Count(2)));
+    let dump = store.dump();
+    assert_eq!(dump.scopes[0].health, Health::Ok);
+    assert!(
+        rows(&store, Scope::Instance)
+            .iter()
+            .any(|(k, _)| k == "spaces-noticed")
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
