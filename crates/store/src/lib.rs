@@ -26,7 +26,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionB
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
 /// Which database a record lives in.
@@ -181,7 +181,15 @@ pub struct Store {
 struct Part {
     scope: Scope,
     place: Place,
+    /// The connection that writes, and reads what can't be read beside it.
     open: Mutex<Option<Opened>>,
+    /// A second connection, for `get`: in WAL a reader never waits for a
+    /// writer, so a read never waits behind a write that waits seconds for
+    /// another process's lock (#427). None until first used.
+    reader: Mutex<Option<Connection>>,
+    /// Set once the database is open: the file `reader` opens, or None
+    /// when there is none (in memory), so reads share `open`.
+    reads: OnceLock<Option<PathBuf>>,
 }
 
 enum Place {
@@ -218,8 +226,9 @@ struct Legacy {
 /// the user's app's, so an instance named `default` imports only the files
 /// that were its own alone (`ledger-default.json`).
 fn legacy_files(dir: &Path, scope: Scope, instance: Option<&str>) -> Vec<Legacy> {
+    // macOS folders ignore case: `Default` names the same files.
     let named = |stem: &str, ext: &str| match instance {
-        Some("default") => None,
+        Some(i) if i.eq_ignore_ascii_case("default") => None,
         Some(i) => Some(format!("{stem}-{i}{ext}")),
         None => Some(format!("{stem}-default{ext}")),
     };
@@ -323,6 +332,8 @@ impl Store {
                 legacy: legacy_files(dir, scope, instance),
             },
             open: Mutex::new(None),
+            reader: Mutex::new(None),
+            reads: OnceLock::new(),
         };
         Store {
             instance: part(Scope::Instance, dir.join(name)),
@@ -336,6 +347,8 @@ impl Store {
             scope,
             place: Place::Memory,
             open: Mutex::new(None),
+            reader: Mutex::new(None),
+            reads: OnceLock::new(),
         };
         Store {
             instance: part(Scope::Instance),
@@ -354,9 +367,7 @@ impl Store {
     pub fn get<R: Record>(&self) -> Option<R> {
         not_in_job();
         debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
-        let text = self
-            .part(R::SCOPE)
-            .with(R::KEY, |conn| read(conn, R::KEY))??;
+        let text = self.part(R::SCOPE).read(R::KEY)?;
         R::decode(&text)
     }
 
@@ -443,7 +454,21 @@ impl Part {
         job: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
     ) -> Option<T> {
         let mut open = self.lock();
+        self.run(&mut open, key, job)
+    }
+
+    /// `with`, on the connection `open` guards.
+    fn run<T>(
+        &self,
+        open: &mut Option<Opened>,
+        key: &str,
+        job: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
+    ) -> Option<T> {
         let opened = open.get_or_insert_with(|| self.open());
+        let _ = self.reads.set(match (&self.place, opened.health) {
+            (Place::Disk { path, .. }, Health::Ok | Health::Recovered) => Some(path.clone()),
+            _ => None,
+        });
         match job(&mut opened.conn) {
             Ok(out) => Some(out),
             Err(error) => {
@@ -453,12 +478,60 @@ impl Part {
         }
     }
 
+    /// The text of `key`, never waiting behind a write: on its own
+    /// connection when the database is on disk, else on the writer's only
+    /// when no write holds it. None when it can't be read now.
+    fn read(&self, key: &str) -> Option<String> {
+        if let Some(Some(path)) = self.reads.get() {
+            let mut reader = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+            if reader.is_none() {
+                match open_reader(path) {
+                    Ok(conn) => *reader = Some(conn),
+                    Err(error) => {
+                        log::warn!("store: {} reader: {error:?}", self.scope.as_str())
+                    }
+                }
+            }
+            if let Some(conn) = reader.as_ref() {
+                return match read(conn, key) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        log::warn!("store: {} {key}: {error}", self.scope.as_str());
+                        // Opened again next time: the file may have been
+                        // set aside and made anew meanwhile.
+                        *reader = None;
+                        None
+                    }
+                };
+            }
+        }
+        let mut open = match self.open.try_lock() {
+            Ok(open) => open,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            // A write holds it; the first read waits for the first open.
+            Err(TryLockError::WouldBlock) if self.reads.get().is_some() => {
+                log::warn!("store: {} {key}: busy writing", self.scope.as_str());
+                return None;
+            }
+            Err(TryLockError::WouldBlock) => self.lock(),
+        };
+        self.run(&mut open, key, |conn| read(conn, key)).flatten()
+    }
+
     fn open(&self) -> Opened {
         let (path, legacy) = match &self.place {
             Place::Memory => return volatile(&[], Health::Ok, Import::All),
             Place::Disk { path, legacy } => (path, legacy),
         };
-        match open_retrying(path, legacy, false) {
+        // Shared with every other opener, so none opens the file while a
+        // process sets it aside; dropped before `recover` takes it alone.
+        let opened = match file_lock(path, Lock::Shared) {
+            Err(LockError::Busy) => Err(Failure::Other(
+                "another process is still recovering it".into(),
+            )),
+            _lock => open_retrying(path, legacy, false),
+        };
+        match opened {
             Ok(conn) => Opened {
                 conn,
                 health: Health::Ok,
@@ -574,7 +647,7 @@ enum Import {
 /// database is checked again first, and one another process made anew
 /// meanwhile is used as it is, with its `-wal` and `-shm`.
 fn recover(path: &Path, legacy: &[Legacy]) -> Opened {
-    let Some(_lock) = recover_lock(path) else {
+    let Ok(_lock) = file_lock(path, Lock::Exclusive) else {
         log::warn!(
             "store: another process is still recovering {}; in memory for this launch",
             path.display()
@@ -599,12 +672,20 @@ fn recover(path: &Path, legacy: &[Legacy]) -> Opened {
         }
     }
     log::warn!("store: setting {} aside", path.display());
-    quarantine(path);
+    let unix = now_ms() / 1000;
+    if !quarantine(path, unix) {
+        return volatile(legacy, Health::Volatile, Import::NoGrants);
+    }
     match open_retrying(path, legacy, true) {
-        Ok(conn) => Opened {
-            conn,
-            health: Health::Recovered,
-        },
+        Ok(conn) => {
+            // Only now that the new copy is set aside and its replacement
+            // works do the earlier copies go.
+            prune_set_aside(path, unix);
+            Opened {
+                conn,
+                health: Health::Recovered,
+            }
+        }
         Err(error) => {
             log::warn!(
                 "store: {} again: {error:?}; in memory for this launch",
@@ -615,12 +696,34 @@ fn recover(path: &Path, legacy: &[Legacy]) -> Opened {
     }
 }
 
-/// The exclusive lock for recovering `path`, held until the file drops.
-/// None after `RECOVER_WAIT`.
-fn recover_lock(path: &Path) -> Option<std::fs::File> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lock {
+    /// Opening the database: any number of processes at once.
+    Shared,
+    /// Setting it aside and making it anew: one process, and no opener.
+    Exclusive,
+}
+
+#[derive(Debug)]
+enum LockError {
+    /// The lock file couldn't be made, such as in a state folder that
+    /// isn't one.
+    Open,
+    /// Another process held it past `RECOVER_WAIT`.
+    Busy,
+}
+
+/// A `flock` on `<name>.recover.lock` beside `path`, held until the file
+/// drops: shared around an ordinary open, exclusive around recovery, so no
+/// process opens the database, or makes its `-wal` and `-shm` again,
+/// while another sets it aside.
+fn file_lock(path: &Path, lock: Lock) -> Result<std::fs::File, LockError> {
     use std::os::unix::fs::OpenOptionsExt;
-    let mut name = path.file_name()?.to_os_string();
+    let mut name = path.file_name().ok_or(LockError::Open)?.to_os_string();
     name.push(".recover.lock");
+    if let Some(dir) = path.parent() {
+        let _ = make_private_dir(dir);
+    }
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -628,17 +731,46 @@ fn recover_lock(path: &Path) -> Option<std::fs::File> {
         .truncate(false)
         .mode(0o600)
         .open(path.with_file_name(name))
-        .ok()?;
+        .map_err(|_| LockError::Open)?;
     let deadline = Instant::now() + RECOVER_WAIT;
     loop {
-        match file.try_lock() {
-            Ok(()) => return Some(file),
+        let tried = match lock {
+            Lock::Shared => file.try_lock_shared(),
+            Lock::Exclusive => file.try_lock(),
+        };
+        match tried {
+            Ok(()) => return Ok(file),
             Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(_) => return None,
+            Err(std::fs::TryLockError::WouldBlock) => return Err(LockError::Busy),
+            Err(std::fs::TryLockError::Error(_)) => return Err(LockError::Open),
         }
     }
+}
+
+/// How long a read waits for SQLite, which in WAL only waits while another
+/// connection sets the WAL index up.
+const READ_BUSY: Duration = Duration::from_millis(100);
+
+/// A connection for reads to the database at `path`, open already: never
+/// made here, and asked to write nothing.
+fn open_reader(path: &Path) -> Result<Connection, Failure> {
+    let _lock = match file_lock(path, Lock::Shared) {
+        Err(LockError::Busy) => {
+            return Err(Failure::Other(
+                "another process is still recovering it".into(),
+            ));
+        }
+        lock => lock,
+    };
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(READ_BUSY)?;
+    conn.pragma_update(None, "query_only", true)?;
+    Ok(conn)
 }
 
 /// `open_disk`, again on a failure that isn't corruption until
@@ -843,31 +975,44 @@ fn write(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// The names a database at `path` keeps, `-wal` and `-shm` first, and its
+/// folder.
+fn stems(path: &Path) -> Option<(&Path, [String; 3])> {
+    let name = path.file_name()?.to_str()?;
+    let dir = path.parent()?;
+    Some((
+        dir,
+        [
+            format!("{name}-wal"),
+            format!("{name}-shm"),
+            name.to_string(),
+        ],
+    ))
+}
+
 /// Set a corrupt database aside as `<name>.corrupt-<unix>`, with its
-/// `-wal` and `-shm`, keeping only the newest such copy. The `-wal` and
-/// `-shm` go first: a process opening `<name>` anew must never find the
-/// old `-wal` beside it and replay it.
-fn quarantine(path: &Path) {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return;
+/// `-wal` and `-shm`. The `-wal` and `-shm` go first: a process opening
+/// `<name>` anew must never find the old `-wal` beside it and replay it.
+///
+/// A marker, `<name>.corrupt-<unix>.marker`, is on disk before anything
+/// moves, and stays when the database can't be moved and is deleted
+/// instead: whatever fails after, the next launch knows a database was
+/// here and never imports a grant from the legacy files. Earlier copies
+/// stay until `prune_set_aside`. False, with nothing moved, when the
+/// marker can't be written.
+fn quarantine(path: &Path, unix: i64) -> bool {
+    let Some((dir, stems)) = stems(path) else {
+        return false;
     };
-    let Some(dir) = path.parent() else { return };
-    let stems = [
-        format!("{name}-wal"),
-        format!("{name}-shm"),
-        name.to_string(),
-    ];
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let file = entry.file_name();
-        let Some(file) = file.to_str() else { continue };
-        let earlier = stems
-            .iter()
-            .any(|stem| file.starts_with(&format!("{stem}.corrupt-")));
-        if earlier {
-            let _ = std::fs::remove_file(entry.path());
-        }
+    let marker = dir.join(format!("{}.corrupt-{unix}.marker", stems[2]));
+    let marked = std::fs::write(&marker, b"")
+        .and_then(|()| std::fs::File::open(&marker)?.sync_all())
+        .and_then(|()| std::fs::File::open(dir)?.sync_all());
+    if let Err(error) = marked {
+        log::warn!("store: mark {} corrupt: {error}", path.display());
+        return false;
     }
-    let unix = now_ms() / 1000;
+    let mut moved = true;
     for stem in &stems {
         let from = dir.join(stem);
         if from.exists() {
@@ -875,7 +1020,36 @@ fn quarantine(path: &Path) {
             if let Err(error) = std::fs::rename(&from, &to) {
                 log::warn!("store: set aside {}: {error}", from.display());
                 let _ = std::fs::remove_file(&from);
+                if stem == &stems[2] {
+                    moved = false;
+                }
             }
+        }
+    }
+    // The database set aside is the mark now.
+    if moved && dir.join(format!("{}.corrupt-{unix}", stems[2])).exists() {
+        let _ = std::fs::remove_file(&marker);
+    }
+    true
+}
+
+/// Remove the copies set aside before the one of `unix`, and their
+/// markers, keeping the newest only.
+fn prune_set_aside(path: &Path, unix: i64) {
+    let Some((dir, stems)) = stems(path) else {
+        return;
+    };
+    let keep = unix.to_string();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = entry.file_name();
+        let Some(file) = file.to_str() else { continue };
+        let earlier = stems.iter().any(|stem| {
+            file.strip_prefix(stem.as_str())
+                .and_then(|rest| rest.strip_prefix(".corrupt-"))
+                .is_some_and(|rest| rest.split('.').next() != Some(keep.as_str()))
+        });
+        if earlier {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
 }
@@ -913,5 +1087,55 @@ mod tests {
             dump(Health::Volatile, Health::Recovered).health(),
             Health::Volatile
         );
+    }
+
+    #[test]
+    fn a_failed_set_aside_still_leaves_a_mark_and_the_earlier_copy() {
+        let dir = std::env::temp_dir().join(format!("as-store-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.sqlite3");
+        std::fs::write(&path, b"garbage").unwrap();
+        std::fs::write(dir.join("state.sqlite3.corrupt-1"), b"older").unwrap();
+        // The copy's name is taken by a folder that isn't empty: the
+        // database can't move there and is deleted instead.
+        let taken = dir.join("state.sqlite3.corrupt-42");
+        std::fs::create_dir_all(taken.join("in")).unwrap();
+
+        assert!(quarantine(&path, 42));
+        assert!(!path.exists());
+        assert!(dir.join("state.sqlite3.corrupt-42.marker").exists());
+        // Nothing earlier goes before the replacement opens.
+        assert!(dir.join("state.sqlite3.corrupt-1").exists());
+        std::fs::remove_dir_all(&taken).unwrap();
+        std::fs::remove_file(dir.join("state.sqlite3.corrupt-1")).unwrap();
+        // The marker alone says a database was here.
+        assert!(set_aside_exists(&path));
+
+        // Once the replacement works, only this copy's files stay.
+        std::fs::write(dir.join("state.sqlite3.corrupt-7"), b"old").unwrap();
+        std::fs::write(dir.join("state.sqlite3-wal.corrupt-7"), b"old").unwrap();
+        prune_set_aside(&path, 42);
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["state.sqlite3.corrupt-42.marker"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_instance_named_default_in_any_case_never_takes_the_users_files() {
+        let dir = Path::new("/tmp");
+        for name in ["default", "Default", "DEFAULT"] {
+            let files = legacy_files(dir, Scope::Instance, Some(name));
+            assert!(
+                files.iter().all(|f| f.key != "autonomy"),
+                "{name}: {files:?}"
+            );
+            assert!(files.iter().any(|f| f.key == "ledger"));
+        }
     }
 }

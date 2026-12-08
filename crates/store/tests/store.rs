@@ -619,3 +619,45 @@ fn an_existing_readable_database_is_made_private_on_open() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_read_never_waits_behind_a_write_waiting_for_another_process() {
+    let dir = folder("read-beside-write");
+    let store = Store::open(&dir, None);
+    assert!(store.put(&Count(1)));
+    // Another process holds the write lock.
+    let other = Connection::open(dir.join("state.sqlite3")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    std::thread::scope(|s| {
+        // This handle's write waits for it, holding the writer.
+        let writer = s.spawn(|| store.put(&Count(2)));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!writer.is_finished());
+        let started = std::time::Instant::now();
+        assert_eq!(store.get::<Count>(), Some(Count(1)));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+        other.execute_batch("ROLLBACK").unwrap();
+        assert!(writer.join().unwrap());
+    });
+    assert_eq!(store.get::<Count>(), Some(Count(2)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_instance_named_default_in_another_case_never_imports_the_users_grant() {
+    let dir = folder("default-case");
+    std::fs::write(dir.join("autonomy-default.json"), GRANTING).unwrap();
+    std::fs::write(dir.join("transit-default.json"), r#"{"on":true}"#).unwrap();
+    let named = Store::open(&dir, Some("Default"));
+    assert_eq!(named.get::<Setting>(), None);
+    assert_eq!(named.get::<Transit>(), None);
+    assert_eq!(
+        Store::open(&dir, None).get::<Setting>().unwrap().mode(),
+        Mode::Auto
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

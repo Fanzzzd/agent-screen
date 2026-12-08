@@ -62,14 +62,51 @@ static PENDING: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new())
 /// save finishes off it.
 const STOP_SAVE_WAIT: Duration = Duration::from_millis(100);
 
-/// Save `setting`, change `change`, unless a later change came since.
-fn save(setting: &Setting, change: u64) {
+/// The latest change not known to be saved: a save that failed, such as
+/// Stop's after the store waited seconds for another process, is saved
+/// again as the app quits, so the next launch never reads the mode Stop
+/// took away.
+static UNSAVED: Mutex<Unsaved> = Mutex::new(Unsaved(None));
+
+/// The change still to save, and its setting.
+struct Unsaved(Option<(u64, Setting)>);
+
+impl Unsaved {
+    /// `change` is the latest; nothing earlier needs saving after it.
+    fn mark(&mut self, change: u64, setting: Setting) {
+        self.0 = Some((change, setting));
+    }
+
+    /// `change` is on disk.
+    fn saved(&mut self, change: u64) {
+        if self.0.as_ref().is_some_and(|(c, _)| *c == change) {
+            self.0 = None;
+        }
+    }
+
+    /// What still needs saving, when it is change `latest`.
+    fn pending(&self, latest: u64) -> Option<(u64, Setting)> {
+        self.0.clone().filter(|(c, _)| *c == latest)
+    }
+}
+
+fn unsaved() -> std::sync::MutexGuard<'static, Unsaved> {
+    UNSAVED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Save `setting`, change `change`, unless a later change came since,
+/// which saves itself. False when the store couldn't write it.
+fn save(setting: &Setting, change: u64) -> bool {
     let _turn = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     if CHANGE.load(Ordering::Acquire) != change {
-        return;
+        return true;
     }
-    if !crate::state::store().put(setting) {
-        log::warn!("autonomy: couldn't save the setting");
+    if crate::state::store().put(setting) {
+        unsaved().saved(change);
+        true
+    } else {
+        log::warn!("autonomy: couldn't save the setting; it is saved again on quit");
+        false
     }
 }
 
@@ -97,13 +134,24 @@ fn save_soon(setting: Setting, change: u64) {
     }
 }
 
-/// Wait for the saves still running, as the app quits, so a Stop just
-/// before the quit is what the next launch reads.
-pub fn flush() {
+/// Wait for the saves still running, as the app quits, then save again
+/// the latest change none of them saved, so a Stop just before the quit is
+/// what the next launch reads.
+pub fn drain_saves() {
     let pending = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
     for handle in pending {
         let _ = handle.join();
     }
+    let Some((change, setting)) = unsaved().pending(CHANGE.load(Ordering::Acquire)) else {
+        return;
+    };
+    log::info!("autonomy: saving the setting again before quitting");
+    for _ in 0..2 {
+        if save(&setting, change) {
+            return;
+        }
+    }
+    log::warn!("autonomy: the setting couldn't be saved before quitting");
 }
 
 fn encode(mode: Mode) -> u8 {
@@ -434,8 +482,11 @@ impl Autonomy {
         log::info!("{line}");
         crate::lifecycle::line(&line);
         let change = CHANGE.fetch_add(1, Ordering::AcqRel) + 1;
+        unsaved().mark(change, self.setting.clone());
         match when {
-            Save::Now => save(&self.setting, change),
+            Save::Now => {
+                save(&self.setting, change);
+            }
             Save::Soon => save_soon(self.setting.clone(), change),
         }
     }
@@ -573,5 +624,38 @@ impl Autonomy {
             "unrestricted": self.setting.unrestricted,
             "sinceS": self.since.elapsed().as_secs(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Unsaved;
+    use agent_screen_model::autonomy::{Mode, Setting};
+
+    fn setting(mode: Mode) -> Setting {
+        let mut setting = Setting::default();
+        setting.choose(mode);
+        setting
+    }
+
+    #[test]
+    fn a_failed_save_stays_to_save_until_a_later_one_lands() {
+        let mut unsaved = Unsaved(None);
+        unsaved.mark(1, setting(Mode::Auto));
+        unsaved.saved(1);
+        assert!(unsaved.pending(1).is_none());
+
+        // Stop's save failed: what Stop chose is still to save on quit.
+        unsaved.mark(2, setting(Mode::Ask));
+        assert_eq!(unsaved.pending(2).map(|(_, s)| s.mode()), Some(Mode::Ask));
+        // An earlier save landing late doesn't clear it.
+        unsaved.saved(1);
+        assert!(unsaved.pending(2).is_some());
+
+        // A later change supersedes it, and its save clears both.
+        unsaved.mark(3, setting(Mode::Ask));
+        assert!(unsaved.pending(2).is_none());
+        unsaved.saved(3);
+        assert!(unsaved.pending(3).is_none());
     }
 }
