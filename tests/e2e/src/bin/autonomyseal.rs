@@ -7,9 +7,13 @@
 //!   record sealed again as Ask.
 //! - A sealed Ask put back over a newer sealed Auto: `seal` stale, Ask.
 //! - A sealed Auto left alone: `seal` good, Auto.
+//! - A sealed YOLO left alone: `seal` good, YOLO, and YOLO again at the
+//!   next launch.
+//! - A sealed Ask edited in SQLite to say YOLO with both switches on:
+//!   `seal` forged, Ask, both switches off.
 //! - Every launch, a debug build, makes no Keychain call.
 //!
-//! Quiet: no display, no window, no input. Restarts the e2e app three
+//! Quiet: no display, no window, no input. Restarts the e2e app six
 //! times.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e autonomyseal
@@ -32,7 +36,11 @@ fn main() -> ExitCode {
     run(|| {
         stop_test_app();
         let before = stored_autonomy();
-        let result = forged().and_then(|()| stale()).and_then(|()| good());
+        let result = forged()
+            .and_then(|()| stale())
+            .and_then(|()| good())
+            .and_then(|()| yolo_good())
+            .and_then(|()| yolo_forged());
         stop_test_app();
         put_back_autonomy(before);
         result
@@ -43,7 +51,6 @@ fn setting(mode: &str, unrestricted: bool) -> Value {
     json!({
         "mode": mode,
         "protected": ["com.example.kept"],
-        "yoloEnded": null,
         "allowUserDisplays": unrestricted,
         "unrestricted": unrestricted,
     })
@@ -162,5 +169,60 @@ fn good() -> Result<()> {
         ),
     );
     no_keychain("good", &state);
+    Ok(())
+}
+
+fn yolo_good() -> Result<()> {
+    set_autonomy_file(&setting("yolo", true))?;
+    for launch_n in ["first", "next"] {
+        let state = launch()?;
+        check(
+            &format!("yolo good: a sealed YOLO loads as YOLO at the {launch_n} launch"),
+            state["mode"] == "yolo"
+                && state["seal"] == "good"
+                && state["allowUserDisplays"] == true
+                && state["unrestricted"] == true
+                && state["notice"].is_null(),
+            format!(
+                "mode {} seal {} screens {} unrestricted {} notice {}",
+                state["mode"],
+                state["seal"],
+                state["allowUserDisplays"],
+                state["unrestricted"],
+                state["notice"]
+            ),
+        );
+        no_keychain("yolo good", &state);
+    }
+    Ok(())
+}
+
+fn yolo_forged() -> Result<()> {
+    set_autonomy_file(&setting("ask", false))?;
+    let (_, seal) = row()?;
+    let edited = setting("yolo", true).to_string();
+    put_row(&edited, seal.as_deref())?;
+    let state = launch()?;
+    check(
+        "yolo forged: a row edited to say YOLO loads as Ask with both switches off",
+        restricted(&state),
+        format!(
+            "mode {} screens {} unrestricted {}",
+            state["mode"], state["allowUserDisplays"], state["unrestricted"]
+        ),
+    );
+    check(
+        "yolo forged: debugAutonomy reports the seal forged",
+        state["seal"] == "forged",
+        state["seal"].to_string(),
+    );
+    let resealed = e2e_store()?.get_sealed::<Setting>(&e2e_sealer()?);
+    check(
+        "yolo forged: the app sealed Ask again",
+        matches!(&resealed, Sealed::Good(s) if s.mode() == agent_screen_model::autonomy::Mode::Ask
+            && !s.user_displays && !s.unrestricted),
+        format!("{resealed:?}"),
+    );
+    no_keychain("yolo forged", &state);
     Ok(())
 }

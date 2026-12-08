@@ -29,17 +29,17 @@ Because a touch no longer stops YOLO, a chord does: Control-Option-Command-Perio
 
 Background input stays first (ADR 0001): a mode removes the asking, never the reason for real input. Secure input, a macOS system prompt in front and a locked screen send nothing. Real input stays inside the Agent Display. The Red Glow shows before any real input and without it none is sent; it now shows for a Keyboard Borrow and a front hold too. A Takeover outranks the mode. Captcha and account consent stay with the user.
 
-## Only the user sets it, and YOLO does not outlive the sitting
+## Only the user sets it, and it stays until the user changes it
 
 The mode is changed in Settings and the menu bar. No tool sets it and a relayed `user_instruction` does not either: ADR 0013's relay has never reached the user's input, and an agent that could relay "turn on YOLO" could give itself the pointer. The mode is global. The pointer, the keyboard and the front are one resource, and one answer is what the icon and the glow can show.
 
-Ask and Auto are stored. YOLO is kept in memory and ends when the Mac locks or sleeps, when the user's session is switched out, and when Agent Screen restarts, except a restart Agent Screen makes to update itself ([ADR 0037](0037-resume-yolo-after-update-restart.md)): YOLO that was on comes back once, within 120 s, in the same login session with the screen unlocked, and a card says so with Stop. Otherwise the stored mode then applies. While it is on, the menu bar icon is red. A user away from the Mac loses nothing: with nobody there, every window is free and the hands are at rest, so Auto does what YOLO would.
+Every mode is stored, YOLO too, in the sealed setting ([ADR 0036](0036-seal-autonomy-settings.md)). YOLO stays on across a lock, sleep, a user switch, an update and a restart until the user picks another mode or presses Stop. While it is on, the menu bar icon is red. A lock, sleep or user switch ends any grant, front hold and Keyboard Borrow in every mode, and a locked or sleeping Mac, or one showing another user's session, sends no real input: each step and each borrowed key checks first. The mode stays, so YOLO waits there and goes on once the user is back. Only a record Agent Screen sealed loads as YOLO: one edited outside it, put back from before, or unsealed loads as Ask.
 
 ## Considered options
 
 - A mode per Agent Session. It needs a badge per display, a rule for one queue shared by sessions in different modes, and a guard against one session asking for another's level.
 - YOLO that a touch still revokes. Simple, and no different from Auto without the wait.
-- YOLO stored across restarts. An update or a reinstall would bring the Mac back in YOLO with nobody having chosen it that day. ADR 0037 carries YOLO across Agent Screen's own update restart only, within minutes of the user's choice, with a card that says so.
+- YOLO kept in memory, ended by a lock, sleep, a user switch or a restart. Users who chose YOLO had to confirm it again after every lock and every update, and the seal already keeps anything but the user from turning it on.
 - A longer or shorter rest. Under 5 s the pointer leaves during a pause to think; much longer and an agent's click waits on a user who is only reading.
 - Showing the Red Glow for as long as YOLO is on. The glow would stop meaning "now".
 - Letting Auto move a live holder's window after the holder has been quiet. An agent thinking between two steps is quiet too. ADR 0030 answers it with the holder's calls and a window that comes back.
@@ -51,4 +51,4 @@ Ask and Auto are stored. YOLO is kept in memory and ends when the Mac locks or s
 - A composition with no candidate window, as Korean 2-set shows none, is not seen. A front change commits its syllable.
 - A video paused in a front window stops counting as use 120 s after the last touch.
 - Agent Screen now registers a global hotkey and, for mode-opened operations, an active event tap. macOS can disable a tap that runs late; the armed hold enables it again while it holds.
-- The setting is sealed ([ADR 0036](0036-seal-autonomy-settings.md)): a record changed outside Agent Screen, or put back from before, loads as Ask. A record that can't be read, or whose Protected Apps can't, loads as Ask too, and none ever loads as YOLO. Earlier, `autonomy-<instance>.json` could be written by anything with the user's file access, an agent's shell included.
+- The setting is sealed ([ADR 0036](0036-seal-autonomy-settings.md)): a record changed outside Agent Screen, or put back from before, loads as Ask. A record that can't be read, or whose Protected Apps can't, loads as Ask too. Only a record whose seal checks loads as YOLO. Earlier, `autonomy-<instance>.json` could be written by anything with the user's file access, an agent's shell included.

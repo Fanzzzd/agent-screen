@@ -4,11 +4,11 @@
 //! which windows are In Use and whether the hands are At Rest. It runs only
 //! while the mode is Auto; Ask and YOLO read one sample at decision time.
 //!
-//! Also here: the lock, sleep and session observers that end YOLO, and the
-//! e2e instance's override of the sample (`debugActivity`).
+//! Also here: the e2e instance's override of the sample (`debugActivity`),
+//! and the lock, sleep and session observers that end a grant or a
+//! Keyboard Borrow. They leave the Autonomy Mode alone.
 // The crossings that read it arrive in the next commits.
 
-use agent_screen_model::autonomy::YoloEnd;
 use agent_screen_model::user_activity::{Hands, SAMPLE_MS, Sample, Tracker, WAITING_SAMPLE_MS};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -241,6 +241,8 @@ pub fn set_override(params: &serde_json::Map<String, Value>) {
             "composing",
             "secureInput",
             "locked",
+            "awake",
+            "onConsole",
             "systemPrompt",
             "mediaWindows",
         ] {
@@ -350,6 +352,30 @@ pub fn live_guards() -> (bool, bool, bool) {
     let prompt = flag("systemPrompt").unwrap_or_else(system_prompt);
     let secure = flag("secureInput").unwrap_or_else(super::ime::secure_input);
     (locked, prompt, secure)
+}
+
+/// Why real input must not go now, read live: the screen is locked, all
+/// the user's displays sleep, or another user's session is in front. None
+/// when it may. Honors `debugActivity`'s `locked`, `awake` and `onConsole`
+/// overrides in tests. Every grant step and borrowed key checks it, so
+/// input never lands behind the lock screen or in another session.
+pub fn session_pause() -> Option<&'static str> {
+    let over = state().over.clone();
+    let flag = |key: &str| {
+        over.as_ref()
+            .and_then(|o| o.get(key))
+            .and_then(Value::as_bool)
+    };
+    if flag("locked").unwrap_or_else(super::cg::screen_locked) {
+        return Some("the Mac's screen is locked");
+    }
+    if !flag("awake").unwrap_or_else(super::cg::users_awake) {
+        return Some("the Mac's displays are asleep");
+    }
+    if !flag("onConsole").unwrap_or_else(super::cg::on_console_session) {
+        return Some("another user's session is in front");
+    }
+    None
 }
 
 /// One look at the OS, with the override on top.
@@ -529,7 +555,9 @@ fn display_sleep_pids() -> BTreeSet<i32> {
 }
 
 /// Observe the screen locking, the Mac sleeping and the user session being
-/// switched out: each ends YOLO.
+/// switched out: each sends `Native::SessionPaused`, which ends a grant and
+/// a Keyboard Borrow. The Autonomy Mode stays as it is. Runs whatever the
+/// mode, so a grant the user approved in Ask ends too.
 pub fn watch_session() {
     use super::native::{Native, send};
     use block2::RcBlock;
@@ -541,14 +569,15 @@ pub fn watch_session() {
     for (name, why) in [
         (
             unsafe { objc2_app_kit::NSWorkspaceWillSleepNotification },
-            YoloEnd::Slept,
+            "the Mac is going to sleep",
         ),
         (
             unsafe { objc2_app_kit::NSWorkspaceSessionDidResignActiveNotification },
-            YoloEnd::SwitchedOut,
+            "the session was switched out",
         ),
     ] {
-        let block = RcBlock::new(move |_: NonNull<NSNotification>| send(Native::YoloEnds(why)));
+        let block =
+            RcBlock::new(move |_: NonNull<NSNotification>| send(Native::SessionPaused(why)));
         let observer = unsafe {
             workspace.addObserverForName_object_queue_usingBlock(
                 Some(name),
@@ -562,7 +591,9 @@ pub fn watch_session() {
     }
     let distributed = objc2_foundation::NSDistributedNotificationCenter::defaultCenter();
     let locked = NSString::from_str("com.apple.screenIsLocked");
-    let block = RcBlock::new(|_: NonNull<NSNotification>| send(Native::YoloEnds(YoloEnd::Locked)));
+    let block = RcBlock::new(|_: NonNull<NSNotification>| {
+        send(Native::SessionPaused("the screen locked"));
+    });
     let observer = unsafe {
         distributed.addObserverForName_object_queue_usingBlock(
             Some(&locked),

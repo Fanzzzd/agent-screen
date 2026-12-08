@@ -16,7 +16,7 @@ mod updates;
 mod widgets;
 mod wizard;
 
-pub use autonomy::{mode_name, yolo_ended_line};
+pub use autonomy::mode_name;
 pub use displays::{park_detail, park_segments};
 pub(crate) use widgets::button;
 
@@ -27,7 +27,7 @@ use crate::mac::aerospace::Ignoring;
 use crate::mac::notify;
 use crate::mac::permissions::{Permission, Status};
 use agent_screen_model::arrangement::{ParkSetting, Side};
-use agent_screen_model::autonomy::{Mode, YoloEnd};
+use agent_screen_model::autonomy::Mode;
 use agent_screen_model::location::Temporary;
 pub use agent_screen_model::settings::Pill;
 use agent_screen_model::settings::{self as rules, ClientOrder, Confirm, Facts, Pane, Wizard};
@@ -109,10 +109,9 @@ pub struct Setup {
     pub temporary: Option<Temporary>,
     pub moving: MoveStep,
     pub reset: ResetStep,
-    /// The Autonomy Mode, why YOLO last ended by itself, and whether the
-    /// glow preview's caption shows (ADR 0025).
+    /// The Autonomy Mode, and whether the glow preview's caption shows
+    /// (ADR 0025).
     pub autonomy: Mode,
-    pub yolo_ended: Option<YoloEnd>,
     pub glow_caption: bool,
     /// Whether agents may attach to physical displays, and whether Agent
     /// Screen skips its own app/prompt/secure-input blocks (ADR 0032).
@@ -412,7 +411,6 @@ impl Setup {
             moving: MoveStep::Idle,
             reset: ResetStep::Idle,
             autonomy: crate::autonomy::mode(),
-            yolo_ended: None,
             glow_caption: false,
             user_displays: crate::autonomy::user_displays(),
             unrestricted: crate::autonomy::unrestricted(),

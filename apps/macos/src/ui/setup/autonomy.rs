@@ -8,7 +8,7 @@ use crate::autonomy::Source;
 use crate::i18n::t;
 use crate::ui::shell::tell;
 use crate::ui::theme::Theme;
-use agent_screen_model::autonomy::{Mode, YoloEnd};
+use agent_screen_model::autonomy::Mode;
 use agent_screen_model::settings::{Confirm, RiskyPress, press_risky};
 use gpui::{AnyElement, IntoElement, ParentElement, Styled, div, prelude::FluentBuilder, px};
 
@@ -33,33 +33,9 @@ pub(super) fn mode_line(mode: Mode) -> &'static str {
             "agent 取用你没在用的窗口，在鼠标和键盘空闲时使用，一碰即停",
         ),
         Mode::Yolo => t(
-            "Agents take windows, your mouse and your keyboard at once, even while you use them. ⌃⌥⌘. stops them.",
-            "agent 立即占用窗口、鼠标和键盘，你正在用也不等；按 ⌃⌥⌘. 停止",
+            "Agents take windows, your mouse and your keyboard at once, even while you use them. On until you switch modes or press ⌃⌥⌘.",
+            "agent 立即占用窗口、鼠标和键盘，你正在用也不等；切换模式或按 ⌃⌥⌘. 前一直开启",
         ),
-    }
-}
-
-/// Why YOLO turned itself off, until the next change of mode.
-pub fn yolo_ended_line(why: YoloEnd) -> &'static str {
-    match why {
-        YoloEnd::Locked => t(
-            "YOLO turned off when your Mac locked.",
-            "Mac 锁定后 YOLO 已关闭",
-        ),
-        YoloEnd::Slept => t(
-            "YOLO turned off when your Mac slept.",
-            "Mac 睡眠后 YOLO 已关闭",
-        ),
-        YoloEnd::SwitchedOut => t(
-            "YOLO turned off when you switched users.",
-            "切换用户后 YOLO 已关闭",
-        ),
-        YoloEnd::Restarted => t(
-            "YOLO turned off when Agent Screen restarted.",
-            "Agent Screen 重启后 YOLO 已关闭",
-        ),
-        // Stop is the user's own act: no line.
-        YoloEnd::Stopped => "",
     }
 }
 
@@ -196,8 +172,8 @@ impl Setup {
         table.into_any_element()
     }
 
-    /// Ask, Auto and YOLO in one control, the chosen mode's line, why YOLO
-    /// last ended, "Show the Red Glow", and YOLO's confirmation in place.
+    /// Ask, Auto and YOLO in one control, the chosen mode's line, "Show the
+    /// Red Glow", and YOLO's confirmation in place.
     fn autonomy_row(&self, theme: &Theme) -> AnyElement {
         let shell = self.shell.clone();
         let control = widgets::segmented(
@@ -226,11 +202,6 @@ impl Setup {
                 move |cx| tell(&shell, cx, |shell, cx| shell.show_red_glow(cx)),
             )
         };
-        let ended = self
-            .yolo_ended
-            .filter(|_| self.autonomy != Mode::Yolo)
-            .map(yolo_ended_line)
-            .filter(|line| !line.is_empty());
         let confirm = (self.confirm == Some(Confirm::Yolo)).then(|| {
             let (go, cancel) = (self.shell.clone(), self.shell.clone());
             widgets::confirm_box(
@@ -238,8 +209,8 @@ impl Setup {
                 theme.red,
                 t("Turn on YOLO?", "开启 YOLO？"),
                 t(
-                    "Agents won’t wait for you. Password fields, system prompts and protected apps stay out. YOLO turns off when your Mac locks or sleeps.",
-                    "agent 不再等你。密码框、系统提示和受保护的 app 除外。Mac 锁定或睡眠后 YOLO 自动关闭",
+                    "Agents won’t wait for you. Password fields, system prompts and protected apps stay out. YOLO stays on, after a restart too, until you switch modes or press Stop. A locked screen pauses it.",
+                    "agent 不再等你。密码框、系统提示和受保护的 app 除外。重启后 YOLO 仍开启，直到你切换模式或按停止。锁屏时暂停",
                 ),
                 t("Turn On YOLO", "开启 YOLO"),
                 false,
@@ -268,14 +239,6 @@ impl Setup {
                     .text_color(theme.secondary)
                     .child(mode_line(self.autonomy)),
             )
-            .when_some(ended, |d, line| {
-                d.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(theme.secondary)
-                        .child(line),
-                )
-            })
             // Launch reset a setting whose seal didn't check (ADR 0036).
             .when_some(crate::autonomy::seal_notice(), |d, notice| {
                 d.child(

@@ -206,6 +206,11 @@ fn direct_containment_ok(
     })
 }
 
+/// Whether the next step of a loan may post: the loan stands, the display
+/// keeps its geometry, the screen is unlocked and awake with this session
+/// on the console (`activity::session_pause`), and `check` passes. Every
+/// click, menu item, drag step and direct action reads it right before it
+/// posts, on an Agent Display and a User Display alike.
 fn containment_ok(
     display: DisplayId,
     area: Rect,
@@ -216,6 +221,8 @@ fn containment_ok(
         Some("the loan was cancelled")
     } else if cg::display_bounds(display) != area {
         Some("the display geometry changed")
+    } else if let Some(why) = crate::mac::activity::session_pause() {
+        Some(why)
     } else {
         check()
     };

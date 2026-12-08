@@ -2160,21 +2160,6 @@ impl Core {
         changed
     }
 
-    /// The Mac locked or slept, or the session was switched out: YOLO
-    /// ends, and the stored mode applies. No restrictions stays on
-    /// (ADR 0032). True when YOLO was on.
-    pub fn end_yolo(
-        &mut self,
-        why: agent_screen_model::autonomy::YoloEnd,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let ended = self.autonomy.end_yolo(why);
-        if ended {
-            self.autonomy_changed(cx);
-        }
-        ended
-    }
-
     /// Claim the active Window Request / Auto-wait / Window Turn slot on `id`,
     /// atomically replacing any earlier card or Auto wait on that display so
     /// two actionable requests never coexist (#414).

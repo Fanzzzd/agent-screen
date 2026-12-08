@@ -164,7 +164,6 @@ const PREVIEW_SURFACES: &[&str] = &[
     "update-card",
     "viewer",
     "waiting-line",
-    "yolo-resumed-card",
 ];
 
 /// `debugShow` surfaces that answer a card or a button for the user, or
@@ -213,7 +212,6 @@ const CONSENT_SURFACES: &[&str] = &[
     "window-wait",
     "window-wait-give",
     "window-wait-keep",
-    "yolo-resumed-ok",
 ];
 
 /// The rows `setup-jump:` scrolls Settings to: navigation only.
@@ -488,7 +486,6 @@ mod tests {
             "answer",
             "dismiss-confirm",
             "resumed-take-over",
-            "yolo-resumed-ok",
             "phone-help-continue",
             "phone-control-keep",
             "card-reply",
@@ -516,7 +513,6 @@ mod tests {
             "crash-card-report",
             "allow-displays",
             "setup-pane-autonomy-seal-reset",
-            "yolo-resumed-stop",
             "a-surface-added-later",
             "give-search:dia",
             "",
@@ -530,7 +526,6 @@ mod tests {
             "setup-pane-displays",
             "setup-jump:client-codex",
             "transitTile",
-            "yolo-resumed-card",
         ] {
             assert_eq!(reach("debugShow", Some(surface)), Some(Reach::Test));
         }

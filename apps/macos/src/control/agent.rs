@@ -38,7 +38,6 @@ use futures::FutureExt;
 use gpui::{App, AsyncApp, Entity, WeakEntity};
 use objc2::MainThreadMarker;
 use serde_json::{Map, Value, json};
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 type Params = Map<String, Value>;
@@ -1776,36 +1775,6 @@ async fn handle_one(
                     Ok(json!({ "status": "resetting", "pid": std::process::id(), "steps": steps }))
                 }
             }
-        }
-        // `AgentScreen quit --for-install`: a script replacing the app
-        // (scripts/install.sh) quits it. YOLO the user turned on in this
-        // sitting comes back once at the relaunch (ADR 0037); with YOLO
-        // off this is a plain quit. Never turns YOLO on. Asked again while
-        // quitting, it answers the same and issues nothing. The server
-        // quits the app once this reply is written (`Event::QuitForInstall`).
-        "quitForInstall" => {
-            let resuming = match QUITTING_FOR_INSTALL.load(Ordering::Acquire) {
-                QUIT_NOT_ASKED => {
-                    let resuming = core.update(cx, |c, _| {
-                        c.autonomy
-                            .issue_resume(agent_screen_model::yolo_resume::Reason::Install)
-                    });
-                    QUITTING_FOR_INSTALL.store(
-                        if resuming { QUIT_RESUMING } else { QUIT_PLAIN },
-                        Ordering::Release,
-                    );
-                    log::info!(
-                        "quitting for an install (resuming yolo: {})",
-                        if resuming { "yes" } else { "no" }
-                    );
-                    resuming
-                }
-                state => {
-                    log::info!("quit for an install asked again while quitting");
-                    state == QUIT_RESUMING
-                }
-            };
-            Ok(json!({ "quitting": true, "resumingYolo": resuming }))
         }
         // The MCP server of an agent session listed the tools.
         "agentReady" => {
@@ -3980,25 +3949,6 @@ async fn element_click(
 
 /// Methods that see or drive the display. The rest (ending a display,
 /// asking for help, waiting for control) work without permissions.
-/// Whether `quitForInstall` came, and what it answered: the app quits
-/// once, issuing at most one ticket however often it is asked.
-static QUITTING_FOR_INSTALL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-const QUIT_NOT_ASKED: u8 = 0;
-const QUIT_PLAIN: u8 = 1;
-const QUIT_RESUMING: u8 = 2;
-/// Set when `quit_for_install` quit the app, so a repeated reply quits
-/// nothing twice.
-static QUIT_FOR_INSTALL_STARTED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// `quitForInstall`'s reply is out: quit the way the menu does, once.
-pub fn quit_for_install(cx: &mut App) {
-    if !QUIT_FOR_INSTALL_STARTED.swap(true, Ordering::AcqRel) {
-        log::info!("quitting for an install now that the reply is out");
-        cx.quit();
-    }
-}
-
 fn needs_permissions(method: &str) -> bool {
     !matches!(
         method,
@@ -4017,7 +3967,6 @@ fn needs_permissions(method: &str) -> bool {
             | "cancelWaitForChange"
             // The way out of a permission macOS won't turn on.
             | "resetPermissions"
-            | "quitForInstall"
     ) && !method.starts_with("debug")
 }
 
@@ -14873,7 +14822,7 @@ fn borrow_stopped(outcome: crate::mac::ime::BorrowOutcome, total: usize) -> Opti
             "the user pressed Stop after {sent} of {total} keys, so the input method stopped {front_user}. Take a screenshot, and don't send the rest unless they ask."
         ),
         Typed::Revoked(sent) => format!(
-            "YOLO ended (the Mac locked, slept, or switched sessions) after {sent} of {total} keys, so the input method stopped {front_the_users}. Take a screenshot before retrying."
+            "the Mac locked, slept, or switched sessions after {sent} of {total} keys, so the input method stopped {front_the_users}. Take a screenshot before retrying."
         ),
         Typed::ModeChanged(sent) => format!(
             "the user changed the Autonomy Mode after {sent} of {total} keys, so the input method stopped {front_user}. Take a screenshot before retrying."
@@ -14922,7 +14871,7 @@ mod borrow_stopped_tests {
         for (typed, begins) in [
             (
                 Typed::Revoked(245),
-                "YOLO ended (the Mac locked, slept, or switched sessions)",
+                "the Mac locked, slept, or switched sessions",
             ),
             (
                 Typed::ModeChanged(245),

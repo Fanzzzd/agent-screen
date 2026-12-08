@@ -29,7 +29,7 @@ The developer's Agent Screen, AeroSpace and apps are running while you work.
 
 - Run scripts beside the user's app with `AGENTSCREEN_INSTANCE=e2e`. It is a separate instance with its own socket and displays.
 - The e2e instance keeps its own Autonomy Mode. Never change the default instance's mode from a test, and never put the installed app into Auto or YOLO to try something: use the e2e instance and `debugActivity`.
-- `autoinput`, `autofront` and `yoloinput` move the real pointer, and `yoloinput` holds the keyboard for up to 3 s at a time. Run them only when the user is away or asks. Test the lock rule with `autonomy-lock`, never by locking the Mac.
+- `autoinput`, `autofront` and `yoloinput` move the real pointer, and `yoloinput` holds the keyboard for up to 3 s at a time. Run them only when the user is away or asks. Never lock the Mac to test the lock rule: use the e2e instance's `debugActivity`.
 - `cargo e2e run` moves the real pointer. Run it only when the user is away or asks for it.
 - TextEdit, Safari and Preview may be the user's. The scripts skip when they are running; don't work around that. Quit Calculator after a script that opens it.
 - Don't move the user's windows and don't switch their AeroSpace workspace. If you do, put it back and say so.

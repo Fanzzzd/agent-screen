@@ -520,6 +520,25 @@ impl Store {
             .unwrap_or(false)
     }
 
+    /// Retire `R`'s seal domain without the database: every seal made
+    /// so far, the row on disk and any copy of it, stops checking `Good`.
+    /// Only for failing closed when `put_sealed` of a setting that takes
+    /// power away failed, as when another process holds the write lock
+    /// past its wait or the database fell back to memory: the row it
+    /// should have replaced must not load again. It takes no write lock,
+    /// so it may void a newer row another process sealed meanwhile, which
+    /// then loads as rejected too. The caller keeps its save queued and
+    /// writes it once the database takes writes. False when the domain
+    /// couldn't be retired.
+    pub fn void_seal<R: Record>(&self, sealer: &dyn Sealer) -> bool {
+        debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
+        let retired = sealer.retire(&self.domain::<R>());
+        if !retired {
+            log::warn!("store: couldn't void the seal of {}", R::KEY);
+        }
+        retired
+    }
+
     /// Remove the record. False when it couldn't be removed.
     pub fn remove<R: Record>(&self) -> bool {
         not_in_job();

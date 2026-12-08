@@ -437,8 +437,6 @@ pub const SCRIPTS: &[Script] = &[
     script("windowaccess", &[WindowAccess], Core, Hook, 2),
     script("windowturn", &[WindowAccess, Windows], Full, Hook, 3).hands_off(),
     script("yoloinput", &[Autonomy, InputQueue], Full, Real, 1).hands_off().manual(HOLDS_KEYS),
-    // Settings takes the focus for a moment, on the stage, to turn YOLO on.
-    script("yoloresume", &[Autonomy], Full, Hook, 1).hands_off(),
 ];
 
 pub fn find(name: &str) -> Option<&'static Script> {

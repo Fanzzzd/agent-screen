@@ -1077,30 +1077,6 @@ pub fn session_uuid() -> String {
         .unwrap_or_default()
 }
 
-/// This boot's session id, `kern.bootsessionuuid`: fixed for a boot,
-/// whatever NTP or sleep do to the clock. Empty when macOS won't say.
-pub fn boot_session() -> String {
-    let name = c"kern.bootsessionuuid";
-    let mut buf = [0u8; 64];
-    let mut size = buf.len();
-    // SAFETY: sysctlbyname writes at most `size` bytes into `buf`.
-    let result = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr(),
-            buf.as_mut_ptr().cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if result != 0 {
-        return String::new();
-    }
-    let bytes = &buf[..size.min(buf.len())];
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    String::from_utf8_lossy(&bytes[..end]).trim().to_string()
-}
-
 /// Whether this login session is the one on the console: false while
 /// fast user switching has another user's session in front, and when
 /// CoreGraphics won't say.
