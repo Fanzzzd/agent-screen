@@ -14822,7 +14822,7 @@ fn borrow_stopped(outcome: crate::mac::ime::BorrowOutcome, total: usize) -> Opti
             "the user pressed Stop after {sent} of {total} keys, so the input method stopped {front_user}. Take a screenshot, and don't send the rest unless they ask."
         ),
         Typed::Revoked(sent) => format!(
-            "YOLO ended (the Mac locked, slept, or switched sessions) after {sent} of {total} keys, so the input method stopped {front_the_users}. Take a screenshot before retrying."
+            "the Mac locked, slept, or switched sessions after {sent} of {total} keys, so the input method stopped {front_the_users}. Take a screenshot before retrying."
         ),
         Typed::ModeChanged(sent) => format!(
             "the user changed the Autonomy Mode after {sent} of {total} keys, so the input method stopped {front_user}. Take a screenshot before retrying."
@@ -14871,7 +14871,7 @@ mod borrow_stopped_tests {
         for (typed, begins) in [
             (
                 Typed::Revoked(245),
-                "YOLO ended (the Mac locked, slept, or switched sessions)",
+                "the Mac locked, slept, or switched sessions",
             ),
             (
                 Typed::ModeChanged(245),

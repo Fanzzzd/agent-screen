@@ -677,6 +677,7 @@ pub fn start(core: Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<Shell>> 
     }
     native::watch_screens();
     native::watch_activations();
+    crate::mac::activity::watch_session();
     crate::autonomy::sync_monitor(crate::autonomy::mode());
     crate::mac::cg::watch_display_changes();
     crate::mac::hang::watch();
@@ -1390,6 +1391,7 @@ impl Shell {
             }
             Native::Menu(action) => self.menu(action, cx),
             Native::UserTookInput => self.user_took_input(cx),
+            Native::SessionPaused(why) => self.session_paused(why, cx),
             Native::StopChord => self.stop_autonomy(crate::autonomy::Source::Chord, cx),
             Native::GraceOver => {
                 // An armed grant, even one Allow made the user's.
@@ -2794,6 +2796,30 @@ impl Shell {
         }
         self.push_setup(cx);
         self.drive_queue(cx);
+    }
+
+    /// The screen locked, the Mac is going to sleep, or the session was
+    /// switched out: a Keyboard Borrow stops, a front hold ends and any
+    /// grant ends, the user's own included. The Autonomy Mode stays as the
+    /// user chose it.
+    pub fn session_paused(&mut self, why: &'static str, cx: &mut Context<Self>) {
+        crate::mac::ime::stop_typing_revoked();
+        let held = self.core.update(cx, |core, _| {
+            let held = core.input_queue.hold().is_some();
+            if held {
+                core.input_queue.end_hold();
+            }
+            held
+        });
+        if self.core.read(cx).input_queue.queue.grant().is_some() {
+            log::info!("input queue: {why}; the grant ends");
+            self.revoke_input(cx);
+        } else {
+            log::info!("session: {why}");
+            if held {
+                self.drive_queue(cx);
+            }
+        }
     }
 
     pub fn cancel_yolo(&mut self, cx: &mut Context<Self>) {

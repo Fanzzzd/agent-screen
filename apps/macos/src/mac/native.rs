@@ -61,6 +61,10 @@ pub enum Native {
     PressOutsideMenu,
     /// The user touched the mouse or keyboard during an Input Grant.
     UserTookInput,
+    /// The screen locked, the Mac is going to sleep, or the session was
+    /// switched out: a grant and a Keyboard Borrow end. The Autonomy Mode
+    /// stays.
+    SessionPaused(&'static str),
     /// The Stop chord, ⌃⌥⌘.: Stop, and the mode goes to Ask.
     StopChord,
     /// In YOLO, `HELD_GRACE_MS` passed since the user's first held key or

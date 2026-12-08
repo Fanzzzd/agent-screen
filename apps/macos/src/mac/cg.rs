@@ -1077,6 +1077,23 @@ pub fn session_uuid() -> String {
         .unwrap_or_default()
 }
 
+/// Whether this login session is the one on the console: false while
+/// fast user switching has another user's session in front, and when
+/// CoreGraphics won't say.
+pub fn on_console_session() -> bool {
+    let raw = unsafe { CGSessionCopyCurrentDictionary() };
+    let Some(session) = (unsafe { Retained::from_raw(raw) }) else {
+        return false;
+    };
+    let session: Retained<NSDictionary<NSString, AnyObject>> =
+        unsafe { Retained::cast_unchecked(session) };
+    // kCGSessionOnConsoleKey.
+    session
+        .objectForKey(&NSString::from_str("kCGSSessionOnConsoleKey"))
+        .and_then(|v| v.downcast::<NSNumber>().ok())
+        .is_some_and(|n| n.boolValue())
+}
+
 /// Whether the user's session shows the lock screen. macOS then blocks
 /// input to apps and lists no windows, so nothing on a display works.
 pub fn screen_locked() -> bool {

@@ -195,18 +195,32 @@ fn unsaved() -> std::sync::MutexGuard<'static, Unsaved> {
 
 /// Save `setting`, change `change`, unless a later change came since,
 /// which saves itself. False when the store couldn't write it.
+///
+/// A save to Ask that can't be written, as Stop's when another process
+/// holds the database's write lock, voids the stored record's seal (still
+/// under `SAVING`, and only while it is the latest change), so the YOLO or
+/// Auto still on disk loads as Ask even if the app ends before the save
+/// lands. The save stays queued for `drain_saves`, which writes Ask, or
+/// voids again when it still can't.
 fn save(setting: &Setting, change: u64) -> bool {
     let _turn = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     if CHANGE.load(Ordering::Acquire) != change {
         return true;
     }
-    if crate::state::store().put_sealed(setting, crate::state::sealer()) {
+    let (store, sealer) = (crate::state::store(), crate::state::sealer());
+    if store.put_sealed(setting, sealer) {
         unsaved().saved(change);
-        true
-    } else {
-        log::warn!("autonomy: couldn't save the setting; it is saved again on quit");
-        false
+        return true;
     }
+    log::warn!("autonomy: couldn't save the setting; it is saved again on quit");
+    if setting.mode() == Mode::Ask && CHANGE.load(Ordering::Acquire) == change {
+        if store.void_seal::<Setting>(sealer) {
+            log::info!("autonomy: voided the stored setting's seal, so it loads as ask");
+        } else {
+            log::warn!("autonomy: couldn't void the stored setting's seal; tried again on quit");
+        }
+    }
+    false
 }
 
 /// Save off the calling thread, waiting at most `STOP_SAVE_WAIT` for it:

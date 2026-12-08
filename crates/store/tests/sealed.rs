@@ -1,6 +1,7 @@
 //! Sealed records through the store's interface (ADR 0036): a good round
 //! trip, a hand edit, a row from before seals, an older row put back, a
-//! record taken once, a seal of another sealer, and a sealer without a key.
+//! record taken once, a seal of another sealer, a sealer without a key, and
+//! a seal voided when a put can't write.
 
 use agent_screen_store::{Check, FileSealer, Record, Scope, Sealed, Sealer, Store};
 use rusqlite::Connection;
@@ -362,4 +363,52 @@ fn retiring_a_sealed_record_removes_it_and_voids_every_copy() {
     assert!(!store.retire_sealed::<Grant>(&keyless));
     assert_eq!(grant_row(&dir), None);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_put_that_cannot_write_can_still_void_the_old_seal() {
+    let dir = folder("void");
+    let store = Store::open(&dir, Some("t"));
+    let sealer = FileSealer::open(&dir, Some("t"));
+    assert!(store.put_sealed(&Grant("yolo".into()), &sealer));
+    // Another process holds the write lock past the store's wait: the
+    // downgrade can't be written, and the old row stays as it was.
+    let holder = db(&dir);
+    holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    assert!(!store.put_sealed(&Grant("ask".into()), &sealer));
+    // Voiding needs no write lock, and the old row stops checking.
+    assert!(store.void_seal::<Grant>(&sealer));
+    holder.execute_batch("ROLLBACK").unwrap();
+    drop(holder);
+    assert_eq!(row(&dir).0, "yolo");
+    let next = Store::open(&dir, Some("t"));
+    let sealer = FileSealer::open(&dir, Some("t"));
+    assert_eq!(
+        next.get_sealed::<Grant>(&sealer),
+        rejected(Check::Stale, "yolo")
+    );
+    // Once the database takes writes, the queued save lands and checks.
+    assert!(next.put_sealed(&Grant("ask".into()), &sealer));
+    assert_eq!(
+        next.get_sealed::<Grant>(&sealer),
+        Sealed::Good(Grant("ask".into()))
+    );
+}
+
+#[test]
+fn voiding_without_a_key_fails() {
+    struct NoKey;
+    impl Sealer for NoKey {
+        fn seal(&self, _: &str, _: &[u8]) -> Option<Vec<u8>> {
+            None
+        }
+        fn check(&self, _: &str, _: &[u8], _: &[u8]) -> Check {
+            Check::NoKey
+        }
+        fn retire(&self, _: &str) -> bool {
+            false
+        }
+    }
+    let store = Store::open_in_memory();
+    assert!(!store.void_seal::<Grant>(&NoKey));
 }

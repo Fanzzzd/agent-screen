@@ -92,7 +92,7 @@ pub fn resolve_user_idle(
 pub enum BorrowStop {
     /// The user pressed Stop on the Input Bar, menu, or Stop chord.
     Halted,
-    /// YOLO ended because the Mac locked, slept, or switched sessions.
+    /// The screen locked, the Mac slept, or the session was switched out.
     Revoked,
     /// The user changed the Autonomy Mode while the borrow ran.
     ModeChanged,
@@ -150,7 +150,7 @@ pub fn user_touched(signs: TouchSigns) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BorrowCheck {
     pub stop_pressed: bool,
-    /// YOLO ended on lock, sleep, or session switch.
+    /// The screen locked, the Mac slept, or the session was switched out.
     pub revoked: bool,
     /// The user changed the Autonomy Mode away from the mode this borrow
     /// started under.

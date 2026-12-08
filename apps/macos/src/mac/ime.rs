@@ -196,7 +196,7 @@ pub enum Typed {
     All,
     /// The user pressed Stop on the Input Bar, menu, or Stop chord.
     Halted(usize),
-    /// YOLO ended because the Mac locked, slept, or switched sessions.
+    /// The screen locked, the Mac slept, or the session was switched out.
     Revoked(usize),
     /// The user changed the Autonomy Mode after this many keys.
     ModeChanged(usize),
@@ -261,6 +261,9 @@ impl Typed {
 const STOP_NONE: u8 = 0;
 /// The user pressed Stop on the Input Bar, menu, or Stop chord.
 const STOP_USER: u8 = 1;
+/// The screen locked, the Mac is going to sleep, or the session was
+/// switched out.
+const STOP_REVOKED: u8 = 2;
 
 /// Stop signal during a Keyboard Borrow: `type_keys` reads it during setup
 /// and before each key.
@@ -275,6 +278,16 @@ pub fn stop_typing() {
     });
 }
 
+/// The screen locked, the Mac is going to sleep, or the session was
+/// switched out: stop the borrow without blaming it on a user Stop press.
+/// Never overwrites a user Stop press. `clear_stop` resets it for the next
+/// borrow.
+pub fn stop_typing_revoked() {
+    super::armed_hold::with_state_lock(|| {
+        let _ = STOP.compare_exchange(STOP_NONE, STOP_REVOKED, Ordering::SeqCst, Ordering::SeqCst);
+    });
+}
+
 /// A borrow begins, before the bar shows its Stop: a Stop from an earlier
 /// one doesn't stop it.
 pub fn clear_stop() {
@@ -286,6 +299,7 @@ pub fn clear_stop() {
 fn stop_signal() -> Option<BorrowStop> {
     match STOP.load(Ordering::SeqCst) {
         STOP_USER => Some(BorrowStop::Halted),
+        STOP_REVOKED => Some(BorrowStop::Revoked),
         _ => None,
     }
 }
@@ -541,6 +555,11 @@ fn find_source(id: &str) -> Option<Source> {
 /// Ok. Checked before the Red Glow shows, and again by `type_keys`.
 /// `mode` is the one the borrow runs under: Ask for a Protected App.
 pub fn may_borrow(count: usize, mode: agent_screen_model::autonomy::Mode) -> Result<(), String> {
+    if let Some(why) = super::activity::session_pause() {
+        return Err(format!(
+            "{why}, so keys can't go through the input method now"
+        ));
+    }
     may_borrow_with(
         count,
         mode,
@@ -1423,7 +1442,7 @@ trait Desk {
     }
     /// The user pressed the Input Bar's Stop, menu Stop, or Stop chord.
     fn stop_pressed(&mut self) -> bool;
-    /// YOLO ended on lock, sleep, or session switch.
+    /// The screen locked, the Mac slept, or the session was switched out.
     fn revoked(&mut self) -> bool;
     /// Read `(stop_pressed, revoked)` from one atomic load when available so a
     /// `STOP_USER` transition arriving between two reads is never missed.
@@ -1454,6 +1473,11 @@ trait Desk {
     fn focused(&mut self) -> bool;
     /// Secure input is on, and the Autonomy Mode doesn't type past it.
     fn secure_input(&mut self) -> bool;
+    /// Read live: the screen is locked, the user's displays sleep, or
+    /// another session is in front. Stops the borrow as a revocation.
+    fn session_paused(&mut self) -> bool {
+        false
+    }
     /// Prepare pre-post idle bookkeeping BEFORE the final lock-free Stop /
     /// user-touch checks so posting never acquires `POSTED` or reads HID
     /// counters after Stop has already been checked.
@@ -1510,6 +1534,7 @@ fn check_setup_stop(desk: &mut impl Desk, watch: Watch) -> Option<BorrowStop> {
     // watchdog expiry during `untapped_hid_counter()` is always observed in
     // `hold_lost` / `grace_over`.
     let secure_input = desk.secure_input();
+    let paused = desk.session_paused();
     let observer_lost = desk.observer_token() != Some(watch.started_token);
     let untapped_now = desk.untapped_hid_counter();
     let (hold_active, grace_over, holding) = if watch.hold_id.is_some() {
@@ -1529,7 +1554,7 @@ fn check_setup_stop(desk: &mut impl Desk, watch: Watch) -> Option<BorrowStop> {
     let (stop_pressed, revoked) = desk.stop_flags();
     BorrowCheck {
         stop_pressed,
-        revoked,
+        revoked: revoked || paused,
         mode_changed: desk.mode_changed(),
         touched,
         observer_lost,
@@ -1558,6 +1583,7 @@ fn send_keys(desk: &mut impl Desk, keys: &[KeyChord], watch: Watch) -> Typed {
         let post_idle = desk.prepare_post();
         let focused = desk.focused();
         let secure_input = desk.secure_input();
+        let paused = desk.session_paused();
         let observer_lost = desk.observer_token() != Some(watch.started_token);
         let untapped_now = desk.untapped_hid_counter();
         if let Err(stop) = desk.try_post_key_down(
@@ -1580,7 +1606,7 @@ fn send_keys(desk: &mut impl Desk, keys: &[KeyChord], watch: Watch) -> Typed {
                 let (stop_pressed, revoked) = desk.stop_flags();
                 let check = BorrowCheck {
                     stop_pressed,
-                    revoked,
+                    revoked: revoked || paused,
                     mode_changed: desk.mode_changed(),
                     touched,
                     observer_lost,
@@ -1644,12 +1670,13 @@ impl Desk for Mac {
     }
 
     fn revoked(&mut self) -> bool {
-        false
+        STOP.load(Ordering::SeqCst) == STOP_REVOKED
     }
 
     fn stop_flags(&mut self) -> (bool, bool) {
         match STOP.load(Ordering::SeqCst) {
             STOP_USER => (true, false),
+            STOP_REVOKED => (false, true),
             _ => (false, false),
         }
     }
@@ -1699,6 +1726,10 @@ impl Desk for Mac {
 
     fn secure_input(&mut self) -> bool {
         !crate::autonomy::unrestricted() && secure_input()
+    }
+
+    fn session_paused(&mut self) -> bool {
+        super::activity::session_pause().is_some()
     }
 
     fn prepare_post(&mut self) -> f64 {
@@ -2277,6 +2308,9 @@ mod tests {
         mode_changed_at: Option<Duration>,
         focus_lost_at: Option<Duration>,
         secure_at: Option<Duration>,
+        /// The screen locks (or the Mac sleeps, or the session switches)
+        /// with no notification seen yet: only the live read knows.
+        paused_at: Option<Duration>,
         /// The borrow's own posts: when, and down or up.
         posts: Vec<(Duration, bool)>,
     }
@@ -2455,6 +2489,10 @@ mod tests {
 
         fn secure_input(&mut self) -> bool {
             self.secure_at.is_some_and(|at| self.clock >= at)
+        }
+
+        fn session_paused(&mut self) -> bool {
+            self.paused_at.is_some_and(|at| self.clock >= at)
         }
 
         fn post(&mut self, _chord: &KeyChord, down: bool) {
@@ -2722,6 +2760,17 @@ mod tests {
         script.revoked_at = Some(ms(1_010));
         assert_eq!(run(&mut script, 250, Mode::Yolo), Typed::Revoked(26));
         assert_eq!(script.posts.len(), 52);
+    }
+
+    #[test]
+    fn a_lock_read_live_stops_the_borrow_in_any_mode() {
+        for (mode, hold) in [(Mode::Ask, false), (Mode::Auto, true), (Mode::Yolo, true)] {
+            let mut script = watched();
+            script.hold = hold;
+            script.paused_at = Some(ms(1_010));
+            assert_eq!(run(&mut script, 250, mode), Typed::Revoked(26), "{mode:?}");
+            assert_eq!(script.posts.len(), 52, "{mode:?}");
+        }
     }
 
     #[test]
