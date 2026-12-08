@@ -210,7 +210,7 @@ impl Setup {
                 t("Turn on YOLO?", "开启 YOLO？"),
                 t(
                     "Agents won’t wait for you. Password fields, system prompts and protected apps stay out. YOLO stays on, after a restart too, until you switch modes or press Stop. A locked screen pauses it.",
-                    "agent 不再等你。密码框、系统提示和受保护的 app 除外。YOLO 一直开启，重启后也是，直到你切换模式或按停止。锁屏时暂停",
+                    "agent 不再等你。密码框、系统提示和受保护的 app 除外。重启后 YOLO 仍开启，直到你切换模式或按停止。锁屏时暂停",
                 ),
                 t("Turn On YOLO", "开启 YOLO"),
                 false,
