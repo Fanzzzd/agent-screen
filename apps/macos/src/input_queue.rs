@@ -1364,31 +1364,40 @@ impl InputQueue {
     }
 
     /// The display the queue's card shows, while it needs one: the first
-    /// request still to ask about, or during a grant the running loan's
-    /// display, the first waiting request's, the last loan's while it is
-    /// live, or any live display.
+    /// request still to ask about, or during a grant the user allowed,
+    /// the grant's display. A grant the mode opened shows no card: only a
+    /// request still to ask about beside it does (ADR 0025).
     pub fn card_display<H>(&self, displays: &Displays<H>) -> Option<DisplayId> {
-        let id = if self.queue.grant().is_some() {
-            self.queue
-                .waiting()
-                .find(|r| self.asks(r.id))
-                .or_else(|| self.queue.active())
-                .or_else(|| self.queue.waiting().next())
-                .map(|r| r.owner.display)
-                .or_else(|| {
-                    self.ran
-                        .last()
-                        .map(|(_, display, _)| *display)
-                        .filter(|id| displays.get(*id).is_some_and(|d| d.is_live()))
-                })
-                .or_else(|| displays.list.iter().find(|d| d.is_live()).map(|d| d.id))
-        } else {
-            self.queue
-                .waiting()
-                .find(|r| self.asks(r.id))
-                .map(|r| r.owner.display)
-        };
-        id.filter(|id| displays.get(*id).is_some())
+        if self.queue.grant().is_some() && self.queue.mode_grant().is_none() {
+            return self.grant_display(displays);
+        }
+        self.queue
+            .waiting()
+            .find(|r| self.asks(r.id))
+            .map(|r| r.owner.display)
+            .filter(|id| displays.get(*id).is_some())
+    }
+
+    /// The display an open grant names, for the card and the Input Bar:
+    /// the first request still to ask about, the running loan's display,
+    /// the first waiting request's, the last loan's while it is live, or
+    /// any live display. None without a grant.
+    pub fn grant_display<H>(&self, displays: &Displays<H>) -> Option<DisplayId> {
+        self.queue.grant()?;
+        self.queue
+            .waiting()
+            .find(|r| self.asks(r.id))
+            .or_else(|| self.queue.active())
+            .or_else(|| self.queue.waiting().next())
+            .map(|r| r.owner.display)
+            .or_else(|| {
+                self.ran
+                    .last()
+                    .map(|(_, display, _)| *display)
+                    .filter(|id| displays.get(*id).is_some_and(|d| d.is_live()))
+            })
+            .or_else(|| displays.list.iter().find(|d| d.is_live()).map(|d| d.id))
+            .filter(|id| displays.get(*id).is_some())
     }
 
     /// When a request was asked, allowed, started and ended, in
