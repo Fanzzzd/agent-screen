@@ -300,7 +300,7 @@ use agent_screen_model::placement::{RaiseStep, raise_step};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, RwLock};
 
-use agent_screen_model::bring_out::{self, AppState, OtherWindow, Refusal, Step, Undo};
+use agent_screen_model::bring_out::{self, AppState, OtherWindow, Plan, Refusal, Step, Undo};
 use agent_screen_model::placement::PutAway;
 use agent_screen_model::presence::{ClosedMarks, Presence};
 use objc2_application_services::AXUIElement;
@@ -451,23 +451,25 @@ pub fn app_state(target: WindowTarget, leaving: Option<Rect>) -> AppState {
     }
 }
 
-/// Bring a window the user minimized out onto `display` without drawing
-/// it on their screen (#221): its app hides, the window leaves the Dock and
-/// moves onto the display while hidden, its frame there is read back, and
-/// the app shows again. A window that left the Dock while its app was
-/// hidden doesn't come back when the app shows; a raise puts it on the
-/// display, and activates nothing. Refused, with nothing changed, unless
-/// `bring_out::may_bring_out` allows it; a failure after the app hid
-/// undoes every step. The frame it had in the Dock, to put it back there.
+/// Bring a window that isn't on the user's screen onto `display` without
+/// drawing it there (`bring_out::plan`, #221, #413). Minimized, of an app in
+/// the background with nothing else to see: the app hides, the window leaves
+/// the Dock and moves onto the display while hidden, and the app shows
+/// again. Minimized beside other windows of a background app: its frame
+/// moves onto the display while it is in the Dock, and it comes out there.
+/// Of an app the user hid with no other window to show: it leaves the Dock
+/// if it is there and moves while the app is hidden, then the app shows,
+/// and only that window appears, on the display. Refused, with nothing
+/// changed, when the plan refuses; a failure undoes every step, so the
+/// window is left as the user left it. The frame it had in the Dock, to put
+/// it back there, when it came from the Dock. Stops before any step once
+/// `still_valid()` turns false (the display ended or a Takeover started).
 /// Blocking.
-/// Like `bring_out`, stopping immediately before any step or mutation when
-/// `still_valid()` turns false (e.g. display ended or Takeover started) and
-/// undoing any earlier step that already ran. Blocking.
 pub fn bring_out_if(
     target: WindowTarget,
     display: DisplayId,
     still_valid: &dyn Fn() -> bool,
-) -> Result<Rect, String> {
+) -> Result<Option<Rect>, String> {
     if !still_valid() {
         return Err("the display ended".into());
     }
@@ -488,29 +490,242 @@ pub fn bring_out_if(
         state.active,
         state.others
     );
-    bring_out::may_bring_out(minimized, &state).map_err(|r| r.reason().to_string())?;
+    let plan = bring_out::plan(minimized, &state).map_err(|r| r.reason().to_string())?;
     let home = ax::frame(&window).ok_or("Accessibility doesn't give its frame")?;
-    // The last read before the app hides: the user may have switched to it,
-    // or the display may have ended / entered Takeover.
+    // The last read before the first step: the user may have switched to
+    // it, or the display may have ended / entered Takeover.
     if !still_valid() {
         return Err("the display ended".into());
     }
-    if super::app::is_active(pid) {
+    if minimized && !state.hidden && super::app::is_active(pid) {
         return Err(Refusal::AppInFront.reason().into());
     }
-    let mut reached = None;
-    let out = bring_out_steps_if(target, &window, bounds, &mut reached, still_valid);
-    if let Err(error) = &out {
+    log::info!("bring_out: window {} by {plan:?}", target.window_id);
+    match plan {
+        Plan::HideFirst => {
+            let mut reached = None;
+            let out = bring_out_steps_if(target, &window, bounds, &mut reached, still_valid);
+            if let Err(error) = &out {
+                log::info!(
+                    "bring_out: window {} failed after {reached:?}: {error}; undoing",
+                    target.window_id
+                );
+                // Once shown, it is on the display.
+                let leaving = (reached == Some(Step::Shown)).then_some(bounds);
+                let undo = bring_out::undo(reached, &app_state(target, leaving));
+                run_undo(target, &window, home, &undo, Some(bounds));
+            }
+            out.map(|()| Some(home))
+        }
+        Plan::WhileHidden { minimized } => {
+            let mut shown = false;
+            let out =
+                while_hidden_steps_if(target, &window, bounds, minimized, &mut shown, still_valid);
+            if let Err(error) = &out {
+                log::info!(
+                    "bring_out: hidden app's window {} failed (shown {shown}): {error}; undoing",
+                    target.window_id
+                );
+                let undo = bring_out::undo_while_hidden(minimized, shown);
+                run_undo(target, &window, home, &undo, Some(bounds));
+            }
+            out.map(|()| minimized.then_some(home))
+        }
+        Plan::InPlace => {
+            let out = in_place_steps_if(target, &window, bounds, still_valid);
+            if let Err(error) = &out {
+                log::info!(
+                    "bring_out: window {} failed in place: {error}; undoing",
+                    target.window_id
+                );
+                run_undo(
+                    target,
+                    &window,
+                    home,
+                    &[Undo::Minimize, Undo::RestoreFrame],
+                    Some(bounds),
+                );
+            }
+            out.map(|()| Some(home))
+        }
+    }
+}
+
+/// `Plan::WhileHidden`: the window leaves the Dock if it is there and moves
+/// onto the display while its app stays hidden, then the app shows. `shown`
+/// turns true once the app was asked to show. Blocking.
+fn while_hidden_steps_if(
+    target: WindowTarget,
+    window: &AXUIElement,
+    bounds: Rect,
+    minimized: bool,
+    shown: &mut bool,
+    still_valid: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let pid = target.pid;
+    if minimized {
+        match ax::set_minimized_if(window, false, still_valid) {
+            None => return Err("the display ended".into()),
+            Some(false) => return Err("the app didn't take it out of the Dock".into()),
+            Some(true) => {}
+        }
+        if !wait_for_if(|| !ax::is_minimized(window), still_valid) {
+            if !still_valid() {
+                return Err("the display ended".into());
+            }
+            return Err("the app didn't take it out of the Dock".into());
+        }
+    }
+    if !still_valid() {
+        return Err("the display ended".into());
+    }
+    ax::move_element_into_if(window, bounds, still_valid).map_err(|e| e.to_string())?;
+    let frame = ax::frame(window);
+    if !frame.is_some_and(|f| bounds.contains(f.mid())) {
+        return Err(format!(
+            "it didn't move onto the display while its app was hidden; Accessibility says its frame is {frame:?}"
+        ));
+    }
+    if !still_valid() {
+        return Err("the display ended".into());
+    }
+    *shown = true;
+    if !super::app::unhide_if(pid, still_valid) {
+        return Err("the display ended".into());
+    }
+    let on_screen = || cg::on_screen_ids().contains(&target.window_id);
+    if !wait_for_ms_if(300, on_screen, still_valid) {
+        if !still_valid() {
+            return Err("the display ended".into());
+        }
+        let _ = ax::perform_if(window, "AXRaise", still_valid);
+    }
+    if !wait_for_if(on_screen, still_valid) {
+        if !still_valid() {
+            return Err("the display ended".into());
+        }
+        return Err("it didn't come back on screen".into());
+    }
+    // An app may put a shown window back where it was: once more onto the
+    // display.
+    if !ax::frame(window).is_some_and(|f| bounds.contains(f.mid())) {
+        ax::move_element_into_if(window, bounds, still_valid).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// `Plan::InPlace`: the window's frame moves onto the display while it is in
+/// the Dock, then it comes out there, so the Dock's restore plays toward the
+/// Agent Display and the app's other windows stay as they are. Blocking.
+fn in_place_steps_if(
+    target: WindowTarget,
+    window: &AXUIElement,
+    bounds: Rect,
+    still_valid: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    // Most apps take a frame for a minimized window, which it gets once
+    // out of the Dock; one that doesn't is moved right after.
+    let _ = ax::move_element_into_if(window, bounds, still_valid);
+    if !still_valid() {
+        return Err("the display ended".into());
+    }
+    match ax::set_minimized_if(window, false, still_valid) {
+        None => return Err("the display ended".into()),
+        Some(false) => return Err("the app didn't take it out of the Dock".into()),
+        Some(true) => {}
+    }
+    if !wait_for_if(|| !ax::is_minimized(window), still_valid) {
+        if !still_valid() {
+            return Err("the display ended".into());
+        }
+        return Err("the app didn't take it out of the Dock".into());
+    }
+    if !ax::frame(window).is_some_and(|f| bounds.contains(f.mid())) {
+        ax::move_element_into_if(window, bounds, still_valid).map_err(|e| e.to_string())?;
+    }
+    let on_screen = || cg::on_screen_ids().contains(&target.window_id);
+    // A background app takes the window out of the Dock without ordering
+    // it in: a raise orders it in, on the display, and activates nothing.
+    if !wait_for_ms_if(400, on_screen, still_valid) && still_valid() {
+        let raised = ax::perform(window, "AXRaise");
         log::info!(
-            "bring_out: window {} failed after {reached:?}: {error}; undoing",
+            "bring_out: window {} not on screen after leaving the Dock; raised: {raised}",
             target.window_id
         );
-        // Once shown, it is on the display.
-        let leaving = (reached == Some(Step::Shown)).then_some(bounds);
-        let undo = bring_out::undo(reached, &app_state(target, leaving));
-        run_undo(target, &window, home, &undo, Some(bounds));
     }
-    out.map(|()| home)
+    if !wait_for_if(on_screen, still_valid) {
+        if !still_valid() {
+            return Err("the display ended".into());
+        }
+        return Err("it didn't come out on screen".into());
+    }
+    Ok(())
+}
+
+/// Bring a window on another macOS Space onto `display`'s Space, as the
+/// window server's bridged move does, without switching the user's Space
+/// (#413), then onto the display. A window that doesn't come on screen
+/// there is one its app keeps closed, as WeChat's dead login window: it
+/// goes back to the Space it was on. Blocking.
+pub fn from_other_space_if(
+    target: WindowTarget,
+    display: DisplayId,
+    still_valid: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let window = target.window_id;
+    let uuid = cg::display_uuid(display).ok_or("the display has no Spaces list entry")?;
+    let space = cg::display_spaces()
+        .and_then(|all| all.into_iter().find(|d| d.uuid == uuid))
+        .map(|d| d.current)
+        .ok_or("macOS didn't say which Space the display shows")?;
+    let before = cg::window_spaces(window).unwrap_or_default();
+    if !still_valid() {
+        return Err("the display ended".into());
+    }
+    log::info!(
+        "recover: window {window} from Spaces {before:?} to Space {space} of display {display}"
+    );
+    if !cg::move_window_to_space(window, space) {
+        return Err("this macOS can't move another app's window between Spaces".into());
+    }
+    let on_screen = || cg::on_screen_ids().contains(&window);
+    if !wait_for_ms_if(800, on_screen, still_valid) {
+        if let Some(&back) = before.first()
+            && back != space
+        {
+            cg::move_window_to_space(window, back);
+        }
+        if !still_valid() {
+            return Err("the display ended".into());
+        }
+        return Err(
+            "it didn't come on screen on the display's Space: its app keeps it closed".into(),
+        );
+    }
+    // On the display's Space it stands at its old frame: onto the display
+    // at once.
+    let bounds = cg::display_bounds(display);
+    ax::move_into_if(target, bounds, still_valid).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Bring a window that isn't on the user's screen onto `display` for an
+/// agent's recovery (ADR 0007): minimized or hidden with its app, it comes
+/// out unseen (`bring_out_if`); on another Space, it moves to the display's
+/// Space (`from_other_space_if`). The frame it had in the Dock, when it came
+/// from there. Blocking.
+pub fn recover_if(
+    target: WindowTarget,
+    display: DisplayId,
+    still_valid: &dyn Fn() -> bool,
+) -> Result<Option<Rect>, String> {
+    let hidden = super::app::is_hidden(target.pid);
+    let minimized = ax::window_element(target).map(|w| ax::is_minimized(&w));
+    match minimized {
+        Some(minimized) if hidden || minimized => bring_out_if(target, display, still_valid),
+        None if hidden => Err(Refusal::AppHidden.reason().into()),
+        _ => from_other_space_if(target, display, still_valid).map(|()| None),
+    }
 }
 
 /// The steps of `bring_out`, each recorded in `reached` before it is
@@ -1856,12 +2071,13 @@ pub fn place_handed_over_if(
         if !still_valid() {
             return Err("the display ended".into());
         }
-        // Minimized: it comes out onto the display, and goes back to the
-        // Dock if it can't be placed there.
+        // Off screen: minimized, hidden or on another Space, it comes onto
+        // the display (`recover_if`); from the Dock, it goes back there if
+        // it can't be placed.
         let docked = if cg::on_screen_ids().contains(&target.window_id) {
             None
         } else {
-            Some(bring_out_if(target, display, &still_valid)?)
+            recover_if(target, display, &still_valid)?
         };
         if !still_valid() {
             if let Some(home) = docked {

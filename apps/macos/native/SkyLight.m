@@ -523,3 +523,23 @@ bool SSMoveWindowToSpace(CGWindowID windowID, uint64_t spaceID) {
     SS.performBridged(operation);
     return true;
 }
+
+// Send `pid` the Reopen Application Apple Event (aevt/rapp), as a click on
+// its Dock icon does, without activating it: a chat app such as WeChat
+// shows its closed main window for it. No reply is awaited and the target
+// never interacts with the user. The OSStatus AESendMessage returned:
+// noErr, or why macOS refused, as errAEEventNotPermitted (-1743) where
+// Automation consent applies.
+int SSSendReopenEvent(pid_t pid) {
+    AEAddressDesc target = {typeNull, NULL};
+    OSStatus err = AECreateDesc(typeKernelProcessID, &pid, sizeof(pid), &target);
+    if (err != noErr) return (int)err;
+    AppleEvent event = {typeNull, NULL};
+    err = AECreateAppleEvent(kCoreEventClass, kAEReopenApplication, &target,
+                             kAutoGenerateReturnID, kAnyTransactionID, &event);
+    AEDisposeDesc(&target);
+    if (err != noErr) return (int)err;
+    err = AESendMessage(&event, NULL, kAENoReply | kAENeverInteract, kAEDefaultTimeout);
+    AEDisposeDesc(&event);
+    return (int)err;
+}

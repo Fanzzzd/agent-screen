@@ -49,62 +49,204 @@ pub fn url_into_held_window(app_windows: &[u32], held: &std::collections::HashSe
     !app_windows.is_empty() && app_windows.iter().all(|w| held.contains(w))
 }
 
-/// Whether `launch_app` on a running app whose menus have no New Window
-/// (`no_new_window`) should send a background reopen event (`open -g`,
-/// `kAEReopenApplication`) so apps like Mail, Outlook, or WeCom recreate or
-/// re-show their closed main window without activating (#413).
+/// The reasons a running app gave no new window for which `launch_app`
+/// brings back the window it has, or reopens a closed one (#413): its menus
+/// have no New Window, can't be read, or the app is busy. The app may well
+/// have no window open at all, as WeChat after its main window closed.
+pub const REOPEN_REASONS: &[&str] = &["no_new_window", "menus_unreadable", "app_busy"];
+
+/// Whether `launch_app` on a running app that made no new window should
+/// ask it to reopen its main window in the background, as a click on its
+/// Dock icon does, without activating it (#413).
 ///
-/// Only when the launch asked for the app itself (no document/URL, not the
-/// shared agents browser instance) AND the process has no open, minimized,
-/// hidden, other-Space, or display-recorded window.
+/// Only when the launch asked for the app itself (no document or URL, not
+/// the shared agents browser instance), the app gave one of
+/// [`REOPEN_REASONS`], and [`windowless`] found nothing open or put away
+/// that a reopen would show on the user's screen.
 pub fn should_reopen_windowless(
     was_running: bool,
     has_target: bool,
     uses_agents_instance: bool,
     reason: &str,
-    has_any_window: bool,
+    may_reopen: bool,
 ) -> bool {
     was_running
         && !has_target
         && !uses_agents_instance
-        && reason == "no_new_window"
-        && !has_any_window
+        && REOPEN_REASONS.contains(&reason)
+        && may_reopen
 }
 
-/// Decide from one coherent snapshot whether a running process currently has
-/// any open, minimized, hidden, other-Space, unclosed AX-listed, or
-/// display-recorded window, and collect the window IDs of its unrecorded
-/// `PutAway::Closed` windows that a background reopen may re-show (#413).
-///
-/// An AX-listed, unminimized retained window that classified as
-/// `PutAway::Closed` (zero Spaces, off-screen, unrecorded) does NOT veto
-/// reopening; any other AX-listed window (minimized, on-screen, hidden,
-/// other-Space, or small/unclassified) DOES veto reopening.
-pub fn reopen_windowless_eligibility(
-    on_screen: &[u32],
-    ax_listed: &[(u32, bool)],
-    away: &[(u32, crate::placement::PutAway)],
-    recorded: &std::collections::HashSet<u32>,
-) -> (bool, std::collections::HashSet<u32>) {
-    use crate::placement::PutAway;
-    use std::collections::HashSet;
+/// Smallest frame, in points, of a window on another Space that Accessibility
+/// doesn't list and that is still worth moving onto the display: a document
+/// window rather than one of the helper windows WeChat keeps by the dozen.
+const DOCUMENT_MIN: (f64, f64) = (200.0, 150.0);
 
-    if !on_screen.is_empty() {
-        return (true, HashSet::new());
+/// One window of a running app, as the windowless check reads it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AppWindow {
+    pub window: u32,
+    /// The window server lists it on screen, at level 0 and bigger than a
+    /// helper window.
+    pub on_screen: bool,
+    /// Whether Accessibility lists it with the app's windows, and if so
+    /// whether it is minimized.
+    pub ax: Option<bool>,
+    /// Why it is off screen; None when it is on screen.
+    pub away: Option<crate::placement::PutAway>,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl AppWindow {
+    fn document_sized(&self) -> bool {
+        self.width >= DOCUMENT_MIN.0 && self.height >= DOCUMENT_MIN.1
     }
-    let mut closed_away = HashSet::new();
-    for &(wid, why) in away {
-        if why != PutAway::Closed || recorded.contains(&wid) {
-            return (true, HashSet::new());
+}
+
+/// What a running app with no window on the user's Space has, for
+/// `launch_app` and `place_window` (#413).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Windowless {
+    /// A window of it is on screen somewhere: nothing to bring back.
+    pub open: bool,
+    /// Put-away windows to bring onto the display, best first: those
+    /// Accessibility lists minimized, hidden or on another Space, then
+    /// document-sized windows on another Space it doesn't list.
+    pub recover: Vec<u32>,
+    /// A reopen may run once `recover` brought nothing: no window is on
+    /// screen, and none Accessibility lists is minimized, hidden or on
+    /// another Space, which a reopen would show on the user's screen.
+    pub may_reopen: bool,
+    /// Off-screen windows a reopen may show again, which then answer it.
+    pub reshow: std::collections::HashSet<u32>,
+}
+
+/// Sort a running app's windows into what `launch_app` and `place_window`
+/// do about them (#413). A window Accessibility doesn't list and that isn't
+/// a document window on another Space is a helper the app keeps, as the
+/// dozens of off-screen windows WeChat holds, and its dead login window on
+/// Space 1: it never stops a reopen. Display records play no part here: an
+/// ended display's record of a closed window says nothing about the app
+/// now ([`record_vetoes_reopen`]).
+pub fn windowless(windows: &[AppWindow]) -> Windowless {
+    use crate::placement::PutAway;
+    if windows.iter().any(|w| w.on_screen) {
+        return Windowless {
+            open: true,
+            ..Windowless::default()
+        };
+    }
+    let mut listed: Vec<(u8, u32)> = Vec::new();
+    let mut unlisted = Vec::new();
+    let mut reshow = std::collections::HashSet::new();
+    for w in windows {
+        let Some(why) = w.away else { continue };
+        match (w.ax, why) {
+            (Some(_), PutAway::Minimized | PutAway::Hidden | PutAway::OtherSpace) => {
+                listed.push((why.rank(), w.window));
+            }
+            (Some(true), _) => listed.push((PutAway::Minimized.rank(), w.window)),
+            (None, PutAway::OtherSpace) if w.document_sized() => {
+                unlisted.push(w.window);
+                reshow.insert(w.window);
+            }
+            _ => {
+                reshow.insert(w.window);
+            }
         }
-        closed_away.insert(wid);
     }
-    for &(wid, minimized) in ax_listed {
-        if minimized || recorded.contains(&wid) || !closed_away.contains(&wid) {
-            return (true, HashSet::new());
+    listed.sort_by_key(|&(rank, _)| rank);
+    let may_reopen = listed.is_empty();
+    Windowless {
+        open: false,
+        recover: listed.into_iter().map(|(_, w)| w).chain(unlisted).collect(),
+        may_reopen,
+        reshow,
+    }
+}
+
+/// Whether a display's record of an app's window stops a reopen of the app
+/// (#413): only a live display's record of a window that is on screen. An
+/// ended or Review Display's record of a window the app closed is stale:
+/// WeChat never destroys its main window, so such a record outlived the
+/// display and once stopped every later reopen.
+pub fn record_vetoes_reopen(display_live: bool, window_on_screen: bool) -> bool {
+    display_live && window_on_screen
+}
+
+/// The Window menu as macOS and apps title it.
+const WINDOW_MENU_TITLES: &[&str] = &[
+    "window",
+    "窗口",
+    "視窗",
+    "ウインドウ",
+    "윈도우",
+    "fenster",
+    "fenêtre",
+    "ventana",
+    "finestra",
+    "janela",
+    "venster",
+    "fönster",
+    "vindue",
+    "vindu",
+    "ikkuna",
+    "okno",
+    "окно",
+    "вікно",
+    "pencere",
+];
+
+/// Window menu items that bring back a chat app's main window, beside the
+/// app's own name: WeChat lists "Weixin", WeCom "WeCom".
+const MAIN_WINDOW_TITLES: &[&str] = &[
+    "main window",
+    "主窗口",
+    "主視窗",
+    "weixin",
+    "wechat",
+    "微信",
+    "wecom",
+    "企业微信",
+    "企業微信",
+];
+
+/// A menu bar item, with the title of the menu it is in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuBarItem {
+    pub menu: String,
+    pub title: String,
+    pub enabled: bool,
+}
+
+/// The Window menu item that shows a running app's main window again, the
+/// last step of a reopen (#413): an enabled item of the Window menu titled
+/// with one of the app's names, else a main window's usual title. "Bring
+/// All to Front" is never one: it activates the app.
+pub fn pick_reopen_item(items: &[MenuBarItem], app_names: &[&str]) -> Option<usize> {
+    let names: Vec<String> = app_names
+        .iter()
+        .map(|n| n.trim().to_lowercase())
+        .filter(|n| !n.is_empty())
+        .collect();
+    let rank = |item: &MenuBarItem| {
+        if !item.enabled || !is_one_of(&item.menu, WINDOW_MENU_TITLES) {
+            return None;
         }
-    }
-    (false, closed_away)
+        let title = item.title.trim().to_lowercase();
+        if names.contains(&title) {
+            Some(0)
+        } else if MAIN_WINDOW_TITLES.contains(&title.as_str()) {
+            Some(1)
+        } else {
+            None
+        }
+    };
+    (0..items.len())
+        .filter_map(|i| rank(&items[i]).map(|r| (r, i)))
+        .min()
+        .map(|(_, i)| i)
 }
 
 /// Whether a process with this parent and `argv` is the instance `open`
@@ -862,88 +1004,180 @@ mod tests {
 
     #[test]
     fn should_reopen_windowless_only_for_windowless_running_app_without_target() {
-        assert!(should_reopen_windowless(
-            true,
-            false,
-            false,
-            "no_new_window",
-            false
-        ));
+        for reason in ["no_new_window", "menus_unreadable", "app_busy"] {
+            assert!(
+                should_reopen_windowless(true, false, false, reason, true),
+                "{reason}"
+            );
+        }
         assert!(!should_reopen_windowless(
             false,
-            false,
-            false,
-            "no_new_window",
-            false
-        ));
-        assert!(!should_reopen_windowless(
-            true,
-            true,
-            false,
-            "no_new_window",
-            false
-        ));
-        assert!(!should_reopen_windowless(
-            true,
-            false,
-            true,
-            "no_new_window",
-            false
-        ));
-        assert!(!should_reopen_windowless(
-            true, false, false, "app_busy", false
-        ));
-        assert!(!should_reopen_windowless(
-            true,
             false,
             false,
             "no_new_window",
             true
         ));
+        assert!(!should_reopen_windowless(
+            true,
+            true,
+            false,
+            "no_new_window",
+            true
+        ));
+        assert!(!should_reopen_windowless(
+            true,
+            false,
+            true,
+            "no_new_window",
+            true
+        ));
+        assert!(!should_reopen_windowless(
+            true,
+            false,
+            false,
+            "just_started",
+            true
+        ));
+        assert!(!should_reopen_windowless(
+            true,
+            false,
+            false,
+            "no_new_window",
+            false
+        ));
+    }
+
+    fn app_window(
+        window: u32,
+        ax: Option<bool>,
+        away: Option<crate::placement::PutAway>,
+        (width, height): (f64, f64),
+    ) -> AppWindow {
+        AppWindow {
+            window,
+            on_screen: away.is_none(),
+            ax,
+            away,
+            width,
+            height,
+        }
     }
 
     #[test]
-    fn reopen_windowless_eligibility_allows_retained_closed_and_rejects_open_or_recorded() {
-        use crate::placement::PutAway;
+    fn a_closed_main_window_is_reopened_past_helper_windows() {
+        use crate::placement::PutAway::*;
         use std::collections::HashSet;
+        // No windows at all.
+        let none = windowless(&[]);
+        assert!(!none.open && none.may_reopen && none.recover.is_empty());
+        // WeChat after its main window closed (#413, measured live): the
+        // closed main window 806, its dead login window 270 on Space 1,
+        // which Accessibility doesn't list, and small helpers.
+        let wechat = [
+            app_window(806, None, Some(Closed), (960.0, 700.0)),
+            app_window(270, None, Some(Unknown), (280.0, 380.0)),
+            app_window(800, None, Some(Closed), (64.0, 64.0)),
+            app_window(810, None, Some(OtherSpace), (100.0, 58.0)),
+            app_window(811, None, Some(OtherSpace), (1280.0, 30.0)),
+        ];
+        let w = windowless(&wechat);
+        assert!(!w.open && w.may_reopen && w.recover.is_empty(), "{w:?}");
+        assert_eq!(w.reshow, HashSet::from([806, 270, 800, 810, 811]));
+        // The user on another Space: the dead login window reads as on
+        // another Space, and is only tried before the reopen.
+        let mut on_space_2 = wechat;
+        on_space_2[1] = app_window(270, None, Some(OtherSpace), (280.0, 380.0));
+        let w = windowless(&on_space_2);
+        assert!(
+            w.may_reopen,
+            "a helper on another Space never stops the reopen"
+        );
+        assert_eq!(w.recover, vec![270]);
+        // An AX-listed closed window doesn't stop it either.
+        let w = windowless(&[app_window(42, Some(false), Some(Closed), (800.0, 600.0))]);
+        assert!(w.may_reopen && w.recover.is_empty() && w.reshow.contains(&42));
+    }
 
-        let empty = HashSet::new();
-        // No windows at all: eligible.
+    #[test]
+    fn a_put_away_window_comes_back_instead_of_a_reopen() {
+        use crate::placement::PutAway::*;
+        let size = (800.0, 600.0);
+        let w = windowless(&[
+            app_window(3, Some(false), Some(OtherSpace), size),
+            app_window(2, Some(false), Some(Hidden), size),
+            app_window(1, Some(true), Some(Minimized), size),
+        ]);
         assert_eq!(
-            reopen_windowless_eligibility(&[], &[], &[], &empty),
-            (false, HashSet::new())
-        );
-        // Retained AX-listed, unminimized window classified as PutAway::Closed: eligible.
-        assert_eq!(
-            reopen_windowless_eligibility(&[], &[(42, false)], &[(42, PutAway::Closed)], &empty),
-            (false, HashSet::from([42]))
-        );
-        // Ordered-out window not listed by AX: eligible.
-        assert_eq!(
-            reopen_windowless_eligibility(&[], &[], &[(42, PutAway::Closed)], &empty),
-            (false, HashSet::from([42]))
-        );
-        // Minimized, hidden, OtherSpace, Unknown, or on-screen window: rejected.
-        assert!(reopen_windowless_eligibility(&[1], &[], &[], &empty).0);
-        assert!(
-            reopen_windowless_eligibility(&[], &[(42, true)], &[(42, PutAway::Closed)], &empty).0
+            w.recover,
+            vec![1, 2, 3],
+            "minimized, then hidden, then another Space"
         );
         assert!(
-            reopen_windowless_eligibility(&[], &[(42, false)], &[(42, PutAway::Hidden)], &empty).0
+            !w.may_reopen,
+            "a reopen would show them on the user's screen"
         );
-        assert!(reopen_windowless_eligibility(&[], &[], &[(42, PutAway::OtherSpace)], &empty).0);
-        assert!(reopen_windowless_eligibility(&[], &[], &[(42, PutAway::Unknown)], &empty).0);
-        // AX-listed window not classified as PutAway::Closed: rejected.
-        assert!(reopen_windowless_eligibility(&[], &[(99, false)], &[], &empty).0);
-        // Closed window still recorded on some display: rejected.
-        assert!(
-            reopen_windowless_eligibility(
-                &[],
-                &[(42, false)],
-                &[(42, PutAway::Closed)],
-                &HashSet::from([42]),
-            )
-            .0
+        // Minimized, as AX says, whatever the Space count read.
+        let w = windowless(&[app_window(1, Some(true), Some(Closed), size)]);
+        assert_eq!(w.recover, vec![1]);
+        assert!(!w.may_reopen);
+        // Anything on screen: nothing to do.
+        let w = windowless(&[
+            app_window(1, Some(false), None, size),
+            app_window(2, Some(true), Some(Minimized), size),
+        ]);
+        assert!(w.open && !w.may_reopen && w.recover.is_empty());
+    }
+
+    #[test]
+    fn only_a_live_display_holding_an_open_window_stops_a_reopen() {
+        assert!(record_vetoes_reopen(true, true));
+        // An ended or Review Display's record of the closed window (#413).
+        assert!(!record_vetoes_reopen(false, false));
+        assert!(!record_vetoes_reopen(false, true));
+        // A live display's stale record of a window that closed since.
+        assert!(!record_vetoes_reopen(true, false));
+    }
+
+    #[test]
+    fn the_window_menu_item_named_for_the_app_reopens_it() {
+        let item = |menu: &str, title: &str, enabled| MenuBarItem {
+            menu: menu.into(),
+            title: title.into(),
+            enabled,
+        };
+        // WeChat's Window menu, read live.
+        let wechat = [
+            item("Window", "Minimize", true),
+            item("Window", "Chats", true),
+            item("Window", "Bring All to Front", true),
+            item("Window", "Weixin", true),
+        ];
+        assert_eq!(pick_reopen_item(&wechat, &["WeChat", "微信"]), Some(3));
+        // WeCom's, by the app's own name.
+        let wecom = [
+            item("Window", "Close All", true),
+            item("Window", "WeCom", true),
+        ];
+        assert_eq!(pick_reopen_item(&wecom, &["企业微信", "WeCom"]), Some(1));
+        assert_eq!(pick_reopen_item(&wecom, &[]), Some(1));
+        // The app's own name beats a usual title; disabled and other menus don't count.
+        let mixed = [
+            item("窗口", "主窗口", true),
+            item("窗口", "Field", true),
+            item("File", "Field", true),
+        ];
+        assert_eq!(pick_reopen_item(&mixed, &["Field"]), Some(1));
+        assert_eq!(
+            pick_reopen_item(&[item("Window", "Field", false)], &["Field"]),
+            None
+        );
+        assert_eq!(
+            pick_reopen_item(&[item("File", "Field", true)], &["Field"]),
+            None
+        );
+        assert_eq!(
+            pick_reopen_item(&[item("Window", "Bring All to Front", true)], &[" "]),
+            None
         );
     }
 }

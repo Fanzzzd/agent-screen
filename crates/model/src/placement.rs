@@ -44,9 +44,11 @@ impl NamedApp {
     }
 }
 
-/// Why a window that exists isn't on screen (#221). place_window brings a
-/// minimized window out onto the display itself when it may take the
-/// window; the user has to bring the others up.
+/// Why a window that exists isn't on screen (#221). place_window and
+/// launch_app bring every kind onto the display themselves, with no
+/// Window Request, since the user can't see the window where it is
+/// (ADR 0007): a minimized or hidden window comes out unseen, one on another
+/// Space moves to the display's Space, and a closed one reopens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PutAway {
     /// Minimized to the Dock.
@@ -80,11 +82,21 @@ impl PutAway {
         }
     }
 
-    /// Whether place_window can bring it out without the user: only a
-    /// minimized window. Showing a hidden app would bring all its windows
-    /// back onto the user's screen (`bring_out`).
+    /// Whether the user's Give list offers it as one that comes out of the
+    /// Dock unseen: only a minimized window.
     pub fn comes_out(self) -> bool {
         matches!(self, PutAway::Minimized)
+    }
+
+    /// Whether an agent's place_window brings this window itself onto the
+    /// display (`bring_out::plan`, `windows::recover_if`): minimized,
+    /// hidden with its app, or on another Space. A closed window reopens
+    /// through its app instead.
+    pub fn recoverable(self) -> bool {
+        matches!(
+            self,
+            PutAway::Minimized | PutAway::Hidden | PutAway::OtherSpace
+        )
     }
 
     /// The more telling of two answers for an app's windows: one place_window
@@ -168,19 +180,19 @@ pub fn no_window_named(id: i64, sighting: &WindowSighting, holder_label: Option<
             "no window has id {id}: it closed, or the id is from another list. Call list_windows with strays: true, or place_window with the app's name"
         ),
         WindowSighting::OffScreen(PutAway::Minimized) => format!(
-            "window {id} is minimized to the Dock, and place_window couldn't bring it out. Ask the user to click it in the Dock, then call place_window again"
+            "window {id} is minimized to the Dock, and Agent Screen couldn't bring it out onto the display"
         ),
         WindowSighting::OffScreen(PutAway::Hidden) => format!(
-            "window {id}'s app is hidden, and showing it would bring all its windows back onto the user's screen. Ask the user to show the app, then call place_window again"
+            "window {id}'s app is hidden, and Agent Screen couldn't bring the window onto the display while it stays hidden"
         ),
         WindowSighting::OffScreen(PutAway::Closed) => format!(
-            "window {id} is closed: its app keeps it out of sight. Ask the user to open it, as a click on the app's Dock icon does for a chat app's main window, then call place_window again"
+            "window {id} is closed: its app keeps it out of sight, and reopening it didn't show it"
         ),
         WindowSighting::OffScreen(PutAway::OtherSpace) => format!(
-            "window {id} is on another macOS Space, and Agent Screen doesn't switch the user's Space. Ask the user to move it to the Space they are on, then call place_window again"
+            "window {id} is on another macOS Space, and moving it to this display's Space didn't bring it on screen"
         ),
         WindowSighting::OffScreen(PutAway::Unknown) => format!(
-            "window {id} isn't on screen: it is closed or on another macOS Space. Ask the user to bring it up, then call place_window again"
+            "window {id} isn't on screen: it is closed or on another macOS Space, and Agent Screen couldn't bring it onto the display"
         ),
         WindowSighting::NotDocument { app } => format!(
             "window {id} ({app}) is a panel or dialog; place_window moves document windows. Place the {app} window it belongs to"
@@ -287,31 +299,31 @@ pub fn no_app_window_named(
             name,
             why: PutAway::Closed,
         } => format!(
-            "{name} is running, but its window is closed. Call launch_app to reopen its main window on this display, or ask the user to click its Dock icon and call place_window again"
+            "{name} is running, but its window is closed, and reopening it didn't show a window"
         ),
         AppSighting::PutAway {
             name,
             why: PutAway::Minimized,
         } => format!(
-            "{name}'s window is minimized to the Dock, and place_window couldn't bring it out. Ask the user to click it in the Dock, then call place_window again"
+            "{name}'s window is minimized to the Dock, and Agent Screen couldn't bring it out onto the display"
         ),
         AppSighting::PutAway {
             name,
             why: PutAway::Hidden,
         } => format!(
-            "{name} is hidden, and showing it would bring all its windows back onto the user's screen. Ask the user to show {name}, then call place_window again"
+            "{name} is hidden, and Agent Screen couldn't bring its window onto the display while it stays hidden"
         ),
         AppSighting::PutAway {
             name,
             why: PutAway::OtherSpace,
         } => format!(
-            "{name}'s windows are on another macOS Space, and Agent Screen doesn't switch the user's Space. Ask the user to move one to the Space they are on, then call place_window again"
+            "{name}'s windows are on another macOS Space, and moving one to this display's Space didn't bring it on screen"
         ),
         AppSighting::PutAway {
             name,
             why: PutAway::Unknown,
         } => format!(
-            "{name} is running, but none of its windows is on screen: they are closed or on another macOS Space. If its window is closed, call launch_app to reopen its main window on this display; otherwise ask the user to bring it up and call place_window again"
+            "{name} is running, but none of its windows is on screen: they are closed or on another macOS Space, and neither a reopen nor a move to this display's Space showed one"
         ),
         AppSighting::OnlyPanels { name } => format!(
             "{name}'s only windows on the user's screen are panels or dialogs; place_window moves document windows. Ask the user to open its main window"
@@ -568,6 +580,8 @@ mod tests {
         assert_eq!(PutAway::of(false, false, false, -1), Unknown);
         assert!(Minimized.comes_out() && !Hidden.comes_out());
         assert!(!OtherSpace.comes_out() && !Closed.comes_out() && !Unknown.comes_out());
+        assert!(Minimized.recoverable() && Hidden.recoverable() && OtherSpace.recoverable());
+        assert!(!Closed.recoverable() && !Unknown.recoverable());
         assert!(Minimized.rank() < OtherSpace.rank() && OtherSpace.rank() < Closed.rank());
     }
 
@@ -582,8 +596,8 @@ mod tests {
         let name = || "企业微信".to_string();
         let closed = no_app_window("企业微信", &AppSighting::NoWindow { name: name() });
         assert!(closed.starts_with("企业微信 is running"));
-        // #162: how a closed main window comes back.
-        assert!(closed.contains("Dock icon") && closed.contains("launch_app"));
+        // #162, #413: place_window reopened it itself; the text says it failed.
+        assert!(closed.contains("closed") && closed.contains("reopening"));
         let away = |why| no_app_window("企业微信", &AppSighting::PutAway { name: name(), why });
         assert_eq!(away(PutAway::Closed), closed);
         assert!(away(PutAway::Minimized).contains("minimized to the Dock"));
@@ -700,5 +714,40 @@ mod tests {
             msg_and.contains("which another agent session holds"),
             "{msg_and}"
         );
+    }
+
+    #[test]
+    fn no_off_screen_answer_asks_the_user_to_bring_a_window_up() {
+        let name = || "WeChat".to_string();
+        let mut texts = vec![no_app_window(
+            "WeChat",
+            &AppSighting::NoWindow { name: name() },
+        )];
+        for why in [
+            PutAway::Minimized,
+            PutAway::Hidden,
+            PutAway::Closed,
+            PutAway::OtherSpace,
+            PutAway::Unknown,
+        ] {
+            texts.push(no_app_window(
+                "WeChat",
+                &AppSighting::PutAway { name: name(), why },
+            ));
+            texts.push(no_window(806, &WindowSighting::OffScreen(why)));
+        }
+        for text in texts {
+            for banned in [
+                "Ask the user",
+                "ask the user",
+                "Dock icon",
+                "request_help",
+                "Space they are on",
+                "click it in the Dock",
+                "show the app",
+            ] {
+                assert!(!text.contains(banned), "{text:?} contains {banned:?}");
+            }
+        }
     }
 }

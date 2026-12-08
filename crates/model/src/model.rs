@@ -1816,6 +1816,13 @@ impl<H> Displays<H> {
         if self.owned_elsewhere(id, target) {
             return Err(Refusal::Elsewhere);
         }
+        if *authority == Authority::Recover
+            && self
+                .access(id)
+                .is_some_and(|a| a.excluded.contains(&target.window_id))
+        {
+            return Err(Refusal::Excluded);
+        }
         if let Authority::Grant { bundle_id } = authority {
             let access = self.access(id).ok_or(Refusal::Ended)?;
             if access.excluded.contains(&target.window_id) {
@@ -2978,6 +2985,23 @@ mod tests {
         // So does their own Hand Over.
         assert_eq!(over(&mut d, 7, users(1), &Authority::User), Ok(()));
         assert_eq!(over(&mut d, 7, users(1), &safari()), Ok(()));
+    }
+
+    #[test]
+    fn a_recovery_needs_no_grant_but_never_takes_a_window_taken_back() {
+        let mut d = displays();
+        // No grant at all: a window off the user's screen comes over (#413).
+        assert_eq!(over(&mut d, 7, users(1), &Authority::Recover), Ok(()));
+        d.give_back(7, users(1)).unwrap();
+        // Taken back, it stays with the user, and recovering it doesn't
+        // clear the mark.
+        assert_eq!(
+            over(&mut d, 7, users(1), &Authority::Recover),
+            Err(Refusal::Excluded)
+        );
+        assert!(d.access(7).unwrap().excluded.contains(&1));
+        assert_eq!(over(&mut d, 7, users(2), &Authority::Recover), Ok(()));
+        assert_eq!(Authority::Recover.name(false), "recover");
     }
 
     #[test]

@@ -99,13 +99,13 @@ impl Presence {
     pub fn advice(self, window: i64, display: u32) -> Option<String> {
         match self {
             Presence::OtherSpace => Some(format!(
-                "window {window} is still open, on a macOS Space (desktop) that display {display} isn't showing now, so Agent Screen can't see or reach it, and it doesn't switch Spaces. Ask the user to switch back to the desktop the window is on, or to move the window to the desktop shown now, then call list_windows"
+                "window {window} is still open, on a macOS Space (desktop) that display {display} isn't showing now, so Agent Screen can't see or reach it there, and it doesn't switch Spaces. Call place_window with window_id {window}: it moves the window to display {display}'s Space without switching the user's"
             )),
             Presence::Minimized => Some(format!(
-                "window {window} is minimized to the Dock. Call place_window with window_id {window}: it brings a minimized window back onto display {display} when it can, and says what to ask the user otherwise"
+                "window {window} is minimized to the Dock. Call place_window with window_id {window}: it brings the window back onto display {display} without showing it on the user's screen"
             )),
             Presence::Hidden => Some(format!(
-                "window {window}'s app is hidden, so its windows show nowhere. Agent Screen doesn't show it, since that would bring back the app's windows on the user's screen too. Ask the user to show the app, then call list_windows"
+                "window {window}'s app is hidden, so its windows show nowhere. Call place_window with window_id {window}: it brings the window back onto display {display}, and shows the app only when no other window of it would appear on the user's screen"
             )),
             Presence::Here | Presence::Elsewhere | Presence::Closed => None,
         }
@@ -291,13 +291,11 @@ mod tests {
     fn advice_says_what_to_do_and_never_promises_a_space_switch() {
         let space = Presence::OtherSpace.advice(4, 2).unwrap();
         assert!(space.contains("still open") && space.contains("doesn't switch Spaces"));
-        assert!(space.contains("Ask the user"), "{space}");
-        let minimized = Presence::Minimized.advice(4, 2).unwrap();
-        assert!(
-            minimized.contains("place_window with window_id 4"),
-            "{minimized}"
-        );
-        let hidden = Presence::Hidden.advice(4, 2).unwrap();
-        assert!(hidden.contains("Ask the user to show the app"), "{hidden}");
+        // #413: the agent brings its window back itself, never by asking.
+        for presence in [Presence::OtherSpace, Presence::Minimized, Presence::Hidden] {
+            let advice = presence.advice(4, 2).unwrap();
+            assert!(advice.contains("place_window with window_id 4"), "{advice}");
+            assert!(!advice.contains("Ask the user"), "{advice}");
+        }
     }
 }

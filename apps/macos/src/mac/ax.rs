@@ -3347,6 +3347,50 @@ pub fn press_new_window_with(pid: i32, before_press: impl FnOnce()) -> NewWindow
     }
 }
 
+/// Press the Window menu item that shows a running app's main window
+/// again (`launch::pick_reopen_item`), as WeChat's "Weixin" or WeCom's
+/// "WeCom": the last step of a reopen (#413). Reading the menus opens
+/// nothing, and AXPress on an item chooses it without opening its menu.
+/// False when the app has no such item or the press failed. Blocking.
+pub fn press_reopen_item(pid: i32, app_names: &[String]) -> bool {
+    use agent_screen_model::launch::{MenuBarItem, pick_reopen_item};
+    let Some(bar) = element_attribute(&application(pid), "AXMenuBar") else {
+        return false;
+    };
+    let mut items = Vec::new();
+    let mut elements = Vec::new();
+    for title in elements_attribute(&bar, "AXChildren") {
+        let menu_title = string_attribute(&title, "AXTitle").unwrap_or_default();
+        if menu_title.is_empty() {
+            continue;
+        }
+        for menu in elements_attribute(&title, "AXChildren") {
+            for item in elements_attribute(&menu, "AXChildren") {
+                let enabled = attribute(&item, "AXEnabled")
+                    .and_then(|v| v.downcast_ref::<CFBoolean>().map(|b| b.as_bool()))
+                    .unwrap_or(false);
+                items.push(MenuBarItem {
+                    menu: menu_title.clone(),
+                    title: string_attribute(&item, "AXTitle").unwrap_or_default(),
+                    enabled,
+                });
+                elements.push(item);
+            }
+        }
+    }
+    let names: Vec<&str> = app_names.iter().map(String::as_str).collect();
+    let Some(i) = pick_reopen_item(&items, &names) else {
+        log::info!("reopen: pid {pid} has no Window menu item for its main window");
+        return false;
+    };
+    log::info!(
+        "reopen: pressing {:?} > {:?} of pid {pid}",
+        items[i].menu,
+        items[i].title
+    );
+    try_action(&elements[i], "AXPress")
+}
+
 /// A menu item's key equivalent in the computer tool's key syntax, such as
 /// "cmd+shift+n". AXMenuItemCmdModifiers: bit 3 means no Command; bits 0-2
 /// add Shift, Option and Control.

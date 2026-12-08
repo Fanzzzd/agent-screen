@@ -122,6 +122,11 @@ pub enum Authority {
     /// The user's Autonomy Mode, Auto or YOLO (ADR 0025). It has the checks
     /// `Once` has; Kept Windows and Protected Apps are decided before it.
     Mode(crate::autonomy::Mode),
+    /// Recovery of a window that isn't on the user's screen: minimized,
+    /// hidden with its app, on another Space, or closed (ADR 0007). It
+    /// has the checks `Once` has, and never takes a window the user took
+    /// back; Kept Windows and Protected Apps are decided before it.
+    Recover,
 }
 
 impl Authority {
@@ -130,6 +135,7 @@ impl Authority {
         match self {
             Authority::User => "user",
             Authority::Mode(_) => "mode",
+            Authority::Recover => "recover",
             _ if words => "chat",
             _ => "grant",
         }

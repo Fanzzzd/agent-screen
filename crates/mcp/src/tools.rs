@@ -2026,10 +2026,18 @@ fn place_output(reply: &Object, asked: &[(&str, Option<f64>); 4]) -> Value {
     if reply.get("handedOver") == Some(&Value::Bool(true)) {
         out["handedOver"] = json!(true);
     }
-    // Which of the app's windows came, and whether from the Dock (#221).
-    // Who took it and under which Autonomy Mode (ADR 0025): `mode` when
-    // the mode took it without a Window Request.
-    for key in ["windowId", "title", "fromDock", "authority", "autonomyMode"] {
+    // Which of the app's windows came, and whether from the Dock (#221)
+    // or reopened from closed (#413). Who took it and under which
+    // Autonomy Mode (ADR 0025): `mode` when the mode took it without a
+    // Window Request.
+    for key in [
+        "windowId",
+        "title",
+        "fromDock",
+        "reopened",
+        "authority",
+        "autonomyMode",
+    ] {
         if let Some(value) = reply.get(key) {
             out[key] = value.clone();
         }
@@ -3162,6 +3170,12 @@ fn launch_reason(reply: &Value) -> Value {
                 "reason": "already_running",
                 "note": "The app was already running on your display and allows only one instance: the new one quit and passed its arguments and environment to the running one. This is the running instance's window; nothing new started.",
             }),
+            Some("recovered") => json!({
+                "window": window,
+                "wasRunning": true,
+                "reason": "recovered",
+                "note": "The app's window wasn't on the user's screen (closed, minimized, hidden or on another macOS Space), so Agent Screen brought it onto your display without asking. Take a screenshot before you act.",
+            }),
             Some("display_window") => json!({
                 "window": window,
                 "wasRunning": true,
@@ -3183,13 +3197,13 @@ fn launch_reason(reply: &Value) -> Value {
                     "The app started moments ago, by the user or another agent, and isn't ready to open a window yet; nothing moved. Wait a few seconds and call launch_app again. Don't ask the user to quit it: its first window may be someone's work."
                 }
                 "no_new_window" => {
-                    "The app was already running and its menus have no command that opens a plain new window, as in Calculator or Notes; nothing was created or moved. Ask the user to quit it and call launch_app again, or to hand its window over with place_window. Once all its windows are on your display, launch_app with open opens a URL in its window."
+                    "The app was already running with a window open on the user's screen, and its menus have no command that opens a plain new window, as in Calculator or Notes; nothing was created or moved. Call place_window with the app's name: Agent Screen asks the user for that window. A closed, minimized, hidden or other-Space window would have come onto your display by itself. Once all its windows are on your display, launch_app with open opens a URL in its window."
                 }
                 "menus_unreadable" => {
-                    "The app was already running and Agent Screen couldn't read or use its menus, so it didn't ask for a window; nothing moved. Ask the user to quit it and call launch_app again, or to hand its window over with place_window. Once all its windows are on your display, launch_app with open opens a URL in its window."
+                    "The app was already running with a window open on the user's screen, and Agent Screen couldn't read or use its menus, so it didn't ask for a window; nothing moved. Call place_window with the app's name: Agent Screen asks the user for that window. Once all its windows are on your display, launch_app with open opens a URL in its window."
                 }
                 "app_busy" => {
-                    "The app was already running and its New Window command is greyed out, as while it shows a dialog; nothing moved. Ask the user to finish what the app is showing, then call launch_app again."
+                    "The app was already running with a window open on the user's screen, and its New Window command is greyed out, as while it shows a dialog; nothing moved. Call place_window with the app's name to ask the user for that window, or call launch_app again once the dialog is gone."
                 }
                 "still_opening" => {
                     "The app was already running and hadn't shown the file yet. When a window showing the file opens in the next 30 s, it moves onto your display; call list_windows to check. A window the user opens meanwhile stays theirs. If none comes, ask the user to hand the window over."
@@ -3475,7 +3489,7 @@ mod tests {
             "{why}"
         );
         // A window out of sight is never called closed, and the agent is
-        // told what to ask the user.
+        // told how place_window brings it back (#413).
         let space = wait_output(
             3,
             5,
@@ -3488,7 +3502,8 @@ mod tests {
         );
         assert!(!space.contains("closed"), "{space}");
         let hidden = wait_output(3, 5, None, &reply(json!({ "outcome": "windowHidden" })));
-        assert!(hidden.contains("Ask the user to show the app"), "{hidden}");
+        assert!(hidden.contains("place_window with window_id"), "{hidden}");
+        assert!(!hidden.contains("Ask the user"), "{hidden}");
     }
 
     #[test]
@@ -3800,6 +3815,15 @@ mod tests {
         assert_eq!(handed["title"], "Field");
         assert_eq!(handed["fromDock"], true);
         assert!(handed.get("by").is_none());
+        // A closed window its app reopened says so (#413).
+        let reopened = place_output(
+            json!({ "windowId": 7, "reopened": true })
+                .as_object()
+                .unwrap(),
+            &[("x", None), ("y", None), ("width", None), ("height", None)],
+        );
+        assert_eq!(reopened["reopened"], true);
+        assert_eq!(reopened["windowId"], 7);
         // A window the Autonomy Mode took says so (ADR 0025).
         let by_mode = place_output(
             json!({ "handedOver": true, "by": "mode", "authority": "mode", "autonomyMode": "auto" })
