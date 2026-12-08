@@ -371,29 +371,27 @@ impl Store {
         R::decode(&text)
     }
 
-    /// Replace the record. False when it couldn't be written.
+    /// Replace the record. False when it couldn't be written, or was
+    /// written only in memory because the file on disk can't be used
+    /// (`Health::Volatile`): the caller then keeps it to save again.
     pub fn put<R: Record>(&self, record: &R) -> bool {
         not_in_job();
         debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
         let value = record.encode();
-        self.part(R::SCOPE)
-            .with(R::KEY, |conn| {
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                write(&tx, R::KEY, &value)?;
-                tx.commit()
-            })
-            .is_some()
+        self.part(R::SCOPE).with_durable(R::KEY, |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            write(&tx, R::KEY, &value)?;
+            tx.commit()
+        })
     }
 
     /// Remove the record. False when it couldn't be removed.
     pub fn remove<R: Record>(&self) -> bool {
         not_in_job();
         debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
-        self.part(R::SCOPE)
-            .with(R::KEY, |conn| {
-                conn.execute("DELETE FROM record WHERE key = ?1", [R::KEY])
-            })
-            .is_some()
+        self.part(R::SCOPE).with_durable(R::KEY, |conn| {
+            conn.execute("DELETE FROM record WHERE key = ?1", [R::KEY])
+        })
     }
 
     /// Run `job` on the record, its default without one, holding the
@@ -455,6 +453,19 @@ impl Part {
     ) -> Option<T> {
         let mut open = self.lock();
         self.run(&mut open, key, job)
+    }
+
+    /// `with`, true only when the change is where the next launch reads
+    /// it: a file that fell back to memory (`Health::Volatile`) takes it for
+    /// this launch, but answers false.
+    fn with_durable<T>(
+        &self,
+        key: &str,
+        job: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
+    ) -> bool {
+        let mut open = self.lock();
+        let done = self.run(&mut open, key, job).is_some();
+        done && open.as_ref().is_some_and(|o| o.health != Health::Volatile)
     }
 
     /// `with`, on the connection `open` guards.
@@ -591,15 +602,20 @@ impl Part {
             (Some(opened), _) => (opened.health, read_all(&opened.conn)),
             (None, None) => return dump,
             (None, Some(path)) if !path.exists() => return dump,
-            (None, Some(path)) => (
-                Health::Ok,
-                Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).and_then(
-                    |conn| {
-                        conn.busy_timeout(BUSY)?;
-                        read_all(&conn)
-                    },
-                ),
-            ),
+            (None, Some(path)) => {
+                // Shared with openers, never beside a recovery. The lock
+                // file is made only beside a database that exists.
+                let _lock = file_lock(path, Lock::Shared).ok();
+                (
+                    Health::Ok,
+                    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).and_then(
+                        |conn| {
+                            conn.busy_timeout(BUSY)?;
+                            read_all(&conn)
+                        },
+                    ),
+                )
+            }
         };
         match read {
             Ok((version, rows)) => {
@@ -770,6 +786,10 @@ fn open_reader(path: &Path) -> Result<Connection, Failure> {
     )?;
     conn.busy_timeout(READ_BUSY)?;
     conn.pragma_update(None, "query_only", true)?;
+    // A first read opens the `-wal` and `-shm`, still under the shared
+    // lock, so never beside a recovery that sets them aside.
+    conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))
+        .optional()?;
     Ok(conn)
 }
 
@@ -892,8 +912,16 @@ fn set_aside_exists(path: &Path) -> bool {
             entry
                 .file_name()
                 .to_str()
-                .is_some_and(|f| f.starts_with(&prefix))
+                .is_some_and(|f| strip_prefix_icase(f, &prefix).is_some())
         })
+}
+
+/// `file` after `prefix`, matched without case: APFS finds `Work` at
+/// `work`, so a marker named for either is the same database's.
+fn strip_prefix_icase<'a>(file: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = file.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &file[prefix.len()..])
 }
 
 /// A database in memory, with the legacy files imported, for this launch.
@@ -1044,8 +1072,7 @@ fn prune_set_aside(path: &Path, unix: i64) {
         let file = entry.file_name();
         let Some(file) = file.to_str() else { continue };
         let earlier = stems.iter().any(|stem| {
-            file.strip_prefix(stem.as_str())
-                .and_then(|rest| rest.strip_prefix(".corrupt-"))
+            strip_prefix_icase(file, &format!("{stem}.corrupt-"))
                 .is_some_and(|rest| rest.split('.').next() != Some(keep.as_str()))
         });
         if earlier {
@@ -1057,6 +1084,21 @@ fn prune_set_aside(path: &Path, unix: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markers_match_without_case() {
+        let dir = std::env::temp_dir().join(format!("as-store-icase-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("State-Work.sqlite3.corrupt-3.marker"), b"").unwrap();
+        assert!(set_aside_exists(&dir.join("state-work.sqlite3")));
+        assert!(!set_aside_exists(&dir.join("state-other.sqlite3")));
+        std::fs::write(dir.join("State-Work.sqlite3.corrupt-1"), b"").unwrap();
+        prune_set_aside(&dir.join("state-work.sqlite3"), 3);
+        assert!(!dir.join("State-Work.sqlite3.corrupt-1").exists());
+        assert!(dir.join("State-Work.sqlite3.corrupt-3.marker").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn every_legacy_key_is_a_valid_key() {

@@ -377,7 +377,7 @@ fn a_database_it_cannot_make_lives_in_memory() {
     std::fs::create_dir_all(dir.join("state-t.sqlite3")).unwrap();
     let store = Store::open(&dir, Some("t"));
     assert_eq!(store.get::<Transit>(), Some(Transit { on: true }));
-    assert!(store.put(&Transit { on: false }));
+    assert!(!store.put(&Transit { on: false }));
     assert_eq!(store.get::<Transit>(), Some(Transit { on: false }));
     assert_eq!(store.dump().health(), Health::Volatile);
     // Something is where the database goes: never a grant from a file
@@ -448,8 +448,8 @@ fn a_state_folder_that_is_a_file_lives_in_memory() {
     std::fs::write(&file, "x").unwrap();
     let store = Store::open(&file, Some("t"));
     assert_eq!(store.get::<Count>(), None);
-    // In memory for this launch: writes land there.
-    assert!(store.put(&Count(2)));
+    // In memory for this launch: writes land there, not saved.
+    assert!(!store.put(&Count(2)));
     assert_eq!(store.update(|c: Count| (c.0, None)), 2);
     assert_eq!(store.dump().health(), Health::Volatile);
     let _ = std::fs::remove_dir_all(&dir);
@@ -659,5 +659,19 @@ fn an_instance_named_default_in_another_case_never_imports_the_users_grant() {
         Store::open(&dir, None).get::<Setting>().unwrap().mode(),
         Mode::Auto
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file that fell back to memory keeps the write for this launch, yet
+/// says it isn't saved, so the caller saves it again.
+#[test]
+fn volatile_put_is_not_durable() {
+    let dir = folder("volatile-put");
+    // A folder where the database goes: SQLite can't open it.
+    std::fs::create_dir(dir.join("state.sqlite3")).unwrap();
+    let store = Store::open(&dir, None);
+    assert!(!store.put(&Count(5)));
+    assert_eq!(store.get::<Count>(), Some(Count(5)));
+    assert!(Store::open_in_memory().put(&Count(5)));
     let _ = std::fs::remove_dir_all(&dir);
 }
