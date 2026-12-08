@@ -514,12 +514,10 @@ impl Store {
                 tx.commit()?;
                 Ok(retired)
             })
-            .unwrap_or_else(|| {
-                // The row may still be there: retire anyway, so it never
-                // checks again.
-                sealer.retire(&domain);
-                false
-            })
+            // Never retire outside the write lock: a writer that got it
+            // meanwhile may have sealed a newer record, which a retire now
+            // would invalidate. The caller tries again.
+            .unwrap_or(false)
     }
 
     /// Remove the record. False when it couldn't be removed.

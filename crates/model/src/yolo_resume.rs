@@ -6,6 +6,8 @@
 //! takes it, at most once, and turns YOLO back on only when `admit` says
 //! so. Every check fails closed.
 
+use crate::autonomy::YoloEnd;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 /// How long a ticket stays good after it was written: an update restart
@@ -64,18 +66,34 @@ impl Ticket {
     }
 
     /// The ticket `to_json` wrote, or None for anything else: a field
-    /// missing or of the wrong type, or a reason this version doesn't know.
+    /// missing, repeated, unknown or of the wrong type, or a reason this
+    /// version doesn't know.
     pub fn from_json(text: &str) -> Option<Ticket> {
-        let value: Value = serde_json::from_str(text).ok()?;
-        let text = |key: &str| value.get(key)?.as_str().map(String::from);
+        // An object only: serde's derived struct would also read an array.
+        if !text.trim_start().starts_with('{') {
+            return None;
+        }
+        let wire: Wire = serde_json::from_str(text).ok()?;
         Some(Ticket {
-            issued_ms: value.get("issuedMs")?.as_u64()?,
-            boot: text("boot")?,
-            session: text("session")?,
-            from_version: text("fromVersion")?,
-            reason: Reason::parse(value.get("reason")?.as_str()?)?,
+            issued_ms: wire.issued_ms,
+            boot: wire.boot,
+            session: wire.session,
+            from_version: wire.from_version,
+            reason: Reason::parse(&wire.reason)?,
         })
     }
+}
+
+/// `Ticket::to_json`'s shape, exactly: serde's derived struct refuses an
+/// unknown field and a repeated one.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Wire {
+    issued_ms: u64,
+    boot: String,
+    session: String,
+    from_version: String,
+    reason: String,
 }
 
 /// The launch reading a ticket.
@@ -101,6 +119,10 @@ pub enum Refusal {
     NotOnConsole,
     /// The Autonomy setting's seal didn't check.
     SettingRejected,
+    /// The Autonomy setting says YOLO ended before the restart, or was
+    /// never on: only a record written while YOLO was on says
+    /// `yoloEnded: "restarted"`.
+    YoloEnded,
 }
 
 impl Refusal {
@@ -113,17 +135,28 @@ impl Refusal {
             Refusal::Locked => "locked",
             Refusal::NotOnConsole => "notOnConsole",
             Refusal::SettingRejected => "settingRejected",
+            Refusal::YoloEnded => "yoloEnded",
         }
     }
 }
 
 /// Whether `ticket` turns YOLO back on at launch `now`. Ok only within
 /// `TTL_MS` of it, in the same boot and login session, on the console,
-/// with the screen unlocked and the Autonomy setting's seal good. A boot
-/// or session id that is empty on either side never matches.
-pub fn admit(ticket: &Ticket, now: &Now<'_>, setting_good: bool) -> Result<(), Refusal> {
+/// with the screen unlocked, the Autonomy setting's seal good and the
+/// setting's `yolo_ended` saying YOLO was on at the restart, so a ticket
+/// that outlived a Stop never passes. A boot or session id that is empty
+/// on either side never matches.
+pub fn admit(
+    ticket: &Ticket,
+    now: &Now<'_>,
+    setting_good: bool,
+    yolo_ended: Option<YoloEnd>,
+) -> Result<(), Refusal> {
     if !setting_good {
         return Err(Refusal::SettingRejected);
+    }
+    if yolo_ended != Some(YoloEnd::Restarted) {
+        return Err(Refusal::YoloEnded);
     }
     if now.locked {
         return Err(Refusal::Locked);
@@ -151,6 +184,8 @@ mod tests {
     use super::*;
 
     const T0: u64 = 1_800_000_000_000;
+    /// What the setting says while YOLO is on.
+    const LEFT_ON: Option<YoloEnd> = Some(YoloEnd::Restarted);
 
     fn ticket() -> Ticket {
         Ticket {
@@ -175,20 +210,23 @@ mod tests {
     #[test]
     fn a_ticket_from_this_sitting_is_admitted_up_to_its_ttl() {
         let t = ticket();
-        assert_eq!(admit(&t, &now(T0), true), Ok(()));
-        assert_eq!(admit(&t, &now(T0 + 5_000), true), Ok(()));
-        assert_eq!(admit(&t, &now(T0 + TTL_MS), true), Ok(()));
+        assert_eq!(admit(&t, &now(T0), true, LEFT_ON), Ok(()));
+        assert_eq!(admit(&t, &now(T0 + 5_000), true, LEFT_ON), Ok(()));
+        assert_eq!(admit(&t, &now(T0 + TTL_MS), true, LEFT_ON), Ok(()));
         assert_eq!(
-            admit(&t, &now(T0 + TTL_MS + 1), true),
+            admit(&t, &now(T0 + TTL_MS + 1), true, LEFT_ON),
             Err(Refusal::Expired)
         );
-        assert_eq!(admit(&t, &now(T0 + 121_000), true), Err(Refusal::Expired));
+        assert_eq!(
+            admit(&t, &now(T0 + 121_000), true, LEFT_ON),
+            Err(Refusal::Expired)
+        );
     }
 
     #[test]
     fn a_clock_behind_the_ticket_is_refused() {
         assert_eq!(
-            admit(&ticket(), &now(T0 - 1), true),
+            admit(&ticket(), &now(T0 - 1), true, LEFT_ON),
             Err(Refusal::FromTheFuture)
         );
     }
@@ -198,26 +236,26 @@ mod tests {
         let t = ticket();
         let mut n = now(T0);
         n.boot = "boot-b";
-        assert_eq!(admit(&t, &n, true), Err(Refusal::OtherBoot));
+        assert_eq!(admit(&t, &n, true, LEFT_ON), Err(Refusal::OtherBoot));
         n.boot = "";
-        assert_eq!(admit(&t, &n, true), Err(Refusal::OtherBoot));
+        assert_eq!(admit(&t, &n, true, LEFT_ON), Err(Refusal::OtherBoot));
         let mut n = now(T0);
         n.session = "session-b";
-        assert_eq!(admit(&t, &n, true), Err(Refusal::OtherSession));
+        assert_eq!(admit(&t, &n, true, LEFT_ON), Err(Refusal::OtherSession));
         n.session = "";
-        assert_eq!(admit(&t, &n, true), Err(Refusal::OtherSession));
+        assert_eq!(admit(&t, &n, true, LEFT_ON), Err(Refusal::OtherSession));
 
         // Empty on both sides is no match either.
         let mut empty = ticket();
         empty.boot = String::new();
         let mut n = now(T0);
         n.boot = "";
-        assert_eq!(admit(&empty, &n, true), Err(Refusal::OtherBoot));
+        assert_eq!(admit(&empty, &n, true, LEFT_ON), Err(Refusal::OtherBoot));
         let mut empty = ticket();
         empty.session = String::new();
         let mut n = now(T0);
         n.session = "";
-        assert_eq!(admit(&empty, &n, true), Err(Refusal::OtherSession));
+        assert_eq!(admit(&empty, &n, true, LEFT_ON), Err(Refusal::OtherSession));
     }
 
     #[test]
@@ -225,15 +263,54 @@ mod tests {
         let t = ticket();
         let mut n = now(T0);
         n.locked = true;
-        assert_eq!(admit(&t, &n, true), Err(Refusal::Locked));
+        assert_eq!(admit(&t, &n, true, LEFT_ON), Err(Refusal::Locked));
         let mut n = now(T0);
         n.on_console = false;
-        assert_eq!(admit(&t, &n, true), Err(Refusal::NotOnConsole));
-        assert_eq!(admit(&t, &now(T0), false), Err(Refusal::SettingRejected));
+        assert_eq!(admit(&t, &n, true, LEFT_ON), Err(Refusal::NotOnConsole));
+        assert_eq!(
+            admit(&t, &now(T0), false, LEFT_ON),
+            Err(Refusal::SettingRejected)
+        );
         // The setting is checked before anything else.
         let mut n = now(T0 + TTL_MS + 1);
         n.locked = true;
-        assert_eq!(admit(&t, &n, false), Err(Refusal::SettingRejected));
+        assert_eq!(admit(&t, &n, false, LEFT_ON), Err(Refusal::SettingRejected));
+    }
+
+    #[test]
+    fn a_setting_where_yolo_ended_refuses_a_surviving_ticket() {
+        let t = ticket();
+        // A sealed Ask after Stop, or a setting YOLO was never on in.
+        for ended in [
+            None,
+            Some(YoloEnd::Stopped),
+            Some(YoloEnd::Locked),
+            Some(YoloEnd::Slept),
+            Some(YoloEnd::SwitchedOut),
+        ] {
+            assert_eq!(
+                admit(&t, &now(T0), true, ended),
+                Err(Refusal::YoloEnded),
+                "{ended:?}"
+            );
+        }
+        // The seal is still checked first.
+        assert_eq!(
+            admit(&t, &now(T0), false, None),
+            Err(Refusal::SettingRejected)
+        );
+    }
+
+    #[test]
+    fn a_sealed_ask_setting_with_no_yolo_end_refuses_admission() {
+        let ask = crate::autonomy::Setting::from_json(
+            r#"{"mode":"ask","protected":[],"yoloEnded":null,"allowUserDisplays":false,"unrestricted":false}"#,
+        );
+        assert_eq!(ask.yolo_ended, None);
+        assert_eq!(
+            admit(&ticket(), &now(T0), true, ask.yolo_ended),
+            Err(Refusal::YoloEnded)
+        );
     }
 
     #[test]
@@ -246,6 +323,7 @@ mod tests {
             Refusal::Locked,
             Refusal::NotOnConsole,
             Refusal::SettingRejected,
+            Refusal::YoloEnded,
         ];
         let names: std::collections::BTreeSet<&str> = all.iter().map(|r| r.as_str()).collect();
         assert_eq!(names.len(), all.len());
@@ -282,5 +360,20 @@ mod tests {
         assert_eq!(Ticket::from_json(&v.to_string()), None);
         assert_eq!(Ticket::from_json("not json"), None);
         assert_eq!(Ticket::from_json("[]"), None);
+    }
+
+    #[test]
+    fn json_with_an_unknown_or_repeated_field_is_refused() {
+        let mut v = ticket().to_json();
+        v["extra"] = json!(true);
+        assert_eq!(Ticket::from_json(&v.to_string()), None);
+        let good = ticket().to_json().to_string();
+        let body = good.trim_start_matches('{');
+        let repeated = format!(r#"{{"boot":"boot-b",{body}"#);
+        assert_eq!(Ticket::from_json(&repeated), None);
+        let repeated = format!(r#"{{"issuedMs":{T0},{body}"#);
+        assert_eq!(Ticket::from_json(&repeated), None);
+        let array = format!(r#"[{T0},"boot-a","session-a","0.9.0","update"]"#);
+        assert_eq!(Ticket::from_json(&array), None);
     }
 }

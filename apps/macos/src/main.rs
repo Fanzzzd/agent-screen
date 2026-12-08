@@ -768,6 +768,9 @@ fn main() {
                                     server::keep_ledger(&core.displays);
                                 });
                             }
+                            Event::QuitForInstall => {
+                                cx.update(control::agent::quit_for_install);
+                            }
                         }
                     }
                 })

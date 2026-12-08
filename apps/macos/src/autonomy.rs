@@ -220,14 +220,15 @@ fn save(setting: &Setting, change: u64) -> bool {
 
 /// Save off the calling thread, waiting at most `STOP_SAVE_WAIT` for it:
 /// the store may wait seconds for another process's lock, and Stop must
-/// never wait that long. The save goes on after the wait.
-fn save_soon(setting: Setting, change: u64, retire: bool) {
+/// never wait that long. The save goes on after the wait. `retire` is the
+/// ticket count `ask_retire` returned when YOLO ended here.
+fn save_soon(setting: Setting, change: u64, retire: Option<u64>) {
     let (done, finished) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("autonomy-save".into())
         .spawn(move || {
-            if retire {
-                retire_ticket();
+            if let Some(issued) = retire {
+                retire_ticket(issued);
             }
             save(&setting, change);
             let _ = done.send(());
@@ -243,21 +244,57 @@ fn save_soon(setting: Setting, change: u64, retire: bool) {
         }
         Err(error) => {
             log::warn!("autonomy: couldn't start the save: {error}");
-            if retire {
-                retire_ticket();
+            if let Some(issued) = retire {
+                retire_ticket(issued);
             }
         }
     }
 }
 
-/// YOLO ended: remove any ticket to resume it and retire its seal, so
-/// neither it nor a copy of it turns YOLO back on at the next launch.
-fn retire_ticket() {
+/// Tickets issued this launch. Changes only under `SAVING`, so a
+/// retirement YOLO's end asked for before a ticket was issued, while
+/// YOLO was on again, sees it and leaves that ticket alone.
+static ISSUED: AtomicU64 = AtomicU64::new(0);
+/// The retirement still to do, as the count of tickets issued when YOLO
+/// ended: one that failed, or that a save thread hasn't reached, is done
+/// again as the app quits.
+static UNRETIRED: Mutex<Option<u64>> = Mutex::new(None);
+
+fn unretired() -> std::sync::MutexGuard<'static, Option<u64>> {
+    UNRETIRED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// YOLO ended: note a retirement to do, and return the ticket count it
+/// covers, for `retire_ticket`.
+fn ask_retire() -> u64 {
+    let issued = ISSUED.load(Ordering::Acquire);
+    *unretired() = Some(issued);
+    issued
+}
+
+/// YOLO ended when `issued` tickets had been issued: remove any ticket to
+/// resume it and retire its seal, so neither it nor a copy of it turns
+/// YOLO back on at the next launch. Nothing when a ticket was issued
+/// since, with YOLO on again: that one is the live ticket. False when the
+/// store couldn't retire it.
+fn retire_ticket(issued: u64) -> bool {
     let _turn = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+    if ISSUED.load(Ordering::Acquire) != issued {
+        log::info!("autonomy: kept the newer ticket to resume yolo");
+        return true;
+    }
     if crate::state::store().retire_sealed::<Ticket>(crate::state::sealer()) {
+        let mut pending = unretired();
+        if *pending == Some(issued) {
+            *pending = None;
+        }
         log::info!("autonomy: retired any ticket to resume yolo");
+        true
     } else {
-        log::warn!("autonomy: couldn't retire the ticket to resume yolo");
+        log::warn!(
+            "autonomy: couldn't retire the ticket to resume yolo; it is retired again on quit"
+        );
+        false
     }
 }
 
@@ -269,10 +306,13 @@ fn wall_ms() -> u64 {
 
 /// Write the ticket that turns YOLO back on after this restart (ADR
 /// 0037), when YOLO is on now, the screen is unlocked and this login
-/// session is on the console. False when it wrote nothing.
-fn issue_ticket(yolo: bool, reason: Reason) -> bool {
+/// session is on the console. False when it wrote nothing. Holds
+/// `SAVING` throughout, and reads YOLO as published under it, so a Stop's
+/// retirement waiting on a save thread lands wholly before or after it.
+fn issue_ticket(reason: Reason) -> bool {
     use crate::mac::cg;
-    let refused = if !yolo {
+    let _turn = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+    let refused = if mode() != Mode::Yolo {
         Some("yolo is off")
     } else if cg::screen_locked() {
         Some("the screen is locked")
@@ -297,7 +337,10 @@ fn issue_ticket(yolo: bool, reason: Reason) -> bool {
         from_version: agent_screen_mcp::diagnostics::release_version(env!("CARGO_PKG_VERSION")),
         reason,
     };
-    let _turn = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+    // YOLO is on now: a retirement asked for before this belongs to a
+    // YOLO that already ended, and must not remove this ticket.
+    ISSUED.fetch_add(1, Ordering::AcqRel);
+    *unretired() = None;
     let written = crate::state::store().put_sealed(&ticket, crate::state::sealer());
     let line = if written {
         format!(
@@ -318,7 +361,7 @@ fn issue_ticket(yolo: bool, reason: Reason) -> bool {
 /// `issue_ticket` from outside `Core`, as Sparkle relaunches the app: YOLO
 /// as published to other threads.
 pub fn issue_resume_now(reason: Reason) -> bool {
-    issue_ticket(mode() == Mode::Yolo, reason)
+    issue_ticket(reason)
 }
 
 /// What launch did with a ticket to resume YOLO, for `debugAutonomy`.
@@ -334,8 +377,9 @@ pub struct Resume {
 }
 
 /// Take the ticket at launch, always, so a stale or orphaned one is
-/// consumed at once, and admit it only with the setting's seal good.
-fn take_ticket(seal: SealStatus) -> Resume {
+/// consumed at once, and admit it only with the setting's seal good and
+/// the setting saying YOLO was on at the restart.
+fn take_ticket(seal: SealStatus, yolo_ended: Option<YoloEnd>) -> Resume {
     use crate::mac::cg;
     match crate::state::store().take_sealed::<Ticket>(crate::state::sealer()) {
         Sealed::Missing => Resume {
@@ -357,7 +401,7 @@ fn take_ticket(seal: SealStatus) -> Resume {
                 on_console: cg::on_console_session(),
                 locked: cg::screen_locked(),
             };
-            let admitted = yolo_resume::admit(&ticket, &now, seal == SealStatus::Good);
+            let admitted = yolo_resume::admit(&ticket, &now, seal == SealStatus::Good, yolo_ended);
             Resume {
                 resumed: admitted.is_ok(),
                 outcome: admitted.err().map_or("resumed", |r| r.as_str()),
@@ -367,13 +411,20 @@ fn take_ticket(seal: SealStatus) -> Resume {
     }
 }
 
-/// Wait for the saves still running, as the app quits, then save again
-/// the latest change none of them saved, so a Stop just before the quit is
-/// what the next launch reads.
+/// Wait for the saves still running, as the app quits, then do again the
+/// ticket retirement and the latest save none of them finished, so a Stop
+/// just before the quit is what the next launch reads.
 pub fn drain_saves() {
     let pending = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
     for handle in pending {
         let _ = handle.join();
+    }
+    let retire = *unretired();
+    if let Some(issued) = retire {
+        log::info!("autonomy: retiring the ticket to resume yolo again before quitting");
+        if !(0..2).any(|_| retire_ticket(issued)) {
+            log::warn!("autonomy: the ticket to resume yolo couldn't be retired before quitting");
+        }
     }
     let Some((change, setting)) = unsaved().pending(CHANGE.load(Ordering::Acquire)) else {
         return;
@@ -680,7 +731,7 @@ impl Autonomy {
     pub fn load() -> Self {
         let (setting, seal, granted) = load_setting();
         *SEAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(seal);
-        let resume = take_ticket(seal);
+        let resume = take_ticket(seal, setting.yolo_ended);
         let mut autonomy = Autonomy {
             setting,
             kept: Kept::default(),
@@ -734,7 +785,10 @@ impl Autonomy {
     /// writing nothing, unless YOLO is on, the screen is unlocked and this
     /// session is on the console.
     pub fn issue_resume(&self, reason: Reason) -> bool {
-        issue_ticket(self.setting.yolo, reason)
+        // `commit` publishes every change, so the published mode is this
+        // setting's.
+        debug_assert_eq!(self.setting.yolo, mode() == Mode::Yolo);
+        issue_ticket(reason)
     }
 
     /// YOLO came back on at this launch, after an update restart.
@@ -778,7 +832,8 @@ impl Autonomy {
         self.since = Instant::now();
         // YOLO as published before this change: when it ends here, any
         // ticket to resume it goes too.
-        let retire = MODE.load(Ordering::Acquire) == encode(Mode::Yolo) && !self.setting.yolo;
+        let retire = (MODE.load(Ordering::Acquire) == encode(Mode::Yolo) && !self.setting.yolo)
+            .then(ask_retire);
         self.publish();
         log::info!("{line}");
         crate::lifecycle::line(&line);
@@ -786,8 +841,8 @@ impl Autonomy {
         unsaved().mark(change, self.setting.clone());
         match when {
             Save::Now => {
-                if retire {
-                    retire_ticket();
+                if let Some(issued) = retire {
+                    retire_ticket(issued);
                 }
                 save(&self.setting, change);
             }

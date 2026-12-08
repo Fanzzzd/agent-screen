@@ -111,20 +111,27 @@ run_shots() { # checkout, output folder, [ids]
     --out "$out" ${args[@]+"${args[@]}"}
   cd "$root"
 }
-# The ids of --only the checkout's catalog has, comma-separated: `shots
-# --list` needs neither the app nor the e2e instance.
-known_ids() { # checkout
-  local checkout="$1" listed id known=()
+# The ids of --only the checkout's catalog has, comma-separated, written
+# to the output file: `shots --list` needs neither the app nor the e2e
+# instance. Called as a plain command, never in $(...), where set -e is
+# off: a failed build or list stops the script instead of reading as a
+# base with none of the shots.
+known_ids() { # checkout, output file
+  local checkout="$1" out="$2" list="$work/shots-list.txt" listed id known=()
   cd "$checkout"
   build cargo build -q -p agent-screen-tests --bin shots
-  listed="$(cargo run -q -p agent-screen-tests --bin shots -- --list | sed '$d' | awk '{print $1}')"
+  if ! cargo run -q -p agent-screen-tests --bin shots -- --list >"$list"; then
+    echo "error: shots --list failed in $checkout" >&2
+    return 1
+  fi
   cd "$root"
+  listed="$(sed '$d' "$list" | awk '{print $1}')"
   IFS=',' read -r -a wanted <<<"$only"
   for id in "${wanted[@]}"; do
     id="${id//[[:space:]]/}"
     [[ -n "$id" ]] && grep -qxF -- "$id" <<<"$listed" && known+=("$id")
   done
-  (IFS=','; echo "${known[*]-}")
+  (IFS=','; echo "${known[*]-}") >"$out"
 }
 
 # The base's pictures.
@@ -148,7 +155,8 @@ else
   if [[ -n "$only" ]]; then
     # Shots the base lacks count as new: the base's app isn't built for
     # them, and none at all skips its build.
-    base_ids="$(known_ids "$worktree")"
+    known_ids "$worktree" "$work/base-ids.txt"
+    base_ids="$(cat "$work/base-ids.txt")"
     if [[ "$base_ids" != "$only" ]]; then
       echo "base $base has ${base_ids:-none} of $only: the rest count as new"
     fi

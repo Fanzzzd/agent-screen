@@ -181,8 +181,11 @@ fn spawn_sigterm_watcher() {
                 }
             }
             // Normal thread context: finalize active recordings, cancel starts,
-            // remove the running marker, flush logs, then end with SIGTERM.
+            // finish the Autonomy saves and ticket retirement a Stop left
+            // running (ADR 0037), remove the running marker, flush logs,
+            // then end with SIGTERM.
             crate::mac::recording::stop_all();
+            crate::autonomy::drain_saves();
             clean_quit();
             let _ = crate::lifecycle::flush();
             // SAFETY: restoring default SIGTERM disposition and re-raising.

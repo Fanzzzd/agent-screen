@@ -11,17 +11,17 @@ Just before a restart Agent Screen makes to update itself, it writes a sealed ti
 Two paths write it:
 
 - Sparkle's `updaterWillRelaunchApplication:`, which Sparkle calls on the main thread right before it quits the app to install and relaunch. It reads the mode other threads read, so it never borrows `Core` from inside AppKit.
-- The control method `quitForInstall`, behind `AgentScreen quit --for-install`, which `scripts/install.sh` runs before it replaces the installed app. The method answers `{"quitting": true, "resumingYolo": bool}` and quits as the menu does.
+- The control method `quitForInstall`, behind `AgentScreen quit --for-install`, which `scripts/install.sh` runs before it replaces the installed app. The method answers `{"quitting": true, "resumingYolo": bool}` and quits as the menu does once that reply is written. Asked again while quitting, it answers the same and writes no second ticket.
 
 Either writes nothing unless YOLO is on now, the screen is unlocked, this login session is on the console (`kCGSSessionOnConsoleKey`), and both ids are known. `quitForInstall` is an ordinary control method, in release builds too: any local process can already quit the app, and the ticket only carries over a YOLO the user confirmed in this sitting. It never turns YOLO on.
 
-Whenever YOLO ends in that process, by Stop, a change of mode, a lock, sleep or a user switch, the ticket's row is deleted and its seal domain retired in one `BEGIN IMMEDIATE` transaction (`Store::retire_sealed`). A copy of the row put back never checks again. Stop retires off the main thread with its save, which never waits on the store.
+Whenever YOLO ends in that process, by Stop, a change of mode, a lock, sleep or a user switch, the ticket's row is deleted and its seal domain retired in one `BEGIN IMMEDIATE` transaction (`Store::retire_sealed`). A copy of the row put back never checks again. Stop retires off the main thread with its save, which never waits on the store. A retirement skips a ticket written after YOLO came back on, and one that failed or hasn't run is done again as the app quits, on SIGTERM too.
 
 ## At launch
 
 The app always takes the ticket with `take_sealed`, once, whatever the Autonomy setting's seal says, so a stale or orphaned ticket is consumed and its domain retired at once. YOLO comes back only when all of these hold (`agent_screen_model::yolo_resume::admit`):
 
-- the Autonomy setting's seal is good;
+- the Autonomy setting's seal is good, and it says `yoloEnded: "restarted"`, which only a record written while YOLO was on says, so a ticket that outlived a Stop never passes;
 - the screen is unlocked and this session is on the console;
 - the boot and login session ids match the ticket's, and neither side is empty;
 - the wall clock is between the ticket's and 120 s after it.
@@ -43,4 +43,5 @@ When YOLO came back, the YOLO Resumed card drops from the menu bar icon, in the 
 
 - An update the user accepts, or a reinstall from `scripts/install.sh`, keeps YOLO on; the card says so once, with Stop.
 - A crash, a plain quit, a reboot, a logout, a user switch, a locked screen or a relaunch more than 120 s later ends YOLO as before.
+- Sparkle calls `updaterWillRelaunchApplication:` before its installer finishes, so an update abandoned after that call and relaunched within 120 s in the same unlocked session still turns that session's YOLO back on once, with the YOLO Resumed card and its Stop up.
 - A debug or unsigned build keeps its seal key in a file the user's processes can read (ADR 0036), so a process that reads it can forge a ticket there; a team-signed release keeps the key in the login keychain.

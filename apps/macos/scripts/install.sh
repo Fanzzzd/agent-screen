@@ -47,6 +47,11 @@ for _ in $(seq 1 20); do
   pgrep -f "Agent Screen.app/Contents/MacOS/AgentScreen$" >/dev/null || break
   sleep 0.25
 done
+# Never replace the bundle under a copy that is still running.
+if pgrep -f "^$installed/Contents/MacOS/AgentScreen$" >/dev/null; then
+  echo "error: $installed is still running 5 s after it was asked to quit; quit it from the menu bar and retry." >&2
+  exit 1
+fi
 
 rm -rf "$installed"
 ditto "$built" "$installed"
