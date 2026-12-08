@@ -142,15 +142,19 @@ fn main() -> ExitCode {
     }
 }
 
-/// Remove what an earlier run wrote in `dir`: its shot files and its
-/// manifest. Anything else there stays.
+/// Remove what an earlier run wrote in `dir`: the files of catalog shots
+/// (`visual::is_catalog_file`) and the manifest. Anything else there
+/// stays, shot-shaped PNGs outside the catalog included.
 fn clean(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let listed: Vec<String> = Manifest::read(dir)
         .map(|m| m.files.into_keys().collect())
         .unwrap_or_default();
-    let mut gone = visual::shot_files(dir)?;
-    gone.extend(listed.into_iter().filter(|f| visual::is_shot_file(f)));
+    let mut gone: Vec<String> = visual::png_files(dir)?
+        .into_iter()
+        .filter(|f| visual::is_catalog_file(f))
+        .collect();
+    gone.extend(listed.into_iter().filter(|f| visual::is_catalog_file(f)));
     gone.push("manifest.json".into());
     for name in gone {
         match std::fs::remove_file(dir.join(&name)) {

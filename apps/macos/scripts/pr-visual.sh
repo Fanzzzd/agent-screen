@@ -52,7 +52,7 @@ e2e_lock=/tmp/agent-screen-e2e.lock
 if [[ "${AGENTSCREEN_E2E_LOCKED-}" != 1 ]]; then
   # Run again under the lock. `shots` sees AGENTSCREEN_E2E_LOCKED=1 and
   # doesn't wait on it a second time.
-  exec env AGENTSCREEN_E2E_LOCKED=1 lockf "$e2e_lock" "$0" ${given[@]+"${given[@]}"}
+  exec env AGENTSCREEN_E2E_LOCKED=1 lockf -k "$e2e_lock" "$0" ${given[@]+"${given[@]}"}
 fi
 
 export AGENTSCREEN_INSTANCE=e2e
@@ -99,7 +99,7 @@ fi
 
 # Builds take the shared build lock. A failed build stops the script
 # (set -e): no run ever falls back to a bundle from another commit.
-build() { CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 nice -n 19 lockf /tmp/agent-screen-build.lock "$@"; }
+build() { CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 nice -n 19 lockf -k /tmp/agent-screen-build.lock "$@"; }
 run_shots() { # checkout, output folder
   local checkout="$1" out="$2"
   cd "$checkout"
@@ -168,6 +168,10 @@ if [[ -z "$pr" ]]; then
   exit 0
 fi
 
+# The full URL names the repository, so gh needs no checkout to edit it
+# from the diff folder below.
+pr_url="$(gh pr view "$pr" --json url --jq .url)"
+
 # The body sits beside before/ and after/: gh reads the body's ./before/…
 # and ./after/… references relative to its folder.
 body="$diff_dir/body.md"
@@ -204,5 +208,5 @@ if ((${#attachments[@]} > 0)); then
   fi
 fi
 cd "$diff_dir"
-gh pr edit "$pr" "${args[@]}"
+gh pr edit "$pr_url" "${args[@]}"
 echo "updated the visual section of PR #$pr (${#attachments[@]} pictures)"

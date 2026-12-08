@@ -136,7 +136,7 @@ pub fn shot_id(file: &str) -> &str {
 
 /// Whether `name` is one `file_name` could make: `<id>.<lang>.<appearance>.png`
 /// with a language of `LANGS` and an appearance of `APPEARANCES`. The only
-/// PNGs `shots` writes, removes or `shotdiff` reads in a folder.
+/// PNGs `shots` writes or `shotdiff` reads in a folder.
 pub fn is_shot_file(name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".png") else {
         return false;
@@ -151,6 +151,12 @@ pub fn is_shot_file(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         && LANGS.contains(&lang)
         && APPEARANCES.contains(&appearance)
+}
+
+/// Whether `name` is a shot file of a shot in `catalog()`, in one of its
+/// languages and appearances: the only PNGs `shots` removes from `--out`.
+pub fn is_catalog_file(name: &str) -> bool {
+    is_shot_file(name) && catalog().iter().any(|s| s.id == shot_id(name))
 }
 
 /// The sha256 of `bytes`, in lowercase hex.
@@ -204,8 +210,9 @@ impl Manifest {
     }
 
     /// Err unless every file the manifest lists is a shot file in `dir`
-    /// with the recorded sha256, and every shot file in `dir` is listed:
-    /// a run cut short or a picture changed after leaves no rows to trust.
+    /// with the recorded sha256, and every PNG in `dir` is listed: a run
+    /// cut short, a picture changed after or one dropped in later leaves
+    /// no rows to trust.
     pub fn verify(&self, dir: &Path) -> Result<()> {
         let mut problems = Vec::new();
         for (name, entry) in &self.files {
@@ -226,7 +233,7 @@ impl Manifest {
                 Err(e) => problems.push(format!("{name}: {e}")),
             }
         }
-        for name in shot_files(dir)? {
+        for name in png_files(dir)? {
             if !self.files.contains_key(&name) {
                 problems.push(format!("{name}: on disk but not in the manifest"));
             }
@@ -259,14 +266,13 @@ impl Manifest {
     }
 }
 
-/// The shot files in `dir` (`is_shot_file`), sorted. Other files stay
-/// out of every listing.
-pub fn shot_files(dir: &Path) -> Result<Vec<String>> {
+/// Every top-level `*.png` in `dir`, shot-shaped or not, sorted.
+pub fn png_files(dir: &Path) -> Result<Vec<String>> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .with_context(|| format!("read {}", dir.display()))?
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|name| is_shot_file(name))
+        .filter(|name| name.to_ascii_lowercase().ends_with(".png"))
         .collect();
     names.sort();
     Ok(names)
@@ -738,6 +744,10 @@ mod tests {
         ] {
             assert!(!is_shot_file(name), "{name}");
         }
+        assert!(is_catalog_file("spaces-card.en.light.png"));
+        assert!(is_catalog_file("displays-mirror.zh.dark.png"));
+        assert!(!is_catalog_file("not-a-shot.en.light.png"));
+        assert!(!is_catalog_file("mine.zh.dark.png"));
         assert_eq!(
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -745,20 +755,20 @@ mod tests {
     }
 
     #[test]
-    fn a_manifest_verifies_every_listed_file_and_only_shot_files() {
+    fn a_manifest_verifies_every_listed_file_and_refuses_unlisted_pngs() {
         let dir = temp_dir("verify");
         let manifest = manifest_of(
             &dir,
             &[("a.en.light.png", b"one"), ("a.en.dark.png", b"two")],
         );
-        // Someone else's picture in the folder isn't the run's business.
-        std::fs::write(dir.join("notes.png"), b"mine").unwrap();
+        // Files that aren't PNGs aren't the run's business.
+        std::fs::write(dir.join("notes.txt"), b"mine").unwrap();
         manifest.write(&dir).unwrap();
         let read = Manifest::read(&dir).unwrap();
         assert_eq!(read, manifest);
         read.verify(&dir).unwrap();
         assert_eq!(
-            shot_files(&dir).unwrap(),
+            png_files(&dir).unwrap(),
             ["a.en.dark.png", "a.en.light.png"]
         );
         // No temporary file is left beside it.
@@ -787,6 +797,17 @@ mod tests {
             e.contains("b.en.light.png: on disk but not in the manifest"),
             "{e}"
         );
+        // Any other PNG, shot-shaped or not.
+        let dir3 = temp_dir("verify-extra-png");
+        let m4 = manifest_of(&dir3, &[("a.en.light.png", b"one")]);
+        m4.verify(&dir3).unwrap();
+        std::fs::write(dir3.join("extra.png"), b"stray").unwrap();
+        let e = m4.verify(&dir3).unwrap_err().to_string();
+        assert!(
+            e.contains("extra.png: on disk but not in the manifest"),
+            "{e}"
+        );
+        let _ = std::fs::remove_dir_all(&dir3);
         // A name that could reach outside the folder.
         let mut m3 = m2.clone();
         m3.files

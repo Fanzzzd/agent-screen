@@ -90,7 +90,7 @@ fn main() -> ExitCode {
 /// for a base from before `shots`: no manifest and no shot files.
 fn manifest(dir: &Path, may_be_empty: bool) -> Result<Option<Manifest>> {
     if !dir.join("manifest.json").exists() {
-        let files = visual::shot_files(dir)?;
+        let files = visual::png_files(dir)?;
         if may_be_empty && files.is_empty() {
             return Ok(None);
         }
@@ -109,7 +109,62 @@ fn manifest(dir: &Path, may_be_empty: bool) -> Result<Option<Manifest>> {
     Ok(Some(manifest))
 }
 
+/// `p` made absolute, with its longest existing ancestor canonicalized
+/// (symlinks resolved) and the missing rest appended.
+fn resolve(p: &Path) -> Result<PathBuf> {
+    let absolute = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(p)
+    };
+    let mut rest = Vec::new();
+    let mut cur = absolute.as_path();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(cur) {
+            let mut out = real;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return Ok(out);
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return Ok(absolute),
+        }
+    }
+}
+
+/// Err when BASE_DIR or HEAD_DIR is, holds or lies inside OUT_DIR or one
+/// of the folders shotdiff empties and writes there: `before`, `after`
+/// and `diff` would delete or overwrite the pictures it reads.
+fn check_no_overlap(base: &Path, head: &Path, out: &Path) -> Result<()> {
+    let out = resolve(out)?;
+    let targets = [
+        out.clone(),
+        out.join("before"),
+        out.join("after"),
+        out.join("diff"),
+    ];
+    for (label, input) in [("BASE_DIR", base), ("HEAD_DIR", head)] {
+        let input = resolve(input)?;
+        for target in &targets {
+            if input.starts_with(target) || target.starts_with(&input) {
+                bail!(
+                    "{label} {} overlaps {}: pick an OUT_DIR apart from both inputs",
+                    input.display(),
+                    target.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn compare(args: &Args) -> Result<Vec<Row>> {
+    check_no_overlap(&args.base, &args.head, &args.out)?;
     let base = manifest(&args.base, true)?;
     let head = manifest(&args.head, false)?.context("no head manifest")?;
     if let Some(base) = &base
@@ -206,4 +261,35 @@ fn compare(args: &Args) -> Result<Vec<Row>> {
             .collect::<String>(),
     )?;
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inputs_overlapping_the_output_are_refused() {
+        let root = std::env::temp_dir().join(format!("shotdiff-overlap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["base", "head", "out/before"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let (base, head, out) = (root.join("base"), root.join("head"), root.join("out"));
+        check_no_overlap(&base, &head, &out).unwrap();
+        check_no_overlap(&base, &head, &root.join("fresh/out")).unwrap();
+        for (b, h, o) in [
+            (out.join("before"), head.clone(), out.clone()),
+            (base.clone(), out.join("after"), out.clone()),
+            (base.clone(), out.join("diff/x"), out.clone()),
+            (base.clone(), head.clone(), head.clone()),
+            (base.clone(), head.clone(), base.join("sub")),
+            (root.clone(), head.clone(), out.clone()),
+            // The same folder through a `..` detour.
+            (root.join("out/before/../after"), head.clone(), out.clone()),
+        ] {
+            let e = check_no_overlap(&b, &h, &o).unwrap_err().to_string();
+            assert!(e.contains("overlaps"), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
