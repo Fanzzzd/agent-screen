@@ -116,13 +116,16 @@ jobs:
           rustup toolchain list --quiet | while read -r toolchain; do
             [[ "$toolchain" == "$pinned" ]] || rustup toolchain uninstall "$toolchain"
           done
-      # The model crate holds the rules with no OS calls (CLAUDE.md); a
+      # The model and store crates hold no macOS calls (CLAUDE.md); a
       # Linux build keeps it that way.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy -p agent-screen-model --all-targets --locked -- -D warnings
       - run: cargo test -p agent-screen-model --locked
+      # The store and its seals have no macOS calls either.
+      - run: cargo clippy -p agent-screen-store --all-targets --locked -- -D warnings
+      - run: cargo test -p agent-screen-store --locked
 
   # One macOS job per pull request: each extra one is another chance that
   # no runner takes it. The job id stays `rust` so the cache key does too.

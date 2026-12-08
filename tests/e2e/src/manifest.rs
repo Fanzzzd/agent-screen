@@ -267,6 +267,7 @@ pub const SCRIPTS: &[Script] = &[
     script("asksave", &[Displays, Windows], Full, Hook, 1),
     script("autofront", &[Autonomy, InputQueue, AgentInput], Full, Real, 1).hands_off(),
     script("autoinput", &[Autonomy, InputQueue], Core, Real, 1).hands_off(),
+    script("autonomyseal", &[Autonomy, Settings], Full, Hook, 0).hands_off(),
     script("autonomysettings", &[Autonomy, Settings], Full, Hook, 0).hands_off(),
     script("autowindow", &[Autonomy, WindowAccess, Windows], Core, Hook, 2).hands_off(),
     script("awaywindow", &[WindowAccess, Windows], Full, Agent, 1).hands_off(),

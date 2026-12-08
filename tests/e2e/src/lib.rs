@@ -144,6 +144,19 @@ impl agent_screen_store::Record for StoredAutonomy {
     }
 }
 
+/// The e2e instance's seal key (ADR 0036): a debug build keeps it in a
+/// file, so a script seals the e2e instance's Autonomy Mode as the app
+/// does. Only the e2e instance's.
+pub fn e2e_sealer() -> Result<agent_screen_store::FileSealer> {
+    if instance().as_deref() != Some("e2e") {
+        bail!("the seal key is used only for AGENTSCREEN_INSTANCE=e2e");
+    }
+    Ok(agent_screen_store::FileSealer::open(
+        &support_dir(),
+        Some("e2e"),
+    ))
+}
+
 /// The e2e instance's stored Autonomy Mode, as the app saved it.
 pub fn stored_autonomy() -> Option<String> {
     e2e_store().ok()?.get::<StoredAutonomy>().map(|s| s.0)
@@ -164,15 +177,22 @@ pub fn park_side_file() -> Result<PathBuf> {
 pub fn set_autonomy_file(setting: &Value) -> Result<Option<String>> {
     let store = e2e_store()?;
     let before = store.get::<StoredAutonomy>().map(|s| s.0);
-    if !store.put(&StoredAutonomy(setting.to_string())) {
+    if !store.put_sealed(&StoredAutonomy(setting.to_string()), &e2e_sealer()?) {
         bail!("couldn't write the e2e instance's Autonomy Mode");
     }
     Ok(before)
 }
 
-/// Put back what `set_autonomy_file` found: the record, or none.
+/// Put back what `set_autonomy_file` found: the record, sealed anew, or
+/// none.
 pub fn put_back_autonomy(before: Option<String>) {
-    put_back_record(before.map(StoredAutonomy));
+    let (Ok(store), Ok(sealer)) = (e2e_store(), e2e_sealer()) else {
+        return;
+    };
+    match before {
+        Some(text) => store.put_sealed(&StoredAutonomy(text), &sealer),
+        None => store.remove::<StoredAutonomy>(),
+    };
 }
 
 pub fn debug_app() -> PathBuf {

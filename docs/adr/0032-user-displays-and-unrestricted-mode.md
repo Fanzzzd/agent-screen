@@ -48,3 +48,4 @@ macOS itself enforces TCC and WindowServer restrictions on certain privileged pr
 - Turning off "Allow agents on your screens" detaches active User Displays immediately without disturbing user windows.
 - Enabling "No restrictions" removes Agent Screen's own safety blocks on Protected Apps, System Prompts, Secure Input, password fields and Kept Windows until the user turns it off, across locks, sleep, user switches and restarts; users bear responsibility for what agents click or type while it is on.
 - On a User Display, a click on a macOS prompt or in a Protected App waits for the user's Allow on its card in every mode. An Allow given for an earlier action doesn't cover it.
+- Both switches are saved sealed ([ADR 0036](0036-seal-autonomy-settings.md)): a record changed outside Agent Screen loads with both off. No restrictions never lifts the refusal of Agent Screen's own windows, so an agent can't turn it on in Settings.

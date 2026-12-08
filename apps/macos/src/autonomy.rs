@@ -5,8 +5,15 @@
 //!
 //! Only the user changes the mode, in Settings or the menu bar. No tool
 //! and no relayed `user_instruction` reaches these functions.
+//!
+//! The setting is sealed (ADR 0036): a record whose seal doesn't check,
+//! edited by hand, put back from before, or from a version before seals,
+//! loads as Ask with both switches off, is saved sealed again, and
+//! Settings says so once this launch.
 
+use crate::i18n::t;
 use agent_screen_model::autonomy::{self, Kept, Mode, Setting, YoloEnd};
+use agent_screen_store::{Check, Sealed};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -46,8 +53,102 @@ struct Snapshot {
     since: Instant,
 }
 
-fn load_setting() -> Setting {
-    crate::state::store().get::<Setting>().unwrap_or_default()
+/// What the seal said at launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SealStatus {
+    Good,
+    Missing,
+    Rejected(Check),
+}
+
+impl SealStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SealStatus::Good => "good",
+            SealStatus::Missing => "missing",
+            SealStatus::Rejected(why) => why.as_str(),
+        }
+    }
+}
+
+/// The line Settings shows when launch reset the setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SealNotice {
+    /// The record was from before seals.
+    Updated,
+    /// The record's seal didn't check, or the key couldn't be read.
+    Unverified,
+}
+
+impl SealNotice {
+    pub fn line(self) -> &'static str {
+        match self {
+            SealNotice::Updated => t(
+                "Autonomy settings were reset to Ask after this update.",
+                "本次更新后，自治模式已重置为「询问」。",
+            ),
+            SealNotice::Unverified => t(
+                "Autonomy settings couldn't be verified and were reset to Ask.",
+                "无法校验自治设置，已重置为「询问」。",
+            ),
+        }
+    }
+}
+
+static SEAL: Mutex<Option<SealStatus>> = Mutex::new(None);
+static NOTICE: Mutex<Option<SealNotice>> = Mutex::new(None);
+/// `debugShow setup-pane-autonomy-seal-reset`'s notice, over the real one.
+static NOTICE_PREVIEW: Mutex<Option<SealNotice>> = Mutex::new(None);
+
+/// What the seal said at launch, for `debugAutonomy`.
+pub fn seal_status() -> SealStatus {
+    SEAL.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or(SealStatus::Missing)
+}
+
+/// The notice Settings shows this launch, if any.
+pub fn seal_notice() -> Option<SealNotice> {
+    let preview = *NOTICE_PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
+    preview.or(*NOTICE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Show `notice` in Settings in place of the real one, for a preview.
+pub fn preview_seal_notice(notice: Option<SealNotice>) {
+    *NOTICE_PREVIEW.lock().unwrap_or_else(|e| e.into_inner()) = notice;
+}
+
+/// The setting at launch, what its seal said, and whether a rejected
+/// record granted more than its reset keeps. A record whose seal doesn't
+/// check loads as `Setting::unsealed`.
+fn load_setting() -> (Setting, SealStatus, bool) {
+    let sealer = crate::state::sealer();
+    match crate::state::store().get_sealed::<Setting>(sealer) {
+        Sealed::Good(setting) => (setting, SealStatus::Good, false),
+        Sealed::Missing => (Setting::default(), SealStatus::Missing, false),
+        Sealed::Rejected { why, raw } => {
+            log::warn!("autonomy: the stored setting's seal is {}", why.as_str());
+            let asked = Setting::from_json(&raw);
+            let granted = asked.mode() != Mode::Ask || asked.user_displays || asked.unrestricted;
+            (
+                Setting::unsealed(Some(&raw)),
+                SealStatus::Rejected(why),
+                granted,
+            )
+        }
+    }
+}
+
+/// The notice for a record rejected for `why`: only when the record asked
+/// for more than Ask with both switches off, which the reset took away.
+fn notice_for(why: Check, raw_granted: bool) -> Option<SealNotice> {
+    if !raw_granted {
+        return None;
+    }
+    Some(match why {
+        Check::Unsealed => SealNotice::Updated,
+        _ => SealNotice::Unverified,
+    })
 }
 
 /// The setting's changes, counted: a save of one that isn't the latest is
@@ -101,7 +202,7 @@ fn save(setting: &Setting, change: u64) -> bool {
     if CHANGE.load(Ordering::Acquire) != change {
         return true;
     }
-    if crate::state::store().put(setting) {
+    if crate::state::store().put_sealed(setting, crate::state::sealer()) {
         unsaved().saved(change);
         true
     } else {
@@ -440,13 +541,29 @@ pub struct Autonomy {
 
 impl Autonomy {
     pub fn load() -> Self {
-        let autonomy = Autonomy {
-            setting: load_setting(),
+        let (setting, seal, granted) = load_setting();
+        *SEAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(seal);
+        let mut autonomy = Autonomy {
+            setting,
             kept: Kept::default(),
             since: Instant::now(),
         };
         autonomy.publish();
-        log::info!("autonomy: {} at launch", autonomy.setting.mode().as_str());
+        log::info!(
+            "autonomy: {} at launch (seal {})",
+            autonomy.setting.mode().as_str(),
+            seal.as_str()
+        );
+        if let SealStatus::Rejected(why) = seal {
+            *NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = notice_for(why, granted);
+            // Without the key nothing can be sealed: the next change tries.
+            if why != Check::NoKey {
+                autonomy.commit(
+                    format!("autonomy: reset to ask (seal {})", why.as_str()),
+                    Save::Now,
+                );
+            }
+        }
         autonomy
     }
 
@@ -636,6 +753,17 @@ mod tests {
         let mut setting = Setting::default();
         setting.choose(mode);
         setting
+    }
+
+    #[test]
+    fn launch_tells_the_user_only_when_the_reset_took_something_away() {
+        use super::{Check, SealNotice, notice_for};
+        assert_eq!(notice_for(Check::Unsealed, true), Some(SealNotice::Updated));
+        for why in [Check::Forged, Check::Stale, Check::NoKey] {
+            assert_eq!(notice_for(why, true), Some(SealNotice::Unverified));
+            assert_eq!(notice_for(why, false), None);
+        }
+        assert_eq!(notice_for(Check::Unsealed, false), None);
     }
 
     #[test]

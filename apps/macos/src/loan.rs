@@ -933,6 +933,16 @@ fn execute_direct_element(
     }
 }
 
+const OWN_UI: &str = "cannot send input to Agent Screen's own window";
+
+/// Whether one of Agent Screen's own windows, such as Settings or the Help
+/// Card, is on top at `at`. The scene a real click checks leaves them out,
+/// so a press or release there is refused here, in every mode, Unrestricted
+/// too: an agent never answers Agent Screen's own controls.
+fn own_ui_at(at: (f64, f64)) -> bool {
+    cg::user_display_hit_at(at).is_some_and(|hit| hit.is_self_ui)
+}
+
 fn execute_click(
     display: DisplayId,
     area: Rect,
@@ -1026,6 +1036,8 @@ fn execute_click(
                     Some("the menu closed or moved")
                 } else if !input::aimed_press_reaches(click.aim, at) {
                     Some(AIM_GONE)
+                } else if own_ui_at(at) {
+                    Some(OWN_UI)
                 } else {
                     match input::real_click_hit_pid(at, click.target, menu_target) {
                         None => Some("the window was covered or left the screen"),
@@ -1180,6 +1192,8 @@ fn execute_drag(
             containment_ok(display, area, ok, || {
                 if at == plan.from && !input::aimed_press_reaches(plan.aim, at) {
                     Some(AIM_GONE)
+                } else if (at == plan.from || at == plan.to) && own_ui_at(at) {
+                    Some(OWN_UI)
                 } else if scene.frame(plan.target.window_id) != Some(frame) {
                     Some("the window geometry changed")
                 } else if scene.frame(plan.drop.window_id) != Some(drop_frame) {
