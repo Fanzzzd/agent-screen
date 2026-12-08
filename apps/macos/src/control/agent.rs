@@ -3078,9 +3078,11 @@ async fn place_window_action(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
                 let own = c.displays.get(id).is_some_and(|d| {
                     !d.takeover && d.records.contains_key(&wid) && !d.returned.contains(&wid)
                 });
-                Some((flag, own, windows::times_returned(wid)))
+                // A Takeover the user starts meanwhile stops it at once.
+                let forwarder = c.forwarder(id);
+                Some((flag, own, windows::times_returned(wid), forwarder))
             });
-            let Some((flag, own, seen)) = checked else {
+            let Some((flag, own, seen, forwarder)) = checked else {
                 return Err(ended_during_lifetime(core, id, initial, cx));
             };
             if !own {
@@ -3097,6 +3099,7 @@ async fn place_window_action(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
                 windows::recover_own_if(target, id, seen, || {
                     flag.load(std::sync::atomic::Ordering::Acquire)
                         && windows::recorded_owner(wid) == Some(id)
+                        && !forwarder.agent_stopped()
                 })
             })
             .await;
@@ -3303,12 +3306,13 @@ async fn place_window_action(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
                 move || closed_app(wanted, named.as_ref())
             })
             .await;
-            if let Some((bundle, name)) = reopen {
+            if let Some((pid, bundle, name)) = reopen {
                 ensure_same_live(cx)?;
                 return reopen_for_place(
                     core,
                     id,
                     initial,
+                    pid,
                     bundle,
                     name,
                     wanted,
@@ -5708,12 +5712,12 @@ fn probe_windowless(
 
 /// The running app place_window reopens onto the display (#413): the one
 /// window `wanted` belongs to, or the app the agent named, when it runs as
-/// one process with no window on screen anywhere. Its bundle and name.
-/// Blocking.
+/// one process with no window on screen anywhere. Its pid, bundle and
+/// name. Blocking.
 fn closed_app(
     wanted: Option<i64>,
     named: Option<&(NamedApp, Option<access::AppId>)>,
-) -> Option<(std::path::PathBuf, String)> {
+) -> Option<(i32, std::path::PathBuf, String)> {
     let own = std::process::id() as i32;
     let mut pids: Vec<i32> = match (wanted, named) {
         (Some(window), _) => cg::all_windows()
@@ -5752,7 +5756,7 @@ fn closed_app(
     }
     let bundle = app::bundle_of(pid)?;
     let name = app::name(pid).unwrap_or_else(|| bundle.display().to_string());
-    Some((bundle, name))
+    Some((pid, bundle, name))
 }
 
 /// Reopen a running app whose window is closed onto display `id`, as
@@ -5765,6 +5769,7 @@ async fn reopen_for_place(
     core: &Entity<Core>,
     id: DisplayId,
     initial: Option<(crate::model::DisplayKind, u64)>,
+    pid: i32,
     bundle: std::path::PathBuf,
     name: String,
     wanted: Option<i64>,
@@ -5781,6 +5786,7 @@ async fn reopen_for_place(
         None,
         &Start {
             reopen_only,
+            reopen_pid: Some(pid),
             ..Start::default()
         },
         cx,
@@ -11454,6 +11460,9 @@ struct Start {
     /// place_window's reopen of this one closed window of a running app
     /// (#413): no New Window press, and only this window answers.
     reopen_only: Option<u32>,
+    /// place_window's reopen of a running app (#413): only this process
+    /// answers, and one that quit is never started again in its place.
+    reopen_pid: Option<i32>,
 }
 
 impl Start {
@@ -11500,6 +11509,7 @@ impl Start {
             agents: None,
             agents_start: false,
             reopen_only: None,
+            reopen_pid: None,
         })
     }
 
@@ -11541,6 +11551,7 @@ impl Start {
             agents: None,
             agents_start: false,
             reopen_only: None,
+            reopen_pid: None,
         }
     }
 }
@@ -11821,7 +11832,7 @@ async fn launch(
     // Decided while this launch holds the app, so two sessions don't both
     // start the agents' instance.
     // A reopen of one window goes to the process that has it, as asked.
-    let (plan, profile) = if start.reopen_only.is_some() {
+    let (plan, profile) = if start.reopen_only.is_some() || start.reopen_pid.is_some() {
         (agent_screen_model::agent_browser::Plan::AsAsked, None)
     } else {
         off(cx, {
@@ -12505,7 +12516,9 @@ async fn launch_now(
     let fresh = start.new_instance();
     // The agents' instance of a browser the user runs is the only one this
     // launch may use (ADR 0022).
-    let only = agents.as_ref().map(|a| a.pid);
+    // place_window's reopen goes to the one process it found, never another
+    // instance of the bundle.
+    let only = agents.as_ref().map(|a| a.pid).or(start.reopen_pid);
     let process_watch =
         std::sync::Arc::new(std::sync::Mutex::new(app::ProcessWatch::new(&path, only)));
     let poll_pids = {
@@ -12519,6 +12532,22 @@ async fn launch_now(
     };
     let instances_before = off(cx, poll_pids.clone()).await;
     let was_running = !fresh && !instances_before.is_empty();
+    // The process place_window would reopen quit meanwhile: starting the
+    // app again would be a cold start nobody asked for.
+    if start.reopen_pid.is_some() && !was_running {
+        log::info!(
+            "launch: pid {:?} to reopen is gone; not starting it again",
+            start.reopen_pid
+        );
+        return Ok(Launched {
+            window: None,
+            was_running: false,
+            reason: Some("reopen_failed"),
+            pid: None,
+            shared: false,
+            turns: None,
+        });
+    }
     // New windows go straight onto the display, before the user sees them
     // or AeroSpace files them in the user's workspace.
     let bounds = cg::display_bounds(id);
@@ -13405,7 +13434,7 @@ async fn launch_now(
                 let fresh_target = fresh.target;
                 let promoted = off(cx, move || promote_reopen_watch(watch_id, fresh_target)).await;
                 let Some(token) = promoted else {
-                    restore_reopen_front(pid, name, reopen_cascade.as_ref(), cx).await;
+                    restore_reopen_front(pid, name, reopen_cascade.as_ref(), true, cx).await;
                     return Err(ControlError::failed(
                         "the user used the app before its window reached the display; it stays with them",
                     ));
@@ -13421,11 +13450,22 @@ async fn launch_now(
                     cx,
                 )
                 .await;
+                // Whether the user stepped in, by the promoted token while it
+                // is still tracked, or by what settling found before it let
+                // the token go: a user-taken answer, or a Kept Window.
+                let user_took = placed.as_ref().is_err_and(|e| {
+                    e.message == REOPEN_USER_TAKEN_MSG
+                        || e.message.starts_with("the user activated or interacted")
+                }) || off(cx, move || {
+                    reopened_user_took_for(fresh_target, Some(token))
+                        || windows::is_users(fresh_target.window_id)
+                })
+                .await;
                 // An app that shows its reopened window may activate itself,
                 // as WeChat does, whether or not the window reached the
                 // display: the user's front app comes back unless the user
                 // has acted in this one since (ADR 0001).
-                restore_reopen_front(pid, name, reopen_cascade.as_ref(), cx).await;
+                restore_reopen_front(pid, name, reopen_cascade.as_ref(), user_took, cx).await;
                 placed?
             } else {
                 settle(core, fresh.target, id, cx).await?
@@ -13530,7 +13570,41 @@ async fn launch_now(
         if taken.is_none()
             && let Some(cascade) = reopen_cascade.as_mut()
         {
-            match cascade.due() {
+            let mut step = cascade.due();
+            // Each fallback step asks again: the app may have become a
+            // Protected App, a window it would show again Kept or taken
+            // back, or the display ended or entered a Takeover meanwhile.
+            if matches!(
+                step,
+                Some(ReopenStep::OpenInBackground | ReopenStep::WindowMenu)
+            ) {
+                let bundle = off(cx, move || app::bundle_id(pid)).await;
+                let unrestricted = crate::autonomy::unrestricted();
+                let reshow = closed_reopenable.clone();
+                let (live, consented) = core.read_with(cx, |c, _| {
+                    let live = c
+                        .displays
+                        .get(id)
+                        .is_some_and(|d| d.is_live() && !d.takeover);
+                    let consented = (unrestricted || !c.autonomy.protected(bundle.as_deref()))
+                        && !reshow.iter().any(|&w| {
+                            c.autonomy.kept.contains(w)
+                                || c.displays.list.iter().any(|d| d.returned.contains(&w))
+                                || windows::is_users(w)
+                        });
+                    (live, consented)
+                });
+                if !live || !consented {
+                    log::info!(
+                        "launch: {name}'s reopen stops before its next step (display live {live}, consented {consented})"
+                    );
+                    if !consented {
+                        reopen_refusal = Some("reopen_needs_consent");
+                    }
+                    step = Some(ReopenStep::GiveUp);
+                }
+            }
+            match step {
                 Some(ReopenStep::OpenInBackground) => {
                     log::info!(
                         "launch: {name} showed no window for the reopen event; opening it with open -g"
@@ -13549,7 +13623,10 @@ async fn launch_now(
                 }
                 Some(ReopenStep::GiveUp) => {
                     log::info!("launch: {name} showed no window for any reopen step");
-                    restore_reopen_front(pid, name, reopen_cascade.as_ref(), cx).await;
+                    let watch_id = reopen_watch.as_ref().map(|w| w.id);
+                    let user_took =
+                        off(cx, move || watch_id.is_some_and(reopen_watch_user_took)).await;
+                    restore_reopen_front(pid, name, reopen_cascade.as_ref(), user_took, cx).await;
                     catch = None;
                     gave_up = true;
                     break;
@@ -13661,8 +13738,9 @@ async fn launch_now(
         reason: Some(if !was_running {
             "still_starting"
         } else if reopen_cascade.is_some() {
-            // Running with no open window, and the reopen showed none.
-            "reopen_failed"
+            // Running with no open window, and the reopen showed none, or
+            // stopped as its window came to need the user's word.
+            reopen_refusal.unwrap_or("reopen_failed")
         } else if asked_for_window {
             "no_new_window"
         } else if shown_already {
@@ -14066,15 +14144,22 @@ enum ReopenStep {
 /// Give the user's front app back when the app a reopen asked activated
 /// itself, as WeChat does as it shows its window (ADR 0001, #413): only
 /// while that app is still in front and the user hasn't acted in it since
-/// the reopen began. On every way a reopen ends: its window placed or not,
-/// the user stepping in, or no window coming.
+/// the reopen began, and neither its sticky watch nor its promoted token
+/// (`user_took`) ever saw the user step in. On every way a reopen ends: its
+/// window placed or not, the user stepping in, or no window coming.
 async fn restore_reopen_front(
     pid: i32,
     name: &str,
     cascade: Option<&ReopenCascade>,
+    user_took: bool,
     cx: &mut AsyncApp,
 ) {
     let Some(cascade) = cascade else { return };
+    // The sticky watch or the promoted token saw the user step in: the app
+    // is theirs to have in front, even once the recent input aged out.
+    if user_took {
+        return;
+    }
     let Some(front) = cascade.front_before.filter(|&front| front != pid) else {
         return;
     };
@@ -14288,6 +14373,37 @@ pub(crate) fn keep_reopened_with_user(c: &mut Core, id: DisplayId, target: Windo
     c.autonomy.keep(target.window_id);
 }
 
+/// A reopen's window did not settle on display `id`: let `id`'s claim on
+/// `window` go when it is still the one this settle made, and put every
+/// stale record the claim took over back as it was, disposition and `left`
+/// included, unless some display records the window again.
+fn release_reopen_claim(
+    c: &mut Core,
+    id: DisplayId,
+    initial: (crate::model::DisplayKind, u64),
+    window: u32,
+    claimed_serial: Option<u64>,
+    moved_stale: &[(DisplayId, crate::model::Record)],
+) {
+    if same_lifetime_in(c, id, Some(initial))
+        && c.displays
+            .get(id)
+            .is_some_and(|d| d.record_serial(window) == claimed_serial)
+    {
+        c.displays.forget_on_if(id, window, claimed_serial);
+    }
+    for (d, r) in moved_stale {
+        let wid = r.target.window_id;
+        let recorded_on_id = c
+            .displays
+            .get(id)
+            .is_some_and(|x| x.records.contains_key(&wid));
+        if !recorded_on_id && c.displays.recorded_display_of(wid).is_none() {
+            c.displays.restore_record(*d, r.clone());
+        }
+    }
+}
+
 /// Claim and place `target` on display `id`, following its app to another
 /// window per `follow`. A reopened window (`reopen_token`) is claimed only
 /// while no display has it but by a record in `stale`, those a reopen found
@@ -14417,6 +14533,19 @@ async fn settle_following(
     let mut last_error = None;
     for _ in 0..12 {
         if !takes_windows(core, id, cx) {
+            if !moved_stale.is_empty() && !held(target, id, cx).await {
+                core.update(cx, |c, cx| {
+                    release_reopen_claim(
+                        c,
+                        id,
+                        initial,
+                        target.window_id,
+                        claimed_serial,
+                        &moved_stale,
+                    );
+                    cx.notify();
+                });
+            }
             return Err(ended_during(core, id, cx));
         }
         // An app given a file may close the window it opened first and show
@@ -14444,8 +14573,16 @@ async fn settle_following(
                     if same_lifetime_in(c, id, Some(initial)) {
                         c.displays
                             .forget_on_if(id, target.window_id, claimed_serial);
-                        cx.notify();
                     }
+                    release_reopen_claim(
+                        c,
+                        id,
+                        initial,
+                        target.window_id,
+                        claimed_serial,
+                        &moved_stale,
+                    );
+                    cx.notify();
                 });
                 return Err(ControlError::failed(format!(
                     "window {} closed before it reached the display",
@@ -14460,8 +14597,16 @@ async fn settle_following(
                     if same_lifetime_in(c, id, Some(initial)) {
                         c.displays
                             .forget_on_if(id, target.window_id, claimed_serial);
-                        cx.notify();
                     }
+                    release_reopen_claim(
+                        c,
+                        id,
+                        initial,
+                        target.window_id,
+                        claimed_serial,
+                        &moved_stale,
+                    );
+                    cx.notify();
                 });
             }
             return Err(superseded(target.window_id));
@@ -14635,24 +14780,16 @@ async fn settle_following(
         }
         if !physically_on_id {
             core.update(cx, |c, cx| {
-                if same_lifetime_in(c, id, Some(initial))
-                    && c.displays
-                        .get(id)
-                        .is_some_and(|d| d.record_serial(target.window_id) == claimed_serial)
-                {
-                    c.displays
-                        .forget_on_if(id, target.window_id, claimed_serial);
-                    // The records the claim took over go back as they were.
-                    for (d, r) in &moved_stale {
-                        if c.displays
-                            .get(*d)
-                            .is_some_and(|d| !d.records.contains_key(&target.window_id))
-                        {
-                            c.displays.claim_on(*d, r.target, r.origin, r.home.clone());
-                        }
-                    }
-                    cx.notify();
-                }
+                // The records the claim took over go back as they were.
+                release_reopen_claim(
+                    c,
+                    id,
+                    initial,
+                    target.window_id,
+                    claimed_serial,
+                    &moved_stale,
+                );
+                cx.notify();
             });
         }
         return Err(ControlError::failed(format!(

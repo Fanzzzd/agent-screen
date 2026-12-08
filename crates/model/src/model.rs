@@ -1012,6 +1012,23 @@ impl<H> Displays<H> {
         serial
     }
 
+    /// Put `record` back on display `id` exactly as it was, with its Origin,
+    /// home, disposition and `left`, when a claim that took it over failed.
+    /// Nothing changes when `id` already records the window again.
+    pub fn restore_record(&mut self, id: DisplayId, record: Record) -> bool {
+        let window = record.target.window_id;
+        let Some(d) = self.get_mut(id) else {
+            return false;
+        };
+        if d.records.contains_key(&window) {
+            return false;
+        }
+        d.records.insert(window, record);
+        d.bump_record_serial(window);
+        self.publish_recorded_owners();
+        true
+    }
+
     /// The origin for a window of app `pid` that Agent Screen adopts or
     /// settles onto `id`. A further window of an app the user handed over
     /// belongs to the user too, so it goes back instead of closing; an app
@@ -4634,5 +4651,38 @@ mod tests {
         assert!(!d.get(1).unwrap().records.contains_key(&700));
         assert!(!d.get(2).unwrap().records.contains_key(&700));
         assert!(d.get(3).unwrap().records.contains_key(&700));
+    }
+
+    #[test]
+    fn restore_record_keeps_disposition_and_left() {
+        let mut d: Displays<()> = Displays::default();
+        for id in [1, 2] {
+            d.add(
+                id,
+                format!("Agent Screen {id}"),
+                DEFAULT_SIZE,
+                session_owner("s1", 1, "A"),
+                (),
+            );
+        }
+        let w = WindowTarget {
+            pid: 99,
+            window_id: 701,
+        };
+        d.claim_on(1, w, Origin::HandedOver, None);
+        d.get_mut(1).unwrap().set_disposition(w, Disposition::Keep);
+        d.mark_left_on(1, 701, true);
+        let stale = d.get(1).unwrap().records.get(&701).cloned().unwrap();
+        // A reopen takes the stale record over, then fails to place it.
+        d.forget_on(1, 701);
+        let serial = d.claim_on(2, w, Origin::Launched, None);
+        d.forget_on_if(2, 701, serial);
+        assert!(d.restore_record(1, stale.clone()));
+        let back = d.get(1).unwrap().records.get(&701).cloned().unwrap();
+        assert_eq!(back, stale);
+        assert_eq!(back.disposition, Some(Disposition::Keep));
+        assert!(back.left);
+        // A display that records the window again keeps its record.
+        assert!(!d.restore_record(1, stale));
     }
 }
