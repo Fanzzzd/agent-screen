@@ -30,7 +30,7 @@
 <link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="stylesheet" href="/styles.css?v=0b2f1db41f">
-<script defer src="/analytics.js?v=661f6b78e4"></script>
+<script defer src="/analytics.js?v=c17cfe24d1"></script>
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -78,7 +78,7 @@
           "name": "What happens when two Codex threads need the same app?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "They take turns with no card. With Window Turn, a thread that wants another thread's window waits in line, and the window moves when the holder says it is done, marks it free, promises to yield, or makes no call on it for 30 seconds. With App Turn, threads that each have their own window of one app send it input one at a time."
+            "text": "They take turns with no card. With Window Turn, a thread that wants another thread's window waits in line, and the window moves when the holder says it is done, marks it free, promises to yield, or makes no call on it for 30 seconds. A Protected App's window still asks while No restrictions is off, and a Review Display's window asks in Ask and Auto and moves at once in YOLO. With App Turn, threads that each have their own window of one app send it input one at a time."
           }
         },
         {
@@ -193,7 +193,7 @@ startup_timeout_sec = 30</code></pre>
           <li><strong>App Turn.</strong> Threads that each have their own window of one app, such as two WeCom chat windows, send it input one at a time. A thread that finds the app busy waits up to 15 seconds, then hears which session is using it and that nothing was sent.</li>
           <li><strong>Google Chrome.</strong> <code>launch_app</code> starts a separate Chrome instance for agents on its own profile, in <code>~/Library/Application Support/Agent Screen/Browser Profiles</code>. All agent sessions share that profile and its sign-ins; your own Chrome profile stays untouched (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0022-agents-get-their-own-browser-instance.md">ADR 0022</a>).</li>
         </ul>
-        <p>A window that is closed, minimized, hidden or on another Space comes to the thread's display by itself when it calls <code>place_window</code> or <code>launch_app</code>, with no card, in every Autonomy Mode. How far Codex may go with your own windows, mouse and keyboard is the mode you pick; see <a href="/autonomy/">Ask, Auto and YOLO</a>. Codex can also attach to a connected phone with <code>use_display</code>; see <a href="/phone-screens/">phone screens</a>.</p>
+        <p>A window that is closed, minimized, hidden or on another Space comes to the thread's display by itself when it calls <code>place_window</code> or <code>launch_app</code>, with no card, in every Autonomy Mode. A Protected App's window (while No restrictions is off), a Kept Window and a window you took back still ask. The front app's minimized window and a hidden app with other visible windows stay where they are. How far Codex may go with your own windows, mouse and keyboard is the mode you pick; see <a href="/autonomy/">Ask, Auto and YOLO</a>. Codex can also attach to a connected phone with <code>use_display</code>; see <a href="/phone-screens/">phone screens</a>.</p>
       </section>
 
       <section id="faq">
@@ -214,7 +214,7 @@ startup_timeout_sec = 30</code></pre>
           <details class="faq-item">
             <summary>What happens when two Codex threads need the same app?</summary>
             <div class="faq-body">
-              <p>They take turns with no card. With Window Turn, a thread that wants another thread's window waits in line, and the window moves when the holder says it is done, marks it free, promises to yield, or makes no call on it for 30 seconds. With App Turn, threads that each have their own window of one app send it input one at a time.</p>
+              <p>They take turns with no card. With Window Turn, a thread that wants another thread's window waits in line, and the window moves when the holder says it is done, marks it free, promises to yield, or makes no call on it for 30 seconds. A Protected App's window still asks while No restrictions is off, and a Review Display's window asks in Ask and Auto and moves at once in YOLO. With App Turn, threads that each have their own window of one app send it input one at a time.</p>
             </div>
           </details>
           <details class="faq-item">
@@ -307,6 +307,7 @@ startup_timeout_sec = 30</code></pre>
       clearTimeout(reset);
       try {
         await navigator.clipboard.writeText(b.dataset.copy);
+        b.dispatchEvent(new CustomEvent('as:copied', { bubbles: true }));
         b.textContent = 'Copied';
         announce('Copied to the clipboard.');
       } catch {

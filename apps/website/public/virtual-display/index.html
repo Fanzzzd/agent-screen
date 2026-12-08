@@ -30,7 +30,7 @@
 <link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="stylesheet" href="/styles.css?v=0b2f1db41f">
-<script defer src="/analytics.js?v=661f6b78e4"></script>
+<script defer src="/analytics.js?v=c17cfe24d1"></script>
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -189,7 +189,7 @@
           <li><strong>Closed:</strong> reopens as a click on the app's Dock icon would show it, through the Reopen Application event, then <code>open -g</code>, then the app's Window menu. If the app activates itself, Agent Screen gives your front app back.</li>
         </ul>
         <p>A Protected App's window, a window you kept and one you took back still take a Window Request. The front app's minimized window stays in the Dock, since it would take your typing.</p>
-        <p>Several agent sessions can need one app. They take turns at a window with no card, in every mode (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0030-sessions-take-turns-at-a-window.md">ADR 0030</a>): a waiting session gets the window when the holder says it is done, marks it free, promises a yield, or makes no call on it for 30 seconds. With App Turn, sessions that each have their own window of one app send it input one at a time, since an app has one key window. Google Chrome started by an agent runs as a separate instance with its own <code>--user-data-dir</code>, so posted clicks and keys reach it while you work in your own Chrome (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0022-agents-get-their-own-browser-instance.md">ADR 0022</a>).</p>
+        <p>Several agent sessions can need one app. They take turns at a window with no card, in every mode (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0030-sessions-take-turns-at-a-window.md">ADR 0030</a>): a waiting session gets the window when the holder says it is done, marks it free, promises a yield, or makes no call on it for 30 seconds. A Protected App's window still asks while No restrictions is off, and a Review Display's window asks in Ask and Auto and moves at once in YOLO. With App Turn, sessions that each have their own window of one app send it input one at a time, since an app has one key window. Google Chrome started by an agent runs as a separate instance with its own <code>--user-data-dir</code>, so posted clicks and keys reach it while you work in your own Chrome (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0022-agents-get-their-own-browser-instance.md">ADR 0022</a>).</p>
       </section>
 
       <section id="parking">

@@ -94,16 +94,7 @@
       var target = e.target instanceof Element ? e.target : null;
       if (!target) return;
 
-      var copy = target.closest('.copy');
-      if (copy) {
-        var bar = copy.closest('.code-bar');
-        var label = bar && bar.querySelector('span');
-        capture('install_command_copied', {
-          command_kind: commandKind(copy.getAttribute('data-copy') || ''),
-          label: label ? label.textContent.trim() : '',
-        });
-        return;
-      }
+      if (target.closest('.copy')) return;
 
       var a = target.closest('a[href]');
       if (!a) return;
@@ -119,22 +110,38 @@
         capture('release_notes_clicked', { version: m ? m[1] : a.textContent.trim() });
         return;
       }
-      if (/\.dmg$/i.test(url.pathname) || (url.hostname === 'github.com' && /^\/Fanzzzd\/agent-screen\/releases\/latest\/?$/i.test(url.pathname))) {
+      // A DMG download is a .dmg file, a .dmg button, or a link that says it downloads the DMG.
+      // A plain "Releases" or "GitHub Releases" link to the same page counts as a GitHub click.
+      var latest = url.hostname === 'github.com' && /^\/Fanzzzd\/agent-screen\/releases\/latest\/?$/i.test(url.pathname);
+      if (/\.dmg$/i.test(url.pathname) || (latest && (a.classList.contains('dmg') || /\bdownload\b/i.test(a.textContent)))) {
         capture('download_dmg_clicked', { placement: placement(a) });
         return;
       }
       if (url.hostname === 'github.com') {
-        if (/\/releases\/(latest|tag\/)/.test(url.pathname)) return;
         capture('github_clicked', { placement: placement(a), href: url.origin + url.pathname });
         return;
       }
-      if (url.origin === location.origin) {
+      // Same-page links (the table of contents, #faq) are not guide traffic.
+      if (url.origin === location.origin && url.pathname !== location.pathname) {
         var path = url.pathname.endsWith('/') ? url.pathname : url.pathname + '/';
         if (GUIDES.indexOf(path) !== -1) capture('guide_clicked', { target_path: path, source_section: section(a) });
       }
     },
     true
   );
+
+  // The page's copy buttons send as:copied only after the clipboard took the command,
+  // so a refused clipboard write is never counted.
+  document.addEventListener('as:copied', function (e) {
+    var copy = e.target instanceof Element ? e.target.closest('.copy') : null;
+    if (!copy) return;
+    var bar = copy.closest('.code-bar');
+    var label = bar && bar.querySelector('span');
+    capture('install_command_copied', {
+      command_kind: commandKind(copy.getAttribute('data-copy') || ''),
+      label: label ? label.textContent.trim() : '',
+    });
+  });
 
   // Peek on the home page: count each time it opens, and what opened it.
   var wrap = document.querySelector('.peek-wrap');

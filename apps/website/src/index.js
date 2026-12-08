@@ -58,10 +58,21 @@ async function ingest(request, url, ctx) {
       const hit = await cache.match(request).catch(() => undefined);
       if (hit) return ingestFinish(hit);
     }
-    const originRes = await fetch(`https://${POSTHOG_ASSETS}${pathWithParams}`, {
-      method: request.method === "HEAD" ? "HEAD" : "GET",
-      headers: { host: POSTHOG_ASSETS, "accept-encoding": request.headers.get("accept-encoding") || "gzip, br" },
-    });
+    // GET and HEAD ask for the file; any other method (a CORS preflight, a POST) goes on as sent, minus the cookie.
+    const plain = request.method === "GET" || request.method === "HEAD";
+    let init;
+    if (plain) {
+      init = {
+        method: request.method,
+        headers: { host: POSTHOG_ASSETS, "accept-encoding": request.headers.get("accept-encoding") || "gzip, br" },
+      };
+    } else {
+      const assetHeaders = new Headers(request.headers);
+      assetHeaders.delete("cookie");
+      assetHeaders.set("host", POSTHOG_ASSETS);
+      init = { method: request.method, headers: assetHeaders, body: await request.arrayBuffer(), redirect: "manual" };
+    }
+    const originRes = await fetch(`https://${POSTHOG_ASSETS}${pathWithParams}`, init);
     const res = new Response(originRes.body, { status: originRes.status, headers: new Headers(originRes.headers) });
     res.headers.set("x-content-type-options", "nosniff");
     if (cacheable && originRes.status === 200) ctx?.waitUntil(cache.put(request, res.clone()).catch(() => {}));

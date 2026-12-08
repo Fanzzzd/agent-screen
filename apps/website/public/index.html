@@ -32,7 +32,7 @@
 <link rel="preload" as="image" href="/media/hero.webp?v=fcb02548e0" type="image/webp" media="(min-width: 601px)" fetchpriority="high">
 <link rel="preload" as="image" href="/media/hero-m.webp?v=8085a60bce" type="image/webp" media="(max-width: 600px)" fetchpriority="high">
 <link rel="stylesheet" href="/styles.css?v=0b2f1db41f">
-<script defer src="/analytics.js?v=661f6b78e4"></script>
+<script defer src="/analytics.js?v=c17cfe24d1"></script>
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -150,7 +150,7 @@
           "name": "Can multiple AI agents share the same Mac app at the same time?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Yes. With Window Turn, agents take turns at a window with no card, in every Autonomy Mode. An agent that wants another agent's window waits in line, and the window moves when the holder says it is done, marks it free, promises to yield, or makes no call on it for 30 seconds. With App Turn, agents that each have their own window of one app, such as two WeCom chats, send it input one at a time, so one agent's text never lands in the other's window. Google Chrome started by an agent runs as a separate instance on its own profile, shared by agent sessions and apart from yours."
+            "text": "Yes. With Window Turn, agents take turns at a window with no card, in every Autonomy Mode. An agent that wants another agent's window waits in line, and the window moves when the holder says it is done, marks it free, promises to yield, or makes no call on it for 30 seconds. A Protected App's window still asks while No restrictions is off, and a Review Display's window asks in Ask and Auto and moves at once in YOLO. With App Turn, agents that each have their own window of one app, such as two WeCom chats, send it input one at a time, so one agent's text never lands in the other's window. Google Chrome started by an agent runs as a separate instance on its own profile, shared by agent sessions and apart from yours."
           }
         }
       ]
@@ -484,7 +484,7 @@
       <details class="faq-item">
         <summary>Can multiple AI agents share the same Mac app at the same time?</summary>
         <div class="faq-body">
-          <p>Yes. With Window Turn, agents take turns at a window with no card, in every Autonomy Mode. An agent that wants another agent's window waits in line, and the window moves when the holder says it is done, marks it free, promises to yield, or makes no call on it for 30 seconds. With App Turn, agents that each have their own window of one app, such as two WeCom chats, send it input one at a time, so one agent's text never lands in the other's window (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0030-sessions-take-turns-at-a-window.md">ADR 0030</a>). Google Chrome started by an agent runs as a separate instance on its own profile, shared by agent sessions and apart from yours (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0022-agents-get-their-own-browser-instance.md">ADR 0022</a>).</p>
+          <p>Yes. With Window Turn, agents take turns at a window with no card, in every Autonomy Mode. An agent that wants another agent's window waits in line, and the window moves when the holder says it is done, marks it free, promises to yield, or makes no call on it for 30 seconds. A Protected App's window still asks while No restrictions is off, and a Review Display's window asks in Ask and Auto and moves at once in YOLO. With App Turn, agents that each have their own window of one app, such as two WeCom chats, send it input one at a time, so one agent's text never lands in the other's window (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0030-sessions-take-turns-at-a-window.md">ADR 0030</a>). Google Chrome started by an agent runs as a separate instance on its own profile, shared by agent sessions and apart from yours (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0022-agents-get-their-own-browser-instance.md">ADR 0022</a>).</p>
         </div>
       </details>
     </div>
@@ -640,6 +640,7 @@
       clearTimeout(reset);
       try {
         await navigator.clipboard.writeText(b.dataset.copy);
+        b.dispatchEvent(new CustomEvent('as:copied', { bubbles: true }));
         b.textContent = 'Copied';
         announce('Copied to the clipboard.');
       } catch {
