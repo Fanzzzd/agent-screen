@@ -666,6 +666,7 @@ pub fn running_view(core: &Core, display: Option<DisplayId>) -> QueueView {
             .map_or_else(|| "Agent".to_string(), |d| d.agent_name().to_string())
     };
     let fallback = display
+        .or_else(|| input.grant_display(&core.displays))
         .or_else(|| input.card_display(&core.displays))
         .map_or_else(|| "Agent".to_string(), agent_of);
     let active = input.queue.active().map(|r| r.id);

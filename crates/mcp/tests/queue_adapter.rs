@@ -1345,7 +1345,13 @@ fn an_ask_only_request_waiting_through_a_mode_grant_still_asks_during_and_after_
     assert!(!input.asks(plain));
     assert_eq!(input.approval_count(), 1);
     assert_eq!(input.card_display(&both), Some(1));
+    assert_eq!(input.grant_display(&both), Some(1));
     let (loan, _) = input.start_loan().expect("the plain drag runs");
+    assert_eq!(
+        input.card_display(&both),
+        Some(1),
+        "the protected request keeps the card while the plain drag runs"
+    );
     assert_eq!(loan, plain);
     input.finish_loan(plain, None, true);
     input.tick();
@@ -1362,6 +1368,55 @@ fn an_ask_only_request_waiting_through_a_mode_grant_still_asks_during_and_after_
     assert_eq!(input.card_display(&both), Some(1));
     autonomy::set_mode(Mode::Ask);
     autonomy::protect(&[]);
+}
+
+/// A grant Auto or YOLO opened shows no menu-bar card, waiting, running
+/// or after its run: the Input Bar names its display instead. A grant the user
+/// allowed keeps its card.
+#[test]
+fn a_mode_grant_shows_no_card_but_the_bar_names_its_display() {
+    use agent_screen_model::autonomy::Mode;
+    for mode in [Mode::Auto, Mode::Yolo] {
+        autonomy::set_mode(mode);
+        let mut input = InputQueue::default();
+        input.register(1, &owner(1));
+        let a = input.owner(1, 1).unwrap();
+        let d = displays(&[1]);
+        let id = input
+            .submit(a.clone(), "a".into(), "Drag A".into(), Some(plan(1.0)))
+            .unwrap();
+        assert!(input.open_by_mode(mode));
+        assert_eq!(input.queue.mode_grant(), Some(mode));
+        assert_eq!(input.card_display(&d), None, "{mode:?}: waiting");
+        assert_eq!(input.grant_display(&d), Some(1));
+        let (loan, _) = input.start_loan().expect("the drag runs");
+        assert_eq!(loan, id);
+        assert_eq!(input.card_display(&d), None, "{mode:?}: running");
+        assert_eq!(input.grant_display(&d), Some(1));
+        input.finish_loan(id, None, true);
+        input.tick();
+        settle(&mut input);
+        assert_eq!(input.card_display(&d), None, "{mode:?}: after");
+        if input.queue.grant().is_none() {
+            assert_eq!(input.grant_display(&d), None);
+        }
+    }
+    autonomy::set_mode(Mode::Ask);
+    let mut input = InputQueue::default();
+    input.register(1, &owner(1));
+    let a = input.owner(1, 1).unwrap();
+    let d = displays(&[1]);
+    let id = input
+        .submit(a, "a".into(), "Drag A".into(), Some(plan(1.0)))
+        .unwrap();
+    assert!(input.approve(input.queue.approval()));
+    assert_eq!(input.queue.mode_grant(), None);
+    assert_eq!(input.card_display(&d), Some(1), "the user's grant keeps it");
+    input.start_loan().expect("the drag runs");
+    assert_eq!(input.card_display(&d), Some(1));
+    input.finish_loan(id, None, true);
+    input.tick();
+    assert_eq!(input.card_display(&d), Some(1));
 }
 
 #[test]
