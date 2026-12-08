@@ -21,7 +21,6 @@ use anyhow::{Context, Result};
 const CARDS: &[(&str, &str, &str)] = &[
     ("crash-card", "crash", "crash-card-dismiss"),
     ("update-card", "update", "update-card-later"),
-    ("spaces-card", "spaces", "spaces-card-later"),
     ("report-card", "report", "report-card-later"),
     ("input-bar-keyboard", "bar", "input-bar-stop"),
     ("peek", "peek", "hide"),

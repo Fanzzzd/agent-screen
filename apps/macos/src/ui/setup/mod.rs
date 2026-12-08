@@ -101,9 +101,6 @@ pub struct Setup {
     pub reports_on: bool,
     /// Returned windows wait on the Transit Display (ADR 0031).
     pub transit_on: bool,
-    /// Every display shares one macOS Space ("Displays have separate
-    /// Spaces" off): a row says what that does and where to change it.
-    pub spaces_shared: bool,
     /// The bundle runs from the disk image, Downloads or a translocated
     /// copy: a banner asks to move it first.
     pub temporary: Option<Temporary>,
@@ -406,7 +403,6 @@ impl Setup {
             update: UpdateState::default(),
             reports_on: true,
             transit_on: false,
-            spaces_shared: false,
             temporary: None,
             moving: MoveStep::Idle,
             reset: ResetStep::Idle,
@@ -458,7 +454,6 @@ impl Setup {
         use crate::mac::colorsync::Helper;
         Facts {
             notifications_denied: self.notifications == notify::Auth::Denied,
-            spaces_shared: self.spaces_shared,
             aerospace_unset: aerospace_unset(self.aerospace),
             aerospace_pinned: !self.pinned.is_empty(),
             park_conflict: self.park_conflict(),

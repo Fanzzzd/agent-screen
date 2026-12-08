@@ -14,7 +14,6 @@ pub mod report_card;
 pub mod resumed_card;
 pub mod setup;
 pub mod shell;
-pub mod spaces_card;
 pub mod status;
 pub mod stream;
 pub mod theme;

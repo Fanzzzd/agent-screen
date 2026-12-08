@@ -217,8 +217,6 @@ struct Opened {
 struct Legacy {
     key: &'static str,
     path: PathBuf,
-    /// The file's being there is the record, as `{}`.
-    presence: bool,
     /// The record grants agents permissions (the Autonomy Mode). It is
     /// imported only into a database made for the first time, never into
     /// one made again after corruption or kept in memory beside one that
@@ -246,37 +244,31 @@ fn legacy_files(dir: &Path, scope: Scope, instance: Option<&str>) -> Vec<Legacy>
         Some(i) => format!("{stem}-{i}.json"),
         None => format!("{stem}.json"),
     };
-    let files: Vec<(&'static str, Option<String>, bool)> = match scope {
+    let files: Vec<(&'static str, Option<String>)> = match scope {
         Scope::Instance => vec![
-            ("autonomy", named("autonomy", ".json"), false),
-            ("transit", named("transit", ".json"), false),
-            ("reports", named("reports", ".json"), false),
-            ("update-channel", named("update-channel", ".json"), false),
-            ("update-told", named("update", ".json"), false),
-            (
-                "dismissed-phones",
-                named("dismissed-phones", ".json"),
-                false,
-            ),
-            ("spaces-noticed", named("spaces-noticed", ""), true),
-            ("desktop-picture", named("desktop-picture", ".txt"), false),
-            ("serials", Some(bare("serials")), false),
-            ("bad-units", Some(bare("bad-units")), false),
-            ("mirrors", Some(bare("mirrors")), false),
-            ("ledger", Some(bare("ledger")), false),
+            ("autonomy", named("autonomy", ".json")),
+            ("transit", named("transit", ".json")),
+            ("reports", named("reports", ".json")),
+            ("update-channel", named("update-channel", ".json")),
+            ("update-told", named("update", ".json")),
+            ("dismissed-phones", named("dismissed-phones", ".json")),
+            ("desktop-picture", named("desktop-picture", ".txt")),
+            ("serials", Some(bare("serials"))),
+            ("bad-units", Some(bare("bad-units"))),
+            ("mirrors", Some(bare("mirrors"))),
+            ("ledger", Some(bare("ledger"))),
         ],
         Scope::Machine => vec![
-            ("arrangements", Some("arrangements.json".into()), false),
-            ("identities", Some("identities.json".into()), false),
+            ("arrangements", Some("arrangements.json".into())),
+            ("identities", Some("identities.json".into())),
         ],
     };
     files
         .into_iter()
-        .filter_map(|(key, name, presence)| {
+        .filter_map(|(key, name)| {
             Some(Legacy {
                 key,
                 path: dir.join(name?),
-                presence,
                 grants: key == "autonomy",
                 stamp: key == "ledger",
             })
@@ -1132,12 +1124,9 @@ fn import_legacy(conn: &Connection, legacy: &[Legacy], import: Import) -> rusqli
         if file.grants && import == Import::NoGrants {
             continue;
         }
-        let text = if file.presence {
-            file.path.exists().then(|| "{}".to_string())
-        } else {
-            std::fs::read_to_string(&file.path).ok()
+        let Some(text) = std::fs::read_to_string(&file.path).ok() else {
+            continue;
         };
-        let Some(text) = text else { continue };
         let at = std::fs::metadata(&file.path)
             .and_then(|m| m.modified())
             .ok()

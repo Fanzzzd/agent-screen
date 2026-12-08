@@ -40,25 +40,3 @@ pub fn shared() -> bool {
     }
     shared
 }
-
-/// Whether the user has seen the Spaces card on this instance.
-pub fn noticed() -> bool {
-    crate::state::store()
-        .get::<agent_screen_store::records::SpacesNoticed>()
-        .is_some()
-}
-
-/// Remember that the user has seen the Spaces card: it doesn't come back.
-pub fn set_noticed() {
-    if !crate::state::store().put(&agent_screen_store::records::SpacesNoticed) {
-        log::warn!("spaces: couldn't remember the card was seen");
-    }
-}
-
-/// Open System Settings at Desktop & Dock, where Mission Control's
-/// "Displays have separate Spaces" is: on the user's click only.
-pub fn open_settings() {
-    let _ = std::process::Command::new("/usr/bin/open")
-        .arg("x-apple.systempreferences:com.apple.Desktop-Settings.extension")
-        .spawn();
-}

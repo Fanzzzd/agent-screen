@@ -1155,9 +1155,6 @@ fn debug_card(cx: &mut AsyncApp) -> Result<Value, ControlError> {
     let report = crate::ui::shell::current()
         .and_then(|shell| shell.read_with(cx, |shell, _| shell.debug_reports()).ok())
         .unwrap_or(Value::Null);
-    let spaces = crate::ui::shell::current()
-        .and_then(|shell| shell.read_with(cx, |shell, _| shell.debug_spaces()).ok())
-        .unwrap_or(Value::Null);
     let resumed = crate::ui::shell::current()
         .and_then(|shell| shell.read_with(cx, |shell, _| shell.debug_resumed()).ok())
         .unwrap_or(Value::Null);
@@ -1172,7 +1169,6 @@ fn debug_card(cx: &mut AsyncApp) -> Result<Value, ControlError> {
         "crash": crash,
         "resumed": resumed,
         "update": update,
-        "spaces": spaces,
         "width": width,
         "buttons": buttons,
         "queueHeight": crate::ui::help_card::queue_height(),

@@ -1311,10 +1311,6 @@ async fn create_display(
     } else if orphans.is_some() {
         out["note"] = json!(RESTARTED);
     }
-    // "Displays have separate Spaces" is off: what a desktop switch does.
-    if let Some(spaces) = reply.get("spaces").filter(|v| v.is_string()) {
-        out["spaces"] = spaces.clone();
-    }
     Ok(Output::Object(out))
 }
 

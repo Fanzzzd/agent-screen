@@ -857,14 +857,6 @@ async fn handle_one(
                 restore_turns(&core, id as DisplayId, &p, cx);
             }
             reply["autonomyMode"] = json!(crate::autonomy::mode().as_str());
-            // "Displays have separate Spaces" off: the agent hears it with
-            // each display, and the user once, on a card (spaces).
-            if off(cx, crate::mac::spaces::shared).await {
-                reply["spaces"] = json!(agent_screen_model::spaces::SHARED_NOTE);
-                if let Some(shell) = crate::ui::shell::current() {
-                    let _ = shell.update(cx, |shell, cx| shell.note_spaces(true, cx));
-                }
-            }
             Ok(reply)
         }
         "recordStart" => {

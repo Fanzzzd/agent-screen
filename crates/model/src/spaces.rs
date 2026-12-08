@@ -37,9 +37,6 @@ impl Facts {
     }
 }
 
-/// create_display's `spaces` note when the displays share one Space.
-pub const SHARED_NOTE: &str = "\"Displays have separate Spaces\" is off on this Mac, so this display shares one macOS Space with the user's screens. When the user switches desktops, Agent Screen moves your windows to the desktop the display then shows, and place_window brings a window on another desktop onto the display without switching Spaces. While the user is on a fullscreen Space, a window stays off the display until they leave fullscreen: tools then report it as on another Space, not closed. Agent Screen doesn't switch Spaces. The user can turn the setting on in System Settings > Desktop & Dock > Mission Control, then log out and back in";
-
 /// One display's Spaces as the window server lists them: its identifier
 /// (a display UUID, or "Main" for every display while they share one
 /// Space), the Space it shows, and its desktops the user can switch to
@@ -300,16 +297,5 @@ mod tests {
         assert!(!facts(None, None, Some(false)).shared());
         assert!(!facts(None, None, None).shared());
         assert!(!Facts::default().shared());
-    }
-
-    #[test]
-    fn the_note_names_the_setting_and_never_promises_a_switch() {
-        assert!(SHARED_NOTE.contains("Displays have separate Spaces"));
-        assert!(SHARED_NOTE.contains("Desktop & Dock > Mission Control"));
-        assert!(SHARED_NOTE.contains("doesn't switch Spaces"));
-        assert!(SHARED_NOTE.contains("log out"));
-        // Agents never send the user to switch desktops.
-        assert!(!SHARED_NOTE.contains("ask the user"));
-        assert!(SHARED_NOTE.contains("without switching Spaces"));
     }
 }

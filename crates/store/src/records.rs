@@ -110,21 +110,6 @@ impl Record for DismissedPhones {
     }
 }
 
-/// The user has seen the Spaces card: the record's being there.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SpacesNoticed;
-
-impl Record for SpacesNoticed {
-    const KEY: &'static str = "spaces-noticed";
-    const SCOPE: Scope = Scope::Instance;
-    fn decode(_: &str) -> Option<Self> {
-        Some(SpacesNoticed)
-    }
-    fn encode(&self) -> String {
-        "{}".into()
-    }
-}
-
 /// The wallpaper Agent Displays wear, as `wallpaper::Choice::as_str` says
 /// it: plain text, not JSON.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
