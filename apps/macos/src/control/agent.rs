@@ -1835,7 +1835,7 @@ async fn handle_one(
         }
         // The user answered the Help Request in the conversation, and the
         // agent relays their words: the request ends as Continue, as the
-        // card's button ends it (ADR 0013, ADR 0015).
+        // card's button ends it (ADR 0011, ADR 0015).
         "answerHelp" => {
             let id = display(&core, &p, true, cx)?;
             let words = p

@@ -34,8 +34,8 @@ pub const REPO: &str = "Fanzzzd/agent-screen";
 /// The tag of the rolling pre-release Nightly builds go up as.
 pub const NIGHTLY_TAG: &str = "nightly";
 
-/// Which feed Sparkle reads (rule 7). Kept per instance in
-/// `update-channel-<instance>.json`.
+/// Which feed Sparkle reads (rule 7). Kept per instance in the
+/// `update-channel` record of the store.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Channel {
     /// Releases: the latest GitHub release's `appcast.xml`.

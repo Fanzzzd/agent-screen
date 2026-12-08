@@ -400,7 +400,7 @@ pub fn channel() -> Channel {
     *cached.get_or_insert_with(load_channel)
 }
 
-/// Settings' Stable or Nightly: kept in `update-channel-<instance>.json`,
+/// Settings' Stable or Nightly: kept in the `update-channel` record,
 /// and read by Sparkle's next check. Switching to Nightly checks at once,
 /// so the latest nightly downloads without waiting hours. Switching back to
 /// Stable drops any pending Nightly install block so the idle timer or

@@ -4,7 +4,7 @@ Agents' browser windows used to open in the user's own browser process. When the
 
 When `launch_app` targets a Chromium browser verified for it, Agent Screen runs a separate process of that browser for agents. The process has its own `--user-data-dir`, and Agent Screen starts it with the private DevTools pipe (ADR 0010). It is never the user's front app, so posted clicks and keys reach it while the user works in their own process, and web drags and selects work through the pipe.
 
-Status: proposed.
+Accepted, 2026-11-19. Shipped for Google Chrome, the only entry of `agent_browser::VERIFIED`. Dia gets no agents' instance (2026-11-23, below).
 
 ## The rule
 

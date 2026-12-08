@@ -1,4 +1,4 @@
-//! Window Authorization on a real window (ADR 0013): a stage session
+//! Window Authorization on a real window (ADR 0011): a stage session
 //! starts Field on a user stand-in stage, and the target session takes it
 //! through the conversation and the session grant, never through a card it
 //! didn't need. The script checks:

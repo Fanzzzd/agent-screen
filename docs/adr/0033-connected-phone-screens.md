@@ -44,7 +44,7 @@ None of them warps the pointer, activates an app or raises a window on the user'
 Attaching runs `phone::decide_access`:
 
 - A phone another Agent Session holds always asks on the Phone Access Request card, in every mode.
-- Otherwise the user's explicit instruction in chat, relayed by the agent as `user_instruction`, replaces the confirmation click in every mode, as it does for windows and Takeovers (ADR 0025). Agent Screen checks it with `access::user_instruction` (non-empty, at most 300 characters), logs it, and the phone's Viewer and Peek tile show it on hover. It allows a Kept phone too.
+- Otherwise the user's explicit instruction in chat, relayed by the agent as `user_instruction`, replaces the confirmation click in every mode, as it does for windows and Takeovers (ADR 0011, ADR 0025). Agent Screen checks it with `access::user_instruction` (non-empty, at most 300 characters), logs it, and the phone's Viewer and Peek tile show it on hover. It allows a Kept phone too.
 - Without an instruction, a phone the user declined or disconnected (Kept) asks. Ask shows the Phone Access Request card for every phone. Auto attaches a simulator or emulator at once, and a physical phone at once only while the user's hands are At Rest. YOLO attaches at once.
 
 Clicking, dragging, scrolling, typing or pressing a key in the phone's Viewer, or Take Over there, starts a Takeover: agent input fails with a `takeover` error until the user presses Let … Continue or the agent relays their words through `request_control`. A phone's Takeover has no Done Signals (ADR 0027): `request_control` with `resume` is refused with `noSignal`.

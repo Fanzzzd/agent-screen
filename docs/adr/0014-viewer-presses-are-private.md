@@ -1,6 +1,6 @@
 # The Viewer's presses are private
 
-Accepted, 2026-11-12. Superseded by [ADR 0029](0029-the-users-pointer-goes-through-the-viewer.md): the user's pointer goes through the Viewer as native input, so no press needs to be private. This ADR describes the Viewer until that ships.
+Accepted, 2026-11-12, and still how the Viewer works: `apps/macos/src/mac/viewer_input.rs` forwards the user's input and installs the private-press tap. [ADR 0029](0029-the-users-pointer-goes-through-the-viewer.md) replaces it once Viewer Passthrough's macOS side ships: the user's pointer then goes through the Viewer as native input, so no press needs to be private.
 
 A press the user makes in the Viewer is a real mouse event. WindowServer routes it to Agent Screen, and it also reaches every other app's NSEvent global monitor as a press outside that app. Qt closes a pop-up on such a press while its parent isn't active (qtbase 5.15, `qcocoawindow.mm`, "Close popup when clicking outside it"). An app on an Agent Display is never active. So when the user clicked a contact in WeCom's search results through the Viewer, the list closed before Agent Screen hit-tested the click, and the click went to the chat row under the list.
 
