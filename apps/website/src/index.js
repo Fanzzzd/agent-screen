@@ -1,8 +1,12 @@
 // Serves the static site, sends www.agentscreen.app to the apex and plain http to https,
 // and answers byte ranges for the films, which Safari needs to play MP4.
-// A /media/ or /styles.css URL with ?v= names one version of the file (scripts/version-media.mjs writes them),
-// so browsers may keep it for a year.
+// A /media/, /styles.css or /analytics.js URL with ?v= names one version of the file
+// (scripts/version-media.mjs writes them), so browsers may keep it for a year.
+// /ingest/ forwards the site's cookie-free analytics to PostHog's EU region (public/analytics.js).
 const VERSIONED = "public, max-age=31536000, immutable";
+const VERSIONED_FILES = new Set(["/styles.css", "/analytics.js"]);
+const POSTHOG_API = "eu.i.posthog.com";
+const POSTHOG_ASSETS = "eu-assets.i.posthog.com";
 
 // Every answer, redirects and 404s included, carries these.
 const SAFE_HEADERS = {
@@ -11,7 +15,7 @@ const SAFE_HEADERS = {
 };
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const onWww = url.hostname === "www.agentscreen.app";
     // Cloudflare's edge reports the visitor's scheme here; wrangler dev doesn't.
@@ -21,10 +25,11 @@ export default {
       url.protocol = "https:";
       return finish(Response.redirect(url.toString(), 301));
     }
+    if (url.pathname === "/ingest" || url.pathname.startsWith("/ingest/")) return ingest(request, url, ctx);
     const versioned = url.searchParams.has("v");
     if (!url.pathname.startsWith("/media/")) {
       const res = await env.ASSETS.fetch(request);
-      return finish(res, versioned && url.pathname === "/styles.css");
+      return finish(res, versioned && VERSIONED_FILES.has(url.pathname));
     }
     const range = request.headers.get("range");
     // Ask for the whole file, but keep the revalidation headers so a repeat visit gets a 304.
@@ -39,6 +44,51 @@ export default {
     return finish(byteRange(await full.arrayBuffer(), range, headers), versioned);
   },
 };
+
+// PostHog's script and remote config come from its asset host and are kept in the edge cache.
+// Everything else (events, flags) goes to its API host with the visitor's IP in X-Forwarded-For,
+// which cookieless mode hashes server-side to tell visitors apart, and never with a cookie.
+async function ingest(request, url, ctx) {
+  const path = url.pathname.slice("/ingest".length) || "/";
+  const pathWithParams = path + url.search;
+  if (path.startsWith("/static/") || path.startsWith("/array/")) {
+    const cache = typeof caches !== "undefined" ? caches.default : undefined;
+    const cacheable = cache && request.method === "GET";
+    if (cacheable) {
+      const hit = await cache.match(request).catch(() => undefined);
+      if (hit) return ingestFinish(hit);
+    }
+    const originRes = await fetch(`https://${POSTHOG_ASSETS}${pathWithParams}`, {
+      method: request.method === "HEAD" ? "HEAD" : "GET",
+      headers: { host: POSTHOG_ASSETS, "accept-encoding": request.headers.get("accept-encoding") || "gzip, br" },
+    });
+    const res = new Response(originRes.body, { status: originRes.status, headers: new Headers(originRes.headers) });
+    res.headers.set("x-content-type-options", "nosniff");
+    if (cacheable && originRes.status === 200) ctx?.waitUntil(cache.put(request, res.clone()).catch(() => {}));
+    return ingestFinish(res);
+  }
+  const originHeaders = new Headers(request.headers);
+  originHeaders.delete("cookie");
+  originHeaders.set("host", POSTHOG_API);
+  const clientIp = request.headers.get("cf-connecting-ip");
+  if (clientIp) originHeaders.set("x-forwarded-for", clientIp);
+  const hasBody = request.method !== "GET" && request.method !== "HEAD";
+  const originRes = await fetch(`https://${POSTHOG_API}${pathWithParams}`, {
+    method: request.method,
+    headers: originHeaders,
+    body: hasBody ? await request.arrayBuffer() : null,
+    redirect: "manual",
+  });
+  return ingestFinish(originRes);
+}
+
+// The proxy's answers carry the safe headers, drop any cookie PostHog might set, and stay out of search.
+function ingestFinish(res) {
+  const out = finish(res);
+  out.headers.delete("set-cookie");
+  out.headers.set("x-robots-tag", "noindex");
+  return out;
+}
 
 // Copies the answer with the safe headers, noindex on a 404, and the year-long cache for a versioned file.
 function finish(res, versioned = false) {

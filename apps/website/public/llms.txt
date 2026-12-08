@@ -45,7 +45,7 @@ Supported clients (14): Claude Code, Codex, Cursor, Claude Desktop, Antigravity,
 - Takeover: click into an Agent Display to pause the agent and drive it directly; resumes only when you hand control back or the agent sees its step done.
 - Help Request: an agent stuck on a login or captcha drops a card under the menu bar icon; answer with Take Over, Continue, Reply, or Give a Window.
 - Handover: drag your own window onto the Viewer or grant window access; handed-over windows return to their original spot when done.
-- Window recovery: closed, minimized, hidden, and other-Space windows come to the agent's display by themselves in every Autonomy Mode.
+- Window recovery: closed, minimized, hidden, and other-Space windows come to the agent's display by themselves in every Autonomy Mode; Protected Apps (while No restrictions is off), Kept Windows, and windows the user took back still ask.
 - Window Turn and App Turn: several agent sessions share one Mac app without a card.
 - Google Chrome launched by an agent runs as a separate instance on its own profile.
 - Connected phone screens through use_display: Android (ADB), USB iPhone (WebDriverAgent), iPhone Mirroring, iOS Simulator.
@@ -58,6 +58,7 @@ Supported clients (14): Claude Code, Codex, Cursor, Claude Desktop, Antigravity,
 
 - Runs locally on your Mac with no telemetry. Checks GitHub for updates through Sparkle at launch and every 4 hours; an optional Nightly channel installs daily builds.
 - App state lives in local SQLite databases; the Autonomy setting carries an HMAC seal whose key is in the login keychain.
+- This website (agentscreen.app), not the app, uses cookie-free EU-hosted PostHog analytics proxied through agentscreen.app/ingest to count page visits, guide traffic, and install link clicks. No cookies, no local storage, no session recordings; Do Not Track and Global Privacy Control turn it off.
 - Not a security sandbox: the agent drives real apps on your Mac. Use a VM if you need OS isolation.
 - Uses private macOS APIs (SkyLight, CGVirtualDisplay), so it cannot be distributed on the Mac App Store and future macOS updates may break it.
 - Copy, paste, and undo keyboard shortcuts do not work in background apps; agents use accessibility text tools instead.

@@ -30,6 +30,7 @@
 <link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="stylesheet" href="/styles.css?v=0b2f1db41f">
+<script defer src="/analytics.js?v=661f6b78e4"></script>
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -175,7 +176,7 @@
             </tbody>
           </table>
         </div>
-        <p>A window that isn't on your screen is not a crossing. When an agent calls <code>place_window</code> or <code>launch_app</code>, a window that is closed, minimized, hidden or on another Space comes to its display by itself, in every mode, Ask included, with no card. A window another agent session holds moves by Window Turn in every mode (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0030-sessions-take-turns-at-a-window.md">ADR 0030</a>).</p>
+        <p>A window that isn't on your screen is not a crossing. When an agent calls <code>place_window</code> or <code>launch_app</code>, a window that is closed, minimized, hidden or on another Space comes to its display by itself, in every mode, Ask included, with no card. A Protected App's window (while No restrictions is off), a Kept Window and a window you took back still ask. The front app's minimized window and a hidden app with other visible windows stay where they are, since taking them would take your typing or show windows on your screen. A window another agent session holds moves by Window Turn in every mode (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0030-sessions-take-turns-at-a-window.md">ADR 0030</a>), except a Protected App's window, which asks while No restrictions is off, and a window on a Review Display, which asks in Ask and Auto and moves at once in YOLO.</p>
       </section>
 
       <section id="auto">

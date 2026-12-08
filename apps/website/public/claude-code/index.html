@@ -30,6 +30,7 @@
 <link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="stylesheet" href="/styles.css?v=0b2f1db41f">
+<script defer src="/analytics.js?v=661f6b78e4"></script>
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -183,8 +184,8 @@
         <h2>5. Less asking: Autonomy Modes, window recovery and phones</h2>
         <ul>
           <li><strong>Autonomy Modes.</strong> In <strong>Ask</strong>, the default, Claude Code asks before it takes one of your windows, your mouse or your keyboard. <strong>Auto</strong> takes a window you haven't used for two minutes and uses your mouse and keyboard after five seconds of rest, stopping at your touch. <strong>YOLO</strong> takes them at once and stays on until you pick another mode or press <kbd>⌃⌥⌘.</kbd>. Only your click in Agent Screen changes the mode; Claude Code can't. See <a href="/autonomy/">Ask, Auto and YOLO</a>.</li>
-          <li><strong>Window recovery.</strong> When Claude Code calls <code>place_window</code> or <code>launch_app</code>, a window that is closed, minimized, hidden or on another Space comes to its display by itself, in every mode, with no card. Your screen and your Space stay as they are.</li>
-          <li><strong>Window Turn.</strong> Parallel Claude Code sessions that need the same app take turns at its windows with no card. A session that wants another session's window waits until the holder says it is done, marks it free, promises a yield, or makes no call on it for 30 seconds.</li>
+          <li><strong>Window recovery.</strong> When Claude Code calls <code>place_window</code> or <code>launch_app</code>, a window that is closed, minimized, hidden or on another Space comes to its display by itself, in every mode, with no card. A Protected App's window (while No restrictions is off), a Kept Window and a window you took back still ask. The front app's minimized window and a hidden app with other visible windows stay where they are, so your screen and your Space stay as they are.</li>
+          <li><strong>Window Turn.</strong> Parallel Claude Code sessions that need the same app take turns at its windows with no card. A session that wants another session's window waits until the holder says it is done, marks it free, promises a yield, or makes no call on it for 30 seconds. Two windows still ask: a Protected App's window, while No restrictions is off, and a window on a Review Display, which asks in Ask and Auto and moves at once in YOLO.</li>
           <li><strong>Phones.</strong> Claude Code can attach to a connected Android phone or emulator, a USB iPhone, iPhone Mirroring or a booted iOS Simulator with <code>use_display</code>, then tap, swipe and type with the same tools. See <a href="/phone-screens/">phone screens</a>.</li>
         </ul>
       </section>

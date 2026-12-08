@@ -30,6 +30,7 @@
 <link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="stylesheet" href="/styles.css?v=0b2f1db41f">
+<script defer src="/analytics.js?v=661f6b78e4"></script>
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -188,7 +189,7 @@ startup_timeout_sec = 30</code></pre>
         <h2>5. Parallel Codex threads in one app</h2>
         <p>Two Codex threads can need the same app: one watches WeCom or Slack for hours while the other sends a report. They take turns with no card, in every Autonomy Mode (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0030-sessions-take-turns-at-a-window.md">ADR 0030</a>):</p>
         <ul>
-          <li><strong>Window Turn.</strong> A thread that wants another thread's window waits in line. The window moves when the holder says it is done with it, marks it free because it is only watching, promises a yield (<code>in_seconds</code> or <code>at_step_end</code>), or makes no call on it for 30 seconds. Nothing a thread is typing is cut short, and a window taken from a thread that wasn't done goes back to it by itself.</li>
+          <li><strong>Window Turn.</strong> A thread that wants another thread's window waits in line. The window moves when the holder says it is done with it, marks it free because it is only watching, promises a yield (<code>in_seconds</code> or <code>at_step_end</code>), or makes no call on it for 30 seconds. Nothing a thread is typing is cut short, and a window taken from a thread that wasn't done goes back to it by itself. Two windows still ask: a Protected App's window, while No restrictions is off, and a window on a Review Display, which asks in Ask and Auto and moves at once in YOLO.</li>
           <li><strong>App Turn.</strong> Threads that each have their own window of one app, such as two WeCom chat windows, send it input one at a time. A thread that finds the app busy waits up to 15 seconds, then hears which session is using it and that nothing was sent.</li>
           <li><strong>Google Chrome.</strong> <code>launch_app</code> starts a separate Chrome instance for agents on its own profile, in <code>~/Library/Application Support/Agent Screen/Browser Profiles</code>. All agent sessions share that profile and its sign-ins; your own Chrome profile stays untouched (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0022-agents-get-their-own-browser-instance.md">ADR 0022</a>).</li>
         </ul>

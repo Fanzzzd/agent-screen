@@ -32,6 +32,7 @@
 <link rel="preload" as="image" href="/media/hero.webp?v=fcb02548e0" type="image/webp" media="(min-width: 601px)" fetchpriority="high">
 <link rel="preload" as="image" href="/media/hero-m.webp?v=8085a60bce" type="image/webp" media="(max-width: 600px)" fetchpriority="high">
 <link rel="stylesheet" href="/styles.css?v=0b2f1db41f">
+<script defer src="/analytics.js?v=661f6b78e4"></script>
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -117,7 +118,7 @@
           "name": "Is Agent Screen private, and is it a security sandbox?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Agent Screen runs locally on your Mac and collects no telemetry. It checks GitHub for updates through Sparkle at launch and every 4 hours, and installs releases only unless you choose the Nightly channel in Settings. Web Preview listens on 127.0.0.1 only, agents connect over a socket only your user account can open, and app state stays in local SQLite databases. It is not a security sandbox: the agent drives your real apps with your accounts. Use a VM if you need OS isolation."
+            "text": "Agent Screen runs locally on your Mac and collects no telemetry. It checks GitHub for updates through Sparkle at launch and every 4 hours, and installs releases only unless you choose the Nightly channel in Settings. Web Preview listens on 127.0.0.1 only, agents connect over a socket only your user account can open, and app state stays in local SQLite databases. This website, agentscreen.app, counts page visits, guide traffic and install link clicks with cookie-free PostHog analytics hosted in the EU and proxied through agentscreen.app/ingest: no cookies, no local storage, no session recordings, and nothing at all when your browser sends Do Not Track or Global Privacy Control. It is not a security sandbox: the agent drives your real apps with your accounts. Use a VM if you need OS isolation."
           }
         },
         {
@@ -299,7 +300,7 @@
       <li><h3><a href="/autonomy/">Autonomy Modes: Ask, Auto and YOLO</a></h3><p>Ask, the default, asks for each window, your mouse or your keyboard. Auto takes what you have left alone and stops at your touch. YOLO takes them at once. Only your click in Agent Screen changes the mode, and the setting is sealed with a key in your login keychain.</p></li>
       <li><h3><a href="/phone-screens/">Connected phone screens (iOS and Android)</a></h3><p>Agents attach to an Android device or emulator, a USB iPhone, iPhone Mirroring or a booted iOS Simulator with <code>use_display</code>, then tap, swipe and type with the tools they already use. Phones show live in Peek and open in the Viewer.</p></li>
       <li><h3>Window Turn and App Turn</h3><p>Two agents can share WeCom, Slack or Chrome: one watches it for hours, the other sends a report. They take turns at a window, and at an app's input, with no card, so one agent's text never lands in the other's window.</p></li>
-      <li><h3>Automatic window recovery</h3><p>A window that is closed, minimized, hidden or on another Space comes to the agent's display by itself, in every Autonomy Mode, Ask included, with no card. Your screen and your Space stay as they are.</p></li>
+      <li><h3>Automatic window recovery</h3><p>A window that is closed, minimized, hidden or on another Space comes to the agent's display by itself, in every Autonomy Mode, Ask included, with no card. A Protected App's window (while No restrictions is off), a Kept Window and a window you took back still ask. The front app's minimized window and a hidden app with other visible windows stay where they are, so your typing and your screen stay yours.</p></li>
       <li><h3>Dedicated Chrome profile, shared browsers</h3><p>Google Chrome started by an agent runs as a separate instance on its own profile, so agents never touch your profile and your browsing never stops theirs. In a browser you share, such as Dia, your keys stay in your window.</p></li>
       <li><h3>Menus, controls, and waiting without polling</h3><p>Agents press buttons and pick menu items by name through accessibility, so a press still lands after the window moves. <code>wait_for_change</code> returns only what changed, instead of a sleep and another screenshot.</p></li>
       <li><h3>Input Queue</h3><p>When background input can't do a drag or a click, the agent asks to use your pointer, and nothing runs until you press Allow. The red glow shows while it may; move the mouse or press a key to take it back. Auto and YOLO show the bar and the glow, with no card under the menu bar.</p></li>
@@ -354,6 +355,7 @@
       <h2>Privacy</h2>
       <p>Agent Screen runs on your Mac and collects no telemetry. It checks GitHub for updates at launch and every 4 hours, through Sparkle. The Web Preview listens on 127.0.0.1 only, so other machines can't open it. Agents reach Agent Screen through a socket only your user account can open, and a session can only see and drive its own display.</p>
       <p>App state stays in local SQLite databases. The Autonomy setting is sealed with a key in your login keychain, so a script or an agent's shell that edits it gets Ask on the next launch.</p>
+      <p>This website is separate from the app. agentscreen.app counts page visits, guide traffic and install link clicks with cookie-free PostHog analytics hosted in the EU and proxied through <code>agentscreen.app/ingest</code>. It sets no cookies, writes nothing to local storage, records no sessions, and sends nothing when your browser asks for Do Not Track or Global Privacy Control.</p>
     </div>
     <div>
       <h2>Limits</h2>
@@ -457,7 +459,7 @@
       <details class="faq-item">
         <summary>Is Agent Screen private, and is it a security sandbox?</summary>
         <div class="faq-body">
-          <p>Agent Screen runs locally on your Mac and collects no telemetry. It checks GitHub for updates through Sparkle at launch and every 4 hours, and installs releases only unless you choose the <strong>Nightly</strong> channel in Settings. Web Preview listens on <code>127.0.0.1</code> only, agents connect over a socket only your user account can open, and app state stays in local SQLite databases. It is not a security sandbox: the agent drives your real apps with your accounts. Use a VM if you need OS isolation.</p>
+          <p>Agent Screen runs locally on your Mac and collects no telemetry. It checks GitHub for updates through Sparkle at launch and every 4 hours, and installs releases only unless you choose the <strong>Nightly</strong> channel in Settings. Web Preview listens on <code>127.0.0.1</code> only, agents connect over a socket only your user account can open, and app state stays in local SQLite databases. This website, agentscreen.app, counts page visits, guide traffic and install link clicks with cookie-free PostHog analytics hosted in the EU and proxied through agentscreen.app/ingest: no cookies, no local storage, no session recordings, and nothing at all when your browser sends Do Not Track or Global Privacy Control. It is not a security sandbox: the agent drives your real apps with your accounts. Use a VM if you need OS isolation.</p>
         </div>
       </details>
       <details class="faq-item">

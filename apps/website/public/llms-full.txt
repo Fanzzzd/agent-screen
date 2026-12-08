@@ -54,14 +54,14 @@ AS="/Applications/Agent Screen.app/Contents/MacOS/AgentScreen"
 | Claude Desktop | claude-desktop | ~/Library/Application Support/Claude/claude_desktop_config.json | mcpServers: command, args; quit and reopen |
 | Antigravity (app and agy CLI) | antigravity | ~/.gemini/config/mcp_config.json (Antigravity 1: ~/.gemini/antigravity/mcp_config.json) | mcpServers: command, args |
 | Gemini CLI | gemini-cli | ~/.gemini/settings.json | mcpServers: command, args, timeout: 700000 |
-| OpenCode | opencode | ~/.config/opencode/opencode.jsonc if it exists, else opencode.json | mcp.servers: type "local", command [path, "mcp"] |
+| OpenCode | opencode | $XDG_CONFIG_HOME/opencode/opencode.jsonc if it exists, else opencode.json ($XDG_CONFIG_HOME defaults to ~/.config) | mcp.servers: type "local", command [path, "mcp"] |
 | VS Code, VS Code Insiders, Copilot CLI | vscode | ~/.copilot/mcp-config.json, or $COPILOT_HOME/mcp-config.json | mcpServers: type "stdio", command, args, tools ["*"] |
 | Windsurf | windsurf | ~/.codeium/windsurf/mcp_config.json | mcpServers: command, args |
 | Devin (Desktop and CLI) | devin | ~/.config/devin/mcp_config.json | mcpServers: command, args |
 | Zed | zed | ~/.config/zed/settings.json | context_servers: command, args, env |
 | Cline (VS Code extension) | cline | ~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json | mcpServers: command, args, timeout: 700 |
 | Roo Code (VS Code extension) | roo-code | ~/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json | mcpServers: command, args, timeout: 700 |
-| Goose | goose | ~/.config/goose/config.yaml | extensions.agent-screen: type stdio, name, cmd, args, enabled, envs, env_keys, timeout: 700 |
+| Goose | goose | $XDG_CONFIG_HOME/goose/config.yaml, default ~/.config/goose/config.yaml | extensions.agent-screen: type stdio, name, cmd, args, enabled, envs, env_keys, timeout: 700 |
 
 Common entry for clients not in the table:
 
@@ -111,8 +111,8 @@ The app answers MCP versions 2024-11-05 through 2026-07-28, using rmcp 3.5. A 20
 - Displays: one `CGVirtualDisplay` per agent session, up to four per session. Subagents of one session share its display.
 - Input: clicks and keys go straight to the target app's process through SkyLight (`SLEventPostToPid`) with a focus-without-raise handshake ported from trycua/cua, so the user's pointer never moves (ADR 0001). Accessibility actions press controls by identity.
 - New windows: a new window of an app the agent started goes to the agent's display if the display was driven in the last 3 seconds and the user did not act in that app meanwhile (30 seconds after a launch). A window the user opens stays on their screen (ADR 0007).
-- Window recovery: `place_window` and `launch_app` bring a closed, minimized, hidden, or other-Space window onto the agent's display in every Autonomy Mode, with no card. Protected Apps, Kept Windows, and windows the user took back still take a Window Request.
-- Window Turn: sessions take turns at a window with no card. The window moves when the holder says it is done, marks it free, promises a yield, or makes no call on it for 30 seconds. App Turn: sessions with their own windows of one app send it input one at a time (ADR 0030).
+- Window recovery: `place_window` and `launch_app` bring a closed, minimized, hidden, or other-Space window onto the agent's display in every Autonomy Mode, with no card. A Protected App's window (while No restrictions is off), a Kept Window, and a window the user took back still take a Window Request. The front app's minimized window and a hidden app with other visible windows stay where they are, since taking them would take the user's typing or show windows on their screen.
+- Window Turn: sessions take turns at a window with no card. The window moves when the holder says it is done, marks it free, promises a yield, or makes no call on it for 30 seconds. A Protected App's window still takes a Window Request while No restrictions is off, and a Review Display's window does in Ask and Auto; YOLO moves a Review Display's window at once. App Turn: sessions with their own windows of one app send it input one at a time (ADR 0030).
 - Browsers: Google Chrome launched by an agent runs as a separate instance on its own profile in ~/Library/Application Support/Agent Screen/Browser Profiles, shared by all agent sessions (ADR 0022).
 - Parking: Agent Displays park off a top corner of the user's screens, on the side away from a Universal Control link (ADR 0026, ADR 0034).
 - State: SQLite databases in WAL mode in the state folder, mode 0600 (ADR 0035).
@@ -146,7 +146,8 @@ An agent calls `use_display` with `phone` ("any", a phone id, part of its name, 
 - Refused on a phone: `mouse_move`, split presses, `hold_key`, `wait_for_change`, `place_window`, `set_disposition`, `window_access`, `record_display`, the Input Queue.
 - None of the backends warps the Mac's pointer, activates an app, or raises a window. An agent's input to iPhone Mirroring or a Simulator is refused while that app is the user's front app.
 - Peek shows each phone live. In the Viewer, the user's taps, drags, scrolls, keys, Home or Back (Android), and side keys go to the phone and start a Takeover.
-- Access: Ask shows the Phone Access Request card for every phone; Auto attaches a simulator or emulator at once and a physical phone only while the user is at rest; YOLO attaches at once. A phone another session holds always asks.
+- Access: Ask shows the Phone Access Request card for every phone; Auto attaches a simulator or emulator at once and a physical phone only while the user is at rest; YOLO attaches at once. A phone another live session holds always asks on the card, and `user_instruction` can't skip it: only the user's answer on the card moves it. For any other phone, the user's explicit chat instruction relayed as `user_instruction` replaces the confirmation click, a declined or disconnected phone included.
+- Phone keys for `computer` `key` include home, back, recents, power, lock, volume_up, volume_down, mute, enter, backspace, tab, escape, and the arrows.
 
 ## User controls
 
@@ -162,6 +163,7 @@ An agent calls `use_display` with `phone` ("any", a phone id, part of its name, 
 
 - No telemetry. Network use: Sparkle update checks to GitHub at launch and every 4 hours. Bug reports leave the Mac only when the user opens one on GitHub.
 - Agents reach the app through a socket only the user's account can open. A session sees and drives only its own displays.
+- The website agentscreen.app is separate from the app: it uses cookie-free PostHog analytics hosted in the EU, proxied through agentscreen.app/ingest, to count page visits, guide traffic, and install link clicks. It sets no cookies, writes no local storage, records no sessions, and sends nothing when the browser sends Do Not Track or Global Privacy Control.
 
 ## Known limits
 

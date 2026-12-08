@@ -30,6 +30,7 @@
 <link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="stylesheet" href="/styles.css?v=0b2f1db41f">
+<script defer src="/analytics.js?v=661f6b78e4"></script>
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -144,14 +145,14 @@
               <tr><td>Claude Desktop</td><td><code>claude-desktop</code></td><td><code>~/Library/Application Support/Claude/claude_desktop_config.json</code></td><td><code>mcpServers</code>: <code>command</code>, <code>args</code>; quit and reopen</td></tr>
               <tr><td>Antigravity (app and <code>agy</code> CLI)</td><td><code>antigravity</code> (also <code>antigravity-ide</code>, <code>antigravity-cli</code>)</td><td><code>~/.gemini/config/mcp_config.json</code>; Antigravity 1 used <code>~/.gemini/antigravity/mcp_config.json</code></td><td><code>mcpServers</code>: <code>command</code>, <code>args</code></td></tr>
               <tr><td>Gemini CLI</td><td><code>gemini-cli</code></td><td><code>~/.gemini/settings.json</code></td><td><code>mcpServers</code>: <code>command</code>, <code>args</code>, <code>timeout: 700000</code></td></tr>
-              <tr><td>OpenCode</td><td><code>opencode</code></td><td><code>~/.config/opencode/opencode.jsonc</code> if it exists, else <code>opencode.json</code></td><td><code>mcp.servers</code>: <code>type: "local"</code>, <code>command: [&lt;path&gt;, "mcp"]</code></td></tr>
+              <tr><td>OpenCode</td><td><code>opencode</code></td><td><code>$XDG_CONFIG_HOME/opencode/opencode.jsonc</code> if it exists, else <code>opencode.json</code>; <code>$XDG_CONFIG_HOME</code> defaults to <code>~/.config</code></td><td><code>mcp.servers</code>: <code>type: "local"</code>, <code>command: [&lt;path&gt;, "mcp"]</code></td></tr>
               <tr><td>VS Code, VS Code Insiders and Copilot CLI</td><td><code>vscode</code> (also <code>vscode-insiders</code>, <code>copilot</code>)</td><td><code>~/.copilot/mcp-config.json</code>, or <code>$COPILOT_HOME/mcp-config.json</code></td><td><code>mcpServers</code>: <code>type: "stdio"</code>, <code>command</code>, <code>args</code>, <code>tools: ["*"]</code></td></tr>
               <tr><td>Windsurf</td><td><code>windsurf</code></td><td><code>~/.codeium/windsurf/mcp_config.json</code></td><td><code>mcpServers</code>: <code>command</code>, <code>args</code></td></tr>
               <tr><td>Devin (Desktop and CLI)</td><td><code>devin</code></td><td><code>~/.config/devin/mcp_config.json</code></td><td><code>mcpServers</code>: <code>command</code>, <code>args</code></td></tr>
               <tr><td>Zed</td><td><code>zed</code></td><td><code>~/.config/zed/settings.json</code></td><td><code>context_servers</code>: <code>command</code>, <code>args</code>, <code>env</code></td></tr>
               <tr><td>Cline (VS Code extension)</td><td><code>cline</code></td><td><code>~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json</code></td><td><code>mcpServers</code>: <code>command</code>, <code>args</code>, <code>timeout: 700</code></td></tr>
               <tr><td>Roo Code (VS Code extension)</td><td><code>roo-code</code></td><td><code>~/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json</code></td><td><code>mcpServers</code>: <code>command</code>, <code>args</code>, <code>timeout: 700</code></td></tr>
-              <tr><td>Goose</td><td><code>goose</code></td><td><code>~/.config/goose/config.yaml</code></td><td><code>extensions.agent-screen</code>: <code>type: stdio</code>, <code>name</code>, <code>cmd</code>, <code>args</code>, <code>enabled</code>, <code>envs</code>, <code>env_keys</code>, <code>timeout: 700</code></td></tr>
+              <tr><td>Goose</td><td><code>goose</code></td><td><code>$XDG_CONFIG_HOME/goose/config.yaml</code>, default <code>~/.config/goose/config.yaml</code></td><td><code>extensions.agent-screen</code>: <code>type: stdio</code>, <code>name</code>, <code>cmd</code>, <code>args</code>, <code>enabled</code>, <code>envs</code>, <code>env_keys</code>, <code>timeout: 700</code></td></tr>
             </tbody>
           </table>
         </div>
@@ -273,7 +274,7 @@ startup_timeout_sec = 30</code></pre>
 
           <div class="client-card">
             <h3>Goose</h3>
-            <p>Under <code>extensions:</code> in <code>~/.config/goose/config.yaml</code>. <code>mcp install</code> changes only Agent Screen's lines there, and leaves the file for you to edit when anything else would change.</p>
+            <p>Under <code>extensions:</code> in <code>$XDG_CONFIG_HOME/goose/config.yaml</code>, by default <code>~/.config/goose/config.yaml</code>. <code>mcp install</code> changes only Agent Screen's lines there, and leaves the file for you to edit when anything else would change.</p>
             <div class="code">
               <div class="code-bar"><span>config.yaml</span><button class="copy" type="button" data-copy="extensions:&#10;  agent-screen:&#10;    type: stdio&#10;    name: agent-screen&#10;    cmd: &quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot;&#10;    args: [mcp]&#10;    enabled: true&#10;    envs: {}&#10;    env_keys: []&#10;    timeout: 700">Copy</button></div>
               <pre><code>extensions:
