@@ -91,39 +91,44 @@ impl AppState {
 /// Why a window off screen stays where the user put it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// The user hid its app.
+    /// Its app is hidden, and showing it would bring other windows of it
+    /// back onto the user's screen.
     AppHidden,
     /// It isn't minimized: on another Space, or kept out of sight.
     NotMinimized,
-    /// Its app is the front app; hiding it would change the front app.
+    /// Its app is the front app; taking it out of the Dock would make it
+    /// the key window, where the user's typing goes.
     AppInFront,
-    /// Its app has other windows that hiding it would take away.
+    /// Its app has other windows that hiding it would take away. Only the
+    /// user's Give list keeps to this ([`may_bring_out`]); an agent's
+    /// recovery takes the window out in place instead ([`Plan::InPlace`]).
     OtherWindows,
 }
 
 impl Refusal {
-    /// For the agent, after "could not move the <app> window: ".
+    /// For the agent, after "could not move the <app> window: ". Facts
+    /// only: what Agent Screen won't change on the user's screen.
     pub fn reason(self) -> &'static str {
         match self {
             Refusal::AppHidden => {
-                "its app is hidden, and showing it would bring all its windows back onto the user's screen. Ask the user to show the app, then call place_window again"
+                "its app is hidden with other windows, and showing it would bring them back onto the user's screen"
             }
             Refusal::NotMinimized => {
-                "it is off screen but not minimized: on another macOS Space, or closed. Ask the user to bring it up, then call place_window again"
+                "it is off screen but not minimized: on another macOS Space, or closed"
             }
             Refusal::AppInFront => {
-                "it is minimized and its app is the front app, so taking it out of the Dock unseen would change the front app. Ask the user to click it in the Dock, then call place_window again"
+                "it is minimized and its app is the user's front app, where taking it out of the Dock would take the user's typing"
             }
             Refusal::OtherWindows => {
-                "it is minimized and its app has other windows the user can see, which taking it out of the Dock unseen would hide for a moment. Ask the user to click it in the Dock, then call place_window again"
+                "it is minimized and its app has other windows the user can see, which taking it out of the Dock unseen would hide for a moment"
             }
         }
     }
 }
 
-/// Whether a window off screen may come out unseen: a minimized window of
-/// an app in the background with nothing else to see. Read again right
-/// before the app hides.
+/// Whether the user's Give list offers a minimized window as one that comes
+/// out unseen: a minimized window of an app in the background with nothing
+/// else to see.
 pub fn may_bring_out(minimized: bool, app: &AppState) -> Result<(), Refusal> {
     if app.hidden {
         return Err(Refusal::AppHidden);
@@ -138,6 +143,57 @@ pub fn may_bring_out(minimized: bool, app: &AppState) -> Result<(), Refusal> {
         return Err(Refusal::OtherWindows);
     }
     Ok(())
+}
+
+/// How a window that isn't on the user's screen comes onto an Agent
+/// Display with nothing drawn on the user's screen, for an agent's
+/// recovery (ADR 0007): no Window Request, since the user can't see the
+/// window where it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plan {
+    /// Minimized, of an app in the background with nothing else to see:
+    /// the app hides, the window leaves the Dock and moves while hidden,
+    /// and the app shows again ([`Step`]).
+    HideFirst,
+    /// Its app is hidden already, and no other window of it would show:
+    /// the window leaves the Dock if it is there and moves onto the display
+    /// while the app is hidden, then the app shows. Only that window
+    /// appears, on the Agent Display.
+    WhileHidden { minimized: bool },
+    /// Minimized, of an app in the background that shows other windows:
+    /// its frame moves onto the display while it is in the Dock, then it
+    /// comes out there. The app's other windows stay as they are.
+    InPlace,
+}
+
+/// How an agent's recovery brings a window off screen onto an Agent
+/// Display, read again right before the first step. A hidden app with
+/// other windows stays hidden, and a minimized window of the front app
+/// stays in the Dock: either would change what the user sees or where
+/// their typing goes. A window that is neither minimized nor hidden is on
+/// another Space or closed, which other steps handle.
+pub fn plan(minimized: bool, app: &AppState) -> Result<Plan, Refusal> {
+    if app.hidden {
+        // Hidden with its app, every window reads as off screen. Those
+        // Accessibility lists unminimized come back when it shows; one it
+        // doesn't list is a helper the app keeps ordered out, as WeChat's
+        // dozens, which stays out.
+        if app.others.iter().any(|w| w.listed && !w.minimized) {
+            return Err(Refusal::AppHidden);
+        }
+        return Ok(Plan::WhileHidden { minimized });
+    }
+    if !minimized {
+        return Err(Refusal::NotMinimized);
+    }
+    if app.active {
+        return Err(Refusal::AppInFront);
+    }
+    if app.may_hide() {
+        Ok(Plan::HideFirst)
+    } else {
+        Ok(Plan::InPlace)
+    }
 }
 
 /// The steps that bring a minimized window out, in order. Each is
@@ -220,6 +276,22 @@ pub fn undo(reached: Option<Step>, app: &AppState) -> Vec<Undo> {
     }
 }
 
+/// What undoes `Plan::WhileHidden` after a step failed, leaving the window
+/// as the user left it: hidden with its app, again if the app was asked to
+/// show (`shown`), in the Dock if it was there, at its old frame. The app is
+/// never shown by an undo: the user hid it.
+pub fn undo_while_hidden(minimized: bool, shown: bool) -> Vec<Undo> {
+    let mut plan = Vec::new();
+    if shown {
+        plan.push(Undo::HideApp);
+    }
+    if minimized {
+        plan.push(Undo::Minimize);
+    }
+    plan.push(Undo::RestoreFrame);
+    plan
+}
+
 /// How a window brought out of the Dock goes back there: at its old frame,
 /// minimized. Hidden with its app, it doesn't play the Dock's animation.
 /// An app that may not hide now, being in front or showing other windows,
@@ -277,7 +349,9 @@ pub fn after_failed(plan: &[Undo], failed: usize, on_agent_display: bool) -> Vec
 /// first, an app's main window before the ones it opened from it. The
 /// window server lists windows off screen in no useful order.
 pub fn preference(away: &[(u32, PutAway)]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..away.len()).filter(|&i| away[i].1.comes_out()).collect();
+    let mut order: Vec<usize> = (0..away.len())
+        .filter(|&i| away[i].1.recoverable())
+        .collect();
     order.sort_by_key(|&i| (away[i].1.rank(), away[i].0));
     order
 }
@@ -408,17 +482,91 @@ mod tests {
     }
 
     #[test]
-    fn every_refusal_tells_the_agent_to_ask_the_user() {
+    fn no_refusal_tells_the_agent_to_ask_the_user() {
         for refusal in [
             Refusal::AppHidden,
             Refusal::NotMinimized,
             Refusal::AppInFront,
             Refusal::OtherWindows,
         ] {
-            assert!(refusal.reason().contains("Ask the user"), "{refusal:?}");
+            let reason = refusal.reason();
+            assert!(!reason.contains("Ask the user"), "{refusal:?}");
+            assert!(!reason.contains("request_help"), "{refusal:?}");
         }
         assert!(Refusal::AppHidden.reason().contains("hidden"));
         assert!(Refusal::OtherWindows.reason().contains("other windows"));
+    }
+
+    #[test]
+    fn an_agent_recovers_hidden_and_minimized_windows_without_the_user() {
+        let helper = other(false, false, false, 0);
+        let docked = other(false, true, true, 1);
+        let shown = other(true, true, false, 1);
+        // Minimized, app in the background with nothing else to see.
+        assert_eq!(
+            plan(true, &app(false, false, vec![helper, docked])),
+            Ok(Plan::HideFirst)
+        );
+        // Minimized beside windows the user sees: out in place, nothing hides.
+        assert_eq!(
+            plan(true, &app(false, false, vec![shown])),
+            Ok(Plan::InPlace)
+        );
+        // A hidden single-window app: only that window shows, on the display.
+        assert_eq!(
+            plan(false, &app(true, false, vec![helper, docked])),
+            Ok(Plan::WhileHidden { minimized: false })
+        );
+        assert_eq!(
+            plan(true, &app(true, true, vec![])),
+            Ok(Plan::WhileHidden { minimized: true })
+        );
+        // A menu bar extra, and helpers ordered out on a Space, as WeChat's,
+        // stay as they are whatever the app does.
+        let extra = OtherWindow {
+            menu_extra: true,
+            ..other(true, false, false, 1)
+        };
+        assert_eq!(
+            plan(
+                false,
+                &app(true, false, vec![extra, other(false, false, false, 1)])
+            ),
+            Ok(Plan::WhileHidden { minimized: false })
+        );
+        // A hidden app whose other windows would come back with it stays hidden.
+        assert_eq!(
+            plan(false, &app(true, false, vec![other(false, true, false, 1)])),
+            Err(Refusal::AppHidden)
+        );
+        // The front app's minimized window: the user's typing stays theirs.
+        assert_eq!(
+            plan(true, &app(false, true, vec![])),
+            Err(Refusal::AppInFront)
+        );
+        // Neither minimized nor hidden: another Space or closed.
+        assert_eq!(
+            plan(false, &app(false, false, vec![])),
+            Err(Refusal::NotMinimized)
+        );
+    }
+
+    #[test]
+    fn a_hidden_apps_window_goes_back_hidden_and_the_app_is_never_shown() {
+        assert_eq!(undo_while_hidden(false, false), vec![Undo::RestoreFrame]);
+        assert_eq!(
+            undo_while_hidden(true, false),
+            vec![Undo::Minimize, Undo::RestoreFrame]
+        );
+        assert_eq!(
+            undo_while_hidden(true, true),
+            vec![Undo::HideApp, Undo::Minimize, Undo::RestoreFrame]
+        );
+        for minimized in [false, true] {
+            for shown in [false, true] {
+                assert!(!undo_while_hidden(minimized, shown).contains(&Undo::ShowApp));
+            }
+        }
     }
 
     #[test]
@@ -507,16 +655,21 @@ mod tests {
             (70, PutAway::Minimized),
             (50, PutAway::OtherSpace),
         ];
-        assert_eq!(preference(&away), vec![2, 0]);
+        // Minimized first, then another Space; a closed one reopens instead.
+        assert_eq!(preference(&away), vec![2, 0, 3]);
         let mut reversed = away;
         reversed.reverse();
         let ids: Vec<u32> = preference(&reversed)
             .iter()
             .map(|&i| reversed[i].0)
             .collect();
-        assert_eq!(ids, vec![70, 90]);
-        // A hidden app's window doesn't come out, nor does a closed one.
-        assert!(preference(&[(1, PutAway::Hidden), (2, PutAway::Closed)]).is_empty());
+        assert_eq!(ids, vec![70, 90, 50]);
+        // A hidden app's window comes out too; a closed one doesn't.
+        assert_eq!(
+            preference(&[(1, PutAway::Hidden), (2, PutAway::Closed)]),
+            vec![0]
+        );
+        assert!(preference(&[(2, PutAway::Closed), (3, PutAway::Unknown)]).is_empty());
     }
 
     #[test]

@@ -209,6 +209,9 @@ pub struct Home {
     pub workspace: Option<String>,
     /// The user had it minimized to the Dock: it goes back there (#221).
     pub minimized: bool,
+    /// The macOS Space it was on when it came from another one, not the
+    /// display's (#413): it goes back to that Space with its frame.
+    pub space: Option<u64>,
 }
 
 impl Home {
@@ -219,7 +222,19 @@ impl Home {
             frame,
             workspace: None,
             minimized: true,
+            space: None,
         }
+    }
+
+    /// The macOS Space the window goes back to on its way home, once its
+    /// frame is back: the one it came from, while that is still one of the
+    /// user's desktops (`user_spaces`). None for a window AeroSpace files in
+    /// a workspace, which AeroSpace places, and for one going back to the
+    /// Dock.
+    pub fn space_to_restore(&self, user_spaces: &[u64]) -> Option<u64> {
+        let space = self.space?;
+        (self.workspace.is_none() && !self.minimized && user_spaces.contains(&space))
+            .then_some(space)
     }
 }
 
@@ -995,6 +1010,23 @@ impl<H> Displays<H> {
         let serial = d.record_serial(target.window_id);
         self.publish_recorded_owners();
         serial
+    }
+
+    /// Put `record` back on display `id` exactly as it was, with its Origin,
+    /// home, disposition and `left`, when a claim that took it over failed.
+    /// Nothing changes when `id` already records the window again.
+    pub fn restore_record(&mut self, id: DisplayId, record: Record) -> bool {
+        let window = record.target.window_id;
+        let Some(d) = self.get_mut(id) else {
+            return false;
+        };
+        if d.records.contains_key(&window) {
+            return false;
+        }
+        d.records.insert(window, record);
+        d.bump_record_serial(window);
+        self.publish_recorded_owners();
+        true
     }
 
     /// The origin for a window of app `pid` that Agent Screen adopts or
@@ -1816,6 +1848,13 @@ impl<H> Displays<H> {
         if self.owned_elsewhere(id, target) {
             return Err(Refusal::Elsewhere);
         }
+        if *authority == Authority::Recover
+            && self
+                .access(id)
+                .is_some_and(|a| a.excluded.contains(&target.window_id))
+        {
+            return Err(Refusal::Excluded);
+        }
         if let Authority::Grant { bundle_id } = authority {
             let access = self.access(id).ok_or(Refusal::Ended)?;
             if access.excluded.contains(&target.window_id) {
@@ -1994,6 +2033,21 @@ impl<H> Displays<H> {
             .and_then(|d| d.records.get_mut(&ticket.target.window_id))
         {
             r.home = Some(Home::from_dock(frame));
+        }
+    }
+
+    /// The handed-over window came from macOS Space `space`, not the
+    /// display's (#413): it goes back there with its frame.
+    pub fn note_space(&mut self, id: DisplayId, ticket: &Ticket, space: u64) {
+        if !self.still_ours(id, ticket) {
+            return;
+        }
+        if let Some(home) = self
+            .get_mut(id)
+            .and_then(|d| d.records.get_mut(&ticket.target.window_id))
+            .and_then(|r| r.home.as_mut())
+        {
+            home.space = Some(space);
         }
     }
 
@@ -2589,6 +2643,7 @@ mod tests {
             frame: Rect::new(10.0, 20.0, 600.0, 400.0),
             workspace: Some("3".into()),
             minimized: false,
+            space: None,
         };
         d.claim_on(9, target, Origin::HandedOver, Some(home.clone()));
         d.transit.arrive(
@@ -2605,6 +2660,7 @@ mod tests {
             frame: Rect::new(5000.0, 0.0, 600.0, 400.0),
             workspace: None,
             minimized: false,
+            space: None,
         };
         let ticket = d
             .hand_over(
@@ -2981,6 +3037,64 @@ mod tests {
     }
 
     #[test]
+    fn a_home_from_another_space_goes_back_to_that_space() {
+        let home = |workspace: Option<&str>, minimized: bool, space: Option<u64>| Home {
+            frame: Rect::new(10.0, 20.0, 600.0, 400.0),
+            workspace: workspace.map(String::from),
+            minimized,
+            space,
+        };
+        assert_eq!(
+            home(None, false, Some(4)).space_to_restore(&[3, 4]),
+            Some(4)
+        );
+        // A desktop the user since removed, or a fullscreen Space.
+        assert_eq!(home(None, false, Some(9)).space_to_restore(&[3, 4]), None);
+        // AeroSpace files it; the Dock takes it; or it never left its Space.
+        assert_eq!(home(Some("2"), false, Some(4)).space_to_restore(&[4]), None);
+        assert_eq!(home(None, true, Some(4)).space_to_restore(&[4]), None);
+        assert_eq!(home(None, false, None).space_to_restore(&[4]), None);
+        assert_eq!(Home::from_dock(Rect::new(0.0, 0.0, 1.0, 1.0)).space, None);
+    }
+
+    #[test]
+    fn a_handover_from_another_space_keeps_that_space_in_its_home() {
+        let mut d = displays();
+        let home = Home {
+            frame: Rect::new(10.0, 20.0, 600.0, 400.0),
+            workspace: None,
+            minimized: false,
+            space: None,
+        };
+        let ticket = d
+            .hand_over(7, users(1), &Authority::Recover, Some(home.clone()))
+            .unwrap();
+        d.confirm_hand_over(7, users(1), &ticket).unwrap();
+        d.note_space(7, &ticket, 42);
+        assert!(d.commit_hand_over(7, &ticket, None));
+        let record = &d.get(7).unwrap().records[&1];
+        assert_eq!(record.origin, Origin::HandedOver);
+        assert_eq!(record.home.as_ref().and_then(|h| h.space), Some(42));
+    }
+
+    #[test]
+    fn a_recovery_needs_no_grant_but_never_takes_a_window_taken_back() {
+        let mut d = displays();
+        // No grant at all: a window off the user's screen comes over (#413).
+        assert_eq!(over(&mut d, 7, users(1), &Authority::Recover), Ok(()));
+        d.give_back(7, users(1)).unwrap();
+        // Taken back, it stays with the user, and recovering it doesn't
+        // clear the mark.
+        assert_eq!(
+            over(&mut d, 7, users(1), &Authority::Recover),
+            Err(Refusal::Excluded)
+        );
+        assert!(d.access(7).unwrap().excluded.contains(&1));
+        assert_eq!(over(&mut d, 7, users(2), &Authority::Recover), Ok(()));
+        assert_eq!(Authority::Recover.name(false), "recover");
+    }
+
+    #[test]
     fn window_access_never_reaches_another_displays_windows() {
         let mut d = displays();
         d.add(
@@ -3060,6 +3174,7 @@ mod tests {
                 frame: Rect::new(10.0, 20.0, 300.0, 200.0),
                 workspace: None,
                 minimized: false,
+                space: None,
             };
             let ticket = d
                 .hand_over(7, users(1), &authority, Some(home.clone()))
@@ -3079,6 +3194,7 @@ mod tests {
             frame: Rect::new(10.0, 20.0, 300.0, 200.0),
             workspace: Some("2".into()),
             minimized: false,
+            space: None,
         };
         assert_eq!(
             d.hand_over(7, users(1), &Authority::Once, Some(home.clone()))
@@ -3159,6 +3275,7 @@ mod tests {
             frame: Rect::new(10.0, 20.0, 300.0, 200.0),
             workspace: Some("2".into()),
             minimized: false,
+            space: None,
         };
         assert!(
             d.hand_over(7, users(1), &Authority::Once, Some(home.clone()))
@@ -3319,6 +3436,7 @@ mod tests {
             frame: Rect::new(1.0, 2.0, 3.0, 4.0),
             workspace: None,
             minimized: false,
+            space: None,
         };
         let placed = WindowTarget {
             pid: 6,
@@ -3412,6 +3530,7 @@ mod tests {
             frame: Rect::new(1.0, 2.0, 3.0, 4.0),
             workspace: Some("1".into()),
             minimized: false,
+            space: None,
         };
         let ticket = d
             .hand_over(7, users(1), &Authority::Once, Some(read))
@@ -4012,6 +4131,7 @@ mod tests {
             frame: Rect::new(1.0, 2.0, 300.0, 200.0),
             workspace: None,
             minimized: false,
+            space: None,
         };
         assert!(
             d.hand_over(7, users(1), &Authority::Once, Some(home.clone()))
@@ -4531,5 +4651,38 @@ mod tests {
         assert!(!d.get(1).unwrap().records.contains_key(&700));
         assert!(!d.get(2).unwrap().records.contains_key(&700));
         assert!(d.get(3).unwrap().records.contains_key(&700));
+    }
+
+    #[test]
+    fn restore_record_keeps_disposition_and_left() {
+        let mut d: Displays<()> = Displays::default();
+        for id in [1, 2] {
+            d.add(
+                id,
+                format!("Agent Screen {id}"),
+                DEFAULT_SIZE,
+                session_owner("s1", 1, "A"),
+                (),
+            );
+        }
+        let w = WindowTarget {
+            pid: 99,
+            window_id: 701,
+        };
+        d.claim_on(1, w, Origin::HandedOver, None);
+        d.get_mut(1).unwrap().set_disposition(w, Disposition::Keep);
+        d.mark_left_on(1, 701, true);
+        let stale = d.get(1).unwrap().records.get(&701).cloned().unwrap();
+        // A reopen takes the stale record over, then fails to place it.
+        d.forget_on(1, 701);
+        let serial = d.claim_on(2, w, Origin::Launched, None);
+        d.forget_on_if(2, 701, serial);
+        assert!(d.restore_record(1, stale.clone()));
+        let back = d.get(1).unwrap().records.get(&701).cloned().unwrap();
+        assert_eq!(back, stale);
+        assert_eq!(back.disposition, Some(Disposition::Keep));
+        assert!(back.left);
+        // A display that records the window again keeps its record.
+        assert!(!d.restore_record(1, stale));
     }
 }

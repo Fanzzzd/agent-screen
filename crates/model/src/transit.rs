@@ -306,6 +306,7 @@ mod tests {
             frame: Rect::new(100.0, 80.0, 600.0, 400.0),
             workspace: Some("2".into()),
             minimized,
+            space: None,
         }
     }
 

@@ -59,6 +59,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTextViewDelegate {
   let text = NSTextView(frame: NSRect(x: 0, y: 0, width: 600, height: 300))
   let usr1 = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
   let usr2 = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)
+  let hup = DispatchSource.makeSignalSource(signal: SIGHUP, queue: .main)
   let controls = ProcessInfo.processInfo.environment["FIELD_CONTROLS"] == "1"
   let password = NSSecureTextField(frame: NSRect(x: 10, y: 56, width: 580, height: 24))
   let keys = Keys(frame: NSRect(x: 0, y: 20, width: 600, height: 28))
@@ -94,7 +95,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTextViewDelegate {
     }
     _ = testScreen("FIELD_MOVE_DISPLAY")
     if let ms = Double(env["FIELD_LIFETIME_MS"] ?? "") {
-      DispatchQueue.main.asyncAfter(deadline: .now() + min(ms, 60000) / 1000) { exit(0) }
+      DispatchQueue.main.asyncAfter(deadline: .now() + min(ms, 120000) / 1000) { exit(0) }
     }
     // FIELD_MIN_SIZE="width,height" in points, for a test of an app that
     // holds to a minimum size.
@@ -159,9 +160,12 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTextViewDelegate {
     // $FIELD_OUT.awayframe, every 100 ms. FIELD_SECOND=1 adds a second
     // window of 30 by 30 points at the status bar's level, outside every
     // display, where nobody sees it. FIELD_PIN=1 pins the window's frame
-    // once it is minimized.
+    // once it is minimized. "close" closes the window FIELD_AWAY_MS
+    // later and shows the app again, as a user closes a chat app's window
+    // and leaves the app running (#413); a reopen (a Dock click) shows the
+    // window again without activating the app, and SIGHUP closes it again.
     let away = env["FIELD_AWAY"]
-    if away == "minimize" || away == "hide" {
+    if away == "minimize" || away == "hide" || away == "close" {
       NSApp.hide(nil)
     }
     // FIELD_FRONT shows the first window as other apps do: "regardless"
@@ -191,10 +195,21 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTextViewDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { NSApp.unhideWithoutActivation() }
       }
     }
-    if away == "minimize" || away == "hide", let out = env["FIELD_OUT"] {
+    if away == "close" {
+      window.isReleasedWhenClosed = false
+      DispatchQueue.main.asyncAfter(deadline: .now() + awayDelay) { [unowned self] in
+        self.window.close()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { NSApp.unhideWithoutActivation() }
+      }
+      signal(SIGHUP, SIG_IGN)
+      hup.setEventHandler { [unowned self] in self.window.close() }
+      hup.resume()
+    }
+    if away == "minimize" || away == "hide" || away == "close", let out = env["FIELD_OUT"] {
       DispatchQueue.main.asyncAfter(deadline: .now() + awayDelay + 1.5) { [unowned self] in
         Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [unowned self] _ in
           let state = "\(self.window.isMiniaturized ? 1 : 0) \(NSApp.isHidden ? 1 : 0)"
+            + (away == "close" ? " \(self.window.isVisible ? 1 : 0)" : "")
           try? state.write(toFile: out + ".away", atomically: true, encoding: .utf8)
           let f = self.window.frame
           let frame = "\(Int(f.minX)) \(Int(f.minY)) \(Int(f.width)) \(Int(f.height))"
@@ -217,6 +232,15 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTextViewDelegate {
         self.window.makeKeyAndOrderFront(nil)
       }
     }
+  }
+
+  /// A Dock click or a reopen event on an app with no window open shows
+  /// the closed one again, as a chat app does.
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+    if ProcessInfo.processInfo.environment["FIELD_AWAY"] == "close", !window.isVisible {
+      window.orderFront(nil)
+    }
+    return false
   }
 
   func textDidChange(_ note: Notification) {

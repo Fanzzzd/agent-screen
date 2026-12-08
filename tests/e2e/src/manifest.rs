@@ -271,6 +271,7 @@ pub const SCRIPTS: &[Script] = &[
     script("autonomysettings", &[Autonomy, Settings], Full, Hook, 0).hands_off(),
     script("autowindow", &[Autonomy, WindowAccess, Windows], Core, Hook, 2).hands_off(),
     script("awaywindow", &[WindowAccess, Windows], Full, Agent, 1).hands_off(),
+    script("closedwindow", &[WindowAccess, Windows, Autonomy], Full, Agent, 2).hands_off(),
     script("barleak", &[Screenshots], Full, Agent, 1),
     script("browsers", &[Browser, AgentInput], Full, Agent, 1).hands_off(),
     script("changecost", &[Performance, Displays], Full, Agent, 1).manual(MEASURES),

@@ -667,6 +667,37 @@ fn plist_handles_web(plist: &[u8]) -> bool {
     false
 }
 
+unsafe extern "C" {
+    /// AECreateAppleEvent and AESendMessage, through the shim.
+    fn SSSendReopenEvent(pid: i32) -> i32;
+}
+
+/// Send `pid` the Reopen Application Apple Event, as a click on its Dock
+/// icon does, without activating it (#413). Ok once macOS sent it; the
+/// OSStatus when it refused, as -1743 where Automation consent applies.
+pub fn send_reopen_event(pid: i32) -> Result<(), i32> {
+    super::catch::note_ours(pid);
+    match unsafe { SSSendReopenEvent(pid) } {
+        0 => Ok(()),
+        err => Err(err),
+    }
+}
+
+/// The names a running app goes by, for its Window menu's item: its
+/// localized name and its bundle's name.
+pub fn names(pid: i32) -> Vec<String> {
+    let mut names: Vec<String> = name(pid).into_iter().collect();
+    if let Some(stem) = bundle_of(pid)
+        .as_deref()
+        .and_then(Path::file_stem)
+        .map(|s| s.to_string_lossy().into_owned())
+        && !names.contains(&stem)
+    {
+        names.push(stem);
+    }
+    names
+}
+
 /// Show a hidden app's windows, where they are now.
 pub fn is_hidden(pid: i32) -> bool {
     NSRunningApplication::runningApplicationWithProcessIdentifier(pid)

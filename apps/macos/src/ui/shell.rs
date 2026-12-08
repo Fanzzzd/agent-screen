@@ -9728,12 +9728,19 @@ impl Shell {
             let placed = cx
                 .background_executor()
                 .spawn(async move {
-                    windows::place_handed_over_if(target, id, screen.as_deref(), seen, || {
-                        live_flag.load(std::sync::atomic::Ordering::Acquire)
-                            && seq_guard.as_ref().is_none_or(|(a, s)| {
-                                a.load(std::sync::atomic::Ordering::Acquire) == *s
-                            })
-                    })
+                    windows::place_handed_over_if(
+                        target,
+                        id,
+                        screen.as_deref(),
+                        seen,
+                        false,
+                        || {
+                            live_flag.load(std::sync::atomic::Ordering::Acquire)
+                                && seq_guard.as_ref().is_none_or(|(a, s)| {
+                                    a.load(std::sync::atomic::Ordering::Acquire) == *s
+                                })
+                        },
+                    )
                 })
                 .await;
             let physically_on_id = if placed.is_err() {
@@ -9743,7 +9750,7 @@ impl Shell {
             } else {
                 false
             };
-            let docked = placed.as_ref().ok().copied().flatten();
+            let recovered = placed.as_ref().ok().copied().unwrap_or_default();
             let _ = this.update(cx, |shell, cx| {
                 let landed = shell.core.update(cx, |core, cx| {
                     cx.notify();
@@ -9754,8 +9761,11 @@ impl Shell {
                         core.displays.abandon_hand_over(id, &ticket);
                         return false;
                     }
-                    if let Some(frame) = docked {
+                    if let Some(frame) = recovered.docked {
                         core.displays.note_docked(id, &ticket, frame);
+                    }
+                    if let Some(space) = recovered.space {
+                        core.displays.note_space(id, &ticket, space);
                     }
                     let landed = core.displays.commit_hand_over(id, &ticket, named);
                     if landed {

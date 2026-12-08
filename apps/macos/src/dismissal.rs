@@ -279,10 +279,24 @@ pub fn give_back(target: WindowTarget, home: Option<&Home>, main_name: Option<&s
         let screen_there = cg::active_displays()
             .into_iter()
             .any(|d| cg::display_bounds(d).contains(home.frame.mid()));
-        if screen_there
-            && claims::release_once_off(window, ax::set_frame(target, home.frame).is_ok())
-        {
-            return true;
+        // One an agent recovered from another macOS Space, and not
+        // AeroSpace's to file, goes back to that Space with its frame
+        // (#413), while it is still one of the user's desktops.
+        let space = cg::display_spaces().and_then(|all| {
+            let user: Vec<u64> = all
+                .iter()
+                .flat_map(|d| d.user_spaces.iter().copied())
+                .collect();
+            home.space_to_restore(&user)
+        });
+        if screen_there && let Some(space) = space {
+            return to_space(target, home.frame, space);
+        }
+        if screen_there {
+            let moved = ax::set_frame(target, home.frame).is_ok();
+            if claims::release_once_off(window, moved) {
+                return true;
+            }
         }
     }
     match windows::place(target, cg::main_display(), main_name) {
@@ -296,6 +310,54 @@ pub fn give_back(target: WindowTarget, home: Option<&Home>, main_name: Option<&s
             false
         }
     }
+}
+
+/// Send a window recovered from another macOS Space back there with its
+/// frame. The frame goes first, while the window is on the display's Space
+/// where Accessibility reaches it; the claim goes only once the window list
+/// shows it on `space`. A window that didn't land there goes back to the
+/// frame it had, still claimed, to try again; one that closed meanwhile is
+/// gone. Blocking.
+fn to_space(target: WindowTarget, frame: Rect, space: u64) -> bool {
+    let window = target.window_id;
+    let before = cg::window_bounds(window);
+    let gone = || cg::window_bounds(window).is_none();
+    if let Err(error) = ax::set_frame(target, frame) {
+        if gone() {
+            claims::release(window);
+            return true;
+        }
+        log::warn!("could not return window {window}: its frame wasn't set: {error:?}");
+        return false;
+    }
+    let moved = cg::move_window_to_space(window, space);
+    let on_space = || cg::window_spaces(window).is_some_and(|s| s.contains(&space));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+    let mut landed = moved && on_space();
+    while moved && !landed && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        landed = on_space();
+    }
+    log::info!(
+        "window {window} back to Space {space} it came from: moved {moved}, landed {landed}"
+    );
+    if landed {
+        claims::release(window);
+        return true;
+    }
+    if gone() {
+        claims::release(window);
+        return true;
+    }
+    // Not on its Space: back where it was on the Agent Display, claimed.
+    if let Some(before) = before
+        && let Err(error) = ax::set_frame(target, before)
+    {
+        log::warn!(
+            "window {window} didn't land on Space {space} and its frame wasn't put back: {error:?}"
+        );
+    }
+    false
 }
 
 /// Debug builds: the user stand-in stage and the home when a window's home
@@ -339,6 +401,7 @@ pub fn home_of(target: WindowTarget, frame: Option<Rect>) -> Option<Home> {
         frame,
         workspace,
         minimized,
+        space: None,
     })
 }
 
@@ -351,6 +414,7 @@ mod stage_tests {
             frame: Rect::new(x, y, 600.0, 332.0),
             workspace: Some("2".into()),
             minimized: false,
+            space: None,
         }
     }
 
