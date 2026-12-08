@@ -58,6 +58,13 @@ pub fn catalog() -> Vec<Shot> {
         shot("crash-card", &["crash-card"], &["crash-card-dismiss"]),
         shot("report-card", &["report-card"], &["report-card-later"]),
         shot("resumed-card", &["resumed-card"], &["resumed-ok"]),
+        // YOLO back on after an update restart (ADR 0037), as a preview
+        // that leaves the e2e instance's mode alone.
+        shot(
+            "yolo-resumed-card",
+            &["yolo-resumed-card"],
+            &["yolo-resumed-ok"],
+        ),
         Shot {
             id: "window-request",
             steps: vec![(

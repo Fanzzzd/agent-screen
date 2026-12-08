@@ -177,6 +177,14 @@ impl Setting {
         true
     }
 
+    /// YOLO comes back on after Agent Screen's own update restart (ADR
+    /// 0037), as the user left it: on, with the stored mode under it. The
+    /// record it writes is the one it wrote while YOLO was on before.
+    pub fn resume_yolo(&mut self) {
+        self.yolo = true;
+        self.yolo_ended = None;
+    }
+
     /// What the file holds. `yolo` is never written: while it is on the
     /// file says it ended on a restart, which a clean end overwrites, so
     /// after a crash or an update that line is true.
@@ -773,6 +781,28 @@ mod tests {
         ] {
             assert_eq!(Setting::unsealed(raw), Setting::default(), "{raw:?}");
         }
+    }
+
+    #[test]
+    fn resumed_yolo_writes_what_yolo_wrote_before_the_restart() {
+        let mut before = Setting::default();
+        before.choose(Mode::Auto);
+        before.choose(Mode::Yolo);
+        let on_disk = before.to_json();
+        assert_eq!(on_disk["yoloEnded"], "restarted");
+        assert_eq!(on_disk["mode"], "auto");
+
+        // The next launch reads the record without YOLO, then resumes it.
+        let mut after = Setting::from_json(&on_disk.to_string());
+        assert_eq!(after.mode(), Mode::Auto);
+        assert_eq!(after.yolo_ended, Some(YoloEnd::Restarted));
+        after.resume_yolo();
+        assert_eq!(after.mode(), Mode::Yolo);
+        assert_eq!(after.yolo_ended, None);
+        // The record never says YOLO, and a plain quit still reads as a
+        // restart that ended it.
+        assert_eq!(after.to_json(), on_disk);
+        assert_eq!(after, before);
     }
 
     #[test]

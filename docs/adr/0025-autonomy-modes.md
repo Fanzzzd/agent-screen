@@ -33,13 +33,13 @@ Background input stays first (ADR 0001): a mode removes the asking, never the re
 
 The mode is changed in Settings and the menu bar. No tool sets it and a relayed `user_instruction` does not either: ADR 0013's relay has never reached the user's input, and an agent that could relay "turn on YOLO" could give itself the pointer. The mode is global. The pointer, the keyboard and the front are one resource, and one answer is what the icon and the glow can show.
 
-Ask and Auto are stored. YOLO is kept in memory and ends when the Mac locks or sleeps, when the user's session is switched out, and when Agent Screen restarts; the stored mode then applies. While it is on, the menu bar icon is red. A user away from the Mac loses nothing: with nobody there, every window is free and the hands are at rest, so Auto does what YOLO would.
+Ask and Auto are stored. YOLO is kept in memory and ends when the Mac locks or sleeps, when the user's session is switched out, and when Agent Screen restarts, except a restart Agent Screen makes to update itself ([ADR 0037](0037-resume-yolo-after-update-restart.md)): YOLO that was on comes back once, within 120 s, in the same login session with the screen unlocked, and a card says so with Stop. Otherwise the stored mode then applies. While it is on, the menu bar icon is red. A user away from the Mac loses nothing: with nobody there, every window is free and the hands are at rest, so Auto does what YOLO would.
 
 ## Considered options
 
 - A mode per Agent Session. It needs a badge per display, a rule for one queue shared by sessions in different modes, and a guard against one session asking for another's level.
 - YOLO that a touch still revokes. Simple, and no different from Auto without the wait.
-- YOLO stored across restarts. An update or a reinstall would bring the Mac back in YOLO with nobody having chosen it that day.
+- YOLO stored across restarts. An update or a reinstall would bring the Mac back in YOLO with nobody having chosen it that day. ADR 0037 carries YOLO across Agent Screen's own update restart only, within minutes of the user's choice, with a card that says so.
 - A longer or shorter rest. Under 5 s the pointer leaves during a pause to think; much longer and an agent's click waits on a user who is only reading.
 - Showing the Red Glow for as long as YOLO is on. The glow would stop meaning "now".
 - Letting Auto move a live holder's window after the holder has been quiet. An agent thinking between two steps is quiet too. ADR 0030 answers it with the holder's calls and a window that comes back.

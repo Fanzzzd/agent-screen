@@ -1167,7 +1167,11 @@ fn debug_card(cx: &mut AsyncApp) -> Result<Value, ControlError> {
     let update = crate::ui::shell::current()
         .and_then(|shell| shell.read_with(cx, |shell, _| shell.debug_update()).ok())
         .unwrap_or(Value::Null);
+    let yolo_resumed = crate::ui::shell::current()
+        .and_then(|shell| shell.read_with(cx, |shell, _| shell.debug_yolo_card()).ok())
+        .unwrap_or(Value::Null);
     Ok(json!({
+        "yoloResumed": yolo_resumed,
         "report": report,
         "crash": crash,
         "resumed": resumed,
@@ -1256,6 +1260,12 @@ fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncApp) -> Value
         reply["sealer"] = json!(crate::state::sealer_kind().as_str());
         reply["keychainCalls"] = json!(crate::mac::keychain::keychain_calls());
         reply["notice"] = json!(crate::autonomy::seal_notice().map(|n| n.line()));
+        // What launch did with a ticket to resume YOLO (ADR 0037).
+        if let Value::Object(resume) = a.resume_json() {
+            for (key, value) in resume {
+                reply[key] = value;
+            }
+        }
         reply["hotkey"] = json!(crate::mac::hotkey::registered());
         reply["kept"] = json!(a.kept.ids().collect::<Vec<_>>());
         reply["protected"] = json!(a.protected_list());

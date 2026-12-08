@@ -30,9 +30,16 @@ installed="/Applications/Agent Screen.app"
 
 # A normal quit hands each display's windows back; a kill leaves them to
 # macOS, which moves them onto the user's screen.
+# The installed copy quits for the install first, so YOLO that is on comes
+# back once when the new copy starts (ADR 0037); a copy from before that
+# command quits through AppleScript.
 for app in "$installed" "$built"; do
   # Telling an app that isn't running to quit would launch it first.
   if pgrep -f "$app/Contents/MacOS/AgentScreen" >/dev/null; then
+    if [[ "$app" == "$installed" ]] &&
+      env -u AGENTSCREEN_INSTANCE "$app/Contents/MacOS/AgentScreen" quit --for-install >/dev/null 2>&1; then
+      continue
+    fi
     osascript -e "tell application \"$app\" to quit" >/dev/null 2>&1 || true
   fi
 done
@@ -40,6 +47,11 @@ for _ in $(seq 1 20); do
   pgrep -f "Agent Screen.app/Contents/MacOS/AgentScreen$" >/dev/null || break
   sleep 0.25
 done
+# Never replace the bundle under a copy that is still running.
+if pgrep -f "^$installed/Contents/MacOS/AgentScreen$" >/dev/null; then
+  echo "error: $installed is still running 5 s after it was asked to quit; quit it from the menu bar and retry." >&2
+  exit 1
+fi
 
 rm -rf "$installed"
 ditto "$built" "$installed"

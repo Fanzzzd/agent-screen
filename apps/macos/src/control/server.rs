@@ -116,7 +116,13 @@ pub enum Event {
     Closed {
         connection: u64,
     },
+    /// `quitForInstall`'s reply was written and flushed, or its connection
+    /// went first: the app quits now.
+    QuitForInstall,
 }
+
+/// The method whose reply, once written, quits the app.
+const QUIT_AFTER_REPLY: &str = "quitForInstall";
 
 pub fn socket_path() -> PathBuf {
     let path = agent_screen_mcp::endpoint::socket_path();
@@ -540,12 +546,18 @@ async fn serve<R, W>(
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    // Replies are written in the order they finish, from one task.
-    let (lines, mut outgoing) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    // Replies are written in the order they finish, from one task. A
+    // reply may carry a sender told once it is flushed; it is dropped
+    // unsent when the writer failed, which its receiver hears too.
+    type Outgoing = (Vec<u8>, Option<oneshot::Sender<()>>);
+    let (lines, mut outgoing) = tokio::sync::mpsc::unbounded_channel::<Outgoing>();
     let write_task = tokio::spawn(async move {
-        while let Some(line) = outgoing.recv().await {
-            if writer.write_all(&line).await.is_err() {
+        while let Some((line, written)) = outgoing.recv().await {
+            if writer.write_all(&line).await.is_err() || writer.flush().await.is_err() {
                 break;
+            }
+            if let Some(written) = written {
+                let _ = written.send(());
             }
         }
     });
@@ -611,7 +623,7 @@ async fn serve<R, W>(
             reply["result"]["displays"] = crate::mac::uc::diagnostics();
             let mut bytes = serde_json::to_vec(&reply).unwrap_or_default();
             bytes.push(b'\n');
-            let _ = lines.send(bytes);
+            let _ = lines.send((bytes, None));
             continue;
         }
         let params = match request.get("params") {
@@ -619,6 +631,7 @@ async fn serve<R, W>(
             _ => Map::new(),
         };
         let (reply, answer) = oneshot::channel();
+        let quits = method == QUIT_AFTER_REPLY;
         if events
             .unbounded_send(Event::Request {
                 connection,
@@ -631,8 +644,11 @@ async fn serve<R, W>(
             break;
         }
         let lines = lines.clone();
+        let events = events.clone();
         tokio::spawn(async move {
-            let message = match answer.await {
+            let answer = answer.await;
+            let quit_after = quits && matches!(answer, Ok(Ok(_)));
+            let message = match answer {
                 Ok(Ok(result)) => json!({ "id": id, "result": result }),
                 Ok(Err(error)) => {
                     // front_blocked is internal: a click, type or key call
@@ -657,7 +673,16 @@ async fn serve<R, W>(
             };
             let mut bytes = serde_json::to_vec(&message).unwrap_or_default();
             bytes.push(b'\n');
-            let _ = lines.send(bytes);
+            if quit_after {
+                // The app quits once the reply is out, so the CLI reads
+                // it before the socket closes.
+                let (written, flushed) = oneshot::channel();
+                let _ = lines.send((bytes, Some(written)));
+                let _ = flushed.await;
+                let _ = events.unbounded_send(Event::QuitForInstall);
+            } else {
+                let _ = lines.send((bytes, None));
+            }
         });
     }
     ended();

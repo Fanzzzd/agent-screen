@@ -18,6 +18,7 @@ use super::stream::Streams;
 use super::update_card::{self, UpdateCard};
 use super::viewer::{self, Sheet, Viewer, WindowMenu};
 use super::window_picker::{self, WindowPicker};
+use super::yolo_card::{self, YoloCard};
 use crate::core::Core;
 use crate::dismissal::{self, Item};
 use crate::i18n::t;
@@ -115,6 +116,18 @@ pub fn shown_client(name: &str) -> String {
 
 /// `Shell::agents_busy` for a Connect of every detected client.
 const ALL_CLIENTS: &str = "all";
+
+/// Tests: cards a launch shows by itself wait until the script sets a
+/// stage, so they never show on the user's screen. Only a debug build on
+/// an isolated instance started with `AGENTSCREEN_LAUNCH_CARDS_ON_STAGE=1`.
+fn launch_cards_wait_for_stage() -> bool {
+    static WAIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WAIT.get_or_init(|| {
+        cfg!(debug_assertions)
+            && agent_screen_mcp::endpoint::instance().is_some()
+            && std::env::var("AGENTSCREEN_LAUNCH_CARDS_ON_STAGE").as_deref() == Ok("1")
+    })
+}
 
 /// Tests: the session whose display may become the stage (`open_stage`).
 const STAGE_SESSION: &str = "stage";
@@ -373,6 +386,13 @@ pub struct Shell {
     update_card: Option<(WindowHandle<UpdateCard>, Retained<NSWindow>)>,
     update_notice: agent_screen_model::update::Notice,
     update_card_shown: bool,
+    /// The YOLO Resumed card (ADR 0037), whether it waits for an answer,
+    /// whether it shows, and whether it is a preview, which leaves the
+    /// Autonomy Mode alone.
+    yolo_card: Option<(WindowHandle<YoloCard>, Retained<NSWindow>)>,
+    yolo_card_wanted: bool,
+    yolo_card_shown: bool,
+    yolo_card_preview: bool,
     /// Bug reports: the user's setting and consent, what waits for it and
     /// what was opened.
     pub reports: Reports,
@@ -829,6 +849,19 @@ fn open_panels(
     native::style_panel(&update_ns, native::LEVEL_POP_UP_MENU);
     native::own_shadow(&update_ns, super::theme::PANEL_MARGIN);
     native::set_keyable(&update_ns, false);
+    let yolo_card = {
+        let weak = weak.clone();
+        cx.open_window(panel_options(), move |_, cx| {
+            cx.new(|_| YoloCard::new(weak))
+        })?
+    };
+    let yolo_ns = yolo_card
+        .update(cx, |_, window, _| native::ns_window(window))?
+        .expect("YOLO Resumed card window");
+    // Never takes the keyboard: its buttons leave the user's app in front.
+    native::style_panel(&yolo_ns, native::LEVEL_POP_UP_MENU);
+    native::own_shadow(&yolo_ns, super::theme::PANEL_MARGIN);
+    native::set_keyable(&yolo_ns, false);
     let spaces = {
         let weak = weak.clone();
         cx.open_window(panel_options(), move |_, cx| {
@@ -923,12 +956,16 @@ fn open_panels(
         shell.resumed_card = Some((resumed, resumed_ns));
         shell.crash_card = Some((crash, crash_ns));
         shell.update_card = Some((update_card, update_ns));
+        shell.yolo_card = Some((yolo_card, yolo_ns));
+        // YOLO came back on after an update restart: the card says so
+        // until the user answers it.
+        shell.yolo_card_wanted = shell.core.read(cx).autonomy.yolo_resumed();
         shell.picker = Some((picker, picker_ns));
         shell.bar = Some((bar, bar_ns));
         shell.check_aerospace(cx);
         shell.check_spaces(cx);
         // Once the menu bar icon has its place, the crash card drops from it.
-        if shell.crash.is_some() {
+        if shell.crash.is_some() || shell.yolo_card_wanted {
             shell.after(Duration::from_secs(1), cx, |shell, cx| shell.sync_card(cx));
         }
     });
@@ -1261,6 +1298,10 @@ impl Shell {
             update_card: None,
             update_notice: agent_screen_model::update::Notice::new(update::load_told()),
             update_card_shown: false,
+            yolo_card: None,
+            yolo_card_wanted: false,
+            yolo_card_shown: false,
+            yolo_card_preview: false,
             reports: crate::reports::load(),
             report_previews: HashSet::new(),
             waiting: None,
@@ -1739,6 +1780,7 @@ impl Shell {
         self.sync_help_card(cx);
         self.sync_resumed_card(cx);
         self.sync_report_card(cx);
+        self.sync_yolo_card(cx);
         self.sync_crash_card(cx);
         self.sync_update_card(cx);
         self.sync_device_card(cx);
@@ -1961,6 +2003,7 @@ impl Shell {
         let want = self.device_card_wanted
             && self.card_shown.is_none()
             && !self.resumed_card_shown
+            && !self.yolo_card_shown
             && self.report_shown.is_none()
             && !self.crash_card_shown
             && !self.update_card_shown
@@ -2021,6 +2064,7 @@ impl Shell {
         let want = self.spaces_wanted
             && self.card_shown.is_none()
             && !self.resumed_card_shown
+            && !self.yolo_card_shown
             && self.report_shown.is_none()
             && !self.crash_card_shown
             && !self.update_card_shown
@@ -2060,6 +2104,102 @@ impl Shell {
         });
     }
 
+    // MARK: YOLO Resumed card
+
+    /// Show the YOLO Resumed card while it waits for an answer and no Help
+    /// Card, Resumed card, Bug Report Card or Peek shows. YOLO ending
+    /// another way answers it. Tests on an isolated instance started with
+    /// `AGENTSCREEN_LAUNCH_CARDS_ON_STAGE=1` hold it until they set a
+    /// stage, so it never shows on the user's screen.
+    fn sync_yolo_card(&mut self, cx: &mut Context<Self>) {
+        let Some((_, window)) = self.yolo_card.clone() else {
+            return;
+        };
+        let yolo = self.core.read(cx).autonomy.mode() == agent_screen_model::autonomy::Mode::Yolo;
+        if self.yolo_card_wanted && !self.yolo_card_preview && !yolo {
+            log::info!("yolo resumed card: yolo ended, so the card goes");
+            self.yolo_card_wanted = false;
+        }
+        let held = self.stage.is_none() && launch_cards_wait_for_stage();
+        let want = self.yolo_card_wanted
+            && !held
+            && self.card_shown.is_none()
+            && !self.resumed_card_shown
+            && self.report_shown.is_none()
+            && !self.peek_shown;
+        if want == self.yolo_card_shown {
+            return;
+        }
+        self.yolo_card_shown = want;
+        if !want {
+            native::order_out(&window);
+            return;
+        }
+        let Some((screen, _)) = self.host_screen() else {
+            log::debug!("yolo resumed card: no screen to show it on");
+            self.yolo_card_shown = false;
+            return;
+        };
+        let (w, h) = (f64::from(help_card::WIDTH), f64::from(yolo_card::height()));
+        let anchor = self.anchor();
+        let (mid, top) = (
+            anchor.origin.x + anchor.size.width / 2.0,
+            anchor.origin.y - 6.0,
+        );
+        let x = (mid - w / 2.0)
+            .min(screen.origin.x + screen.size.width - w - 8.0)
+            .max(screen.origin.x + 8.0);
+        let frame = rect(x.round(), (top - h).round(), w, h);
+        native::later(move || {
+            native::set_alpha(&window, 0.0);
+            native::set_frame(&window, offset(frame, 10.0));
+            native::order_front(&window);
+            native::animate(&window, frame, 1.0, 0.24);
+        });
+    }
+
+    /// Stop on the YOLO Resumed card: the mode goes to Ask, as the Stop
+    /// chord does, and the card goes. A preview's Stop changes nothing.
+    pub fn yolo_resumed_stop(&mut self, cx: &mut Context<Self>) {
+        if !self.yolo_card_wanted {
+            return;
+        }
+        self.yolo_card_wanted = false;
+        if !std::mem::take(&mut self.yolo_card_preview) {
+            log::info!("yolo resumed card: the user stopped yolo");
+            self.stop_autonomy(crate::autonomy::Source::Card, cx);
+        }
+        self.sync_card(cx);
+    }
+
+    /// OK on the YOLO Resumed card: the card goes and YOLO stays on.
+    pub fn yolo_resumed_ok(&mut self, cx: &mut Context<Self>) {
+        if !self.yolo_card_wanted {
+            return;
+        }
+        self.yolo_card_wanted = false;
+        self.yolo_card_preview = false;
+        self.sync_card(cx);
+    }
+
+    /// The YOLO Resumed card for `debugShow`, leaving the mode alone.
+    fn preview_yolo_card(&mut self, cx: &mut Context<Self>) {
+        if !self.yolo_card_wanted {
+            self.yolo_card_preview = true;
+        }
+        self.yolo_card_wanted = true;
+        self.sync_card(cx);
+    }
+
+    /// The YOLO Resumed card for `debugCard`.
+    pub fn debug_yolo_card(&self) -> serde_json::Value {
+        serde_json::json!({
+            "shown": self.yolo_card_shown,
+            "pending": self.yolo_card_wanted,
+            "preview": self.yolo_card_preview,
+        })
+    }
+
     // MARK: Crash card
 
     /// Show the crash card while the last launch's crash waits and no Help
@@ -2072,6 +2212,7 @@ impl Shell {
         let want = self.crash.is_some()
             && self.card_shown.is_none()
             && !self.resumed_card_shown
+            && !self.yolo_card_shown
             && self.report_shown.is_none()
             && !self.update_card_shown
             && !self.peek_shown;
@@ -2788,7 +2929,9 @@ impl Shell {
         let changed = self.core.update(cx, |core, cx| {
             core.choose_autonomy(agent_screen_model::autonomy::Mode::Yolo, source, cx)
         });
-        if changed {
+        // A test's stage stands in for the user's screen: the preview
+        // would show on the real ones.
+        if changed && self.stage.is_none() {
             self.preview_glow_for(Glow::Live, 2_000, cx);
         }
         self.push_setup(cx);
@@ -4882,7 +5025,7 @@ impl Shell {
             let top = native::primary_height() - f.origin.y - f.size.height;
             serde_json::json!([f.origin.x, top, f.size.width, f.size.height])
         };
-        let panels: [(&str, Option<&Retained<NSWindow>>); 11] = [
+        let panels: [(&str, Option<&Retained<NSWindow>>); 12] = [
             ("peek", self.peek.as_ref().map(|(_, w)| w)),
             ("viewer", self.viewer.as_ref().map(|(_, w)| w)),
             ("help", self.card.as_ref().map(|(_, w)| w)),
@@ -4892,6 +5035,7 @@ impl Shell {
             ("device", self.device_card.as_ref().map(|(_, w)| w)),
             ("spaces", self.spaces_card.as_ref().map(|(_, w)| w)),
             ("crash", self.crash_card.as_ref().map(|(_, w)| w)),
+            ("yoloResumed", self.yolo_card.as_ref().map(|(_, w)| w)),
             ("picker", self.picker.as_ref().map(|(_, w)| w)),
             ("bar", self.bar.as_ref().map(|(_, w)| w)),
         ];
@@ -6196,6 +6340,19 @@ impl Shell {
             // presses them for the crash it shows. Report… puts the crash on
             // the Bug Report Card; nothing opens.
             "crash-card" => self.preview_crash_card(cx),
+            // The YOLO Resumed card (ADR 0037): a preview that leaves the
+            // mode alone, or its buttons as a click presses them.
+            "yolo-resumed-card" => self.preview_yolo_card(cx),
+            "yolo-resumed-stop" | "yolo-resumed-ok" => {
+                if !self.yolo_card_wanted {
+                    return Err("the YOLO Resumed card isn't up".into());
+                }
+                if surface == "yolo-resumed-stop" {
+                    self.yolo_resumed_stop(cx);
+                } else {
+                    self.yolo_resumed_ok(cx);
+                }
+            }
             "crash-card-report" | "crash-card-dismiss" => {
                 if self.crash.is_none() {
                     return Err("no crash waits".into());
@@ -6343,6 +6500,8 @@ impl Shell {
                 self.stage = (id != 0).then_some(id);
                 let uses = self.display_uses(cx);
                 update::set_agents_using(agent_screen_model::update::agents_using(&uses));
+                // A launch card held for the stage shows on it now.
+                self.sync_yolo_card(cx);
             }
             "select" => self.select(id, cx),
             "quit" => self.quit(cx),
@@ -7792,6 +7951,7 @@ impl Shell {
         let agents = agent_screen_model::update::agents_using(&self.display_uses(cx));
         let free = self.card_shown.is_none()
             && !self.resumed_card_shown
+            && !self.yolo_card_shown
             && self.report_shown.is_none()
             && !self.crash_card_shown
             && !self.peek_shown;

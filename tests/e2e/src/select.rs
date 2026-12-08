@@ -120,6 +120,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/ui/resumed_card.rs", &[Takeover]),
     ("apps/macos/src/ui/spaces_card.rs", &[Settings, Displays]),
     ("apps/macos/src/ui/update_card.rs", &[Displays]),
+    ("apps/macos/src/ui/yolo_card.rs", &[Autonomy]),
     ("apps/macos/src/ui/setup/**", &[Settings]),
     ("apps/macos/src/ui/status.rs", &[Peek, Viewer]),
     ("apps/macos/src/ui/stream.rs", &[Viewer, Peek]),
@@ -238,6 +239,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/wallpaper.rs", &[Settings]),
     ("crates/model/src/watch.rs", &[Elements]),
     ("crates/model/src/window_turn.rs", &[WindowAccess]),
+    ("crates/model/src/yolo_resume.rs", &[Autonomy]),
     ("crates/model/src/transit.rs", &[WindowAccess, Windows]),
     (
         "crates/model/src/web_preview.rs",
