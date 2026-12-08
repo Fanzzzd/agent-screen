@@ -82,6 +82,8 @@ pub fn catalog() -> Vec<Shot> {
         shot("setup-wizard-1", &["setup-wizard-1"], &[]),
         shot("setup-wizard-2", &["setup-wizard-2"], &[]),
         shot("setup-wizard-3", &["setup-wizard-3"], &[]),
+        // Overview's Needs You with made-up faults.
+        shot("setup-attention", &["setup-attention"], &[]),
         shot("setup-pane-autonomy", &["setup-pane-autonomy"], &[]),
         // The line launch shows after it reset a setting whose seal
         // didn't check (ADR 0036).
