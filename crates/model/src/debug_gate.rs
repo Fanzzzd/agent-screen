@@ -119,7 +119,6 @@ const PREVIEW_SURFACES: &[&str] = &[
     "pretend-ax-off",
     "pretend-clear",
     "pretend-screen-off",
-    "quit",
     "recordings",
     "recordings-close",
     "report-card",
@@ -137,6 +136,12 @@ const PREVIEW_SURFACES: &[&str] = &[
     "setup-confirm-userdisplays",
     "setup-confirm-yolo",
     "setup-escape",
+    "setup-pane-agents",
+    "setup-pane-autonomy",
+    "setup-pane-displays",
+    "setup-pane-overview",
+    "setup-pane-permissions",
+    "setup-pane-updates",
     "setup-reset-confirm",
     "setup-reset-failed",
     "setup-scroll-end",
@@ -167,6 +172,18 @@ const CONSENT_SURFACES: &[&str] = &[
     "access-revoke",
     "add-device-close",
     "answer",
+    "card-continue",
+    "card-give",
+    "card-give-window",
+    "card-help-continue",
+    "card-keep",
+    "card-keep-control",
+    "card-later",
+    "card-open",
+    "card-reply",
+    "card-reply-cancel",
+    "card-reply-long",
+    "card-take-over",
     "collapse",
     "collapse-card",
     "create",
@@ -176,7 +193,14 @@ const CONSENT_SURFACES: &[&str] = &[
     "give",
     "give-close",
     "help",
+    "phone-control-continue",
+    "phone-control-keep",
+    "phone-help-continue",
+    "phone-help-later",
+    "phone-help-take-over",
     "primary",
+    // Quits the app: never the user's own.
+    "quit",
     "resumed-ok",
     "resumed-take-over",
     "spaces-card-later",
@@ -185,26 +209,39 @@ const CONSENT_SURFACES: &[&str] = &[
     "update-card-later",
     "userStage",
     "window-request",
+    "window-wait",
+    "window-wait-give",
+    "window-wait-keep",
 ];
 
-/// How far a `debugShow` surface reaches. Only the listed previews are
-/// `Test` and the listed consent controls `Consent`; everything else,
-/// a surface added later included, is `E2e`: the Autonomy Mode and its
-/// grants, Input Queue and hands-off cards, saved settings, permission
-/// prompts, client configs, updates and the user's real screens.
+/// The rows `setup-jump:` scrolls Settings to: navigation only.
+const JUMP_ROWS: &[&str] = &["aerospace", "colorsync", "notifications", "spaces"];
+
+/// Whether `row` is a Settings row `setup-jump:` may scroll to: a listed
+/// row, or a client's, `client-<id>` with a lowercase id.
+fn jump_row(row: &str) -> bool {
+    JUMP_ROWS.contains(&row)
+        || row.strip_prefix("client-").is_some_and(|id| {
+            !id.is_empty()
+                && id.len() <= 32
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+/// How far a `debugShow` surface reaches. Only the listed previews and
+/// Settings jumps are `Test` and the listed consent controls `Consent`;
+/// everything else, a surface added later included, is `E2e`: the
+/// Autonomy Mode and its grants, Input Queue and hands-off cards, saved
+/// settings, permission prompts, client configs, updates and the user's
+/// real screens.
 fn surface_reach(surface: &str) -> Reach {
-    let pane = surface
-        .strip_prefix("setup-pane-")
-        .is_some_and(|pane| !pane.starts_with("autonomy-"));
-    if PREVIEW_SURFACES.contains(&surface) || pane || surface.starts_with("setup-jump:") {
-        Reach::Test
-    } else if CONSENT_SURFACES.contains(&surface)
-        || surface.starts_with("card-")
-        || surface.starts_with("window-wait")
-        || surface.starts_with("phone-help-")
-        || surface.starts_with("phone-control-")
-        || surface.starts_with("give-search:")
+    if PREVIEW_SURFACES.contains(&surface)
+        || surface.strip_prefix("setup-jump:").is_some_and(jump_row)
     {
+        Reach::Test
+    } else if CONSENT_SURFACES.contains(&surface) {
         Reach::Consent
     } else {
         Reach::E2e
@@ -450,7 +487,9 @@ mod tests {
             "dismiss-confirm",
             "resumed-take-over",
             "phone-help-continue",
-            "give-search:dia",
+            "phone-control-keep",
+            "card-reply",
+            "quit",
         ] {
             assert_eq!(reach("debugShow", Some(surface)), Some(Reach::Consent));
             assert!(!show(surface, None), "{surface}");
@@ -475,6 +514,7 @@ mod tests {
             "allow-displays",
             "setup-pane-autonomy-seal-reset",
             "a-surface-added-later",
+            "give-search:dia",
             "",
         ] {
             assert_eq!(reach("debugShow", Some(surface)), Some(Reach::E2e));
@@ -488,6 +528,70 @@ mod tests {
             "transitTile",
         ] {
             assert_eq!(reach("debugShow", Some(surface)), Some(Reach::Test));
+        }
+    }
+
+    #[test]
+    fn only_exact_surfaces_reach_past_e2e() {
+        // Surfaces that quit, answer for the user or don't exist yet never
+        // reach Test, so the user's own debug app never runs them.
+        for surface in [
+            "quit",
+            "setup-pane-future-mutator",
+            "setup-pane-autonomy-future",
+            "displays-future",
+            "card-future",
+            "card-give",
+            "hands-wait-continue",
+            "window-wait-future",
+            "phone-help-future",
+            "phone-control-future",
+            "setup-jump:",
+            "setup-jump:future-row",
+            "setup-jump:client-",
+            "setup-jump:client-Codex",
+            "setup-jump:client-codex/../x",
+        ] {
+            assert_ne!(
+                reach("debugShow", Some(surface)),
+                Some(Reach::Test),
+                "{surface}"
+            );
+            for instance in [None, Some("e2e"), Some("dev")] {
+                assert!(
+                    !allowed("debugShow", Some(surface), false, true, instance),
+                    "{surface} in a release build on {instance:?}"
+                );
+            }
+            assert!(
+                !allowed("debugShow", Some(surface), true, false, None),
+                "{surface} on the user's own debug app"
+            );
+        }
+        for surface in [
+            "setup-pane-future-mutator",
+            "displays-future",
+            "card-future",
+            "setup-jump:future-row",
+        ] {
+            assert_eq!(
+                reach("debugShow", Some(surface)),
+                Some(Reach::E2e),
+                "{surface}"
+            );
+        }
+        for surface in [
+            "setup-pane-overview",
+            "setup-pane-autonomy",
+            "setup-jump:notifications",
+            "setup-jump:spaces",
+            "setup-jump:client-claude-code",
+        ] {
+            assert_eq!(
+                reach("debugShow", Some(surface)),
+                Some(Reach::Test),
+                "{surface}"
+            );
         }
     }
 

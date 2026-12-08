@@ -201,15 +201,28 @@ fn encode(alg: u8, seq: u64, mac: &[u8; 32]) -> Vec<u8> {
 }
 
 /// The partitions a keychain item's `kSecACLAuthorizationPartitionID` ACL
-/// names, from its description: a hex-encoded XML plist,
-/// `<dict><key>Partitions</key><array><string>teamid:…</string>…</array></dict>`.
-/// None when the description isn't one.
+/// names, from its description: an XML plist, hex-encoded as the Keychain
+/// stores it, of exactly this shape:
+///
+/// ```text
+/// <?xml version="1.0" encoding="UTF-8"?>          (optional)
+/// <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "…PropertyList-1.0.dtd">  (optional)
+/// <plist version="1.0">
+/// <dict><key>Partitions</key><array><string>teamid:…</string>…</array></dict>
+/// </plist>
+/// ```
+///
+/// Only whitespace may sit between those tags. None for anything else:
+/// another key, a comment, an entity or character reference, CDATA,
+/// attributes, nesting or text after the end, since any of them could make
+/// this reading differ from the Keychain's.
 pub fn acl_partitions(description: &str) -> Option<Vec<String>> {
     let description = description.trim();
     let text = if description.starts_with('<') {
         description.to_string()
     } else {
-        if !description.len().is_multiple_of(2)
+        if description.is_empty()
+            || !description.len().is_multiple_of(2)
             || !description.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return None;
@@ -220,22 +233,83 @@ pub fn acl_partitions(description: &str) -> Option<Vec<String>> {
             .collect::<Option<Vec<u8>>>()?;
         String::from_utf8(bytes).ok()?
     };
-    let after = &text[text.find("<key>Partitions</key>")? + "<key>Partitions</key>".len()..];
-    let after = after.trim_start();
-    if after.starts_with("<array/>") {
-        return Some(Vec::new());
+    PlistReader { rest: &text }.partitions()
+}
+
+const PLIST_PROLOG: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
+const PLIST_DOCTYPE: &str = r#"<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">"#;
+
+/// A strict reader of the one plist shape `acl_partitions` accepts.
+struct PlistReader<'a> {
+    rest: &'a str,
+}
+
+impl PlistReader<'_> {
+    fn partitions(mut self) -> Option<Vec<String>> {
+        self.space();
+        self.optional(PLIST_PROLOG);
+        self.space();
+        self.optional(PLIST_DOCTYPE);
+        self.space();
+        if !self.optional(r#"<plist version="1.0">"#) {
+            self.tag("<plist>")?;
+        }
+        self.tag("<dict>")?;
+        self.tag("<key>")?;
+        if self.text()? != "Partitions" {
+            return None;
+        }
+        self.tag("</key>")?;
+        let mut partitions = Vec::new();
+        if !self.optional("<array/>") {
+            self.tag("<array>")?;
+            self.space();
+            while self.optional("<string>") {
+                partitions.push(self.text()?.to_string());
+                self.tag("</string>")?;
+                self.space();
+            }
+            self.tag("</array>")?;
+        }
+        self.tag("</dict>")?;
+        self.tag("</plist>")?;
+        self.space();
+        self.rest.is_empty().then_some(partitions)
     }
-    let body = after.strip_prefix("<array>")?;
-    let body = &body[..body.find("</array>")?];
-    let mut partitions = Vec::new();
-    let mut rest = body.trim();
-    while !rest.is_empty() {
-        let inner = rest.strip_prefix("<string>")?;
-        let end = inner.find("</string>")?;
-        partitions.push(inner[..end].to_string());
-        rest = inner[end + "</string>".len()..].trim_start();
+
+    /// Skip XML whitespace.
+    fn space(&mut self) {
+        self.rest = self.rest.trim_start_matches([' ', '\t', '\n', '\r']);
     }
-    Some(partitions)
+
+    /// Take `exact` when the input starts with it.
+    fn optional(&mut self, exact: &str) -> bool {
+        match self.rest.strip_prefix(exact) {
+            Some(rest) => {
+                self.rest = rest;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whitespace, then `exact`.
+    fn tag(&mut self, exact: &str) -> Option<()> {
+        self.space();
+        self.optional(exact).then_some(())
+    }
+
+    /// Character data up to the next tag: no markup, references or control
+    /// characters in it.
+    fn text(&mut self) -> Option<&str> {
+        let end = self.rest.find('<')?;
+        let (text, rest) = self.rest.split_at(end);
+        if text.contains(['>', '&']) || text.chars().any(char::is_control) {
+            return None;
+        }
+        self.rest = rest;
+        Some(text)
+    }
 }
 
 /// Whether an item's partitions say a build of `team` alone made it:
@@ -430,6 +504,23 @@ mod tests {
             )),
             Some(vec![])
         );
+        // The exact description macOS 26 stores for an item a Developer ID
+        // build made (seal smoke test, 2026-12-08).
+        let stored = concat!(
+            "3c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d225554",
+            "462d38223f3e0a3c21444f435459504520706c697374205055424c494320222d",
+            "2f2f4170706c652f2f44544420504c49535420312e302f2f454e222022687474",
+            "703a2f2f7777772e6170706c652e636f6d2f445444732f50726f70657274794c",
+            "6973742d312e302e647464223e0a3c706c6973742076657273696f6e3d22312e",
+            "30223e0a3c646963743e0a093c6b65793e506172746974696f6e733c2f6b6579",
+            "3e0a093c61727261793e0a09093c737472696e673e7465616d69643a35394157",
+            "3650575237333c2f737472696e673e0a093c2f61727261793e0a3c2f64696374",
+            "3e0a3c2f706c6973743e0a",
+        );
+        assert_eq!(
+            acl_partitions(stored),
+            Some(vec!["teamid:59AW6PWR73".to_string()])
+        );
         assert_eq!(acl_partitions(""), None);
         assert_eq!(acl_partitions("abc"), None);
         assert_eq!(acl_partitions("zz"), None);
@@ -438,6 +529,80 @@ mod tests {
             acl_partitions(&hex("<key>Partitions</key><array><string>x</array>")),
             None
         );
+    }
+
+    #[test]
+    fn partitions_reject_any_other_plist_shape() {
+        let team = "<string>teamid:59AW6PWR73</string>";
+        let wrap = |body: &str| format!("<plist version=\"1.0\"><dict>{body}</dict></plist>");
+        let good = wrap(&format!("<key>Partitions</key><array>{team}</array>"));
+        assert_eq!(
+            acl_partitions(&hex(&good)),
+            Some(vec!["teamid:59AW6PWR73".to_string()])
+        );
+        for bad in [
+            // Comments, CDATA, references and processing instructions.
+            wrap(&format!(
+                "<key>Partitions</key><array><!-- x -->{team}</array>"
+            )),
+            wrap(&format!(
+                "<!-- <key>Partitions</key><array>{team}</array> -->"
+            )),
+            wrap(
+                "<key>Partitions</key><array><string><![CDATA[teamid:59AW6PWR73]]></string></array>",
+            ),
+            wrap("<key>Partitions</key><array><string>teamid:59AW6PWR73&#x0;</string></array>"),
+            wrap("<key>Partitions</key><array><string>teamid:&amp;59AW6PWR73</string></array>"),
+            wrap("<key>Part&#105;tions</key><array><string>teamid:59AW6PWR73</string></array>"),
+            wrap(&format!(
+                "<?pi x?><key>Partitions</key><array>{team}</array>"
+            )),
+            // Other keys, nesting and other value types.
+            wrap(&format!("<key>Other</key><array>{team}</array>")),
+            wrap(&format!(
+                "<key>Partitions</key><array>{team}</array><key>Partitions</key><array/>"
+            )),
+            wrap(&format!(
+                "<key>Other</key><string>x</string><key>Partitions</key><array>{team}</array>"
+            )),
+            wrap(&format!(
+                "<key>Partitions</key><array><array>{team}</array></array>"
+            )),
+            wrap(&format!(
+                "<key>Partitions</key><array><dict><key>Partitions</key><array>{team}</array></dict></array>"
+            )),
+            wrap("<key>Partitions</key><string>teamid:59AW6PWR73</string>"),
+            wrap(&format!(
+                "<key>Partitions</key><array>{team}<integer>1</integer></array>"
+            )),
+            wrap(&format!("<key>Partitions</key><array>{team}text</array>")),
+            wrap(&format!("<key> Partitions</key><array>{team}</array>")),
+            // Attributes, other roots and anything after the end.
+            format!(
+                "<plist version=\"1.0\"><dict x=\"1\"><key>Partitions</key><array>{team}</array></dict></plist>"
+            ),
+            format!(
+                "<plist version=\"2.0\"><dict><key>Partitions</key><array>{team}</array></dict></plist>"
+            ),
+            format!("<dict><key>Partitions</key><array>{team}</array></dict>"),
+            format!("{good}<plist><dict><key>Partitions</key><array/></dict></plist>"),
+            format!("{good}x"),
+            format!("x{good}"),
+            // Unclosed or mismatched tags and markup in text.
+            wrap(&format!("<key>Partitions</key><array>{team}")),
+            wrap("<key>Partitions</key><array><string>teamid:59AW6PWR73</array>"),
+            wrap("<key>Partitions</key><array><string>teamid:59AW6PWR73></string></array>"),
+            wrap("<key>Partitions</key><array><string>teamid:59AW6PWR73\u{1}</string></array>"),
+            // A doctype other than Apple's, which could declare entities.
+            format!("<!DOCTYPE plist [<!ENTITY t \"teamid:59AW6PWR73\">]>{good}"),
+            format!("<?xml version=\"1.0\" encoding=\"UTF-16\"?>{good}"),
+        ] {
+            assert_eq!(acl_partitions(&hex(&bad)), None, "{bad}");
+            assert_eq!(acl_partitions(&bad), None, "{bad}");
+        }
+        // Hex that isn't UTF-8, or hex with text around it.
+        assert_eq!(acl_partitions("ff"), None);
+        assert_eq!(acl_partitions(&format!("{}zz", hex(&good))), None);
     }
 
     #[test]

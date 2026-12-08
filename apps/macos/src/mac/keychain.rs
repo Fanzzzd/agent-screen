@@ -30,7 +30,7 @@ use core_foundation::data::{CFData, CFDataRef};
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::string::{CFString, CFStringRef};
 use std::ffi::{CString, c_void};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 #[cfg(debug_assertions)]
@@ -97,6 +97,15 @@ unsafe extern "C" {
     fn SecKeychainSetUserInteractionAllowed(state: u8) -> OSStatus;
     fn SecKeychainOpen(path: *const std::ffi::c_char, keychain: *mut SecKeychainRef) -> OSStatus;
     fn SecKeychainGetStatus(keychain: SecKeychainRef, status: *mut u32) -> OSStatus;
+    fn SecKeychainGetPath(
+        keychain: SecKeychainRef,
+        length: *mut u32,
+        path: *mut std::ffi::c_char,
+    ) -> OSStatus;
+    fn SecKeychainItemCopyKeychain(
+        item: SecKeychainItemRef,
+        keychain: *mut SecKeychainRef,
+    ) -> OSStatus;
     fn SecKeychainItemCopyAccess(item: SecKeychainItemRef, access: *mut SecAccessRef) -> OSStatus;
     fn SecKeychainItemCopyContent(
         item: SecKeychainItemRef,
@@ -185,12 +194,14 @@ static KEYCHAIN: Mutex<()> = Mutex::new(());
 /// Keychain interaction off while it lives, as it was after, holding
 /// `KEYCHAIN` throughout.
 struct NoInteraction {
-    was: Option<u8>,
+    was: u8,
     _turn: MutexGuard<'static, ()>,
 }
 
 impl NoInteraction {
-    fn new() -> NoInteraction {
+    /// None when interaction can't be read or turned off: no keychain call
+    /// then, since one might show a dialog or leave the switch changed.
+    fn new() -> Option<NoInteraction> {
         let turn = KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner());
         let mut was = 1u8;
         unsafe {
@@ -198,25 +209,24 @@ impl NoInteraction {
             let got = SecKeychainGetUserInteractionAllowed(&mut was);
             if got != ERR_SEC_SUCCESS {
                 log::warn!("seal: couldn't read keychain interaction ({got})");
+                return None;
             }
             counted();
             let set = SecKeychainSetUserInteractionAllowed(0);
             if set != ERR_SEC_SUCCESS {
                 log::warn!("seal: couldn't turn keychain interaction off ({set})");
-            }
-            NoInteraction {
-                was: (got == ERR_SEC_SUCCESS).then_some(was),
-                _turn: turn,
+                return None;
             }
         }
+        Some(NoInteraction { was, _turn: turn })
     }
 }
 
 impl Drop for NoInteraction {
     fn drop(&mut self) {
-        if let Some(was) = self.was.filter(|&was| was != 0) {
+        if self.was != 0 {
             counted();
-            let set = unsafe { SecKeychainSetUserInteractionAllowed(was) };
+            let set = unsafe { SecKeychainSetUserInteractionAllowed(self.was) };
             if set != ERR_SEC_SUCCESS {
                 log::warn!("seal: couldn't restore keychain interaction ({set})");
             }
@@ -246,27 +256,71 @@ fn home() -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
 }
 
-/// The user's login keychain, opened by path: `login.keychain-db`, or
-/// `login.keychain` only when there is no `-db`. A regular file the user
-/// owns, never a symlink.
-fn login_keychain() -> Result<CFType, String> {
+/// `path` itself, never a symlink, a directory or a regular file as `dir`
+/// says, owned by this user.
+fn own_entry(path: &Path, dir: bool) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
-    let dir = home().ok_or("no home folder")?.join("Library/Keychains");
+    let meta = path
+        .symlink_metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let kind = meta.file_type();
+    if kind.is_symlink() {
+        return Err(format!("{} is a symlink", path.display()));
+    }
+    if dir && !kind.is_dir() {
+        return Err(format!("{} is not a folder", path.display()));
+    }
+    if !dir && !kind.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.uid() != unsafe { libc::getuid() } {
+        return Err(format!("{} belongs to another user", path.display()));
+    }
+    Ok(())
+}
+
+/// The path a keychain reference stands for.
+fn keychain_path(kc: SecKeychainRef) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = vec![0 as std::ffi::c_char; 4096];
+    let mut length = buf.len() as u32;
+    counted();
+    if unsafe { SecKeychainGetPath(kc, &mut length, buf.as_mut_ptr()) } != ERR_SEC_SUCCESS {
+        return None;
+    }
+    let bytes: Vec<u8> = buf[..(length as usize).min(buf.len())]
+        .iter()
+        .map(|&c| c as u8)
+        .take_while(|&b| b != 0)
+        .collect();
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
+}
+
+/// The user's login keychain, opened by path: `login.keychain-db`, or
+/// `login.keychain` only when there is no `-db`. Its home, `Library` and
+/// `Keychains` folders and the file itself are this user's own and never
+/// symlinks, and the keychain opened is that very file.
+fn login_keychain() -> Result<(CFType, PathBuf), String> {
+    let home = home().ok_or("no home folder")?;
+    if !home.is_absolute() {
+        return Err(format!("{} is not an absolute path", home.display()));
+    }
+    let library = home.join("Library");
+    let dir = library.join("Keychains");
+    for folder in [&home, &library, &dir] {
+        own_entry(folder, true)?;
+    }
     let db = dir.join("login.keychain-db");
     let path = if db.symlink_metadata().is_ok() {
         db
     } else {
         dir.join("login.keychain")
     };
-    let meta = path
-        .symlink_metadata()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    if meta.uid() != unsafe { libc::getuid() } {
-        return Err(format!("{} belongs to another user", path.display()));
-    }
+    own_entry(&path, false)?;
+    let path = std::fs::canonicalize(&path)
+        .ok()
+        .filter(|real| *real == path)
+        .ok_or_else(|| format!("{} is not its own canonical path", path.display()))?;
     let c_path = CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|_| "a keychain path with a NUL".to_string())?;
     let mut kc: SecKeychainRef = std::ptr::null_mut();
@@ -275,7 +329,25 @@ fn login_keychain() -> Result<CFType, String> {
     if status != ERR_SEC_SUCCESS {
         return Err(format!("couldn't open the login keychain ({status})"));
     }
-    owned(kc).ok_or_else(|| "the login keychain opened as nothing".into())
+    let kc = owned(kc).ok_or("the login keychain opened as nothing")?;
+    if keychain_path(kc.as_CFTypeRef() as SecKeychainRef).as_deref() != Some(path.as_path()) {
+        return Err(format!("the keychain opened is not {}", path.display()));
+    }
+    Ok((kc, path))
+}
+
+/// Whether `item` sits in the keychain at `path`.
+fn in_keychain(item: &CFType, path: &Path) -> bool {
+    let mut kc: SecKeychainRef = std::ptr::null_mut();
+    counted();
+    let status =
+        unsafe { SecKeychainItemCopyKeychain(item.as_CFTypeRef() as SecKeychainItemRef, &mut kc) };
+    if status != ERR_SEC_SUCCESS {
+        return false;
+    }
+    owned(kc).is_some_and(|kc| {
+        keychain_path(kc.as_CFTypeRef() as SecKeychainRef).as_deref() == Some(path)
+    })
 }
 
 /// Whether `kc` is unlocked now. A keychain whose status can't be read
@@ -460,7 +532,7 @@ impl KeychainSealer {
 
     /// Find the item in `kc` alone, check where it came from, then read
     /// that exact item.
-    fn read(&self, kc: &CFType, me: &[u8]) -> Read {
+    fn read(&self, kc: &CFType, path: &Path, me: &[u8]) -> Read {
         if !unlocked(kc) {
             return Read::NoAccess(ERR_SEC_INTERACTION_NOT_ALLOWED);
         }
@@ -489,6 +561,9 @@ impl KeychainSealer {
             ERR_SEC_ITEM_NOT_FOUND => return Read::Missing,
             status => return Read::NoAccess(status),
         };
+        if !in_keychain(&item, path) {
+            return Read::NoAccess(ERR_SEC_ITEM_NOT_FOUND);
+        }
         if let Some(why) = untrusted(&item, &self.team, me) {
             return Read::Replace(item, why);
         }
@@ -528,8 +603,23 @@ impl KeychainSealer {
         }
     }
 
-    /// Add a new item to `kc` that this app alone may read.
-    fn add(&self, kc: &CFType, app: &CFType, state: &KeyState) -> Added {
+    /// Add a new item to the keychain `kc` at `path` that this app alone
+    /// may read, then check the item made as `read` would: one that landed
+    /// elsewhere or that the Keychain stored with another access list is
+    /// deleted, so the next launch doesn't replace it again.
+    fn add(
+        &self,
+        kc: &CFType,
+        path: &Path,
+        (app, me): (&CFType, &[u8]),
+        state: &KeyState,
+    ) -> Added {
+        // A locked keychain would make the legacy add path ask for, or
+        // fall back to, another keychain.
+        if !unlocked(kc) {
+            log::warn!("seal: the login keychain locked before the add");
+            return Added::No;
+        }
         let mut access: SecAccessRef = std::ptr::null_mut();
         counted();
         let status = unsafe {
@@ -550,16 +640,42 @@ impl KeychainSealer {
             key(unsafe { kSecValueData }),
             CFData::from_buffer(state.to_json().as_bytes()).as_CFType(),
         ));
+        attributes.push((
+            key(unsafe { kSecReturnRef }),
+            CFBoolean::true_value().as_CFType(),
+        ));
         let attributes = CFDictionary::from_CFType_pairs(&attributes);
+        let mut out: CFTypeRef = std::ptr::null();
         counted();
-        match unsafe { SecItemAdd(attributes.as_concrete_TypeRef(), std::ptr::null_mut()) } {
-            ERR_SEC_SUCCESS => Added::Yes,
-            ERR_SEC_DUPLICATE_ITEM => Added::Duplicate,
+        let status = unsafe { SecItemAdd(attributes.as_concrete_TypeRef(), &mut out) };
+        let added = owned(out);
+        match status {
+            ERR_SEC_SUCCESS => {}
+            ERR_SEC_DUPLICATE_ITEM => return Added::Duplicate,
             status => {
                 log::warn!("seal: couldn't add the keychain item ({status})");
-                Added::No
+                return Added::No;
             }
         }
+        let Some(added) = added else {
+            log::warn!("seal: the keychain added an item it didn't return");
+            return Added::No;
+        };
+        let why = if in_keychain(&added, path) {
+            untrusted(&added, &self.team, me)
+        } else {
+            Some("added outside the login keychain")
+        };
+        let Some(why) = why else {
+            return Added::Yes;
+        };
+        log::warn!("seal: the keychain item just added can't be trusted ({why}); deleting it");
+        counted();
+        let deleted = unsafe { SecKeychainItemDelete(added.as_CFTypeRef() as SecKeychainItemRef) };
+        if deleted != ERR_SEC_SUCCESS {
+            log::warn!("seal: couldn't delete it ({deleted})");
+        }
+        Added::No
     }
 
     /// Write `state` into the item `read` checked, keeping its access list.
@@ -585,9 +701,10 @@ impl KeychainSealer {
     /// used without a dialog. `job` may run again on a newer state when
     /// another writer adds the item first; only the state written counts.
     fn with<T>(&self, mut job: impl FnMut(&mut KeyState) -> (T, bool)) -> Option<T> {
-        let _quiet = NoInteraction::new();
-        let kc = match login_keychain() {
-            Ok(kc) => kc,
+        // No keychain call unless interaction is surely off.
+        let _quiet = NoInteraction::new()?;
+        let (kc, path) = match login_keychain() {
+            Ok(found) => found,
             Err(why) => {
                 log::warn!("seal: {why}");
                 return None;
@@ -598,7 +715,7 @@ impl KeychainSealer {
             return None;
         };
         for _ in 0..2 {
-            match self.read(&kc, &me) {
+            match self.read(&kc, &path, &me) {
                 Read::Found(item, mut state) => {
                     let (out, changed) = job(&mut state);
                     return (!changed || self.update(&item, &state)).then_some(out);
@@ -625,7 +742,7 @@ impl KeychainSealer {
             }
             let mut state = KeyState::fresh()?;
             let (out, _) = job(&mut state);
-            match self.add(&kc, &app, &state) {
+            match self.add(&kc, &path, (&app, &me), &state) {
                 Added::Yes => return Some(out),
                 Added::No => return None,
                 // Another writer's item: check and use it rather than

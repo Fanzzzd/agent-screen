@@ -939,8 +939,9 @@ const OWN_UI: &str = "cannot send input to Agent Screen's own window";
 /// Card, is on top at `at`. The scene a real click checks leaves them out,
 /// so a press or release there is refused here, in every mode, Unrestricted
 /// too: an agent never answers Agent Screen's own controls.
+/// A drag image floating over one of them doesn't hide it.
 fn own_ui_at(at: (f64, f64)) -> bool {
-    cg::user_display_hit_at(at).is_some_and(|hit| hit.is_self_ui)
+    cg::own_ui_at(at)
 }
 
 fn execute_click(
@@ -1120,19 +1121,50 @@ fn execute_menu_item(
     {
         return Outcome::Refused("the window is no longer on its Agent Display");
     }
-    real_input::pick_menu_item(item.target, area, &item.path, |at| {
-        containment_ok(display, area, ok, || {
-            if !area.contains(at) {
-                Some("the display geometry changed")
-            } else if !user_allowed && crate::autonomy::protected_pid(item.target.pid) {
-                Some("the app is protected and requires per-request approval")
-            } else if own_ui_at(at) {
-                Some(OWN_UI)
-            } else {
-                None
-            }
-        })
-    })
+    // A press the user allowed reaches only the request's app.
+    let protected = move |pid: i32| {
+        pid > 0 && !(user_allowed && pid == item.target.pid) && crate::autonomy::protected_pid(pid)
+    };
+    real_input::pick_menu_item(
+        item.target,
+        area,
+        &item.path,
+        |at| {
+            containment_ok(display, area, ok, || {
+                if !area.contains(at) {
+                    Some("the display geometry changed")
+                } else if protected(item.target.pid) {
+                    Some("the app is protected and requires per-request approval")
+                } else if own_ui_at(at) {
+                    Some(OWN_UI)
+                } else if cg::user_display_hit_at(at).is_some_and(|hit| {
+                    hit.target.pid != item.target.pid && protected(hit.target.pid)
+                }) {
+                    Some("a protected app is under the click")
+                } else {
+                    None
+                }
+            })
+        },
+        // The release goes off the app's windows and menus, which the
+        // closed menu no longer covers, and never onto a protected app or
+        // Agent Screen's own window.
+        |current_at| {
+            let nowhere = WindowTarget {
+                pid: 0,
+                window_id: 0,
+            };
+            find_safe_release(
+                display,
+                area,
+                (nowhere, item.target),
+                (current_at, current_at),
+                &protected,
+                current_at,
+            )
+        },
+        || !protected(item.target.pid),
+    )
 }
 
 fn execute_drag(
