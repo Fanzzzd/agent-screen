@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AI agent virtual display for Mac: how it works | Agent Screen</title>
-<meta name="description" content="How Agent Screen gives each AI agent a macOS virtual display using CGVirtualDisplay and SkyLight background input, compared with VMs and built-in tools.">
+<meta name="description" content="How Agent Screen gives each AI agent a macOS virtual display: CGVirtualDisplay, SkyLight background input, window recovery and turns, compared with VMs.">
 <link rel="canonical" href="https://agentscreen.app/virtual-display/">
 <meta name="theme-color" content="#0a0a0c">
 <meta name="color-scheme" content="dark">
@@ -29,7 +29,7 @@
 <link rel="icon" href="/favicon.ico" sizes="32x32">
 <link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="stylesheet" href="/styles.css">
+<link rel="stylesheet" href="/styles.css?v=0b2f1db41f">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -44,12 +44,12 @@
     {
       "@type": "TechArticle",
       "headline": "AI agent virtual display for Mac: how Agent Screen works",
-      "description": "Architecture of Agent Screen on macOS 15+: CGVirtualDisplay, SkyLight background input, window ownership, ColorSync cleanup, and trade-offs vs VMs.",
+      "description": "Architecture of Agent Screen on macOS 15+: CGVirtualDisplay, SkyLight background input, window ownership, recovery and turns, display parking, the SQLite store and sealed Autonomy settings, ColorSync cleanup, and trade-offs vs VMs.",
       "url": "https://agentscreen.app/virtual-display/",
       "mainEntityOfPage": "https://agentscreen.app/virtual-display/",
       "image": "https://agentscreen.app/og.png?v=84fb39608e",
       "datePublished": "2026-11-20",
-      "dateModified": "2026-11-20",
+      "dateModified": "2026-12-08",
       "author": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/" },
       "publisher": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/" }
     }
@@ -81,7 +81,7 @@
         <span aria-current="page">Virtual display architecture</span>
       </nav>
       <h1>How an AI agent virtual display works on macOS.</h1>
-      <p class="doc-lede">Giving an AI agent a Mac screen without taking over your own requires solving four macOS problems: creating virtual displays, delivering background input without warping the cursor, attributing new windows, and keeping ColorSync from stuttering.</p>
+      <p class="doc-lede">Giving an AI agent a Mac screen without taking over your own means solving several macOS problems: creating virtual displays, delivering background input without warping the cursor, deciding which windows belong to which agent, parking displays where your pointer can't reach them, and keeping ColorSync from stuttering.</p>
       <div class="doc-meta">
         <span>Written in Rust</span>
         <span>Open Architecture Decision Records in <code>docs/adr/</code></span>
@@ -95,6 +95,9 @@
           <li><a href="#compare">Virtual display vs built-in computer use vs VM</a></li>
           <li><a href="#skylight">Background input through SkyLight and Accessibility</a></li>
           <li><a href="#windows">Deciding which windows belong to the agent</a></li>
+          <li><a href="#recovery">Window recovery, Window Turn and App Turn</a></li>
+          <li><a href="#parking">Where Agent Displays sit</a></li>
+          <li><a href="#state">Local state and the sealed Autonomy setting</a></li>
           <li><a href="#colorsync">Preventing macOS ColorSync stutter with many displays</a></li>
           <li><a href="#tradeoffs">Trade-offs and limits</a></li>
         </ul>
@@ -170,9 +173,34 @@
         <ul>
           <li>A new window of an app the agent started moves to the agent's display if that display was driven in the last 3 seconds (30 seconds during cold start) and you did not click or type in that app, Finder, the Dock, or a launcher meanwhile.</li>
           <li>A window you open stays on your screen. If an agent opens a new window in an app that is already running, it may briefly flash on your screen for about 30 ms (140 ms at most in tests) before moving.</li>
-          <li>Windows you hand over to an agent always remember where they came from and return to your screen when the agent ends its display or disconnects (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0004-display-lifecycle.md">ADR 0004</a>).</li>
+          <li>Windows you hand over to an agent always remember where they came from and return to your screen when the agent ends its display or disconnects (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0004-display-lifecycle.md">ADR 0004</a>). With the experimental <strong>Returned Windows Wait in Transit</strong> setting on, they wait on an out-of-sight Transit Display instead, until you click their app in the Dock (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0031-returned-windows-wait-on-a-transit-display.md">ADR 0031</a>).</li>
           <li>If you use AeroSpace, Agent Screen ignores AeroSpace's closet display everywhere (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/aerospace.md">docs/aerospace.md</a>).</li>
         </ul>
+      </section>
+
+      <section id="recovery">
+        <h2>Window recovery, Window Turn and App Turn</h2>
+        <p>A window that isn't on your screen is not yours to lose. When an agent calls <code>place_window</code> or <code>launch_app</code>, Agent Screen brings such a window onto its display by itself, in every Autonomy Mode, Ask included, with no card (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0007-who-owns-a-new-window.md">ADR 0007</a>):</p>
+        <ul>
+          <li><strong>Minimized:</strong> comes out of the Dock without showing on your screen, and goes back there when the agent is done.</li>
+          <li><strong>Hidden:</strong> moves onto the display while the app stays hidden.</li>
+          <li><strong>On another Space:</strong> moves to the display's Space without switching yours, and goes back to its own Space afterwards.</li>
+          <li><strong>Closed:</strong> reopens as a click on the app's Dock icon would show it, through the Reopen Application event, then <code>open -g</code>, then the app's Window menu. If the app activates itself, Agent Screen gives your front app back.</li>
+        </ul>
+        <p>A Protected App's window, a window you kept and one you took back still take a Window Request. The front app's minimized window stays in the Dock, since it would take your typing.</p>
+        <p>Several agent sessions can need one app. They take turns at a window with no card, in every mode (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0030-sessions-take-turns-at-a-window.md">ADR 0030</a>): a waiting session gets the window when the holder says it is done, marks it free, promises a yield, or makes no call on it for 30 seconds. With App Turn, sessions that each have their own window of one app send it input one at a time, since an app has one key window. Google Chrome started by an agent runs as a separate instance with its own <code>--user-data-dir</code>, so posted clicks and keys reach it while you work in your own Chrome (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0022-agents-get-their-own-browser-instance.md">ADR 0022</a>).</p>
+      </section>
+
+      <section id="parking">
+        <h2>Where Agent Displays sit</h2>
+        <p>Agent Displays park off a top corner of your screens, touching them at most at that corner point, so your pointer can't slide onto one. Universal Control links another Mac to the outermost display on the left or right of all displays, virtual ones included. So <strong>Side of Your Screens</strong>, set to Auto by default, reads the links Universal Control has stored and parks Agent Displays on the other side (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0026-agent-displays-park-on-a-side.md">ADR 0026</a>).</p>
+        <p>The Displays window draws your own screens to scale and lets you arrange them as in System Settings, with Agent Displays left out. Apply Arrangement moves your screens and re-parks Agent Displays in one display change, so none ever touches a moved screen along an edge (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0034-arrange-your-screens-in-the-displays-window.md">ADR 0034</a>).</p>
+      </section>
+
+      <section id="state">
+        <h2>Local state and the sealed Autonomy setting</h2>
+        <p>Agent Screen keeps its settings and saved state in SQLite databases in its state folder, in WAL mode with <code>synchronous=FULL</code>, readable only by your user account. A crash or a full disk mid-save no longer loses a setting (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0035-one-sqlite-store-for-app-state.md">ADR 0035</a>).</p>
+        <p>The Autonomy record, which holds the mode and the switches that grant agents more, carries an HMAC-SHA256 seal. A release build keeps the key in your login keychain, readable only by this app. A record changed outside Agent Screen, or an older copy put back, loads as Ask (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0036-seal-autonomy-settings.md">ADR 0036</a>). See <a href="/autonomy/">Ask, Auto and YOLO</a> for what each mode allows.</p>
       </section>
 
       <section id="colorsync">
@@ -190,7 +218,7 @@
           <li><strong>macOS 15+ and private APIs:</strong> Relies on SkyLight and <code>CGVirtualDisplay</code>. Cannot ship on the Mac App Store, and future macOS updates could require patches.</li>
           <li><strong>Copy, paste, and undo shortcuts:</strong> Require a focused app on macOS, so agents read and insert text via Accessibility instead.</li>
           <li><strong>Canvas apps and games:</strong> Apps that ignore per-process events may not respond to background clicks.</li>
-          <li><strong>Locked screen:</strong> macOS blocks screenshots and input on all displays while the screen is locked.</li>
+          <li><strong>Locked screen:</strong> macOS blocks screenshots and input on all displays while the screen is locked, and agents send no real input in any Autonomy Mode.</li>
           <li><strong>Viewer scaling:</strong> The live Viewer scales the display at one pixel per point, so small text can look soft in the preview window; agents' own screenshots are unaffected.</li>
         </ul>
       </section>
@@ -208,19 +236,35 @@
       <section class="related-guides">
         <h2>Related guides</h2>
         <div class="related-grid">
-          <a class="guide-card" href="/claude-code/">
+          <a class="guide-card" href="/autonomy/">
             <div>
-              <span class="guide-kicker">Claude Code</span>
-              <h3>Let Claude Code use your Mac without taking your mouse</h3>
-              <p>Install the MCP server and skill, watch with Peek, and take over on logins or captchas.</p>
+              <span class="guide-kicker">Autonomy</span>
+              <h3>Ask, Auto and YOLO</h3>
+              <p>How much agents may take without asking, and what always stays with you.</p>
             </div>
-            <span class="guide-more">Read Claude Code guide &rarr;</span>
+            <span class="guide-more">Read Autonomy guide &rarr;</span>
+          </a>
+          <a class="guide-card" href="/phone-screens/">
+            <div>
+              <span class="guide-kicker">Phones</span>
+              <h3>Operate an iPhone or Android phone from your Mac</h3>
+              <p>ADB, WebDriverAgent, iPhone Mirroring and iOS Simulators through <code>use_display</code>.</p>
+            </div>
+            <span class="guide-more">Read phone guide &rarr;</span>
+          </a>
+          <a class="guide-card" href="/codex/">
+            <div>
+              <span class="guide-kicker">Codex</span>
+              <h3>Codex computer use on macOS, in the background</h3>
+              <p>Connect Codex, set its timeouts, and give each conversation its own display.</p>
+            </div>
+            <span class="guide-more">Read Codex guide &rarr;</span>
           </a>
           <a class="guide-card" href="/mcp-clients/">
             <div>
               <span class="guide-kicker">MCP Setup</span>
-              <h3>MCP computer use on macOS for eight clients</h3>
-              <p>Copyable stdio configs for Claude Code, Codex, Cursor, Gemini CLI, OpenCode, Claude Desktop, VS Code, and Zed.</p>
+              <h3>MCP computer use on macOS for 14 clients</h3>
+              <p>Config files and entries for every supported client, session rules, and the full tool list.</p>
             </div>
             <span class="guide-more">Read MCP client guide &rarr;</span>
           </a>
@@ -236,7 +280,10 @@
     <nav>
       <a href="/">Home</a>
       <a href="/claude-code/">Claude Code</a>
+      <a href="/codex/">Codex</a>
       <a href="/mcp-clients/">MCP Clients</a>
+      <a href="/phone-screens/">Phone Screens</a>
+      <a href="/autonomy/">Autonomy</a>
       <a href="/virtual-display/">Virtual Display</a>
       <a href="https://github.com/Fanzzzd/agent-screen">GitHub</a>
       <a href="https://github.com/Fanzzzd/agent-screen/releases/latest">Releases</a>

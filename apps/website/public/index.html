@@ -31,7 +31,7 @@
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="preload" as="image" href="/media/hero.webp?v=fcb02548e0" type="image/webp" media="(min-width: 601px)" fetchpriority="high">
 <link rel="preload" as="image" href="/media/hero-m.webp?v=8085a60bce" type="image/webp" media="(max-width: 600px)" fetchpriority="high">
-<link rel="stylesheet" href="/styles.css">
+<link rel="stylesheet" href="/styles.css?v=0b2f1db41f">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -51,6 +51,9 @@
       "installUrl": "https://agentscreen.app/#install",
       "codeRepository": "https://github.com/Fanzzzd/agent-screen",
       "license": "https://github.com/Fanzzzd/agent-screen/blob/main/LICENSE",
+      "softwareVersion": "0.1.50",
+      "dateModified": "2026-12-08",
+      "sameAs": ["https://github.com/Fanzzzd/agent-screen", "https://x.com/fanzzzd_x"],
       "isAccessibleForFree": true,
       "offers": {
         "@type": "Offer",
@@ -64,9 +67,14 @@
         "Background clicks and keyboard input through SkyLight without moving the user's cursor",
         "Peek live menu bar thumbnails and read-only local Web Preview",
         "One-click Takeover, Help Request cards, Window Handover, and Input Queue",
-        "Accessibility tree element actions and change waiting",
-        "Local MP4 display recording with app audio and action timeline",
-        "Local stdio MCP server for Claude Code, Codex, Cursor, Gemini CLI, OpenCode, Claude Desktop, VS Code, and Zed"
+        "Local stdio MCP server that Connect All Detected or AgentScreen mcp install registers with 14 clients: Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code and Copilot CLI, Windsurf, Devin, Zed, Cline, Roo Code, and Goose",
+        "Connected phone screens through use_display: Android devices and emulators (ADB), iPhones over USB (WebDriverAgent), iPhone Mirroring, and booted Xcode iOS Simulators",
+        "Autonomy Modes Ask, Auto, and YOLO, stored in a setting sealed with a key in the login keychain",
+        "Window Turn and App Turn so several agent sessions share one Mac app without a card",
+        "Automatic recovery of closed, minimized, hidden, and other-Space windows onto the agent's display",
+        "Separate Google Chrome instance on its own agent profile",
+        "Accessibility tree element actions and wait_for_change without polling",
+        "Local MP4 display recording with app audio, action timeline, and a playback library with pointer overlay"
       ]
     },
     {
@@ -85,7 +93,7 @@
           "name": "Which MCP clients work with Agent Screen?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Agent Screen works with any MCP client that runs a local stdio server. AgentScreen mcp install sets up Claude Code and Codex automatically, including the Agent Screen skill. Cursor, Gemini CLI, Claude Desktop, VS Code with Copilot, OpenCode, and Zed connect with the same stdio command."
+            "text": "Agent Screen works with any MCP client that starts a local stdio server. Connect All Detected in Settings, or AgentScreen mcp install in Terminal, registers the server with each of the 14 clients it supports and finds on your Mac: Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code and Copilot CLI, Windsurf, Devin, Zed, Cline, Roo Code, and Goose. It edits each client's own config file, keeps your other servers, and writes the Agent Screen skill. Any other client adds the same stdio command by hand."
           }
         },
         {
@@ -109,7 +117,7 @@
           "name": "Is Agent Screen private, and is it a security sandbox?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Agent Screen runs locally on your Mac, collects no telemetry, and checks GitHub once a day for updates via Sparkle. Web Preview listens on 127.0.0.1 only, and agents connect over a user-only local socket. It is not a security sandbox: the agent drives your real apps with your accounts. Use a VM if you need OS isolation."
+            "text": "Agent Screen runs locally on your Mac and collects no telemetry. It checks GitHub for updates through Sparkle at launch and every 4 hours, and installs releases only unless you choose the Nightly channel in Settings. Web Preview listens on 127.0.0.1 only, agents connect over a socket only your user account can open, and app state stays in local SQLite databases. It is not a security sandbox: the agent drives your real apps with your accounts. Use a VM if you need OS isolation."
           }
         },
         {
@@ -118,6 +126,30 @@
           "acceptedAnswer": {
             "@type": "Answer",
             "text": "Sending clicks and keys to background apps on a virtual display without warping the user's cursor relies on private macOS SkyLight APIs and CGVirtualDisplay. Because of those private APIs, Agent Screen cannot be listed on the Mac App Store and a future macOS release may break it. The app is Developer ID signed, notarized by Apple, and MIT licensed."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Can Claude Code or Codex control an iPhone, iOS Simulator, or Android phone?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. An agent calls use_display with phone to attach to a phone connected to your Mac: an Android device or emulator through ADB, an iPhone over USB through WebDriverAgent, iPhone Mirroring, or a booted Xcode iOS Simulator. It then taps, swipes, types, presses phone keys, reads the element tree, and opens apps with the computer, get_window_state, act_on_element, and launch_app tools it already uses. None of this uses your Mac's pointer or keyboard. Each phone shows live in Peek, and in the Viewer your own taps and keys go to the phone and start a Takeover."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Can AI agents work without asking for every window or click (Auto and YOLO modes)?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes, if you choose a mode for it. Ask, the default, asks for each window, your mouse, or your keyboard. Auto takes a window you have not used for two minutes and uses your mouse and keyboard once you have left them for five seconds, stopping the moment you touch either. YOLO takes them at once and stays on across lock, sleep, and restarts until you pick another mode or press Stop. The setting is sealed with a key in your login keychain, so only your click in Agent Screen turns YOLO on. The Red Glow shows whenever an agent has your mouse or keyboard, Control-Option-Command-Period stops it and returns to Ask, and Protected Apps such as System Settings and password managers still ask. Agents reach your own physical screens only after you turn on Allow agents on your screens."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Can multiple AI agents share the same Mac app at the same time?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. With Window Turn, agents take turns at a window with no card, in every Autonomy Mode. An agent that wants another agent's window waits in line, and the window moves when the holder says it is done, marks it free, promises to yield, or makes no call on it for 30 seconds. With App Turn, agents that each have their own window of one app, such as two WeCom chats, send it input one at a time, so one agent's text never lands in the other's window. Google Chrome started by an agent runs as a separate instance on its own profile, shared by agent sessions and apart from yours."
           }
         }
       ]
@@ -169,7 +201,7 @@
       </div>
       <p class="on-mac">Agent Screen runs on a Mac. <a href="#install">Install it with Homebrew or the DMG</a>, or star it on GitHub to find it later.</p>
       <p class="fine">macOS 15 or later. MIT licensed. Try <button class="try" type="button">Peek</button> in the top bar.</p>
-      <p class="version"><a href="https://github.com/Fanzzzd/agent-screen/releases/tag/v0.1.41">v0.1.41 · What's new</a></p>
+      <p class="version"><a href="https://github.com/Fanzzzd/agent-screen/releases/tag/v0.1.50">v0.1.50 · What's new</a></p>
     </div>
     <figure class="film">
       <div class="backscreen" aria-hidden="true"></div>
@@ -264,12 +296,14 @@
     </div>
     <video class="world" muted loop playsinline preload="none" data-poster="/media/fleet.webp?v=60c826dcb6" data-poster-m="/media/fleet-m.webp?v=18b4d88403" data-src="/media/fleet.mp4?v=7727104e63" data-av1="/media/fleet.av1.mp4?v=95bf7a51dd" data-src-m="/media/fleet-m.mp4?v=c00192a8f2" data-av1-m="/media/fleet-m.av1.mp4?v=b84ae13d8c" aria-label="Twelve Agent Displays, each driven by a scripted test session, work at once around the user's own screen: code, spreadsheets, chat, a pull request and sign-in forms."></video>
     <ul class="also">
-      <li><h3>Your browser, shared</h3><p>An agent can open a window in the browser you are typing in. Your keys stay in your window: while the agent's window opens, Agent Screen holds what you type, about a second in Dia, and then delivers it to your window in order. The agent's clicks and text reach its page through accessibility.</p></li>
-      <li><h3>Menus and controls through accessibility</h3><p>Agents press buttons and pick menu items by name, so a button still gets pressed after its window moves or resizes. They choose an item in a standard Mac pop-up, or in a select on a page in a browser they started, without opening its menu. They step sliders that support it without dragging.</p></li>
-      <li><h3>Input Queue</h3><p>When background input can't do a web drag or a click, the agent asks to use your pointer. A card shows what it wants to do, and nothing runs until you press Allow. Move the mouse, press a key or press Stop to take your pointer back.</p></li>
-      <li><h3>Agent Pointer</h3><p>The Viewer and Peek draw an arrow where the agent last acted. Agent screenshots don't contain it.</p></li>
-      <li><h3>Wait without polling</h3><p>An agent waits for a window or an element to change with <code>wait_for_change</code>, instead of sleeping and taking another screenshot. It gets back only what changed.</p></li>
-      <li><h3>Recording</h3><p>An agent can record its display to an MP4, with the sound of its apps and a timeline of its actions and your Takeovers.</p></li>
+      <li><h3><a href="/autonomy/">Autonomy Modes: Ask, Auto and YOLO</a></h3><p>Ask, the default, asks for each window, your mouse or your keyboard. Auto takes what you have left alone and stops at your touch. YOLO takes them at once. Only your click in Agent Screen changes the mode, and the setting is sealed with a key in your login keychain.</p></li>
+      <li><h3><a href="/phone-screens/">Connected phone screens (iOS and Android)</a></h3><p>Agents attach to an Android device or emulator, a USB iPhone, iPhone Mirroring or a booted iOS Simulator with <code>use_display</code>, then tap, swipe and type with the tools they already use. Phones show live in Peek and open in the Viewer.</p></li>
+      <li><h3>Window Turn and App Turn</h3><p>Two agents can share WeCom, Slack or Chrome: one watches it for hours, the other sends a report. They take turns at a window, and at an app's input, with no card, so one agent's text never lands in the other's window.</p></li>
+      <li><h3>Automatic window recovery</h3><p>A window that is closed, minimized, hidden or on another Space comes to the agent's display by itself, in every Autonomy Mode, Ask included, with no card. Your screen and your Space stay as they are.</p></li>
+      <li><h3>Dedicated Chrome profile, shared browsers</h3><p>Google Chrome started by an agent runs as a separate instance on its own profile, so agents never touch your profile and your browsing never stops theirs. In a browser you share, such as Dia, your keys stay in your window.</p></li>
+      <li><h3>Menus, controls, and waiting without polling</h3><p>Agents press buttons and pick menu items by name through accessibility, so a press still lands after the window moves. <code>wait_for_change</code> returns only what changed, instead of a sleep and another screenshot.</p></li>
+      <li><h3>Input Queue</h3><p>When background input can't do a drag or a click, the agent asks to use your pointer, and nothing runs until you press Allow. The red glow shows while it may; move the mouse or press a key to take it back. Auto and YOLO show the bar and the glow, with no card under the menu bar.</p></li>
+      <li><h3>Recording and local playback</h3><p>An agent records its display to an HEVC or H.264 MP4 with the sound of its apps and a timeline of its actions. Recordings… plays them back on your Mac, with an optional pointer overlay.</p></li>
     </ul>
   </section>
 
@@ -285,20 +319,21 @@
         </div>
         <p>Homebrew loads casks from a tap outside its own only once you trust it, which <code>brew trust</code> does.</p>
         <p>Or <a href="https://github.com/Fanzzzd/agent-screen/releases/latest">download the DMG from the latest release</a> and drag Agent Screen into Applications. Agent Screen is signed with a Developer ID and notarized by Apple, so it opens like any downloaded app.</p>
-        <p>Agent Screen updates itself. It downloads new versions in the background and installs them once no Agent Display is open, so an update never ends an agent's work.</p>
+        <p>Agent Screen updates itself through Sparkle. It checks at launch and every 4 hours, downloads a new version in the background, and installs it once no agent is using a display and no display waits for your review, so an update never ends an agent's work. To try fixes before they are released, choose <strong>Nightly</strong> under Updates in Settings.</p>
       </li>
       <li>
         <h3>Open Agent Screen</h3>
-        <p>Agent Screen's Settings window asks for Screen &amp; System Audio Recording and Accessibility. Both stay on this Mac.</p>
+        <p>Opened from the disk image or Downloads, Settings first offers <strong>Move to Applications…</strong>, since permissions and agent connections set up from a temporary place stop working once the app moves.</p>
+        <p>The first time, Settings takes three steps: Turn On Permissions (Screen &amp; System Audio Recording and Accessibility, both stay on this Mac), Connect an Agent and Try It. After that, Settings has six panes: Overview, Permissions, Autonomy, Agent, Agent Displays and Updates.</p>
       </li>
       <li>
         <h3>Connect your agents</h3>
-        <p>Press <strong>Connect…</strong> in Settings (right-click the menu bar icon and choose <strong>Settings…</strong>), or run:</p>
+        <p>The Agent pane lists every agent client it finds on your Mac. Press <strong>Connect All Detected</strong> (right-click the menu bar icon and choose <strong>Settings…</strong>), or run:</p>
         <div class="code">
           <div class="code-bar"><span>Terminal</span><button class="copy" type="button" data-copy="&quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot; mcp install">Copy</button></div>
           <pre><code>"/Applications/<wbr>Agent Screen.app/<wbr>Contents/<wbr>MacOS/<wbr>AgentScreen" mcp install</code></pre>
         </div>
-        <p>This registers the MCP server with Claude Code for all projects and adds it to <code>~/.codex/config.toml</code>. It also installs the Agent Screen skill for both, which tells agents when a task needs a screen, so they use their display instead of <code class="nw">open -a</code> or AppleScript on yours. Each update of the app brings the skill up to date. For Cursor, Gemini CLI, Claude Desktop, VS Code, OpenCode or Zed, see the <a href="/mcp-clients/">MCP client setup guide</a> for copy-paste configs.</p>
+        <p>This registers the MCP server with each of the 14 clients it supports and finds on this Mac: Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code and Copilot CLI, Windsurf, Devin, Zed, Cline, Roo Code and Goose. It edits each client's own config file and keeps your other servers and settings. It also writes the Agent Screen skill to <code>~/.agents/skills/agent-screen</code> and <code>~/.claude/skills/agent-screen</code>. The skill tells agents when a task needs a screen, so they use their display instead of <code class="nw">open -a</code> or AppleScript on yours. Each update of the app brings the skill up to date. The <a href="/mcp-clients/">MCP client guide</a> has each client's config file and entry.</p>
         <p>For Cursor, Gemini CLI and other agents that read Agent Skills, add the skill with:</p>
         <div class="code">
           <div class="code-bar"><span>Terminal</span><button class="copy" type="button" data-copy="npx skills add Fanzzzd/agent-screen -g">Copy</button></div>
@@ -317,7 +352,8 @@
   <section class="limits">
     <div>
       <h2>Privacy</h2>
-      <p>Agent Screen runs on your Mac and collects no telemetry. It checks GitHub for updates once a day, through Sparkle. The Web Preview listens on 127.0.0.1 only, so other machines can't open it. Agents reach Agent Screen through a socket only your user account can open, and a session can only see and drive its own display.</p>
+      <p>Agent Screen runs on your Mac and collects no telemetry. It checks GitHub for updates at launch and every 4 hours, through Sparkle. The Web Preview listens on 127.0.0.1 only, so other machines can't open it. Agents reach Agent Screen through a socket only your user account can open, and a session can only see and drive its own display.</p>
+      <p>App state stays in local SQLite databases. The Autonomy setting is sealed with a key in your login keychain, so a script or an agent's shell that edits it gets Ask on the next launch.</p>
     </div>
     <div>
       <h2>Limits</h2>
@@ -334,7 +370,7 @@
   <section class="guides" id="guides" aria-labelledby="guides-h">
     <div class="guides-head">
       <h2 id="guides-h">Guides and architecture</h2>
-      <p>Setup instructions for each MCP client and how Agent Screen handles virtual displays, background input, and macOS quirks.</p>
+      <p>Setup for each agent and MCP client, phones, Autonomy Modes, and how Agent Screen handles virtual displays, background input, and macOS quirks.</p>
     </div>
     <div class="guides-grid">
       <a class="guide-card" href="/claude-code/">
@@ -345,11 +381,35 @@
         </div>
         <span class="guide-more">Read guide &rarr;</span>
       </a>
+      <a class="guide-card" href="/codex/">
+        <div>
+          <span class="guide-kicker">Codex</span>
+          <h3>Codex computer use on macOS, in the background</h3>
+          <p>Connect the Codex CLI, IDE extension and app, set the timeouts, and give each Codex conversation its own display.</p>
+        </div>
+        <span class="guide-more">Read guide &rarr;</span>
+      </a>
       <a class="guide-card" href="/mcp-clients/">
         <div>
           <span class="guide-kicker">MCP Clients</span>
-          <h3>MCP computer use on macOS for eight clients</h3>
-          <p>Copy-paste local stdio configs for Claude Code, Codex, Cursor, Gemini CLI, Claude Desktop, VS Code, OpenCode, and Zed.</p>
+          <h3>MCP computer use on macOS for 14 clients</h3>
+          <p>Config files and entries for Cursor, Gemini CLI, Antigravity, VS Code, Zed, Goose and more, plus the full tool list.</p>
+        </div>
+        <span class="guide-more">Read guide &rarr;</span>
+      </a>
+      <a class="guide-card" href="/phone-screens/">
+        <div>
+          <span class="guide-kicker">Phones</span>
+          <h3>Let agents operate an iPhone or Android phone from your Mac</h3>
+          <p>ADB, WebDriverAgent, iPhone Mirroring and iOS Simulators through <code>use_display</code>, with Peek and Takeover.</p>
+        </div>
+        <span class="guide-more">Read guide &rarr;</span>
+      </a>
+      <a class="guide-card" href="/autonomy/">
+        <div>
+          <span class="guide-kicker">Autonomy</span>
+          <h3>Ask, Auto and YOLO: how much agents may do without asking</h3>
+          <p>What each mode takes, what always stays with you, the Stop chord, and the sealed setting.</p>
         </div>
         <span class="guide-more">Read guide &rarr;</span>
       </a>
@@ -357,7 +417,7 @@
         <div>
           <span class="guide-kicker">Architecture</span>
           <h3>AI agent virtual display: SkyLight vs VMs and built-in computer use</h3>
-          <p>How CGVirtualDisplay, SkyLight input, window ownership rules, and ColorSync cleanup work under the hood.</p>
+          <p>How CGVirtualDisplay, SkyLight input, window ownership and recovery, and ColorSync cleanup work under the hood.</p>
         </div>
         <span class="guide-more">Read guide &rarr;</span>
       </a>
@@ -379,7 +439,7 @@
       <details class="faq-item">
         <summary>Which MCP clients work with Agent Screen?</summary>
         <div class="faq-body">
-          <p>Agent Screen works with any MCP client that runs a local stdio server. <code>AgentScreen mcp install</code> sets up Claude Code and Codex automatically, including the Agent Screen skill. Cursor, Gemini CLI, Claude Desktop, VS Code with Copilot, OpenCode, and Zed connect with the same stdio command. <a href="/mcp-clients/">View all client configs.</a></p>
+          <p>Agent Screen works with any MCP client that starts a local stdio server. <strong>Connect All Detected</strong> in Settings, or <code>AgentScreen mcp install</code> in Terminal, registers the server with each of the 14 clients it supports and finds on your Mac: Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code and Copilot CLI, Windsurf, Devin, Zed, Cline, Roo Code, and Goose. It edits each client's own config file, keeps your other servers, and writes the Agent Screen skill. Any other client adds the same stdio command by hand. <a href="/mcp-clients/">View all client configs.</a></p>
         </div>
       </details>
       <details class="faq-item">
@@ -397,13 +457,32 @@
       <details class="faq-item">
         <summary>Is Agent Screen private, and is it a security sandbox?</summary>
         <div class="faq-body">
-          <p>Agent Screen runs locally on your Mac, collects no telemetry, and checks GitHub once a day for updates via Sparkle. Web Preview listens on <code>127.0.0.1</code> only, and agents connect over a user-only local socket. It is not a security sandbox: the agent drives your real apps with your accounts. Use a VM if you need OS isolation.</p>
+          <p>Agent Screen runs locally on your Mac and collects no telemetry. It checks GitHub for updates through Sparkle at launch and every 4 hours, and installs releases only unless you choose the <strong>Nightly</strong> channel in Settings. Web Preview listens on <code>127.0.0.1</code> only, agents connect over a socket only your user account can open, and app state stays in local SQLite databases. It is not a security sandbox: the agent drives your real apps with your accounts. Use a VM if you need OS isolation.</p>
         </div>
       </details>
       <details class="faq-item">
         <summary>Why does Agent Screen require macOS 15 or later and use private APIs?</summary>
         <div class="faq-body">
           <p>Sending clicks and keys to background apps on a virtual display without warping the user's cursor relies on private macOS SkyLight APIs and <code>CGVirtualDisplay</code>. Because of those private APIs, Agent Screen cannot be listed on the Mac App Store and a future macOS release may break it. The app is Developer ID signed, notarized by Apple, and MIT licensed.</p>
+        </div>
+      </details>
+      <details class="faq-item">
+        <summary>Can Claude Code or Codex control an iPhone, iOS Simulator, or Android phone?</summary>
+        <div class="faq-body">
+          <p>Yes. An agent calls <code>use_display</code> with <code>phone</code> to attach to a phone connected to your Mac: an Android device or emulator through ADB, an iPhone over USB through WebDriverAgent, iPhone Mirroring, or a booted Xcode iOS Simulator. It then taps, swipes, types, presses phone keys, reads the element tree, and opens apps with the <code>computer</code>, <code>get_window_state</code>, <code>act_on_element</code>, and <code>launch_app</code> tools it already uses. None of this uses your Mac's pointer or keyboard. Each phone shows live in Peek, and in the Viewer your own taps and keys go to the phone and start a Takeover. <a href="/phone-screens/">Read the phone guide.</a></p>
+        </div>
+      </details>
+      <details class="faq-item">
+        <summary>Can AI agents work without asking for every window or click (Auto and YOLO modes)?</summary>
+        <div class="faq-body">
+          <p>Yes, if you choose a mode for it. <strong>Ask</strong>, the default, asks for each window, your mouse, or your keyboard. <strong>Auto</strong> takes a window you have not used for two minutes and uses your mouse and keyboard once you have left them for five seconds, stopping the moment you touch either. <strong>YOLO</strong> takes them at once and stays on across lock, sleep, and restarts until you pick another mode or press Stop. The setting is sealed with a key in your login keychain, so only your click in Agent Screen turns YOLO on.</p>
+          <p>The red glow shows whenever an agent has your mouse or keyboard, <kbd>⌃⌥⌘.</kbd> stops it and returns to Ask, and Protected Apps such as System Settings and password managers still ask. Agents reach your own physical screens only after you turn on <strong>Allow agents on your screens</strong>. <a href="/autonomy/">Read the Autonomy guide.</a></p>
+        </div>
+      </details>
+      <details class="faq-item">
+        <summary>Can multiple AI agents share the same Mac app at the same time?</summary>
+        <div class="faq-body">
+          <p>Yes. With Window Turn, agents take turns at a window with no card, in every Autonomy Mode. An agent that wants another agent's window waits in line, and the window moves when the holder says it is done, marks it free, promises to yield, or makes no call on it for 30 seconds. With App Turn, agents that each have their own window of one app, such as two WeCom chats, send it input one at a time, so one agent's text never lands in the other's window (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0030-sessions-take-turns-at-a-window.md">ADR 0030</a>). Google Chrome started by an agent runs as a separate instance on its own profile, shared by agent sessions and apart from yours (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0022-agents-get-their-own-browser-instance.md">ADR 0022</a>).</p>
         </div>
       </details>
     </div>
@@ -425,7 +504,10 @@
     <span>Agent Screen is MIT licensed. Its background input recipe is ported from <a href="https://github.com/trycua/cua">trycua/cua</a>.</span>
     <nav>
       <a href="/claude-code/">Claude Code</a>
+      <a href="/codex/">Codex</a>
       <a href="/mcp-clients/">MCP Clients</a>
+      <a href="/phone-screens/">Phone Screens</a>
+      <a href="/autonomy/">Autonomy</a>
       <a href="/virtual-display/">Virtual Display</a>
       <a href="https://github.com/Fanzzzd/agent-screen">GitHub</a>
       <a href="https://github.com/Fanzzzd/agent-screen/releases/latest">Releases</a>

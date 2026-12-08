@@ -1,5 +1,5 @@
-// Writes ?v=<hash of the file> after every /media/ URL and the og.png link card in every HTML file under public/.
-// The Worker lets browsers keep versioned /media/ files for a year, so run this after any file in public/media/ changes.
+// Writes ?v=<hash of the file> after every /media/ URL, the og.png link card and /styles.css in every HTML file under public/.
+// The Worker lets browsers keep versioned /media/ files and /styles.css for a year, so run this after any of them changes.
 // `node scripts/version-media.mjs --check` changes nothing and exits 1 if a version is stale.
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -26,7 +26,7 @@ let updated = 0;
 for (const page of pages) {
   const rel = page.slice(pubDir.length);
   const before = readFileSync(page, "utf8");
-  const after = before.replace(/(\/media\/[\w.-]+|\/og\.png)(\?[^"'\s>]*)?/g, (_, path) => {
+  const after = before.replace(/(\/media\/[\w.-]+|\/og\.png|\/styles\.css)(\?[^"'\s>]*)?/g, (_, path) => {
     let bytes;
     try {
       bytes = readFileSync(new URL(path.slice(1), pub));
@@ -47,11 +47,11 @@ for (const page of pages) {
 
 if (check) {
   if (stale.length) {
-    console.error(`Stale /media/ or /og.png versions in: ${stale.join(", ")}. Run: node scripts/version-media.mjs`);
+    console.error(`Stale /media/, /og.png or /styles.css versions in: ${stale.join(", ")}. Run: node scripts/version-media.mjs`);
     process.exit(1);
   }
 } else if (updated > 0) {
-  console.log(`Updated /media/ and /og.png versions in ${updated} HTML file(s).`);
+  console.log(`Updated /media/, /og.png and /styles.css versions in ${updated} HTML file(s).`);
 } else {
-  console.log("The /media/ and /og.png versions in all HTML files are current.");
+  console.log("The /media/, /og.png and /styles.css versions in all HTML files are current.");
 }

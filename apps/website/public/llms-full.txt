@@ -1,0 +1,186 @@
+# Agent Screen: full reference
+
+> Agent Screen is a free, MIT-licensed macOS 15+ menu bar app that gives each AI agent session its own virtual display. Agents open apps, click, and type there in the background through SkyLight and Accessibility, while the user's cursor, keyboard, and windows stay theirs. This file describes release 0.1.50 (2026-12-08). The repository README is the source of truth: https://github.com/Fanzzzd/agent-screen/blob/main/README.md
+
+## Facts
+
+- Platform: macOS 15 (Sequoia) or later. Developer ID signed and notarized by Apple.
+- License: MIT. Source: https://github.com/Fanzzzd/agent-screen
+- Status: active early development (0.1.x), frequent releases.
+- Not on the Mac App Store, because it uses private macOS APIs (SkyLight, CGVirtualDisplay). A future macOS may break it.
+- Not a security sandbox. Agents drive the user's real apps with the user's accounts. Use a virtual machine for OS isolation.
+
+## Install
+
+```sh
+brew tap fanzzzd/agent-screen
+brew trust fanzzzd/agent-screen
+brew install --cask agent-screen
+```
+
+Or download the DMG from https://github.com/Fanzzzd/agent-screen/releases/latest and drag Agent Screen into Applications.
+
+1. Opened from the disk image or Downloads, Settings first offers Move to Applications, because permissions and agent connections set up from a temporary place stop working once the app moves.
+2. First launch: a three-step setup (Turn On Permissions, Connect an Agent, Try It). Permissions: Screen & System Audio Recording and Accessibility. Afterwards Settings has six panes: Overview, Permissions, Autonomy, Agent, Agent Displays, Updates.
+3. Connect agents: press Connect All Detected in the Agent pane, or run `"/Applications/Agent Screen.app/Contents/MacOS/AgentScreen" mcp install`.
+4. Start a new agent session and ask: "Use Agent Screen to open Calculator on your own display and work out 12 × 34."
+
+Updates: Sparkle checks GitHub at launch and every 4 hours, downloads in the background, and installs once no agent uses a display and no display waits for review. Settings > Updates offers Stable (default, releases only) and Nightly (daily builds of main).
+
+## MCP server
+
+The server is a local stdio process: command `/Applications/Agent Screen.app/Contents/MacOS/AgentScreen`, argument `mcp`. It needs no environment variables, API keys, or network access, and forwards the client's messages to the app, which serves the tools. If the app is not running, the first call starts it and can take 15 s.
+
+Some calls wait for the user up to 600 s (`wait_for_control`, `request_help`, `request_control`, `place_window` for a user's window). Clients need a tool timeout above that, such as 700 s.
+
+Command line:
+
+```sh
+AS="/Applications/Agent Screen.app/Contents/MacOS/AgentScreen"
+"$AS" mcp status [--json]          # each client: connected, stale, not_connected or invalid
+"$AS" mcp install [--client cursor,zed] [--no-skill] [--dry-run] [--json]
+"$AS" mcp uninstall [--client <id,...>] [--dry-run] [--json]
+```
+
+`install` keeps the user's other servers, settings, comments, and their own keys in the entry. It never writes a config it can't read. It also writes the Agent Screen skill to `~/.agents/skills/agent-screen/SKILL.md` and `~/.claude/skills/agent-screen/SKILL.md`, and each app update brings those copies up to date.
+
+### The 14 clients
+
+| Client | --client id | Config file | Entry |
+| --- | --- | --- | --- |
+| Claude Code | claude-code | ~/.claude.json, or $CLAUDE_CONFIG_DIR/.claude.json | mcpServers: type "stdio", command, args |
+| Codex (CLI, IDE extension, app) | codex | $CODEX_HOME/config.toml, default ~/.codex/config.toml | [mcp_servers.agent-screen]: command, args, tool_timeout_sec = 700, startup_timeout_sec = 30 |
+| Cursor (editor and CLI) | cursor | ~/.cursor/mcp.json | mcpServers: command, args |
+| Claude Desktop | claude-desktop | ~/Library/Application Support/Claude/claude_desktop_config.json | mcpServers: command, args; quit and reopen |
+| Antigravity (app and agy CLI) | antigravity | ~/.gemini/config/mcp_config.json (Antigravity 1: ~/.gemini/antigravity/mcp_config.json) | mcpServers: command, args |
+| Gemini CLI | gemini-cli | ~/.gemini/settings.json | mcpServers: command, args, timeout: 700000 |
+| OpenCode | opencode | ~/.config/opencode/opencode.jsonc if it exists, else opencode.json | mcp.servers: type "local", command [path, "mcp"] |
+| VS Code, VS Code Insiders, Copilot CLI | vscode | ~/.copilot/mcp-config.json, or $COPILOT_HOME/mcp-config.json | mcpServers: type "stdio", command, args, tools ["*"] |
+| Windsurf | windsurf | ~/.codeium/windsurf/mcp_config.json | mcpServers: command, args |
+| Devin (Desktop and CLI) | devin | ~/.config/devin/mcp_config.json | mcpServers: command, args |
+| Zed | zed | ~/.config/zed/settings.json | context_servers: command, args, env |
+| Cline (VS Code extension) | cline | ~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json | mcpServers: command, args, timeout: 700 |
+| Roo Code (VS Code extension) | roo-code | ~/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json | mcpServers: command, args, timeout: 700 |
+| Goose | goose | ~/.config/goose/config.yaml | extensions.agent-screen: type stdio, name, cmd, args, enabled, envs, env_keys, timeout: 700 |
+
+Common entry for clients not in the table:
+
+```json
+{
+  "mcpServers": {
+    "agent-screen": {
+      "command": "/Applications/Agent Screen.app/Contents/MacOS/AgentScreen",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### Sessions
+
+An Agent Session owns its displays, Window Authorization, and Help Requests. A call's session comes from the first of:
+
+1. The call's own `_meta`: Codex sends `x-codex-turn-metadata`, so one Codex process serving several conversations keeps them apart.
+2. `CLAUDE_CODE_SESSION_ID`, only when the client says it is Claude Code (`clientInfo.name` `claude-code`).
+3. The connection: one session per `AgentScreen mcp` process for clients that give no hint.
+
+When a client closes its server, the session's displays wait 2 seconds for it to come back, then end.
+
+### Protocol versions
+
+The app answers MCP versions 2024-11-05 through 2026-07-28, using rmcp 3.5. A 2026-07-28 client sends no `initialize`; each request names its version in `_meta`, and `server/discover` describes the server.
+
+### The 19 tools
+
+- `create_display`, `end_display`: get the session's display (with a read-only local `preview_url`; `new: true` adds another, up to four), or finish with it.
+- `use_display`: attach to the user's physical screen (needs Allow agents on your screens; input goes through the Input Queue), or with `phone` to a connected phone.
+- `launch_app`, `place_window`, `list_windows`: open apps on the display, bring windows there (closed, minimized, hidden, and other-Space windows included), set frames, list windows and strays.
+- `computer`: Anthropic-style actions on the whole display; most return a screenshot.
+- `record_display`: record the display to MP4 in ~/Movies/Agent Screen with app audio and an action timeline.
+- `get_window_state`, `act_on_element`: one window's screenshot and numbered accessibility tree, and actions on its elements.
+- `wait_for_change`: wait until a window or element changes, or an element appears or disappears; returns only what changed.
+- `set_disposition`: keep or close a window at review, or set its Window Turn, purpose, and yield timing.
+- `wait_for_control`, `request_help`, `request_control`: wait out a Takeover, ask the user to step in, or ask for the display back.
+- `input_queue`: inspect, wait for, defer, withdraw, or finish this session's requests to use the user's pointer.
+- `window_access`: grant, inspect, or revoke session window authorization, or return handed-over windows.
+- `get_diagnostics`: build identity of the app and of this session's MCP process.
+- `report_issue`: report an Agent Screen bug with diagnostics, redacted; the user reviews it on a card before anything is sent.
+
+## How it works
+
+- Displays: one `CGVirtualDisplay` per agent session, up to four per session. Subagents of one session share its display.
+- Input: clicks and keys go straight to the target app's process through SkyLight (`SLEventPostToPid`) with a focus-without-raise handshake ported from trycua/cua, so the user's pointer never moves (ADR 0001). Accessibility actions press controls by identity.
+- New windows: a new window of an app the agent started goes to the agent's display if the display was driven in the last 3 seconds and the user did not act in that app meanwhile (30 seconds after a launch). A window the user opens stays on their screen (ADR 0007).
+- Window recovery: `place_window` and `launch_app` bring a closed, minimized, hidden, or other-Space window onto the agent's display in every Autonomy Mode, with no card. Protected Apps, Kept Windows, and windows the user took back still take a Window Request.
+- Window Turn: sessions take turns at a window with no card. The window moves when the holder says it is done, marks it free, promises a yield, or makes no call on it for 30 seconds. App Turn: sessions with their own windows of one app send it input one at a time (ADR 0030).
+- Browsers: Google Chrome launched by an agent runs as a separate instance on its own profile in ~/Library/Application Support/Agent Screen/Browser Profiles, shared by all agent sessions (ADR 0022).
+- Parking: Agent Displays park off a top corner of the user's screens, on the side away from a Universal Control link (ADR 0026, ADR 0034).
+- State: SQLite databases in WAL mode in the state folder, mode 0600 (ADR 0035).
+- ColorSync: an optional Smooth Display Changes helper removes stale display records so display changes stay fast (ADR 0009).
+
+## Autonomy Modes
+
+One mode covers every agent session. Only the user changes it, in Settings or the menu bar; no tool sets it.
+
+- Ask (default): agents ask for each window, the user's mouse, or keyboard.
+- Auto: takes a window the user has not clicked, typed into, scrolled, or pointed at for 120 s and whose app plays no video and holds no call. Uses the mouse and keyboard after 5 s of rest, with no card; the red glow shows 400 ms before the first event. Stops at the user's touch and restores the pointer and front app; the next use waits for 30 s of rest.
+- YOLO: takes windows, mouse, and keyboard at once. The user's keys typed during an agent's action are held for up to 3 s, then delivered in order. Asks for confirmation first, turns the menu bar icon red, and stays on across lock, sleep, user switch, update, and restart until the user picks another mode or presses Stop.
+- Stop: Control-Option-Command-Period (⌃⌥⌘.), Stop on the bar at the bottom of the screen, or Stop and Switch to Ask in the menu. Each returns the mode to Ask.
+- In every mode: password fields, macOS prompts, a locked screen, and Protected Apps (System Settings, Keychain Access, Passwords, password managers, the app the agent's client runs in, apps the user adds) stay with the user, as do Kept Windows. Takeovers and Help Requests need the user's answer. A locked or sleeping Mac gets no real input.
+- Allow agents on your screens (opt-in, off by default): agents may attach to the user's physical screens with `use_display`; all input goes through the Input Queue under the Autonomy Mode.
+- No restrictions (opt-in, off by default, warns first): lifts Agent Screen's own blocks on Protected Apps, macOS prompts, Secure Input, password fields, and Kept Windows. Stays on until the user turns it off. The locked screen rule, the Stop chord, and the red glow still apply.
+- Seal: the setting carries an HMAC-SHA256 seal. Release builds keep the key in the login keychain as a non-synchronizable generic password that only this app may read. A setting changed outside Agent Screen, or an older copy put back, loads as Ask with both switches off (ADR 0025, ADR 0032, ADR 0036).
+
+## Phone screens
+
+An agent calls `use_display` with `phone` ("any", a phone id, part of its name, or a platform) and gets a `display_id` of kind `phone` (ADR 0033).
+
+| Backend | Phones | Input |
+| --- | --- | --- |
+| ADB | Android devices (USB, wireless) and emulators; live stream up to 60 fps through the bundled scrcpy server | sent to the phone over ADB |
+| WebDriverAgent | iPhones and iPads over USB, through a managed iproxy tunnel | WebDriverAgent |
+| iPhone Mirroring | An iPhone through macOS Continuity | SkyLight events posted to its process |
+| Xcode Simulator | Booted iOS Simulators | SkyLight events posted to Simulator; simctl for apps and URLs |
+
+- Tools on a phone: `computer` (tap, double-tap, long-press, swipe, scroll, type, phone keys, screenshot), `list_windows`, `get_window_state`, `act_on_element`, `launch_app` (package or bundle id, or a URL), `request_help`, `request_control`, `wait_for_control`, `end_display` (detaches; nothing on the phone closes).
+- Refused on a phone: `mouse_move`, split presses, `hold_key`, `wait_for_change`, `place_window`, `set_disposition`, `window_access`, `record_display`, the Input Queue.
+- None of the backends warps the Mac's pointer, activates an app, or raises a window. An agent's input to iPhone Mirroring or a Simulator is refused while that app is the user's front app.
+- Peek shows each phone live. In the Viewer, the user's taps, drags, scrolls, keys, Home or Back (Android), and side keys go to the phone and start a Takeover.
+- Access: Ask shows the Phone Access Request card for every phone; Auto attaches a simulator or emulator at once and a physical phone only while the user is at rest; YOLO attaches at once. A phone another session holds always asks.
+
+## User controls
+
+- Peek: hover the menu bar icon for 300 ms, or click to pin, to see every Agent Display and phone live.
+- Viewer and Takeover: the user's first click, scroll, or key in the Viewer pauses the agent until the user hands the display back, or the agent sees its step done after the user leaves the display alone (ADR 0027).
+- Help Request: a card under the menu bar icon with Take Over, Continue, Give a Window, Reply (up to 2000 characters), or Later.
+- Handover: drag a window onto the Viewer or pick it under Give; Take Back returns it. Handed-over windows return when the agent finishes.
+- Input Queue: a card asks before an agent uses the user's pointer for a drag or click that background input can't do; the red glow shows while it may; moving the mouse or pressing a key takes it back.
+- Recording playback: Recordings… in the menu opens the local MP4 library in ~/Movies/Agent Screen, with an optional pointer overlay. New recordings prefer HEVC and fall back to H.264.
+- Web Preview: a read-only page on 127.0.0.1 per live display, JPEG frames only while a tab is open.
+
+## Privacy
+
+- No telemetry. Network use: Sparkle update checks to GitHub at launch and every 4 hours. Bug reports leave the Mac only when the user opens one on GitHub.
+- Agents reach the app through a socket only the user's account can open. A session sees and drives only its own displays.
+
+## Known limits
+
+- Copy, paste, and undo shortcuts need a focused app, so agents use `read_text` and `insert_text` instead.
+- The first click on a window only activates it. Clicks on an empty part of a display reach nothing.
+- Canvas apps and games that filter per-process events may ignore forwarded input.
+- A new window an agent opens in an already running app shows on the user's screen for about 30 ms before it moves (140 ms at most in tests).
+- A web drag with no background route waits in the Input Queue for the user's answer.
+- With AeroSpace, see https://github.com/Fanzzzd/agent-screen/blob/main/docs/aerospace.md. Other window managers are untested.
+- macOS blocks input and screenshots on every display while the screen is locked.
+
+## Links
+
+- Home: https://agentscreen.app/
+- Claude Code guide: https://agentscreen.app/claude-code/
+- Codex guide: https://agentscreen.app/codex/
+- MCP clients: https://agentscreen.app/mcp-clients/
+- Phone screens: https://agentscreen.app/phone-screens/
+- Autonomy Modes: https://agentscreen.app/autonomy/
+- Virtual display architecture: https://agentscreen.app/virtual-display/
+- Client config reference: https://github.com/Fanzzzd/agent-screen/blob/main/docs/clients.md
+- ADRs: https://github.com/Fanzzzd/agent-screen/tree/main/docs/adr

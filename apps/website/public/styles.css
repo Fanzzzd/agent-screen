@@ -48,7 +48,7 @@ h2 {
 h3 { font-size: 19px; line-height: 1.3; font-weight: 600; letter-spacing: -0.01em; }
 p { margin: 0 0 14px; }
 
-code { font-family: var(--mono); font-size: 0.86em; background: rgba(255, 255, 255, 0.08); padding: 2px 6px; border-radius: 6px; color: var(--label); }
+code, kbd { font-family: var(--mono); font-size: 0.86em; background: rgba(255, 255, 255, 0.08); padding: 2px 6px; border-radius: 6px; color: var(--label); }
 
 main > section { max-width: var(--wrap); margin: 0 auto; padding: var(--section) var(--gutter) 0; }
 
@@ -255,6 +255,8 @@ main > .hero { max-width: 1360px; padding-top: 56px; text-align: center; }
 .also { list-style: none; margin: 72px 0 0; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 40px 56px; }
 .also li { border-top: 1px solid var(--line); padding-top: 20px; }
 .also h3 { margin-bottom: 8px; }
+.also h3 a { color: var(--label); text-decoration: none; }
+.also h3 a:hover { color: var(--link); text-decoration: underline; }
 .also p { color: var(--body); margin: 0; font-size: 16px; }
 
 /* Install */
@@ -540,13 +542,14 @@ footer { border-top: 1px solid var(--line); }
 .related-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 
 .foot { flex-wrap: wrap; }
-.foot nav { flex-wrap: wrap; }
+.foot nav { flex-wrap: wrap; column-gap: 22px; row-gap: 10px; }
 
 @media (max-width: 960px) {
-  .guides-grid { grid-template-columns: 1fr; }
+  .guides-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .related-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 600px) {
+  .guides-grid { grid-template-columns: 1fr; }
   .doc-hero { padding-top: 40px; }
   .doc-body { padding-top: 36px; padding-bottom: 64px; }
   .doc-cta { padding: 24px 20px; }

@@ -1,7 +1,15 @@
 // Serves the static site, sends www.agentscreen.app to the apex and plain http to https,
 // and answers byte ranges for the films, which Safari needs to play MP4.
-// A /media/ URL with ?v= names one version of the file (scripts/version-media.mjs writes them), so browsers may keep it for a year.
+// A /media/ or /styles.css URL with ?v= names one version of the file (scripts/version-media.mjs writes them),
+// so browsers may keep it for a year.
 const VERSIONED = "public, max-age=31536000, immutable";
+
+// Every answer, redirects and 404s included, carries these.
+const SAFE_HEADERS = {
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "strict-origin-when-cross-origin",
+};
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -11,29 +19,35 @@ export default {
     if (onWww || plainHttp) {
       url.hostname = "agentscreen.app";
       url.protocol = "https:";
-      return Response.redirect(url.toString(), 301);
+      return finish(Response.redirect(url.toString(), 301));
+    }
+    const versioned = url.searchParams.has("v");
+    if (!url.pathname.startsWith("/media/")) {
+      const res = await env.ASSETS.fetch(request);
+      return finish(res, versioned && url.pathname === "/styles.css");
     }
     const range = request.headers.get("range");
-    if (!url.pathname.startsWith("/media/")) return env.ASSETS.fetch(request);
     // Ask for the whole file, but keep the revalidation headers so a repeat visit gets a 304.
     const ask = new Headers(request.headers);
     ask.delete("range");
     const full = await env.ASSETS.fetch(new Request(request.url, { method: request.method, headers: ask }));
-    const versioned = url.searchParams.has("v");
-    if (full.status === 304 && versioned) {
-      // A revalidated copy stays kept for a year, as the first answer said.
-      const kept = new Headers(full.headers);
-      kept.set("cache-control", VERSIONED);
-      return new Response(null, { status: 304, headers: kept });
-    }
-    if (full.status !== 200) return full;
+    // A revalidated copy stays kept for a year, as the first answer said.
+    if (full.status !== 200) return finish(full, versioned && full.status === 304);
     const headers = new Headers(full.headers);
     headers.set("accept-ranges", "bytes");
-    if (versioned) headers.set("cache-control", VERSIONED);
-    if (!range || request.method === "HEAD") return new Response(full.body, { status: 200, headers });
-    return byteRange(await full.arrayBuffer(), range, headers);
+    if (!range || request.method === "HEAD") return finish(new Response(full.body, { status: 200, headers }), versioned);
+    return finish(byteRange(await full.arrayBuffer(), range, headers), versioned);
   },
 };
+
+// Copies the answer with the safe headers, noindex on a 404, and the year-long cache for a versioned file.
+function finish(res, versioned = false) {
+  const headers = new Headers(res.headers);
+  for (const [name, value] of Object.entries(SAFE_HEADERS)) headers.set(name, value);
+  if (res.status === 404) headers.set("x-robots-tag", "noindex");
+  if (versioned && [200, 206, 304].includes(res.status)) headers.set("cache-control", VERSIONED);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
 
 // One range of the form bytes=a-b, a- or -n; anything else gets the whole file.
 function byteRange(body, range, headers) {

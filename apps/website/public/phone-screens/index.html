@@ -1,0 +1,369 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Let AI agents control an iPhone or Android phone from macOS | Agent Screen</title>
+<meta name="description" content="Claude Code, Codex and MCP agents operate Android devices, USB iPhones, iPhone Mirroring and iOS Simulators from your Mac with use_display, without your pointer.">
+<link rel="canonical" href="https://agentscreen.app/phone-screens/">
+<meta name="theme-color" content="#0a0a0c">
+<meta name="color-scheme" content="dark">
+
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Agent Screen">
+<meta property="og:url" content="https://agentscreen.app/phone-screens/">
+<meta property="og:title" content="Let AI agents operate an iPhone or Android phone from your Mac">
+<meta property="og:description" content="ADB, WebDriverAgent, iPhone Mirroring and Xcode iOS Simulators through one MCP call, use_display, with live Peek, the Viewer and Takeover.">
+<meta property="og:image" content="https://agentscreen.app/og.png?v=84fb39608e">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Agent Screen: Agent Displays working around your own screen.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Let AI agents operate an iPhone or Android phone from your Mac">
+<meta name="twitter:description" content="ADB, WebDriverAgent, iPhone Mirroring and Xcode iOS Simulators through one MCP call, use_display, with live Peek, the Viewer and Takeover.">
+<meta name="twitter:image" content="https://agentscreen.app/og.png?v=84fb39608e">
+<meta name="twitter:site" content="@fanzzzd_x">
+<meta name="twitter:creator" content="@fanzzzd_x">
+<meta name="twitter:image:alt" content="Agent Screen: Agent Displays working around your own screen.">
+
+<link rel="icon" href="/favicon.ico" sizes="32x32">
+<link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="stylesheet" href="/styles.css?v=0b2f1db41f">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        { "@type": "ListItem", "position": 1, "name": "Agent Screen", "item": "https://agentscreen.app/" },
+        { "@type": "ListItem", "position": 2, "name": "Phone screens", "item": "https://agentscreen.app/phone-screens/" }
+      ]
+    },
+    {
+      "@type": "TechArticle",
+      "headline": "Let AI agents operate an iPhone or Android phone from your Mac",
+      "description": "How Claude Code, Codex and other MCP agents attach to Android devices and emulators, USB iPhones, iPhone Mirroring and booted iOS Simulators with use_display, and how you watch and take over in Peek and the Viewer.",
+      "url": "https://agentscreen.app/phone-screens/",
+      "mainEntityOfPage": "https://agentscreen.app/phone-screens/",
+      "image": "https://agentscreen.app/og.png?v=84fb39608e",
+      "datePublished": "2026-12-08",
+      "dateModified": "2026-12-08",
+      "author": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/" },
+      "publisher": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/" }
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "Which phones can an AI agent operate through Agent Screen?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Android devices over USB or wireless and Android emulators through ADB, iPhones and iPads over USB through WebDriverAgent, an iPhone through macOS iPhone Mirroring, and booted Xcode iOS Simulators."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Does operating a phone use my Mac's mouse or keyboard?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "No. ADB and WebDriverAgent send input to the phone itself, and iPhone Mirroring and the Simulator get events posted to their process through SkyLight. None of the four warps your pointer, activates an app, or raises a window on your screen. An agent's input to iPhone Mirroring or a Simulator is refused while that app is your front app."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Does an agent need new tools to operate a phone?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "No. After use_display with phone, the agent uses computer, list_windows, get_window_state, act_on_element, launch_app, request_help, request_control, wait_for_control, and end_display on the phone's display_id. left_click taps, left_click_drag swipes, right_click long-presses, and key presses phone keys such as home, back, volume, and power."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Can I take over a phone an agent is using?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. Click the phone's tile in Peek to open it in the Viewer. Your tap, drag, scroll, typing, Home or Back, and the side keys go straight to the phone and start a Takeover. The agent's input fails until you press Let … Continue or tell the agent in chat to continue."
+          }
+        }
+      ]
+    }
+  ]
+}
+</script>
+</head>
+<body>
+
+<header class="top">
+  <div class="top-in">
+    <a class="brand" href="/"><img src="/logo-dark.svg" alt="" width="26" height="25"><span>Agent Screen</span></a>
+    <nav>
+      <a href="/#features">Features</a>
+      <a class="nav-install" href="/#install">Install</a>
+      <a class="nav-sec" href="/mcp-clients/">MCP clients</a>
+      <a class="nav-sec" href="/autonomy/">Autonomy</a>
+      <a class="gh" aria-label="GitHub" href="https://github.com/Fanzzzd/agent-screen"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span>GitHub</span></a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <article>
+    <header class="doc-hero">
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <a href="/">Agent Screen</a>
+        <span aria-hidden="true">/</span>
+        <span aria-current="page">Phone screens</span>
+      </nav>
+      <h1>Let agents operate an iPhone or Android phone from your Mac.</h1>
+      <p class="doc-lede">Agents that build or test mobile apps, or finish a task only a phone app offers, can attach to a phone connected to your Mac with one MCP call, <code>use_display</code>. They tap, swipe and type with the tools they already use on a Mac display, and none of it touches your Mac's pointer or keyboard.</p>
+      <div class="doc-meta">
+        <span>Android (ADB), USB iPhone (WebDriverAgent)</span>
+        <span>iPhone Mirroring, Xcode iOS Simulator</span>
+        <span><a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0033-connected-phone-screens.md">ADR 0033</a></span>
+      </div>
+    </header>
+
+    <div class="doc-body">
+      <nav class="doc-toc" aria-label="On this page">
+        <p class="doc-toc-title">On this page</p>
+        <ul>
+          <li><a href="#backends">1. Four kinds of phone, all in the background</a></li>
+          <li><a href="#attach">2. Attach with use_display</a></li>
+          <li><a href="#tools">3. The same tools, on a phone</a></li>
+          <li><a href="#watch">4. Watch in Peek, take over in the Viewer</a></li>
+          <li><a href="#access">5. When attaching asks you</a></li>
+          <li><a href="#faq">6. Frequently asked questions</a></li>
+        </ul>
+      </nav>
+
+      <section id="backends">
+        <h2>1. Four kinds of phone, all in the background</h2>
+        <p>Agent Screen finds connected phones by itself and reaches each through the connection it has. None of the four warps your pointer, activates an app or raises a window on your screen.</p>
+        <div class="table-wrap">
+          <table class="doc-table">
+            <thead>
+              <tr>
+                <th>Backend</th>
+                <th>Phones</th>
+                <th>Picture</th>
+                <th>Input</th>
+                <th>Element tree</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>ADB</td>
+                <td>Android devices over USB or wireless, and emulators</td>
+                <td>Live stream at up to 60 fps through the bundled scrcpy server; screenshots when it can't start</td>
+                <td>Sent to the phone</td>
+                <td>UI Automator</td>
+              </tr>
+              <tr>
+                <td>WebDriverAgent</td>
+                <td>iPhones and iPads over USB</td>
+                <td>WebDriverAgent over a managed <code>iproxy</code> tunnel</td>
+                <td>WebDriverAgent touch, keys and apps</td>
+                <td>WebDriverAgent source</td>
+              </tr>
+              <tr>
+                <td>iPhone Mirroring</td>
+                <td>An iPhone through macOS Continuity</td>
+                <td>ScreenCaptureKit window capture</td>
+                <td>SkyLight events posted to its process</td>
+                <td>None</td>
+              </tr>
+              <tr>
+                <td>Xcode Simulator</td>
+                <td>Booted iOS Simulators</td>
+                <td><code>xcrun simctl</code> screenshots</td>
+                <td>SkyLight events posted to Simulator; <code>simctl</code> for apps and URLs</td>
+                <td>None</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>ADB and WebDriverAgent need neither Screen Recording nor Accessibility. An iPhone on USB that is also in iPhone Mirroring shows once in Peek: over USB while WebDriverAgent answers, otherwise through iPhone Mirroring. Agents still reach both. A phone that still needs setup opens in the Viewer with what is missing and how to set it up.</p>
+      </section>
+
+      <section id="attach">
+        <h2>2. Attach with use_display</h2>
+        <p>The agent calls <code>use_display</code> with <code>phone</code>: <code>"any"</code>, a phone's id, part of its name, or a platform. It gets back a <code>display_id</code> of kind <code>phone</code>, a first screenshot, and <code>phones</code>, every connected phone with its own <code>display_id</code>. A phone keeps its <code>display_id</code> for the app's run, so one unplugged and plugged back is the same display to the agent.</p>
+        <p>Attaching to a phone needs no <strong>Allow agents on your screens</strong>; that switch covers your Mac's own screens. Any client connected to Agent Screen can do it: <a href="/claude-code/">Claude Code</a>, <a href="/codex/">Codex</a>, or another of the <a href="/mcp-clients/">14 MCP clients</a>. You can ask it in plain words:</p>
+        <blockquote>Use Agent Screen to attach to my Android emulator and open the app's settings screen.</blockquote>
+        <p><code>end_display</code> detaches. Nothing on the phone closes.</p>
+      </section>
+
+      <section id="tools">
+        <h2>3. The same tools, on a phone</h2>
+        <p>There are no phone-only tools. The tools an agent already uses on a Mac display take the phone's <code>display_id</code>:</p>
+        <div class="table-wrap">
+          <table class="doc-table">
+            <thead>
+              <tr>
+                <th>Tool</th>
+                <th>On a phone</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>computer</code></td>
+                <td><code>left_click</code> taps, <code>double_click</code> double-taps, <code>right_click</code> long-presses, <code>left_click_drag</code> swipes, <code>scroll</code> swipes the content, <code>type</code> enters text, <code>key</code> presses one phone key (home, back, recents, power, lock, volume, mute, enter, backspace, tab, escape, arrows), <code>screenshot</code>.</td>
+              </tr>
+              <tr>
+                <td><code>list_windows</code></td>
+                <td>The screen as window 1, and <code>apps</code>, the package or bundle ids.</td>
+              </tr>
+              <tr>
+                <td><code>get_window_state</code></td>
+                <td>Window 1's numbered element tree, from UI Automator or WebDriverAgent.</td>
+              </tr>
+              <tr>
+                <td><code>act_on_element</code></td>
+                <td><code>press</code>, <code>click</code> and <code>focus</code> tap; <code>right_click</code> and <code>show_menu</code> long-press; <code>set_value</code> and <code>insert_text</code> tap and type; <code>read_text</code>.</td>
+              </tr>
+              <tr>
+                <td><code>launch_app</code></td>
+                <td><code>app</code> is a package or bundle id; <code>open</code> opens a URL.</td>
+              </tr>
+              <tr>
+                <td><code>request_help</code>, <code>request_control</code>, <code>wait_for_control</code></td>
+                <td>The phone's Help Request, Control Request and Takeover, on the Help Card and in the Viewer, as for a display.</td>
+              </tr>
+              <tr>
+                <td><code>end_display</code></td>
+                <td>Detaches; nothing on the phone closes.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>A phone refuses the rest, with the alternative to use: <code>mouse_move</code>, split presses, <code>hold_key</code>, <code>wait_for_change</code>, <code>place_window</code>, <code>set_disposition</code>, <code>window_access</code>, <code>record_display</code> and the Input Queue.</p>
+      </section>
+
+      <section id="watch">
+        <h2>4. Watch in Peek, take over in the Viewer</h2>
+        <ul>
+          <li><strong>Peek.</strong> Connected phones appear beside Agent Displays in Peek with a live preview, each tile only as wide as the phone's picture.</li>
+          <li><strong>Viewer.</strong> Click a phone's tile to open it. Your click, drag, scroll and typing, Home or Back (Android) in the bottom bar, and the side keys on the card's edge (mute and volume on the left, power on the right) go straight to the phone. Only the keys the phone's connection can press show, so iPhone Mirroring shows none.</li>
+          <li><strong>Takeover.</strong> Your input in the Viewer starts a Takeover when an agent has the phone. The agent's input fails with a <code>takeover</code> error until you press <strong>Let … Continue</strong> or the agent relays your words in chat through <code>request_control</code>.</li>
+          <li><strong>Help Request.</strong> <code>request_help</code> shows the phone's picture on the Help Card, with Take Over, Continue or Later.</li>
+        </ul>
+        <div class="callout">
+          <p>iPhone Mirroring and Simulator windows sit on your own screen. An agent's input to one is refused while its app is your front app. Your own input in the Viewer still reaches it.</p>
+        </div>
+      </section>
+
+      <section id="access">
+        <h2>5. When attaching asks you</h2>
+        <p>The first time an agent attaches, your <a href="/autonomy/">Autonomy Mode</a> decides whether the Phone Access Request card asks you:</p>
+        <ul>
+          <li><strong>Ask</strong> shows the card for every phone.</li>
+          <li><strong>Auto</strong> attaches a simulator or emulator at once, and a physical phone at once only while your hands are at rest.</li>
+          <li><strong>YOLO</strong> attaches at once.</li>
+        </ul>
+        <p>In every mode, a phone another agent session holds asks on the card, and a phone you declined or disconnected asks again. Your explicit instruction in chat, relayed by the agent, replaces the confirmation click; the phone's Viewer and Peek tile show it on hover.</p>
+      </section>
+
+      <section id="faq">
+        <h2>6. Frequently asked questions</h2>
+        <div class="faq-list">
+          <details class="faq-item">
+            <summary>Which phones can an AI agent operate through Agent Screen?</summary>
+            <div class="faq-body">
+              <p>Android devices over USB or wireless and Android emulators through ADB, iPhones and iPads over USB through WebDriverAgent, an iPhone through macOS iPhone Mirroring, and booted Xcode iOS Simulators.</p>
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary>Does operating a phone use my Mac's mouse or keyboard?</summary>
+            <div class="faq-body">
+              <p>No. ADB and WebDriverAgent send input to the phone itself, and iPhone Mirroring and the Simulator get events posted to their process through SkyLight. None of the four warps your pointer, activates an app, or raises a window on your screen. An agent's input to iPhone Mirroring or a Simulator is refused while that app is your front app.</p>
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary>Does an agent need new tools to operate a phone?</summary>
+            <div class="faq-body">
+              <p>No. After <code>use_display</code> with <code>phone</code>, the agent uses <code>computer</code>, <code>list_windows</code>, <code>get_window_state</code>, <code>act_on_element</code>, <code>launch_app</code>, <code>request_help</code>, <code>request_control</code>, <code>wait_for_control</code>, and <code>end_display</code> on the phone's <code>display_id</code>. <code>left_click</code> taps, <code>left_click_drag</code> swipes, <code>right_click</code> long-presses, and <code>key</code> presses phone keys such as home, back, volume, and power.</p>
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary>Can I take over a phone an agent is using?</summary>
+            <div class="faq-body">
+              <p>Yes. Click the phone's tile in Peek to open it in the Viewer. Your tap, drag, scroll, typing, Home or Back, and the side keys go straight to the phone and start a Takeover. The agent's input fails until you press <strong>Let … Continue</strong> or tell the agent in chat to continue.</p>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <div class="doc-cta">
+        <h2>Try Agent Screen with your phone</h2>
+        <p>Free, open source under the MIT license, signed and notarized for macOS 15 or later.</p>
+        <div class="actions">
+          <a class="button primary dmg" href="https://github.com/Fanzzzd/agent-screen/releases/latest">Download the DMG</a>
+          <a class="button gh-button" href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0033-connected-phone-screens.md">Read ADR 0033</a>
+        </div>
+        <p class="on-mac">Agent Screen runs on a Mac. Star it on GitHub to find it later.</p>
+      </div>
+
+      <section class="related-guides">
+        <h2>Related guides</h2>
+        <div class="related-grid">
+          <a class="guide-card" href="/codex/">
+            <div>
+              <span class="guide-kicker">Codex</span>
+              <h3>Codex computer use on macOS, in the background</h3>
+              <p>Connect Codex, set its timeouts, and give each conversation its own display.</p>
+            </div>
+            <span class="guide-more">Read Codex guide &rarr;</span>
+          </a>
+          <a class="guide-card" href="/claude-code/">
+            <div>
+              <span class="guide-kicker">Claude Code</span>
+              <h3>Let Claude Code use your Mac without taking your mouse</h3>
+              <p>Setup with the skill or plugin, Peek, Help Cards, and parallel sessions.</p>
+            </div>
+            <span class="guide-more">Read Claude Code guide &rarr;</span>
+          </a>
+          <a class="guide-card" href="/autonomy/">
+            <div>
+              <span class="guide-kicker">Autonomy</span>
+              <h3>Ask, Auto and YOLO</h3>
+              <p>How much agents may take without asking, and what always stays with you.</p>
+            </div>
+            <span class="guide-more">Read Autonomy guide &rarr;</span>
+          </a>
+          <a class="guide-card" href="/mcp-clients/">
+            <div>
+              <span class="guide-kicker">MCP Setup</span>
+              <h3>MCP computer use on macOS for 14 clients</h3>
+              <p>Config files and entries for every supported client, and the full tool list.</p>
+            </div>
+            <span class="guide-more">Read MCP client guide &rarr;</span>
+          </a>
+        </div>
+      </section>
+    </div>
+  </article>
+</main>
+
+<footer>
+  <div class="foot">
+    <span>Agent Screen is MIT licensed. Its background input recipe is ported from <a href="https://github.com/trycua/cua">trycua/cua</a>.</span>
+    <nav>
+      <a href="/">Home</a>
+      <a href="/claude-code/">Claude Code</a>
+      <a href="/codex/">Codex</a>
+      <a href="/mcp-clients/">MCP Clients</a>
+      <a href="/phone-screens/">Phone Screens</a>
+      <a href="/autonomy/">Autonomy</a>
+      <a href="/virtual-display/">Virtual Display</a>
+      <a href="https://github.com/Fanzzzd/agent-screen">GitHub</a>
+      <a href="https://github.com/Fanzzzd/agent-screen/releases/latest">Releases</a>
+      <a href="https://github.com/Fanzzzd/agent-screen/issues">Issues</a>
+      <a href="/llms.txt">llms.txt</a>
+    </nav>
+  </div>
+</footer>
+</body>
+</html>

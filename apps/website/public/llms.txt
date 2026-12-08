@@ -1,8 +1,9 @@
 # Agent Screen
 
-> Agent Screen is a free, MIT-licensed macOS 15+ menu bar app that gives each AI agent session its own virtual display, so agents can open apps, click, and type in the background while your mouse, keyboard, and windows stay yours.
+> Agent Screen is a free, MIT-licensed macOS 15+ menu bar app that gives each AI agent session its own virtual display, so agents can open apps, click, and type in the background while your mouse, keyboard, and windows stay yours. Current release: 0.1.50 (2026-12-08).
 
 - Website: https://agentscreen.app/
+- Full reference for agents and AI search: https://agentscreen.app/llms-full.txt
 - Repository: https://github.com/Fanzzzd/agent-screen
 - Latest release: https://github.com/Fanzzzd/agent-screen/releases/latest
 - License: MIT
@@ -11,9 +12,12 @@
 ## Pages
 
 - [Home](https://agentscreen.app/): Overview, comparison with built-in computer use and virtual machines, live Peek preview, install steps, privacy, limits, and FAQ.
-- [Claude Code on macOS in the background](https://agentscreen.app/claude-code/): How to let Claude Code drive Mac apps without taking your mouse or keyboard, including MCP setup and the Agent Screen skill/plugin.
-- [MCP clients setup](https://agentscreen.app/mcp-clients/): Local stdio MCP configuration for Claude Code, Codex, Cursor, Gemini CLI, Claude Desktop, VS Code with Copilot, OpenCode, and Zed, plus session isolation and tool reference.
-- [AI agent virtual display architecture](https://agentscreen.app/virtual-display/): How CGVirtualDisplay, SkyLight background input (ADR 0001), Accessibility actions, window ownership (ADR 0007), and ColorSync cleanup (ADR 0009) work compared to built-in computer use and macOS VMs.
+- [Claude Code on macOS in the background](https://agentscreen.app/claude-code/): Let Claude Code drive Mac apps without taking your mouse or keyboard: Connect All Detected or mcp install, the skill or plugin, Peek, Help Cards, parallel sessions, Autonomy Modes, and phones.
+- [Codex on macOS in the background](https://agentscreen.app/codex/): Connect the Codex CLI, IDE extension, and app; ~/.codex/config.toml with tool_timeout_sec = 700 and startup_timeout_sec = 30; one display per Codex conversation through x-codex-turn-metadata; Window Turn between parallel threads.
+- [MCP clients setup](https://agentscreen.app/mcp-clients/): Config files and entries for 14 MCP clients, mcp status / install / uninstall, session isolation, protocol versions, and all 19 MCP tools.
+- [Phone screens](https://agentscreen.app/phone-screens/): Agents operate Android devices and emulators (ADB), USB iPhones (WebDriverAgent), iPhone Mirroring, and booted Xcode iOS Simulators through use_display, with Peek, the Viewer, and Takeover.
+- [Autonomy Modes](https://agentscreen.app/autonomy/): Ask, Auto, and YOLO; what stays with the user in every mode; the red glow and the Control-Option-Command-Period Stop chord; Allow agents on your screens and No restrictions; the keychain-sealed setting.
+- [AI agent virtual display architecture](https://agentscreen.app/virtual-display/): CGVirtualDisplay, SkyLight background input (ADR 0001), window ownership (ADR 0007), window recovery, Window Turn and App Turn (ADR 0030), display parking (ADR 0026, ADR 0034), the SQLite store (ADR 0035), the Autonomy seal (ADR 0036), and ColorSync cleanup (ADR 0009).
 
 ## Install
 
@@ -25,33 +29,35 @@ brew install --cask agent-screen
 
 Or download the notarized DMG from https://github.com/Fanzzzd/agent-screen/releases/latest.
 
-Connect Claude Code and Codex:
+Connect every supported agent client found on the Mac (or press Connect All Detected in Settings):
 
 ```sh
 "/Applications/Agent Screen.app/Contents/MacOS/AgentScreen" mcp install
 ```
 
-Install the Agent Screen skill for Cursor, Gemini CLI, and other Agent Skills clients:
-
-```sh
-npx skills add Fanzzzd/agent-screen -g
-```
+Supported clients (14): Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code and Copilot CLI, Windsurf, Devin, Zed, Cline, Roo Code, Goose. The command also writes the Agent Screen skill to ~/.agents/skills/agent-screen and ~/.claude/skills/agent-screen. Any other MCP client adds a stdio server with that command and the argument mcp.
 
 ## Key capabilities
 
 - One Agent Display per agent session (up to four displays per session when needed).
-- Peek: hover or click the menu bar icon to see every live Agent Display.
+- Peek: hover or click the menu bar icon to see every live Agent Display and connected phone.
 - Web Preview: read-only local browser view on 127.0.0.1 with a per-display token.
-- Takeover: click into an Agent Display to pause the agent and drive it directly; resumes only when you hand control back.
+- Takeover: click into an Agent Display to pause the agent and drive it directly; resumes only when you hand control back or the agent sees its step done.
 - Help Request: an agent stuck on a login or captcha drops a card under the menu bar icon; answer with Take Over, Continue, Reply, or Give a Window.
 - Handover: drag your own window onto the Viewer or grant window access; handed-over windows return to their original spot when done.
-- Accessibility actions: press buttons, choose menu items, set fields, and wait for UI changes without polling screenshots.
+- Window recovery: closed, minimized, hidden, and other-Space windows come to the agent's display by themselves in every Autonomy Mode.
+- Window Turn and App Turn: several agent sessions share one Mac app without a card.
+- Google Chrome launched by an agent runs as a separate instance on its own profile.
+- Connected phone screens through use_display: Android (ADB), USB iPhone (WebDriverAgent), iPhone Mirroring, iOS Simulator.
+- Autonomy Modes: Ask (default), Auto, and YOLO; the setting is sealed with a key in the login keychain.
+- Accessibility actions: press buttons, choose menu items, set fields, and wait_for_change without polling screenshots.
 - Input Queue: user-approved pointer handoff for drags or clicks that macOS does not allow in the background.
-- Recording: capture an Agent Display to MP4 with app audio and an action timeline.
+- Recording: capture an Agent Display to HEVC or H.264 MP4 with app audio and an action timeline; local playback with a pointer overlay.
 
 ## Privacy and limits
 
-- Runs locally on your Mac with no telemetry. Checks GitHub once a day for updates through Sparkle.
+- Runs locally on your Mac with no telemetry. Checks GitHub for updates through Sparkle at launch and every 4 hours; an optional Nightly channel installs daily builds.
+- App state lives in local SQLite databases; the Autonomy setting carries an HMAC seal whose key is in the login keychain.
 - Not a security sandbox: the agent drives real apps on your Mac. Use a VM if you need OS isolation.
 - Uses private macOS APIs (SkyLight, CGVirtualDisplay), so it cannot be distributed on the Mac App Store and future macOS updates may break it.
 - Copy, paste, and undo keyboard shortcuts do not work in background apps; agents use accessibility text tools instead.
@@ -63,3 +69,4 @@ npx skills add Fanzzzd/agent-screen -g
 - [MCP client setup](https://github.com/Fanzzzd/agent-screen/blob/main/docs/clients.md)
 - [Domain glossary](https://github.com/Fanzzzd/agent-screen/blob/main/CONTEXT.md)
 - [Architecture Decision Records](https://github.com/Fanzzzd/agent-screen/tree/main/docs/adr)
+- [Changelog](https://github.com/Fanzzzd/agent-screen/blob/main/CHANGELOG.md)

@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MCP computer use on macOS: client setup | Agent Screen</title>
-<meta name="description" content="Connect Claude Code, Codex, Cursor, Gemini CLI, OpenCode, Claude Desktop, VS Code and Zed to Agent Screen's local stdio MCP server on macOS 15 or later.">
+<title>MCP computer use on macOS: setup for 14 clients | Agent Screen</title>
+<meta name="description" content="Connect Claude Code, Codex, Cursor, Antigravity, Gemini CLI, VS Code, Zed, Goose and 6 more MCP clients to Agent Screen's local stdio server on macOS 15+.">
 <link rel="canonical" href="https://agentscreen.app/mcp-clients/">
 <meta name="theme-color" content="#0a0a0c">
 <meta name="color-scheme" content="dark">
@@ -12,15 +12,15 @@
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="Agent Screen">
 <meta property="og:url" content="https://agentscreen.app/mcp-clients/">
-<meta property="og:title" content="MCP computer use on macOS in the background: client setup">
-<meta property="og:description" content="Local stdio MCP setup for Claude Code, Codex, Cursor, Gemini CLI, Claude Desktop, VS Code, OpenCode, and Zed on macOS 15+.">
+<meta property="og:title" content="MCP computer use on macOS in the background: setup for 14 clients">
+<meta property="og:description" content="One command connects Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code, Windsurf, Devin, Zed, Cline, Roo Code and Goose on macOS 15+.">
 <meta property="og:image" content="https://agentscreen.app/og.png?v=84fb39608e">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="Agent Screen: Agent Displays working around your own screen.">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="MCP computer use on macOS in the background: client setup">
-<meta name="twitter:description" content="Local stdio MCP setup for Claude Code, Codex, Cursor, Gemini CLI, Claude Desktop, VS Code, OpenCode, and Zed on macOS 15+.">
+<meta name="twitter:title" content="MCP computer use on macOS in the background: setup for 14 clients">
+<meta name="twitter:description" content="One command connects Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code, Windsurf, Devin, Zed, Cline, Roo Code and Goose on macOS 15+.">
 <meta name="twitter:image" content="https://agentscreen.app/og.png?v=84fb39608e">
 <meta name="twitter:site" content="@fanzzzd_x">
 <meta name="twitter:creator" content="@fanzzzd_x">
@@ -29,7 +29,7 @@
 <link rel="icon" href="/favicon.ico" sizes="32x32">
 <link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="stylesheet" href="/styles.css">
+<link rel="stylesheet" href="/styles.css?v=0b2f1db41f">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -43,13 +43,13 @@
     },
     {
       "@type": "TechArticle",
-      "headline": "MCP computer use on macOS in the background: client setup",
-      "description": "Configuration reference for connecting Claude Code, Codex, Cursor, Gemini CLI, Claude Desktop, VS Code, OpenCode, and Zed to Agent Screen's local stdio MCP server.",
+      "headline": "MCP computer use on macOS in the background: setup for 14 clients",
+      "description": "Configuration reference for connecting 14 MCP clients (Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code and Copilot CLI, Windsurf, Devin, Zed, Cline, Roo Code, and Goose) to Agent Screen's local stdio MCP server, with session rules, protocol versions, and all 19 tools.",
       "url": "https://agentscreen.app/mcp-clients/",
       "mainEntityOfPage": "https://agentscreen.app/mcp-clients/",
       "image": "https://agentscreen.app/og.png?v=84fb39608e",
       "datePublished": "2026-11-20",
-      "dateModified": "2026-11-20",
+      "dateModified": "2026-12-08",
       "author": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/" },
       "publisher": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/" }
     }
@@ -80,8 +80,8 @@
         <span aria-hidden="true">/</span>
         <span aria-current="page">MCP clients</span>
       </nav>
-      <h1>MCP computer use on macOS in the background.</h1>
-      <p class="doc-lede">Agent Screen ships a local stdio Model Context Protocol server inside the macOS app bundle. Any MCP client can open Mac apps, read the accessibility tree, click, type, and record video on its own virtual display without API keys or network calls.</p>
+      <h1>MCP computer use on macOS for 14 clients.</h1>
+      <p class="doc-lede">Agent Screen ships a local stdio Model Context Protocol server inside the macOS app bundle. One command connects every supported client it finds on your Mac. Each client's agents then open Mac apps, read the accessibility tree, click, type and record video on their own virtual display, with no API keys or network calls.</p>
       <div class="doc-meta">
         <span>Local stdio transport</span>
         <span>No API keys or cloud proxy</span>
@@ -93,55 +93,81 @@
       <nav class="doc-toc" aria-label="On this page">
         <p class="doc-toc-title">On this page</p>
         <ul>
-          <li><a href="#automatic">Automatic setup (Claude Code and Codex)</a></li>
-          <li><a href="#clients">Configuration by MCP client</a></li>
-          <li><a href="#skill">Install the Agent Screen skill</a></li>
+          <li><a href="#automatic">Connect every client at once</a></li>
+          <li><a href="#clients">The 14 clients and their config files</a></li>
+          <li><a href="#manual">Setup by hand</a></li>
+          <li><a href="#skill">The Agent Screen skill</a></li>
           <li><a href="#sessions">How Agent Screen keeps client sessions apart</a></li>
+          <li><a href="#protocol">Protocol versions</a></li>
           <li><a href="#tools">MCP tools reference</a></li>
         </ul>
       </nav>
 
       <section id="automatic">
-        <h2>Automatic setup (Claude Code and Codex)</h2>
-        <p>First install Agent Screen via Homebrew (<code>brew tap fanzzzd/agent-screen &amp;&amp; brew trust fanzzzd/agent-screen &amp;&amp; brew install --cask agent-screen</code>) or the <a href="https://github.com/Fanzzzd/agent-screen/releases/latest">DMG</a>, open it, and allow Screen Recording and Accessibility in Settings.</p>
-        <p>Press <strong>Connect…</strong> in Settings or run:</p>
+        <h2>Connect every client at once</h2>
+        <p>Install Agent Screen with Homebrew (<code>brew tap fanzzzd/agent-screen &amp;&amp; brew trust fanzzzd/agent-screen &amp;&amp; brew install --cask agent-screen</code>) or the <a href="https://github.com/Fanzzzd/agent-screen/releases/latest">DMG</a>, open it, and turn on Screen &amp; System Audio Recording and Accessibility in Settings.</p>
+        <p>The Agent pane in Settings lists every client it finds, with its state and a Connect, Fix Path or Disconnect button. Press <strong>Connect All Detected</strong>, or use the command line:</p>
         <div class="code">
-          <div class="code-bar"><span>Claude Code + Codex</span><button class="copy" type="button" data-copy="&quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot; mcp install">Copy</button></div>
-          <pre><code>"/Applications/<wbr>Agent Screen.app/<wbr>Contents/<wbr>MacOS/<wbr>AgentScreen" mcp install</code></pre>
+          <div class="code-bar"><span>Terminal</span><button class="copy" type="button" data-copy="AS=&quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot;&#10;&quot;$AS&quot; mcp status&#10;&quot;$AS&quot; mcp install">Copy</button></div>
+          <pre><code>AS="/Applications/Agent Screen.app/Contents/MacOS/AgentScreen"
+"$AS" mcp status                     # connected, stale, not_connected or invalid
+"$AS" mcp install                    # every client found on this Mac
+"$AS" mcp install --client cursor,zed
+"$AS" mcp uninstall --client cursor</code></pre>
         </div>
-        <p>If Agent Screen is not running, it starts when the agent's client connects. Start a new session or restart your client after editing its MCP configuration.</p>
+        <ul>
+          <li><code>status</code> lists the clients it found, each config file, and what the file says: <code>connected</code>, <code>stale</code> (it runs another copy, such as one opened from the disk image), <code>not_connected</code> or <code>invalid</code>. It also says where the skill is and whether it is this version. <code>--json</code> prints the same as JSON.</li>
+          <li><code>install</code> adds the entry or repoints a stale one, and adds a timeout the entry lacks. Your own keys in the entry, other servers, other settings and comments stay. Running it again changes nothing. <code>--dry-run</code> says what would change and writes nothing; <code>--no-skill</code> skips the skill.</li>
+          <li><code>uninstall</code> takes out only Agent Screen's entry.</li>
+          <li>A config file it can't read is never written. Each write goes to a temporary file in the same folder, then replaces the file, so a crash never leaves half a config.</li>
+        </ul>
+        <p>After connecting, start a new session in the client; Claude Desktop needs a full quit and reopen. If Agent Screen isn't running, it starts when the client connects; that first call can take 15 s.</p>
       </section>
 
       <section id="clients">
-        <h2>Configuration by MCP client</h2>
-        <p>Every client runs the same local binary (<code>/Applications/Agent Screen.app/Contents/MacOS/AgentScreen</code>) with the single argument <code>mcp</code>. No environment variables or tokens are required. See <a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/clients.md">docs/clients.md</a> on GitHub for the latest notes.</p>
+        <h2>The 14 clients and their config files</h2>
+        <p>Some calls wait for you: <code>wait_for_control</code>, <code>request_help</code>, <code>request_control</code> and <code>place_window</code> for one of your windows wait up to 600 s. Clients whose default tool timeout is shorter get a timeout above that.</p>
+        <div class="table-wrap">
+          <table class="doc-table">
+            <thead>
+              <tr>
+                <th>Client</th>
+                <th><code>--client</code> id</th>
+                <th>Config file</th>
+                <th>Entry</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td>Claude Code</td><td><code>claude-code</code></td><td><code>~/.claude.json</code>, or <code>$CLAUDE_CONFIG_DIR/.claude.json</code></td><td><code>mcpServers</code>: <code>type: "stdio"</code>, <code>command</code>, <code>args</code></td></tr>
+              <tr><td>Codex (CLI, IDE extension, app)</td><td><code>codex</code></td><td><code>$CODEX_HOME/config.toml</code>, default <code>~/.codex/config.toml</code></td><td><code>[mcp_servers.agent-screen]</code>: <code>command</code>, <code>args</code>, <code>tool_timeout_sec = 700</code>, <code>startup_timeout_sec = 30</code></td></tr>
+              <tr><td>Cursor (editor and CLI)</td><td><code>cursor</code></td><td><code>~/.cursor/mcp.json</code></td><td><code>mcpServers</code>: <code>command</code>, <code>args</code></td></tr>
+              <tr><td>Claude Desktop</td><td><code>claude-desktop</code></td><td><code>~/Library/Application Support/Claude/claude_desktop_config.json</code></td><td><code>mcpServers</code>: <code>command</code>, <code>args</code>; quit and reopen</td></tr>
+              <tr><td>Antigravity (app and <code>agy</code> CLI)</td><td><code>antigravity</code> (also <code>antigravity-ide</code>, <code>antigravity-cli</code>)</td><td><code>~/.gemini/config/mcp_config.json</code>; Antigravity 1 used <code>~/.gemini/antigravity/mcp_config.json</code></td><td><code>mcpServers</code>: <code>command</code>, <code>args</code></td></tr>
+              <tr><td>Gemini CLI</td><td><code>gemini-cli</code></td><td><code>~/.gemini/settings.json</code></td><td><code>mcpServers</code>: <code>command</code>, <code>args</code>, <code>timeout: 700000</code></td></tr>
+              <tr><td>OpenCode</td><td><code>opencode</code></td><td><code>~/.config/opencode/opencode.jsonc</code> if it exists, else <code>opencode.json</code></td><td><code>mcp.servers</code>: <code>type: "local"</code>, <code>command: [&lt;path&gt;, "mcp"]</code></td></tr>
+              <tr><td>VS Code, VS Code Insiders and Copilot CLI</td><td><code>vscode</code> (also <code>vscode-insiders</code>, <code>copilot</code>)</td><td><code>~/.copilot/mcp-config.json</code>, or <code>$COPILOT_HOME/mcp-config.json</code></td><td><code>mcpServers</code>: <code>type: "stdio"</code>, <code>command</code>, <code>args</code>, <code>tools: ["*"]</code></td></tr>
+              <tr><td>Windsurf</td><td><code>windsurf</code></td><td><code>~/.codeium/windsurf/mcp_config.json</code></td><td><code>mcpServers</code>: <code>command</code>, <code>args</code></td></tr>
+              <tr><td>Devin (Desktop and CLI)</td><td><code>devin</code></td><td><code>~/.config/devin/mcp_config.json</code></td><td><code>mcpServers</code>: <code>command</code>, <code>args</code></td></tr>
+              <tr><td>Zed</td><td><code>zed</code></td><td><code>~/.config/zed/settings.json</code></td><td><code>context_servers</code>: <code>command</code>, <code>args</code>, <code>env</code></td></tr>
+              <tr><td>Cline (VS Code extension)</td><td><code>cline</code></td><td><code>~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json</code></td><td><code>mcpServers</code>: <code>command</code>, <code>args</code>, <code>timeout: 700</code></td></tr>
+              <tr><td>Roo Code (VS Code extension)</td><td><code>roo-code</code></td><td><code>~/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json</code></td><td><code>mcpServers</code>: <code>command</code>, <code>args</code>, <code>timeout: 700</code></td></tr>
+              <tr><td>Goose</td><td><code>goose</code></td><td><code>~/.config/goose/config.yaml</code></td><td><code>extensions.agent-screen</code>: <code>type: stdio</code>, <code>name</code>, <code>cmd</code>, <code>args</code>, <code>enabled</code>, <code>envs</code>, <code>env_keys</code>, <code>timeout: 700</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>A client counts as found when this Mac has its app in <code>/Applications</code> or <code>~/Applications</code>, its command line on <code>PATH</code> or in an installer's usual folder, its config file, or its config folder. Why the timeouts: Codex stops a call after 60 s and a server start after 10 s; Gemini CLI's default of 600,000 ms equals the longest wait; Cline and Roo Code stop a call after 60 s; Goose after 300 s. <a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/clients.md">docs/clients.md</a> has the notes for each client and which entries are checked against the client's own docs.</p>
+      </section>
+
+      <section id="manual">
+        <h2>Setup by hand</h2>
+        <p>Every client runs the same local binary, <code>/Applications/Agent Screen.app/Contents/MacOS/AgentScreen</code>, with the single argument <code>mcp</code>. No environment variables, keys or network access are needed. For a client not in the table, or a project's own config, add a stdio server with that command.</p>
 
         <div class="client-grid">
           <div class="client-card">
-            <h3>Claude Code</h3>
-            <p>Configured automatically by <code>AgentScreen mcp install</code>, or add manually for all projects:</p>
+            <h3>Cursor, Claude Desktop, Antigravity, Windsurf and Devin</h3>
+            <p>The common <code>mcpServers</code> form, in the config file from the table. Cursor also reads <code>.cursor/mcp.json</code> in a project; its CLI loads a project's server only after <code>cursor-agent mcp enable agent-screen</code>.</p>
             <div class="code">
-              <div class="code-bar"><span>Terminal</span><button class="copy" type="button" data-copy="claude mcp add --scope user agent-screen -- &quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot; mcp">Copy</button></div>
-              <pre><code>claude mcp add --scope user agent-screen -- "/Applications/Agent Screen.app/Contents/MacOS/AgentScreen" mcp</code></pre>
-            </div>
-          </div>
-
-          <div class="client-card">
-            <h3>Codex (CLI, IDE extension, and desktop app)</h3>
-            <p>All three share <code>~/.codex/config.toml</code> (also written by <code>AgentScreen mcp install</code>):</p>
-            <div class="code">
-              <div class="code-bar"><span>~/.codex/config.toml</span><button class="copy" type="button" data-copy="[mcp_servers.agent-screen]&#10;command = &quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot;&#10;args = [&quot;mcp&quot;]">Copy</button></div>
-              <pre><code>[mcp_servers.agent-screen]
-command = "/Applications/Agent Screen.app/Contents/MacOS/AgentScreen"
-args = ["mcp"]</code></pre>
-            </div>
-          </div>
-
-          <div class="client-card">
-            <h3>Cursor (editor and CLI)</h3>
-            <p>Add to <code>~/.cursor/mcp.json</code> globally or <code>.cursor/mcp.json</code> per project. In Cursor's CLI, enable a project server with <code>cursor-agent mcp enable agent-screen</code>.</p>
-            <div class="code">
-              <div class="code-bar"><span>~/.cursor/mcp.json</span><button class="copy" type="button" data-copy="{&#10;  &quot;mcpServers&quot;: {&#10;    &quot;agent-screen&quot;: {&#10;      &quot;command&quot;: &quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot;,&#10;      &quot;args&quot;: [&quot;mcp&quot;]&#10;    }&#10;  }&#10;}">Copy</button></div>
+              <div class="code-bar"><span>mcpServers</span><button class="copy" type="button" data-copy="{&#10;  &quot;mcpServers&quot;: {&#10;    &quot;agent-screen&quot;: {&#10;      &quot;command&quot;: &quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot;,&#10;      &quot;args&quot;: [&quot;mcp&quot;]&#10;    }&#10;  }&#10;}">Copy</button></div>
               <pre><code>{
   "mcpServers": {
     "agent-screen": {
@@ -154,21 +180,56 @@ args = ["mcp"]</code></pre>
           </div>
 
           <div class="client-card">
-            <h3>Gemini CLI and Claude Desktop</h3>
-            <p>Use the same <code>mcpServers</code> JSON block above in <code>~/.gemini/settings.json</code> (or <code>.gemini/settings.json</code>) for Gemini CLI, or in <code>~/Library/Application Support/Claude/claude_desktop_config.json</code> for Claude Desktop (quit and reopen Claude Desktop afterward).</p>
+            <h3>Claude Code</h3>
+            <p><code>mcp install</code> edits <code>~/.claude.json</code> directly, so it works without the CLI on the app's <code>PATH</code>. The entry is what this command writes:</p>
+            <div class="code">
+              <div class="code-bar"><span>Terminal</span><button class="copy" type="button" data-copy="claude mcp add --scope user agent-screen -- &quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot; mcp">Copy</button></div>
+              <pre><code>claude mcp add --scope user agent-screen -- "/Applications/Agent Screen.app/Contents/MacOS/AgentScreen" mcp</code></pre>
+            </div>
           </div>
 
           <div class="client-card">
-            <h3>VS Code with Copilot</h3>
-            <p>Add to <code>~/.copilot/mcp-config.json</code> or workspace <code>.mcp.json</code> with <code>"type": "stdio"</code>:</p>
+            <h3>Codex (CLI, IDE extension and app)</h3>
+            <p>All three share one config file. See the <a href="/codex/">Codex guide</a> for why both timeouts matter.</p>
             <div class="code">
-              <div class="code-bar"><span>.mcp.json</span><button class="copy" type="button" data-copy="{&#10;  &quot;mcpServers&quot;: {&#10;    &quot;agent-screen&quot;: {&#10;      &quot;type&quot;: &quot;stdio&quot;,&#10;      &quot;command&quot;: &quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot;,&#10;      &quot;args&quot;: [&quot;mcp&quot;]&#10;    }&#10;  }&#10;}">Copy</button></div>
+              <div class="code-bar"><span>~/.codex/config.toml</span><button class="copy" type="button" data-copy="[mcp_servers.agent-screen]&#10;command = &quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot;&#10;args = [&quot;mcp&quot;]&#10;tool_timeout_sec = 700&#10;startup_timeout_sec = 30">Copy</button></div>
+              <pre><code>[mcp_servers.agent-screen]
+command = "/Applications/Agent Screen.app/Contents/MacOS/AgentScreen"
+args = ["mcp"]
+tool_timeout_sec = 700
+startup_timeout_sec = 30</code></pre>
+            </div>
+          </div>
+
+          <div class="client-card">
+            <h3>Gemini CLI, Cline and Roo Code</h3>
+            <p>The common form plus a timeout. Gemini CLI counts it in milliseconds (<code>"timeout": 700000</code> in <code>~/.gemini/settings.json</code>); Cline and Roo Code count it in seconds (<code>"timeout": 700</code>).</p>
+            <div class="code">
+              <div class="code-bar"><span>~/.gemini/settings.json</span><button class="copy" type="button" data-copy="{&#10;  &quot;mcpServers&quot;: {&#10;    &quot;agent-screen&quot;: {&#10;      &quot;command&quot;: &quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot;,&#10;      &quot;args&quot;: [&quot;mcp&quot;],&#10;      &quot;timeout&quot;: 700000&#10;    }&#10;  }&#10;}">Copy</button></div>
+              <pre><code>{
+  "mcpServers": {
+    "agent-screen": {
+      "command": "/Applications/Agent Screen.app/Contents/MacOS/AgentScreen",
+      "args": ["mcp"],
+      "timeout": 700000
+    }
+  }
+}</code></pre>
+            </div>
+          </div>
+
+          <div class="client-card">
+            <h3>VS Code and Copilot CLI</h3>
+            <p>VS Code now reads Copilot's own file. Its profile <code>mcp.json</code> (<code>servers</code> root) is deprecated and goes away in February 2027.</p>
+            <div class="code">
+              <div class="code-bar"><span>~/.copilot/mcp-config.json</span><button class="copy" type="button" data-copy="{&#10;  &quot;mcpServers&quot;: {&#10;    &quot;agent-screen&quot;: {&#10;      &quot;type&quot;: &quot;stdio&quot;,&#10;      &quot;command&quot;: &quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot;,&#10;      &quot;args&quot;: [&quot;mcp&quot;],&#10;      &quot;tools&quot;: [&quot;*&quot;]&#10;    }&#10;  }&#10;}">Copy</button></div>
               <pre><code>{
   "mcpServers": {
     "agent-screen": {
       "type": "stdio",
       "command": "/Applications/Agent Screen.app/Contents/MacOS/AgentScreen",
-      "args": ["mcp"]
+      "args": ["mcp"],
+      "tools": ["*"]
     }
   }
 }</code></pre>
@@ -177,7 +238,7 @@ args = ["mcp"]</code></pre>
 
           <div class="client-card">
             <h3>OpenCode</h3>
-            <p>Add to project or global <code>opencode.jsonc</code>:</p>
+            <p>OpenCode 2 reads servers under <code>mcp.servers</code>, in a project's or the global <code>opencode.jsonc</code>.</p>
             <div class="code">
               <div class="code-bar"><span>opencode.jsonc</span><button class="copy" type="button" data-copy="{&#10;  &quot;mcp&quot;: {&#10;    &quot;servers&quot;: {&#10;      &quot;agent-screen&quot;: {&#10;        &quot;type&quot;: &quot;local&quot;,&#10;        &quot;command&quot;: [&quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot;, &quot;mcp&quot;]&#10;      }&#10;    }&#10;  }&#10;}">Copy</button></div>
               <pre><code>{
@@ -195,7 +256,7 @@ args = ["mcp"]</code></pre>
 
           <div class="client-card">
             <h3>Zed</h3>
-            <p>Add under <code>context_servers</code> in Zed's <code>settings.json</code>:</p>
+            <p>Under <code>context_servers</code> in <code>~/.config/zed/settings.json</code>.</p>
             <div class="code">
               <div class="code-bar"><span>settings.json</span><button class="copy" type="button" data-copy="{&#10;  &quot;context_servers&quot;: {&#10;    &quot;agent-screen&quot;: {&#10;      &quot;command&quot;: &quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot;,&#10;      &quot;args&quot;: [&quot;mcp&quot;],&#10;      &quot;env&quot;: {}&#10;    }&#10;  }&#10;}">Copy</button></div>
               <pre><code>{
@@ -209,12 +270,31 @@ args = ["mcp"]</code></pre>
 }</code></pre>
             </div>
           </div>
+
+          <div class="client-card">
+            <h3>Goose</h3>
+            <p>Under <code>extensions:</code> in <code>~/.config/goose/config.yaml</code>. <code>mcp install</code> changes only Agent Screen's lines there, and leaves the file for you to edit when anything else would change.</p>
+            <div class="code">
+              <div class="code-bar"><span>config.yaml</span><button class="copy" type="button" data-copy="extensions:&#10;  agent-screen:&#10;    type: stdio&#10;    name: agent-screen&#10;    cmd: &quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot;&#10;    args: [mcp]&#10;    enabled: true&#10;    envs: {}&#10;    env_keys: []&#10;    timeout: 700">Copy</button></div>
+              <pre><code>extensions:
+  agent-screen:
+    type: stdio
+    name: agent-screen
+    cmd: "/Applications/Agent Screen.app/Contents/MacOS/AgentScreen"
+    args: [mcp]
+    enabled: true
+    envs: {}
+    env_keys: []
+    timeout: 700</code></pre>
+            </div>
+          </div>
         </div>
       </section>
 
       <section id="skill">
-        <h2>Install the Agent Screen skill</h2>
-        <p>For Cursor, Gemini CLI, and other agents that read Agent Skills, install the companion skill so the agent reaches for its virtual display automatically instead of running <code>open -a</code> on your main screen:</p>
+        <h2>The Agent Screen skill</h2>
+        <p><code>mcp install</code> writes the skill that matches the app's version to <code>~/.agents/skills/agent-screen/SKILL.md</code>, which Codex and other agents read, and to <code>~/.claude/skills/agent-screen/SKILL.md</code> for Claude Code. It leaves a copy alone when it is a link or when <code>npx skills</code> installed it, and writes no Claude Code copy when the agent-screen plugin is installed. Each app update brings its copies up to date.</p>
+        <p>For Cursor, Gemini CLI and other agents that read Agent Skills, the skills installer works too:</p>
         <div class="code">
           <div class="code-bar"><span>Agent Skills installer</span><button class="copy" type="button" data-copy="npx skills add Fanzzzd/agent-screen -g">Copy</button></div>
           <pre class="cmds"><code><span class="ln">npx skills add <span class="arg">Fanzzzd/agent-screen</span> <span class="arg">-g</span></span></code></pre>
@@ -228,13 +308,23 @@ args = ["mcp"]</code></pre>
         <ol>
           <li><strong>The call's own <code>_meta</code>:</strong> Codex sends <code>x-codex-turn-metadata</code> on each tool call, so one Codex process serving several conversations keeps them apart.</li>
           <li><strong>Claude Code session variable:</strong> Claude Code passes <code>CLAUDE_CODE_SESSION_ID</code> to stdio servers. It counts only when the client identifies as Claude Code (<code>claude-code</code>), so another client started from Claude Code's shell still gets its own session.</li>
-          <li><strong>Per-process connection:</strong> Clients that give no hint (such as Cursor, Gemini CLI, OpenCode, Zed, VS Code, and Claude Desktop) get one session per <code>AgentScreen mcp</code> process they start. Two processes never share a session. Note that Claude Desktop launches its servers at startup, so its conversations share that session.</li>
+          <li><strong>Per-process connection:</strong> Clients that give no hint (such as Cursor, Gemini CLI, OpenCode, Zed, VS Code, and Claude Desktop) get one session per <code>AgentScreen mcp</code> process they start. Two processes never share a session. Claude Desktop starts its servers when it launches, so all its conversations share one session.</li>
         </ol>
-        <p>When a client restarts or closes its MCP process, Agent Screen waits a 2-second grace period so reconnecting clients can rebind their displays before closing empty displays or marking remaining windows for review.</p>
+        <p>When a client closes its server, by quitting or by restarting the connection, the session's displays wait 2 seconds for it to come back, then end. Sessions that need the same app take turns at it with Window Turn and App Turn (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0030-sessions-take-turns-at-a-window.md">ADR 0030</a>).</p>
+      </section>
+
+      <section id="protocol">
+        <h2>Protocol versions</h2>
+        <p>The app answers each client in the MCP version the client asks for, from 2024-11-05 to 2026-07-28, using rmcp 3.5.</p>
+        <ul>
+          <li>A client that sends <code>initialize</code> gets the version it named, or 2025-11-25, the newest with <code>initialize</code>, when it names a later one.</li>
+          <li>A client on 2026-07-28 sends no <code>initialize</code>: each request names its version and client in <code>_meta</code>, and <code>server/discover</code> describes the server. Results say <code>resultType: "complete"</code>, and <code>tools/list</code> adds <code>ttlMs</code> (one hour) and <code>cacheScope: "public"</code>.</li>
+        </ul>
       </section>
 
       <section id="tools">
         <h2>MCP tools reference</h2>
+        <p>The server lists 19 tools. A session can only see and drive its own displays.</p>
         <div class="table-wrap">
           <table class="doc-table">
             <thead>
@@ -246,39 +336,55 @@ args = ["mcp"]</code></pre>
             <tbody>
               <tr>
                 <td><code>create_display</code>, <code>end_display</code></td>
-                <td>Create or reuse the session's Agent Display (up to four with <code>new: true</code>), returning a display handle and a read-only local <code>preview_url</code>.</td>
+                <td>Get the session's Agent Display, or finish with it. <code>create_display</code> returns a display handle and a read-only local <code>preview_url</code>; <code>new: true</code> adds another, up to four per session. <code>end_display</code> says which windows wait for your review and which of yours went back to you.</td>
+              </tr>
+              <tr>
+                <td><code>use_display</code></td>
+                <td>Attach to your main or external physical screen when <strong>Allow agents on your screens</strong> is on, with all input through the Input Queue under your Autonomy Mode; or, with <code>phone</code>, to a connected Android phone, USB iPhone, iPhone Mirroring or iOS Simulator. See <a href="/phone-screens/">phone screens</a>.</td>
               </tr>
               <tr>
                 <td><code>launch_app</code>, <code>place_window</code>, <code>list_windows</code></td>
-                <td>Open apps by name, bundle ID, or <code>.app</code> path onto the display, list windows or strays, and set exact window frames.</td>
+                <td>Open apps by name, bundle id or <code>.app</code> path on the display, bring windows there (closed, minimized, hidden and other-Space windows included), set exact window frames, and list windows or strays. Google Chrome gets a separate instance on its own agent profile.</td>
               </tr>
               <tr>
                 <td><code>computer</code></td>
-                <td>Anthropic-style display actions (click, move, drag, scroll, type, key, screenshot). Every action except <code>wait</code> and <code>cursor_position</code> returns a screenshot.</td>
+                <td>Anthropic-style actions on the whole display: click, move, drag, scroll, type, key, screenshot, zoom. Every action except <code>wait</code>, <code>cursor_position</code> and <code>zoom</code> returns a screenshot unless <code>screenshot: false</code>.</td>
+              </tr>
+              <tr>
+                <td><code>record_display</code></td>
+                <td>Record the display to an MP4 in <code>~/Movies/Agent Screen</code>, with the sound of its apps and a timeline of the agent's actions and Takeovers.</td>
               </tr>
               <tr>
                 <td><code>get_window_state</code>, <code>act_on_element</code></td>
-                <td>Read one window's screenshot and numbered macOS accessibility tree; press buttons, choose menu items, set or insert text, and read text by element number.</td>
+                <td>Read one window's screenshot and numbered accessibility tree; press, click, set or insert text, and read text by element number.</td>
               </tr>
               <tr>
                 <td><code>wait_for_change</code></td>
-                <td>Wait until a window or element subtree changes, or a matching role/text appears or disappears, returning only the delta instead of polling screenshots.</td>
+                <td>Wait until a window or element subtree changes, or a matching role or text appears or disappears, and return only what changed instead of polling screenshots.</td>
+              </tr>
+              <tr>
+                <td><code>set_disposition</code></td>
+                <td>Keep or close a window when the display closes, or set its Window Turn (<code>turn</code>), short <code>purpose</code> and yield timing.</td>
               </tr>
               <tr>
                 <td><code>request_help</code>, <code>wait_for_control</code>, <code>request_control</code></td>
-                <td>Ask the user to step in for logins or captchas, wait out a Takeover, or request control back.</td>
+                <td>Ask you to step in for a login or captcha, wait out a Takeover, or ask you to hand the display back.</td>
               </tr>
               <tr>
                 <td><code>input_queue</code></td>
-                <td>Inspect, wait for, withdraw, or finish user-approved pointer operations when background input cannot run a drag or click.</td>
+                <td>Inspect, wait for, defer, withdraw or finish this session's requests to use your pointer. Only <code>completed</code> means a queued action ran.</td>
               </tr>
               <tr>
-                <td><code>window_access</code>, <code>set_disposition</code></td>
-                <td>Manage session window authorization, return handed-over windows, and mark whether windows should be kept or closed at review.</td>
+                <td><code>window_access</code></td>
+                <td>Grant, inspect or revoke session window authorization, or return handed-over windows. Grant and return need your explicit instruction.</td>
               </tr>
               <tr>
-                <td><code>record_display</code>, <code>get_diagnostics</code></td>
-                <td>Record an Agent Display to MP4 in <code>~/Movies/Agent Screen</code> with app audio and action timeline, or collect build diagnostics.</td>
+                <td><code>get_diagnostics</code></td>
+                <td>Collect the build identity of the app and of this session's <code>AgentScreen mcp</code>, without starting the app or creating a display.</td>
+              </tr>
+              <tr>
+                <td><code>report_issue</code></td>
+                <td>Report an Agent Screen bug from the session where it happened, with version and diagnostics added and known private patterns redacted. Each report waits on a card under the menu bar icon; nothing leaves your Mac until you open it on GitHub.</td>
               </tr>
             </tbody>
           </table>
@@ -302,15 +408,31 @@ args = ["mcp"]</code></pre>
             <div>
               <span class="guide-kicker">Claude Code</span>
               <h3>Let Claude Code use your Mac without taking your mouse</h3>
-              <p>Step-by-step setup with the Claude Code plugin, Peek, Help Cards, and parallel sessions.</p>
+              <p>Setup with the skill or plugin, Peek, Help Cards, and parallel sessions.</p>
             </div>
             <span class="guide-more">Read Claude Code guide &rarr;</span>
+          </a>
+          <a class="guide-card" href="/codex/">
+            <div>
+              <span class="guide-kicker">Codex</span>
+              <h3>Codex computer use on macOS, in the background</h3>
+              <p>Connect Codex, set its timeouts, and give each conversation its own display.</p>
+            </div>
+            <span class="guide-more">Read Codex guide &rarr;</span>
+          </a>
+          <a class="guide-card" href="/phone-screens/">
+            <div>
+              <span class="guide-kicker">Phones</span>
+              <h3>Operate an iPhone or Android phone from your Mac</h3>
+              <p>ADB, WebDriverAgent, iPhone Mirroring and iOS Simulators through <code>use_display</code>.</p>
+            </div>
+            <span class="guide-more">Read phone guide &rarr;</span>
           </a>
           <a class="guide-card" href="/virtual-display/">
             <div>
               <span class="guide-kicker">Architecture</span>
               <h3>AI agent virtual display for Mac: SkyLight vs VMs</h3>
-              <p>Why Agent Screen uses CGVirtualDisplay and SkyLight, when a VM is better, and how ColorSync stays fast.</p>
+              <p>Why Agent Screen uses CGVirtualDisplay and SkyLight, when a VM is better, and how windows move.</p>
             </div>
             <span class="guide-more">Read architecture guide &rarr;</span>
           </a>
@@ -326,7 +448,10 @@ args = ["mcp"]</code></pre>
     <nav>
       <a href="/">Home</a>
       <a href="/claude-code/">Claude Code</a>
+      <a href="/codex/">Codex</a>
       <a href="/mcp-clients/">MCP Clients</a>
+      <a href="/phone-screens/">Phone Screens</a>
+      <a href="/autonomy/">Autonomy</a>
       <a href="/virtual-display/">Virtual Display</a>
       <a href="https://github.com/Fanzzzd/agent-screen">GitHub</a>
       <a href="https://github.com/Fanzzzd/agent-screen/releases/latest">Releases</a>
