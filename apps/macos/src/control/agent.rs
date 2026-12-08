@@ -1744,7 +1744,11 @@ async fn handle_one(
             use agent_screen_model::tcc_reset::{SocketReset, socket_reset};
             let confirmed = p.0.get("confirmed").and_then(Value::as_bool) == Some(true);
             let script = crate::mac::permissions::reset_script().map_err(ControlError::failed)?;
-            match socket_reset(confirmed, super::debug_methods()) {
+            let skip_settings = agent_screen_model::debug_gate::allow_socket_reset(
+                cfg!(debug_assertions),
+                agent_screen_mcp::endpoint::instance().as_deref(),
+            );
+            match socket_reset(confirmed, skip_settings) {
                 SocketReset::Refuse => {
                     return Err(ControlError::invalid(
                         "resetPermissions needs the user's confirmation",

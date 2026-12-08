@@ -200,6 +200,51 @@ fn encode(alg: u8, seq: u64, mac: &[u8; 32]) -> Vec<u8> {
     seal
 }
 
+/// The partitions a keychain item's `kSecACLAuthorizationPartitionID` ACL
+/// names, from its description: a hex-encoded XML plist,
+/// `<dict><key>Partitions</key><array><string>teamid:…</string>…</array></dict>`.
+/// None when the description isn't one.
+pub fn acl_partitions(description: &str) -> Option<Vec<String>> {
+    let description = description.trim();
+    let text = if description.starts_with('<') {
+        description.to_string()
+    } else {
+        if !description.len().is_multiple_of(2)
+            || !description.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let bytes = (0..description.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&description[i..i + 2], 16).ok())
+            .collect::<Option<Vec<u8>>>()?;
+        String::from_utf8(bytes).ok()?
+    };
+    let after = &text[text.find("<key>Partitions</key>")? + "<key>Partitions</key>".len()..];
+    let after = after.trim_start();
+    if after.starts_with("<array/>") {
+        return Some(Vec::new());
+    }
+    let body = after.strip_prefix("<array>")?;
+    let body = &body[..body.find("</array>")?];
+    let mut partitions = Vec::new();
+    let mut rest = body.trim();
+    while !rest.is_empty() {
+        let inner = rest.strip_prefix("<string>")?;
+        let end = inner.find("</string>")?;
+        partitions.push(inner[..end].to_string());
+        rest = inner[end + "</string>".len()..].trim_start();
+    }
+    Some(partitions)
+}
+
+/// Whether an item's partitions say a build of `team` alone made it:
+/// exactly `teamid:<team>`, never `apple:`, `apple-tool:` (the `security`
+/// tool), `unsigned:` or another team beside it.
+pub fn partitions_are_team(partitions: &[String], team: &str) -> bool {
+    !team.is_empty() && partitions.len() == 1 && partitions[0] == format!("teamid:{team}")
+}
+
 /// A sealer whose key and counters are a file in the state folder:
 /// `seal.key` for the user's app, `seal-<name>.key` for a named instance,
 /// readable by the user alone. Each change rewrites it whole, through a
@@ -274,22 +319,46 @@ impl FileSealer {
         Some(out)
     }
 
+    /// A new temp file beside the key, made here with mode 0600: never one
+    /// that was already there, whose mode another process chose.
+    fn temp(&self) -> Option<(PathBuf, std::fs::File)> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..8 {
+            let mut temp = self.path.as_os_str().to_os_string();
+            temp.push(format!(
+                ".tmp-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let temp = PathBuf::from(temp);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)
+            {
+                Ok(file) => return Some((temp, file)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    log::warn!("seal: temp {}: {e}", temp.display());
+                    return None;
+                }
+            }
+        }
+        log::warn!("seal: no free temp name beside {}", self.path.display());
+        None
+    }
+
     fn write(&self, state: &KeyState) -> bool {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut temp = self.path.as_os_str().to_os_string();
-        temp.push(format!(".tmp-{}", std::process::id()));
-        let temp = PathBuf::from(temp);
-        let written = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temp)
-            .and_then(|mut f| {
-                f.write_all(state.to_json().as_bytes())?;
-                f.sync_all()
-            })
+        let Some((temp, mut file)) = self.temp() else {
+            return false;
+        };
+        let written = file
+            .write_all(state.to_json().as_bytes())
+            .and_then(|()| file.sync_all())
             .and_then(|()| std::fs::rename(&temp, &self.path))
             .and_then(|()| {
                 std::fs::File::open(self.path.parent().unwrap_or(Path::new(".")))?.sync_all()
@@ -325,6 +394,73 @@ impl Sealer for FileSealer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hex(text: &str) -> String {
+        text.bytes().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn plist(strings: &[&str]) -> String {
+        let items: String = strings
+            .iter()
+            .map(|s| format!("\t\t<string>{s}</string>\n"))
+            .collect();
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Partitions</key>\n\t<array>\n{items}\t</array>\n</dict>\n</plist>\n"
+        )
+    }
+
+    #[test]
+    fn partitions_read_from_the_acl_description() {
+        let one = hex(&plist(&["teamid:59AW6PWR73"]));
+        assert_eq!(
+            acl_partitions(&one),
+            Some(vec!["teamid:59AW6PWR73".to_string()])
+        );
+        assert_eq!(
+            acl_partitions(&one.to_uppercase()),
+            Some(vec!["teamid:59AW6PWR73".to_string()])
+        );
+        assert_eq!(
+            acl_partitions(&plist(&["apple-tool:", "apple:"])),
+            Some(vec!["apple-tool:".to_string(), "apple:".to_string()])
+        );
+        assert_eq!(
+            acl_partitions(&hex(
+                "<plist><dict><key>Partitions</key><array/></dict></plist>"
+            )),
+            Some(vec![])
+        );
+        assert_eq!(acl_partitions(""), None);
+        assert_eq!(acl_partitions("abc"), None);
+        assert_eq!(acl_partitions("zz"), None);
+        assert_eq!(acl_partitions(&hex("<plist><dict></dict></plist>")), None);
+        assert_eq!(
+            acl_partitions(&hex("<key>Partitions</key><array><string>x</array>")),
+            None
+        );
+    }
+
+    #[test]
+    fn only_our_team_alone_is_trusted() {
+        let team = "59AW6PWR73";
+        let parts =
+            |strings: &[&str]| -> Vec<String> { acl_partitions(&hex(&plist(strings))).unwrap() };
+        assert!(partitions_are_team(&parts(&["teamid:59AW6PWR73"]), team));
+        for bad in [
+            &[][..],
+            &[""][..],
+            &["apple:"][..],
+            &["apple-tool:"][..],
+            &["unsigned:"][..],
+            &["teamid:OTHERTEAM1"][..],
+            &["teamid:59AW6PWR73", "apple-tool:"][..],
+            &["teamid:59AW6PWR73", "teamid:59AW6PWR73"][..],
+            &["teamid:59aw6pwr73"][..],
+        ] {
+            assert!(!partitions_are_team(&parts(bad), team), "{bad:?}");
+        }
+        assert!(!partitions_are_team(&parts(&["teamid:"]), ""));
+    }
 
     #[test]
     fn a_seal_checks_only_for_its_domain_payload_and_latest_seq() {

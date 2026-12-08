@@ -460,30 +460,38 @@ impl Store {
             .unwrap_or(false)
     }
 
-    /// Read and remove the sealed record, at most once: the row is deleted,
-    /// then its seal checked, then the domain retired, before this returns,
-    /// so the same row put back never checks `Good` again, even after a
-    /// crash.
+    /// Read and remove the sealed record, at most once. One `BEGIN
+    /// IMMEDIATE` transaction holds the database's write lock while the
+    /// row is read, deleted, checked and its domain retired, so no
+    /// `put_sealed` lands between them. A record whose domain couldn't be
+    /// retired, or whose removal didn't commit, never reads `Good`: the
+    /// same row put back would check again.
     pub fn take_sealed<R: Record>(&self, sealer: &dyn Sealer) -> Sealed<R> {
         not_in_job();
         debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
-        let taken = self.part(R::SCOPE).with(R::KEY, |conn| {
+        let domain = self.domain::<R>();
+        let taken = self.part(R::SCOPE).with_durable(R::KEY, |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let row = read_sealed(&tx, R::KEY)?;
-            if row.is_some() {
-                tx.execute("DELETE FROM record WHERE key = ?1", [R::KEY])?;
+            let Some((text, seal)) = read_sealed(&tx, R::KEY)? else {
+                return Ok(Sealed::Missing);
+            };
+            tx.execute("DELETE FROM record WHERE key = ?1", [R::KEY])?;
+            let sealed = self.judge(sealer, text.clone(), seal);
+            let retired = sealer.retire(&domain);
+            if !retired {
+                log::warn!("store: couldn't retire {}", R::KEY);
             }
+            let sealed = match sealed {
+                Sealed::Good(_) if !retired => Sealed::Rejected {
+                    why: Check::NoKey,
+                    raw: text,
+                },
+                sealed => sealed,
+            };
             tx.commit()?;
-            Ok(row)
+            Ok(sealed)
         });
-        let Some(Some((text, seal))) = taken else {
-            return Sealed::Missing;
-        };
-        let sealed = self.judge(sealer, text, seal);
-        if !sealer.retire(&self.domain::<R>()) {
-            log::warn!("store: couldn't retire {}", R::KEY);
-        }
-        sealed
+        taken.unwrap_or(Sealed::Missing)
     }
 
     /// Remove the record. False when it couldn't be removed.

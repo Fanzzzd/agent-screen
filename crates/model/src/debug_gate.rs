@@ -92,33 +92,137 @@ pub const METHODS: &[(&str, Reach)] = &[
     ("debugTurn", Reach::E2e),
 ];
 
-/// `debugShow` surfaces that reach further than a preview: the Autonomy
-/// Mode as the user changes it, Input Queue cards that answer for the
-/// user, previews on the user's real screens, and saved settings.
+/// `debugShow` surfaces that only show something, as the user opening
+/// it would: previews, panes, menus and cards nobody answers yet.
+const PREVIEW_SURFACES: &[&str] = &[
+    "access",
+    "add-device",
+    "assist-hide",
+    "assist-preview",
+    "assist-preview-still-off",
+    "assist-preview-unlisted",
+    "card-hover",
+    "click",
+    "crash-card",
+    "display-menu",
+    "displays",
+    "displays-close",
+    "hide",
+    "icon-hover",
+    "marked",
+    "menu",
+    "peek",
+    "phone-card",
+    "phone-peek",
+    "phone-request",
+    "phone-viewer",
+    "pretend-ax-off",
+    "pretend-clear",
+    "pretend-screen-off",
+    "quit",
+    "recordings",
+    "recordings-close",
+    "report-card",
+    "report-card-more",
+    "resumed-card",
+    "select",
+    "settings",
+    "setup",
+    "setup-agents-mixed",
+    "setup-agents-prompt",
+    "setup-agents-prompt-done",
+    "setup-attention",
+    "setup-close",
+    "setup-confirm-unrestricted",
+    "setup-confirm-userdisplays",
+    "setup-confirm-yolo",
+    "setup-escape",
+    "setup-reset-confirm",
+    "setup-reset-failed",
+    "setup-scroll-end",
+    "setup-still-off",
+    "setup-tab",
+    "setup-temp-location",
+    "setup-temp-location-copying",
+    "setup-temp-location-failed",
+    "setup-temp-location-replace",
+    "setup-update-pending",
+    "setup-waiting",
+    "setup-window-close",
+    "setup-wizard-1",
+    "setup-wizard-2",
+    "setup-wizard-3",
+    "spaces-card",
+    "transitSetting",
+    "transitTile",
+    "turn-line",
+    "update-card",
+    "viewer",
+    "waiting-line",
+];
+
+/// `debugShow` surfaces that answer a card or a button for the user, or
+/// change what an agent holds: Agent Screen's own consent controls.
+const CONSENT_SURFACES: &[&str] = &[
+    "access-revoke",
+    "add-device-close",
+    "answer",
+    "collapse",
+    "collapse-card",
+    "create",
+    "dismiss",
+    "dismiss-confirm",
+    "focus",
+    "give",
+    "give-close",
+    "help",
+    "primary",
+    "resumed-ok",
+    "resumed-take-over",
+    "spaces-card-later",
+    "stage",
+    "take-back",
+    "update-card-later",
+    "userStage",
+    "window-request",
+];
+
+/// How far a `debugShow` surface reaches. Only the listed previews are
+/// `Test` and the listed consent controls `Consent`; everything else,
+/// a surface added later included, is `E2e`: the Autonomy Mode and its
+/// grants, Input Queue and hands-off cards, saved settings, permission
+/// prompts, client configs, updates and the user's real screens.
 fn surface_reach(surface: &str) -> Reach {
-    let e2e = surface.starts_with("autonomy-")
-        || surface.starts_with("input-queue")
-        || surface.starts_with("input-bar-")
-        || surface.starts_with("glow-")
-        || surface.starts_with("setup-pane-autonomy-seal")
-        || matches!(
-            surface,
-            "setup-autonomy"
-                | "setup-displays"
-                | "displays-auto"
-                | "displays-left"
-                | "displays-right"
-                | "setup-updates"
-                | "update-stable"
-                | "update-nightly"
-        );
-    if e2e {
-        Reach::E2e
-    } else if surface == "userStage" {
+    let pane = surface
+        .strip_prefix("setup-pane-")
+        .is_some_and(|pane| !pane.starts_with("autonomy-"));
+    if PREVIEW_SURFACES.contains(&surface) || pane || surface.starts_with("setup-jump:") {
+        Reach::Test
+    } else if CONSENT_SURFACES.contains(&surface)
+        || surface.starts_with("card-")
+        || surface.starts_with("window-wait")
+        || surface.starts_with("phone-help-")
+        || surface.starts_with("phone-control-")
+        || surface.starts_with("give-search:")
+    {
         Reach::Consent
     } else {
-        Reach::Test
+        Reach::E2e
     }
+}
+
+/// Whether `resetPermissions` may skip Settings' confirmation: a debug
+/// build on an instance beside the user's, never a release build, even
+/// with `AGENTSCREEN_DEBUG=1`.
+pub fn allow_socket_reset(debug_build: bool, instance: Option<&str>) -> bool {
+    debug_build && instance.is_some()
+}
+
+/// Whether the permission reset may run the test's stand-ins for
+/// `tccutil` and `open` (`AGENTSCREEN_TCCUTIL`, `AGENTSCREEN_OPEN`): as
+/// `allow_socket_reset`.
+pub fn allow_reset_tools(debug_build: bool, instance: Option<&str>) -> bool {
+    debug_build && instance.is_some()
 }
 
 /// How far `method` reaches, with its `surface` for `debugShow`; None for
@@ -330,6 +434,71 @@ mod tests {
         assert!(show("userStage", Some("dev")));
         for surface in ["viewer", "peek", "setup-pane-autonomy", "spaces-card"] {
             assert!(show(surface, None), "{surface}");
+        }
+    }
+
+    #[test]
+    fn debug_show_answers_for_the_user_only_on_test_instances() {
+        let show = |surface, instance| allowed("debugShow", Some(surface), true, false, instance);
+        // Cards and buttons that answer for the user: beside the user's app.
+        for surface in [
+            "card-give",
+            "card-keep",
+            "window-wait-give",
+            "window-wait",
+            "answer",
+            "dismiss-confirm",
+            "resumed-take-over",
+            "phone-help-continue",
+            "give-search:dia",
+        ] {
+            assert_eq!(reach("debugShow", Some(surface)), Some(Reach::Consent));
+            assert!(!show(surface, None), "{surface}");
+            assert!(show(surface, Some("dev")), "{surface}");
+        }
+        // Real grants, permission prompts, configs, saved settings and
+        // anything not listed: the e2e instance alone.
+        for surface in [
+            "hands-wait-continue",
+            "hands-wait",
+            "grant-ax",
+            "grant-screen",
+            "assist-ax",
+            "setup-agents-connect-all",
+            "setup-agents-connect:codex",
+            "connect",
+            "wallpaper",
+            "wallpaper-default",
+            "update-card-restart",
+            "report-card-off",
+            "crash-card-report",
+            "allow-displays",
+            "setup-pane-autonomy-seal-reset",
+            "a-surface-added-later",
+            "",
+        ] {
+            assert_eq!(reach("debugShow", Some(surface)), Some(Reach::E2e));
+            assert!(!show(surface, None), "{surface}");
+            assert!(!show(surface, Some("dev")), "{surface}");
+            assert!(show(surface, Some("e2e")), "{surface}");
+        }
+        for surface in [
+            "setup-pane-displays",
+            "setup-jump:client-codex",
+            "transitTile",
+        ] {
+            assert_eq!(reach("debugShow", Some(surface)), Some(Reach::Test));
+        }
+    }
+
+    #[test]
+    fn resetting_permissions_from_a_test_needs_a_debug_build_and_an_instance() {
+        for allow in [allow_socket_reset, allow_reset_tools] {
+            assert!(!allow(false, None));
+            assert!(!allow(false, Some("e2e")));
+            assert!(!allow(true, None));
+            assert!(allow(true, Some("e2e")));
+            assert!(allow(true, Some("dev")));
         }
     }
 

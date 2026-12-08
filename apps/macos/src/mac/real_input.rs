@@ -1597,7 +1597,11 @@ pub fn drag(
 /// `go` is checked before every event, with the user's touch, secure input
 /// and the app still in front; `still`, that the element at the point is
 /// the one the agent aimed at, once the window is forward. Every button
-/// pressed goes up before this returns, however it ends.
+/// pressed goes up before this returns, however it ends. A press that has
+/// to stop goes up where `find_safe_release` says, never over Agent
+/// Screen's own windows or a Protected App; with no such point, the
+/// release goes to the target's process alone when `can_post_to_target`.
+#[allow(clippy::too_many_arguments)]
 pub fn click_at(
     target: WindowTarget,
     at: (f64, f64),
@@ -1605,6 +1609,8 @@ pub fn click_at(
     flags: CGEventFlags,
     go: impl Fn((f64, f64)) -> bool,
     still: impl Fn() -> bool,
+    find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
+    can_post_to_target: impl Fn() -> bool,
 ) -> Outcome {
     let Ok(_session) = SESSION_INPUT.try_lock() else {
         return Outcome::Refused("another operation holds the session's keyboard or pointer");
@@ -1619,24 +1625,27 @@ pub fn click_at(
         source: Some(source),
         flags,
     };
-    let (button, bit, down, up) = match click.button {
+    let (button, bit, down, up, dragged) = match click.button {
         real_click::Button::Left => (
             CGMouseButton::Left,
             LEFT,
             CGEventType::LeftMouseDown,
             CGEventType::LeftMouseUp,
+            CGEventType::LeftMouseDragged,
         ),
         real_click::Button::Right => (
             CGMouseButton::Right,
             RIGHT,
             CGEventType::RightMouseDown,
             CGEventType::RightMouseUp,
+            CGEventType::RightMouseDragged,
         ),
         real_click::Button::Middle => (
             CGMouseButton::Center,
             OTHER,
             CGEventType::OtherMouseDown,
             CGEventType::OtherMouseUp,
+            CGEventType::OtherMouseDragged,
         ),
     };
     let pid = target.pid;
@@ -1668,6 +1677,33 @@ pub fn click_at(
             } else {
                 "the approval or target geometry changed"
             };
+            if let Some(held) = release.as_mut().filter(|held| held.pressed) {
+                // The point may now be under Agent Screen's own window or a
+                // Protected App: the button goes up where it is safe.
+                let live_at = if touched() {
+                    cursor_location().unwrap_or(held.at)
+                } else {
+                    held.at
+                };
+                match find_safe_release(live_at) {
+                    Some(safe_at) => {
+                        if !touched() && safe_at != held.at {
+                            let _ = poster.send(poster.mouse(dragged, safe_at, button, 1));
+                        }
+                        held.at = safe_at;
+                    }
+                    None => {
+                        if !secure_blocked() && can_post_to_target() {
+                            super::ime::note_posted();
+                            CGEvent::post_to_pid(pid, Some(&held.event));
+                        }
+                        held.pressed = false;
+                        log::warn!(
+                            "input queue: click abort found no safe release point on any display; avoiding a global mouse-up"
+                        );
+                    }
+                }
+            }
             drop(release.take());
             return if pressed {
                 Outcome::Stopped(why)

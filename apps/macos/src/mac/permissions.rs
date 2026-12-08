@@ -222,14 +222,18 @@ pub fn bundle_id() -> String {
         .unwrap_or_default()
 }
 
-/// The programs Reset Permissions runs: macOS's own, or in a build with
-/// test hooks and a named instance the stand-ins AGENTSCREEN_TCCUTIL
-/// (required) and AGENTSCREEN_OPEN name (`tcc_reset::tools_for`).
+/// The programs Reset Permissions runs: macOS's own, or in a debug build
+/// on a named instance the stand-ins AGENTSCREEN_TCCUTIL (required) and
+/// AGENTSCREEN_OPEN name (`tcc_reset::tools_for`). A release build always
+/// runs macOS's own, even with `AGENTSCREEN_DEBUG=1`.
 pub fn reset_tools() -> Result<Tools, String> {
     let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
     agent_screen_model::tcc_reset::tools_for(
         var("AGENTSCREEN_INSTANCE").is_some(),
-        crate::control::debug_methods(),
+        agent_screen_model::debug_gate::allow_reset_tools(
+            cfg!(debug_assertions),
+            agent_screen_mcp::endpoint::instance().as_deref(),
+        ),
         var("AGENTSCREEN_TCCUTIL").map(Into::into),
         var("AGENTSCREEN_OPEN").map(Into::into),
     )

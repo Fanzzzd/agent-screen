@@ -242,3 +242,59 @@ fn a_lost_key_forges_every_seal_and_instances_never_share_seals() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A sealer whose key reads but whose counter can't be kept.
+struct NoRetire(FileSealer);
+
+impl Sealer for NoRetire {
+    fn seal(&self, domain: &str, payload: &[u8]) -> Option<Vec<u8>> {
+        self.0.seal(domain, payload)
+    }
+    fn check(&self, domain: &str, payload: &[u8], seal: &[u8]) -> Check {
+        self.0.check(domain, payload, seal)
+    }
+    fn retire(&self, _domain: &str) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_take_that_cannot_retire_is_never_good() {
+    let dir = folder("no-retire");
+    let store = Store::open(&dir, Some("t"));
+    let sealer = NoRetire(FileSealer::open(&dir, Some("t")));
+    assert!(store.put_sealed(&Grant("auto".into()), &sealer));
+    assert_eq!(
+        store.take_sealed::<Grant>(&sealer),
+        rejected(Check::NoKey, "auto")
+    );
+    assert_eq!(store.get_sealed::<Grant>(&sealer), Sealed::Missing);
+}
+
+#[test]
+fn a_take_and_a_put_at_once_never_retire_the_new_row() {
+    let dir = folder("take-put");
+    let store = Store::open(&dir, Some("t"));
+    let sealer = FileSealer::open(&dir, Some("t"));
+    for i in 0..40 {
+        let old = Grant(format!("old-{i}"));
+        let new = Grant(format!("new-{i}"));
+        assert!(store.put_sealed(&old, &sealer));
+        let (taken, put) = std::thread::scope(|s| {
+            let take = s.spawn(|| store.take_sealed::<Grant>(&sealer));
+            let put = s.spawn(|| store.put_sealed(&new, &sealer));
+            (take.join().unwrap(), put.join().unwrap())
+        });
+        assert!(put);
+        let left = store.get_sealed::<Grant>(&sealer);
+        if taken == Sealed::Good(old.clone()) {
+            // The take ran first: the new row stays good.
+            assert_eq!(left, Sealed::Good(new.clone()), "round {i}");
+        } else {
+            // The put ran first: the take consumed the new row.
+            assert_eq!(taken, Sealed::Good(new.clone()), "round {i}");
+            assert_eq!(left, Sealed::Missing, "round {i}");
+        }
+        store.remove::<Grant>();
+    }
+}

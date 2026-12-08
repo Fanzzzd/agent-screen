@@ -49,35 +49,40 @@ pub fn sealer() -> &'static dyn Sealer {
 }
 
 pub fn sealer_kind() -> SealerKind {
-    if cfg!(debug_assertions) {
-        return SealerKind::File;
+    if signing_team().is_some() {
+        SealerKind::Keychain
+    } else {
+        SealerKind::File
     }
-    static KIND: OnceLock<SealerKind> = OnceLock::new();
-    *KIND.get_or_init(|| {
-        if crate::mac::keychain::signed_by_a_team() {
-            SealerKind::Keychain
-        } else {
-            SealerKind::File
-        }
-    })
+}
+
+/// The team that signed this release, which its keychain item must name;
+/// None in a debug build, which never asks Security.framework.
+fn signing_team() -> Option<&'static str> {
+    if cfg!(debug_assertions) {
+        return None;
+    }
+    static TEAM: OnceLock<Option<String>> = OnceLock::new();
+    TEAM.get_or_init(crate::mac::keychain::team_id).as_deref()
 }
 
 fn make_sealer() -> Box<dyn Sealer> {
     let instance = agent_screen_mcp::endpoint::instance();
     let kind = sealer_kind();
     log::info!("state: seal key in the {}", kind.as_str());
-    match kind {
-        SealerKind::File => Box::new(FileSealer::open(
+    match signing_team() {
+        None => Box::new(FileSealer::open(
             &agent_screen_mcp::endpoint::state_dir(),
             instance.as_deref(),
         )),
-        SealerKind::Keychain => {
+        Some(team) => {
             let bundle = objc2_foundation::NSBundle::mainBundle()
                 .bundleIdentifier()
                 .map(|id| id.to_string())
                 .unwrap_or_else(|| "app.agentscreen.AgentScreen".into());
             Box::new(crate::mac::keychain::KeychainSealer::new(
                 &bundle,
+                team,
                 instance.as_deref(),
             ))
         }
