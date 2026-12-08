@@ -5,8 +5,8 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_core_foundation::CGRect;
 use objc2_core_graphics::{
-    CGDisplayBounds, CGGetActiveDisplayList, CGMainDisplayID, CGWindowListCopyWindowInfo,
-    CGWindowListCreate, CGWindowListOption,
+    CGDisplayBounds, CGGetActiveDisplayList, CGMainDisplayID, CGWindowLevelForKey,
+    CGWindowLevelKey, CGWindowListCopyWindowInfo, CGWindowListCreate, CGWindowListOption,
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSString};
 
@@ -643,8 +643,22 @@ pub struct UserDisplayHit {
 /// (excluding the click-through Red Glow at `BORDER_LEVEL` and the 1×1
 /// transparent anchor).
 pub fn user_display_hit_at(at: (f64, f64)) -> Option<UserDisplayHit> {
+    hit_at(at, false)
+}
+
+/// Whether one of Agent Screen's own interactive windows is on top at
+/// `at`, as `user_display_hit_at` finds it, except that another app's
+/// window at the dragging level doesn't hide it: a drag image passes
+/// clicks through, as `DragSight` reads it, so one floating over Settings
+/// or a Help Card mustn't make the point look like the app's own.
+pub fn own_ui_at(at: (f64, f64)) -> bool {
+    hit_at(at, true).is_some_and(|hit| hit.is_self_ui)
+}
+
+fn hit_at(at: (f64, f64), skip_drag_images: bool) -> Option<UserDisplayHit> {
     let me = std::process::id() as i32;
     let border = super::native::BORDER_LEVEL as i64;
+    let dragging = CGWindowLevelForKey(CGWindowLevelKey::DraggingWindowLevelKey) as i64;
     let mut hit = None;
     list_raw(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
@@ -655,6 +669,9 @@ pub fn user_display_hit_at(at: (f64, f64)) -> Option<UserDisplayHit> {
             }
             let alpha = unsafe { cf::float(info, cf::kCGWindowAlpha) }.unwrap_or(1.0);
             if alpha <= 0.0 {
+                return;
+            }
+            if skip_drag_images && pid != me && layer == dragging {
                 return;
             }
             if pid == me {

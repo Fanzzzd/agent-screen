@@ -11,9 +11,10 @@
 
 use std::process::ExitCode;
 
+use agent_screen_store::records::SpacesNoticed;
 use agent_screen_tests::{
-    Control, Frame, Value, card_of, check, debug_pid, instance, json, open_stage, out, run,
-    sleep_ms, start_test_app, stop_test_app,
+    Control, Frame, Value, card_of, check, debug_pid, e2e_record, instance, json, open_stage, out,
+    run, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -45,9 +46,9 @@ fn main() -> ExitCode {
 fn test(control: &Control, pid: u32, stage: u64, lang: &str) -> Result<()> {
     let card = || -> Option<Frame> { card_of(pid, 320.0) };
     let state = || -> Result<Value> { control.call("debugCard", json!({})) };
-    let noticed = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-        .join("Library/Application Support/Agent Screen/spaces-noticed-e2e");
-    let seen_before = noticed.exists();
+    // Seen is the e2e instance's `spaces-noticed` record (ADR 0035).
+    let noticed = || e2e_record::<SpacesNoticed>().is_some();
+    let seen_before = noticed();
 
     check(
         &format!("{lang}: no Spaces card before"),
@@ -99,7 +100,7 @@ fn test(control: &Control, pid: u32, stage: u64, lang: &str) -> Result<()> {
         card().is_none()
             && after["spaces"]["shown"] == false
             && after["spaces"]["wanted"] == false
-            && noticed.exists() == seen_before,
+            && noticed() == seen_before,
         after["spaces"].to_string(),
     );
     Ok(())

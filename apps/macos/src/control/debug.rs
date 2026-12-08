@@ -1,6 +1,7 @@
 //! Test-only control methods (`debugTakeover`, `debugShow`, ...). Enabled
 //! only in debug builds or with `AGENTSCREEN_DEBUG=1` (for measuring a
-//! release build).
+//! release build). `agent_screen_model::debug_gate` decides which method
+//! each build and instance answers: a release build only reads.
 
 use super::agent::{Args, display, usable};
 use super::off;
@@ -9,6 +10,7 @@ use super::shared_app;
 use crate::core::Core;
 use crate::mac::{ax, cg, devtools, windows};
 use crate::model::{DisplayId, WindowTarget};
+use agent_screen_model::debug_gate;
 use agent_screen_model::held::{Held, Place};
 use agent_screen_model::request::{Kind, NamedWindow, RequestId};
 use gpui::{AsyncApp, Entity};
@@ -18,7 +20,11 @@ use std::time::Duration;
 /// Test hooks: in debug builds, or with `AGENTSCREEN_DEBUG=1` for measuring a
 /// release build.
 pub(crate) fn enabled() -> bool {
-    cfg!(debug_assertions) || std::env::var_os("AGENTSCREEN_DEBUG").is_some_and(|v| v == "1")
+    cfg!(debug_assertions) || env_debug()
+}
+
+fn env_debug() -> bool {
+    std::env::var_os("AGENTSCREEN_DEBUG").is_some_and(|v| v == "1")
 }
 
 /// Handle a `debug*` control method when debug methods are enabled. Returns
@@ -33,17 +39,29 @@ pub(super) async fn handle(
     if !enabled() {
         return None;
     }
+    let debug_build = cfg!(debug_assertions);
+    let surface =
+        (method == "debugShow").then(|| p.string("surface").unwrap_or_else(|| "viewer".into()));
+    let surface = surface.as_deref();
+    debug_gate::reach(method, surface)?;
+    if !debug_gate::allowed(
+        method,
+        surface,
+        debug_build,
+        env_debug(),
+        agent_screen_mcp::endpoint::instance().as_deref(),
+    ) {
+        return Some(Err(ControlError::invalid(debug_gate::refusal(
+            method,
+            surface,
+            debug_build,
+        ))));
+    }
     // debugLocale, debugAppearance and debugSnapshot: the e2e instance's
     // visual snapshots, in debug builds only.
     #[cfg(debug_assertions)]
     if let Some(result) = super::debug_visual::handle(method, p, cx).await {
         return Some(result);
-    }
-    #[cfg(not(debug_assertions))]
-    if matches!(method, "debugLocale" | "debugAppearance" | "debugSnapshot") {
-        return Some(Err(ControlError::invalid(format!(
-            "{method} requires a debug build on the isolated e2e instance"
-        ))));
     }
     let result = match method {
         // Test hook: stands in for the user's input in the Viewer.
@@ -195,11 +213,6 @@ pub(super) async fn handle(
         // `AGENTSCREEN_DEBUG=1` on a release build can never replay privileged
         // Viewer input against a real phone.
         "debugPhoneViewerClick" => {
-            if agent_screen_mcp::endpoint::instance().is_none() {
-                return Some(Err(ControlError::failed(
-                    "debugPhoneViewerClick is restricted to isolated test instances",
-                )));
-            }
             let control = p.string("control").unwrap_or_default();
             cx.update(|cx| {
                 crate::ui::shell::current()
@@ -307,11 +320,6 @@ pub(super) async fn handle(
         // Test hook: the front app's focused window reads as unknown, as
         // when the app doesn't answer accessibility in time.
         "debugFocusUnknown" => {
-            if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
-                return Some(Err(ControlError::invalid(
-                    "debugFocusUnknown requires the isolated e2e instance",
-                )));
-            }
             let on = p.bool("on").unwrap_or(true);
             shared_app::force_focus_unknown(on);
             Ok(json!({ "on": on }))
@@ -319,11 +327,6 @@ pub(super) async fn handle(
         // Test hook: how long a call waits for an action the user's front
         // app blocks before it answers input_pending; 0 restores 30 s.
         "debugFrontWait" => {
-            if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
-                return Some(Err(ControlError::invalid(
-                    "debugFrontWait requires the isolated e2e instance",
-                )));
-            }
             let ms = p.int("ms").unwrap_or(0).max(0) as u64;
             super::front_queue::set_wait_for_tests(ms);
             // The waiting line shows as soon as the call answers.
@@ -337,11 +340,6 @@ pub(super) async fn handle(
         // thread before its press, so a script can close the pop-up after
         // the click's first look (#348); 0 restores none.
         "debugPressDelay" => {
-            if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
-                return Some(Err(ControlError::invalid(
-                    "debugPressDelay requires the isolated e2e instance",
-                )));
-            }
             let ms = p.int("ms").unwrap_or(0).clamp(0, 5000) as u64;
             crate::mac::input::set_press_delay_for_tests(ms);
             Ok(json!({ "ms": ms }))
@@ -365,11 +363,6 @@ pub(super) async fn handle(
         // off first; with `windowId`, each element of that window's page
         // with the actions it lists.
         "debugEnhancedUi" => {
-            if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
-                return Some(Err(ControlError::invalid(
-                    "debugEnhancedUi requires the isolated e2e instance",
-                )));
-            }
             let pid = p.int("pid").unwrap_or(0) as i32;
             let on = p.bool("on");
             let window = p.int("windowId").map(|w| WindowTarget {
@@ -566,13 +559,9 @@ pub(super) async fn handle(
             let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
             let applications = to.starts_with("/Applications")
                 || home.is_some_and(|h| to.starts_with(h.join("Applications")));
-            if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e")
-                || applications
-                || !to.is_absolute()
-                || !from.is_absolute()
-            {
+            if applications || !to.is_absolute() || !from.is_absolute() {
                 return Some(Err(ControlError::invalid(
-                    "debugMoveApp needs the e2e instance and absolute paths outside Applications",
+                    "debugMoveApp needs absolute paths outside Applications",
                 )));
             }
             use crate::mac::relocate::{MoveError, move_to};
@@ -590,9 +579,9 @@ pub(super) async fn handle(
             use crate::mac::permissions::{reset_commands, reset_tools, spawn_reset};
             let stand_ins = std::env::var_os("AGENTSCREEN_TCCUTIL").is_some()
                 && std::env::var_os("AGENTSCREEN_OPEN").is_some();
-            if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") || !stand_ins {
+            if !stand_ins {
                 return Some(Err(ControlError::invalid(
-                    "debugResetHelper needs the e2e instance with AGENTSCREEN_TCCUTIL and AGENTSCREEN_OPEN",
+                    "debugResetHelper needs AGENTSCREEN_TCCUTIL and AGENTSCREEN_OPEN",
                 )));
             }
             let id = p.string("bundleId").unwrap_or_default();
@@ -641,33 +630,16 @@ pub(super) async fn handle(
         "debugGlow" => debug_glow(p, cx).await,
         // The e2e instance only: it shows the user's activity, Kept
         // Windows and agent clients.
-        "debugAutonomy" => {
-            if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
-                return Some(Err(ControlError::invalid(
-                    "debugAutonomy requires the isolated e2e instance",
-                )));
-            }
-            Ok(debug_autonomy(core, p, cx))
-        }
+        "debugAutonomy" => Ok(debug_autonomy(core, p, cx)),
         // The e2e instance only: a release build with debug methods on the
         // default instance can't fake the user's idle time.
         "debugActivity" => {
-            if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
-                return Some(Err(ControlError::invalid(
-                    "debugActivity requires the isolated e2e instance",
-                )));
-            }
             crate::mac::activity::set_override(p.0);
             Ok(json!({ "override": crate::mac::activity::overridden() }))
         }
         // The e2e instance only: Window Turn's idle line, shortened for a
         // script, and every window's turn, visit and line (ADR 0030).
         "debugTurn" => {
-            if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
-                return Some(Err(ControlError::invalid(
-                    "debugTurn requires the isolated e2e instance",
-                )));
-            }
             let idle = p.int("idleMs").map(|ms| ms.max(0) as u64);
             Ok(core.update(cx, |c, _| {
                 if let Some(ms) = idle {
@@ -1096,11 +1068,6 @@ async fn debug_transit(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
-        return Err(ControlError::invalid(
-            "the Transit Display's setting can be set only on the isolated e2e instance",
-        ));
-    }
     if let Some(on) = p.bool("on") {
         let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
         shell
@@ -1153,11 +1120,6 @@ async fn debug_user_click(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, Cont
 }
 
 fn debug_input_observer(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, ControlError> {
-    if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
-        return Err(ControlError::invalid(
-            "input observer tests require the isolated e2e instance",
-        ));
-    }
     let timeout = match p.string("action").as_deref().unwrap_or("status") {
         "status" => false,
         "timeout" => true,
@@ -1288,6 +1250,12 @@ fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncApp) -> Value
     let mut reply = core.read_with(cx, |c, _| {
         let a = &c.autonomy;
         let mut reply = a.json();
+        // What the setting's seal said at launch, and which sealer keeps
+        // the key (ADR 0036). A debug build never calls the Keychain.
+        reply["seal"] = json!(crate::autonomy::seal_status().as_str());
+        reply["sealer"] = json!(crate::state::sealer_kind().as_str());
+        reply["keychainCalls"] = json!(crate::mac::keychain::keychain_calls());
+        reply["notice"] = json!(crate::autonomy::seal_notice().map(|n| n.line()));
         reply["hotkey"] = json!(crate::mac::hotkey::registered());
         reply["kept"] = json!(a.kept.ids().collect::<Vec<_>>());
         reply["protected"] = json!(a.protected_list());
@@ -1406,16 +1374,24 @@ async fn debug_show(
 ) -> Result<Value, ControlError> {
     let surface = p.string("surface").unwrap_or_else(|| "viewer".into());
     let id = p.int("displayId").unwrap_or(0) as DisplayId;
-    // They show on the user's real screens.
-    if matches!(
-        surface.as_str(),
-        "glow-live" | "glow-armed" | "glow-off" | "input-bar-keyboard"
-    ) && agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e")
-    {
-        return Err(ControlError::invalid(
-            "glow and Input Bar previews require the isolated e2e instance",
-        ));
-    }
+    // The glow and Input Bar previews show on the user's real screens, and
+    // the Input Queue, Autonomy and saved-setting surfaces answer for the
+    // user: `debug_gate` keeps them to the e2e instance.
+    // Settings' Autonomy pane with the notice launch shows after it reset a
+    // setting whose seal didn't check (ADR 0036); the plain pane drops it.
+    let seal_preview = match surface.as_str() {
+        "setup-pane-autonomy-seal-reset" => Some(Some(crate::autonomy::SealNotice::Unverified)),
+        "setup-pane-autonomy-seal-update" => Some(Some(crate::autonomy::SealNotice::Updated)),
+        "setup-pane-autonomy" => Some(None),
+        _ => None,
+    };
+    let surface = match seal_preview {
+        Some(notice) => {
+            crate::autonomy::preview_seal_notice(notice);
+            "setup-pane-autonomy".to_string()
+        }
+        None => surface,
+    };
     #[cfg(debug_assertions)]
     if surface == "userStage" {
         usable(core, connection, p, id, "debugShow", cx)?;
@@ -1471,11 +1447,6 @@ async fn debug_show(
             | "input-queue-decline"
             | "input-bar-stop"
     ) {
-        if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
-            return Err(ControlError::invalid(
-                "input queue previews require the isolated e2e instance",
-            ));
-        }
         usable(core, connection, p, id, "debugShow", cx)?;
         // A new preview's steps replace an earlier preview's.
         if !matches!(
@@ -1645,11 +1616,6 @@ async fn debug_show(
         }
         _ => None,
     } {
-        if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
-            return Err(ControlError::invalid(
-                "Agent Display side previews require the isolated e2e instance",
-            ));
-        }
         let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
         let changed = shell
             .update(cx, |shell, cx| match choice {
@@ -1672,11 +1638,6 @@ async fn debug_show(
         "update-nightly" => Some(Some(agent_screen_model::update::Channel::Nightly)),
         _ => None,
     } {
-        if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
-            return Err(ControlError::invalid(
-                "update channel previews require the isolated e2e instance",
-            ));
-        }
         let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
         let changed = shell
             .update(cx, |shell, cx| match channel {
@@ -1696,11 +1657,6 @@ async fn debug_show(
     // The mode, as the user would change it, on the e2e instance only:
     // a test never changes the developer's mode (ADR 0025).
     if let Some(change) = autonomy_surface(&surface) {
-        if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
-            return Err(ControlError::invalid(
-                "autonomy previews require the isolated e2e instance",
-            ));
-        }
         use crate::autonomy::Source;
         use agent_screen_model::autonomy::YoloEnd;
         let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;

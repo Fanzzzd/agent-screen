@@ -16,6 +16,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
     // The app.
     ("apps/macos/src/main.rs", &[]),
     ("apps/macos/src/state.rs", &[Settings, Autonomy, Displays]),
+    ("apps/macos/src/mac/keychain.rs", &[Settings, Autonomy]),
     (
         "apps/macos/src/autonomy.rs",
         &[Autonomy, WindowAccess, InputQueue],
@@ -160,6 +161,8 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/claims.rs", &[Windows]),
     ("crates/model/src/connect_policy.rs", &[Displays]),
     ("crates/model/src/cursor_guard.rs", &[Displays, InputQueue]),
+    // Which debug methods each build answers: every script drives them.
+    ("crates/model/src/debug_gate.rs", &[]),
     ("crates/model/src/devtools.rs", &[Browser]),
     ("crates/model/src/direct_input.rs", &[InputQueue, Autonomy]),
     ("crates/model/src/display_drag.rs", &[Settings]),

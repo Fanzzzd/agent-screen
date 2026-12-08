@@ -1597,7 +1597,11 @@ pub fn drag(
 /// `go` is checked before every event, with the user's touch, secure input
 /// and the app still in front; `still`, that the element at the point is
 /// the one the agent aimed at, once the window is forward. Every button
-/// pressed goes up before this returns, however it ends.
+/// pressed goes up before this returns, however it ends. A press that has
+/// to stop goes up where `find_safe_release` says, never over Agent
+/// Screen's own windows or a Protected App; with no such point, the
+/// release goes to the target's process alone when `can_post_to_target`.
+#[allow(clippy::too_many_arguments)]
 pub fn click_at(
     target: WindowTarget,
     at: (f64, f64),
@@ -1605,6 +1609,8 @@ pub fn click_at(
     flags: CGEventFlags,
     go: impl Fn((f64, f64)) -> bool,
     still: impl Fn() -> bool,
+    find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
+    can_post_to_target: impl Fn() -> bool,
 ) -> Outcome {
     let Ok(_session) = SESSION_INPUT.try_lock() else {
         return Outcome::Refused("another operation holds the session's keyboard or pointer");
@@ -1619,24 +1625,27 @@ pub fn click_at(
         source: Some(source),
         flags,
     };
-    let (button, bit, down, up) = match click.button {
+    let (button, bit, down, up, dragged) = match click.button {
         real_click::Button::Left => (
             CGMouseButton::Left,
             LEFT,
             CGEventType::LeftMouseDown,
             CGEventType::LeftMouseUp,
+            CGEventType::LeftMouseDragged,
         ),
         real_click::Button::Right => (
             CGMouseButton::Right,
             RIGHT,
             CGEventType::RightMouseDown,
             CGEventType::RightMouseUp,
+            CGEventType::RightMouseDragged,
         ),
         real_click::Button::Middle => (
             CGMouseButton::Center,
             OTHER,
             CGEventType::OtherMouseDown,
             CGEventType::OtherMouseUp,
+            CGEventType::OtherMouseDragged,
         ),
     };
     let pid = target.pid;
@@ -1668,6 +1677,33 @@ pub fn click_at(
             } else {
                 "the approval or target geometry changed"
             };
+            if let Some(held) = release.as_mut().filter(|held| held.pressed) {
+                // The point may now be under Agent Screen's own window or a
+                // Protected App: the button goes up where it is safe.
+                let live_at = if touched() {
+                    cursor_location().unwrap_or(held.at)
+                } else {
+                    held.at
+                };
+                match find_safe_release(live_at) {
+                    Some(safe_at) => {
+                        if !touched() && safe_at != held.at {
+                            let _ = poster.send(poster.mouse(dragged, safe_at, button, 1));
+                        }
+                        held.at = safe_at;
+                    }
+                    None => {
+                        if !secure_blocked() && can_post_to_target() {
+                            super::ime::note_posted();
+                            CGEvent::post_to_pid(pid, Some(&held.event));
+                        }
+                        held.pressed = false;
+                        log::warn!(
+                            "input queue: click abort found no safe release point on any display; avoiding a global mouse-up"
+                        );
+                    }
+                }
+            }
             drop(release.take());
             return if pressed {
                 Outcome::Stopped(why)
@@ -1791,11 +1827,18 @@ fn title_there(pid: i32, name: &str, at: (f64, f64)) -> bool {
 /// `ax::menu_bar_path` gives it. `go` is checked before every event, with
 /// the user's touch, the app still in front and the menu still open. No
 /// key is ever sent; a menu left open on any stop closes with AXCancel.
+/// A press that has to stop while its button is down closes the menu
+/// first, so the release picks nothing, then goes up where
+/// `find_safe_release` says, never over Agent Screen's own windows or a
+/// Protected App; with no such point it goes to the app alone, when
+/// `can_post_to_target` allows.
 pub fn pick_menu_item(
     target: WindowTarget,
     area: Rect,
     path: &[(usize, String)],
     go: impl Fn((f64, f64)) -> bool,
+    find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
+    can_post_to_target: impl Fn() -> bool,
 ) -> Outcome {
     let Ok(_session) = SESSION_INPUT.try_lock() else {
         return Outcome::Refused("another operation holds the session's keyboard or pointer");
@@ -1866,7 +1909,13 @@ pub fn pick_menu_item(
         close_menu(title);
         Outcome::Stopped(why)
     };
-    if let Err(why) = click(&poster, at, &allowed, &front) {
+    let abort = Abort {
+        pid,
+        close: &|| close_menu(title),
+        find_safe_release: &find_safe_release,
+        can_post_to_target: &can_post_to_target,
+    };
+    if let Err(why) = click(&poster, at, &allowed, &front, &abort) {
         return stop(why);
     }
     // Each level: the menu opens on the display, then the pointer goes to
@@ -1925,7 +1974,7 @@ pub fn pick_menu_item(
         if open_on(&menu, area).is_none() {
             return stop("the menu closed");
         }
-        if let Err(why) = click(&poster, to, &allowed, &front) {
+        if let Err(why) = click(&poster, to, &allowed, &front, &abort) {
             return stop(why);
         }
     }
@@ -1940,19 +1989,33 @@ pub fn pick_menu_item(
     Outcome::Done
 }
 
-/// One click at `at`. The button goes up however this ends.
+/// How a menu click that has to stop while its button is down ends.
+struct Abort<'a> {
+    pid: i32,
+    /// Closes the open menu, so the release picks nothing.
+    close: &'a dyn Fn(),
+    find_safe_release: &'a dyn Fn((f64, f64)) -> Option<(f64, f64)>,
+    can_post_to_target: &'a dyn Fn() -> bool,
+}
+
+/// One click at `at`. The button goes up however this ends: at `at` when
+/// the point is still allowed after the hold, else as `abort` says.
 fn click(
     poster: &Poster,
     at: (f64, f64),
     allowed: &dyn Fn((f64, f64)) -> bool,
     front: &dyn Fn() -> bool,
+    abort: &Abort,
 ) -> Result<(), &'static str> {
-    if !allowed(at) || !front() {
-        return Err(if touched() {
+    let why = || {
+        if touched() {
             "the user moved the mouse or pressed a key"
         } else {
             "the approval, the display or the front app changed"
-        });
+        }
+    };
+    if !allowed(at) || !front() {
+        return Err(why());
     }
     let Some(up) = poster.event(CGEventType::LeftMouseUp, at) else {
         return Err("the release event could not be created before pressing");
@@ -1968,6 +2031,37 @@ fn click(
     }
     release.pressed = true;
     thread::sleep(Duration::from_millis(50));
+    // The point may have gone under Agent Screen's own window or a
+    // Protected App, or the approval ended, while the button was down.
+    if !allowed(at) || !front() {
+        let stopped = why();
+        (abort.close)();
+        let live_at = if touched() {
+            cursor_location().unwrap_or(at)
+        } else {
+            at
+        };
+        match (abort.find_safe_release)(live_at) {
+            Some(safe_at) => {
+                if !touched() && safe_at != at {
+                    let _ = poster.post(CGEventType::LeftMouseDragged, safe_at);
+                }
+                release.at = safe_at;
+            }
+            None => {
+                if !secure_blocked() && (abort.can_post_to_target)() {
+                    super::ime::note_posted();
+                    CGEvent::post_to_pid(abort.pid, Some(&release.event));
+                }
+                release.pressed = false;
+                log::warn!(
+                    "input queue: menu click abort found no safe release point on any display; avoiding a global mouse-up"
+                );
+            }
+        }
+        drop(release);
+        return Err(stopped);
+    }
     drop(release);
     thread::sleep(Duration::from_millis(30));
     Ok(())

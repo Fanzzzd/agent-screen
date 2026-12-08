@@ -276,6 +276,15 @@ impl Setup {
                         .child(line),
                 )
             })
+            // Launch reset a setting whose seal didn't check (ADR 0036).
+            .when_some(crate::autonomy::seal_notice(), |d, notice| {
+                d.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme.orange)
+                        .child(notice.line()),
+                )
+            })
             .when(self.glow_caption, |d| {
                 d.child(div().text_size(px(11.)).text_color(theme.red).child(t(
                     "This glow means an agent has your mouse or keyboard.",

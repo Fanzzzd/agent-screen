@@ -933,6 +933,17 @@ fn execute_direct_element(
     }
 }
 
+const OWN_UI: &str = "cannot send input to Agent Screen's own window";
+
+/// Whether one of Agent Screen's own windows, such as Settings or the Help
+/// Card, is on top at `at`. The scene a real click checks leaves them out,
+/// so a press or release there is refused here, in every mode, Unrestricted
+/// too: an agent never answers Agent Screen's own controls.
+/// A drag image floating over one of them doesn't hide it.
+fn own_ui_at(at: (f64, f64)) -> bool {
+    cg::own_ui_at(at)
+}
+
 fn execute_click(
     display: DisplayId,
     area: Rect,
@@ -1008,6 +1019,14 @@ fn execute_click(
     }
     let menu_target = click.menu.map(|(m, _)| m);
     let menu_frame = click.menu.map(|(_, mf)| mf);
+    // A press the user allowed reaches only the apps of the request.
+    let click_protected = move |pid: i32| {
+        let approved = user_allowed
+            && (pid == click.target.pid
+                || (click.ax_pid > 0 && pid == click.ax_pid)
+                || menu_target.is_some_and(|mt| pid == mt.pid));
+        pid > 0 && !approved && crate::autonomy::protected_pid(pid)
+    };
     real_input::click_at(
         click.target,
         click.at,
@@ -1026,6 +1045,8 @@ fn execute_click(
                     Some("the menu closed or moved")
                 } else if !input::aimed_press_reaches(click.aim, at) {
                     Some(AIM_GONE)
+                } else if own_ui_at(at) {
+                    Some(OWN_UI)
                 } else {
                     match input::real_click_hit_pid(at, click.target, menu_target) {
                         None => Some("the window was covered or left the screen"),
@@ -1072,6 +1093,17 @@ fn execute_click(
             })
         },
         || element_kept("as its window came forward"),
+        |current_at| {
+            find_safe_release(
+                display,
+                area,
+                (click.target, menu_target.unwrap_or(click.target)),
+                (click.at, click.at),
+                &click_protected,
+                current_at,
+            )
+        },
+        || !click_protected(click.target.pid),
     )
 }
 
@@ -1089,17 +1121,50 @@ fn execute_menu_item(
     {
         return Outcome::Refused("the window is no longer on its Agent Display");
     }
-    real_input::pick_menu_item(item.target, area, &item.path, |at| {
-        containment_ok(display, area, ok, || {
-            if !area.contains(at) {
-                Some("the display geometry changed")
-            } else if !user_allowed && crate::autonomy::protected_pid(item.target.pid) {
-                Some("the app is protected and requires per-request approval")
-            } else {
-                None
-            }
-        })
-    })
+    // A press the user allowed reaches only the request's app.
+    let protected = move |pid: i32| {
+        pid > 0 && !(user_allowed && pid == item.target.pid) && crate::autonomy::protected_pid(pid)
+    };
+    real_input::pick_menu_item(
+        item.target,
+        area,
+        &item.path,
+        |at| {
+            containment_ok(display, area, ok, || {
+                if !area.contains(at) {
+                    Some("the display geometry changed")
+                } else if protected(item.target.pid) {
+                    Some("the app is protected and requires per-request approval")
+                } else if own_ui_at(at) {
+                    Some(OWN_UI)
+                } else if cg::user_display_hit_at(at).is_some_and(|hit| {
+                    hit.target.pid != item.target.pid && protected(hit.target.pid)
+                }) {
+                    Some("a protected app is under the click")
+                } else {
+                    None
+                }
+            })
+        },
+        // The release goes off the app's windows and menus, which the
+        // closed menu no longer covers, and never onto a protected app or
+        // Agent Screen's own window.
+        |current_at| {
+            let nowhere = WindowTarget {
+                pid: 0,
+                window_id: 0,
+            };
+            find_safe_release(
+                display,
+                area,
+                (nowhere, item.target),
+                (current_at, current_at),
+                &protected,
+                current_at,
+            )
+        },
+        || !protected(item.target.pid),
+    )
 }
 
 fn execute_drag(
@@ -1180,6 +1245,10 @@ fn execute_drag(
             containment_ok(display, area, ok, || {
                 if at == plan.from && !input::aimed_press_reaches(plan.aim, at) {
                     Some(AIM_GONE)
+                } else if own_ui_at(at)
+                    || (at == plan.from && plan.to != plan.from && own_ui_at(plan.to))
+                {
+                    Some(OWN_UI)
                 } else if scene.frame(plan.target.window_id) != Some(frame) {
                     Some("the window geometry changed")
                 } else if scene.frame(plan.drop.window_id) != Some(drop_frame) {
@@ -1224,72 +1293,93 @@ fn execute_drag(
                 && (plan.from_pid <= 0 || !unapproved_protected(plan.from_pid))
         },
         |current_at| {
-            // Find an unprotected point on the live display bounds (or another
-            // active display if this one is 100% covered by Protected Apps) to
-            // release the mouse button on abort (NOT gated on `ok()`, so loan
-            // cancellation never forces a release over a protected destination).
-            let live_area = cg::display_bounds(display);
-            let search_area = if live_area.width > 0.0 && live_area.height > 0.0 {
-                live_area
-            } else {
-                area
-            };
-            let scene = sight.look(plan.target, plan.drop, search_area);
-            let protected_in = |sc: &input::DragScene, p: (f64, f64)| {
-                sc.raw_hit_pids(p).is_some_and(|(tp, hp)| {
-                    unapproved_protected(tp) || (hp != tp && unapproved_protected(hp))
-                })
-            };
-            let safe_non_drop = |sc: &input::DragScene, rect: Rect, p: (f64, f64)| {
-                rect.contains(p) && !protected_in(sc, p) && sc.under(p) != Some(plan.drop)
-            };
-            if search_area.contains(plan.from)
-                && !protected_in(&scene, plan.from)
-                && scene.under(plan.from) == Some(plan.target)
-            {
-                return Some(plan.from);
-            }
-            if current_at != plan.to && safe_non_drop(&scene, search_area, current_at) {
-                return Some(current_at);
-            }
-            let scan_scene = |sc: &input::DragScene, rect: Rect| -> Option<(f64, f64)> {
-                if rect.width <= 0.0 || rect.height <= 0.0 {
-                    return None;
-                }
-                let mut fallback = None;
-                for row in 0..5 {
-                    for col in 0..5 {
-                        let fx = (col as f64 + 0.5) / 5.0;
-                        let fy = (row as f64 + 0.5) / 5.0;
-                        let p = (rect.x + rect.width * fx, rect.y + rect.height * fy);
-                        if !safe_non_drop(sc, rect, p) {
-                            continue;
-                        }
-                        if sc.raw_hit_pids(p).is_none() {
-                            return Some(p);
-                        }
-                        fallback.get_or_insert(p);
-                    }
-                }
-                fallback
-            };
-            if let Some(p) = scan_scene(&scene, search_area) {
-                return Some(p);
-            }
-            if search_area.contains(plan.from) && !protected_in(&scene, plan.from) {
-                return Some(plan.from);
-            }
-            for other in cg::active_displays().into_iter().filter(|&d| d != display) {
-                let other_area = cg::display_bounds(other);
-                if other_area.width <= 0.0 || other_area.height <= 0.0 {
-                    continue;
-                }
-                let other_scene = sight.look(plan.target, plan.drop, other_area);
-                if let Some(p) = scan_scene(&other_scene, other_area) {
-                    return Some(p);
-                }
-            }
-            None
+            find_safe_release(
+                display,
+                area,
+                (plan.target, plan.drop),
+                (plan.from, plan.to),
+                &unapproved_protected,
+                current_at,
+            )
         },
     )
+}
+
+/// Where a press that has to stop goes up (a drag's, or a click's that
+/// stopped while its button was down): an unprotected point on the live
+/// display bounds, or on another active display when this one is covered
+/// by Protected Apps, never over Agent Screen's own windows. Not gated on
+/// the loan's `ok`, so a cancelled loan never forces a release over a
+/// protected destination. `source` and `drop` are the windows the press
+/// starts and would end in; `from` and `to` its points. None when no such
+/// point exists: the caller posts the release to its app alone.
+fn find_safe_release(
+    display: DisplayId,
+    area: Rect,
+    (source, drop): (WindowTarget, WindowTarget),
+    (from, to): ((f64, f64), (f64, f64)),
+    unapproved_protected: &dyn Fn(i32) -> bool,
+    current_at: (f64, f64),
+) -> Option<(f64, f64)> {
+    let sight = input::DragSight;
+    let live_area = cg::display_bounds(display);
+    let search_area = if live_area.width > 0.0 && live_area.height > 0.0 {
+        live_area
+    } else {
+        area
+    };
+    let scene = sight.look(source, drop, search_area);
+    let unsafe_in = |sc: &input::DragScene, p: (f64, f64)| {
+        own_ui_at(p)
+            || sc.raw_hit_pids(p).is_some_and(|(tp, hp)| {
+                unapproved_protected(tp) || (hp != tp && unapproved_protected(hp))
+            })
+    };
+    let safe_non_drop = |sc: &input::DragScene, rect: Rect, p: (f64, f64)| {
+        rect.contains(p) && sc.under(p) != Some(drop) && !unsafe_in(sc, p)
+    };
+    if search_area.contains(from) && scene.under(from) == Some(source) && !unsafe_in(&scene, from) {
+        return Some(from);
+    }
+    if current_at != to && safe_non_drop(&scene, search_area, current_at) {
+        return Some(current_at);
+    }
+    let scan_scene = |sc: &input::DragScene, rect: Rect| -> Option<(f64, f64)> {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return None;
+        }
+        let mut fallback = None;
+        for row in 0..5 {
+            for col in 0..5 {
+                let fx = (col as f64 + 0.5) / 5.0;
+                let fy = (row as f64 + 0.5) / 5.0;
+                let p = (rect.x + rect.width * fx, rect.y + rect.height * fy);
+                if !safe_non_drop(sc, rect, p) {
+                    continue;
+                }
+                if sc.raw_hit_pids(p).is_none() {
+                    return Some(p);
+                }
+                fallback.get_or_insert(p);
+            }
+        }
+        fallback
+    };
+    if let Some(p) = scan_scene(&scene, search_area) {
+        return Some(p);
+    }
+    if search_area.contains(from) && !unsafe_in(&scene, from) {
+        return Some(from);
+    }
+    for other in cg::active_displays().into_iter().filter(|&d| d != display) {
+        let other_area = cg::display_bounds(other);
+        if other_area.width <= 0.0 || other_area.height <= 0.0 {
+            continue;
+        }
+        let other_scene = sight.look(source, drop, other_area);
+        if let Some(p) = scan_scene(&other_scene, other_area) {
+            return Some(p);
+        }
+    }
+    None
 }

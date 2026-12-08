@@ -16,11 +16,19 @@
 //! that can't be made at all lives in memory for this launch
 //! (`Health::Volatile`).
 //!
+//! A record only the app may write, such as the Autonomy Mode, is sealed
+//! (`put_sealed`, `get_sealed`, `take_sealed`; ADR 0036): its row carries
+//! a seal a `Sealer` makes, and a row whose seal doesn't check reads as
+//! `Sealed::Rejected`.
+//!
 //! The JSON files of earlier versions are imported verbatim, once, when a
 //! database is made, and left on disk: a downgraded app still finds them,
 //! and the store never reads them again.
 
 pub mod records;
+pub mod seal;
+
+pub use seal::{Check, FileSealer, Sealed, Sealer};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::{Value, json};
@@ -176,6 +184,8 @@ const RECOVER_WAIT: Duration = Duration::from_millis(5000);
 pub struct Store {
     instance: Part,
     machine: Part,
+    /// `seal::instance_label`, the first half of each seal's domain.
+    label: String,
 }
 
 struct Part {
@@ -338,6 +348,7 @@ impl Store {
         Store {
             instance: part(Scope::Instance, dir.join(name)),
             machine: part(Scope::Machine, dir.join("machine.sqlite3")),
+            label: seal::instance_label(instance),
         }
     }
 
@@ -353,6 +364,7 @@ impl Store {
         Store {
             instance: part(Scope::Instance),
             machine: part(Scope::Machine),
+            label: "memory".into(),
         }
     }
 
@@ -378,20 +390,119 @@ impl Store {
         not_in_job();
         debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
         let value = record.encode();
-        self.part(R::SCOPE).with_durable(R::KEY, |conn| {
+        self.part(R::SCOPE)
+            .with_durable(R::KEY, |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                write(&tx, R::KEY, &value, None)?;
+                tx.commit()
+            })
+            .is_some()
+    }
+
+    /// The seal domain of `R` in this store: the instance and the key.
+    fn domain<R: Record>(&self) -> String {
+        format!("{}/{}", self.label, R::KEY)
+    }
+
+    /// The sealed record: `Good` only when its seal checks with `sealer`.
+    /// A record that can't be read now is `Missing`.
+    pub fn get_sealed<R: Record>(&self, sealer: &dyn Sealer) -> Sealed<R> {
+        not_in_job();
+        debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
+        let Some((text, seal)) = self.part(R::SCOPE).read_sealed(R::KEY) else {
+            return Sealed::Missing;
+        };
+        self.judge(sealer, text, seal)
+    }
+
+    fn judge<R: Record>(
+        &self,
+        sealer: &dyn Sealer,
+        text: String,
+        seal: Option<Vec<u8>>,
+    ) -> Sealed<R> {
+        let why = match seal {
+            None => Check::Unsealed,
+            Some(seal) => sealer.check(&self.domain::<R>(), text.as_bytes(), &seal),
+        };
+        match why {
+            Check::Good => match R::decode(&text) {
+                Some(record) => Sealed::Good(record),
+                None => {
+                    log::warn!("store: sealed {} can't be read", R::KEY);
+                    Sealed::Missing
+                }
+            },
+            why => Sealed::Rejected { why, raw: text },
+        }
+    }
+
+    /// Replace the record with a sealed one. The seal is made under the
+    /// database's write lock, its counter kept before the row is written,
+    /// and the value and seal land in one transaction. False when the
+    /// sealer has no key, which writes nothing, or as `put`.
+    pub fn put_sealed<R: Record>(&self, record: &R, sealer: &dyn Sealer) -> bool {
+        not_in_job();
+        debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
+        let value = record.encode();
+        let domain = self.domain::<R>();
+        self.part(R::SCOPE)
+            .with_durable(R::KEY, |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let Some(seal) = sealer.seal(&domain, value.as_bytes()) else {
+                    log::warn!("store: no key to seal {}; nothing written", R::KEY);
+                    return Ok(false);
+                };
+                write(&tx, R::KEY, &value, Some(&seal))?;
+                tx.commit()?;
+                Ok(true)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Read and remove the sealed record, at most once. One `BEGIN
+    /// IMMEDIATE` transaction holds the database's write lock while the
+    /// row is read, deleted, checked and its domain retired, so no
+    /// `put_sealed` lands between them. A record whose domain couldn't be
+    /// retired, or whose removal didn't commit, never reads `Good`: the
+    /// same row put back would check again.
+    pub fn take_sealed<R: Record>(&self, sealer: &dyn Sealer) -> Sealed<R> {
+        not_in_job();
+        debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
+        let domain = self.domain::<R>();
+        let taken = self.part(R::SCOPE).with_durable(R::KEY, |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            write(&tx, R::KEY, &value)?;
-            tx.commit()
-        })
+            let Some((text, seal)) = read_sealed(&tx, R::KEY)? else {
+                return Ok(Sealed::Missing);
+            };
+            tx.execute("DELETE FROM record WHERE key = ?1", [R::KEY])?;
+            let sealed = self.judge(sealer, text.clone(), seal);
+            let retired = sealer.retire(&domain);
+            if !retired {
+                log::warn!("store: couldn't retire {}", R::KEY);
+            }
+            let sealed = match sealed {
+                Sealed::Good(_) if !retired => Sealed::Rejected {
+                    why: Check::NoKey,
+                    raw: text,
+                },
+                sealed => sealed,
+            };
+            tx.commit()?;
+            Ok(sealed)
+        });
+        taken.unwrap_or(Sealed::Missing)
     }
 
     /// Remove the record. False when it couldn't be removed.
     pub fn remove<R: Record>(&self) -> bool {
         not_in_job();
         debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
-        self.part(R::SCOPE).with_durable(R::KEY, |conn| {
-            conn.execute("DELETE FROM record WHERE key = ?1", [R::KEY])
-        })
+        self.part(R::SCOPE)
+            .with_durable(R::KEY, |conn| {
+                conn.execute("DELETE FROM record WHERE key = ?1", [R::KEY])
+            })
+            .is_some()
     }
 
     /// Run `job` on the record, its default without one, holding the
@@ -415,7 +526,7 @@ impl Store {
             };
             out = Some(value);
             if let Some(record) = record {
-                write(&tx, R::KEY, &record.encode())?;
+                write(&tx, R::KEY, &record.encode(), None)?;
             }
             tx.commit()
         });
@@ -455,17 +566,19 @@ impl Part {
         self.run(&mut open, key, job)
     }
 
-    /// `with`, true only when the change is where the next launch reads
+    /// `with`, Some only when the change is where the next launch reads
     /// it: a file that fell back to memory (`Health::Volatile`) takes it for
-    /// this launch, but answers false.
+    /// this launch, but answers None.
     fn with_durable<T>(
         &self,
         key: &str,
         job: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
-    ) -> bool {
+    ) -> Option<T> {
         let mut open = self.lock();
-        let done = self.run(&mut open, key, job).is_some();
-        done && open.as_ref().is_some_and(|o| o.health != Health::Volatile)
+        let done = self.run(&mut open, key, job)?;
+        open.as_ref()
+            .is_some_and(|o| o.health != Health::Volatile)
+            .then_some(done)
     }
 
     /// `with`, on the connection `open` guards.
@@ -493,6 +606,19 @@ impl Part {
     /// connection when the database is on disk, else on the writer's only
     /// when no write holds it. None when it can't be read now.
     fn read(&self, key: &str) -> Option<String> {
+        self.read_by(key, |conn| read(conn, key))
+    }
+
+    /// `read`, with the row's seal.
+    fn read_sealed(&self, key: &str) -> Option<(String, Option<Vec<u8>>)> {
+        self.read_by(key, |conn| read_sealed(conn, key))
+    }
+
+    fn read_by<T>(
+        &self,
+        key: &str,
+        query: impl Fn(&Connection) -> rusqlite::Result<Option<T>>,
+    ) -> Option<T> {
         if let Some(Some(path)) = self.reads.get() {
             let mut reader = self.reader.lock().unwrap_or_else(|e| e.into_inner());
             if reader.is_none() {
@@ -504,7 +630,7 @@ impl Part {
                 }
             }
             if let Some(conn) = reader.as_ref() {
-                return match read(conn, key) {
+                return match query(conn) {
                     Ok(text) => text,
                     Err(error) => {
                         log::warn!("store: {} {key}: {error}", self.scope.as_str());
@@ -526,7 +652,7 @@ impl Part {
             }
             Err(TryLockError::WouldBlock) => self.lock(),
         };
-        self.run(&mut open, key, |conn| read(conn, key)).flatten()
+        self.run(&mut open, key, |conn| query(conn)).flatten()
     }
 
     fn open(&self) -> Opened {
@@ -993,12 +1119,26 @@ fn read(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     .optional()
 }
 
-fn write(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+fn read_sealed(
+    conn: &Connection,
+    key: &str,
+) -> rusqlite::Result<Option<(String, Option<Vec<u8>>)>> {
+    conn.query_row(
+        "SELECT value, seal FROM record WHERE key = ?1",
+        [key],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
+/// Write `value` under `key` with `seal`, or none: an unsealed write
+/// clears a seal, so a sealed record written by `put` reads `Unsealed`.
+fn write(conn: &Connection, key: &str, value: &str, seal: Option<&[u8]>) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO record (key, value, seal, updated_ms) VALUES (?1, ?2, NULL, ?3)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, seal = NULL,
+        "INSERT INTO record (key, value, seal, updated_ms) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, seal = excluded.seal,
          updated_ms = excluded.updated_ms",
-        rusqlite::params![key, value, now_ms()],
+        rusqlite::params![key, value, seal, now_ms()],
     )?;
     Ok(())
 }

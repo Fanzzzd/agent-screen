@@ -84,6 +84,13 @@ pub fn catalog() -> Vec<Shot> {
         shot("setup-wizard-2", &["setup-wizard-2"], &[]),
         shot("setup-wizard-3", &["setup-wizard-3"], &[]),
         shot("setup-pane-autonomy", &["setup-pane-autonomy"], &[]),
+        // The line launch shows after it reset a setting whose seal
+        // didn't check (ADR 0036).
+        shot(
+            "setup-pane-autonomy-seal-reset",
+            &["setup-pane-autonomy-seal-reset"],
+            &["setup-pane-autonomy"],
+        ),
         shot("setup-pane-displays", &["setup-pane-displays"], &[]),
         // With an update as if downloaded, which never installs: the
         // update-card shot's made-up update installs on a timer.

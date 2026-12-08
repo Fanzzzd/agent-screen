@@ -16,6 +16,7 @@ pub mod claims;
 pub mod connect_policy;
 pub mod crash;
 pub mod cursor_guard;
+pub mod debug_gate;
 pub mod devtools;
 pub mod direct_input;
 pub mod display_drag;

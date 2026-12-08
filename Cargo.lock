@@ -186,9 +186,13 @@ name = "agent-screen-store"
 version = "0.0.0"
 dependencies = [
  "agent-screen-model",
+ "base64 0.22.1",
+ "hmac",
  "log",
  "rusqlite",
  "serde_json",
+ "sha2",
+ "subtle",
 ]
 
 [[package]]
@@ -203,6 +207,7 @@ dependencies = [
  "md-5",
  "png 0.18.1",
  "regex",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

@@ -264,6 +264,31 @@ impl Setting {
             unrestricted,
         }
     }
+
+    /// The setting for a record whose seal didn't check (ADR 0036): Ask,
+    /// agents off the user's screens, restrictions on, YOLO off. Only the
+    /// apps the user added to the Protected Apps stay, when `raw` names
+    /// them: they only ever protect more.
+    pub fn unsealed(raw: Option<&str>) -> Setting {
+        let protected = raw
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|value| match value.get("protected") {
+                Some(Value::Array(list)) => Some(
+                    list.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(String::from)
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default();
+        Setting {
+            protected,
+            ..Setting::default()
+        }
+    }
 }
 
 /// Apps no mode acts on by itself, by exact bundle id.
@@ -727,6 +752,28 @@ impl Kept {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unsealed_setting_is_ask_with_every_switch_off_and_the_users_apps_kept() {
+        let raw = r#"{"mode":"auto","protected":["com.example.bank"," ",7],"yoloEnded":null,"allowUserDisplays":true,"unrestricted":true}"#;
+        let setting = Setting::unsealed(Some(raw));
+        assert_eq!(setting.mode(), Mode::Ask);
+        assert_eq!(setting.base, Base::Ask);
+        assert!(!setting.yolo && !setting.user_displays && !setting.unrestricted);
+        assert_eq!(setting.yolo_ended, None);
+        assert_eq!(
+            setting.protected.iter().collect::<Vec<_>>(),
+            ["com.example.bank"]
+        );
+        for raw in [
+            None,
+            Some("not json"),
+            Some(r#"{"protected":"x"}"#),
+            Some("[]"),
+        ] {
+            assert_eq!(Setting::unsealed(raw), Setting::default(), "{raw:?}");
+        }
+    }
 
     #[test]
     fn held_keys_go_out_only_to_the_saved_front_even_with_no_loan() {

@@ -2,10 +2,12 @@
 //! folder, opened on first use. Each module keeps its own record through
 //! it (`agent_screen_store::records`).
 //!
+//! Sealed records (the Autonomy Mode, ADR 0036) go through `sealer()`.
+//!
 //! Panic hooks never use it: a panic may come while a thread holds the
 //! store's lock. The files a panic hook writes stay files.
 
-use agent_screen_store::Store;
+use agent_screen_store::{FileSealer, Sealer, Store};
 use std::sync::OnceLock;
 
 /// This instance's store.
@@ -16,6 +18,75 @@ pub fn store() -> &'static Store {
         let instance = agent_screen_mcp::endpoint::instance();
         Store::open(&dir, instance.as_deref())
     })
+}
+
+/// Which sealer keeps this instance's seal key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SealerKind {
+    /// `seal.key` in the state folder: debug and unsigned builds.
+    File,
+    /// The login keychain: a release signed by a team.
+    Keychain,
+}
+
+impl SealerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SealerKind::File => "file",
+            SealerKind::Keychain => "keychain",
+        }
+    }
+}
+
+/// This instance's sealer. Chosen by the build alone, never by an
+/// environment variable or the instance's name: a debug build, or one no
+/// team signed, keeps its key in a file and never calls Security.framework;
+/// a signed release keeps it in the login keychain, and rejects a file
+/// key's seals.
+pub fn sealer() -> &'static dyn Sealer {
+    static SEALER: OnceLock<Box<dyn Sealer>> = OnceLock::new();
+    SEALER.get_or_init(make_sealer).as_ref()
+}
+
+pub fn sealer_kind() -> SealerKind {
+    if signing_team().is_some() {
+        SealerKind::Keychain
+    } else {
+        SealerKind::File
+    }
+}
+
+/// The team that signed this release, which its keychain item must name;
+/// None in a debug build, which never asks Security.framework.
+fn signing_team() -> Option<&'static str> {
+    if cfg!(debug_assertions) {
+        return None;
+    }
+    static TEAM: OnceLock<Option<String>> = OnceLock::new();
+    TEAM.get_or_init(crate::mac::keychain::team_id).as_deref()
+}
+
+fn make_sealer() -> Box<dyn Sealer> {
+    let instance = agent_screen_mcp::endpoint::instance();
+    let kind = sealer_kind();
+    log::info!("state: seal key in the {}", kind.as_str());
+    match signing_team() {
+        None => Box::new(FileSealer::open(
+            &agent_screen_mcp::endpoint::state_dir(),
+            instance.as_deref(),
+        )),
+        Some(team) => {
+            let bundle = objc2_foundation::NSBundle::mainBundle()
+                .bundleIdentifier()
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "app.agentscreen.AgentScreen".into());
+            Box::new(crate::mac::keychain::KeychainSealer::new(
+                &bundle,
+                team,
+                instance.as_deref(),
+            ))
+        }
+    }
 }
 
 /// `AgentScreen state dump [--instance <name>]`: every record of the
