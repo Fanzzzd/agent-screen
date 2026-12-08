@@ -13604,6 +13604,16 @@ async fn launch_now(
                     step = Some(ReopenStep::GiveUp);
                 }
             }
+            // `open -g` acts on the bundle path: once the reopened process
+            // has exited it would cold-start a replacement instead.
+            if matches!(step, Some(ReopenStep::OpenInBackground)) {
+                let bundle_path = path.to_path_buf();
+                let exited = off(cx, move || !app::is_bundle_pid_running(pid, &bundle_path)).await;
+                if exited {
+                    log::info!("launch: {name} exited before open -g; its reopen gives up");
+                    step = Some(ReopenStep::GiveUp);
+                }
+            }
             match step {
                 Some(ReopenStep::OpenInBackground) => {
                     log::info!(
@@ -14392,16 +14402,57 @@ fn release_reopen_claim(
     {
         c.displays.forget_on_if(id, window, claimed_serial);
     }
+    // Decided once, before any restore: restoring the first record makes the
+    // window recorded again, which must not skip the rest.
+    let no_other_owner = c
+        .displays
+        .get(id)
+        .is_none_or(|x| !x.records.contains_key(&window))
+        && c.displays.recorded_display_of(window).is_none();
+    if !no_other_owner {
+        return;
+    }
     for (d, r) in moved_stale {
         let wid = r.target.window_id;
-        let recorded_on_id = c
+        if !c
             .displays
-            .get(id)
-            .is_some_and(|x| x.records.contains_key(&wid));
-        if !recorded_on_id && c.displays.recorded_display_of(wid).is_none() {
+            .get(*d)
+            .is_some_and(|x| x.records.contains_key(&wid))
+        {
             c.displays.restore_record(*d, r.clone());
         }
     }
+}
+
+/// The user took a reopened window but it was not kept with them (hidden,
+/// minimized or closed meanwhile): unless it sits on display `id`, the
+/// provisional claim goes and the stale records it took over come back.
+#[allow(clippy::too_many_arguments)]
+async fn release_user_took_claim(
+    core: &Entity<Core>,
+    id: DisplayId,
+    initial: (crate::model::DisplayKind, u64),
+    target: WindowTarget,
+    tok: u64,
+    claimed_serial: Option<u64>,
+    moved_stale: &[(DisplayId, crate::model::Record)],
+    cx: &mut AsyncApp,
+) {
+    if off(cx, move || windows::physically_on_display(id, target)).await {
+        return;
+    }
+    forget_reopened_if_token(target, tok);
+    core.update(cx, |c, cx| {
+        release_reopen_claim(
+            c,
+            id,
+            initial,
+            target.window_id,
+            claimed_serial,
+            moved_stale,
+        );
+        cx.notify();
+    });
 }
 
 /// Claim and place `target` on display `id`, following its app to another
@@ -14640,8 +14691,8 @@ async fn settle_following(
                     })
                 })
                 .await;
-                if off_id {
-                    core.update(cx, |c, cx| {
+                let kept = off_id
+                    && core.update(cx, |c, cx| {
                         windows::try_in_window_lane(target.window_id, || {
                             if same_lifetime_in(c, id, Some(initial))
                                 && reopened_can_return(target, tok)
@@ -14654,9 +14705,25 @@ async fn settle_following(
                             {
                                 keep_reopened_with_user(c, id, target);
                                 cx.notify();
+                                true
+                            } else {
+                                false
                             }
-                        });
+                        })
+                        .unwrap_or(false)
                     });
+                if !kept {
+                    release_user_took_claim(
+                        core,
+                        id,
+                        initial,
+                        target,
+                        tok,
+                        claimed_serial,
+                        &moved_stale,
+                        cx,
+                    )
+                    .await;
                 }
                 return Err(ControlError::failed(REOPEN_USER_TAKEN_MSG));
             }
@@ -14758,8 +14825,8 @@ async fn settle_following(
                 })
             })
             .await;
-            if off_id {
-                core.update(cx, |c, cx| {
+            let kept = off_id
+                && core.update(cx, |c, cx| {
                     windows::try_in_window_lane(target.window_id, || {
                         if same_lifetime_in(c, id, Some(initial))
                             && reopened_can_return(target, tok)
@@ -14772,9 +14839,25 @@ async fn settle_following(
                         {
                             keep_reopened_with_user(c, id, target);
                             cx.notify();
+                            true
+                        } else {
+                            false
                         }
-                    });
+                    })
+                    .unwrap_or(false)
                 });
+            if !kept {
+                release_user_took_claim(
+                    core,
+                    id,
+                    initial,
+                    target,
+                    tok,
+                    claimed_serial,
+                    &moved_stale,
+                    cx,
+                )
+                .await;
             }
             return Err(ControlError::failed(REOPEN_USER_TAKEN_MSG));
         }
