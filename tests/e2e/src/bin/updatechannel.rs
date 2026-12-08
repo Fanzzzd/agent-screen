@@ -1,18 +1,19 @@
 //! Settings' update channel (ADR 0012): Nightly and Stable, as a click on
 //! that segment of the Updates row, change the feed Sparkle's next check
-//! reads, keep the choice in `update-channel-e2e.json` across a restart,
-//! and never write the user's `update-channel-default.json`. The app's
+//! reads, keep the choice in the e2e instance's `update-channel` record
+//! across a restart, and never write the user's. The app's
 //! diagnostics name the channel, for reports.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e updatechannel
 //!
 //! Makes no display. Opens Settings at the row for a moment.
 
-use std::path::PathBuf;
 use std::process::ExitCode;
 
+use agent_screen_model::update::Channel;
 use agent_screen_tests::{
-    Control, check, instance, json, run, sleep_ms, start_test_app, stop_test_app,
+    Control, check, e2e_record, instance, json, put_back_record, run, sleep_ms, start_test_app,
+    stop_test_app, swap_record, user_record,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -27,40 +28,26 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     run(|| {
-        let mine = file("e2e");
-        let before = std::fs::read(&mine).ok();
         // Start from no setting: the default channel.
-        let _ = std::fs::remove_file(&mine);
-        let user = file("default");
-        let user_before = std::fs::read(&user).ok();
-        let result = test(&mine);
+        let before = swap_record::<Channel>(None)?;
+        let user_before = user_record("update-channel");
+        let result = test();
         stop_test_app();
+        let user_after = user_record("update-channel");
         check(
-            "the user's update-channel-default.json is as it was",
-            std::fs::read(&user).ok() == user_before,
-            user.display().to_string(),
+            "the user's update-channel record is as it was",
+            user_after == user_before,
+            format!("{user_before:?} -> {user_after:?}"),
         );
         // Put back what an earlier run of the e2e instance left.
-        match before {
-            Some(bytes) => std::fs::write(&mine, bytes)?,
-            None => {
-                let _ = std::fs::remove_file(&mine);
-            }
-        }
+        put_back_record(before);
         result
     })
 }
 
-fn file(instance: &str) -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_default())
-        .join("Library/Application Support/Agent Screen")
-        .join(format!("update-channel-{instance}.json"))
-}
-
-fn saved(path: &PathBuf) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
-    value["channel"].as_str().map(str::to_string)
+/// The channel the e2e instance's store keeps.
+fn saved() -> Option<String> {
+    e2e_record::<Channel>().map(|c| c.as_str().to_string())
 }
 
 fn state(control: &Control) -> Result<Value> {
@@ -73,7 +60,7 @@ fn start() -> Result<Control> {
     Control::connect()
 }
 
-fn test(mine: &PathBuf) -> Result<()> {
+fn test() -> Result<()> {
     let control = start()?;
     let first = state(&control)?;
     check(
@@ -97,9 +84,9 @@ fn test(mine: &PathBuf) -> Result<()> {
         picked.to_string(),
     );
     check(
-        "the choice is kept in update-channel-e2e.json",
-        saved(mine).as_deref() == Some("nightly"),
-        format!("{:?}", std::fs::read_to_string(mine).ok()),
+        "the choice is kept in the e2e instance's store",
+        saved().as_deref() == Some("nightly"),
+        format!("{:?}", saved()),
     );
     let again = control.call("debugShow", json!({ "surface": "update-nightly" }))?;
     check(
@@ -145,8 +132,8 @@ fn test(mine: &PathBuf) -> Result<()> {
     );
     check(
         "and is kept",
-        saved(mine).as_deref() == Some("stable"),
-        format!("{:?}", std::fs::read_to_string(mine).ok()),
+        saved().as_deref() == Some("stable"),
+        format!("{:?}", saved()),
     );
     let dropped = state(&control)?;
     check(

@@ -3,7 +3,7 @@
 //!
 //! - Each segment sets its mode; YOLO needs the confirmation, and Cancel
 //!   leaves the mode as it was.
-//! - The e2e instance's file holds `auto` and never `yolo`.
+//! - The e2e instance's store holds `auto` and never `yolo`.
 //! - `autonomy-lock` and `autonomy-sleep` return YOLO to the stored mode,
 //!   with the line saying why.
 //! - `autonomy-stop`, as the Stop chord, gives Ask and unregisters it.
@@ -17,8 +17,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, autonomy_file, check, instance, json, put_back_autonomy, run,
-    set_autonomy_file, sleep_ms, start_test_app, stop_test_app,
+    Control, Value, check, instance, json, put_back_autonomy, run, set_autonomy_file, sleep_ms,
+    start_test_app, stop_test_app, stored_autonomy,
 };
 use anyhow::Result;
 
@@ -47,11 +47,9 @@ fn show(control: &Control, surface: &str) -> Result<Value> {
     Ok(reply)
 }
 
+/// The e2e instance's Autonomy Mode record, as the app saved it.
 fn stored() -> String {
-    autonomy_file()
-        .ok()
-        .and_then(|f| std::fs::read_to_string(f).ok())
-        .unwrap_or_default()
+    stored_autonomy().unwrap_or_default()
 }
 
 fn test() -> Result<()> {
@@ -83,7 +81,7 @@ fn test() -> Result<()> {
         s.to_string(),
     );
     check(
-        "the file holds auto",
+        "the store holds auto",
         stored().contains("\"auto\""),
         stored(),
     );
@@ -133,7 +131,7 @@ fn test() -> Result<()> {
         s.to_string(),
     );
     check(
-        "the file never stores yolo as the mode",
+        "the store never holds yolo as the mode",
         serde_json::from_str::<Value>(&stored()).is_ok_and(|v| v["mode"] == "auto"),
         stored(),
     );
@@ -185,7 +183,7 @@ fn test() -> Result<()> {
     );
     check("Ask unregisters the chord", s["hotkey"] == false, "");
     check(
-        "the file holds ask",
+        "the store holds ask",
         stored().contains("\"mode\":\"ask\""),
         stored(),
     );

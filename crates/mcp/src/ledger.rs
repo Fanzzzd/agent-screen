@@ -133,7 +133,10 @@ struct Saved {
 }
 
 /// The `ledger` record: the last run's displays and when it wrote them.
-/// `ledger.json` of earlier versions held the bare list, with no time.
+/// `ledger.json` of earlier versions held the bare list, with no time: the
+/// store imports it with the file's modification time as `savedMs`, so a
+/// file from before the Mac booted stays stale. A bare list read anyway
+/// has no time and is read as current.
 #[derive(Default)]
 struct Saving {
     saved_ms: Option<u64>,
@@ -725,6 +728,46 @@ mod tests {
         // This run wrote its own, with none: the file is not read again.
         let second = Ledger::persistent_with(store, identify, None);
         assert_eq!(second.ended_with_app(3, "s"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_ledger_json_from_before_the_mac_booted_is_dropped_on_import() {
+        let dir = std::env::temp_dir().join(format!("as-ledger-preboot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ledger-t.json");
+        std::fs::write(
+            &file,
+            r#"[{"display":3,"session":"s","apps":[{"pid":501,"process":null}]}]"#,
+        )
+        .unwrap();
+        // Written an hour before the Mac booted.
+        let boot = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let written = boot - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(written)
+            .unwrap();
+        let store: &'static Store = Box::leak(Box::new(Store::open(&dir, Some("t"))));
+        let first = Ledger::persistent_with(store, identify, Some(boot));
+        assert_eq!(first.ended_with_app(3, "s"), None);
+        assert_eq!(first.orphans("s"), None);
+        drop(first);
+
+        // The same file written after the boot is this boot's last run.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &file,
+            r#"[{"display":3,"session":"s","apps":[{"pid":501,"process":null}]}]"#,
+        )
+        .unwrap();
+        let store: &'static Store = Box::leak(Box::new(Store::open(&dir, Some("t"))));
+        let current = Ledger::persistent_with(store, identify, Some(boot));
+        assert_eq!(current.ended_with_app(3, "s"), Some(DisplayKind::Virtual));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -11,39 +11,28 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use agent_screen_store::records::DesktopPicture;
 use agent_screen_tests::{
-    Control, check, instance, json, open_stage, probe, run, sleep_ms, start_test_app, stop_test_app,
+    Control, check, e2e_record, instance, json, open_stage, probe, put_back_record, run, sleep_ms,
+    start_test_app, stop_test_app, support_dir,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
+    if instance().as_deref() != Some("e2e") {
         eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     // The e2e instance keeps its own choice; put back what was there.
-    let choice = support().join("desktop-picture-e2e.txt");
-    let saved = std::fs::read(&choice).ok();
+    let saved = e2e_record::<DesktopPicture>();
     let code = run(|| {
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         let result = test();
         stop_test_app();
         result
     });
-    match saved {
-        Some(bytes) => {
-            let _ = std::fs::write(&choice, bytes);
-        }
-        None => {
-            let _ = std::fs::remove_file(&choice);
-        }
-    }
+    put_back_record(saved);
     code
-}
-
-fn support() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_default())
-        .join("Library/Application Support/Agent Screen")
 }
 
 fn asset(id: &str) -> PathBuf {
@@ -85,7 +74,7 @@ fn test() -> Result<()> {
 
     // An older copy of Paper, as an earlier version's artwork left it, in
     // the e2e instance's own folder: the user's app has another.
-    let copies = support().join("Wallpapers e2e");
+    let copies = support_dir().join("Wallpapers e2e");
     std::fs::create_dir_all(&copies)?;
     for entry in std::fs::read_dir(&copies)?.flatten() {
         if entry.file_name().to_string_lossy().starts_with("paper-") {
@@ -142,8 +131,9 @@ fn test() -> Result<()> {
     );
     show("wallpaper-mist")?;
     let accepted = show("wallpaper-nonesuch").is_ok();
-    let stored =
-        std::fs::read_to_string(support().join("desktop-picture-e2e.txt")).unwrap_or_default();
+    let stored = e2e_record::<DesktopPicture>()
+        .map(|p| p.0)
+        .unwrap_or_default();
     check(
         "an unknown picture is refused and changes nothing",
         !accepted && stored.trim() == "mist",

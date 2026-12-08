@@ -74,20 +74,59 @@ pub fn e2e_store() -> Result<agent_screen_store::Store> {
     if instance().as_deref() != Some("e2e") {
         bail!("the store is written only for AGENTSCREEN_INSTANCE=e2e");
     }
-    let home = std::env::var("HOME").unwrap_or_default();
-    let dir = Path::new(&home).join("Library/Application Support/Agent Screen");
-    Ok(agent_screen_store::Store::open(&dir, Some("e2e")))
+    Ok(agent_screen_store::Store::open(&support_dir(), Some("e2e")))
 }
 
-/// The e2e instance's `autonomy-e2e.json` of earlier versions. The app
-/// imported it once into its store and never reads it again: read the
-/// setting with `stored_autonomy`.
-pub fn autonomy_file() -> Result<PathBuf> {
-    if instance().as_deref() != Some("e2e") {
-        bail!("the Autonomy Mode file is written only for AGENTSCREEN_INSTANCE=e2e");
-    }
+/// The state folder, where the app keeps its sockets and stores.
+pub fn support_dir() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_default();
-    Ok(Path::new(&home).join("Library/Application Support/Agent Screen/autonomy-e2e.json"))
+    Path::new(&home).join("Library/Application Support/Agent Screen")
+}
+
+/// The e2e instance's record `R`, as its store holds it.
+pub fn e2e_record<R: agent_screen_store::Record>() -> Option<R> {
+    e2e_store().ok()?.get::<R>()
+}
+
+/// Give the e2e instance `record` before it starts, or no record for
+/// None, and return what its store held, for `put_back_record`.
+pub fn swap_record<R: agent_screen_store::Record>(record: Option<&R>) -> Result<Option<R>> {
+    let store = e2e_store()?;
+    let before = store.get::<R>();
+    let done = match record {
+        Some(record) => store.put(record),
+        None => store.remove::<R>(),
+    };
+    if !done {
+        bail!("couldn't write the e2e instance's {} record", R::KEY);
+    }
+    Ok(before)
+}
+
+/// Put back what `swap_record` found: the record, or none.
+pub fn put_back_record<R: agent_screen_store::Record>(before: Option<R>) {
+    let Ok(store) = e2e_store() else {
+        return;
+    };
+    match before {
+        Some(record) => store.put(&record),
+        None => store.remove::<R>(),
+    };
+}
+
+/// The user's own app's record `key`, its text and when it was written,
+/// read from its store read-only: a script never writes it, and a store
+/// that isn't there stays so.
+pub fn user_record(key: &str) -> Option<(String, i64)> {
+    agent_screen_store::Store::open(&support_dir(), None)
+        .dump()
+        .scopes
+        .into_iter()
+        .find(|s| s.scope == agent_screen_store::Scope::Instance)?
+        .rows
+        .into_iter()
+        .find(|r| r.key == key)
+        .map(|r| (r.value, r.updated_ms))
 }
 
 /// The Autonomy Mode record's text, verbatim.
@@ -130,18 +169,9 @@ pub fn set_autonomy_file(setting: &Value) -> Result<Option<String>> {
     Ok(before)
 }
 
-/// Put back what `set_autonomy_file` found. Without a record before, the
-/// default setting, which is what no record reads as.
+/// Put back what `set_autonomy_file` found: the record, or none.
 pub fn put_back_autonomy(before: Option<String>) {
-    let Ok(store) = e2e_store() else {
-        return;
-    };
-    let text = before.unwrap_or_else(|| {
-        agent_screen_model::autonomy::Setting::default()
-            .to_json()
-            .to_string()
-    });
-    store.put(&StoredAutonomy(text));
+    put_back_record(before.map(StoredAutonomy));
 }
 
 pub fn debug_app() -> PathBuf {

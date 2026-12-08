@@ -20,9 +20,10 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use agent_screen_model::report::Reports;
 use agent_screen_tests::{
     Control, Frame, McpClient, Value, capture, card_of, check, debug_pid, instance, json, now_ms,
-    out, run, sleep_ms, start_test_app, stop_test_app,
+    out, run, sleep_ms, start_test_app, stop_test_app, swap_record,
 };
 use anyhow::{Context, Result};
 
@@ -84,11 +85,10 @@ impl Mock {
     }
 }
 
-/// The test instance's saved reports: removed before and after, so the
+/// Remove the test instance's `reports` record, before and after, so the
 /// script starts with no consent and leaves none.
-fn state_file() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_default())
-        .join("Library/Application Support/Agent Screen/reports-e2e.json")
+fn forget_reports() -> Result<()> {
+    swap_record::<Reports>(None).map(drop)
 }
 
 fn main() -> ExitCode {
@@ -102,7 +102,7 @@ fn main() -> ExitCode {
         let _ = std::fs::remove_file(&opens);
         // The app reads both settings at start, so start one that has them.
         stop_test_app();
-        let _ = std::fs::remove_file(state_file());
+        forget_reports()?;
         start_test_app(&[
             ("AGENTSCREEN_GITHUB_API", &api),
             ("AGENTSCREEN_REPORT_OPENS", &opens.to_string_lossy()),
@@ -119,7 +119,7 @@ fn main() -> ExitCode {
         drop(control);
         // The next script gets an app without the mock and the test opener.
         stop_test_app();
-        let _ = std::fs::remove_file(state_file());
+        let _ = forget_reports();
         result
     })
 }

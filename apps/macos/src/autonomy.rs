@@ -10,8 +10,8 @@ use agent_screen_model::autonomy::{self, Kept, Mode, Setting, YoloEnd};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// The mode now, for threads that can't read `Core`: the event taps, the
 /// monitor, diagnostics.
@@ -50,9 +50,59 @@ fn load_setting() -> Setting {
     crate::state::store().get::<Setting>().unwrap_or_default()
 }
 
-fn save(setting: &Setting) {
+/// The setting's changes, counted: a save of one that isn't the latest is
+/// dropped, so a save that waited never writes back an older setting.
+static CHANGE: AtomicU64 = AtomicU64::new(0);
+/// Held while a save writes, so saves land in the order of their changes.
+static SAVING: Mutex<()> = Mutex::new(());
+/// Saves still running off the main thread, for `flush`.
+static PENDING: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// How long Stop waits for its save before the main thread goes on; the
+/// save finishes off it.
+const STOP_SAVE_WAIT: Duration = Duration::from_millis(100);
+
+/// Save `setting`, change `change`, unless a later change came since.
+fn save(setting: &Setting, change: u64) {
+    let _turn = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+    if CHANGE.load(Ordering::Acquire) != change {
+        return;
+    }
     if !crate::state::store().put(setting) {
         log::warn!("autonomy: couldn't save the setting");
+    }
+}
+
+/// Save off the calling thread, waiting at most `STOP_SAVE_WAIT` for it:
+/// the store may wait seconds for another process's lock, and Stop must
+/// never wait that long. The save goes on after the wait.
+fn save_soon(setting: Setting, change: u64) {
+    let (done, finished) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("autonomy-save".into())
+        .spawn(move || {
+            save(&setting, change);
+            let _ = done.send(());
+        });
+    match spawned {
+        Ok(handle) => {
+            if finished.recv_timeout(STOP_SAVE_WAIT).is_err() {
+                log::warn!("autonomy: the save is still waiting for the store");
+            }
+            let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            pending.retain(|h| !h.is_finished());
+            pending.push(handle);
+        }
+        Err(error) => log::warn!("autonomy: couldn't start the save: {error}"),
+    }
+}
+
+/// Wait for the saves still running, as the app quits, so a Stop just
+/// before the quit is what the next launch reads.
+pub fn flush() {
+    let pending = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+    for handle in pending {
+        let _ = handle.join();
     }
 }
 
@@ -326,6 +376,13 @@ impl Source {
     }
 }
 
+/// When `commit` saves.
+#[derive(Clone, Copy)]
+enum Save {
+    Now,
+    Soon,
+}
+
 /// The setting, in `Core`, and the Kept Windows of every session.
 pub struct Autonomy {
     pub setting: Setting,
@@ -367,14 +424,20 @@ impl Autonomy {
         });
     }
 
-    /// The one place a changed setting goes: saved, published to other
-    /// threads, and logged with `line`.
-    fn commit(&mut self, line: String) {
+    /// The one place a changed setting goes: published to other threads
+    /// first, so it takes effect at once, logged with `line`, then saved.
+    /// `Save::Soon` saves off the main thread, for what takes power away
+    /// (Stop, YOLO ending), which must never wait on the store.
+    fn commit(&mut self, line: String, when: Save) {
         self.since = Instant::now();
-        save(&self.setting);
         self.publish();
         log::info!("{line}");
         crate::lifecycle::line(&line);
+        let change = CHANGE.fetch_add(1, Ordering::AcqRel) + 1;
+        match when {
+            Save::Now => save(&self.setting, change),
+            Save::Soon => save_soon(self.setting.clone(), change),
+        }
     }
 
     fn mode_line(&self, before: Mode, source: Source) -> String {
@@ -394,7 +457,7 @@ impl Autonomy {
         if self.setting == old {
             return false;
         }
-        self.commit(self.mode_line(before, source));
+        self.commit(self.mode_line(before, source), Save::Now);
         true
     }
 
@@ -405,7 +468,7 @@ impl Autonomy {
             return false;
         }
         self.setting.stop();
-        self.commit(self.mode_line(before, source));
+        self.commit(self.mode_line(before, source), Save::Soon);
         true
     }
 
@@ -419,7 +482,7 @@ impl Autonomy {
             why.as_str(),
             self.mode().as_str()
         );
-        self.commit(line);
+        self.commit(line, Save::Soon);
         true
     }
 
@@ -429,11 +492,14 @@ impl Autonomy {
             return false;
         }
         self.setting.set_user_displays(on);
-        self.commit(format!(
-            "autonomy: allowUserDisplays -> {} ({})",
-            if on { "on" } else { "off" },
-            source.as_str()
-        ));
+        self.commit(
+            format!(
+                "autonomy: allowUserDisplays -> {} ({})",
+                if on { "on" } else { "off" },
+                source.as_str()
+            ),
+            Save::Now,
+        );
         true
     }
 
@@ -445,11 +511,14 @@ impl Autonomy {
             return false;
         }
         self.setting.set_unrestricted(on);
-        self.commit(format!(
-            "autonomy: unrestricted -> {} ({})",
-            if on { "on" } else { "off" },
-            source.as_str()
-        ));
+        self.commit(
+            format!(
+                "autonomy: unrestricted -> {} ({})",
+                if on { "on" } else { "off" },
+                source.as_str()
+            ),
+            Save::Now,
+        );
         true
     }
 

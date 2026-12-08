@@ -1,6 +1,7 @@
 //! The store through its interface: records on both scopes, writes from
 //! two handles at once, the legacy import, corruption and newer schemas.
 
+use agent_screen_model::autonomy::{Mode, Setting};
 use agent_screen_store::records::{DesktopPicture, Identities, SpacesNoticed, Transit};
 use agent_screen_store::{Health, Record, Scope, Store};
 use rusqlite::Connection;
@@ -57,6 +58,24 @@ fn round_trip(store: &Store) {
     assert!(store.put(&Shared("a".into())));
     store.update(|s: Shared| ((), Some(Shared(format!("{}b", s.0)))));
     assert_eq!(store.get::<Shared>(), Some(Shared("ab".into())));
+
+    assert!(store.put(&Removed(1)));
+    assert!(store.remove::<Removed>());
+    assert_eq!(store.get::<Removed>(), None);
+}
+
+#[derive(Default, Debug, PartialEq)]
+struct Removed(u64);
+
+impl Record for Removed {
+    const KEY: &'static str = "removed";
+    const SCOPE: Scope = Scope::Instance;
+    fn decode(text: &str) -> Option<Self> {
+        text.parse().ok().map(Removed)
+    }
+    fn encode(&self) -> String {
+        self.0.to_string()
+    }
 }
 
 #[test]
@@ -82,7 +101,7 @@ fn databases_are_private_to_the_user() {
     let store = Store::open(&dir, None);
     assert!(store.put(&Count(1)));
     assert!(store.put(&Shared("x".into())));
-    for name in ["state-default.sqlite3", "machine.sqlite3"] {
+    for name in ["state.sqlite3", "machine.sqlite3"] {
         let mode = std::fs::metadata(dir.join(name))
             .unwrap()
             .permissions()
@@ -225,10 +244,11 @@ fn rows(store: &Store, scope: Scope) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The rows `legacy` imports as they are: all but the stamped ledger.
 fn expected(instance: Option<&str>, scope: Scope) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = legacy(instance)
         .into_iter()
-        .filter(|(_, s, _, _)| *s == scope)
+        .filter(|(key, s, _, _)| *s == scope && *key != "ledger")
         .map(|(key, _, _, text)| {
             let text = if key == "spaces-noticed" { "{}" } else { text };
             (key.to_string(), text.to_string())
@@ -256,7 +276,17 @@ fn every_legacy_file_is_imported_verbatim() {
             Some(DesktopPicture("indigo".into()))
         );
         for scope in [Scope::Instance, Scope::Machine] {
-            assert_eq!(rows(&store, scope), expected(instance, scope), "{scope:?}");
+            let mut got = rows(&store, scope);
+            let ledger = got.iter().position(|(k, _)| k == "ledger");
+            if let Some(i) = ledger {
+                // The bare list keeps the file's time, as the ledger's
+                // pre-boot cutoff reads it.
+                let value: serde_json::Value = serde_json::from_str(&got.remove(i).1).unwrap();
+                assert_eq!(value["displays"], serde_json::json!([]));
+                assert!(value["savedMs"].as_u64().unwrap() > 0, "{value}");
+            }
+            assert_eq!(ledger.is_some(), scope == Scope::Instance);
+            assert_eq!(got, expected(instance, scope), "{scope:?}");
         }
         // The files stay, for a downgrade.
         for (_, _, name, _) in legacy(instance) {
@@ -350,6 +380,9 @@ fn a_database_it_cannot_make_lives_in_memory() {
     assert!(store.put(&Transit { on: false }));
     assert_eq!(store.get::<Transit>(), Some(Transit { on: false }));
     assert_eq!(store.dump().health(), Health::Volatile);
+    // Something is where the database goes: never a grant from a file
+    // beside it.
+    assert_eq!(store.get::<Setting>(), None);
     // The folder was left alone.
     assert!(dir.join("state-t.sqlite3").is_dir());
     let _ = std::fs::remove_dir_all(&dir);
@@ -428,4 +461,161 @@ fn a_state_folder_that_is_a_file_lives_in_memory() {
 fn an_update_job_must_not_use_the_store() {
     let store = Store::open_in_memory();
     store.update(|_: Count| (store.get::<Shared>(), None));
+}
+
+/// The Autonomy Mode an earlier version left in `autonomy-<i>.json`:
+/// Auto, with every block off.
+const GRANTING: &str = r#"{"mode":"auto","protected":[],"yoloEnded":null,"allowUserDisplays":true,"unrestricted":true}"#;
+
+#[test]
+fn a_revoked_autonomy_mode_is_not_brought_back_after_corruption() {
+    let dir = folder("revoked");
+    std::fs::write(dir.join("autonomy-t.json"), GRANTING).unwrap();
+    std::fs::write(dir.join("transit-t.json"), r#"{"on":true}"#).unwrap();
+    // The first database imports it.
+    let store = Store::open(&dir, Some("t"));
+    let first = store.get::<Setting>().unwrap();
+    assert_eq!(first.mode(), Mode::Auto);
+    assert!(first.unrestricted && first.user_displays);
+    // The user revokes all of it.
+    let mut revoked = first.clone();
+    revoked.stop();
+    revoked.set_unrestricted(false);
+    revoked.set_user_displays(false);
+    assert!(store.put(&revoked));
+    drop(store);
+
+    // The database is damaged; the stale file is still there.
+    std::fs::write(
+        dir.join("state-t.sqlite3"),
+        b"garbage, not a database at all, no",
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(dir.join("state-t.sqlite3-wal"));
+    let store = Store::open(&dir, Some("t"));
+    assert_eq!(store.get::<Transit>(), Some(Transit { on: true }));
+    assert_eq!(store.dump().scopes[0].health, Health::Recovered);
+    // No record: the app reads the default, which fails closed.
+    assert_eq!(store.get::<Setting>(), None);
+    let closed = Setting::default();
+    assert_eq!(closed.mode(), Mode::Ask);
+    assert!(!closed.unrestricted && !closed.user_displays);
+    drop(store);
+
+    // Nor on the next launch: the set-aside copy says a database was here.
+    let again = Store::open(&dir, Some("t"));
+    assert_eq!(again.get::<Setting>(), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_database_made_again_while_open_elsewhere_is_never_rebuilt_twice() {
+    let dir = folder("recover-race");
+    std::fs::write(dir.join("autonomy-t.json"), GRANTING).unwrap();
+    let path = dir.join("state-t.sqlite3");
+    let garbage = b"garbage, not a database at all, not one bit of it";
+    std::fs::write(&path, garbage).unwrap();
+
+    const HANDLES: usize = 8;
+    let barrier = std::sync::Barrier::new(HANDLES);
+    std::thread::scope(|s| {
+        for _ in 0..HANDLES {
+            s.spawn(|| {
+                let store = Store::open(&dir, Some("t"));
+                barrier.wait();
+                store.update(|c: Count| ((), Some(Count(c.0 + 1))));
+                assert_ne!(store.dump().scopes[0].health, Health::Volatile);
+            });
+        }
+    });
+    // Every handle wrote to the one database made anew: none was set
+    // aside after another handle used it.
+    let store = Store::open(&dir, Some("t"));
+    assert_eq!(store.get::<Count>(), Some(Count(HANDLES as u64)));
+    assert_eq!(store.get::<Setting>(), None);
+    let set_aside: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.contains(".corrupt-"))
+        .collect();
+    assert_eq!(set_aside.len(), 1, "{set_aside:?}");
+    assert_eq!(std::fs::read(dir.join(&set_aside[0])).unwrap(), garbage);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_users_app_and_an_instance_named_default_never_share_a_database() {
+    let dir = folder("default-name");
+    std::fs::write(dir.join("transit-default.json"), r#"{"on":true}"#).unwrap();
+    std::fs::write(dir.join("autonomy-default.json"), GRANTING).unwrap();
+    std::fs::write(dir.join("ledger.json"), "[]").unwrap();
+    std::fs::write(
+        dir.join("ledger-default.json"),
+        r#"{"savedMs":1,"displays":[]}"#,
+    )
+    .unwrap();
+
+    let user = Store::open(&dir, None);
+    let named = Store::open(&dir, Some("default"));
+    assert!(user.put(&Count(1)));
+    assert_eq!(named.get::<Count>(), None);
+    assert!(named.put(&Count(2)));
+    assert_eq!(user.get::<Count>(), Some(Count(1)));
+    assert!(dir.join("state.sqlite3").exists());
+    assert!(dir.join("state-default.sqlite3").exists());
+
+    // `<stem>-default.json` was the user's app's; `ledger-default.json`
+    // the named instance's alone.
+    assert_eq!(user.get::<Transit>(), Some(Transit { on: true }));
+    assert_eq!(user.get::<Setting>().unwrap().mode(), Mode::Auto);
+    assert_eq!(named.get::<Transit>(), None);
+    assert_eq!(named.get::<Setting>(), None);
+    let ledger = |store: &Store| {
+        rows(store, Scope::Instance)
+            .into_iter()
+            .find(|(k, _)| k == "ledger")
+            .map(|(_, v)| v)
+    };
+    assert_eq!(
+        ledger(&named).as_deref(),
+        Some(r#"{"savedMs":1,"displays":[]}"#)
+    );
+    assert!(ledger(&user).unwrap().contains("\"displays\":[]"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_existing_readable_database_is_made_private_on_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = folder("tighten");
+    let store = Store::open(&dir, None);
+    assert!(store.put(&Count(1)));
+    drop(store);
+    let path = dir.join("state.sqlite3");
+    for name in ["state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm"] {
+        let file = dir.join(name);
+        if file.exists() {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+    let store = Store::open(&dir, None);
+    assert_eq!(store.get::<Count>(), Some(Count(1)));
+    for name in ["state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm"] {
+        let file = dir.join(name);
+        if file.exists() {
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
+        }
+    }
+    assert!(path.exists());
+
+    // A state folder that isn't there is made the user's alone.
+    let nested = dir.join("made/here");
+    assert!(Store::open(&nested, None).put(&Count(1)));
+    for folder in [dir.join("made"), nested] {
+        let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{}", folder.display());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

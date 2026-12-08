@@ -1,6 +1,7 @@
 //! Agent Screen's saved state (ADR 0035): one SQLite database per instance,
-//! `state-<instance>.sqlite3`, and one for the Mac, `machine.sqlite3`, in
-//! the state folder. Each holds records by key, a value of text each.
+//! `state.sqlite3` for the user's own app and `state-<instance>.sqlite3`
+//! for a named one, and one for the Mac, `machine.sqlite3`, in the state
+//! folder. Each holds records by key, a value of text each.
 //!
 //! A caller names a record by its type (`Record`) and gets, puts or
 //! updates it. `update` holds the database's write lock from the read
@@ -11,8 +12,9 @@
 //! write it can't make returns false, and an `update` it can't run gets
 //! the record's default and drops the write. A database that is corrupt is
 //! set aside as `*.corrupt-<unix>` and made anew from the JSON files the
-//! app kept before; one that can't be made at all lives in memory for this
-//! launch (`Health::Volatile`).
+//! app kept before, except the records that grant agents permissions; one
+//! that can't be made at all lives in memory for this launch
+//! (`Health::Volatile`).
 //!
 //! The JSON files of earlier versions are imported verbatim, once, when a
 //! database is made, and left on disk: a downgraded app still finds them,
@@ -25,13 +27,14 @@ use serde_json::{Value, json};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Which database a record lives in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
-    /// This instance's: `state-<instance>.sqlite3`, `state-default.sqlite3`
-    /// for the user's own app. The e2e instance never writes the user's.
+    /// This instance's: `state-<instance>.sqlite3`, `state.sqlite3` for
+    /// the user's own app, as `control-<instance>.sock` and `control.sock`.
+    /// The e2e instance never writes the user's.
     Instance,
     /// Every instance's: `machine.sqlite3`, for what WindowServer and
     /// ColorSync keep for the whole Mac.
@@ -158,8 +161,16 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS record (
     updated_ms INTEGER NOT NULL
 ) WITHOUT ROWID;";
 
-/// How long a write waits for another process's.
+/// How long a write waits for another process's, once the database is
+/// open.
 const BUSY: Duration = Duration::from_millis(5000);
+/// How long one try at opening a database waits for another process's
+/// lock, and how long all tries at it take at most.
+const OPEN_BUSY: Duration = Duration::from_millis(200);
+const OPEN_DEADLINE: Duration = Duration::from_millis(2000);
+/// How long a process waits for another to finish setting a corrupt
+/// database aside and making it anew.
+const RECOVER_WAIT: Duration = Duration::from_millis(5000);
 
 /// The app's state, in two SQLite databases opened on first use.
 pub struct Store {
@@ -190,54 +201,66 @@ struct Legacy {
     path: PathBuf,
     /// The file's being there is the record, as `{}`.
     presence: bool,
+    /// The record grants agents permissions (the Autonomy Mode). It is
+    /// imported only into a database made for the first time, never into
+    /// one made again after corruption or kept in memory beside one that
+    /// exists: a stale file must not bring back what the user revoked.
+    grants: bool,
+    /// A bare JSON list is kept as `{"savedMs": <file's mtime>,
+    /// "displays": <list>}`, so the ledger keeps the time that tells a
+    /// ledger from before the Mac booted.
+    stamp: bool,
 }
 
 /// Where earlier versions kept each record, by scope, for `instance`.
+/// Some files had no suffix for the user's own app (`ledger.json`); the
+/// others were named `default` for it (`autonomy-default.json`). Those are
+/// the user's app's, so an instance named `default` imports only the files
+/// that were its own alone (`ledger-default.json`).
 fn legacy_files(dir: &Path, scope: Scope, instance: Option<&str>) -> Vec<Legacy> {
-    let named = instance.unwrap_or("default");
-    // Some files had no suffix for the user's own app.
+    let named = |stem: &str, ext: &str| match instance {
+        Some("default") => None,
+        Some(i) => Some(format!("{stem}-{i}{ext}")),
+        None => Some(format!("{stem}-default{ext}")),
+    };
     let bare = |stem: &str| match instance {
         Some(i) => format!("{stem}-{i}.json"),
         None => format!("{stem}.json"),
     };
-    let files: Vec<(&'static str, String, bool)> = match scope {
+    let files: Vec<(&'static str, Option<String>, bool)> = match scope {
         Scope::Instance => vec![
-            ("autonomy", format!("autonomy-{named}.json"), false),
-            ("transit", format!("transit-{named}.json"), false),
-            ("reports", format!("reports-{named}.json"), false),
-            (
-                "update-channel",
-                format!("update-channel-{named}.json"),
-                false,
-            ),
-            ("update-told", format!("update-{named}.json"), false),
+            ("autonomy", named("autonomy", ".json"), false),
+            ("transit", named("transit", ".json"), false),
+            ("reports", named("reports", ".json"), false),
+            ("update-channel", named("update-channel", ".json"), false),
+            ("update-told", named("update", ".json"), false),
             (
                 "dismissed-phones",
-                format!("dismissed-phones-{named}.json"),
+                named("dismissed-phones", ".json"),
                 false,
             ),
-            ("spaces-noticed", format!("spaces-noticed-{named}"), true),
-            (
-                "desktop-picture",
-                format!("desktop-picture-{named}.txt"),
-                false,
-            ),
-            ("serials", bare("serials"), false),
-            ("bad-units", bare("bad-units"), false),
-            ("mirrors", bare("mirrors"), false),
-            ("ledger", bare("ledger"), false),
+            ("spaces-noticed", named("spaces-noticed", ""), true),
+            ("desktop-picture", named("desktop-picture", ".txt"), false),
+            ("serials", Some(bare("serials")), false),
+            ("bad-units", Some(bare("bad-units")), false),
+            ("mirrors", Some(bare("mirrors")), false),
+            ("ledger", Some(bare("ledger")), false),
         ],
         Scope::Machine => vec![
-            ("arrangements", "arrangements.json".into(), false),
-            ("identities", "identities.json".into(), false),
+            ("arrangements", Some("arrangements.json".into()), false),
+            ("identities", Some("identities.json".into()), false),
         ],
     };
     files
         .into_iter()
-        .map(|(key, name, presence)| Legacy {
-            key,
-            path: dir.join(name),
-            presence,
+        .filter_map(|(key, name, presence)| {
+            Some(Legacy {
+                key,
+                path: dir.join(name?),
+                presence,
+                grants: key == "autonomy",
+                stamp: key == "ledger",
+            })
         })
         .collect()
 }
@@ -285,9 +308,14 @@ fn now_ms() -> i64 {
 
 impl Store {
     /// The databases for `instance` (None for the user's own app) in
-    /// `dir`. Opens nothing yet, so it never fails.
+    /// `dir`. Opens nothing yet, so it never fails. An instance named
+    /// `default` is not the user's app: it has its own database, as it has
+    /// its own socket.
     pub fn open(dir: &Path, instance: Option<&str>) -> Store {
-        let name = format!("state-{}.sqlite3", instance.unwrap_or("default"));
+        let name = match instance {
+            Some(instance) => format!("state-{instance}.sqlite3"),
+            None => "state.sqlite3".to_string(),
+        };
         let part = |scope, path: PathBuf| Part {
             scope,
             place: Place::Disk {
@@ -342,6 +370,17 @@ impl Store {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 write(&tx, R::KEY, &value)?;
                 tx.commit()
+            })
+            .is_some()
+    }
+
+    /// Remove the record. False when it couldn't be removed.
+    pub fn remove<R: Record>(&self) -> bool {
+        not_in_job();
+        debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
+        self.part(R::SCOPE)
+            .with(R::KEY, |conn| {
+                conn.execute("DELETE FROM record WHERE key = ?1", [R::KEY])
             })
             .is_some()
     }
@@ -416,40 +455,31 @@ impl Part {
 
     fn open(&self) -> Opened {
         let (path, legacy) = match &self.place {
-            Place::Memory => return volatile(&[], Health::Ok),
+            Place::Memory => return volatile(&[], Health::Ok, Import::All),
             Place::Disk { path, legacy } => (path, legacy),
         };
-        match open_retrying(path, legacy) {
+        match open_retrying(path, legacy, false) {
             Ok(conn) => Opened {
                 conn,
                 health: Health::Ok,
             },
             Err(Failure::Corrupt(why)) => {
-                log::warn!(
-                    "store: {} is corrupt ({why}); setting it aside",
-                    path.display()
-                );
-                quarantine(path);
-                match open_retrying(path, legacy) {
-                    Ok(conn) => Opened {
-                        conn,
-                        health: Health::Recovered,
-                    },
-                    Err(error) => {
-                        log::warn!(
-                            "store: {} again: {error:?}; in memory for this launch",
-                            path.display()
-                        );
-                        volatile(legacy, Health::Volatile)
-                    }
-                }
+                log::warn!("store: {} is corrupt ({why})", path.display());
+                recover(path, legacy)
             }
             Err(Failure::Other(error)) => {
                 log::warn!(
                     "store: {}: {error}; in memory for this launch",
                     path.display()
                 );
-                volatile(legacy, Health::Volatile)
+                // The file may hold what the user chose since the legacy
+                // files were written: never a grant from them beside it.
+                let import = if path.exists() || set_aside_exists(path) {
+                    Import::NoGrants
+                } else {
+                    Import::All
+                };
+                volatile(legacy, Health::Volatile, import)
             }
         }
     }
@@ -516,7 +546,7 @@ enum Failure {
     /// SQLite says the file is no database or a damaged one.
     Corrupt(String),
     /// Anything else: permissions, a full disk, another process holding
-    /// the lock past `BUSY`. The file may be fine, so it stays.
+    /// the lock past the deadline. The file may be fine, so it stays.
     Other(String),
 }
 
@@ -531,33 +561,126 @@ impl From<rusqlite::Error> for Failure {
     }
 }
 
-/// `open_disk`, again a few times on a failure that isn't corruption:
-/// two processes opening a new database at once may both try to switch it
-/// to WAL, and SQLite answers one of them busy at once rather than wait,
-/// since waiting could deadlock.
-fn open_retrying(path: &Path, legacy: &[Legacy]) -> Result<Connection, Failure> {
+/// Which legacy files a new database takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Import {
+    All,
+    /// All but the records that grant permissions (`Legacy::grants`).
+    NoGrants,
+}
+
+/// Set the corrupt database at `path` aside and make it anew, one process
+/// at a time: under an exclusive `flock` on `<name>.recover.lock`, the
+/// database is checked again first, and one another process made anew
+/// meanwhile is used as it is, with its `-wal` and `-shm`.
+fn recover(path: &Path, legacy: &[Legacy]) -> Opened {
+    let Some(_lock) = recover_lock(path) else {
+        log::warn!(
+            "store: another process is still recovering {}; in memory for this launch",
+            path.display()
+        );
+        return volatile(legacy, Health::Volatile, Import::NoGrants);
+    };
+    match open_retrying(path, legacy, true) {
+        Ok(conn) => {
+            log::info!("store: {} was made anew meanwhile", path.display());
+            return Opened {
+                conn,
+                health: Health::Recovered,
+            };
+        }
+        Err(Failure::Corrupt(_)) => {}
+        Err(Failure::Other(error)) => {
+            log::warn!(
+                "store: {}: {error}; in memory for this launch",
+                path.display()
+            );
+            return volatile(legacy, Health::Volatile, Import::NoGrants);
+        }
+    }
+    log::warn!("store: setting {} aside", path.display());
+    quarantine(path);
+    match open_retrying(path, legacy, true) {
+        Ok(conn) => Opened {
+            conn,
+            health: Health::Recovered,
+        },
+        Err(error) => {
+            log::warn!(
+                "store: {} again: {error:?}; in memory for this launch",
+                path.display()
+            );
+            volatile(legacy, Health::Volatile, Import::NoGrants)
+        }
+    }
+}
+
+/// The exclusive lock for recovering `path`, held until the file drops.
+/// None after `RECOVER_WAIT`.
+fn recover_lock(path: &Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut name = path.file_name()?.to_os_string();
+    name.push(".recover.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path.with_file_name(name))
+        .ok()?;
+    let deadline = Instant::now() + RECOVER_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(file),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// `open_disk`, again on a failure that isn't corruption until
+/// `OPEN_DEADLINE`: two processes opening a new database at once may both
+/// try to switch it to WAL, and SQLite answers one of them busy at once
+/// rather than wait, since waiting could deadlock. `recovering` when the
+/// database is made again after corruption.
+fn open_retrying(path: &Path, legacy: &[Legacy], recovering: bool) -> Result<Connection, Failure> {
+    let deadline = Instant::now() + OPEN_DEADLINE;
     let mut tries = 0;
     loop {
-        match open_disk(path, legacy) {
-            Err(Failure::Other(_)) if tries < 10 => {
+        match open_disk(path, legacy, recovering, deadline) {
+            Err(Failure::Other(_)) if Instant::now() < deadline => {
                 tries += 1;
-                std::thread::sleep(Duration::from_millis(20 * tries));
+                let left = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(Duration::from_millis(20 * tries).min(left));
             }
             done => return done,
         }
     }
 }
 
-fn open_disk(path: &Path, legacy: &[Legacy]) -> Result<Connection, Failure> {
+fn open_disk(
+    path: &Path,
+    legacy: &[Legacy],
+    recovering: bool,
+    deadline: Instant,
+) -> Result<Connection, Failure> {
+    let other = |e: std::io::Error| Failure::Other(e.to_string());
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| Failure::Other(e.to_string()))?;
+        make_private_dir(dir).map_err(other)?;
     }
-    create_private(path).map_err(|e| Failure::Other(e.to_string()))?;
+    create_private(path).map_err(other)?;
+    tighten(path);
     let mut conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.busy_timeout(BUSY)?;
+    // A short wait while opening, so all tries stay within the deadline;
+    // the long one once the database is in use.
+    let left = deadline.saturating_duration_since(Instant::now());
+    conn.busy_timeout(OPEN_BUSY.min(left).max(Duration::from_millis(1)))?;
     let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
     if !mode.eq_ignore_ascii_case("wal") {
         log::warn!("store: {} journal mode is {mode}", path.display());
@@ -567,8 +690,28 @@ fn open_disk(path: &Path, legacy: &[Legacy]) -> Result<Connection, Failure> {
     if check != "ok" {
         return Err(Failure::Corrupt(check));
     }
-    migrate(&mut conn, legacy)?;
+    let import = if recovering || set_aside_exists(path) {
+        Import::NoGrants
+    } else {
+        Import::All
+    };
+    migrate(&mut conn, legacy, import)?;
+    conn.busy_timeout(BUSY)?;
+    for sidecar in ["-wal", "-shm"] {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(sidecar);
+        tighten(Path::new(&name));
+    }
     Ok(conn)
+}
+
+/// The state folder, made only the user can open it when it isn't there.
+fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
 }
 
 /// The database file, made only the user can read it before SQLite opens
@@ -587,10 +730,44 @@ fn create_private(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// A file others may read or write, such as a database an earlier build or
+/// a copy left readable, made the user's alone. Folders are left alone.
+fn tighten(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if !meta.is_file() || meta.permissions().mode() & 0o077 == 0 {
+        return;
+    }
+    if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        log::warn!("store: make {} private: {error}", path.display());
+    }
+}
+
+/// Whether a corrupt copy of `path` was set aside: the database existed
+/// before, whatever is at `path` now.
+fn set_aside_exists(path: &Path) -> bool {
+    let (Some(name), Some(dir)) = (path.file_name().and_then(|n| n.to_str()), path.parent()) else {
+        return false;
+    };
+    let prefix = format!("{name}.corrupt-");
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|f| f.starts_with(&prefix))
+        })
+}
+
 /// A database in memory, with the legacy files imported, for this launch.
-fn volatile(legacy: &[Legacy], health: Health) -> Opened {
+fn volatile(legacy: &[Legacy], health: Health, import: Import) -> Opened {
     let mut conn = Connection::open_in_memory().expect("SQLite opens a database in memory");
-    if let Err(error) = migrate(&mut conn, legacy) {
+    if let Err(error) = migrate(&mut conn, legacy, import) {
         log::warn!("store: in memory: {error}");
     }
     Opened { conn, health }
@@ -599,7 +776,7 @@ fn volatile(legacy: &[Legacy], health: Health) -> Opened {
 /// Make the schema and import the legacy files, once. The version is read
 /// again under the write lock: another process may have done it meanwhile.
 /// A newer version than this one is left alone.
-fn migrate(conn: &mut Connection, legacy: &[Legacy]) -> rusqlite::Result<()> {
+fn migrate(conn: &mut Connection, legacy: &[Legacy], import: Import) -> rusqlite::Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version >= VERSION {
         return Ok(());
@@ -609,7 +786,7 @@ fn migrate(conn: &mut Connection, legacy: &[Legacy]) -> rusqlite::Result<()> {
     if version < VERSION {
         tx.execute_batch(SCHEMA)?;
         if version == 0 {
-            import(&tx, legacy)?;
+            import_legacy(&tx, legacy, import)?;
         }
         tx.pragma_update(None, "user_version", VERSION)?;
     }
@@ -617,9 +794,13 @@ fn migrate(conn: &mut Connection, legacy: &[Legacy]) -> rusqlite::Result<()> {
 }
 
 /// Each legacy file's text, verbatim, under its key, unless the key has a
-/// record already.
-fn import(conn: &Connection, legacy: &[Legacy]) -> rusqlite::Result<()> {
+/// record already. A grant only on `Import::All`; a stamped file's bare
+/// list with its modification time.
+fn import_legacy(conn: &Connection, legacy: &[Legacy], import: Import) -> rusqlite::Result<()> {
     for file in legacy {
+        if file.grants && import == Import::NoGrants {
+            continue;
+        }
         let text = if file.presence {
             file.path.exists().then(|| "{}".to_string())
         } else {
@@ -631,6 +812,12 @@ fn import(conn: &Connection, legacy: &[Legacy]) -> rusqlite::Result<()> {
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or_else(now_ms, |d| d.as_millis() as i64);
+        let text = match serde_json::from_str::<Value>(&text) {
+            Ok(list @ Value::Array(_)) if file.stamp => {
+                json!({ "savedMs": at, "displays": list }).to_string()
+            }
+            _ => text,
+        };
         conn.execute(
             "INSERT OR IGNORE INTO record (key, value, seal, updated_ms) VALUES (?1, ?2, NULL, ?3)",
             rusqlite::params![file.key, text, at],
@@ -657,16 +844,18 @@ fn write(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
 }
 
 /// Set a corrupt database aside as `<name>.corrupt-<unix>`, with its
-/// `-wal` and `-shm`, keeping only the newest such copy.
+/// `-wal` and `-shm`, keeping only the newest such copy. The `-wal` and
+/// `-shm` go first: a process opening `<name>` anew must never find the
+/// old `-wal` beside it and replay it.
 fn quarantine(path: &Path) {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return;
     };
     let Some(dir) = path.parent() else { return };
     let stems = [
-        name.to_string(),
         format!("{name}-wal"),
         format!("{name}-shm"),
+        name.to_string(),
     ];
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let file = entry.file_name();
