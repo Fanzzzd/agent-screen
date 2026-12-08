@@ -15,14 +15,16 @@
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e updatecard
 //!
-//! Makes 1 display. The card shows on your screen for a few seconds. Skips
-//! while Calculator runs, since it may be yours; quits it after.
+//! The card drops on a stage display, out of your sight; the stage stands
+//! in for your screen and holds no install. Makes 3 displays: a stage
+//! before and after the restart, and the agent's. Skips while
+//! Calculator runs, since it may be yours; quits it after.
 
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_screen_tests::{
-    Control, McpClient, check, instance, json, quit_app, run, running, skip, sleep_ms,
+    Control, McpClient, check, instance, json, open_stage, quit_app, run, running, skip, sleep_ms,
     start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
@@ -77,6 +79,7 @@ fn test() -> Result<()> {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let version = format!("9.{secs}.0");
     let control = Control::connect()?;
+    open_stage(&control)?;
     let client = McpClient::start(&[])?;
     let made = client.call("create_display", json!({ "width": 1280, "height": 800 }))?;
     let id = made.display_id().context("display id")?;
@@ -170,6 +173,7 @@ fn test() -> Result<()> {
     stop_test_app();
     start_test_app(ENV)?;
     let control = Control::connect()?;
+    open_stage(&control)?;
     control.call("debugUpdateReady", json!({ "version": version }))?;
     // Before the install watch's second check.
     sleep_ms(600);

@@ -363,7 +363,7 @@ pub const SCRIPTS: &[Script] = &[
     script("recording", &[Recording], Core, Hook, 1),
     script("reopened", &[Windows], Full, Agent, 1).hands_off(),
     script("reportissue", &[Settings], Full, Hook, 0).hands_off(),
-    script("spacescard", &[Settings], Full, Hook, 0).hands_off(),
+    script("spacescard", &[Settings], Full, Hook, 1),
     script("spacemove", &[Displays, Windows], Full, Hook, 2).hands_off(),
     script("reviewtyping", &[ViewerInput, Displays], Core, Real, 2).hands_off(),
     script("requestcontrol", &[Takeover], Full, Hook, 1).hands_off(),
@@ -386,6 +386,11 @@ pub const SCRIPTS: &[Script] = &[
     script("settings", &[Settings], Core, Hook, 0).hands_off().env(&[("E2E_NOW", "1")]),
     script("shared", &[AgentInput], Full, Hook, 1).hands_off(),
     script("sharedbrowser", &[AgentInput, Browser, Elements, InputQueue], Full, Real, 1).hands_off(),
+    script("shotdiff", &[], Full, Agent, 0)
+        .no_app()
+        .manual("a tool: it compares two folders `shots` wrote, with no app"),
+    script("shots", &[], Full, Hook, 1)
+        .manual("a tool: it captures the app's surfaces for review and shotdiff"),
     script("signupcontrols", &[Elements, Browser], Full, Agent, 1),
     script("slowwindow", &[Windows, Browser], Full, Agent, 1).hands_off(),
     script("smoke", &[AgentInput, Screenshots], Full, Agent, 1).no_app().manual(NEEDS_APP),
@@ -407,7 +412,7 @@ pub const SCRIPTS: &[Script] = &[
     script("transitdock", &[WindowAccess, Windows, Displays], Full, Real, 3).hands_off(),
     script("typedrops", &[AgentInput, Browser], Full, Agent, 1),
     script("unmirror", &[Displays], Full, Agent, 4).hands_off(),
-    script("updatecard", &[Displays], Full, Hook, 1).hands_off(),
+    script("updatecard", &[Displays], Full, Hook, 3),
     script("updatechannel", &[Settings], Full, Hook, 0).hands_off(),
     script("updatewait", &[Displays], Full, Agent, 1),
     script("phonescreen", &[Phones, Takeover], Core, Hook, 0).hands_off(),

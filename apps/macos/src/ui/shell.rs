@@ -116,6 +116,9 @@ pub fn shown_client(name: &str) -> String {
 /// `Shell::agents_busy` for a Connect of every detected client.
 const ALL_CLIENTS: &str = "all";
 
+/// Tests: the session whose display may become the stage (`open_stage`).
+const STAGE_SESSION: &str = "stage";
+
 /// Where the Agents section reads and writes clients' configs: the home
 /// AGENTSCREEN_AGENTS_HOME names in a build with test hooks, so a test
 /// never touches the user's configs; otherwise this user's.
@@ -6328,11 +6331,16 @@ impl Shell {
                 }
             }
             "stage" => {
+                if id != 0 {
+                    self.check_stage(id, cx)?;
+                }
                 #[cfg(debug_assertions)]
                 if let Some(old) = self.stage {
                     cg::clear_user_stage(old);
                 }
                 self.stage = (id != 0).then_some(id);
+                let uses = self.display_uses(cx);
+                update::set_agents_using(agent_screen_model::update::agents_using(&uses));
             }
             "select" => self.select(id, cx),
             "quit" => self.quit(cx),
@@ -7694,11 +7702,15 @@ impl Shell {
             .viewer_open
             .then_some(self.viewer_phone.as_ref())
             .flatten();
+        // A test's stage stands in for the user's screen: no agent uses it.
+        // Only the display a script made for it counts, never a real one.
+        let stage = self.test_stage(cx);
         let core = self.core.read(cx);
         let displays = core
             .displays
             .list
             .iter()
+            .filter(|d| Some(d.id) != stage)
             .map(|d| agent_screen_model::update::DisplayUse {
                 agent: d.is_live(),
                 user_made: d.owner.is_none() && !d.is_ended(),
@@ -7972,19 +7984,14 @@ impl Shell {
         if activate {
             cx.set_activation_policy(gpui::ActivationPolicy::Regular);
         }
-        let visible = cx
-            .primary_display()
-            .map(|d| d.bounds().size)
-            .unwrap_or(size(
-                px(super::displays::WIDTH),
-                px(super::displays::HEIGHT),
-            ));
-        let fitted = size(
-            px(super::displays::WIDTH).min(visible.width - px(40.)),
-            px(super::displays::HEIGHT).min(visible.height - px(80.)),
+        let (display_id, bounds) = self.window_home(
+            size(px(super::displays::WIDTH), px(super::displays::HEIGHT)),
+            size(px(40.), px(80.)),
+            cx,
         );
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, fitted, cx))),
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
             titlebar: Some(TitlebarOptions {
                 title: Some(t("Displays", "显示器").into()),
                 appears_transparent: true,
@@ -8043,6 +8050,97 @@ impl Shell {
             .ok()
     }
 
+    /// Where Settings, Recordings or the Displays window opens: centered
+    /// on the stage while a test set one, out of the user's sight, or on
+    /// the main screen. `wanted` shrinks to leave `room` free on that screen.
+    fn window_home(
+        &self,
+        wanted: gpui::Size<gpui::Pixels>,
+        room: gpui::Size<gpui::Pixels>,
+        cx: &App,
+    ) -> (Option<gpui::DisplayId>, Bounds<gpui::Pixels>) {
+        let display = self
+            .stage
+            .map(|id| gpui::DisplayId::new(id as u64))
+            .filter(|id| cx.find_display(*id).is_some());
+        let screen = display
+            .and_then(|id| cx.find_display(id))
+            .or_else(|| cx.primary_display())
+            .map(|d| d.bounds().size);
+        let fitted = screen.map_or(wanted, |screen| {
+            size(
+                wanted.width.min(screen.width - room.width),
+                wanted.height.min(screen.height - room.height),
+            )
+        });
+        (display, Bounds::centered(display, fitted, cx))
+    }
+
+    #[cfg(debug_assertions)]
+    /// Tests: close every window and panel the shell shows, and drop what
+    /// previews put up, so the next ones open anew in the language and
+    /// appearance `debugLocale` and `debugAppearance` set: an open window
+    /// keeps its title. Real requests stay, and their cards come back on
+    /// the next sync.
+    pub fn close_all_for_snapshot(&mut self, cx: &mut Context<Self>) {
+        self.hide_peek(cx);
+        if self.viewer_open {
+            self.close_viewer(By::User, cx);
+        }
+        self.close_picker(true, cx);
+        self.close_setup(cx);
+        for handle in [
+            self.recordings.take().map(gpui::AnyWindowHandle::from),
+            self.displays.take().map(gpui::AnyWindowHandle::from),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            });
+        }
+        self.dismiss_device_card(cx);
+        if self.spaces_preview {
+            self.dismiss_spaces_card(cx);
+        }
+        if self.crash_preview {
+            self.dismiss_crash(cx);
+        }
+        for id in self.report_previews.clone() {
+            self.decline_report(id, cx);
+        }
+        while let Some(display) = self.notices.front().map(|n| n.display) {
+            self.notices.dismiss(display);
+        }
+        self.update_later(cx);
+        if !self.dock_windows_open() {
+            leave_dock(cx);
+        }
+        self.reset_help_card(cx);
+        self.sync_card(cx);
+    }
+
+    #[cfg(debug_assertions)]
+    /// Hide the Help Card and forget what it showed, so the next sync
+    /// draws it anew for a request still open, in the new language.
+    fn reset_help_card(&mut self, cx: &mut Context<Self>) {
+        let Some((card, window)) = self.card.clone() else {
+            return;
+        };
+        if let Some((old, _, _)) = self.card_shown.take() {
+            self.streams
+                .update(cx, |s, cx| s.want(old, "card", 0, (0, 0), cx));
+        }
+        if matches!(self.card_phone, Some(PhoneCard::Help(_))) {
+            self.stop_phone_subscriber("card", cx);
+        }
+        self.card_phone = None;
+        self.card_input = false;
+        let _ = card.update(cx, |card, window, cx| card.close_reply(window, cx));
+        native::order_out(&window);
+    }
+
     fn open_recordings(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.recordings
             && handle
@@ -8053,12 +8151,11 @@ impl Shell {
             return;
         }
         cx.set_activation_policy(gpui::ActivationPolicy::Regular);
+        let (display_id, bounds) =
+            self.window_home(size(px(1060.), px(680.)), size(px(0.), px(0.)), cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(1060.), px(680.)),
-                cx,
-            ))),
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
             titlebar: Some(TitlebarOptions {
                 title: Some(t("Recordings", "录制列表").into()),
                 ..Default::default()
@@ -8092,9 +8189,14 @@ impl Shell {
         cx.set_activation_policy(gpui::ActivationPolicy::Regular);
         let weak = cx.entity().downgrade();
         let status = self.permissions;
-        let bounds = Bounds::centered(None, size(px(setup::WIDTH), px(setup::HEIGHT)), cx);
+        let (display_id, bounds) = self.window_home(
+            size(px(setup::WIDTH), px(setup::HEIGHT)),
+            size(px(0.), px(0.)),
+            cx,
+        );
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
             titlebar: Some(TitlebarOptions {
                 title: Some(t("Agent Screen Settings", "Agent Screen 设置").into()),
                 appears_transparent: true,
@@ -9484,9 +9586,57 @@ impl Shell {
 
     // MARK: Handover
 
+    /// Tests: the stage, while it is still the display a script made for
+    /// it as session `stage` on an isolated instance, and the agent hasn't
+    /// ended it. None for anything else.
     #[cfg(debug_assertions)]
-    pub fn stage_display(&self) -> Option<DisplayId> {
-        self.stage
+    pub fn stage_display(&self, cx: &App) -> Option<DisplayId> {
+        let id = self.test_stage(cx)?;
+        let core = self.core.read(cx);
+        core.displays
+            .get(id)
+            .is_some_and(|d| d.is_live() && self.known.contains(&id))
+            .then_some(id)
+    }
+
+    /// Tests: the stage, while `debugShow stage` named a virtual display
+    /// that session `stage` made. Ended or not: a script may end it.
+    fn test_stage(&self, cx: &App) -> Option<DisplayId> {
+        let id = self.stage?;
+        let core = self.core.read(cx);
+        let d = core.displays.get(id)?;
+        let made_for_stage = d
+            .owner
+            .as_ref()
+            .is_some_and(|o| o.session_key == STAGE_SESSION);
+        (d.kind == crate::model::DisplayKind::Virtual && made_for_stage).then_some(id)
+    }
+
+    /// Tests: Err unless display `id` may become the stage: a live virtual
+    /// Agent Display of this isolated instance that session `stage` made
+    /// (`open_stage`). Never one of the user's screens or an agent's
+    /// display, which the update gate and panels must keep seeing as such.
+    fn check_stage(&self, id: DisplayId, cx: &App) -> Result<(), String> {
+        if agent_screen_mcp::endpoint::instance().is_none() {
+            return Err("a stage needs an isolated instance (AGENTSCREEN_INSTANCE)".into());
+        }
+        let core = self.core.read(cx);
+        let d = core
+            .displays
+            .get(id)
+            .ok_or_else(|| format!("no display {id}"))?;
+        if d.kind != crate::model::DisplayKind::Virtual || !self.known.contains(&id) {
+            return Err(format!("display {id} is not an Agent Display"));
+        }
+        if !d.is_live() {
+            return Err(format!("display {id} has ended"));
+        }
+        if d.owner.as_ref().map(|o| o.session_key.as_str()) != Some(STAGE_SESSION) {
+            return Err(format!(
+                "display {id} wasn't made by session {STAGE_SESSION}"
+            ));
+        }
+        Ok(())
     }
 
     /// Place one of the user's windows onto a display, remembering where

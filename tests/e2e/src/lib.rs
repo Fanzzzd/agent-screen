@@ -11,6 +11,7 @@ pub mod manifest;
 pub mod mcp;
 pub mod plan;
 pub mod select;
+pub mod visual;
 
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -1177,6 +1178,38 @@ pub fn skip(reason: &str) -> ! {
     }
     finish_sign(Outcome::Skipped(reason));
     std::process::exit(0);
+}
+
+/// The lock runs of the isolated e2e instance take, as `lockf` does.
+pub const E2E_LOCK: &str = "/tmp/agent-screen-e2e.lock";
+
+/// Take `E2E_LOCK` for the life of the returned file, waiting while
+/// another run holds it, so two runs never share the e2e app. None when
+/// `AGENTSCREEN_E2E_LOCKED=1` says a caller holds it already (as
+/// `lockf /tmp/agent-screen-e2e.lock …` around this run does, which would
+/// otherwise wait on itself forever).
+pub fn hold_e2e_lock() -> Result<Option<std::fs::File>> {
+    if std::env::var("AGENTSCREEN_E2E_LOCKED").is_ok_and(|v| v == "1") {
+        return Ok(None);
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(E2E_LOCK)
+        .with_context(|| format!("open {E2E_LOCK}"))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            eprintln!(
+                "waiting for {E2E_LOCK}: another e2e run holds it. If this run is under lockf on that file already, set AGENTSCREEN_E2E_LOCKED=1"
+            );
+            file.lock().with_context(|| format!("lock {E2E_LOCK}"))?;
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("lock {E2E_LOCK}"));
+        }
+    }
+    Ok(Some(file))
 }
 
 /// Run a script's body under the sign, then report: "all passed" or the

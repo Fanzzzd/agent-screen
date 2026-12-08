@@ -33,6 +33,18 @@ pub(super) async fn handle(
     if !enabled() {
         return None;
     }
+    // debugLocale, debugAppearance and debugSnapshot: the e2e instance's
+    // visual snapshots, in debug builds only.
+    #[cfg(debug_assertions)]
+    if let Some(result) = super::debug_visual::handle(method, p, cx).await {
+        return Some(result);
+    }
+    #[cfg(not(debug_assertions))]
+    if matches!(method, "debugLocale" | "debugAppearance" | "debugSnapshot") {
+        return Some(Err(ControlError::invalid(format!(
+            "{method} requires a debug build on the isolated e2e instance"
+        ))));
+    }
     let result = match method {
         // Test hook: stands in for the user's input in the Viewer.
         "debugTakeover" => {
@@ -1409,7 +1421,7 @@ async fn debug_show(
         usable(core, connection, p, id, "debugShow", cx)?;
         let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
         let selected = shell
-            .update(cx, |shell, _| shell.stage_display() == Some(id))
+            .update(cx, |shell, cx| shell.stage_display(cx) == Some(id))
             .unwrap_or(false);
         let held = core.read_with(cx, |c, _| c.displays.get(id).is_some());
         if !held || !selected || !cg::is_agent_screen(id) || !cg::is_online(id) {

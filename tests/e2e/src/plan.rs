@@ -20,6 +20,7 @@ options:
   --list               print the chosen scripts, or all of them, and run nothing
   --dry-run            print the plan and run nothing
   --while-you-work     run only scripts that leave your pointer, keyboard and screen alone
+  --require-all        fail the run when a chosen script skipped instead of checking
   --base REF           what --changed compares with (origin/main)
   --display-budget N   new displays the last 10 minutes may hold (12, or fewer)
   --display-cap N      new displays one run may make (60, or fewer)";
@@ -29,6 +30,8 @@ pub struct Options {
     pub list: bool,
     pub dry_run: bool,
     pub while_you_work: bool,
+    /// A skipped script fails the run: what it covers went unchecked.
+    pub require_all: bool,
     pub changed: bool,
     pub base: String,
     pub areas: Vec<Area>,
@@ -42,6 +45,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         list: false,
         dry_run: false,
         while_you_work: false,
+        require_all: false,
         changed: false,
         base: "origin/main".into(),
         areas: Vec::new(),
@@ -64,6 +68,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--list" => options.list = true,
             "--dry-run" => options.dry_run = true,
             "--while-you-work" => options.while_you_work = true,
+            "--require-all" => options.require_all = true,
             "--changed" => options.changed = true,
             "--base" => {
                 options.base = value()?.to_string();
@@ -213,10 +218,44 @@ pub fn table(rows: &[Row]) -> String {
 }
 
 /// Whether the run counts as passed: nothing failed and nothing was left
-/// out for the display budget.
-pub fn passed(rows: &[Row]) -> bool {
-    rows.iter()
-        .all(|r| matches!(r.outcome, Outcome::Pass | Outcome::Skip))
+/// out for the display budget; with `require_all`, nothing skipped either.
+pub fn passed(rows: &[Row], require_all: bool) -> bool {
+    rows.iter().all(|r| match r.outcome {
+        Outcome::Pass => true,
+        Outcome::Skip => !require_all,
+        Outcome::Fail | Outcome::NotRun => false,
+    })
+}
+
+/// The run's last line: how many of the chosen scripts checked what they
+/// cover, and which did not and why. A skip passes the run, but checked
+/// nothing: "verified 4 of 6 (1 skipped: electron, no Electron.app; 1 not
+/// run: serials)".
+pub fn verified(rows: &[Row]) -> String {
+    let passed = rows.iter().filter(|r| r.outcome == Outcome::Pass).count();
+    let mut line = format!("verified {passed} of {}", rows.len());
+    let mut left = Vec::new();
+    for (outcome, word) in [
+        (Outcome::Skip, "skipped"),
+        (Outcome::NotRun, "not run"),
+        (Outcome::Fail, "failed"),
+    ] {
+        let named: Vec<String> = rows
+            .iter()
+            .filter(|r| r.outcome == outcome)
+            .map(|r| match (outcome, r.detail.is_empty()) {
+                (Outcome::Skip, false) => format!("{}, {}", r.name, crate::cut(&r.detail, 60)),
+                _ => r.name.to_string(),
+            })
+            .collect();
+        if !named.is_empty() {
+            left.push(format!("{} {word}: {}", named.len(), named.join("; ")));
+        }
+    }
+    if !left.is_empty() {
+        line.push_str(&format!(" ({})", left.join("; ")));
+    }
+    line
 }
 
 /// Parse `cargo build --message-format=json-render-diagnostics` stdout into a
@@ -274,6 +313,12 @@ mod tests {
     fn arguments() {
         let options = parse(&args("--changed --base main --dry-run --while-you-work")).unwrap();
         assert!(options.changed && options.dry_run && options.while_you_work && !options.list);
+        assert!(!options.require_all);
+        assert!(
+            parse(&args("--tier core --require-all"))
+                .unwrap()
+                .require_all
+        );
         assert_eq!(options.base, "main");
         assert_eq!(options.limits, Limits::default());
 
@@ -375,9 +420,44 @@ serials       not run        -  the run's display cap
 1 passed, 1 failed, 1 skipped, 1 not run, in 2 min 3 s
 "
         );
-        assert!(!passed(&rows));
-        assert!(!passed(&rows[3..]));
-        assert!(passed(&[rows[0].clone(), rows[2].clone()]));
+        assert!(!passed(&rows, false));
+        assert!(!passed(&rows[3..], false));
+        assert!(passed(&[rows[0].clone(), rows[2].clone()], false));
+    }
+
+    #[test]
+    fn a_skip_passes_only_without_require_all_and_never_counts_as_verified() {
+        let row = |name, outcome, detail: &str| Row {
+            name,
+            outcome,
+            secs: 1,
+            detail: detail.into(),
+        };
+        let green = [
+            row("takeover", Outcome::Pass, ""),
+            row("electron", Outcome::Skip, "no Electron.app"),
+            row(
+                "chrome",
+                Outcome::Skip,
+                "Chrome is running and may be yours",
+            ),
+        ];
+        assert!(passed(&green, false));
+        assert!(!passed(&green, true));
+        assert!(passed(&green[..1], true));
+        assert_eq!(
+            verified(&green),
+            "verified 1 of 3 (2 skipped: electron, no Electron.app; chrome, Chrome is running and may be yours)"
+        );
+        assert_eq!(verified(&green[..1]), "verified 1 of 1");
+        let mixed = [
+            row("takeover", Outcome::Fail, "FAIL x"),
+            row("serials", Outcome::NotRun, "the run's display cap"),
+        ];
+        assert_eq!(
+            verified(&mixed),
+            "verified 0 of 2 (1 not run: serials; 1 failed: takeover)"
+        );
     }
 
     #[test]

@@ -2260,16 +2260,119 @@ pub fn debug_appearance() {
     if !cfg!(debug_assertions) {
         return;
     }
-    let name = match std::env::var("AGENTSCREEN_APPEARANCE").as_deref() {
-        Ok("light") => "NSAppearanceNameAqua",
-        Ok("dark") => "NSAppearanceNameDarkAqua",
-        _ => return,
+    if let Ok(which @ ("light" | "dark")) = std::env::var("AGENTSCREEN_APPEARANCE").as_deref() {
+        let _ = set_appearance(which);
+    }
+}
+
+/// Light, dark, or the system's ("system") for this process's windows
+/// alone; other apps and the system setting stay as they are. Whether it
+/// changed. Windows opened from here on draw in it; open ones redraw.
+pub fn set_appearance(which: &str) -> Result<bool, String> {
+    let name = match which {
+        "light" => Some("NSAppearanceNameAqua"),
+        "dark" => Some("NSAppearanceNameDarkAqua"),
+        "system" => None,
+        other => return Err(format!("appearance is light, dark or system, not {other}")),
     };
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
-    let appearance = objc2_app_kit::NSAppearance::appearanceNamed(&NSString::from_str(name));
+    let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
+    let before = forced_appearance();
+    let appearance =
+        name.and_then(|n| objc2_app_kit::NSAppearance::appearanceNamed(&NSString::from_str(n)));
     NSApplication::sharedApplication(mtm).setAppearance(appearance.as_deref());
+    Ok(before != which)
+}
+
+/// The appearance `set_appearance` forced: "light", "dark", or "system"
+/// when none is.
+pub fn forced_appearance() -> &'static str {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return "system";
+    };
+    match NSApplication::sharedApplication(mtm).appearance() {
+        None => "system",
+        Some(a) if a.name().to_string().contains("Dark") => "dark",
+        Some(_) => "light",
+    }
+}
+
+#[cfg(debug_assertions)]
+/// Whether this process's windows draw dark now, forced or by the system.
+pub fn draws_dark() -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    NSApplication::sharedApplication(mtm)
+        .effectiveAppearance()
+        .name()
+        .to_string()
+        .contains("Dark")
+}
+
+#[cfg(debug_assertions)]
+/// Pixels per point of the screen for display `id`, or None for no such
+/// screen. Main thread.
+pub fn backing_scale(id: u32) -> Option<f64> {
+    let mtm = MainThreadMarker::new()?;
+    objc2_app_kit::NSScreen::screens(mtm)
+        .iter()
+        .find_map(|screen| {
+            let number = screen
+                .deviceDescription()
+                .objectForKey(&NSString::from_str("NSScreenNumber"))?;
+            let number = number.downcast::<objc2_foundation::NSNumber>().ok()?;
+            (number.unsignedIntValue() == id).then(|| screen.backingScaleFactor())
+        })
+}
+
+#[cfg(debug_assertions)]
+/// One of this process's windows on screen.
+#[derive(Clone, Debug)]
+pub struct OwnWindow {
+    pub number: u32,
+    pub title: String,
+    /// Global top-left points, the whole window: a card's own shadow
+    /// margin included.
+    pub frame: crate::model::Rect,
+}
+
+#[cfg(debug_assertions)]
+/// This process's windows that show over `area`, in global top-left
+/// points: ordered in, not faded out, below the Red Glow's level, and more
+/// than a few points across. The status item macOS draws in `area`'s menu
+/// bar is left out, as captures leave out that bar. Main thread.
+pub fn own_windows_over(area: crate::model::Rect) -> Vec<OwnWindow> {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return Vec::new();
+    };
+    let top = primary_height();
+    NSApplication::sharedApplication(mtm)
+        .windows()
+        .iter()
+        .filter(|w| w.isVisible() && w.alphaValue() > 0.01 && w.level() < 1000)
+        .filter_map(|w| {
+            let f = w.frame();
+            let frame = crate::model::Rect::new(
+                f.origin.x,
+                top - f.origin.y - f.size.height,
+                f.size.width,
+                f.size.height,
+            );
+            let in_bar = frame.height <= 40.0 && frame.y < area.y + 40.0;
+            let over = !in_bar
+                && frame.width > 4.0
+                && frame.height > 4.0
+                && frame.x < area.max_x()
+                && frame.max_x() > area.x
+                && frame.y < area.max_y()
+                && frame.max_y() > area.y;
+            over.then(|| OwnWindow {
+                number: w.windowNumber() as u32,
+                title: w.title().to_string(),
+                frame,
+            })
+        })
+        .collect()
 }
 
 /// Report screens being added, removed or rearranged.
