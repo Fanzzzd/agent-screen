@@ -1,13 +1,35 @@
-// Writes ?v=<hash of the file> after every /media/ URL and the og.png link card in every HTML file under public/.
-// The Worker lets browsers keep versioned /media/ files for a year, so run this after any file in public/media/ changes.
+// Writes ?v=<hash of the file> after every /media/ URL, the og.png link card, /styles.css and /analytics.js in every HTML file under public/.
+// The Worker lets browsers keep versioned /media/ files, /styles.css and /analytics.js for a year, so run this after any of them changes.
 // `node scripts/version-media.mjs --check` changes nothing and exits 1 if a version is stale.
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const pub = new URL("../public/", import.meta.url);
-const pubDir = fileURLToPath(pub);
+// An asset path counts only when the URL ends right after it or goes on with a query or fragment,
+// so /styles.css never matches /styles.css.map. The query stops before any #fragment, which stays as it was.
+const ASSET_URL = /(\/media\/[\w.-]+|\/og\.png|\/styles\.css|\/analytics\.js)(?=$|["'?#\s>])(\?[^"'\s>#]*)?/g;
+
+// Sets v= in the query, in place when it is there, appended otherwise, and keeps every other parameter.
+export function withVersion(query, version) {
+  const sep = query && query.includes("&amp;") ? "&amp;" : "&";
+  const parts = query ? query.slice(1).split(/&amp;|&/).filter(Boolean) : [];
+  let found = false;
+  const out = [];
+  for (const part of parts) {
+    if (/^v(=|$)/.test(part)) {
+      if (!found) out.push(`v=${version}`);
+      found = true;
+    } else out.push(part);
+  }
+  if (!found) out.push(`v=${version}`);
+  return `?${out.join(sep)}`;
+}
+
+// Rewrites every asset URL in one HTML string; versionOf(path) gives the hash for a path such as /styles.css.
+export function versionUrls(html, versionOf) {
+  return html.replace(ASSET_URL, (_, path, query) => `${path}${withVersion(query, versionOf(path))}`);
+}
 
 function collectHtml(dir, out = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -18,40 +40,51 @@ function collectHtml(dir, out = []) {
   return out;
 }
 
-const pages = collectHtml(pubDir).sort();
-const check = process.argv.includes("--check");
-const stale = [];
-let updated = 0;
+function main() {
+  const pub = new URL("../public/", import.meta.url);
+  const pubDir = fileURLToPath(pub);
+  const pages = collectHtml(pubDir).sort();
+  const check = process.argv.includes("--check");
+  const stale = [];
+  const hashes = new Map();
+  let updated = 0;
 
-for (const page of pages) {
-  const rel = page.slice(pubDir.length);
-  const before = readFileSync(page, "utf8");
-  const after = before.replace(/(\/media\/[\w.-]+|\/og\.png)(\?[^"'\s>]*)?/g, (_, path) => {
-    let bytes;
-    try {
-      bytes = readFileSync(new URL(path.slice(1), pub));
-    } catch {
-      console.error(`${rel} names ${path}, which is not in public/.`);
+  for (const page of pages) {
+    const rel = page.slice(pubDir.length);
+    const before = readFileSync(page, "utf8");
+    const after = versionUrls(before, (path) => {
+      if (!hashes.has(path)) {
+        let bytes;
+        try {
+          bytes = readFileSync(new URL(path.slice(1), pub));
+        } catch {
+          console.error(`${rel} names ${path}, which is not in public/.`);
+          process.exit(1);
+        }
+        hashes.set(path, createHash("sha256").update(bytes).digest("hex").slice(0, 10));
+      }
+      return hashes.get(path);
+    });
+    if (after !== before) {
+      if (check) stale.push(rel);
+      else {
+        writeFileSync(page, after);
+        updated += 1;
+      }
+    }
+  }
+
+  const names = "/media/, /og.png, /styles.css and /analytics.js";
+  if (check) {
+    if (stale.length) {
+      console.error(`Stale ${names} versions in: ${stale.join(", ")}. Run: node scripts/version-media.mjs`);
       process.exit(1);
     }
-    return `${path}?v=${createHash("sha256").update(bytes).digest("hex").slice(0, 10)}`;
-  });
-  if (after !== before) {
-    if (check) stale.push(rel);
-    else {
-      writeFileSync(page, after);
-      updated += 1;
-    }
+  } else if (updated > 0) {
+    console.log(`Updated ${names} versions in ${updated} HTML file(s).`);
+  } else {
+    console.log(`The ${names} versions in all HTML files are current.`);
   }
 }
 
-if (check) {
-  if (stale.length) {
-    console.error(`Stale /media/ or /og.png versions in: ${stale.join(", ")}. Run: node scripts/version-media.mjs`);
-    process.exit(1);
-  }
-} else if (updated > 0) {
-  console.log(`Updated /media/ and /og.png versions in ${updated} HTML file(s).`);
-} else {
-  console.log("The /media/ and /og.png versions in all HTML files are current.");
-}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();

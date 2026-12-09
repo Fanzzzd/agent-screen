@@ -29,7 +29,8 @@
 <link rel="icon" href="/favicon.ico" sizes="32x32">
 <link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="stylesheet" href="/styles.css">
+<link rel="stylesheet" href="/styles.css?v=d3dec6c2ab">
+<script defer src="/analytics.js?v=d97db21f9f"></script>
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -49,7 +50,7 @@
       "mainEntityOfPage": "https://agentscreen.app/claude-code/",
       "image": "https://agentscreen.app/og.png?v=84fb39608e",
       "datePublished": "2026-11-20",
-      "dateModified": "2026-11-20",
+      "dateModified": "2026-12-08",
       "author": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/" },
       "publisher": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/" }
     },
@@ -90,13 +91,25 @@
 
 <header class="top">
   <div class="top-in">
-    <a class="brand" href="/"><img src="/logo-dark.svg" alt="" width="26" height="25"><span>Agent Screen</span></a>
-    <nav>
-      <a href="/#features">Features</a>
-      <a class="nav-install" href="/#install">Install</a>
-      <a class="nav-sec" href="/mcp-clients/">MCP clients</a>
-      <a class="nav-sec" href="/virtual-display/">How it works</a>
+    <a class="brand" href="/" aria-label="Agent Screen"><img src="/logo-dark.svg" alt="" width="26" height="25"><span>Agent Screen</span></a>
+    <nav aria-label="Main">
+      <a class="nav-home" href="/">Home</a>
+      <a class="nav-anchor" href="/#features">Features</a>
+      <a class="nav-anchor" href="/#install">Install</a>
+      <a class="nav-mcp" href="/mcp-clients/">MCP</a>
+      <details class="nav-guides is-active">
+        <summary class="nav-guides-btn">Guides<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></summary>
+        <div class="nav-menu">
+          <a href="/claude-code/" aria-current="page">Claude Code</a>
+          <a href="/codex/">Codex</a>
+          <a href="/mcp-clients/">MCP Clients</a>
+          <a href="/phone-screens/">Phone Screens</a>
+          <a href="/autonomy/">Autonomy Modes</a>
+          <a href="/virtual-display/">Virtual Display</a>
+        </div>
+      </details>
       <a class="gh" aria-label="GitHub" href="https://github.com/Fanzzzd/agent-screen"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span>GitHub</span></a>
+      <button class="motion" type="button" aria-label="Pause films" title="Pause films"><svg class="i-pause" viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="2.5" width="3" height="11" rx="1"/><rect x="9.5" y="2.5" width="3" height="11" rx="1"/></svg><svg class="i-play" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 2.9v10.2a.8.8 0 0 0 1.2.7l8-5.1a.8.8 0 0 0 0-1.4l-8-5.1a.8.8 0 0 0-1.2.7z"/></svg></button>
     </nav>
   </div>
 </header>
@@ -105,7 +118,7 @@
   <article>
     <header class="doc-hero">
       <nav class="breadcrumb" aria-label="Breadcrumb">
-        <a href="/">Agent Screen</a>
+        <a class="crumb-home" href="/"><span aria-hidden="true">←</span> Home</a>
         <span aria-hidden="true">/</span>
         <span aria-current="page">Claude Code on macOS</span>
       </nav>
@@ -119,6 +132,11 @@
     </header>
 
     <div class="doc-body">
+      <figure class="doc-figure lead">
+        <video width="1440" height="810" muted loop playsinline preload="none" poster="/media/peek.webp?v=a4c42eac43" data-poster="/media/peek.webp?v=a4c42eac43" data-src="/media/peek.mp4?v=1aa9a912a4" data-av1="/media/peek.av1.mp4?v=3c11ef5934" aria-label="Peek shows live Agent Displays, a connected Pixel 9 phone tile, a split add button for a new display or device, and the Auto pill. Copy Web Link opens a read-only preview of Launch board in a local browser tab, then Checkout opens into the Viewer where an agent fills the form."></video>
+        <figcaption>Hover the menu bar to see every Claude Code display and connected phone live, copy a read-only local preview link, or open the Viewer.</figcaption>
+      </figure>
+
       <nav class="doc-toc" aria-label="On this page">
         <p class="doc-toc-title">On this page</p>
         <ul>
@@ -126,34 +144,33 @@
           <li><a href="#skill">2. Why the Agent Screen skill matters for Claude Code</a></li>
           <li><a href="#workflow">3. Watch, step in, and hand windows over</a></li>
           <li><a href="#sessions">4. Running several Claude Code sessions at once</a></li>
-          <li><a href="#limits">5. What it does not do</a></li>
-          <li><a href="#faq">6. Frequently asked questions</a></li>
+          <li><a href="#autonomy">5. Less asking: Autonomy Modes, window recovery and phones</a></li>
+          <li><a href="#limits">6. What it does not do</a></li>
+          <li><a href="#faq">7. Frequently asked questions</a></li>
         </ul>
       </nav>
 
       <section id="setup">
         <h2>1. Install and connect Claude Code</h2>
-        <p>Agent Screen is a free, Apple-notarized macOS menu bar app. Install it with Homebrew or download the DMG from <a href="https://github.com/Fanzzzd/agent-screen/releases/latest">GitHub Releases</a>.</p>
+        <p>Agent Screen is a free, notarized menu bar app. Install it with Homebrew or get the DMG from <a href="https://github.com/Fanzzzd/agent-screen/releases/latest">GitHub Releases</a>.</p>
         <div class="code">
           <div class="code-bar"><span>Homebrew</span><button class="copy" type="button" data-copy="brew tap fanzzzd/agent-screen&#10;brew trust fanzzzd/agent-screen&#10;brew install --cask agent-screen">Copy</button></div>
           <pre class="cmds"><code><span class="ln">brew tap <span class="arg">fanzzzd/agent-screen</span></span><span class="ln">brew trust <span class="arg">fanzzzd/agent-screen</span></span><span class="ln">brew install <span class="arg">--cask</span> <span class="arg">agent-screen</span></span></code></pre>
         </div>
-        <p>Open Agent Screen and grant <strong>Screen &amp; System Audio Recording</strong> and <strong>Accessibility</strong> in its Settings window. Both permissions stay on your Mac; Agent Screen sends no telemetry.</p>
-        <p>Then press <strong>Connect…</strong> in Settings, or run one command in Terminal:</p>
+        <p>Open Agent Screen and grant <strong>Screen &amp; System Audio Recording</strong> and <strong>Accessibility</strong> in Settings; Agent Screen sends no telemetry. Then press <strong>Connect All Detected</strong> in the Agent pane, or run:</p>
         <div class="code">
-          <div class="code-bar"><span>Register MCP server + skill for Claude Code</span><button class="copy" type="button" data-copy="&quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot; mcp install">Copy</button></div>
+          <div class="code-bar"><span>Register the MCP server and skill</span><button class="copy" type="button" data-copy="&quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot; mcp install">Copy</button></div>
           <pre><code>"/Applications/<wbr>Agent Screen.app/<wbr>Contents/<wbr>MacOS/<wbr>AgentScreen" mcp install</code></pre>
         </div>
-        <p>This registers the <code>agent-screen</code> stdio MCP server with Claude Code for all projects (equivalent to <code>claude mcp add --scope user</code>) and writes the Agent Screen skill to <code>~/.claude/skills/agent-screen</code>. Start a new Claude Code session so it loads the new MCP server, then verify with <code>claude mcp get agent-screen</code>.</p>
-        <p>Test it with a simple prompt:</p>
+        <p>This registers the <code>agent-screen</code> stdio MCP server for all Claude Code projects in <code>~/.claude.json</code>, as <code>claude mcp add --scope user</code> would, and does the same for the other 13 supported clients it finds, such as <a href="/codex/">Codex</a>, Cursor and Gemini CLI. It writes the skill to <code>~/.claude/skills/agent-screen</code> and <code>~/.agents/skills/agent-screen</code>. <code>mcp install --client claude-code</code> connects Claude Code alone; <code>mcp status</code> shows each client's config. Start a new Claude Code session, verify with <code>claude mcp get agent-screen</code>, and try:</p>
         <blockquote>Use Agent Screen to open Calculator on your own display and work out 12 × 34.</blockquote>
       </section>
 
       <section id="skill">
         <h2>2. Why the Agent Screen skill matters for Claude Code</h2>
-        <p>Claude Code loads MCP tools lazily when it searches for them. Without a skill telling it when a task needs a screen, Claude Code frequently runs <code>open -a</code> or AppleScript, which pops windows onto your own desktop and takes focus.</p>
-        <p>The Agent Screen skill teaches Claude Code to call <code>create_display</code> and <code>launch_app</code> whenever a task involves opening, operating, testing, or screenshotting a Mac app or web page. <code>AgentScreen mcp install</code> installs and updates that skill automatically with each app update.</p>
-        <p>If you prefer managing the skill as a Claude Code plugin directly from GitHub, install it instead (when the plugin is present, <code>mcp install</code> writes no duplicate copy):</p>
+        <p>Claude Code loads MCP tools only when it searches for them. Without a skill saying when a task needs a screen, it often runs <code>open -a</code> or AppleScript, which pops windows onto your desktop and takes focus.</p>
+        <p>The skill teaches Claude Code to call <code>create_display</code> and <code>launch_app</code> whenever a task means opening, operating, testing or screenshotting a Mac app or web page. <code>AgentScreen mcp install</code> installs it and updates it with each app update.</p>
+        <p>To manage the skill as a Claude Code plugin from GitHub instead (<code>mcp install</code> then writes no duplicate copy):</p>
         <div class="code">
           <div class="code-bar"><span>Optional: Claude Code plugin</span><button class="copy" type="button" data-copy="claude plugin install agent-screen --marketplace Fanzzzd/agent-screen">Copy</button></div>
           <pre class="cmds"><code><span class="ln">claude plugin install <span class="arg">agent-screen</span> <span class="arg">--marketplace</span> <span class="arg">Fanzzzd/agent-screen</span></span></code></pre>
@@ -163,36 +180,50 @@
 
       <section id="workflow">
         <h2>3. Watch, step in, and hand windows over</h2>
-        <p>Because Claude Code works on an off-screen virtual display, Agent Screen gives you four controls from the menu bar so you stay in charge without giving up your cursor:</p>
+        <p>Claude Code works on an off-screen virtual display. Four controls in the menu bar keep you in charge without giving up your cursor:</p>
         <ul>
-          <li><strong>Peek and Web Preview:</strong> Hover the menu bar icon to see every active Agent Display live, or click it to pin Peek. Each display also gets a local read-only <code>preview_url</code> on <code>127.0.0.1</code> that Claude Code can paste into chat.</li>
-          <li><strong>Help Request:</strong> When Claude Code reaches a sign-in page, 2FA prompt, or captcha, it calls <code>request_help</code>. A Help Card drops under the menu bar icon with the display picture and reason. Answer with <strong>Take Over</strong>, <strong>Continue</strong>, <strong>Reply</strong>, or <strong>Give a Window</strong>.</li>
-          <li><strong>Takeover:</strong> Click into the Viewer at any time to drive the display directly. Agent Screen refuses all agent input during a Takeover until you press <strong>Let … Continue</strong> or explicitly tell Claude Code to continue in chat.</li>
-          <li><strong>Handover:</strong> Need Claude Code to inspect a browser tab or Mac app you already have logged in? Drag your window onto the Viewer or pick it under <strong>Give</strong>. When the session finishes, Agent Screen returns the window to where it came from.</li>
+          <li><strong>Peek and Web Preview:</strong> Hover the menu bar icon to see every Agent Display live, or click to pin Peek. Each display also gets a read-only <code>preview_url</code> on <code>127.0.0.1</code> that Claude Code can paste into chat.</li>
+          <li><strong>Help Request:</strong> At a sign-in page, 2FA prompt or captcha, Claude Code calls <code>request_help</code>. A Help Card drops under the menu bar icon with the display picture and reason. Answer with <strong>Take Over</strong>, <strong>Continue</strong>, <strong>Reply</strong>, or <strong>Give a Window</strong>.</li>
+          <li><strong>Takeover:</strong> Click into the Viewer to drive the display yourself. Agent input is refused until you press <strong>Let … Continue</strong> or explicitly tell Claude Code in chat to continue.</li>
+          <li><strong>Handover:</strong> Drag a window you are already signed in to onto the Viewer, or pick it under <strong>Give</strong>. When the session finishes, the window goes back where it came from.</li>
         </ul>
+        <figure class="doc-figure">
+          <video width="1440" height="810" muted loop playsinline preload="none" data-poster="/media/help.webp?v=1a312604ef" data-src="/media/help.mp4?v=fcf731923e" data-av1="/media/help.av1.mp4?v=70303bb45f" aria-label="A scripted test session, labelled Agent 1, asks for help signing in to GitHub. The user presses Take Over, types the username and password in the Viewer, then presses Let Agent 1 Continue and the session clicks Sign in."></video>
+          <figcaption>A session that reaches a sign-in drops a Help Card and waits while you Take Over; press Let … Continue and it picks up from there.</figcaption>
+        </figure>
       </section>
 
       <section id="sessions">
         <h2>4. Running several Claude Code sessions at once</h2>
-        <p>Claude Code passes <code>CLAUDE_CODE_SESSION_ID</code> to its stdio MCP servers. Agent Screen reads that identifier so parallel Claude Code conversations each receive an isolated Agent Display instead of stepping on each other's windows.</p>
-        <p>Subagents spawned inside one Claude Code conversation share that conversation's display. If a single task needs two apps side by side, the session can call <code>create_display</code> with <code>new: true</code> for up to four labeled displays at once. Running many displays simultaneously? Enable <strong>Smooth Display Changes</strong> in Settings (see <a href="/virtual-display/#colorsync">how ColorSync cleanup works</a>).</p>
+        <p>Claude Code passes <code>CLAUDE_CODE_SESSION_ID</code> to its stdio MCP servers, so each parallel Claude Code conversation gets its own Agent Display.</p>
+        <p>Subagents spawned inside one Claude Code conversation share that conversation's display. A task that needs two apps side by side can call <code>create_display</code> with <code>new: true</code>, up to four labeled displays. With many displays, turn on <strong>Smooth Display Changes</strong> in Settings (see <a href="/virtual-display/#colorsync">how ColorSync cleanup works</a>).</p>
+      </section>
+
+      <section id="autonomy">
+        <h2>5. Less asking: Autonomy Modes, window recovery and phones</h2>
+        <ul>
+          <li><strong>Autonomy Modes.</strong> In <strong>Ask</strong>, the default, Claude Code asks before it takes one of your windows, your mouse or your keyboard. <strong>Auto</strong> takes a window you haven't used for two minutes and uses your mouse and keyboard after five seconds of rest, stopping at your touch. <strong>YOLO</strong> takes them at once and stays on until you pick another mode or press <kbd>⌃⌥⌘.</kbd>. Only your click in Agent Screen changes the mode; Claude Code can't. See <a href="/autonomy/">Ask, Auto and YOLO</a>.</li>
+          <li><strong>Window recovery.</strong> On <code>place_window</code> or <code>launch_app</code>, a closed, minimized, hidden or other-Space window comes to Claude Code's display by itself, in every mode, with no card. A Protected App's window (while No restrictions is off), a Kept Window and a window you took back still ask. The front app's minimized window and a hidden app with other visible windows stay where they are, so your screen and your Space stay as they are.</li>
+          <li><strong>Window Turn.</strong> Parallel Claude Code sessions that need the same app take turns at its windows with no card. A session that wants another session's window waits until the holder says it is done, marks it free, promises a yield, or makes no call on it for 30 seconds. Two windows still ask: a Protected App's window, while No restrictions is off, and a window on a Review Display, which asks in Ask and Auto and moves at once in YOLO.</li>
+          <li><strong>Phones.</strong> Claude Code can attach to a connected Android phone or emulator, a USB iPhone, iPhone Mirroring or a booted iOS Simulator with <code>use_display</code>, then tap, swipe and type with the same tools. See <a href="/phone-screens/">phone screens</a>.</li>
+        </ul>
       </section>
 
       <section id="limits">
-        <h2>5. What it does not do</h2>
+        <h2>6. What it does not do</h2>
         <div class="callout warn">
-          <p><strong>Not a security sandbox.</strong> Claude Code drives real apps on your Mac under your user account. If you want full OS isolation for untrusted tasks, run a macOS virtual machine instead.</p>
+          <p><strong>Not a security sandbox.</strong> Claude Code drives real apps under your user account. For untrusted tasks, use a macOS virtual machine.</p>
         </div>
         <ul>
           <li><strong>Private macOS APIs:</strong> Background input uses SkyLight and <code>CGVirtualDisplay</code>, so the app cannot be on the Mac App Store and future macOS updates may break it.</li>
           <li><strong>Copy, paste, and undo shortcuts:</strong> macOS routes ⌘C, ⌘V, and ⌘Z to the focused app, so they do nothing on a background display. Claude Code uses <code>act_on_element</code> (<code>read_text</code> / <code>insert_text</code>) through the accessibility tree instead.</li>
-          <li><strong>System drags and stubborn clicks:</strong> Cross-window drags (such as dragging a file from Finder into a browser) and certain Electron menu clicks wait in the visible <strong>Input Queue</strong>. Nothing touches your real mouse until you press <strong>Allow</strong>, and moving your mouse immediately revokes it.</li>
-          <li><strong>Shared browser typing:</strong> If Claude Code opens a window in a browser you are actively typing in, Agent Screen holds your keystrokes briefly while the window opens and uses accessibility actions so the agent's clicks do not steal your typing focus.</li>
+          <li><strong>System drags and stubborn clicks:</strong> Cross-window drags (a file from Finder into a browser) and some Electron menu clicks wait in the <strong>Input Queue</strong>. Nothing touches your mouse until you press <strong>Allow</strong>, and moving your mouse revokes it.</li>
+          <li><strong>Shared browser typing:</strong> Google Chrome started by <code>launch_app</code> runs as a separate instance on its own agent profile, so your own Chrome is untouched. In a browser you share, such as Dia, Agent Screen uses accessibility actions so the agent's clicks do not steal your typing focus.</li>
         </ul>
       </section>
 
       <section id="faq">
-        <h2>6. Frequently asked questions</h2>
+        <h2>7. Frequently asked questions</h2>
         <div class="faq-list">
           <details class="faq-item">
             <summary>Why does Claude Code need the Agent Screen skill in addition to the MCP server?</summary>
@@ -228,21 +259,37 @@
       <section class="related-guides">
         <h2>Related guides</h2>
         <div class="related-grid">
+          <a class="guide-card" href="/codex/">
+            <div>
+              <span class="guide-kicker">Codex</span>
+              <h3>Codex computer use on macOS, in the background</h3>
+              <p>Connect Codex, set its timeouts, and give each conversation its own display.</p>
+            </div>
+            <span class="guide-more">Read Codex guide &rarr;</span>
+          </a>
+          <a class="guide-card" href="/autonomy/">
+            <div>
+              <span class="guide-kicker">Autonomy</span>
+              <h3>Ask, Auto and YOLO</h3>
+              <p>How much agents may take without asking, and what always stays with you.</p>
+            </div>
+            <span class="guide-more">Read Autonomy guide &rarr;</span>
+          </a>
+          <a class="guide-card" href="/phone-screens/">
+            <div>
+              <span class="guide-kicker">Phones</span>
+              <h3>Operate an iPhone or Android phone from your Mac</h3>
+              <p>ADB, WebDriverAgent, iPhone Mirroring and iOS Simulators through <code>use_display</code>.</p>
+            </div>
+            <span class="guide-more">Read phone guide &rarr;</span>
+          </a>
           <a class="guide-card" href="/mcp-clients/">
             <div>
               <span class="guide-kicker">MCP Setup</span>
-              <h3>MCP computer use on macOS for Codex, Cursor, Gemini CLI and more</h3>
-              <p>Copy-paste stdio configs for eight MCP clients, session isolation rules, and the full tool list.</p>
+              <h3>MCP computer use on macOS for 14 clients</h3>
+              <p>Config files and entries for every supported client, session rules, and the full tool list.</p>
             </div>
             <span class="guide-more">Read MCP client guide &rarr;</span>
-          </a>
-          <a class="guide-card" href="/virtual-display/">
-            <div>
-              <span class="guide-kicker">Architecture</span>
-              <h3>How AI agent virtual displays work on macOS</h3>
-              <p>SkyLight background input, window ownership rules, ColorSync stutter fixes, and a comparison with VMs.</p>
-            </div>
-            <span class="guide-more">Read architecture guide &rarr;</span>
           </a>
         </div>
       </section>
@@ -256,7 +303,10 @@
     <nav>
       <a href="/">Home</a>
       <a href="/claude-code/">Claude Code</a>
+      <a href="/codex/">Codex</a>
       <a href="/mcp-clients/">MCP Clients</a>
+      <a href="/phone-screens/">Phone Screens</a>
+      <a href="/autonomy/">Autonomy</a>
       <a href="/virtual-display/">Virtual Display</a>
       <a href="https://github.com/Fanzzzd/agent-screen">GitHub</a>
       <a href="https://github.com/Fanzzzd/agent-screen/releases/latest">Releases</a>
@@ -268,6 +318,19 @@
 
 <p class="sr-only" id="copy-status" aria-live="polite"></p>
 <script>
+  // Guides menu in the header: a click outside, Escape, or focus leaving it closes it.
+  {
+    const guides = document.querySelector('.nav-guides');
+    const close = () => { guides.open = false; };
+    document.addEventListener('click', (e) => { if (guides.open && !guides.contains(e.target)) close(); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || !guides.open) return;
+      const inside = guides.contains(document.activeElement);
+      close();
+      if (inside) guides.querySelector('summary').focus();
+    });
+    guides.addEventListener('focusout', (e) => { if (e.relatedTarget && !guides.contains(e.relatedTarget)) close(); });
+  }
   const mac = /mac/i.test(navigator.userAgentData?.platform || navigator.platform) && navigator.maxTouchPoints < 2;
   const status = document.getElementById('copy-status');
   const announce = (text) => { status.textContent = ''; setTimeout(() => (status.textContent = text), 50); };
@@ -277,6 +340,7 @@
       clearTimeout(reset);
       try {
         await navigator.clipboard.writeText(b.dataset.copy);
+        b.dispatchEvent(new CustomEvent('as:copied', { bubbles: true }));
         b.textContent = 'Copied';
         announce('Copied to the clipboard.');
       } catch {
@@ -285,6 +349,69 @@
         announce(mac ? "Couldn't copy. The command is selected; press Command-C." : "Couldn't copy. The command is selected; copy it from there.");
       }
       reset = setTimeout(() => (b.textContent = 'Copy'), 2400);
+    });
+  }
+  // Films in guides: the poster shows as it nears the viewport, the film plays muted while in view.
+  // AV1 goes only to a browser that decodes it smoothly; with reduced motion nothing plays by itself.
+  {
+    const films = document.querySelectorAll('.doc-figure video[data-src]');
+    const motion = document.querySelector('.motion');
+    const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const av1Type = 'video/mp4; codecs="av01.0.08M.08"';
+    let av1 = false;
+    let paused = false;
+    const pick = (v) => (av1 && v.dataset.av1) || v.dataset.src;
+    async function canAv1() {
+      const said = document.createElement('video').canPlayType(av1Type);
+      if (!navigator.mediaCapabilities) return said === 'probably';
+      if (!said) return false;
+      const info = await navigator.mediaCapabilities.decodingInfo({ type: 'file', video: { contentType: av1Type, width: 1920, height: 1080, bitrate: 1000000, framerate: 30 } });
+      return info.smooth;
+    }
+    const inView = new Set();
+    const start = (v) => v.play().then(() => { if (!still) v.controls = false; }).catch((err) => {
+      if (err && err.name === 'NotAllowedError') { v.controls = true; setPaused(true); }
+    });
+    function setPaused(on) {
+      paused = on;
+      const label = on ? 'Play films' : 'Pause films';
+      motion.setAttribute('aria-label', label);
+      motion.title = label;
+      motion.classList.toggle('paused', on);
+      document.documentElement.classList.toggle('films-paused', on);
+      for (const v of inView) {
+        if (on) v.pause();
+        else { if (!v.src) v.src = pick(v); start(v); }
+      }
+    }
+    if (still) motion.hidden = true;
+    else motion.addEventListener('click', () => setPaused(!paused));
+    const near = new IntersectionObserver((entries) => {
+      for (const e of entries) if (e.isIntersecting) { if (!e.target.poster) e.target.poster = e.target.dataset.poster; near.unobserve(e.target); }
+    }, { rootMargin: '900px' });
+    const play = new IntersectionObserver((entries) => {
+      for (const e of entries) {
+        const v = e.target;
+        if (e.isIntersecting) { inView.add(v); if (!v.src) v.src = pick(v); if (!paused) start(v); } else { inView.delete(v); v.pause(); }
+      }
+    }, { rootMargin: '200px' });
+    films.forEach((v) => near.observe(v));
+    // A browser that never answers gets H.264 after 300 ms; an AV1 file that fails sends every film to H.264.
+    Promise.race([canAv1().catch(() => false), new Promise((r) => setTimeout(r, 300, false))]).then((ok) => {
+      av1 = ok;
+      films.forEach((v) => {
+        v.addEventListener('play', () => {
+          if (!still) v.controls = false;
+          if (paused) setPaused(false);
+        });
+        v.addEventListener('error', () => {
+          if (!v.src.includes('.av1.')) return;
+          av1 = false;
+          v.src = pick(v);
+          if (!still && !paused && inView.has(v)) start(v);
+        });
+        if (still) { v.controls = true; v.src = pick(v); } else play.observe(v);
+      });
     });
   }
 </script>
