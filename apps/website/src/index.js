@@ -6,12 +6,29 @@
 const LATEST = "0.1.50";
 const LATEST_DMG = `https://github.com/Fanzzzd/agent-screen/releases/download/v${LATEST}/AgentScreen-${LATEST}.dmg`;
 const VERSIONED = "public, max-age=31536000, immutable";
-const VERSIONED_FILES = new Set(["/styles.css", "/analytics.js"]);
+const DAY_CACHE = "public, max-age=86400";
+const VERSIONED_FILES = new Set(["/styles.css", "/analytics.js", "/og.png"]);
+const DAY_CACHED_FILES = new Set([
+  "/logo.svg",
+  "/logo-dark.svg",
+  "/favicon.ico",
+  "/favicon-64.png",
+  "/apple-touch-icon.png",
+]);
+const GUIDE_SLUGS = new Set([
+  "/mcp-clients",
+  "/claude-code",
+  "/codex",
+  "/phone-screens",
+  "/autonomy",
+  "/virtual-display",
+]);
 const POSTHOG_API = "eu.i.posthog.com";
 const POSTHOG_ASSETS = "eu-assets.i.posthog.com";
 
 // Every answer, redirects and 404s included, carries these.
 const SAFE_HEADERS = {
+  "strict-transport-security": "max-age=31536000; includeSubDomains",
   "x-content-type-options": "nosniff",
   "referrer-policy": "strict-origin-when-cross-origin",
 };
@@ -26,6 +43,19 @@ export default {
       url.hostname = "agentscreen.app";
       url.protocol = "https:";
       return finish(Response.redirect(url.toString(), 301));
+    }
+    if (url.pathname === "/index.html") {
+      url.pathname = "/";
+      return finish(Response.redirect(url.toString(), 301));
+    }
+    if (GUIDE_SLUGS.has(url.pathname)) {
+      url.pathname = `${url.pathname}/`;
+      return finish(Response.redirect(url.toString(), 301));
+    }
+    if (url.pathname === "/404" || url.pathname === "/404.html") {
+      const notFoundUrl = new URL("/404.html", url.origin);
+      const page = await env.ASSETS.fetch(new Request(notFoundUrl.toString(), { method: request.method }));
+      return finish(new Response(page.body, { status: 404, headers: page.headers }));
     }
     if (url.pathname === "/download" || url.pathname === "/download/") {
       if (request.method !== "GET" && request.method !== "HEAD") {
@@ -46,7 +76,12 @@ export default {
     const versioned = url.searchParams.has("v");
     if (!url.pathname.startsWith("/media/")) {
       const res = await env.ASSETS.fetch(request);
-      return finish(res, versioned && VERSIONED_FILES.has(url.pathname));
+      const cache = versioned && VERSIONED_FILES.has(url.pathname)
+        ? VERSIONED
+        : DAY_CACHED_FILES.has(url.pathname)
+          ? DAY_CACHE
+          : null;
+      return finish(res, cache);
     }
     const range = request.headers.get("range");
     // Ask for the whole file, but keep the revalidation headers so a repeat visit gets a 304.
@@ -54,11 +89,12 @@ export default {
     ask.delete("range");
     const full = await env.ASSETS.fetch(new Request(request.url, { method: request.method, headers: ask }));
     // A revalidated copy stays kept for a year, as the first answer said.
-    if (full.status !== 200) return finish(full, versioned && full.status === 304);
+    if (full.status !== 200) return finish(full, versioned && full.status === 304 ? VERSIONED : null);
     const headers = new Headers(full.headers);
     headers.set("accept-ranges", "bytes");
-    if (!range || request.method === "HEAD") return finish(new Response(full.body, { status: 200, headers }), versioned);
-    return finish(byteRange(await full.arrayBuffer(), range, headers), versioned);
+    const mediaCache = versioned ? VERSIONED : null;
+    if (!range || request.method === "HEAD") return finish(new Response(full.body, { status: 200, headers }), mediaCache);
+    return finish(byteRange(await full.arrayBuffer(), range, headers), mediaCache);
   },
 };
 
@@ -118,12 +154,16 @@ function ingestFinish(res) {
   return out;
 }
 
-// Copies the answer with the safe headers, noindex on a 404, and the year-long cache for a versioned file.
-function finish(res, versioned = false) {
+// Copies the answer with safe headers, UTF-8 charset on text/XML responses, noindex on 404, and optional caching.
+function finish(res, cacheControl = null) {
   const headers = new Headers(res.headers);
   for (const [name, value] of Object.entries(SAFE_HEADERS)) headers.set(name, value);
+  const ct = headers.get("content-type");
+  if (ct && !/charset=/i.test(ct) && /^(text\/(html|plain|markdown)|application\/xml)\b/i.test(ct.trim())) {
+    headers.set("content-type", `${ct.trim()}; charset=utf-8`);
+  }
   if (res.status === 404) headers.set("x-robots-tag", "noindex");
-  if (versioned && [200, 206, 304].includes(res.status)) headers.set("cache-control", VERSIONED);
+  if (cacheControl && [200, 206, 304].includes(res.status)) headers.set("cache-control", cacheControl);
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 

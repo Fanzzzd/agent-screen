@@ -15,6 +15,7 @@ A free, MIT-licensed macOS 15+ menu bar app that gives each Claude Code, Codex, 
 <a href="#install">Install</a> ·
 <a href="https://agentscreen.app/download">Download</a> ·
 <a href="docs/clients.md">MCP Clients</a> ·
+<a href="https://glama.ai/mcp/servers/Fanzzzd/agent-screen">Glama MCP</a> ·
 <a href="docs/DEVELOPMENT.md">Develop</a>
 </p>
 
@@ -47,7 +48,7 @@ Built-in computer use drives your real mouse and keyboard, so you stop working w
 - **Peek.** Hover the menu bar icon to see every agent's screen live.
 - **Web Preview.** Watch any live Agent Display read-only in your browser from the `preview_url` link `create_display` gives the agent, or copy it with Copy Web Link in the display's menu.
 - **Takeover.** Click into an agent's screen to take the wheel. The agent pauses until you press Let … Continue or explicitly tell it to continue in the conversation.
-- **Help Request.** An agent stuck on a login or a captcha asks for you with a card under the menu bar icon and a notification, then waits.
+- **Help Request.** When an agent runs into trouble, hits a blocker, or needs your confirmation (such as a sign-in or unexpected prompt), it drops a card under the menu bar icon with a notification and waits.
 - **Menus and controls through accessibility.** Agents press buttons and pick menu items by name, so a button still gets pressed after its window moves or resizes. A control that offers no accessibility press, as a page element in Dia, gets a background click at its center instead, and the agent is told, so a press the app ignores no longer reports success. Sliders and steppers that support accessibility adjustment can move one app-defined step with `increment` or `decrement`, without dragging or moving your pointer. `set_value` chooses from supported pop-up buttons and web selects with the menu closed. In a Chromium app the agent started, it picks the page's option directly. In an AppKit app it types the item's title into the closed pop-up, never a space, and checks what it shows; the app may act on items passed on the way, and the agent is told. In another Chromium browser, such as Dia or a Chrome window you handed over, it types the option's title into the closed select the same way, never a space. While your window of that browser has focus, it sends nothing and tells the agent to wait. For unsupported pop-ups, `set_value` leaves the menu closed and tells the agent what to try next. A combo box gets its value and a confirmation in one call.
 - **Handover.** Drag one of your windows onto an agent's screen, or tell the agent to take it in the conversation. Take it back with Take Back or ask the agent to return it.
 - **Window authorization.** Tell the agent it may take windows for this session, from all apps or selected apps. It can then take matching windows without another confirmation. You can revoke that access from the conversation, Viewer or Peek.

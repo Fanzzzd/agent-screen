@@ -3,9 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Claude Code on macOS without taking your mouse | Agent Screen</title>
+<title>Use Claude Code on macOS Without Moving Mouse | Agent Screen</title>
 <meta name="description" content="Run Claude Code computer use on a macOS virtual display in the background. Your mouse, keyboard and windows stay yours with Peek, Takeover and Help Cards.">
 <link rel="canonical" href="https://agentscreen.app/claude-code/">
+<link rel="alternate" type="text/plain" title="LLMs summary" href="https://agentscreen.app/llms.txt">
+<link rel="alternate" type="text/plain" title="LLMs full reference" href="https://agentscreen.app/llms-full.txt">
 <meta name="theme-color" content="#0a0a0c">
 <meta name="color-scheme" content="dark">
 
@@ -50,9 +52,9 @@
       "mainEntityOfPage": "https://agentscreen.app/claude-code/",
       "image": "https://agentscreen.app/og.png?v=84fb39608e",
       "datePublished": "2026-11-20",
-      "dateModified": "2026-12-08",
-      "author": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/" },
-      "publisher": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/" }
+      "dateModified": "2026-12-10",
+      "author": { "@type": "Person", "name": "Fanzzzd", "url": "https://github.com/Fanzzzd" },
+      "publisher": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/", "logo": "https://agentscreen.app/apple-touch-icon.png" }
     },
     {
       "@type": "FAQPage",
@@ -128,6 +130,7 @@
         <span>macOS 15 (Sequoia) or later</span>
         <span>Free, MIT licensed</span>
         <span>Works with Claude Code, Codex, and other MCP clients</span>
+        <span>By <a href="https://github.com/Fanzzzd">Fanzzzd</a> &middot; Updated <time datetime="2026-12-10">Dec 10, 2026</time></span>
       </div>
     </header>
 
@@ -216,7 +219,7 @@
         </div>
         <ul>
           <li><strong>Private macOS APIs:</strong> Background input uses SkyLight and <code>CGVirtualDisplay</code>, so the app cannot be on the Mac App Store and future macOS updates may break it.</li>
-          <li><strong>Copy, paste, and undo shortcuts:</strong> macOS routes ⌘C, ⌘V, and ⌘Z to the focused app, so they do nothing on a background display. Claude Code uses <code>act_on_element</code> (<code>read_text</code> / <code>insert_text</code>) through the accessibility tree instead.</li>
+          <li><strong>Copy, paste, and undo shortcuts:</strong> macOS routes ⌘C, ⌘V, and ⌘Z to the focused app, so they do nothing on a background display. Claude Code uses <code>act_on_element</code> (<code>read_text</code> / <code>insert_text</code>) on supported fields; there is no background undo shortcut. See <a href="/virtual-display/">Virtual display architecture</a> for the full SkyLight trade-offs.</li>
           <li><strong>System drags and stubborn clicks:</strong> Cross-window drags (a file from Finder into a browser) and some Electron menu clicks wait in the <strong>Input Queue</strong>. Nothing touches your mouse until you press <strong>Allow</strong>, and moving your mouse revokes it.</li>
           <li><strong>Shared browser typing:</strong> Google Chrome started by <code>launch_app</code> runs as a separate instance on its own agent profile, so your own Chrome is untouched. In a browser you share, such as Dia, Agent Screen uses accessibility actions so the agent's clicks do not steal your typing focus.</li>
         </ul>
@@ -312,6 +315,8 @@
       <a href="https://github.com/Fanzzzd/agent-screen/releases/latest">Releases</a>
       <a href="https://github.com/Fanzzzd/agent-screen/issues">Issues</a>
       <a href="/llms.txt">llms.txt</a>
+      <a href="/llms-full.txt">llms-full.txt</a>
+      <a href="/SKILL.md">SKILL.md</a>
     </nav>
   </div>
 </footer>

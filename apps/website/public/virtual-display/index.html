@@ -3,9 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AI agent virtual display for Mac: how it works | Agent Screen</title>
+<title>macOS Virtual Display for AI Agents vs VMs | Agent Screen</title>
 <meta name="description" content="How Agent Screen gives each AI agent a macOS virtual display: CGVirtualDisplay, SkyLight background input, window recovery and turns, compared with VMs.">
 <link rel="canonical" href="https://agentscreen.app/virtual-display/">
+<link rel="alternate" type="text/plain" title="LLMs summary" href="https://agentscreen.app/llms.txt">
+<link rel="alternate" type="text/plain" title="LLMs full reference" href="https://agentscreen.app/llms-full.txt">
 <meta name="theme-color" content="#0a0a0c">
 <meta name="color-scheme" content="dark">
 
@@ -50,9 +52,46 @@
       "mainEntityOfPage": "https://agentscreen.app/virtual-display/",
       "image": "https://agentscreen.app/og.png?v=84fb39608e",
       "datePublished": "2026-11-20",
-      "dateModified": "2026-12-08",
-      "author": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/" },
-      "publisher": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/" }
+      "dateModified": "2026-12-10",
+      "author": { "@type": "Person", "name": "Fanzzzd", "url": "https://github.com/Fanzzzd" },
+      "publisher": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/", "logo": "https://agentscreen.app/apple-touch-icon.png" }
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "How is Agent Screen different from a macOS VM (UTM or Tart) or cua-driver?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "macOS VMs like UTM and Tart provide real OS sandboxing, but require reinstalling apps and signing in again. cua-driver (trycua/cua) avoids cursor theft yet clicks windows stacked on your main desktop. Agent Screen ports trycua/cua's MIT SkyLight click recipe onto per-session virtual displays with live menu-bar Peek, one-click Takeover, CJK IME protection, and connected Android/iOS screens. It is not a security sandbox."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How does Agent Screen expose macOS virtual displays as an MCP server?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "AgentScreen mcp runs locally over stdio and exposes 19 tools (create_display, use_display, computer, get_window_state, act_on_element, request_help, and more) for Claude Code, Codex, Cursor, and 11 other MCP clients."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Why can creating virtual displays cause macOS to stutter, and how does Agent Screen prevent it?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "WindowServer gives colorsyncd 50 ms on each display change and retries every 5 seconds when late. Agent Screen enforces a 40 ms budget before creating a display and includes an optional Smooth Display Changes helper that trims offline factory ColorSync records and unused display languages."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Why is Agent Screen not on the Mac App Store?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Agent Screen uses private macOS APIs (CGVirtualDisplay and SkyLight) to create virtual displays and deliver background clicks without stealing your pointer. Releases are Developer ID signed and notarized by Apple outside the Mac App Store."
+          }
+        }
+      ]
     }
   ]
 }
@@ -98,12 +137,13 @@
       <div class="doc-meta">
         <span>Written in Rust</span>
         <span>Open Architecture Decision Records in <code>docs/adr/</code></span>
+        <span>By <a href="https://github.com/Fanzzzd">Fanzzzd</a> &middot; Updated <time datetime="2026-12-10">Dec 10, 2026</time></span>
       </div>
     </header>
 
     <div class="doc-body">
       <figure class="doc-figure lead">
-        <video width="1920" height="1080" muted loop playsinline preload="none" poster="/media/hero.webp?v=fcb02548e0" data-poster="/media/hero.webp?v=fcb02548e0" data-src="/media/hero.mp4?v=34117d2088" data-av1="/media/hero.av1.mp4?v=3fae162fe9" aria-label="An animation built from Agent Screen's interface and recordings of test sessions. You work in your editor and spreadsheet. Test sessions labelled Agent 1 to Agent 4 take over your pointer, then Agent Screen moves each session onto a display of its own while your pointer stays put. One session asks for help with a sign-in; you take over, sign in and hand it back."></video>
+        <video width="1920" height="1080" muted loop playsinline preload="none" poster="/media/hero.webp?v=fcb02548e0" data-poster="/media/hero.webp?v=fcb02548e0" data-poster-m="/media/hero-m.webp?v=8085a60bce" data-src="/media/hero.mp4?v=34117d2088" data-src-m="/media/hero-m.mp4?v=573e5bd3b3" data-av1="/media/hero.av1.mp4?v=3fae162fe9" data-av1-m="/media/hero-m.av1.mp4?v=3bc27619f4" aria-label="An animation built from Agent Screen's interface and recordings of test sessions. You work in your editor and spreadsheet. Test sessions labelled Agent 1 to Agent 4 take over your pointer, then Agent Screen moves each session onto a display of its own while your pointer stays put. One session asks for help with a sign-in; you take over, sign in and hand it back."></video>
         <figcaption>Instead of driving your real cursor, Agent Screen places each agent session on a virtual display while your own screen stays yours.</figcaption>
       </figure>
 
@@ -174,7 +214,7 @@
             </tbody>
           </table>
         </div>
-        <p><strong>Choose a VM</strong> for untrusted code, OS-level sandboxing, or Linux and Windows apps. <strong>Choose Agent Screen</strong> when Claude Code, Codex or another MCP agent should use the apps, local dev servers and accounts already on your Mac without interrupting you.</p>
+        <p><strong>Choose a macOS VM (such as UTM or Tart)</strong> for untrusted code, OS-level sandboxing, or Linux and Windows apps. Background-click tools such as <code>cua-driver</code> (<a href="https://github.com/trycua/cua">trycua/cua</a>, whose MIT click recipe Agent Screen ports) avoid cursor theft while leaving agent windows stacked on your main desktop. <strong>Choose Agent Screen</strong> when Claude Code, Codex or another MCP agent should use the apps, local dev servers and accounts already on your Mac on isolated virtual displays without interrupting you.</p>
       </section>
 
       <section id="skylight">
@@ -228,7 +268,7 @@
       <section id="colorsync">
         <h2>Preventing macOS ColorSync stutter with many displays</h2>
         <p>Each time a virtual display connects or disconnects, WindowServer asks <code>colorsync.displayservices</code> for every online display's color profile with a 50 ms deadline, retrying every 5 seconds when late. Internally, <code>colorsyncd</code> parses <code>/Library/Caches/ColorSync/com.apple.colorsync.devices</code> five times per online display, and macOS keeps a record for every display ever seen, storing display names in 39 languages.</p>
-        <p>On a test Mac documented in <a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0009-colorsync-registry-reclaim.md">ADR 0009</a>, 84 historical records with 4 displays online took 66 to 91 ms per read, triggering hundreds of retry loops per minute and making the Mac stutter. The optional <strong>Smooth Display Changes</strong> helper (<code>AgentScreen colorsync setup</code>) that removes offline factory-only records and trims display names to English and your preferred languages, preserving any custom color profiles. With the helper enabled on the same Mac, 13 displays online read in 23 ms.</p>
+        <p>On a test Mac documented in <a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0009-colorsync-registry-reclaim.md">ADR 0009</a>, 84 historical records with 4 displays online took 66 to 91 ms per read, triggering hundreds of retry loops per minute and making the Mac stutter. Agent Screen enforces a 40 ms display-load budget before creating a new display, reclaiming idle displays or refusing a new one before WindowServer stalls. The optional <strong>Smooth Display Changes</strong> helper (<code>AgentScreen colorsync setup</code>) removes offline factory-only records and trims display names to English and your preferred languages, preserving any custom color profiles. With the helper enabled on the same Mac, 13 displays online read in 23 ms.</p>
       </section>
 
       <section id="tradeoffs">
@@ -238,11 +278,41 @@
         </div>
         <ul>
           <li><strong>macOS 15+ and private APIs:</strong> SkyLight and <code>CGVirtualDisplay</code> keep it off the Mac App Store, and macOS updates could require patches.</li>
-          <li><strong>Copy, paste, and undo shortcuts:</strong> Require a focused app on macOS, so agents read and insert text via Accessibility instead.</li>
+          <li><strong>Copy, paste, and undo shortcuts:</strong> Require keyboard focus on macOS and do not work on a background display. Agents use Accessibility <code>read_text</code> and <code>insert_text</code> on supported fields; there is no background undo shortcut.</li>
           <li><strong>Canvas apps and games:</strong> Apps that ignore per-process events may not respond to background clicks.</li>
           <li><strong>Locked screen:</strong> macOS blocks screenshots and input on all displays while the screen is locked, and agents send no real input in any Autonomy Mode.</li>
           <li><strong>Viewer scaling:</strong> The live Viewer scales the display at one pixel per point, so small text can look soft in the preview window; agents' own screenshots are unaffected.</li>
         </ul>
+      </section>
+
+      <section id="faq">
+        <h2>Frequently asked questions</h2>
+        <div class="faq-list">
+          <details class="faq-item">
+            <summary>How is Agent Screen different from a macOS VM (UTM or Tart) or cua-driver?</summary>
+            <div class="faq-body">
+              <p>macOS VMs like UTM and Tart provide real OS sandboxing, but require reinstalling apps and signing in again. <code>cua-driver</code> (<code>trycua/cua</code>) avoids cursor theft yet clicks windows stacked on your main desktop. Agent Screen ports <code>trycua/cua</code>'s MIT SkyLight click recipe onto per-session virtual displays with live menu-bar Peek, one-click Takeover, CJK IME protection, and connected Android/iOS screens. It is not a security sandbox.</p>
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary>How does Agent Screen expose macOS virtual displays as an MCP server?</summary>
+            <div class="faq-body">
+              <p><code>AgentScreen mcp</code> runs locally over stdio and exposes 19 tools (<code>create_display</code>, <code>use_display</code>, <code>computer</code>, <code>get_window_state</code>, <code>act_on_element</code>, <code>request_help</code>, and more) for Claude Code, Codex, Cursor, and 11 other MCP clients. See the <a href="/mcp-clients/">MCP client setup guide</a>.</p>
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary>Why can creating virtual displays cause macOS to stutter, and how does Agent Screen prevent it?</summary>
+            <div class="faq-body">
+              <p>WindowServer gives <code>colorsyncd</code> 50 ms on each display change and retries every 5 seconds when late. Agent Screen enforces a 40 ms budget before creating a display and includes an optional Smooth Display Changes helper that trims offline factory ColorSync records and unused display languages.</p>
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary>Why is Agent Screen not on the Mac App Store?</summary>
+            <div class="faq-body">
+              <p>Agent Screen uses private macOS APIs (<code>CGVirtualDisplay</code> and SkyLight) to create virtual displays and deliver background clicks without stealing your pointer. Releases are Developer ID signed and notarized by Apple outside the Mac App Store.</p>
+            </div>
+          </details>
+        </div>
       </section>
 
       <div class="doc-cta">
@@ -311,6 +381,8 @@
       <a href="https://github.com/Fanzzzd/agent-screen/releases/latest">Releases</a>
       <a href="https://github.com/Fanzzzd/agent-screen/issues">Issues</a>
       <a href="/llms.txt">llms.txt</a>
+      <a href="/llms-full.txt">llms-full.txt</a>
+      <a href="/SKILL.md">SKILL.md</a>
     </nav>
   </div>
 </footer>
@@ -333,11 +405,16 @@
   {
     const films = document.querySelectorAll('.doc-figure video[data-src]');
     const motion = document.querySelector('.motion');
+    const small = matchMedia('(max-width: 600px)').matches;
     const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
     const av1Type = 'video/mp4; codecs="av01.0.08M.08"';
     let av1 = false;
     let paused = false;
-    const pick = (v) => (av1 && v.dataset.av1) || v.dataset.src;
+    const pick = (v) => {
+      const d = v.dataset;
+      const m = small && d.srcM;
+      return (av1 && (m ? d.av1M : d.av1)) || (m ? d.srcM : d.src);
+    };
     async function canAv1() {
       const said = document.createElement('video').canPlayType(av1Type);
       if (!navigator.mediaCapabilities) return said === 'probably';
@@ -364,7 +441,7 @@
     if (still) motion.hidden = true;
     else motion.addEventListener('click', () => setPaused(!paused));
     const near = new IntersectionObserver((entries) => {
-      for (const e of entries) if (e.isIntersecting) { if (!e.target.poster) e.target.poster = e.target.dataset.poster; near.unobserve(e.target); }
+      for (const e of entries) if (e.isIntersecting) { if (!e.target.poster) e.target.poster = small && e.target.dataset.posterM ? e.target.dataset.posterM : e.target.dataset.poster; near.unobserve(e.target); }
     }, { rootMargin: '900px' });
     const play = new IntersectionObserver((entries) => {
       for (const e of entries) {

@@ -3,9 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Agent Screen: give each AI agent its own Mac screen</title>
+<title>macOS Virtual Displays for AI Agents | Agent Screen</title>
 <meta name="description" content="Free, open-source macOS 15+ menu bar app that gives Claude Code, Codex, and MCP agents virtual displays, so they drive apps while your mouse stays yours.">
 <link rel="canonical" href="https://agentscreen.app/">
+<link rel="alternate" type="text/plain" title="LLMs summary" href="https://agentscreen.app/llms.txt">
+<link rel="alternate" type="text/plain" title="LLMs full reference" href="https://agentscreen.app/llms-full.txt">
 <meta name="theme-color" content="#0a0a0c">
 <meta name="color-scheme" content="dark">
 
@@ -53,8 +55,14 @@
       "codeRepository": "https://github.com/Fanzzzd/agent-screen",
       "license": "https://github.com/Fanzzzd/agent-screen/blob/main/LICENSE",
       "softwareVersion": "0.1.50",
-      "dateModified": "2026-12-08",
-      "sameAs": ["https://github.com/Fanzzzd/agent-screen", "https://x.com/fanzzzd_x"],
+      "dateModified": "2026-12-10",
+      "author": { "@type": "Person", "name": "Fanzzzd", "url": "https://github.com/Fanzzzd" },
+      "publisher": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/", "logo": "https://agentscreen.app/apple-touch-icon.png" },
+      "sameAs": [
+        "https://github.com/Fanzzzd/agent-screen",
+        "https://x.com/fanzzzd_x",
+        "https://glama.ai/mcp/servers/Fanzzzd/agent-screen"
+      ],
       "isAccessibleForFree": true,
       "offers": {
         "@type": "Offer",
@@ -340,7 +348,7 @@
       <ul>
         <li>It uses private macOS APIs, so it can't be in the App Store, and a future macOS may break it.</li>
         <li>It is not a security sandbox: agents drive your real apps and accounts.</li>
-        <li>Copy, paste and undo shortcuts do nothing on an agent's display; agents use accessibility instead.</li>
+        <li>Copy, paste, and undo shortcuts require keyboard focus on macOS and do not work on a background display. Agents use Accessibility <code>read_text</code> and <code>insert_text</code> on supported fields; there is no background undo shortcut.</li>
         <li>Some canvas apps and games ignore forwarded input.</li>
       </ul>
       <p><a href="https://github.com/Fanzzzd/agent-screen#known-limits">Every known limit &rarr;</a></p>
@@ -466,6 +474,8 @@
       <a href="https://github.com/Fanzzzd/agent-screen/releases/latest">Releases</a>
       <a href="https://github.com/Fanzzzd/agent-screen/issues">Issues</a>
       <a href="/llms.txt">llms.txt</a>
+      <a href="/llms-full.txt">llms-full.txt</a>
+      <a href="/SKILL.md">SKILL.md</a>
     </nav>
   </div>
 </footer>

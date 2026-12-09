@@ -5,7 +5,11 @@
 ## Facts
 
 - Platform: macOS 15 (Sequoia) or later. Developer ID signed and notarized by Apple.
+- Cost: Free ($0, MIT open source, no paid tier).
 - License: MIT. Source: https://github.com/Fanzzzd/agent-screen
+- Agent Skill file: https://agentscreen.app/SKILL.md
+- Official MCP Registry: https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Fanzzzd%2Fagent-screen/versions/latest
+- Glama MCP directory listing: https://glama.ai/mcp/servers/Fanzzzd/agent-screen
 - Status: active early development (0.1.x), frequent releases.
 - Not on the Mac App Store, because it uses private macOS APIs (SkyLight, CGVirtualDisplay). A future macOS may break it.
 - Not a security sandbox. Agents drive the user's real apps with the user's accounts. Use a virtual machine for OS isolation.
@@ -177,7 +181,7 @@ An agent calls `use_display` with `phone` ("any", a phone id, part of its name, 
 
 ## Known limits
 
-- Copy, paste, and undo shortcuts need a focused app, so agents use `read_text` and `insert_text` instead.
+- Copy, paste, and undo shortcuts require keyboard focus on macOS and do not work in background displays. Agents use Accessibility `read_text` and `insert_text` on supported fields; there is no background undo shortcut.
 - The first click on a window only activates it. Clicks on an empty part of a display reach nothing.
 - Canvas apps and games that filter per-process events may ignore forwarded input.
 - A new window an agent opens in an already running app shows on the user's screen for about 30 ms before it moves (140 ms at most in tests).
