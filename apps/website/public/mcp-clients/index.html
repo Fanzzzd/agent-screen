@@ -3,9 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MCP computer use on macOS: setup for 14 clients | Agent Screen</title>
+<title>macOS MCP Server Setup for 14 AI Clients | Agent Screen</title>
 <meta name="description" content="Connect Claude Code, Codex, Cursor, Antigravity, Gemini CLI, VS Code, Zed, Goose and 6 more MCP clients to Agent Screen's local stdio server on macOS 15+.">
 <link rel="canonical" href="https://agentscreen.app/mcp-clients/">
+<link rel="alternate" type="text/plain" title="LLMs summary" href="https://agentscreen.app/llms.txt">
+<link rel="alternate" type="text/plain" title="LLMs full reference" href="https://agentscreen.app/llms-full.txt">
 <meta name="theme-color" content="#0a0a0c">
 <meta name="color-scheme" content="dark">
 
@@ -51,9 +53,38 @@
       "mainEntityOfPage": "https://agentscreen.app/mcp-clients/",
       "image": "https://agentscreen.app/og.png?v=84fb39608e",
       "datePublished": "2026-11-20",
-      "dateModified": "2026-12-09",
-      "author": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/" },
-      "publisher": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/" }
+      "dateModified": "2026-12-10",
+      "author": { "@type": "Person", "name": "Fanzzzd", "url": "https://github.com/Fanzzzd" },
+      "publisher": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/", "logo": "https://agentscreen.app/apple-touch-icon.png" }
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "How do I connect Claude Code, Codex, Cursor, or another MCP client to Agent Screen?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Click Connect All Detected in Agent Screen Settings, or run \"/Applications/Agent Screen.app/Contents/MacOS/AgentScreen\" mcp install. It configures up to 14 supported clients while preserving existing MCP servers. Any other MCP client adds a local stdio server with that binary and the argument mcp."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Why do Codex, Gemini CLI, Cline, Roo Code, and Goose need a 700-second timeout?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Interactive calls such as request_help, wait_for_control, request_control, and place_window can pause up to 600 seconds while waiting for a human to step in. Setting the client tool timeout to 700 seconds prevents premature client disconnects."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How does Agent Screen keep concurrent MCP sessions isolated?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Agent Screen keys each session on x-codex-turn-metadata for Codex, CLAUDE_CODE_SESSION_ID for Claude Code, or the stdio process otherwise. Each session gets its own virtual display (up to four) and only sees its own displays."
+          }
+        }
+      ]
     }
   ]
 }
@@ -93,7 +124,7 @@
         <span aria-hidden="true">/</span>
         <span aria-current="page">MCP</span>
       </nav>
-      <h1>Connect your MCP client.</h1>
+      <h1>Connect 14 MCP clients on macOS.</h1>
       <p class="doc-lede">One local stdio server inside the Mac app. No API keys, no cloud proxy, works with 14 clients.</p>
       <div class="ai-bar">
         <button class="button primary ai-copy copy" type="button" data-copy-from="ai-prompt-text" data-copy-kind="ai_prompt" data-copy-label="Hero: prompt" data-done="Copied prompt"><svg class="i i-idle" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.25" y="5.25" width="8.5" height="8.5" rx="2"/><path d="M10.75 5.25V4A1.75 1.75 0 0 0 9 2.25H4A1.75 1.75 0 0 0 2.25 4v5c0 .97.78 1.75 1.75 1.75h1.25"/></svg><svg class="i i-done" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.25 8.5l3 3 6.5-7"/></svg><span class="copy-label">Copy prompt for your agent</span></button>
@@ -109,6 +140,7 @@
         <span>No API keys</span>
         <span>Command: <code>AgentScreen mcp</code></span>
         <span>19 tools</span>
+        <span>By <a href="https://github.com/Fanzzzd">Fanzzzd</a> &middot; Updated <time datetime="2026-12-10">Dec 10, 2026</time></span>
       </div>
     </header>
 
@@ -566,8 +598,33 @@ startup_timeout_sec = 30</code></pre>
               <li><strong>Protocol:</strong> MCP <code>2024-11-05</code> through <code>2026-07-28</code> (rmcp 3.5), including headerless <code>2026-07-28</code>: <code>server/discover</code>, <code>resultType: "complete"</code>, and <code>tools/list</code> cache hints.</li>
             </ul>
             <p><a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/clients.md">Full per-client matrix and notes in docs/clients.md &rarr;</a></p>
+            <p>Also available as an <a href="/SKILL.md">agent skill (SKILL.md)</a>, in the <a href="https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Fanzzzd%2Fagent-screen/versions/latest">Official MCP Registry</a> (<code>io.github.Fanzzzd/agent-screen</code>), and on the <a href="https://glama.ai/mcp/servers/Fanzzzd/agent-screen">Glama MCP directory</a>.</p>
           </div>
         </details>
+      </section>
+
+      <section id="faq">
+        <h2>Frequently asked questions</h2>
+        <div class="faq-list">
+          <details class="faq-item">
+            <summary>How do I connect Claude Code, Codex, Cursor, or another MCP client to Agent Screen?</summary>
+            <div class="faq-body">
+              <p>Click <strong>Connect All Detected</strong> in Agent Screen Settings, or run <code>"/Applications/Agent Screen.app/Contents/MacOS/AgentScreen" mcp install</code>. It configures up to 14 supported clients while preserving existing MCP servers. Any other MCP client adds a local stdio server with that binary and the argument <code>mcp</code>.</p>
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary>Why do Codex, Gemini CLI, Cline, Roo Code, and Goose need a 700-second timeout?</summary>
+            <div class="faq-body">
+              <p>Interactive calls such as <code>request_help</code>, <code>wait_for_control</code>, <code>request_control</code>, and <code>place_window</code> can pause up to 600 seconds while waiting for a human to step in. Setting the client tool timeout to 700 seconds prevents premature client disconnects.</p>
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary>How does Agent Screen keep concurrent MCP sessions isolated?</summary>
+            <div class="faq-body">
+              <p>Agent Screen keys each session on <code>x-codex-turn-metadata</code> for Codex, <code>CLAUDE_CODE_SESSION_ID</code> for Claude Code, or the stdio process otherwise. Each session gets its own virtual display (up to four) and only sees its own displays.</p>
+            </div>
+          </details>
+        </div>
       </section>
 
       <div class="doc-cta">
@@ -632,6 +689,8 @@ startup_timeout_sec = 30</code></pre>
       <a href="https://github.com/Fanzzzd/agent-screen/releases/latest">Releases</a>
       <a href="https://github.com/Fanzzzd/agent-screen/issues">Issues</a>
       <a href="/llms.txt">llms.txt</a>
+      <a href="/llms-full.txt">llms-full.txt</a>
+      <a href="/SKILL.md">SKILL.md</a>
     </nav>
   </div>
 </footer>

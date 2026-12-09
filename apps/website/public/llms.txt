@@ -4,6 +4,9 @@
 
 - Website: https://agentscreen.app/
 - Full reference for agents and AI search: https://agentscreen.app/llms-full.txt
+- Agent Skill file: https://agentscreen.app/SKILL.md
+- Official MCP Registry: https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Fanzzzd%2Fagent-screen/versions/latest
+- Glama MCP directory listing: https://glama.ai/mcp/servers/Fanzzzd/agent-screen
 - Repository: https://github.com/Fanzzzd/agent-screen
 - Latest release: https://github.com/Fanzzzd/agent-screen/releases/latest
 - License: MIT
@@ -61,7 +64,7 @@ Supported clients (14): Claude Code, Codex, Cursor, Claude Desktop, Antigravity,
 - This website (agentscreen.app), not the app, uses cookie-free EU-hosted PostHog analytics proxied through agentscreen.app/ingest (no cookies, no local storage, no session recordings; Do Not Track and Global Privacy Control turn it off) and Cloudflare Web Analytics (static.cloudflareinsights.com, cookie-free aggregate pageviews, not EU-only, does not check DNT or GPC).
 - Not a security sandbox: the agent drives real apps on your Mac. Use a VM if you need OS isolation.
 - Uses private macOS APIs (SkyLight, CGVirtualDisplay), so it cannot be distributed on the Mac App Store and future macOS updates may break it.
-- Copy, paste, and undo keyboard shortcuts do not work in background apps; agents use accessibility text tools instead.
+- Copy, paste, and undo shortcuts require keyboard focus on macOS and do not work in background displays; agents use Accessibility `read_text` and `insert_text` on supported fields, and there is no background undo shortcut.
 - Canvas apps and games that filter per-process events may ignore forwarded input.
 
 ## Source documentation

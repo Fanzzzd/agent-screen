@@ -6,6 +6,8 @@
 <title>Codex computer use on macOS in the background | Agent Screen</title>
 <meta name="description" content="Let OpenAI Codex drive Mac apps on its own virtual display. Connect the Codex CLI, IDE extension and app over MCP, set the timeouts, and keep your mouse.">
 <link rel="canonical" href="https://agentscreen.app/codex/">
+<link rel="alternate" type="text/plain" title="LLMs summary" href="https://agentscreen.app/llms.txt">
+<link rel="alternate" type="text/plain" title="LLMs full reference" href="https://agentscreen.app/llms-full.txt">
 <meta name="theme-color" content="#0a0a0c">
 <meta name="color-scheme" content="dark">
 
@@ -50,9 +52,9 @@
       "mainEntityOfPage": "https://agentscreen.app/codex/",
       "image": "https://agentscreen.app/og.png?v=84fb39608e",
       "datePublished": "2026-12-08",
-      "dateModified": "2026-12-08",
-      "author": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/" },
-      "publisher": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/" }
+      "dateModified": "2026-12-10",
+      "author": { "@type": "Person", "name": "Fanzzzd", "url": "https://github.com/Fanzzzd" },
+      "publisher": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/", "logo": "https://agentscreen.app/apple-touch-icon.png" }
     },
     {
       "@type": "FAQPage",
@@ -136,12 +138,13 @@
         <span>macOS 15 (Sequoia) or later</span>
         <span>Codex CLI, IDE extension and app</span>
         <span>Free, MIT licensed</span>
+        <span>By <a href="https://github.com/Fanzzzd">Fanzzzd</a> &middot; Updated <time datetime="2026-12-10">Dec 10, 2026</time></span>
       </div>
     </header>
 
     <div class="doc-body">
       <figure class="doc-figure lead">
-        <video width="1600" height="900" muted loop playsinline preload="none" poster="/media/fleet.webp?v=60c826dcb6" data-poster="/media/fleet.webp?v=60c826dcb6" data-src="/media/fleet.mp4?v=7727104e63" data-av1="/media/fleet.av1.mp4?v=95bf7a51dd" aria-label="Twelve Agent Displays, each driven by a scripted test session, work at once around the user's own screen: code, spreadsheets, chat, a pull request and sign-in forms."></video>
+        <video width="1600" height="900" muted loop playsinline preload="none" poster="/media/fleet.webp?v=60c826dcb6" data-poster="/media/fleet.webp?v=60c826dcb6" data-poster-m="/media/fleet-m.webp?v=18b4d88403" data-src="/media/fleet.mp4?v=7727104e63" data-src-m="/media/fleet-m.mp4?v=c00192a8f2" data-av1="/media/fleet.av1.mp4?v=95bf7a51dd" data-av1-m="/media/fleet-m.av1.mp4?v=b84ae13d8c" aria-label="Twelve Agent Displays, each driven by a scripted test session, work at once around the user's own screen: code, spreadsheets, chat, a pull request and sign-in forms."></video>
         <figcaption>Each Codex conversation gets its own Agent Display so parallel tasks run side by side without taking your pointer.</figcaption>
       </figure>
 
@@ -201,7 +204,7 @@ startup_timeout_sec = 30</code></pre>
         <p>This holds from a Claude Code shell too: <code>CLAUDE_CODE_SESSION_ID</code> counts only for a client that says it is Claude Code, so Codex never joins a Claude Code session by inheriting it.</p>
         <p>A conversation that needs two screens can call <code>create_display</code> with <code>new: true</code>, up to four labeled displays. When Codex closes the server, the conversation's displays wait 2 seconds for it to return, then end, and windows you handed over go back to you.</p>
         <figure class="doc-figure">
-          <video width="1440" height="810" muted loop playsinline preload="none" data-poster="/media/handover.webp?v=83f7521329" data-src="/media/handover.mp4?v=6e87ae2a04" data-av1="/media/handover.av1.mp4?v=8ee7506c23" aria-label="The user drags a Chrome checkout window onto the Viewer. A scripted test session fills in the form on its display. The user picks the window under Take Back and it flies home, filled in."></video>
+          <video width="1440" height="810" muted loop playsinline preload="none" data-poster="/media/handover.webp?v=83f7521329" data-poster-m="/media/handover-m.webp?v=f801c27ad8" data-src="/media/handover.mp4?v=6e87ae2a04" data-src-m="/media/handover-m.mp4?v=b91d87a0c3" data-av1="/media/handover.av1.mp4?v=8ee7506c23" data-av1-m="/media/handover-m.av1.mp4?v=ec1ee918f1" aria-label="The user drags a Chrome checkout window onto the Viewer. A scripted test session fills in the form on its display. The user picks the window under Take Back and it flies home, filled in."></video>
           <figcaption>Drag any window onto the Viewer to hand it to Codex, then pick it under Take Back when it finishes.</figcaption>
         </figure>
       </section>
@@ -313,6 +316,8 @@ startup_timeout_sec = 30</code></pre>
       <a href="https://github.com/Fanzzzd/agent-screen/releases/latest">Releases</a>
       <a href="https://github.com/Fanzzzd/agent-screen/issues">Issues</a>
       <a href="/llms.txt">llms.txt</a>
+      <a href="/llms-full.txt">llms-full.txt</a>
+      <a href="/SKILL.md">SKILL.md</a>
     </nav>
   </div>
 </footer>
@@ -357,11 +362,16 @@ startup_timeout_sec = 30</code></pre>
   {
     const films = document.querySelectorAll('.doc-figure video[data-src]');
     const motion = document.querySelector('.motion');
+    const small = matchMedia('(max-width: 600px)').matches;
     const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
     const av1Type = 'video/mp4; codecs="av01.0.08M.08"';
     let av1 = false;
     let paused = false;
-    const pick = (v) => (av1 && v.dataset.av1) || v.dataset.src;
+    const pick = (v) => {
+      const d = v.dataset;
+      const m = small && d.srcM;
+      return (av1 && (m ? d.av1M : d.av1)) || (m ? d.srcM : d.src);
+    };
     async function canAv1() {
       const said = document.createElement('video').canPlayType(av1Type);
       if (!navigator.mediaCapabilities) return said === 'probably';
@@ -388,7 +398,7 @@ startup_timeout_sec = 30</code></pre>
     if (still) motion.hidden = true;
     else motion.addEventListener('click', () => setPaused(!paused));
     const near = new IntersectionObserver((entries) => {
-      for (const e of entries) if (e.isIntersecting) { if (!e.target.poster) e.target.poster = e.target.dataset.poster; near.unobserve(e.target); }
+      for (const e of entries) if (e.isIntersecting) { if (!e.target.poster) e.target.poster = small && e.target.dataset.posterM ? e.target.dataset.posterM : e.target.dataset.poster; near.unobserve(e.target); }
     }, { rootMargin: '900px' });
     const play = new IntersectionObserver((entries) => {
       for (const e of entries) {
