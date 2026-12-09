@@ -1,5 +1,6 @@
 User-agent: *
 Allow: /
+Disallow: /download
 Disallow: /ingest/
 
 Sitemap: https://agentscreen.app/sitemap.xml

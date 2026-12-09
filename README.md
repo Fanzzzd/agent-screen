@@ -13,7 +13,7 @@ A free, MIT-licensed macOS 15+ menu bar app that gives each Claude Code, Codex, 
 <p>
 <a href="https://agentscreen.app">Website</a> ·
 <a href="#install">Install</a> ·
-<a href="https://github.com/Fanzzzd/agent-screen/releases/latest">Download</a> ·
+<a href="https://agentscreen.app/download">Download</a> ·
 <a href="docs/clients.md">MCP Clients</a> ·
 <a href="docs/DEVELOPMENT.md">Develop</a>
 </p>
@@ -31,7 +31,7 @@ brew trust fanzzzd/agent-screen
 brew install --cask agent-screen
 ```
 
-macOS 15 (Sequoia) or later · Apple-notarized DMG also on [GitHub Releases](https://github.com/Fanzzzd/agent-screen/releases/latest) · Then open Agent Screen and press **Connect All Detected** in Settings (or see [full install steps](#install)).
+macOS 15 (Sequoia) or later · Or [download the notarized DMG](https://agentscreen.app/download) · Then open Agent Screen and press **Connect All Detected** in Settings (or see [full install steps](#install)).
 
 ![You work in your editor and spreadsheet while agents grab your pointer. Agent Screen moves each agent onto a display of its own, and your pointer stays put. One agent asks for help with a sign-in; you take over, sign in and hand it back.](docs/media/demo.gif)
 
@@ -73,7 +73,7 @@ Built-in computer use drives your real mouse and keyboard, so you stop working w
 
    Homebrew loads casks from a tap outside its own only once you trust it, which `brew trust` does.
 
-   Or download the DMG from the [latest release](https://github.com/Fanzzzd/agent-screen/releases/latest) and drag Agent Screen into Applications. Agent Screen is signed with a Developer ID and notarized by Apple, so it opens like any downloaded app.
+   Or [download the notarized DMG](https://agentscreen.app/download) and drag Agent Screen into Applications. Agent Screen is signed with a Developer ID and notarized by Apple, so it opens like any downloaded app.
 
    Agent Screen updates itself. It checks at launch and every 4 hours, downloads a new version in the background, and tells you on a card under the menu bar icon, once per version. It installs by itself as soon as no agent is using a display and no display waits for your review, so it never ends an agent's work or moves windows onto your screen. **Restart to Update** on the card or in the menu installs it sooner; while agents are using displays, it first says how many restarting ends. **Check for Updates…** checks now. To try fixes before they are released, choose **Nightly** under Updates in Settings: Agent Screen then installs daily builds of `main` and moves to the next release when it ships. **Stable**, the default, installs releases only.
 
