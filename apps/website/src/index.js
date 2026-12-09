@@ -1,8 +1,10 @@
 // Serves the static site, sends www.agentscreen.app to the apex and plain http to https,
-// and answers byte ranges for the films, which Safari needs to play MP4.
+// redirects /download to the latest notarized DMG, and answers byte ranges for the films, which Safari needs to play MP4.
 // A /media/, /styles.css or /analytics.js URL with ?v= names one version of the file
 // (scripts/version-media.mjs writes them), so browsers may keep it for a year.
 // /ingest/ forwards the site's cookie-free analytics to PostHog's EU region (public/analytics.js).
+const LATEST = "0.1.50";
+const LATEST_DMG = `https://github.com/Fanzzzd/agent-screen/releases/download/v${LATEST}/AgentScreen-${LATEST}.dmg`;
 const VERSIONED = "public, max-age=31536000, immutable";
 const VERSIONED_FILES = new Set(["/styles.css", "/analytics.js"]);
 const POSTHOG_API = "eu.i.posthog.com";
@@ -24,6 +26,21 @@ export default {
       url.hostname = "agentscreen.app";
       url.protocol = "https:";
       return finish(Response.redirect(url.toString(), 301));
+    }
+    if (url.pathname === "/download" || url.pathname === "/download/") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return finish(new Response(null, { status: 405, headers: { allow: "GET, HEAD" } }));
+      }
+      return finish(
+        new Response(null, {
+          status: 302,
+          headers: {
+            location: LATEST_DMG,
+            "cache-control": "no-store",
+            "x-robots-tag": "noindex",
+          },
+        }),
+      );
     }
     if (url.pathname === "/ingest" || url.pathname.startsWith("/ingest/")) return ingest(request, url, ctx);
     const versioned = url.searchParams.has("v");

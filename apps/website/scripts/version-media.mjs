@@ -75,6 +75,16 @@ function main() {
   }
 
   const names = "/media/, /og.png, /styles.css and /analytics.js";
+  const workerSrc = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
+  const indexHtml = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+  const latestMatch = /const LATEST = "([^"]+)";/.exec(workerSrc);
+  const schemaMatch = /"softwareVersion":\s*"([^"]+)"/.exec(indexHtml);
+  if (!latestMatch || !schemaMatch || latestMatch[1] !== schemaMatch[1]) {
+    console.error(
+      `Download version mismatch: src/index.js LATEST (${latestMatch?.[1] ?? "missing"}) != public/index.html softwareVersion (${schemaMatch?.[1] ?? "missing"}).`,
+    );
+    process.exit(1);
+  }
   if (check) {
     if (stale.length) {
       console.error(`Stale ${names} versions in: ${stale.join(", ")}. Run: node scripts/version-media.mjs`);

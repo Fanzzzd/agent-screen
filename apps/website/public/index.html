@@ -31,8 +31,8 @@
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="preload" as="image" href="/media/hero.webp?v=fcb02548e0" type="image/webp" media="(min-width: 601px)" fetchpriority="high">
 <link rel="preload" as="image" href="/media/hero-m.webp?v=8085a60bce" type="image/webp" media="(max-width: 600px)" fetchpriority="high">
-<link rel="stylesheet" href="/styles.css?v=d3dec6c2ab">
-<script defer src="/analytics.js?v=d97db21f9f"></script>
+<link rel="stylesheet" href="/styles.css?v=57a46ac153">
+<script defer src="/analytics.js?v=5352d39d38"></script>
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -48,7 +48,7 @@
       "applicationCategory": "DeveloperApplication",
       "operatingSystem": "macOS 15 or later",
       "url": "https://agentscreen.app/",
-      "downloadUrl": "https://github.com/Fanzzzd/agent-screen/releases/latest",
+      "downloadUrl": "https://agentscreen.app/download",
       "installUrl": "https://agentscreen.app/#install",
       "codeRepository": "https://github.com/Fanzzzd/agent-screen",
       "license": "https://github.com/Fanzzzd/agent-screen/blob/main/LICENSE",
@@ -126,7 +126,7 @@
           "name": "Is Agent Screen private?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "The app collects no telemetry and checks GitHub for updates. Agents reach it through a socket only your user account can open, and each session sees only its own display. This website's cookie-free EU analytics are described under Privacy."
+            "text": "The app collects no telemetry and checks GitHub for updates. Agents reach it through a socket only your user account can open, and each session sees only its own display. This website uses cookie-free EU PostHog (off under Do Not Track or Global Privacy Control) and cookie-free Cloudflare Web Analytics (not EU-only, does not check DNT or GPC); see Privacy."
           }
         }
       ]
@@ -181,13 +181,14 @@
       <h1>Give each AI agent its own Mac&nbsp;screen.</h1>
       <p class="lede">Claude Code, Codex and 12 more MCP clients open apps, click and type on a virtual display or a connected phone, while your cursor, keyboard and windows stay yours.</p>
       <div class="code hero-code">
-        <div class="code-bar"><span>Install with Homebrew</span><button class="copy" type="button" data-copy="brew tap fanzzzd/agent-screen&#10;brew trust fanzzzd/agent-screen&#10;brew install --cask agent-screen">Copy</button></div>
+        <div class="code-bar"><span>Install with Homebrew</span><button class="copy" type="button" data-copy="brew tap fanzzzd/agent-screen &amp;&amp; brew trust fanzzzd/agent-screen &amp;&amp; brew install --cask agent-screen">Copy</button></div>
         <pre class="cmds"><code><span class="ln">brew tap <span class="arg">fanzzzd/agent-screen</span></span><span class="ln">brew trust <span class="arg">fanzzzd/agent-screen</span></span><span class="ln">brew install <span class="arg">--cask</span> <span class="arg">agent-screen</span></span></code></pre>
       </div>
       <div class="actions">
-        <a class="button primary dmg" href="https://github.com/Fanzzzd/agent-screen/releases/latest">Download the DMG</a>
+        <a class="button primary dmg" href="/download">Download the DMG</a>
         <a class="button gh-button" href="https://github.com/Fanzzzd/agent-screen">View on GitHub</a>
       </div>
+      <p class="dl-next" id="dl-next" hidden role="status" aria-live="polite"><strong>Downloading AgentScreen-0.1.50.dmg.</strong> Drag it to Applications and open it. Look at your <strong>menu bar</strong> (no Dock icon), turn on <strong>Screen &amp; System Audio Recording</strong> and <strong>Accessibility</strong>, then press <strong>Connect All Detected</strong>.</p>
       <p class="on-mac">Runs on a Mac. <a href="#install">Install</a> or star it on GitHub.</p>
       <p class="fine">macOS 15 or later. MIT licensed. Try <button class="try" type="button">Peek</button> in the top bar.</p>
       <p class="new-strip"><span class="new-pill">New</span><a href="#phones">iPhone and Android screens</a><span class="sep" aria-hidden="true">·</span><a href="#autonomy">Ask, Auto and YOLO</a><span class="sep" aria-hidden="true">·</span><a href="/mcp-clients/">14 MCP clients</a><span class="sep" aria-hidden="true">·</span><a href="https://github.com/Fanzzzd/agent-screen/releases/tag/v0.1.50">v0.1.50 notes &rarr;</a></p>
@@ -271,7 +272,7 @@
       <div class="f-text">
         <p class="tag help">Help</p>
         <h2>It asks when it's stuck. You answer your way.</h2>
-        <p>Stuck on a login or a captcha, the agent drops a card under the menu bar icon and waits. Press Continue, send a Reply, or Take Over to drive it yourself, then hand it back.</p>
+        <p>When an agent runs into trouble, from a sign-in or unexpected prompt to a decision it can't make alone, it drops a card under the menu bar icon and waits. Press Continue, send a Reply, or Take Over to solve it yourself, then hand it back.</p>
       </div>
       <video class="f-video" muted loop playsinline preload="none" data-poster="/media/help.webp?v=1a312604ef" data-src="/media/help.mp4?v=fcf731923e" data-av1="/media/help.av1.mp4?v=70303bb45f" aria-label="A scripted test session, labelled Agent 1, asks for help signing in to GitHub. The user presses Take Over, types the username and password in the Viewer, then presses Let Agent 1 Continue and the session clicks Sign in."></video>
     </div>
@@ -306,10 +307,10 @@
       <li>
         <h3>Install</h3>
         <div class="code">
-          <div class="code-bar"><span>Terminal</span><button class="copy" type="button" data-copy="brew tap fanzzzd/agent-screen&#10;brew trust fanzzzd/agent-screen&#10;brew install --cask agent-screen">Copy</button></div>
+          <div class="code-bar"><span>Terminal</span><button class="copy" type="button" data-copy="brew tap fanzzzd/agent-screen &amp;&amp; brew trust fanzzzd/agent-screen &amp;&amp; brew install --cask agent-screen">Copy</button></div>
           <pre class="cmds"><code><span class="ln">brew tap <span class="arg">fanzzzd/agent-screen</span></span><span class="ln">brew trust <span class="arg">fanzzzd/agent-screen</span></span><span class="ln">brew install <span class="arg">--cask</span> <span class="arg">agent-screen</span></span></code></pre>
         </div>
-        <p>Needs macOS 15 or later. Or <a href="https://github.com/Fanzzzd/agent-screen/releases/latest">download the notarized DMG</a>. It updates itself through Sparkle, never while an agent is working.</p>
+        <p>Needs macOS 15 or later. Or <a href="/download">download the notarized DMG</a>. It updates itself through Sparkle, never while an agent is working.</p>
       </li>
       <li>
         <h3>Connect your agents</h3>
@@ -332,7 +333,7 @@
     <div>
       <h2>Privacy</h2>
       <p>The app collects no telemetry and checks GitHub for updates. Agents reach it through a socket only your user account can open, each session sees only its own display, and Web Preview listens on <code>127.0.0.1</code>. Your Autonomy Mode is sealed with a key in your login keychain.</p>
-      <p>This website is separate. agentscreen.app counts visits and install clicks with cookie-free PostHog hosted in the EU and proxied through <code>agentscreen.app/ingest</code>: no cookies, no local storage, no recordings, and nothing sent under Do Not Track or Global Privacy Control.</p>
+      <p>This website is separate. agentscreen.app counts visits and install clicks with cookie-free PostHog hosted in the EU and proxied through <code>agentscreen.app/ingest</code> (no cookies, no local storage, no recordings, and turned off under Do Not Track or Global Privacy Control). It also loads Cloudflare Web Analytics from <code>static.cloudflareinsights.com</code> for aggregate pageviews: no cookies or local storage, not EU-only, and it does not check DNT or GPC.</p>
     </div>
     <div>
       <h2>Limits</h2>
@@ -434,7 +435,7 @@
       <details class="faq-item">
         <summary>Is Agent Screen private?</summary>
         <div class="faq-body">
-          <p>The app collects no telemetry and checks GitHub for updates. Agents reach it through a socket only your user account can open, and each session sees only its own display. This website's cookie-free EU analytics are described under Privacy.</p>
+          <p>The app collects no telemetry and checks GitHub for updates. Agents reach it through a socket only your user account can open, and each session sees only its own display. This website uses cookie-free EU PostHog (off under Do Not Track or Global Privacy Control) and cookie-free Cloudflare Web Analytics (not EU-only, does not check DNT or GPC); see Privacy.</p>
         </div>
       </details>
     </div>
@@ -444,7 +445,7 @@
     <img src="/logo-dark.svg" alt="" width="56" height="54">
     <h2>Give your agents their own screens.</h2>
     <div class="actions">
-      <a class="button primary dmg" href="https://github.com/Fanzzzd/agent-screen/releases/latest">Download for macOS</a>
+      <a class="button primary dmg" href="/download">Download the DMG</a>
       <a class="button gh-button" href="https://github.com/Fanzzzd/agent-screen">View on GitHub</a>
     </div>
     <p class="on-mac">Agent Screen runs on a Mac. Star it on GitHub to find it later.</p>
@@ -617,6 +618,16 @@
       }
       reset = setTimeout(() => (b.textContent = 'Copy'), 2400);
     });
+  }
+
+  // Reveal the inline menu-bar setup note when a visitor starts a direct DMG download.
+  const dlNext = document.getElementById('dl-next');
+  if (dlNext) {
+    for (const a of document.querySelectorAll('a[href="/download"]')) {
+      a.addEventListener('click', () => {
+        dlNext.hidden = false;
+      });
+    }
   }
 </script>
 </body>

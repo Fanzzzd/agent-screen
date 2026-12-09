@@ -1,5 +1,6 @@
 // Cookie-free page analytics for agentscreen.app, sent to EU-hosted PostHog through the Worker's /ingest proxy.
-// No cookies, no local storage, no session recordings. Do Not Track and Global Privacy Control turn it off.
+// No cookies, no local storage, no session recordings. Do Not Track and Global Privacy Control turn PostHog off.
+// Cloudflare Web Analytics runs separately on agentscreen.app without cookies (not EU-only, does not check DNT/GPC).
 // Local previews (localhost, *.workers.dev) send nothing unless the URL has ?ph_debug=1.
 // The Agent Screen app itself collects no telemetry; this file runs only on the website.
 (function () {
@@ -111,10 +112,11 @@
         capture('release_notes_clicked', { version: tag[1] });
         return;
       }
-      // A DMG download is a .dmg file, a .dmg button, or a link that says it downloads the DMG.
+      // A DMG download is /download, a .dmg file, a .dmg button, or a link that says it downloads the DMG.
       // A plain "Releases" or "GitHub Releases" link to the same page counts as a GitHub click.
+      var directDownload = url.origin === location.origin && /^\/download\/?$/i.test(url.pathname);
       var latest = url.hostname === 'github.com' && /^\/Fanzzzd\/agent-screen\/releases\/latest\/?$/i.test(url.pathname);
-      if (/\.dmg$/i.test(url.pathname) || (latest && (a.classList.contains('dmg') || /\bdownload\b/i.test(a.textContent)))) {
+      if (directDownload || /\.dmg$/i.test(url.pathname) || (latest && (a.classList.contains('dmg') || /\bdownload\b/i.test(a.textContent)))) {
         capture('download_dmg_clicked', { placement: placement(a) });
         return;
       }

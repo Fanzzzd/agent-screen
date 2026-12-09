@@ -192,6 +192,12 @@ main > .hero { max-width: 1360px; padding-top: 56px; text-align: center; }
 .button.primary { background: var(--label); color: #000; box-shadow: none; }
 .button.primary:hover { background: #fff; color: #000; }
 .fine { color: var(--secondary); font-size: 14px; margin: 14px 0 0; text-wrap: balance; }
+.dl-next {
+  margin: 14px 0 0; padding: 12px 14px; border-radius: 12px;
+  font-size: 13.5px; line-height: 1.5; color: var(--body); text-align: left;
+  background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.1);
+}
+.dl-next strong { color: var(--label); font-weight: 600; }
 /* What's new in this release: a pill, then links to the new rows and the release notes. */
 .new-strip {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px 16px;

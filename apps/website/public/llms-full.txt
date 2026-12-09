@@ -18,7 +18,7 @@ brew trust fanzzzd/agent-screen
 brew install --cask agent-screen
 ```
 
-Or download the DMG from https://github.com/Fanzzzd/agent-screen/releases/latest and drag Agent Screen into Applications.
+Or download the DMG directly from https://agentscreen.app/download and drag Agent Screen into Applications.
 
 1. Opened from the disk image or Downloads, Settings first offers Move to Applications, because permissions and agent connections set up from a temporary place stop working once the app moves.
 2. First launch: a three-step setup (Turn On Permissions, Connect an Agent, Try It). Permissions: Screen & System Audio Recording and Accessibility. Afterwards Settings has six panes: Overview, Permissions, Autonomy, Agent, Agent Displays, Updates.
@@ -173,7 +173,7 @@ An agent calls `use_display` with `phone` ("any", a phone id, part of its name, 
 
 - No telemetry. Network use: Sparkle update checks to GitHub at launch and every 4 hours. Bug reports leave the Mac only when the user opens one on GitHub.
 - Agents reach the app through a socket only the user's account can open. A session sees and drives only its own displays.
-- The website agentscreen.app is separate from the app: it uses cookie-free PostHog analytics hosted in the EU, proxied through agentscreen.app/ingest, to count page visits, guide traffic, and install link clicks. It sets no cookies, writes no local storage, records no sessions, and sends nothing when the browser sends Do Not Track or Global Privacy Control.
+- The website agentscreen.app is separate from the app: it uses cookie-free PostHog analytics hosted in the EU, proxied through agentscreen.app/ingest, to count page visits, guide traffic, and install link clicks (no cookies, no local storage, no session recordings; turned off under Do Not Track or Global Privacy Control). It also loads Cloudflare Web Analytics from static.cloudflareinsights.com for cookie-free aggregate pageviews (not EU-only; does not check DNT or GPC).
 
 ## Known limits
 
