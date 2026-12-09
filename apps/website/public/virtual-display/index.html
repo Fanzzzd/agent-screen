@@ -29,8 +29,8 @@
 <link rel="icon" href="/favicon.ico" sizes="32x32">
 <link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="stylesheet" href="/styles.css?v=0b2f1db41f">
-<script defer src="/analytics.js?v=c17cfe24d1"></script>
+<link rel="stylesheet" href="/styles.css?v=d3dec6c2ab">
+<script defer src="/analytics.js?v=d97db21f9f"></script>
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -62,13 +62,25 @@
 
 <header class="top">
   <div class="top-in">
-    <a class="brand" href="/"><img src="/logo-dark.svg" alt="" width="26" height="25"><span>Agent Screen</span></a>
-    <nav>
-      <a href="/#features">Features</a>
-      <a class="nav-install" href="/#install">Install</a>
-      <a class="nav-sec" href="/claude-code/">Claude Code</a>
-      <a class="nav-sec" href="/mcp-clients/">MCP clients</a>
+    <a class="brand" href="/" aria-label="Agent Screen"><img src="/logo-dark.svg" alt="" width="26" height="25"><span>Agent Screen</span></a>
+    <nav aria-label="Main">
+      <a class="nav-home" href="/">Home</a>
+      <a class="nav-anchor" href="/#features">Features</a>
+      <a class="nav-anchor" href="/#install">Install</a>
+      <a class="nav-mcp" href="/mcp-clients/">MCP</a>
+      <details class="nav-guides is-active">
+        <summary class="nav-guides-btn">Guides<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></summary>
+        <div class="nav-menu">
+          <a href="/claude-code/">Claude Code</a>
+          <a href="/codex/">Codex</a>
+          <a href="/mcp-clients/">MCP Clients</a>
+          <a href="/phone-screens/">Phone Screens</a>
+          <a href="/autonomy/">Autonomy Modes</a>
+          <a href="/virtual-display/" aria-current="page">Virtual Display</a>
+        </div>
+      </details>
       <a class="gh" aria-label="GitHub" href="https://github.com/Fanzzzd/agent-screen"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span>GitHub</span></a>
+      <button class="motion" type="button" aria-label="Pause films" title="Pause films"><svg class="i-pause" viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="2.5" width="3" height="11" rx="1"/><rect x="9.5" y="2.5" width="3" height="11" rx="1"/></svg><svg class="i-play" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 2.9v10.2a.8.8 0 0 0 1.2.7l8-5.1a.8.8 0 0 0 0-1.4l-8-5.1a.8.8 0 0 0-1.2.7z"/></svg></button>
     </nav>
   </div>
 </header>
@@ -77,7 +89,7 @@
   <article>
     <header class="doc-hero">
       <nav class="breadcrumb" aria-label="Breadcrumb">
-        <a href="/">Agent Screen</a>
+        <a class="crumb-home" href="/"><span aria-hidden="true">←</span> Home</a>
         <span aria-hidden="true">/</span>
         <span aria-current="page">Virtual display architecture</span>
       </nav>
@@ -90,6 +102,11 @@
     </header>
 
     <div class="doc-body">
+      <figure class="doc-figure lead">
+        <video width="1920" height="1080" muted loop playsinline preload="none" poster="/media/hero.webp?v=fcb02548e0" data-poster="/media/hero.webp?v=fcb02548e0" data-src="/media/hero.mp4?v=34117d2088" data-av1="/media/hero.av1.mp4?v=3fae162fe9" aria-label="An animation built from Agent Screen's interface and recordings of test sessions. You work in your editor and spreadsheet. Test sessions labelled Agent 1 to Agent 4 take over your pointer, then Agent Screen moves each session onto a display of its own while your pointer stays put. One session asks for help with a sign-in; you take over, sign in and hand it back."></video>
+        <figcaption>Instead of driving your real cursor, Agent Screen places each agent session on a virtual display while your own screen stays yours.</figcaption>
+      </figure>
+
       <nav class="doc-toc" aria-label="On this page">
         <p class="doc-toc-title">On this page</p>
         <ul>
@@ -106,7 +123,7 @@
 
       <section id="compare">
         <h2>Virtual display vs built-in computer use vs VM</h2>
-        <p>Every way to let an AI agent drive GUI apps on a Mac trades off convenience, concurrency, and isolation differently. Pick the one that matches the risk and workflow of your task.</p>
+        <p>Each way to let an agent drive Mac GUI apps trades convenience, concurrency and isolation differently.</p>
         <div class="table-wrap">
           <table class="doc-table">
             <thead>
@@ -157,45 +174,49 @@
             </tbody>
           </table>
         </div>
-        <p><strong>When to choose a VM instead:</strong> if you are running untrusted code, need OS-level sandboxing, or need Linux or Windows apps. <strong>When to choose Agent Screen:</strong> when you want Claude Code, Codex, or another MCP agent to work with the macOS apps, local dev servers, and accounts already on your Mac without interrupting your own work.</p>
+        <p><strong>Choose a VM</strong> for untrusted code, OS-level sandboxing, or Linux and Windows apps. <strong>Choose Agent Screen</strong> when Claude Code, Codex or another MCP agent should use the apps, local dev servers and accounts already on your Mac without interrupting you.</p>
       </section>
 
       <section id="skylight">
         <h2>Background input through SkyLight and Accessibility</h2>
-        <p>Creating a virtual monitor with Apple's private <code>CGVirtualDisplay</code> API is only half the problem. Sending clicks with public cursor-warping APIs still moves your real mouse pointer onto the virtual display and activates the target app.</p>
-        <p>Agent Screen delivers clicks and keystrokes straight to the target application process using SkyLight's private <code>SLEventPostToPid</code> along with a focus-without-raise handshake (ported from <a href="https://github.com/trycua/cua">trycua/cua</a>, MIT). Because no real cursor warp occurs, your pointer and active window stay put (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0001-background-input-through-skylight.md">ADR 0001</a>).</p>
-        <p>Alongside coordinate input, agents can inspect a window's macOS Accessibility tree (<code>get_window_state</code>) and press buttons, choose menu items, step sliders, or write text fields by numbered element (<code>act_on_element</code>). Because those actions address controls by identity rather than pixel location, a button press still lands if the window moved or resized.</p>
-        <p>When macOS does not permit a background route, such as dragging a file from Finder into a browser or triggering certain Electron menu shortcuts, Agent Screen places the operation in the visible <strong>Input Queue</strong>. A card shows the exact path or click point on the display preview, and nothing touches your pointer until you press <strong>Allow</strong>.</p>
+        <p>A virtual monitor from Apple's private <code>CGVirtualDisplay</code> API is half the problem. Public click APIs still warp your real pointer onto it and activate the target app.</p>
+        <p>Agent Screen posts clicks and keystrokes straight to the target process with SkyLight's private <code>SLEventPostToPid</code> and a focus-without-raise handshake (ported from <a href="https://github.com/trycua/cua">trycua/cua</a>, MIT). With no cursor warp, your pointer and active window stay put (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0001-background-input-through-skylight.md">ADR 0001</a>).</p>
+        <p>Agents can also read a window's Accessibility tree (<code>get_window_state</code>) and press buttons, choose menu items, step sliders or write text fields by numbered element (<code>act_on_element</code>). These address controls by identity, not pixels, so a press still lands after the window moves or resizes.</p>
+        <p>When macOS allows no background route, such as a file drag from Finder into a browser or some Electron menu shortcuts, the operation waits in the <strong>Input Queue</strong>. In <strong>Ask</strong> (the default), a card shows the path or click point on the display preview and nothing touches your pointer until you press <strong>Allow</strong>. In <strong>Auto</strong>, an Input Grant opens without a card once your hands have been at rest for 5 seconds, and in <strong>YOLO</strong> it opens at once, always behind the red glow and the Stop chord (<a href="/autonomy/">Ask, Auto and YOLO</a>).</p>
       </section>
 
       <section id="windows">
         <h2>Deciding which windows belong to the agent</h2>
-        <p>An app started by an agent stays running after <code>launch_app</code> returns, and you might open a window in the same app yourself. Agent Screen hooks <code>AXWindowCreated</code> notifications to place each new window accurately (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0007-who-owns-a-new-window.md">ADR 0007</a>):</p>
+        <p>An agent's app keeps running after <code>launch_app</code> returns, and you may open a window in it yourself. Agent Screen watches <code>AXWindowCreated</code> to place each new window (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0007-who-owns-a-new-window.md">ADR 0007</a>):</p>
         <ul>
           <li>A new window of an app the agent started moves to the agent's display if that display was driven in the last 3 seconds (30 seconds during cold start) and you did not click or type in that app, Finder, the Dock, or a launcher meanwhile.</li>
           <li>A window you open stays on your screen. If an agent opens a new window in an app that is already running, it may briefly flash on your screen for about 30 ms (140 ms at most in tests) before moving.</li>
-          <li>Windows you hand over to an agent always remember where they came from and return to your screen when the agent ends its display or disconnects (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0004-display-lifecycle.md">ADR 0004</a>). With the experimental <strong>Returned Windows Wait in Transit</strong> setting on, they wait on an out-of-sight Transit Display instead, until you click their app in the Dock (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0031-returned-windows-wait-on-a-transit-display.md">ADR 0031</a>).</li>
+          <li>Windows you hand over remember where they came from and return when the agent ends its display or disconnects (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0004-display-lifecycle.md">ADR 0004</a>). With the experimental <strong>Returned Windows Wait in Transit</strong> setting on, they wait on an out-of-sight Transit Display instead, until you click their app in the Dock (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0031-returned-windows-wait-on-a-transit-display.md">ADR 0031</a>).</li>
           <li>If you use AeroSpace, Agent Screen ignores AeroSpace's closet display everywhere (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/aerospace.md">docs/aerospace.md</a>).</li>
         </ul>
       </section>
 
       <section id="recovery">
         <h2>Window recovery, Window Turn and App Turn</h2>
-        <p>A window that isn't on your screen is not yours to lose. When an agent calls <code>place_window</code> or <code>launch_app</code>, Agent Screen brings such a window onto its display by itself, in every Autonomy Mode, Ask included, with no card (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0007-who-owns-a-new-window.md">ADR 0007</a>):</p>
+        <p>A window that isn't on your screen is not yours to lose. On <code>place_window</code> or <code>launch_app</code>, Agent Screen brings it to the agent's display by itself, in every Autonomy Mode, Ask included, with no card (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0007-who-owns-a-new-window.md">ADR 0007</a>):</p>
         <ul>
           <li><strong>Minimized:</strong> comes out of the Dock without showing on your screen, and goes back there when the agent is done.</li>
-          <li><strong>Hidden:</strong> moves onto the display while the app stays hidden.</li>
+          <li><strong>Hidden:</strong> moves onto the display while the app stays hidden, and shows only when no other window would appear on your screen.</li>
           <li><strong>On another Space:</strong> moves to the display's Space without switching yours, and goes back to its own Space afterwards.</li>
           <li><strong>Closed:</strong> reopens as a click on the app's Dock icon would show it, through the Reopen Application event, then <code>open -g</code>, then the app's Window menu. If the app activates itself, Agent Screen gives your front app back.</li>
         </ul>
-        <p>A Protected App's window, a window you kept and one you took back still take a Window Request. The front app's minimized window stays in the Dock, since it would take your typing.</p>
-        <p>Several agent sessions can need one app. They take turns at a window with no card, in every mode (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0030-sessions-take-turns-at-a-window.md">ADR 0030</a>): a waiting session gets the window when the holder says it is done, marks it free, promises a yield, or makes no call on it for 30 seconds. A Protected App's window still asks while No restrictions is off, and a Review Display's window asks in Ask and Auto and moves at once in YOLO. With App Turn, sessions that each have their own window of one app send it input one at a time, since an app has one key window. Google Chrome started by an agent runs as a separate instance with its own <code>--user-data-dir</code>, so posted clicks and keys reach it while you work in your own Chrome (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0022-agents-get-their-own-browser-instance.md">ADR 0022</a>).</p>
+        <p>A Protected App's window (while <strong>No restrictions</strong> is off), a Kept Window and a window you took back skip automatic recovery and follow your Autonomy Mode's usual consent path (<a href="/autonomy/">Autonomy Modes</a>). The front app's minimized window stays in the Dock, since taking it out would take your typing, and a hidden app with other windows stays put so nothing pops up on your screen.</p>
+        <p>Sessions that need one app take turns at a window with no card, in every mode (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0030-sessions-take-turns-at-a-window.md">ADR 0030</a>): a waiting session gets the window when the holder says it is done, marks it free, promises a yield, or makes no call on it for 30 seconds. A Protected App's window still asks while No restrictions is off, and a Review Display's window asks in Ask and Auto and moves at once in YOLO. With App Turn, sessions that each have their own window of one app send it input one at a time, since an app has one key window. Google Chrome started by an agent runs as a separate instance with its own <code>--user-data-dir</code>, so posted clicks and keys reach it while you work in your own Chrome (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0022-agents-get-their-own-browser-instance.md">ADR 0022</a>).</p>
       </section>
 
       <section id="parking">
         <h2>Where Agent Displays sit</h2>
-        <p>Agent Displays park off a top corner of your screens, touching them at most at that corner point, so your pointer can't slide onto one. Universal Control links another Mac to the outermost display on the left or right of all displays, virtual ones included. So <strong>Side of Your Screens</strong>, set to Auto by default, reads the links Universal Control has stored and parks Agent Displays on the other side (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0026-agent-displays-park-on-a-side.md">ADR 0026</a>).</p>
-        <p>The Displays window draws your own screens to scale and lets you arrange them as in System Settings, with Agent Displays left out. Apply Arrangement moves your screens and re-parks Agent Displays in one display change, so none ever touches a moved screen along an edge (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0034-arrange-your-screens-in-the-displays-window.md">ADR 0034</a>).</p>
+        <p>Agent Displays park off a top corner of your screens, touching them at most at that point, so your pointer can't slide onto one. Universal Control links another Mac to the outermost display on the left or right, virtual ones included, so <strong>Side of Your Screens</strong> (Auto by default) reads its stored links and parks Agent Displays on the other side (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0026-agent-displays-park-on-a-side.md">ADR 0026</a>).</p>
+        <figure class="doc-figure window">
+          <img src="/media/displays-arrangement.webp?v=b5bf49348c" alt="Agent Screen Displays window showing Studio Display, Built-in Retina Display, DELL U2720Q, automatic left parking away from a Universal Control Mac, and 2 hidden Agent Displays." loading="lazy" decoding="async" width="1200" height="1029">
+          <figcaption>Agent Displays park automatically away from Universal Control links and stay out of your physical display arrangement.</figcaption>
+        </figure>
+        <p>The Displays window draws your screens to scale and arranges them as System Settings does, with Agent Displays left out. Apply Arrangement moves your screens and re-parks Agent Displays in one display change, so none ever touches a moved screen along an edge (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0034-arrange-your-screens-in-the-displays-window.md">ADR 0034</a>).</p>
       </section>
 
       <section id="state">
@@ -206,8 +227,8 @@
 
       <section id="colorsync">
         <h2>Preventing macOS ColorSync stutter with many displays</h2>
-        <p>Every time a virtual display connects or disconnects, macOS WindowServer asks <code>colorsync.displayservices</code> for every online display's color profile with a 50 ms deadline, retrying every 5 seconds when late. Internally, <code>colorsyncd</code> parses <code>/Library/Caches/ColorSync/com.apple.colorsync.devices</code> five times per online display, and macOS keeps a record for every display ever seen, storing display names in 39 languages.</p>
-        <p>On a test Mac documented in <a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0009-colorsync-registry-reclaim.md">ADR 0009</a>, 84 historical records with 4 displays online took 66 to 91 ms per read, triggering hundreds of retry loops per minute and making the Mac stutter. Agent Screen includes an optional <strong>Smooth Display Changes</strong> helper (<code>AgentScreen colorsync setup</code>) that removes offline factory-only records and trims display names to English and your preferred languages, preserving any custom color profiles. With the helper enabled on the same Mac, 13 displays online read in 23 ms.</p>
+        <p>Each time a virtual display connects or disconnects, WindowServer asks <code>colorsync.displayservices</code> for every online display's color profile with a 50 ms deadline, retrying every 5 seconds when late. Internally, <code>colorsyncd</code> parses <code>/Library/Caches/ColorSync/com.apple.colorsync.devices</code> five times per online display, and macOS keeps a record for every display ever seen, storing display names in 39 languages.</p>
+        <p>On a test Mac documented in <a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0009-colorsync-registry-reclaim.md">ADR 0009</a>, 84 historical records with 4 displays online took 66 to 91 ms per read, triggering hundreds of retry loops per minute and making the Mac stutter. The optional <strong>Smooth Display Changes</strong> helper (<code>AgentScreen colorsync setup</code>) that removes offline factory-only records and trims display names to English and your preferred languages, preserving any custom color profiles. With the helper enabled on the same Mac, 13 displays online read in 23 ms.</p>
       </section>
 
       <section id="tradeoffs">
@@ -216,7 +237,7 @@
           <p>All code, architecture decision records, and test scripts are public in <a href="https://github.com/Fanzzzd/agent-screen">github.com/Fanzzzd/agent-screen</a> under the MIT license.</p>
         </div>
         <ul>
-          <li><strong>macOS 15+ and private APIs:</strong> Relies on SkyLight and <code>CGVirtualDisplay</code>. Cannot ship on the Mac App Store, and future macOS updates could require patches.</li>
+          <li><strong>macOS 15+ and private APIs:</strong> SkyLight and <code>CGVirtualDisplay</code> keep it off the Mac App Store, and macOS updates could require patches.</li>
           <li><strong>Copy, paste, and undo shortcuts:</strong> Require a focused app on macOS, so agents read and insert text via Accessibility instead.</li>
           <li><strong>Canvas apps and games:</strong> Apps that ignore per-process events may not respond to background clicks.</li>
           <li><strong>Locked screen:</strong> macOS blocks screenshots and input on all displays while the screen is locked, and agents send no real input in any Autonomy Mode.</li>
@@ -293,5 +314,83 @@
     </nav>
   </div>
 </footer>
+<script>
+  // Guides menu in the header: a click outside, Escape, or focus leaving it closes it.
+  {
+    const guides = document.querySelector('.nav-guides');
+    const close = () => { guides.open = false; };
+    document.addEventListener('click', (e) => { if (guides.open && !guides.contains(e.target)) close(); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || !guides.open) return;
+      const inside = guides.contains(document.activeElement);
+      close();
+      if (inside) guides.querySelector('summary').focus();
+    });
+    guides.addEventListener('focusout', (e) => { if (e.relatedTarget && !guides.contains(e.relatedTarget)) close(); });
+  }
+  // Films in guides: the poster shows as it nears the viewport, the film plays muted while in view.
+  // AV1 goes only to a browser that decodes it smoothly; with reduced motion nothing plays by itself.
+  {
+    const films = document.querySelectorAll('.doc-figure video[data-src]');
+    const motion = document.querySelector('.motion');
+    const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const av1Type = 'video/mp4; codecs="av01.0.08M.08"';
+    let av1 = false;
+    let paused = false;
+    const pick = (v) => (av1 && v.dataset.av1) || v.dataset.src;
+    async function canAv1() {
+      const said = document.createElement('video').canPlayType(av1Type);
+      if (!navigator.mediaCapabilities) return said === 'probably';
+      if (!said) return false;
+      const info = await navigator.mediaCapabilities.decodingInfo({ type: 'file', video: { contentType: av1Type, width: 1920, height: 1080, bitrate: 1000000, framerate: 30 } });
+      return info.smooth;
+    }
+    const inView = new Set();
+    const start = (v) => v.play().then(() => { if (!still) v.controls = false; }).catch((err) => {
+      if (err && err.name === 'NotAllowedError') { v.controls = true; setPaused(true); }
+    });
+    function setPaused(on) {
+      paused = on;
+      const label = on ? 'Play films' : 'Pause films';
+      motion.setAttribute('aria-label', label);
+      motion.title = label;
+      motion.classList.toggle('paused', on);
+      document.documentElement.classList.toggle('films-paused', on);
+      for (const v of inView) {
+        if (on) v.pause();
+        else { if (!v.src) v.src = pick(v); start(v); }
+      }
+    }
+    if (still) motion.hidden = true;
+    else motion.addEventListener('click', () => setPaused(!paused));
+    const near = new IntersectionObserver((entries) => {
+      for (const e of entries) if (e.isIntersecting) { if (!e.target.poster) e.target.poster = e.target.dataset.poster; near.unobserve(e.target); }
+    }, { rootMargin: '900px' });
+    const play = new IntersectionObserver((entries) => {
+      for (const e of entries) {
+        const v = e.target;
+        if (e.isIntersecting) { inView.add(v); if (!v.src) v.src = pick(v); if (!paused) start(v); } else { inView.delete(v); v.pause(); }
+      }
+    }, { rootMargin: '200px' });
+    films.forEach((v) => near.observe(v));
+    // A browser that never answers gets H.264 after 300 ms; an AV1 file that fails sends every film to H.264.
+    Promise.race([canAv1().catch(() => false), new Promise((r) => setTimeout(r, 300, false))]).then((ok) => {
+      av1 = ok;
+      films.forEach((v) => {
+        v.addEventListener('play', () => {
+          if (!still) v.controls = false;
+          if (paused) setPaused(false);
+        });
+        v.addEventListener('error', () => {
+          if (!v.src.includes('.av1.')) return;
+          av1 = false;
+          v.src = pick(v);
+          if (!still && !paused && inView.has(v)) start(v);
+        });
+        if (still) { v.controls = true; v.src = pick(v); } else play.observe(v);
+      });
+    });
+  }
+</script>
 </body>
 </html>

@@ -29,8 +29,8 @@
 <link rel="icon" href="/favicon.ico" sizes="32x32">
 <link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="stylesheet" href="/styles.css?v=0b2f1db41f">
-<script defer src="/analytics.js?v=c17cfe24d1"></script>
+<link rel="stylesheet" href="/styles.css?v=d3dec6c2ab">
+<script defer src="/analytics.js?v=d97db21f9f"></script>
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -99,13 +99,25 @@
 
 <header class="top">
   <div class="top-in">
-    <a class="brand" href="/"><img src="/logo-dark.svg" alt="" width="26" height="25"><span>Agent Screen</span></a>
-    <nav>
-      <a href="/#features">Features</a>
-      <a class="nav-install" href="/#install">Install</a>
-      <a class="nav-sec" href="/mcp-clients/">MCP clients</a>
-      <a class="nav-sec" href="/virtual-display/">How it works</a>
+    <a class="brand" href="/" aria-label="Agent Screen"><img src="/logo-dark.svg" alt="" width="26" height="25"><span>Agent Screen</span></a>
+    <nav aria-label="Main">
+      <a class="nav-home" href="/">Home</a>
+      <a class="nav-anchor" href="/#features">Features</a>
+      <a class="nav-anchor" href="/#install">Install</a>
+      <a class="nav-mcp" href="/mcp-clients/">MCP</a>
+      <details class="nav-guides is-active">
+        <summary class="nav-guides-btn">Guides<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></summary>
+        <div class="nav-menu">
+          <a href="/claude-code/">Claude Code</a>
+          <a href="/codex/" aria-current="page">Codex</a>
+          <a href="/mcp-clients/">MCP Clients</a>
+          <a href="/phone-screens/">Phone Screens</a>
+          <a href="/autonomy/">Autonomy Modes</a>
+          <a href="/virtual-display/">Virtual Display</a>
+        </div>
+      </details>
       <a class="gh" aria-label="GitHub" href="https://github.com/Fanzzzd/agent-screen"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span>GitHub</span></a>
+      <button class="motion" type="button" aria-label="Pause films" title="Pause films"><svg class="i-pause" viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="2.5" width="3" height="11" rx="1"/><rect x="9.5" y="2.5" width="3" height="11" rx="1"/></svg><svg class="i-play" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 2.9v10.2a.8.8 0 0 0 1.2.7l8-5.1a.8.8 0 0 0 0-1.4l-8-5.1a.8.8 0 0 0-1.2.7z"/></svg></button>
     </nav>
   </div>
 </header>
@@ -114,7 +126,7 @@
   <article>
     <header class="doc-hero">
       <nav class="breadcrumb" aria-label="Breadcrumb">
-        <a href="/">Agent Screen</a>
+        <a class="crumb-home" href="/"><span aria-hidden="true">←</span> Home</a>
         <span aria-hidden="true">/</span>
         <span aria-current="page">Codex on macOS</span>
       </nav>
@@ -128,6 +140,11 @@
     </header>
 
     <div class="doc-body">
+      <figure class="doc-figure lead">
+        <video width="1600" height="900" muted loop playsinline preload="none" poster="/media/fleet.webp?v=60c826dcb6" data-poster="/media/fleet.webp?v=60c826dcb6" data-src="/media/fleet.mp4?v=7727104e63" data-av1="/media/fleet.av1.mp4?v=95bf7a51dd" aria-label="Twelve Agent Displays, each driven by a scripted test session, work at once around the user's own screen: code, spreadsheets, chat, a pull request and sign-in forms."></video>
+        <figcaption>Each Codex conversation gets its own Agent Display so parallel tasks run side by side without taking your pointer.</figcaption>
+      </figure>
+
       <nav class="doc-toc" aria-label="On this page">
         <p class="doc-toc-title">On this page</p>
         <ul>
@@ -142,23 +159,23 @@
 
       <section id="setup">
         <h2>1. Install Agent Screen and connect Codex</h2>
-        <p>Install the app with Homebrew, or download the Apple-notarized DMG from <a href="https://github.com/Fanzzzd/agent-screen/releases/latest">GitHub Releases</a> and drag it into Applications.</p>
+        <p>Install with Homebrew, or drag the notarized DMG from <a href="https://github.com/Fanzzzd/agent-screen/releases/latest">GitHub Releases</a> into Applications.</p>
         <div class="code">
           <div class="code-bar"><span>Homebrew</span><button class="copy" type="button" data-copy="brew tap fanzzzd/agent-screen&#10;brew trust fanzzzd/agent-screen&#10;brew install --cask agent-screen">Copy</button></div>
           <pre class="cmds"><code><span class="ln">brew tap <span class="arg">fanzzzd/agent-screen</span></span><span class="ln">brew trust <span class="arg">fanzzzd/agent-screen</span></span><span class="ln">brew install <span class="arg">--cask</span> <span class="arg">agent-screen</span></span></code></pre>
         </div>
-        <p>Open Agent Screen and turn on <strong>Screen &amp; System Audio Recording</strong> and <strong>Accessibility</strong> in its Settings window. Then press <strong>Connect All Detected</strong> in the Agent pane, or run:</p>
+        <p>Open Agent Screen and turn on <strong>Screen &amp; System Audio Recording</strong> and <strong>Accessibility</strong> in Settings. Then press <strong>Connect All Detected</strong> in the Agent pane, or run:</p>
         <div class="code">
           <div class="code-bar"><span>Register the MCP server with Codex and every other client found</span><button class="copy" type="button" data-copy="&quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot; mcp install">Copy</button></div>
           <pre><code>"/Applications/<wbr>Agent Screen.app/<wbr>Contents/<wbr>MacOS/<wbr>AgentScreen" mcp install</code></pre>
         </div>
-        <p>To connect Codex alone, add <code>--client codex</code>. <code>mcp status</code> shows what each client's config says, and <code>mcp uninstall --client codex</code> takes the entry out again. The Codex CLI, the IDE extension and the Codex app read the same config file, so one entry covers all three. Start a new Codex conversation so it loads the tools, then ask:</p>
+        <p>Add <code>--client codex</code> to connect Codex alone. <code>mcp status</code> shows each client's config; <code>mcp uninstall --client codex</code> removes the entry. The Codex CLI, IDE extension and app share one config file, so one entry covers all three. Start a new Codex conversation, then ask:</p>
         <blockquote>Use Agent Screen to open Calculator on your own display and work out 12 × 34.</blockquote>
       </section>
 
       <section id="config">
         <h2>2. What goes into ~/.codex/config.toml</h2>
-        <p><code>mcp install</code> writes this entry to <code>$CODEX_HOME/config.toml</code>, by default <code>~/.codex/config.toml</code>. It keeps your other servers, your comments and your own keys in the entry, such as a timeout you chose. To add it by hand:</p>
+        <p><code>mcp install</code> writes this entry to <code>$CODEX_HOME/config.toml</code>, by default <code>~/.codex/config.toml</code>. It keeps your other servers, comments and own keys, such as a timeout you chose. By hand:</p>
         <div class="code">
           <div class="code-bar"><span>~/.codex/config.toml</span><button class="copy" type="button" data-copy="[mcp_servers.agent-screen]&#10;command = &quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot;&#10;args = [&quot;mcp&quot;]&#10;tool_timeout_sec = 700&#10;startup_timeout_sec = 30">Copy</button></div>
           <pre><code>[mcp_servers.agent-screen]
@@ -174,26 +191,30 @@ startup_timeout_sec = 30</code></pre>
 
       <section id="skill">
         <h2>3. The Agent Screen skill for Codex</h2>
-        <p><code>mcp install</code> also writes the Agent Screen skill that matches the app's version to <code>~/.agents/skills/agent-screen/SKILL.md</code>, which Codex reads. Codex gets its own copy in <code>~/.codex/skills</code> only when the shared one can't be written. Each update of the app brings the copy up to its version.</p>
-        <p>The skill tells Codex when a task needs a screen: opening, operating or testing a Mac app or a web page, clicking or filling in something on screen, a screenshot of an app, a login to a site. Codex then calls <code>create_display</code> and <code>launch_app</code> instead of reaching for your screen.</p>
+        <p><code>mcp install</code> also writes the skill matching the app's version to <code>~/.agents/skills/agent-screen/SKILL.md</code>, which Codex reads, and each app update refreshes it. Codex gets its own copy in <code>~/.codex/skills</code> only when the shared one can't be written.</p>
+        <p>The skill tells Codex when a task needs a screen: opening, operating or testing a Mac app or web page, filling in something on screen, an app screenshot, a site login. Codex then calls <code>create_display</code> and <code>launch_app</code> instead of reaching for your screen.</p>
       </section>
 
       <section id="sessions">
         <h2>4. One display per Codex conversation</h2>
-        <p>An Agent Session owns its Agent Displays, its Window Authorization and its Help Requests. Codex names its conversation on every tool call in <code>_meta</code>, as <code>x-codex-turn-metadata</code>, and Agent Screen reads that before anything else. So one Codex process serving several conversations keeps them apart: each conversation gets its own display.</p>
-        <p>This holds when Codex runs from a Claude Code shell too. Claude Code's <code>CLAUDE_CODE_SESSION_ID</code> counts only for a client that says it is Claude Code, so Codex never joins a Claude Code session by inheriting the variable.</p>
-        <p>A conversation that needs two screens at once can call <code>create_display</code> with <code>new: true</code>, up to four displays, each with its own label. When Codex closes the server, the conversation's displays wait 2 seconds for it to come back, then end, and the windows you handed over go back to you.</p>
+        <p>An Agent Session owns its Agent Displays, Window Authorization and Help Requests. Codex names its conversation on every tool call in <code>_meta</code> as <code>x-codex-turn-metadata</code>, and Agent Screen reads that first, so one Codex process serving several conversations gives each its own display.</p>
+        <p>This holds from a Claude Code shell too: <code>CLAUDE_CODE_SESSION_ID</code> counts only for a client that says it is Claude Code, so Codex never joins a Claude Code session by inheriting it.</p>
+        <p>A conversation that needs two screens can call <code>create_display</code> with <code>new: true</code>, up to four labeled displays. When Codex closes the server, the conversation's displays wait 2 seconds for it to return, then end, and windows you handed over go back to you.</p>
+        <figure class="doc-figure">
+          <video width="1440" height="810" muted loop playsinline preload="none" data-poster="/media/handover.webp?v=83f7521329" data-src="/media/handover.mp4?v=6e87ae2a04" data-av1="/media/handover.av1.mp4?v=8ee7506c23" aria-label="The user drags a Chrome checkout window onto the Viewer. A scripted test session fills in the form on its display. The user picks the window under Take Back and it flies home, filled in."></video>
+          <figcaption>Drag any window onto the Viewer to hand it to Codex, then pick it under Take Back when it finishes.</figcaption>
+        </figure>
       </section>
 
       <section id="turns">
         <h2>5. Parallel Codex threads in one app</h2>
         <p>Two Codex threads can need the same app: one watches WeCom or Slack for hours while the other sends a report. They take turns with no card, in every Autonomy Mode (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0030-sessions-take-turns-at-a-window.md">ADR 0030</a>):</p>
         <ul>
-          <li><strong>Window Turn.</strong> A thread that wants another thread's window waits in line. The window moves when the holder says it is done with it, marks it free because it is only watching, promises a yield (<code>in_seconds</code> or <code>at_step_end</code>), or makes no call on it for 30 seconds. Nothing a thread is typing is cut short, and a window taken from a thread that wasn't done goes back to it by itself. Two windows still ask: a Protected App's window, while No restrictions is off, and a window on a Review Display, which asks in Ask and Auto and moves at once in YOLO.</li>
+          <li><strong>Window Turn.</strong> A thread that wants another thread's window waits in line. It moves when the holder says it is done, marks it free because it is only watching, promises a yield (<code>in_seconds</code> or <code>at_step_end</code>), or makes no call on it for 30 seconds. Typing is never cut short, and a window taken from a thread that wasn't done goes back to it by itself. Two windows still ask: a Protected App's window, while No restrictions is off, and a window on a Review Display, which asks in Ask and Auto and moves at once in YOLO.</li>
           <li><strong>App Turn.</strong> Threads that each have their own window of one app, such as two WeCom chat windows, send it input one at a time. A thread that finds the app busy waits up to 15 seconds, then hears which session is using it and that nothing was sent.</li>
           <li><strong>Google Chrome.</strong> <code>launch_app</code> starts a separate Chrome instance for agents on its own profile, in <code>~/Library/Application Support/Agent Screen/Browser Profiles</code>. All agent sessions share that profile and its sign-ins; your own Chrome profile stays untouched (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0022-agents-get-their-own-browser-instance.md">ADR 0022</a>).</li>
         </ul>
-        <p>A window that is closed, minimized, hidden or on another Space comes to the thread's display by itself when it calls <code>place_window</code> or <code>launch_app</code>, with no card, in every Autonomy Mode. A Protected App's window (while No restrictions is off), a Kept Window and a window you took back still ask. The front app's minimized window and a hidden app with other visible windows stay where they are. How far Codex may go with your own windows, mouse and keyboard is the mode you pick; see <a href="/autonomy/">Ask, Auto and YOLO</a>. Codex can also attach to a connected phone with <code>use_display</code>; see <a href="/phone-screens/">phone screens</a>.</p>
+        <p>On <code>place_window</code> or <code>launch_app</code>, a closed, minimized, hidden or other-Space window comes to the thread's display by itself, with no card, in every Autonomy Mode. A Protected App's window (while No restrictions is off), a Kept Window and a window you took back still ask. The front app's minimized window and a hidden app with other visible windows stay where they are. Your Autonomy Mode sets how far Codex may go with your windows, mouse and keyboard; see <a href="/autonomy/">Ask, Auto and YOLO</a>. Codex can also attach to a connected phone with <code>use_display</code>; see <a href="/phone-screens/">phone screens</a>.</p>
       </section>
 
       <section id="faq">
@@ -298,6 +319,19 @@ startup_timeout_sec = 30</code></pre>
 
 <p class="sr-only" id="copy-status" aria-live="polite"></p>
 <script>
+  // Guides menu in the header: a click outside, Escape, or focus leaving it closes it.
+  {
+    const guides = document.querySelector('.nav-guides');
+    const close = () => { guides.open = false; };
+    document.addEventListener('click', (e) => { if (guides.open && !guides.contains(e.target)) close(); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || !guides.open) return;
+      const inside = guides.contains(document.activeElement);
+      close();
+      if (inside) guides.querySelector('summary').focus();
+    });
+    guides.addEventListener('focusout', (e) => { if (e.relatedTarget && !guides.contains(e.relatedTarget)) close(); });
+  }
   const mac = /mac/i.test(navigator.userAgentData?.platform || navigator.platform) && navigator.maxTouchPoints < 2;
   const status = document.getElementById('copy-status');
   const announce = (text) => { status.textContent = ''; setTimeout(() => (status.textContent = text), 50); };
@@ -316,6 +350,69 @@ startup_timeout_sec = 30</code></pre>
         announce(mac ? "Couldn't copy. The command is selected; press Command-C." : "Couldn't copy. The command is selected; copy it from there.");
       }
       reset = setTimeout(() => (b.textContent = 'Copy'), 2400);
+    });
+  }
+  // Films in guides: the poster shows as it nears the viewport, the film plays muted while in view.
+  // AV1 goes only to a browser that decodes it smoothly; with reduced motion nothing plays by itself.
+  {
+    const films = document.querySelectorAll('.doc-figure video[data-src]');
+    const motion = document.querySelector('.motion');
+    const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const av1Type = 'video/mp4; codecs="av01.0.08M.08"';
+    let av1 = false;
+    let paused = false;
+    const pick = (v) => (av1 && v.dataset.av1) || v.dataset.src;
+    async function canAv1() {
+      const said = document.createElement('video').canPlayType(av1Type);
+      if (!navigator.mediaCapabilities) return said === 'probably';
+      if (!said) return false;
+      const info = await navigator.mediaCapabilities.decodingInfo({ type: 'file', video: { contentType: av1Type, width: 1920, height: 1080, bitrate: 1000000, framerate: 30 } });
+      return info.smooth;
+    }
+    const inView = new Set();
+    const start = (v) => v.play().then(() => { if (!still) v.controls = false; }).catch((err) => {
+      if (err && err.name === 'NotAllowedError') { v.controls = true; setPaused(true); }
+    });
+    function setPaused(on) {
+      paused = on;
+      const label = on ? 'Play films' : 'Pause films';
+      motion.setAttribute('aria-label', label);
+      motion.title = label;
+      motion.classList.toggle('paused', on);
+      document.documentElement.classList.toggle('films-paused', on);
+      for (const v of inView) {
+        if (on) v.pause();
+        else { if (!v.src) v.src = pick(v); start(v); }
+      }
+    }
+    if (still) motion.hidden = true;
+    else motion.addEventListener('click', () => setPaused(!paused));
+    const near = new IntersectionObserver((entries) => {
+      for (const e of entries) if (e.isIntersecting) { if (!e.target.poster) e.target.poster = e.target.dataset.poster; near.unobserve(e.target); }
+    }, { rootMargin: '900px' });
+    const play = new IntersectionObserver((entries) => {
+      for (const e of entries) {
+        const v = e.target;
+        if (e.isIntersecting) { inView.add(v); if (!v.src) v.src = pick(v); if (!paused) start(v); } else { inView.delete(v); v.pause(); }
+      }
+    }, { rootMargin: '200px' });
+    films.forEach((v) => near.observe(v));
+    // A browser that never answers gets H.264 after 300 ms; an AV1 file that fails sends every film to H.264.
+    Promise.race([canAv1().catch(() => false), new Promise((r) => setTimeout(r, 300, false))]).then((ok) => {
+      av1 = ok;
+      films.forEach((v) => {
+        v.addEventListener('play', () => {
+          if (!still) v.controls = false;
+          if (paused) setPaused(false);
+        });
+        v.addEventListener('error', () => {
+          if (!v.src.includes('.av1.')) return;
+          av1 = false;
+          v.src = pick(v);
+          if (!still && !paused && inView.has(v)) start(v);
+        });
+        if (still) { v.controls = true; v.src = pick(v); } else play.observe(v);
+      });
     });
   }
 </script>

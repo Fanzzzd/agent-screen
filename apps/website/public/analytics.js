@@ -105,9 +105,10 @@
         return;
       }
 
-      if (a.closest('.version')) {
-        var m = /\/releases\/tag\/v?([^/?#]+)/.exec(url.pathname);
-        capture('release_notes_clicked', { version: m ? m[1] : a.textContent.trim() });
+      // A link to one release's notes, such as the hero's "v0.1.50 notes".
+      var tag = url.hostname === 'github.com' && /^\/Fanzzzd\/agent-screen\/releases\/tag\/v?([^/?#]+)/i.exec(url.pathname);
+      if (tag) {
+        capture('release_notes_clicked', { version: tag[1] });
         return;
       }
       // A DMG download is a .dmg file, a .dmg button, or a link that says it downloads the DMG.
@@ -138,8 +139,8 @@
     var bar = copy.closest('.code-bar');
     var label = bar && bar.querySelector('span');
     capture('install_command_copied', {
-      command_kind: commandKind(copy.getAttribute('data-copy') || ''),
-      label: label ? label.textContent.trim() : '',
+      command_kind: copy.getAttribute('data-copy-kind') || commandKind(copy.getAttribute('data-copy') || ''),
+      label: copy.getAttribute('data-copy-label') || (label ? label.textContent.trim() : ''),
     });
   });
 

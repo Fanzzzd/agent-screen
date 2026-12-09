@@ -10,27 +10,84 @@
 <link rel="icon" href="/favicon.ico" sizes="32x32">
 <link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="stylesheet" href="/styles.css?v=0b2f1db41f">
+<link rel="stylesheet" href="/styles.css?v=d3dec6c2ab">
 </head>
 <body>
-<header class="top"><div class="top-in">
-  <a class="brand" href="/"><img src="/logo-dark.svg" alt="" width="26" height="25"><span>Agent Screen</span></a>
-</div></header>
+<header class="top">
+  <div class="top-in">
+    <a class="brand" href="/" aria-label="Agent Screen"><img src="/logo-dark.svg" alt="" width="26" height="25"><span>Agent Screen</span></a>
+    <nav aria-label="Main">
+      <a class="nav-home" href="/">Home</a>
+      <a class="nav-anchor" href="/#features">Features</a>
+      <a class="nav-anchor" href="/#install">Install</a>
+      <a class="nav-mcp" href="/mcp-clients/">MCP</a>
+      <details class="nav-guides">
+        <summary class="nav-guides-btn">Guides<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></summary>
+        <div class="nav-menu">
+          <a href="/claude-code/">Claude Code</a>
+          <a href="/codex/">Codex</a>
+          <a href="/mcp-clients/">MCP Clients</a>
+          <a href="/phone-screens/">Phone Screens</a>
+          <a href="/autonomy/">Autonomy Modes</a>
+          <a href="/virtual-display/">Virtual Display</a>
+        </div>
+      </details>
+      <a class="gh" aria-label="GitHub" href="https://github.com/Fanzzzd/agent-screen"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span>GitHub</span></a>
+    </nav>
+  </div>
+</header>
 <main>
-  <section class="hero">
-    <div class="hero-copy">
+  <section class="lost">
     <h1>This page doesn't exist.</h1>
-    <p class="lede"><a href="/">Go to the Agent Screen home page</a>, or open a guide:</p>
-    <ul class="lede" style="list-style:none;padding:0;margin-bottom:160px">
-      <li><a href="/claude-code/">Claude Code on macOS</a></li>
-      <li><a href="/codex/">Codex on macOS</a></li>
-      <li><a href="/mcp-clients/">MCP client setup</a></li>
-      <li><a href="/phone-screens/">Phone screens</a></li>
-      <li><a href="/autonomy/">Ask, Auto and YOLO</a></li>
-      <li><a href="/virtual-display/">Virtual display architecture</a></li>
-    </ul>
+    <p class="lede">The link may be out of date, or the address has a typo. Start from the home page, set up your MCP client, or open a guide.</p>
+    <div class="actions">
+      <a class="button primary" href="/">Back to home</a>
+      <a class="button" href="/mcp-clients/">MCP setup</a>
+      <a class="button" href="https://github.com/Fanzzzd/agent-screen">GitHub</a>
     </div>
+    <nav class="lost-guides" aria-label="Guides">
+      <a class="guide-card" href="/claude-code/"><h2>Claude Code on macOS</h2><span class="guide-more">Read guide &rarr;</span></a>
+      <a class="guide-card" href="/codex/"><h2>Codex on macOS</h2><span class="guide-more">Read guide &rarr;</span></a>
+      <a class="guide-card" href="/mcp-clients/"><h2>MCP client setup</h2><span class="guide-more">Read guide &rarr;</span></a>
+      <a class="guide-card" href="/phone-screens/"><h2>Phone screens</h2><span class="guide-more">Read guide &rarr;</span></a>
+      <a class="guide-card" href="/autonomy/"><h2>Ask, Auto and YOLO</h2><span class="guide-more">Read guide &rarr;</span></a>
+      <a class="guide-card" href="/virtual-display/"><h2>Virtual display architecture</h2><span class="guide-more">Read guide &rarr;</span></a>
+    </nav>
   </section>
 </main>
+
+<footer>
+  <div class="foot">
+    <span>Agent Screen is MIT licensed. Its background input recipe is ported from <a href="https://github.com/trycua/cua">trycua/cua</a>.</span>
+    <nav>
+      <a href="/">Home</a>
+      <a href="/claude-code/">Claude Code</a>
+      <a href="/codex/">Codex</a>
+      <a href="/mcp-clients/">MCP Clients</a>
+      <a href="/phone-screens/">Phone Screens</a>
+      <a href="/autonomy/">Autonomy</a>
+      <a href="/virtual-display/">Virtual Display</a>
+      <a href="https://github.com/Fanzzzd/agent-screen">GitHub</a>
+      <a href="https://github.com/Fanzzzd/agent-screen/releases/latest">Releases</a>
+      <a href="https://github.com/Fanzzzd/agent-screen/issues">Issues</a>
+      <a href="/llms.txt">llms.txt</a>
+    </nav>
+  </div>
+</footer>
+<script>
+  // Guides menu in the header: a click outside, Escape, or focus leaving it closes it.
+  {
+    const guides = document.querySelector('.nav-guides');
+    const close = () => { guides.open = false; };
+    document.addEventListener('click', (e) => { if (guides.open && !guides.contains(e.target)) close(); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || !guides.open) return;
+      const inside = guides.contains(document.activeElement);
+      close();
+      if (inside) guides.querySelector('summary').focus();
+    });
+    guides.addEventListener('focusout', (e) => { if (e.relatedTarget && !guides.contains(e.relatedTarget)) close(); });
+  }
+</script>
 </body>
 </html>

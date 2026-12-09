@@ -25,6 +25,16 @@ Or download the DMG from https://github.com/Fanzzzd/agent-screen/releases/latest
 3. Connect agents: press Connect All Detected in the Agent pane, or run `"/Applications/Agent Screen.app/Contents/MacOS/AgentScreen" mcp install`.
 4. Start a new agent session and ask: "Use Agent Screen to open Calculator on your own display and work out 12 × 34."
 
+Homebrew loads a cask from a tap outside its own only after `brew trust`. The DMG is Developer ID signed and notarized, so it opens like any downloaded app.
+
+### The Agent Screen skill
+
+The skill tells agents when a task needs a screen, so they use their own display instead of `open -a` or AppleScript on the user's screen. `mcp install` and Connect All Detected write it to `~/.agents/skills/agent-screen` and `~/.claude/skills/agent-screen`. Other ways to install it:
+
+- Cursor, Gemini CLI and other agents that read Agent Skills: `npx skills add Fanzzzd/agent-screen -g`
+- Claude Code plugin: `claude plugin install agent-screen --marketplace Fanzzzd/agent-screen`. On Claude Code before 2.1.292, run `claude plugin marketplace add Fanzzzd/agent-screen` first, then `claude plugin install agent-screen@agent-screen`. `claude plugin update agent-screen` fetches a newer skill. With the plugin installed, `mcp install` writes no second copy.
+- Agents without skills: paste https://github.com/Fanzzzd/agent-screen/blob/main/docs/agents/AGENTS.md into the project's `AGENTS.md` or `CLAUDE.md`.
+
 Updates: Sparkle checks GitHub at launch and every 4 hours, downloads in the background, and installs once no agent uses a display and no display waits for review. Settings > Updates offers Stable (default, releases only) and Nightly (daily builds of main).
 
 ## MCP server

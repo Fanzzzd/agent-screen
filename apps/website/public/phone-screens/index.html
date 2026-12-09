@@ -29,8 +29,8 @@
 <link rel="icon" href="/favicon.ico" sizes="32x32">
 <link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="stylesheet" href="/styles.css?v=0b2f1db41f">
-<script defer src="/analytics.js?v=c17cfe24d1"></script>
+<link rel="stylesheet" href="/styles.css?v=d3dec6c2ab">
+<script defer src="/analytics.js?v=d97db21f9f"></script>
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -99,13 +99,25 @@
 
 <header class="top">
   <div class="top-in">
-    <a class="brand" href="/"><img src="/logo-dark.svg" alt="" width="26" height="25"><span>Agent Screen</span></a>
-    <nav>
-      <a href="/#features">Features</a>
-      <a class="nav-install" href="/#install">Install</a>
-      <a class="nav-sec" href="/mcp-clients/">MCP clients</a>
-      <a class="nav-sec" href="/autonomy/">Autonomy</a>
+    <a class="brand" href="/" aria-label="Agent Screen"><img src="/logo-dark.svg" alt="" width="26" height="25"><span>Agent Screen</span></a>
+    <nav aria-label="Main">
+      <a class="nav-home" href="/">Home</a>
+      <a class="nav-anchor" href="/#features">Features</a>
+      <a class="nav-anchor" href="/#install">Install</a>
+      <a class="nav-mcp" href="/mcp-clients/">MCP</a>
+      <details class="nav-guides is-active">
+        <summary class="nav-guides-btn">Guides<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></summary>
+        <div class="nav-menu">
+          <a href="/claude-code/">Claude Code</a>
+          <a href="/codex/">Codex</a>
+          <a href="/mcp-clients/">MCP Clients</a>
+          <a href="/phone-screens/" aria-current="page">Phone Screens</a>
+          <a href="/autonomy/">Autonomy Modes</a>
+          <a href="/virtual-display/">Virtual Display</a>
+        </div>
+      </details>
       <a class="gh" aria-label="GitHub" href="https://github.com/Fanzzzd/agent-screen"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span>GitHub</span></a>
+      <button class="motion" type="button" aria-label="Pause films" title="Pause films"><svg class="i-pause" viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="2.5" width="3" height="11" rx="1"/><rect x="9.5" y="2.5" width="3" height="11" rx="1"/></svg><svg class="i-play" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 2.9v10.2a.8.8 0 0 0 1.2.7l8-5.1a.8.8 0 0 0 0-1.4l-8-5.1a.8.8 0 0 0-1.2.7z"/></svg></button>
     </nav>
   </div>
 </header>
@@ -114,12 +126,12 @@
   <article>
     <header class="doc-hero">
       <nav class="breadcrumb" aria-label="Breadcrumb">
-        <a href="/">Agent Screen</a>
+        <a class="crumb-home" href="/"><span aria-hidden="true">←</span> Home</a>
         <span aria-hidden="true">/</span>
         <span aria-current="page">Phone screens</span>
       </nav>
       <h1>Let agents operate an iPhone or Android phone from your Mac.</h1>
-      <p class="doc-lede">Agents that build or test mobile apps, or finish a task only a phone app offers, can attach to a phone connected to your Mac with one MCP call, <code>use_display</code>. They tap, swipe and type with the tools they already use on a Mac display, and none of it touches your Mac's pointer or keyboard.</p>
+      <p class="doc-lede">Agents that build or test mobile apps, or need an app only a phone has, attach to a phone on your Mac with one MCP call, <code>use_display</code>. They tap, swipe and type with their usual tools, and your Mac's pointer and keyboard stay yours.</p>
       <div class="doc-meta">
         <span>Android (ADB), USB iPhone (WebDriverAgent)</span>
         <span>iPhone Mirroring, Xcode iOS Simulator</span>
@@ -128,6 +140,11 @@
     </header>
 
     <div class="doc-body">
+      <figure class="doc-figure lead">
+        <video width="1440" height="810" muted loop playsinline preload="none" poster="/media/phones.webp?v=ea47a183ab" data-poster="/media/phones.webp?v=ea47a183ab" data-src="/media/phones.mp4?v=2d148476ba" data-av1="/media/phones.av1.mp4?v=fa824d3866" aria-label="Peek shows live Mac Agent Displays beside connected Android and iPhone tiles. Pixel 9 opens in the Phone Viewer, where Claude Code works in an app while the pointer stays on the terminal; clicking in starts a Takeover until Let Claude Code Continue."></video>
+        <figcaption>Connected Android and iPhone screens appear live in Peek and open in the Phone Viewer with one-click Takeover.</figcaption>
+      </figure>
+
       <nav class="doc-toc" aria-label="On this page">
         <p class="doc-toc-title">On this page</p>
         <ul>
@@ -142,7 +159,7 @@
 
       <section id="backends">
         <h2>1. Four kinds of phone, all in the background</h2>
-        <p>Agent Screen finds connected phones by itself and reaches each through the connection it has. None of the four warps your pointer, activates an app or raises a window on your screen.</p>
+        <p>Agent Screen finds connected phones by itself. No backend warps your pointer, activates an app or raises a window on your screen.</p>
         <div class="table-wrap">
           <table class="doc-table">
             <thead>
@@ -158,7 +175,7 @@
               <tr>
                 <td>ADB</td>
                 <td>Android devices over USB or wireless, and emulators</td>
-                <td>Live stream at up to 60 fps through the bundled scrcpy server; screenshots when it can't start</td>
+                <td>Live stream up to 60 fps through bundled scrcpy, or screenshots</td>
                 <td>Sent to the phone</td>
                 <td>UI Automator</td>
               </tr>
@@ -180,26 +197,25 @@
                 <td>Xcode Simulator</td>
                 <td>Booted iOS Simulators</td>
                 <td><code>xcrun simctl</code> screenshots</td>
-                <td>SkyLight events posted to Simulator; <code>simctl</code> for apps and URLs</td>
+                <td>SkyLight events; <code>simctl</code> for apps and URLs</td>
                 <td>None</td>
               </tr>
             </tbody>
           </table>
         </div>
-        <p>ADB and WebDriverAgent need neither Screen Recording nor Accessibility. An iPhone on USB that is also in iPhone Mirroring shows once in Peek: over USB while WebDriverAgent answers, otherwise through iPhone Mirroring. Agents still reach both. A phone that still needs setup opens in the Viewer with what is missing and how to set it up.</p>
+        <p>ADB and WebDriverAgent need neither Screen Recording nor Accessibility. An iPhone on USB and in iPhone Mirroring shows once in Peek, over USB while WebDriverAgent answers; agents still reach both. A phone that needs setup opens in the Viewer with the missing steps.</p>
       </section>
 
       <section id="attach">
         <h2>2. Attach with use_display</h2>
-        <p>The agent calls <code>use_display</code> with <code>phone</code>: <code>"any"</code>, a phone's id, part of its name, or a platform. It gets back a <code>display_id</code> of kind <code>phone</code>, a first screenshot, and <code>phones</code>, every connected phone with its own <code>display_id</code>. A phone keeps its <code>display_id</code> for the app's run, so one unplugged and plugged back is the same display to the agent.</p>
-        <p>Attaching to a phone needs no <strong>Allow agents on your screens</strong>; that switch covers your Mac's own screens. Any client connected to Agent Screen can do it: <a href="/claude-code/">Claude Code</a>, <a href="/codex/">Codex</a>, or another of the <a href="/mcp-clients/">14 MCP clients</a>. You can ask it in plain words:</p>
+        <p>The agent calls <code>use_display</code> with <code>phone</code>: <code>"any"</code>, a phone's id, part of its name, or a platform. It gets a <code>display_id</code> of kind <code>phone</code>, a first screenshot, and <code>phones</code>, every connected phone with its own <code>display_id</code>. The id lasts for the app's run, so a phone unplugged and plugged back is the same display.</p>
+        <p>Phones need no <strong>Allow agents on your screens</strong>; that switch covers your Mac's own screens. Any of the <a href="/mcp-clients/">14 MCP clients</a> can attach, <a href="/claude-code/">Claude Code</a> and <a href="/codex/">Codex</a> included. Ask in plain words:</p>
         <blockquote>Use Agent Screen to attach to my Android emulator and open the app's settings screen.</blockquote>
-        <p><code>end_display</code> detaches. Nothing on the phone closes.</p>
       </section>
 
       <section id="tools">
         <h2>3. The same tools, on a phone</h2>
-        <p>There are no phone-only tools. The tools an agent already uses on a Mac display take the phone's <code>display_id</code>:</p>
+        <p>No phone-only tools. The Mac tools take the phone's <code>display_id</code>:</p>
         <div class="table-wrap">
           <table class="doc-table">
             <thead>
@@ -215,11 +231,11 @@
               </tr>
               <tr>
                 <td><code>list_windows</code></td>
-                <td>The screen as window 1, and <code>apps</code>, the package or bundle ids.</td>
+                <td>The screen as window 1, plus <code>apps</code> (package or bundle ids).</td>
               </tr>
               <tr>
                 <td><code>get_window_state</code></td>
-                <td>Window 1's numbered element tree, from UI Automator or WebDriverAgent.</td>
+                <td>Numbered element tree from UI Automator or WebDriverAgent.</td>
               </tr>
               <tr>
                 <td><code>act_on_element</code></td>
@@ -231,7 +247,7 @@
               </tr>
               <tr>
                 <td><code>request_help</code>, <code>request_control</code>, <code>wait_for_control</code></td>
-                <td>The phone's Help Request, Control Request and Takeover, on the Help Card and in the Viewer, as for a display.</td>
+                <td>Help Request, Control Request and Takeover, as on a display.</td>
               </tr>
               <tr>
                 <td><code>end_display</code></td>
@@ -240,31 +256,35 @@
             </tbody>
           </table>
         </div>
-        <p>A phone refuses the rest, with the alternative to use: <code>mouse_move</code>, split presses, <code>hold_key</code>, <code>wait_for_change</code>, <code>place_window</code>, <code>set_disposition</code>, <code>window_access</code>, <code>record_display</code> and the Input Queue.</p>
+        <p>A phone refuses the rest and names the alternative: <code>mouse_move</code>, split presses, <code>hold_key</code>, <code>wait_for_change</code>, <code>place_window</code>, <code>set_disposition</code>, <code>window_access</code>, <code>record_display</code> and the Input Queue.</p>
       </section>
 
       <section id="watch">
         <h2>4. Watch in Peek, take over in the Viewer</h2>
+        <figure class="doc-figure">
+          <img src="/media/phones-viewer.webp?v=ceb478a2a9" alt="Real Pixel 9 screen running inside Agent Screen's Phone Viewer with hardware side keys, Claude Code active status, and Take Over button beside the user's untouched terminal." loading="lazy" decoding="async" width="1440" height="810">
+          <figcaption>The Phone Viewer wraps the live phone screen with hardware side keys and one-click Takeover while your Mac cursor stays free.</figcaption>
+        </figure>
         <ul>
-          <li><strong>Peek.</strong> Connected phones appear beside Agent Displays in Peek with a live preview, each tile only as wide as the phone's picture.</li>
-          <li><strong>Viewer.</strong> Click a phone's tile to open it. Your click, drag, scroll and typing, Home or Back (Android) in the bottom bar, and the side keys on the card's edge (mute and volume on the left, power on the right) go straight to the phone. Only the keys the phone's connection can press show, so iPhone Mirroring shows none.</li>
-          <li><strong>Takeover.</strong> Your input in the Viewer starts a Takeover when an agent has the phone. The agent's input fails with a <code>takeover</code> error until you press <strong>Let … Continue</strong> or the agent relays your words in chat through <code>request_control</code>.</li>
+          <li><strong>Peek.</strong> Connected phones show beside Agent Displays with a live preview, each tile as wide as the phone's picture.</li>
+          <li><strong>Viewer.</strong> Click a tile to open it. Your click, drag, scroll and typing, Home or Back (Android) in the bottom bar, and the side keys (mute and volume left, power right) go straight to the phone. Only keys the connection can press show, so iPhone Mirroring shows none.</li>
+          <li><strong>Takeover.</strong> Your input in the Viewer starts a Takeover when an agent has the phone. The agent's input fails with a <code>takeover</code> error until you press <strong>Let … Continue</strong> or the agent relays your words through <code>request_control</code>.</li>
           <li><strong>Help Request.</strong> <code>request_help</code> shows the phone's picture on the Help Card, with Take Over, Continue or Later.</li>
         </ul>
         <div class="callout">
-          <p>iPhone Mirroring and Simulator windows sit on your own screen. An agent's input to one is refused while its app is your front app. Your own input in the Viewer still reaches it.</p>
+          <p>iPhone Mirroring and Simulator windows sit on your own screen. An agent's input to one is refused while its app is your front app; your own input in the Viewer still reaches it.</p>
         </div>
       </section>
 
       <section id="access">
         <h2>5. When attaching asks you</h2>
-        <p>The first time an agent attaches, your <a href="/autonomy/">Autonomy Mode</a> decides whether the Phone Access Request card asks you:</p>
+        <p>On first attach, your <a href="/autonomy/">Autonomy Mode</a> decides whether the Phone Access Request card asks:</p>
         <ul>
           <li><strong>Ask</strong> shows the card for every phone.</li>
-          <li><strong>Auto</strong> attaches a simulator or emulator at once, and a physical phone at once only while your hands are at rest.</li>
+          <li><strong>Auto</strong> attaches a simulator or emulator at once, and a physical phone only while your hands rest.</li>
           <li><strong>YOLO</strong> attaches at once.</li>
         </ul>
-        <p>In every mode, a phone another live agent session holds always asks on the card. Your instruction in chat can't skip that card: only your answer on it moves the phone to the new session (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0033-connected-phone-screens.md">ADR 0033</a>). For any other phone, your explicit instruction in chat, relayed by the agent as <code>user_instruction</code>, replaces the confirmation click, even for a phone you declined or disconnected; the phone's Viewer and Peek tile show it on hover. Without an instruction, a phone you declined or disconnected asks again.</p>
+        <p>A phone another live agent session holds always asks on the card, in every mode. A chat instruction can't skip it: only your answer moves the phone to the new session (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0033-connected-phone-screens.md">ADR 0033</a>). For any other phone, your explicit chat instruction, relayed as <code>user_instruction</code>, replaces the click, even for a phone you declined or disconnected; its Viewer and Peek tile show it on hover. Without one, a declined or disconnected phone asks again.</p>
       </section>
 
       <section id="faq">
@@ -366,5 +386,83 @@
     </nav>
   </div>
 </footer>
+<script>
+  // Guides menu in the header: a click outside, Escape, or focus leaving it closes it.
+  {
+    const guides = document.querySelector('.nav-guides');
+    const close = () => { guides.open = false; };
+    document.addEventListener('click', (e) => { if (guides.open && !guides.contains(e.target)) close(); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || !guides.open) return;
+      const inside = guides.contains(document.activeElement);
+      close();
+      if (inside) guides.querySelector('summary').focus();
+    });
+    guides.addEventListener('focusout', (e) => { if (e.relatedTarget && !guides.contains(e.relatedTarget)) close(); });
+  }
+  // Films in guides: the poster shows as it nears the viewport, the film plays muted while in view.
+  // AV1 goes only to a browser that decodes it smoothly; with reduced motion nothing plays by itself.
+  {
+    const films = document.querySelectorAll('.doc-figure video[data-src]');
+    const motion = document.querySelector('.motion');
+    const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const av1Type = 'video/mp4; codecs="av01.0.08M.08"';
+    let av1 = false;
+    let paused = false;
+    const pick = (v) => (av1 && v.dataset.av1) || v.dataset.src;
+    async function canAv1() {
+      const said = document.createElement('video').canPlayType(av1Type);
+      if (!navigator.mediaCapabilities) return said === 'probably';
+      if (!said) return false;
+      const info = await navigator.mediaCapabilities.decodingInfo({ type: 'file', video: { contentType: av1Type, width: 1920, height: 1080, bitrate: 1000000, framerate: 30 } });
+      return info.smooth;
+    }
+    const inView = new Set();
+    const start = (v) => v.play().then(() => { if (!still) v.controls = false; }).catch((err) => {
+      if (err && err.name === 'NotAllowedError') { v.controls = true; setPaused(true); }
+    });
+    function setPaused(on) {
+      paused = on;
+      const label = on ? 'Play films' : 'Pause films';
+      motion.setAttribute('aria-label', label);
+      motion.title = label;
+      motion.classList.toggle('paused', on);
+      document.documentElement.classList.toggle('films-paused', on);
+      for (const v of inView) {
+        if (on) v.pause();
+        else { if (!v.src) v.src = pick(v); start(v); }
+      }
+    }
+    if (still) motion.hidden = true;
+    else motion.addEventListener('click', () => setPaused(!paused));
+    const near = new IntersectionObserver((entries) => {
+      for (const e of entries) if (e.isIntersecting) { if (!e.target.poster) e.target.poster = e.target.dataset.poster; near.unobserve(e.target); }
+    }, { rootMargin: '900px' });
+    const play = new IntersectionObserver((entries) => {
+      for (const e of entries) {
+        const v = e.target;
+        if (e.isIntersecting) { inView.add(v); if (!v.src) v.src = pick(v); if (!paused) start(v); } else { inView.delete(v); v.pause(); }
+      }
+    }, { rootMargin: '200px' });
+    films.forEach((v) => near.observe(v));
+    // A browser that never answers gets H.264 after 300 ms; an AV1 file that fails sends every film to H.264.
+    Promise.race([canAv1().catch(() => false), new Promise((r) => setTimeout(r, 300, false))]).then((ok) => {
+      av1 = ok;
+      films.forEach((v) => {
+        v.addEventListener('play', () => {
+          if (!still) v.controls = false;
+          if (paused) setPaused(false);
+        });
+        v.addEventListener('error', () => {
+          if (!v.src.includes('.av1.')) return;
+          av1 = false;
+          v.src = pick(v);
+          if (!still && !paused && inView.has(v)) start(v);
+        });
+        if (still) { v.controls = true; v.src = pick(v); } else play.observe(v);
+      });
+    });
+  }
+</script>
 </body>
 </html>

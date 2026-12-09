@@ -17,6 +17,7 @@
   --wrap: 1200px;
   --gutter: 32px;
   --section: 160px;
+  --section-tight: 96px;
 }
 
 * { box-sizing: border-box; }
@@ -51,6 +52,8 @@ p { margin: 0 0 14px; }
 code, kbd { font-family: var(--mono); font-size: 0.86em; background: rgba(255, 255, 255, 0.08); padding: 2px 6px; border-radius: 6px; color: var(--label); }
 
 main > section { max-width: var(--wrap); margin: 0 auto; padding: var(--section) var(--gutter) 0; }
+/* Reference sections after the showcase sit closer together. */
+main > .install, main > .limits, main > .guides, main > .faq, main > .end { padding-top: var(--section-tight); }
 
 /* Header */
 
@@ -65,11 +68,41 @@ main > section { max-width: var(--wrap); margin: 0 auto; padding: var(--section)
 .brand span { white-space: nowrap; }
 .brand { display: flex; align-items: center; gap: 10px; color: var(--label); text-decoration: none; font-weight: 600; font-size: 17px; letter-spacing: -0.01em; }
 .brand:hover { color: var(--label); }
-.top nav { display: flex; align-items: center; gap: 28px; font-size: 15px; }
-.top nav a { color: var(--body); text-decoration: none; white-space: nowrap; }
-.top nav a:hover { color: var(--label); }
-.gh { display: inline-flex; align-items: center; gap: 7px; }
+.top nav { display: flex; align-items: center; gap: 8px; font-size: 15px; }
+/* Every header item carries the same padding, so the active pill never shifts the row between pages. */
+.top nav a, .nav-guides > summary {
+  display: inline-flex; align-items: center; height: 32px; padding: 0 10px; border-radius: 9px;
+  color: var(--body); text-decoration: none; white-space: nowrap;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+.top nav a:hover, .nav-guides > summary:hover, .nav-guides[open] > summary { color: var(--label); background: rgba(255, 255, 255, 0.06); }
+.top nav a[aria-current="page"], .nav-guides.is-active > summary { color: var(--label); background: rgba(255, 255, 255, 0.1); }
+.top nav a:focus-visible, .nav-guides > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.gh { gap: 7px; }
 .gh svg { width: 18px; height: 18px; fill: currentColor; }
+
+/* Guides menu: a native <details>, so it opens without JavaScript. */
+.nav-guides { position: relative; }
+.nav-guides > summary { gap: 5px; list-style: none; cursor: pointer; user-select: none; -webkit-user-select: none; }
+.nav-guides > summary::-webkit-details-marker { display: none; }
+.nav-guides > summary svg { width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; transition: transform 0.18s ease; }
+.nav-guides[open] > summary svg { transform: rotate(180deg); }
+.nav-menu {
+  position: absolute; right: -6px; top: calc(100% + 12px); z-index: 20;
+  display: flex; flex-direction: column; gap: 2px;
+  width: 232px; max-width: calc(100vw - 24px); padding: 6px; border-radius: 14px;
+  background: #1e1e21; border: 1px solid rgba(255, 255, 255, 0.15);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  transform-origin: calc(100% - 30px) 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .nav-guides[open] .nav-menu { animation: nav-menu-in 0.2s cubic-bezier(0.2, 0.8, 0.2, 1); }
+  @keyframes nav-menu-in { from { opacity: 0; transform: translateY(-6px) scale(0.98); } }
+}
+.top .nav-menu a { justify-content: space-between; height: 38px; padding: 0 12px; border-radius: 9px; font-size: 15px; }
+.top .nav-menu a:hover { background: rgba(255, 255, 255, 0.08); }
+.top .nav-menu a[aria-current="page"] { color: #fff; background: rgba(10, 132, 255, 0.16); }
+.top .nav-menu a[aria-current="page"]::after { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
 /* One button pauses every looping film (WCAG 2.2.2). It sits in the sticky header, so it never covers the page. */
 .motion {
   display: grid; place-items: center; width: 30px; height: 30px; padding: 0;
@@ -159,9 +192,21 @@ main > .hero { max-width: 1360px; padding-top: 56px; text-align: center; }
 .button.primary { background: var(--label); color: #000; box-shadow: none; }
 .button.primary:hover { background: #fff; color: #000; }
 .fine { color: var(--secondary); font-size: 14px; margin: 14px 0 0; text-wrap: balance; }
-.version { font-size: 14px; margin: 6px 0 0; }
-.version a { color: var(--body); text-decoration: none; }
-.version a:hover { color: var(--label); text-decoration: underline; }
+/* What's new in this release: a pill, then links to the new rows and the release notes. */
+.new-strip {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px 16px;
+  font-size: 14px; line-height: 1.4; margin: 16px 0 0; color: var(--secondary);
+}
+.new-strip a { color: var(--body); text-decoration: none; white-space: nowrap; }
+.new-strip a:hover { color: var(--label); text-decoration: underline; }
+/* The strip wraps in the hero column, where a dot would end a line; the gap separates the links instead. */
+.new-strip .sep { display: none; }
+.new-pill {
+  font-size: 11.5px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase;
+  padding: 3px 9px; border-radius: 99px;
+  background: rgba(10, 132, 255, 0.2); color: #7cc0ff;
+  box-shadow: inset 0 0 0 1px rgba(10, 132, 255, 0.35);
+}
 /* Phones can't run the app: GitHub is the main action there, and this line says why. */
 .on-mac { display: none; color: var(--body); font-size: 15px; margin: 14px 0 0; text-wrap: balance; }
 
@@ -204,6 +249,7 @@ main > .hero { max-width: 1360px; padding-top: 56px; text-align: center; }
   .lede { font-size: 19px; margin: 20px 0 26px; }
   main > .hero .hero-code { margin: 0 0 22px; }
   .hero .actions { justify-content: flex-start; }
+  .new-strip { justify-content: flex-start; }
   .backscreen { left: -2.5%; }
   .film { margin: 0; }
 }
@@ -211,7 +257,6 @@ main > .hero { max-width: 1360px; padding-top: 56px; text-align: center; }
 /* Comparison */
 
 .compare h2 { max-width: 900px; }
-.sub { color: var(--body); font-size: 19px; max-width: 680px; margin: 22px 0 0; }
 .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-top: 48px; }
 .card { background: var(--raise); border: 1px solid var(--line); border-radius: 20px; padding: 26px 26px 10px; }
 .card h3 { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; color: var(--secondary); font-size: 17px; }
@@ -237,6 +282,12 @@ main > .hero { max-width: 1360px; padding-top: 56px; text-align: center; }
 .tag { display: inline-block; font-size: 14px !important; font-weight: 600; color: var(--label) !important; padding: 5px 12px; border-radius: 99px; background: rgba(255, 255, 255, 0.08); margin-bottom: 18px !important; }
 .tag.help { background: rgba(255, 159, 10, 0.16); color: var(--orange) !important; }
 .tag.you { background: rgba(10, 132, 255, 0.18); color: var(--link) !important; }
+.tag.new {
+  background: rgba(10, 132, 255, 0.2); color: #7cc0ff !important;
+  box-shadow: inset 0 0 0 1px rgba(10, 132, 255, 0.4), 0 0 24px rgba(10, 132, 255, 0.22);
+}
+/* The hero's What's new links land below the sticky header. */
+#phones, #autonomy { scroll-margin-top: 84px; }
 .f-video {
   display: block; width: 100%; height: auto; aspect-ratio: 16 / 9;
   border-radius: 16px; background: #000;
@@ -323,7 +374,7 @@ footer { border-top: 1px solid var(--line); }
 /* Narrow */
 
 @media (max-width: 960px) {
-  :root { --section: 120px; }
+  :root { --section: 120px; --section-tight: 72px; }
   .feature, .feature.flip, .fleet-head { grid-template-columns: 1fr; gap: 28px; }
   .feature.flip .f-text { order: 0; }
   .also { grid-template-columns: 1fr; gap: 24px; }
@@ -333,14 +384,12 @@ footer { border-top: 1px solid var(--line); }
 }
 
 @media (max-width: 600px) {
-  :root { --gutter: 20px; --section: 96px; }
+  :root { --gutter: 20px; --section: 96px; --section-tight: 64px; }
   body { font-size: 16px; }
-  .top nav { gap: 18px; }
-  .top nav > a:first-child, .gh span { display: none; }
   main > .hero { padding-top: 48px; display: flex; flex-direction: column; }
   /* Phones: the film right under the buttons, the install lines after it. */
   .hero-copy { display: contents; }
-  .hero h1 { order: 1; } .lede { order: 2; } .hero .actions { order: 3; } .hero .on-mac, .hero .fine, .hero .version { order: 4; }
+  .hero h1 { order: 1; } .lede { order: 2; } .hero .actions { order: 3; } .hero .on-mac, .hero .fine, .hero .new-strip { order: 4; }
   .actions .dmg { display: none; }
   .on-mac { display: block; }
   .button.gh-button { background: var(--label); color: #000; box-shadow: none; }
@@ -381,32 +430,53 @@ footer { border-top: 1px solid var(--line); }
   html { scroll-behavior: auto; }
 }
 
-/* Small phones: hide secondary links cleanly so the sticky header never wraps.
-   Only navs carrying Peek + the film button drop Install/GitHub at <=420px/<=380px. */
+/* Narrow headers. Home, MCP and Guides stay on every width; on the home page the brand is Home.
+   The home page also carries Peek and the film button, so it tightens first. */
+@media (max-width: 900px) {
+  .top nav:has(.motion) { gap: 4px; }
+  .top nav:has(.peek-wrap) { gap: 2px; }
+  .top nav:has(.peek-wrap) > .nav-home[aria-current="page"],
+  .top nav > .gh span { display: none; }
+}
 @media (max-width: 640px) {
-  .top nav > .nav-sec { display: none; }
+  .top nav { gap: 0; }
+  .top nav > .nav-anchor, .top nav > .nav-home[aria-current="page"], .gh span { display: none; }
+  .top nav a, .nav-guides > summary { padding: 0 8px; }
+  /* The menu hangs from the header's right edge, so it fits a 390 px screen wherever Guides sits. */
+  .top-in { position: relative; }
+  .nav-guides { position: static; }
+  .nav-menu { right: 12px; top: calc(100% - 6px); }
 }
+/* Phones: the home page row is brand, MCP, Guides, Peek, GitHub and the film button. */
 @media (max-width: 420px) {
-  .top nav:has(.peek-wrap) > .nav-install,
-  .top nav:has(.peek-wrap) > a[href="#install"] { display: none; }
-}
-@media (max-width: 380px) {
-  .top nav { gap: 12px; }
-  .top nav:has(.peek-wrap) > .gh { display: none; }
+  .top-in { padding-right: 12px; }
   .brand { gap: 8px; font-size: 16px; }
+  .top nav { font-size: 14px; }
+  .top nav a, .nav-guides > summary { padding: 0 6px; }
+  .top nav:has(.peek-wrap) .peek-label { display: none; }
+  .top nav:has(.peek-wrap) .peek-btn { padding: 0 8px; margin: 0 2px; }
+  .top nav:has(.motion) a, .top nav:has(.motion) .nav-guides > summary { padding: 0 5px; }
+  .top nav .motion { width: 28px; }
+}
+/* Narrow phones: pages with the film button drop the GitHub icon; GitHub stays in the hero or footer. */
+@media (max-width: 400px) {
+  .top nav:has(.motion) > .gh { display: none; }
+}
+@media (max-width: 360px) {
+  .top nav a, .nav-guides > summary { padding: 0 5px; }
+  .brand span { display: none; }
 }
 
 /* Guides strip and FAQ on homepage */
 
 .guides-head { max-width: 720px; }
-.guides-head p { color: var(--body); font-size: 18px; margin: 16px 0 0; }
 .guides-grid {
-  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px;
-  margin-top: 40px;
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px;
+  margin-top: 28px;
 }
 .guide-card {
-  display: flex; flex-direction: column; justify-content: space-between; gap: 16px;
-  padding: 24px; border-radius: 20px; text-decoration: none;
+  display: flex; flex-direction: column; justify-content: space-between; gap: 14px;
+  padding: 20px 22px; border-radius: 18px; text-decoration: none;
   background: var(--raise); border: 1px solid var(--line);
   transition: border-color 0.16s ease, background-color 0.16s ease;
 }
@@ -415,12 +485,10 @@ footer { border-top: 1px solid var(--line); }
   display: block; font-size: 12px; font-weight: 600; letter-spacing: 0.04em;
   text-transform: uppercase; color: var(--secondary); margin-bottom: 10px;
 }
-.guide-card h3 { color: var(--label); font-size: 20px; line-height: 1.25; margin-bottom: 10px; }
-.guide-card p { color: var(--body); font-size: 15px; line-height: 1.55; margin: 0; }
+.guide-card h3 { color: var(--label); font-size: 18px; line-height: 1.3; margin: 0; text-wrap: balance; }
 .guide-more { color: var(--link); font-size: 14px; font-weight: 600; }
 
-.faq-head { max-width: 720px; margin-bottom: 36px; }
-.faq-head p { color: var(--body); font-size: 18px; margin: 16px 0 0; }
+.faq-head { max-width: 720px; margin-bottom: 28px; }
 .faq-list { max-width: 860px; border-top: 1px solid var(--line); }
 .faq-item { border-bottom: 1px solid var(--line); }
 .faq-item summary {
@@ -449,6 +517,28 @@ footer { border-top: 1px solid var(--line); }
 }
 .breadcrumb a { color: var(--body); text-decoration: none; }
 .breadcrumb a:hover { color: var(--label); text-decoration: underline; }
+.breadcrumb .crumb-home {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px 4px 9px; border-radius: 99px;
+  color: var(--label); background: rgba(255, 255, 255, 0.07); transition: background-color 0.15s ease;
+}
+.breadcrumb .crumb-home:hover { background: rgba(255, 255, 255, 0.13); text-decoration: none; }
+
+/* 404 */
+
+.lost { max-width: 980px; margin: 0 auto; padding: 96px var(--gutter) var(--section-tight); text-align: center; }
+.lost h1 {
+  font-size: clamp(40px, 5vw, 64px); line-height: 1.05; font-weight: 700; letter-spacing: -0.045em; text-wrap: balance;
+  background: linear-gradient(180deg, #ffffff 30%, #a9a9b0 110%);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.lost-guides { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 72px; text-align: left; }
+.lost-guides h2 { color: var(--label); font-size: 18px; line-height: 1.3; margin: 0; text-wrap: balance; }
+@media (max-width: 960px) { .lost-guides { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 600px) {
+  .lost { padding-top: 56px; }
+  .lost .button { flex: 1 1 100%; }
+  .lost-guides { grid-template-columns: 1fr; margin-top: 48px; }
+}
 .doc-hero h1 {
   font-size: clamp(34px, 4.4vw, 54px); line-height: 1.08; font-weight: 700;
   letter-spacing: -0.04em; text-wrap: balance; margin-bottom: 20px;
@@ -460,13 +550,29 @@ footer { border-top: 1px solid var(--line); }
   max-width: 66ch; margin: 0 0 24px;
 }
 .doc-meta {
-  display: flex; flex-wrap: wrap; gap: 10px 20px;
-  font-size: 14px; color: var(--secondary); padding-bottom: 32px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 20px;
+  font-size: 14px; line-height: 1.4; color: var(--secondary); padding-bottom: 32px;
   border-bottom: 1px solid var(--line);
 }
+.doc-meta > span:has(code) { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.doc-meta code { display: inline-flex; align-items: center; padding: 2px 7px; line-height: 1.25; font-size: 0.88em; }
 
 .doc-body { max-width: 860px; margin: 0 auto; padding: 48px var(--gutter) 96px; }
-.doc-body > section { max-width: none; margin: 0 0 56px; padding: 0; scroll-margin-top: 84px; }
+.doc-body > section { max-width: none; margin: 0 0 52px; padding: 0; scroll-margin-top: 84px; }
+.doc-body > section > p + .doc-figure, .doc-body > section > ul + .doc-figure { margin-top: 8px; }
+
+/* Films and screenshots in guides: the picture leads, the caption explains it. */
+.doc-figure { margin: 24px 0; }
+.doc-body > .doc-figure.lead { margin: -20px 0 40px; }
+.doc-figure video, .doc-figure img {
+  display: block; width: 100%; height: auto; border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.12); box-shadow: 0 24px 70px rgba(0, 0, 0, 0.55); background: #000;
+}
+.doc-figure video { aspect-ratio: 16 / 9; object-fit: cover; }
+/* A native window screenshot keeps its own size so it stays sharp. */
+.doc-figure.window img { max-width: 720px; margin: 0 auto; border-radius: 14px; }
+.doc-figure figcaption { margin: 12px 2px 0; font-size: 13.5px; color: var(--secondary); line-height: 1.45; }
+.doc-figure.window figcaption { max-width: 720px; margin-left: auto; margin-right: auto; }
 .doc-body > section:last-child { margin-bottom: 0; }
 .doc-body h2 {
   font-size: clamp(24px, 2.8vw, 32px); line-height: 1.2; letter-spacing: -0.025em;
@@ -510,6 +616,102 @@ footer { border-top: 1px solid var(--line); }
 .client-card p:last-child { margin-bottom: 0; }
 .client-card .code { margin: 12px 0 0; }
 
+/* MCP setup page: quick connect, client tabs, tool groups, folded details. */
+.doc-body .mcp-sub { color: var(--secondary); margin: -6px 0 20px; }
+.doc-body .mcp-fine { color: var(--secondary); font-size: 15px; line-height: 1.6; margin: 0; }
+.qs { display: grid; gap: 4px; margin-bottom: 18px; }
+.qs-opt { display: grid; grid-template-columns: 132px minmax(0, 1fr); gap: 16px; align-items: baseline; padding: 14px 0; border-top: 1px solid var(--line); }
+.qs-opt:last-child { border-bottom: 1px solid var(--line); }
+.qs-label { font-size: 12px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--secondary); }
+.doc-body .qs-opt p { margin: 0; }
+.qs-opt .code { margin: 0; }
+
+/* AI-first setup: hero actions, then the prompt card. The hero buttons also carry .copy, so restate the .button box. */
+.ai-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 0 0 30px; }
+.ai-bar .button {
+  height: 44px; padding: 0 18px; gap: 8px; border: 0; border-radius: 22px; cursor: pointer;
+  font: 600 15px/1 var(--sans); white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+.ai-bar .button.primary { background: var(--label); color: #000; }
+.ai-bar .button.primary:hover { background: #fff; color: #000; }
+.ai-bar .ai-md { background: rgba(255, 255, 255, 0.1); color: var(--label); }
+.ai-bar .ai-md:hover { background: rgba(255, 255, 255, 0.16); color: var(--label); }
+.ai-bar .ai-llms {
+  padding: 0 16px; font: 500 14px/1 var(--mono); color: var(--secondary);
+  background: transparent; box-shadow: inset 0 0 0 1px var(--line);
+}
+.ai-bar .ai-llms:hover { color: var(--label); background: rgba(255, 255, 255, 0.06); }
+.ai-bar .i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.ai-bar .i-done, .ai-bar .is-copied .i-idle { display: none; }
+.ai-bar .is-copied .i-done { display: block; }
+.md-fallback { margin: -14px 0 24px; }
+.md-fallback .code-bar button {
+  font: 500 12px var(--sans); padding: 4px 10px; border: 0; border-radius: 7px;
+  background: rgba(255, 255, 255, 0.1); color: var(--label); cursor: pointer;
+}
+.md-fallback .code-bar button:hover { background: rgba(255, 255, 255, 0.18); }
+.md-fallback textarea {
+  display: block; width: 100%; min-height: 240px; padding: 14px 16px; border: 0; resize: vertical;
+  background: transparent; color: var(--body); font: 12.5px/1.55 var(--mono);
+}
+
+#ai-setup h2 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.ai-badge {
+  font: 600 12px/1 var(--sans); letter-spacing: 0.02em; color: var(--link);
+  padding: 5px 9px; border-radius: 99px; border: 1px solid rgba(10, 132, 255, 0.45); background: rgba(10, 132, 255, 0.1);
+}
+.code.ai-prompt { margin: 0; border-color: rgba(10, 132, 255, 0.4); background: #05070b; }
+.ai-prompt .code-bar { background: linear-gradient(180deg, #16243a, #121620); border-bottom-color: rgba(10, 132, 255, 0.25); color: var(--body); }
+.ai-prompt .copy { background: #0066cc; color: #fff; }
+.ai-prompt .copy:hover { background: #0052a3; }
+.ai-prompt pre { font-size: 13.5px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+#quickstart h2 { font-size: 22px; margin-bottom: 14px; }
+
+.mcp-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 16px; }
+.mcp-tab {
+  font: 500 14px/1.2 var(--sans); color: var(--body); cursor: pointer;
+  background: var(--raise); border: 1px solid var(--line); border-radius: 99px; padding: 8px 14px;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.mcp-tab:hover { color: var(--label); background: #1d1d21; border-color: rgba(255, 255, 255, 0.18); }
+.mcp-tab[aria-selected="true"] { color: #fff; background: #0066cc; border-color: #0066cc; }
+.mcp-tab[aria-selected="true"]:hover { color: #fff; background: #0052a3; border-color: #0052a3; }
+.mcp-panel { background: var(--raise); border: 1px solid var(--line); border-radius: 16px; padding: 22px 24px; }
+.mcp-panel:focus-visible { outline-offset: 2px; }
+.mcp-panel-head { display: grid; gap: 6px; }
+.doc-body .mcp-panel-head h3 { margin: 0; font-size: 19px; }
+.doc-body .mcp-path { margin: 0; font-size: 14.5px; line-height: 1.6; color: var(--secondary); max-width: none; }
+.mcp-path code { overflow-wrap: anywhere; }
+.doc-body .mcp-note { margin: 12px 0 0; font-size: 15px; line-height: 1.6; }
+.mcp-panel .code { margin: 16px 0 0; }
+.mcp-panel .code.mcp-one { margin-top: 12px; background: rgba(0, 0, 0, 0.45); }
+.mcp-one .code-bar { height: 34px; }
+.mcp-one pre { font-size: 12.5px; padding: 10px 16px 12px; color: var(--body); }
+
+.tools-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.tool-card { background: var(--raise); border: 1px solid var(--line); border-radius: 16px; padding: 20px 22px; }
+.doc-body .tool-card h3 { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0 0 12px; font-size: 17px; }
+.tool-count { font-size: 13px; font-weight: 500; color: var(--secondary); }
+.doc-body .tool-names { list-style: none; display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 14px; padding: 0; }
+.doc-body .tool-names li { margin: 0; font-size: 13px; line-height: 1; }
+.tool-names code { display: inline-block; padding: 5px 8px; font-size: 1em; color: var(--label); }
+.doc-body .tool-card p { font-size: 15px; line-height: 1.55; margin: 0; }
+
+.doc-fold { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.doc-fold summary {
+  list-style: none; cursor: pointer; padding: 20px 0;
+  display: flex; align-items: center; justify-content: space-between; gap: 24px;
+  font-size: 18px; font-weight: 600; color: var(--label); line-height: 1.35;
+}
+.doc-fold summary::-webkit-details-marker { display: none; }
+.doc-fold summary::after { content: "+"; flex: none; font-size: 22px; font-weight: 400; color: var(--secondary); line-height: 1; }
+.doc-fold[open] summary::after { content: "-"; color: var(--link); }
+.doc-fold summary:hover { color: #fff; }
+.doc-fold-body { padding: 0 0 20px; }
+.doc-body .doc-fold-body li { font-size: 15.5px; line-height: 1.65; }
+.doc-body .doc-fold-body p { font-size: 15.5px; margin: 0; }
+
 .table-wrap {
   overflow-x: auto; margin: 24px 0; border-radius: 14px;
   border: 1px solid var(--line); background: var(--raise);
@@ -552,7 +754,21 @@ footer { border-top: 1px solid var(--line); }
   .guides-grid { grid-template-columns: 1fr; }
   .doc-hero { padding-top: 40px; }
   .doc-body { padding-top: 36px; padding-bottom: 64px; }
+  .doc-body > .doc-figure.lead { margin: -12px 0 32px; }
+  .doc-figure video, .doc-figure img { border-radius: 12px; box-shadow: 0 14px 40px rgba(0, 0, 0, 0.5); }
   .doc-cta { padding: 24px 20px; }
   .client-card { padding: 18px; }
+  .qs-opt { grid-template-columns: 1fr; gap: 8px; }
+  .ai-bar { gap: 8px; margin-bottom: 26px; }
+  .ai-bar .ai-copy { flex: 1 1 100%; }
+  .ai-bar .ai-md { flex: 1 1 auto; padding: 0 14px; font-size: 14.5px; }
+  .ai-bar .ai-llms { flex: 0 0 auto; padding: 0 14px; font-size: 13px; }
+  .ai-prompt pre { font-size: 12.5px; }
+  .mcp-tabs { gap: 6px; }
+  .mcp-tab { font-size: 13.5px; padding: 7px 12px; }
+  .mcp-panel { padding: 18px; }
+  .tools-grid { grid-template-columns: 1fr; }
+  .tool-card { padding: 18px; }
+  .doc-fold summary { font-size: 16.5px; padding: 18px 0; }
   .faq-item summary { font-size: 16.5px; padding: 18px 0; }
 }

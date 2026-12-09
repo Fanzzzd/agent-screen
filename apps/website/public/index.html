@@ -31,8 +31,8 @@
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="preload" as="image" href="/media/hero.webp?v=fcb02548e0" type="image/webp" media="(min-width: 601px)" fetchpriority="high">
 <link rel="preload" as="image" href="/media/hero-m.webp?v=8085a60bce" type="image/webp" media="(max-width: 600px)" fetchpriority="high">
-<link rel="stylesheet" href="/styles.css?v=0b2f1db41f">
-<script defer src="/analytics.js?v=c17cfe24d1"></script>
+<link rel="stylesheet" href="/styles.css?v=d3dec6c2ab">
+<script defer src="/analytics.js?v=d97db21f9f"></script>
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -66,13 +66,13 @@
       "featureList": [
         "One virtual display per AI agent session, up to four per session",
         "Background clicks and keyboard input through SkyLight without moving the user's cursor",
-        "Peek live menu bar thumbnails and read-only local Web Preview",
+        "Peek live menu bar thumbnails of Agent Displays and phones, and a read-only local Web Preview",
         "One-click Takeover, Help Request cards, Window Handover, and Input Queue",
         "Local stdio MCP server that Connect All Detected or AgentScreen mcp install registers with 14 clients: Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code and Copilot CLI, Windsurf, Devin, Zed, Cline, Roo Code, and Goose",
         "Connected phone screens through use_display: Android devices and emulators (ADB), iPhones over USB (WebDriverAgent), iPhone Mirroring, and booted Xcode iOS Simulators",
         "Autonomy Modes Ask, Auto, and YOLO, stored in a setting sealed with a key in the login keychain",
-        "Window Turn and App Turn so several agent sessions share one Mac app without a card",
-        "Automatic recovery of closed, minimized, hidden, and other-Space windows onto the agent's display",
+        "Window Turn and App Turn so several agent sessions take turns at one Mac app",
+        "Recovery of most closed, minimized, hidden, and other-Space windows onto the agent's display",
         "Separate Google Chrome instance on its own agent profile",
         "Accessibility tree element actions and wait_for_change without polling",
         "Local MP4 display recording with app audio, action timeline, and a playback library with pointer overlay"
@@ -86,7 +86,7 @@
           "name": "How can Claude Code or Codex use my Mac without taking my mouse?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Agent Screen creates a virtual display per agent session with CGVirtualDisplay and sends clicks and keys straight to the target app process in the background through SkyLight, plus macOS Accessibility actions. Your real pointer, keyboard focus, and windows stay on your own screen."
+            "text": "Agent Screen gives each agent session a virtual display and sends its clicks and keys straight to the app's process through SkyLight and Accessibility. Your pointer, keyboard focus and windows stay on your screen."
           }
         },
         {
@@ -94,63 +94,39 @@
           "name": "Which MCP clients work with Agent Screen?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Agent Screen works with any MCP client that starts a local stdio server. Connect All Detected in Settings, or AgentScreen mcp install in Terminal, registers the server with each of the 14 clients it supports and finds on your Mac: Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code and Copilot CLI, Windsurf, Devin, Zed, Cline, Roo Code, and Goose. It edits each client's own config file, keeps your other servers, and writes the Agent Screen skill. Any other client adds the same stdio command by hand."
+            "text": "Any MCP client that starts a local stdio server. Connect All Detected sets up the 14 supported clients it finds on your Mac, including Claude Code, Codex, Cursor, Claude Desktop, Gemini CLI, VS Code, Zed and Goose, while keeping your other servers."
           }
         },
         {
           "@type": "Question",
-          "name": "How is Agent Screen different from a macOS virtual machine or built-in computer use?",
+          "name": "How is it different from a virtual machine or built-in computer use?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Built-in computer use drives your real pointer and keyboard, so you cannot work while the agent works. A virtual machine isolates the agent, but requires setting up apps and logins again inside each VM. Agent Screen uses the real Mac apps and logins you already have on a separate virtual display, with one-click Takeover from the menu bar, though it is not a security sandbox."
+            "text": "Built-in computer use drives your real pointer, so you stop working. A VM isolates the agent but needs your apps and logins set up again. Agent Screen uses your real apps on a separate display. It is not a security sandbox."
           }
         },
         {
           "@type": "Question",
-          "name": "What happens when an AI agent hits a login screen or captcha?",
+          "name": "Can agents control an iPhone or Android phone?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "The agent calls request_help, which drops a Help Card under the menu bar icon with the display image and reason, and pauses. You can press Take Over to sign in yourself and hand control back, press Continue if you handled it elsewhere, send a Reply, or give the agent one of your windows."
+            "text": "Yes. An agent calls use_display with phone to attach to an Android device or emulator, a USB iPhone, iPhone Mirroring or a booted iOS Simulator. It then taps, swipes and types with its usual tools while your Mac's pointer and keyboard stay yours."
           }
         },
         {
           "@type": "Question",
-          "name": "Is Agent Screen private, and is it a security sandbox?",
+          "name": "Can agents work without asking each time (Auto and YOLO)?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Agent Screen runs locally on your Mac and collects no telemetry. It checks GitHub for updates through Sparkle at launch and every 4 hours, and installs releases only unless you choose the Nightly channel in Settings. Web Preview listens on 127.0.0.1 only, agents connect over a socket only your user account can open, and app state stays in local SQLite databases. This website, agentscreen.app, counts page visits, guide traffic and install link clicks with cookie-free PostHog analytics hosted in the EU and proxied through agentscreen.app/ingest: no cookies, no local storage, no session recordings, and nothing at all when your browser sends Do Not Track or Global Privacy Control. It is not a security sandbox: the agent drives your real apps with your accounts. Use a VM if you need OS isolation."
+            "text": "Yes, if you choose it. Ask, the default, asks for each window, your mouse or your keyboard. Auto takes what you've left alone and stops at your touch. YOLO takes them at once. Protected Apps still ask by default, and ⌃⌥⌘. returns to Ask."
           }
         },
         {
           "@type": "Question",
-          "name": "Why does Agent Screen require macOS 15 or later and use private APIs?",
+          "name": "Is Agent Screen private?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Sending clicks and keys to background apps on a virtual display without warping the user's cursor relies on private macOS SkyLight APIs and CGVirtualDisplay. Because of those private APIs, Agent Screen cannot be listed on the Mac App Store and a future macOS release may break it. The app is Developer ID signed, notarized by Apple, and MIT licensed."
-          }
-        },
-        {
-          "@type": "Question",
-          "name": "Can Claude Code or Codex control an iPhone, iOS Simulator, or Android phone?",
-          "acceptedAnswer": {
-            "@type": "Answer",
-            "text": "Yes. An agent calls use_display with phone to attach to a phone connected to your Mac: an Android device or emulator through ADB, an iPhone over USB through WebDriverAgent, iPhone Mirroring, or a booted Xcode iOS Simulator. It then taps, swipes, types, presses phone keys, reads the element tree, and opens apps with the computer, get_window_state, act_on_element, and launch_app tools it already uses. None of this uses your Mac's pointer or keyboard. Each phone shows live in Peek, and in the Viewer your own taps and keys go to the phone and start a Takeover."
-          }
-        },
-        {
-          "@type": "Question",
-          "name": "Can AI agents work without asking for every window or click (Auto and YOLO modes)?",
-          "acceptedAnswer": {
-            "@type": "Answer",
-            "text": "Yes, if you choose a mode for it. Ask, the default, asks for each window, your mouse, or your keyboard. Auto takes a window you have not used for two minutes and uses your mouse and keyboard once you have left them for five seconds, stopping the moment you touch either. YOLO takes them at once and stays on across lock, sleep, and restarts until you pick another mode or press Stop. The setting is sealed with a key in your login keychain, so only your click in Agent Screen turns YOLO on. The Red Glow shows whenever an agent has your mouse or keyboard, Control-Option-Command-Period stops it and returns to Ask, and Protected Apps such as System Settings and password managers still ask. Agents reach your own physical screens only after you turn on Allow agents on your screens."
-          }
-        },
-        {
-          "@type": "Question",
-          "name": "Can multiple AI agents share the same Mac app at the same time?",
-          "acceptedAnswer": {
-            "@type": "Answer",
-            "text": "Yes. With Window Turn, agents take turns at a window with no card, in every Autonomy Mode. An agent that wants another agent's window waits in line, and the window moves when the holder says it is done, marks it free, promises to yield, or makes no call on it for 30 seconds. A Protected App's window still asks while No restrictions is off, and a Review Display's window asks in Ask and Auto and moves at once in YOLO. With App Turn, agents that each have their own window of one app, such as two WeCom chats, send it input one at a time, so one agent's text never lands in the other's window. Google Chrome started by an agent runs as a separate instance on its own profile, shared by agent sessions and apart from yours."
+            "text": "The app collects no telemetry and checks GitHub for updates. Agents reach it through a socket only your user account can open, and each session sees only its own display. This website's cookie-free EU analytics are described under Privacy."
           }
         }
       ]
@@ -163,13 +139,25 @@
 
 <header class="top">
   <div class="top-in">
-    <a class="brand" href="/"><img src="/logo-dark.svg" alt="" width="26" height="25"><span>Agent Screen</span></a>
-    <nav>
-      <a href="#features">Features</a>
-      <a class="nav-install" href="#install">Install</a>
-      <a class="nav-sec" href="#guides">Guides</a>
+    <a class="brand" href="/" aria-label="Agent Screen"><img src="/logo-dark.svg" alt="" width="26" height="25"><span>Agent Screen</span></a>
+    <nav aria-label="Main">
+      <a class="nav-home" href="/" aria-current="page">Home</a>
+      <a class="nav-anchor" href="#features">Features</a>
+      <a class="nav-anchor" href="#install">Install</a>
+      <a class="nav-mcp" href="/mcp-clients/">MCP</a>
+      <details class="nav-guides">
+        <summary class="nav-guides-btn">Guides<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></summary>
+        <div class="nav-menu">
+          <a href="/claude-code/">Claude Code</a>
+          <a href="/codex/">Codex</a>
+          <a href="/mcp-clients/">MCP Clients</a>
+          <a href="/phone-screens/">Phone Screens</a>
+          <a href="/autonomy/">Autonomy Modes</a>
+          <a href="/virtual-display/">Virtual Display</a>
+        </div>
+      </details>
       <div class="peek-wrap">
-        <button class="peek-btn" type="button" aria-expanded="false" aria-controls="peek" ><svg viewBox="0 0 20 18" aria-hidden="true"><path d="M7.277 4.969L15.471 4.969Q18.218 4.969 18.218 7.717L18.218 11.766L16.520 10.144L16.520 7.717Q16.520 6.668 15.471 6.668L12.879 6.668L12.414 6.223Q11.220 5.083 10.080 6.277Q9.906 6.459 9.799 6.668L7.277 6.668Q6.228 6.668 6.228 7.717L6.228 11.914Q6.228 12.963 7.277 12.963L9.623 12.963L9.623 14.661L7.277 14.661Q4.529 14.661 4.529 11.914L4.529 7.717Q4.529 4.969 7.277 4.969ZM11.022 7.417Q11.022 7.316 11.092 7.243Q11.266 7.061 11.448 7.235L17.953 13.446Q18.031 13.520 18.031 13.628Q18.031 13.880 17.779 13.880L15.311 13.880L16.582 16.758Q16.583 16.759 16.583 16.760Q16.683 16.992 16.451 17.091L14.982 17.720Q14.754 17.818 14.653 17.591L13.326 14.597L11.445 16.331Q11.372 16.398 11.274 16.398Q11.022 16.398 11.022 16.146ZM4.230 2.221L11.024 2.221Q13.236 2.221 13.449 4.220L11.672 4.220Q11.498 3.920 11.024 3.920L4.230 3.920Q3.480 3.920 3.480 4.669L3.480 8.966Q3.480 9.440 3.780 9.614L3.780 11.376Q3.051 11.249 2.499 10.697Q1.782 9.980 1.782 8.966L1.782 4.669Q1.782 3.655 2.499 2.938Q3.216 2.221 4.230 2.221Z"/></svg><span class="peek-label">Peek</span><span class="ping" aria-hidden="true"></span></button>
+        <button class="peek-btn" type="button" aria-label="Peek" aria-expanded="false" aria-controls="peek"><svg viewBox="0 0 20 18" aria-hidden="true"><path d="M7.277 4.969L15.471 4.969Q18.218 4.969 18.218 7.717L18.218 11.766L16.520 10.144L16.520 7.717Q16.520 6.668 15.471 6.668L12.879 6.668L12.414 6.223Q11.220 5.083 10.080 6.277Q9.906 6.459 9.799 6.668L7.277 6.668Q6.228 6.668 6.228 7.717L6.228 11.914Q6.228 12.963 7.277 12.963L9.623 12.963L9.623 14.661L7.277 14.661Q4.529 14.661 4.529 11.914L4.529 7.717Q4.529 4.969 7.277 4.969ZM11.022 7.417Q11.022 7.316 11.092 7.243Q11.266 7.061 11.448 7.235L17.953 13.446Q18.031 13.520 18.031 13.628Q18.031 13.880 17.779 13.880L15.311 13.880L16.582 16.758Q16.583 16.759 16.583 16.760Q16.683 16.992 16.451 17.091L14.982 17.720Q14.754 17.818 14.653 17.591L13.326 14.597L11.445 16.331Q11.372 16.398 11.274 16.398Q11.022 16.398 11.022 16.146ZM4.230 2.221L11.024 2.221Q13.236 2.221 13.449 4.220L11.672 4.220Q11.498 3.920 11.024 3.920L4.230 3.920Q3.480 3.920 3.480 4.669L3.480 8.966Q3.480 9.440 3.780 9.614L3.780 11.376Q3.051 11.249 2.499 10.697Q1.782 9.980 1.782 8.966L1.782 4.669Q1.782 3.655 2.499 2.938Q3.216 2.221 4.230 2.221Z"/></svg><span class="peek-label">Peek</span><span class="ping" aria-hidden="true"></span></button>
         <div class="peek" id="peek" tabindex="-1">
           <div class="tiles">
             <figure><video width="416" height="260" muted loop playsinline preload="none" poster="/media/tile-checkout.webp?v=051b6561fb" data-src="/media/tile-checkout.mp4?v=1288f1959f"></video><figcaption><b>Agent 1 · Checkout</b><span>Controlled by Agent 1</span></figcaption></figure>
@@ -191,7 +179,7 @@
   <section class="hero">
     <div class="hero-copy">
       <h1>Give each AI agent its own Mac&nbsp;screen.</h1>
-      <p class="lede">Claude Code or Codex opens apps, clicks and types on a virtual display, while your cursor, keyboard and windows stay yours.</p>
+      <p class="lede">Claude Code, Codex and 12 more MCP clients open apps, click and type on a virtual display or a connected phone, while your cursor, keyboard and windows stay yours.</p>
       <div class="code hero-code">
         <div class="code-bar"><span>Install with Homebrew</span><button class="copy" type="button" data-copy="brew tap fanzzzd/agent-screen&#10;brew trust fanzzzd/agent-screen&#10;brew install --cask agent-screen">Copy</button></div>
         <pre class="cmds"><code><span class="ln">brew tap <span class="arg">fanzzzd/agent-screen</span></span><span class="ln">brew trust <span class="arg">fanzzzd/agent-screen</span></span><span class="ln">brew install <span class="arg">--cask</span> <span class="arg">agent-screen</span></span></code></pre>
@@ -200,9 +188,9 @@
         <a class="button primary dmg" href="https://github.com/Fanzzzd/agent-screen/releases/latest">Download the DMG</a>
         <a class="button gh-button" href="https://github.com/Fanzzzd/agent-screen">View on GitHub</a>
       </div>
-      <p class="on-mac">Agent Screen runs on a Mac. <a href="#install">Install it with Homebrew or the DMG</a>, or star it on GitHub to find it later.</p>
+      <p class="on-mac">Runs on a Mac. <a href="#install">Install</a> or star it on GitHub.</p>
       <p class="fine">macOS 15 or later. MIT licensed. Try <button class="try" type="button">Peek</button> in the top bar.</p>
-      <p class="version"><a href="https://github.com/Fanzzzd/agent-screen/releases/tag/v0.1.50">v0.1.50 · What's new</a></p>
+      <p class="new-strip"><span class="new-pill">New</span><a href="#phones">iPhone and Android screens</a><span class="sep" aria-hidden="true">·</span><a href="#autonomy">Ask, Auto and YOLO</a><span class="sep" aria-hidden="true">·</span><a href="/mcp-clients/">14 MCP clients</a><span class="sep" aria-hidden="true">·</span><a href="https://github.com/Fanzzzd/agent-screen/releases/tag/v0.1.50">v0.1.50 notes &rarr;</a></p>
     </div>
     <figure class="film">
       <div class="backscreen" aria-hidden="true"></div>
@@ -216,7 +204,6 @@
 
   <section class="compare" aria-labelledby="compare-h">
     <h2 id="compare-h">Built-in computer use takes your Mac. A&nbsp;VM&nbsp;takes your apps.</h2>
-    <p class="sub">Built-in computer use drives your real mouse and keyboard, so you stop working while the agent works. Agent Screen moves the agent onto a display of its own.</p>
     <div class="cards">
       <div class="card">
         <h3>Built-in computer use</h3>
@@ -249,24 +236,42 @@
         </dl>
       </div>
     </div>
-    <p class="how"><strong>How it works.</strong> Each session gets a virtual display, and Agent Screen sends the agent's clicks and keys straight to the app's process in the background through SkyLight, a private macOS framework, so your cursor never moves. <a href="/virtual-display/">Read the virtual display architecture</a> or <a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0001-background-input-through-skylight.md">ADR 0001</a>.</p>
+    <p class="how"><strong>How it works.</strong> Each session gets a virtual display, and clicks and keys go straight to the app's process through SkyLight, a private macOS framework, so your cursor never moves. <a href="/virtual-display/">Architecture &rarr;</a></p>
   </section>
 
   <section class="features" id="features">
+    <div class="feature" id="phones">
+      <div class="f-text">
+        <p class="tag new">New · Phones</p>
+        <h2>Drive the phone on your desk, too.</h2>
+        <p>Agents attach to an Android phone or emulator, a USB iPhone, iPhone Mirroring or a booted iOS Simulator, then tap, swipe and type with the tools they already use. Phones show live in Peek, Android at up to 60 fps. Click into one to take over. <a href="/phone-screens/">Phone guide &rarr;</a></p>
+      </div>
+      <video class="f-video" muted loop playsinline preload="none" data-poster="/media/phones.webp?v=ea47a183ab" data-src="/media/phones.mp4?v=2d148476ba" data-av1="/media/phones.av1.mp4?v=fa824d3866" aria-label="Peek shows live Mac Agent Displays beside connected Android and iPhone tiles and a split add button. Opening Add Device lists connected phones, then Pixel 9 opens in the Viewer where Claude Code applies a promo code and scrolls checkout while your pointer stays on your terminal; clicking in starts Takeover until you press Let Claude Code Continue."></video>
+    </div>
+
+    <div class="feature flip" id="autonomy">
+      <div class="f-text">
+        <p class="tag new">New · Autonomy Modes</p>
+        <h2>Ask, Auto or YOLO. You pick how much it asks.</h2>
+        <p>Ask, the default, asks for each window, your mouse or your keyboard. Auto takes what you've left alone and stops at your touch. YOLO takes them at once and stays on until you switch modes or press Stop. A red glow shows whenever an agent has your mouse or keyboard. <a href="/autonomy/">Autonomy guide &rarr;</a></p>
+      </div>
+      <video class="f-video" muted loop playsinline preload="none" data-poster="/media/autonomy.webp?v=365cacb8a2" data-src="/media/autonomy.mp4?v=25a809bde7" data-av1="/media/autonomy.av1.mp4?v=cd4254a06d" aria-label="Autonomy settings switch from Ask to Auto and YOLO with a confirmation box. When an agent drags a card with your pointer, a red glow outlines the screen and the Input Bar appears with Stop; pressing Control-Option-Command-Period clears the glow and switches back to Ask."></video>
+    </div>
+
     <div class="feature">
       <div class="f-text">
         <p class="tag">Peek</p>
         <h2>Every Agent Display, one hover away.</h2>
-        <p>Hover the menu bar icon to see every Agent Display live, or click it to keep Peek up. Open any of them in the Viewer to watch it full size.</p>
+        <p>Hover the menu bar icon to see every Agent Display and phone live. Open one in the Viewer, add a display or a device with <code>+</code>, or copy a read-only web link for any live Agent Display to watch from a browser tab on this Mac.</p>
       </div>
-      <video class="f-video cut" muted loop playsinline preload="none" data-poster="/media/peek.webp?v=81bb8767e2" data-poster-m="/media/peek-m.webp?v=9275f11442" data-src="/media/peek.mp4?v=b26134a621" data-av1="/media/peek.av1.mp4?v=906258b5a8" data-src-m="/media/peek-m.mp4?v=dd0e3a3455" data-av1-m="/media/peek-m.av1.mp4?v=564d33559a" aria-label="The pointer hovers the Agent Screen menu bar icon. Peek drops with four live Agent Displays. One grows into the Viewer, where a scripted test session fills a checkout form."></video>
+      <video class="f-video" muted loop playsinline preload="none" data-poster="/media/peek.webp?v=a4c42eac43" data-src="/media/peek.mp4?v=1aa9a912a4" data-av1="/media/peek.av1.mp4?v=3c11ef5934" aria-label="Peek shows live Agent Displays, a connected Pixel 9 phone tile, a split add button for a new display or device, and the Auto pill. Copy Web Link opens a read-only preview of Launch board in a local browser tab, then Checkout opens into the Viewer where an agent fills the form."></video>
     </div>
 
     <div class="feature flip">
       <div class="f-text">
-        <p class="tag help">Help Request and Takeover</p>
+        <p class="tag help">Help</p>
         <h2>It asks when it's stuck. You answer your way.</h2>
-        <p>An agent stuck on a login or a captcha asks for you with a card under the menu bar icon and a notification, then waits. Did the step yourself? Press Continue. Reply sends it what you type, word for word. Take Over pauses it while you drive; press Let … Continue or tell the agent to continue in the conversation to hand the display back.</p>
+        <p>Stuck on a login or a captcha, the agent drops a card under the menu bar icon and waits. Press Continue, send a Reply, or Take Over to drive it yourself, then hand it back.</p>
       </div>
       <video class="f-video" muted loop playsinline preload="none" data-poster="/media/help.webp?v=1a312604ef" data-src="/media/help.mp4?v=fcf731923e" data-av1="/media/help.av1.mp4?v=70303bb45f" aria-label="A scripted test session, labelled Agent 1, asks for help signing in to GitHub. The user presses Take Over, types the username and password in the Viewer, then presses Let Agent 1 Continue and the session clicks Sign in."></video>
     </div>
@@ -275,36 +280,23 @@
       <div class="f-text">
         <p class="tag you">Handover</p>
         <h2>Hand a window over. Take it back.</h2>
-        <p>Drag one of your windows onto the Viewer, or tell the agent to take it in the conversation. Press Take Back or ask the agent to return it, and the window goes back to where it was. An agent can also ask for a window; you answer Hand Over or Keep.</p>
+        <p>Drag a window onto the Viewer, or tell the agent to take it. Press Take Back, or ask for it, and the window returns to where it was.</p>
       </div>
       <video class="f-video cut" muted loop playsinline preload="none" data-poster="/media/handover.webp?v=83f7521329" data-poster-m="/media/handover-m.webp?v=f801c27ad8" data-src="/media/handover.mp4?v=6e87ae2a04" data-av1="/media/handover.av1.mp4?v=8ee7506c23" data-src-m="/media/handover-m.mp4?v=b91d87a0c3" data-av1-m="/media/handover-m.av1.mp4?v=ec1ee918f1" aria-label="The user drags a Chrome checkout window onto the Viewer. A scripted test session fills in the form on its display. The user picks the window under Take Back and it flies home, filled in."></video>
-    </div>
-
-    <div class="feature flip">
-      <div class="f-text">
-        <p class="tag">Web Preview</p>
-        <h2>Watch from a browser tab.</h2>
-        <p><code>create_display</code> returns a link the agent can paste in chat, and Copy Web Link in Peek or the menu copies it too. The page shows the display live and read-only: it sends no clicks or keys, serves on 127.0.0.1 only, encodes nothing while no tab is open, and stops working when the display ends.</p>
-      </div>
-      <video class="f-video cut" muted loop playsinline preload="none" data-poster="/media/webpreview.webp?v=455d547a7c" data-poster-m="/media/webpreview-m.webp?v=a11587f24e" data-src="/media/webpreview.mp4?v=787964b90f" data-av1="/media/webpreview.av1.mp4?v=ff2e341ea0" data-src-m="/media/webpreview-m.mp4?v=6e00800bdf" data-av1-m="/media/webpreview-m.av1.mp4?v=6b759fa0a3" aria-label="A browser tab at 127.0.0.1 shows the page titled Agent 3 · Launch board, marked Read-only preview. Inside it, a scripted test session's Agent Display moves cards across a launch board, live."></video>
     </div>
   </section>
 
   <section class="fleet">
     <div class="fleet-head">
       <h2>A display per agent session. Up to four when it needs them.</h2>
-      <p>Run three agents at once and each gets its own screen. Subagents of one session share theirs. A session that needs two screens side by side can ask for more, up to four, each with its own label. Your windows stay put unless you give them to an agent. With many displays, turn on Smooth Display Changes in Settings.</p>
+      <p>Run three agents and each gets its own screen. Subagents share their session's, and a session can ask for up to four. Your windows stay put unless you give them away.</p>
     </div>
     <video class="world" muted loop playsinline preload="none" data-poster="/media/fleet.webp?v=60c826dcb6" data-poster-m="/media/fleet-m.webp?v=18b4d88403" data-src="/media/fleet.mp4?v=7727104e63" data-av1="/media/fleet.av1.mp4?v=95bf7a51dd" data-src-m="/media/fleet-m.mp4?v=c00192a8f2" data-av1-m="/media/fleet-m.av1.mp4?v=b84ae13d8c" aria-label="Twelve Agent Displays, each driven by a scripted test session, work at once around the user's own screen: code, spreadsheets, chat, a pull request and sign-in forms."></video>
     <ul class="also">
-      <li><h3><a href="/autonomy/">Autonomy Modes: Ask, Auto and YOLO</a></h3><p>Ask, the default, asks for each window, your mouse or your keyboard. Auto takes what you have left alone and stops at your touch. YOLO takes them at once. Only your click in Agent Screen changes the mode, and the setting is sealed with a key in your login keychain.</p></li>
-      <li><h3><a href="/phone-screens/">Connected phone screens (iOS and Android)</a></h3><p>Agents attach to an Android device or emulator, a USB iPhone, iPhone Mirroring or a booted iOS Simulator with <code>use_display</code>, then tap, swipe and type with the tools they already use. Phones show live in Peek and open in the Viewer.</p></li>
-      <li><h3>Window Turn and App Turn</h3><p>Two agents can share WeCom, Slack or Chrome: one watches it for hours, the other sends a report. They take turns at a window, and at an app's input, with no card, so one agent's text never lands in the other's window.</p></li>
-      <li><h3>Automatic window recovery</h3><p>A window that is closed, minimized, hidden or on another Space comes to the agent's display by itself, in every Autonomy Mode, Ask included, with no card. A Protected App's window (while No restrictions is off), a Kept Window and a window you took back still ask. The front app's minimized window and a hidden app with other visible windows stay where they are, so your typing and your screen stay yours.</p></li>
-      <li><h3>Dedicated Chrome profile, shared browsers</h3><p>Google Chrome started by an agent runs as a separate instance on its own profile, so agents never touch your profile and your browsing never stops theirs. In a browser you share, such as Dia, your keys stay in your window.</p></li>
-      <li><h3>Menus, controls, and waiting without polling</h3><p>Agents press buttons and pick menu items by name through accessibility, so a press still lands after the window moves. <code>wait_for_change</code> returns only what changed, instead of a sleep and another screenshot.</p></li>
-      <li><h3>Input Queue</h3><p>When background input can't do a drag or a click, the agent asks to use your pointer, and nothing runs until you press Allow. The red glow shows while it may; move the mouse or press a key to take it back. Auto and YOLO show the bar and the glow, with no card under the menu bar.</p></li>
-      <li><h3>Recording and local playback</h3><p>An agent records its display to an HEVC or H.264 MP4 with the sound of its apps and a timeline of its actions. Recordings… plays them back on your Mac, with an optional pointer overlay.</p></li>
+      <li><h3>Window Turn</h3><p>Two agents can share Slack, WeCom or Chrome. They take turns at each window and at the app's input, so one agent's text never lands in the other's window.</p></li>
+      <li><h3>Windows come to the agent</h3><p>Most closed, minimized or hidden windows, and windows on another Space, move to the agent's display by themselves. <a href="/virtual-display/#recovery">Exceptions &rarr;</a></p></li>
+      <li><h3>Its own Chrome</h3><p>Chrome started by an agent runs on its own profile, apart from yours.</p></li>
+      <li><h3>Recordings</h3><p>Agents record their display to MP4 with app sound and an action timeline, and you play it back on your Mac.</p></li>
     </ul>
   </section>
 
@@ -312,39 +304,25 @@
     <h2>Install</h2>
     <ol class="steps">
       <li>
-        <h3>Install with Homebrew</h3>
-        <p>It needs macOS 15 or later.</p>
+        <h3>Install</h3>
         <div class="code">
           <div class="code-bar"><span>Terminal</span><button class="copy" type="button" data-copy="brew tap fanzzzd/agent-screen&#10;brew trust fanzzzd/agent-screen&#10;brew install --cask agent-screen">Copy</button></div>
           <pre class="cmds"><code><span class="ln">brew tap <span class="arg">fanzzzd/agent-screen</span></span><span class="ln">brew trust <span class="arg">fanzzzd/agent-screen</span></span><span class="ln">brew install <span class="arg">--cask</span> <span class="arg">agent-screen</span></span></code></pre>
         </div>
-        <p>Homebrew loads casks from a tap outside its own only once you trust it, which <code>brew trust</code> does.</p>
-        <p>Or <a href="https://github.com/Fanzzzd/agent-screen/releases/latest">download the DMG from the latest release</a> and drag Agent Screen into Applications. Agent Screen is signed with a Developer ID and notarized by Apple, so it opens like any downloaded app.</p>
-        <p>Agent Screen updates itself through Sparkle. It checks at launch and every 4 hours, downloads a new version in the background, and installs it once no agent is using a display and no display waits for your review, so an update never ends an agent's work. To try fixes before they are released, choose <strong>Nightly</strong> under Updates in Settings.</p>
-      </li>
-      <li>
-        <h3>Open Agent Screen</h3>
-        <p>Opened from the disk image or Downloads, Settings first offers <strong>Move to Applications…</strong>, since permissions and agent connections set up from a temporary place stop working once the app moves.</p>
-        <p>The first time, Settings takes three steps: Turn On Permissions (Screen &amp; System Audio Recording and Accessibility, both stay on this Mac), Connect an Agent and Try It. After that, Settings has six panes: Overview, Permissions, Autonomy, Agent, Agent Displays and Updates.</p>
+        <p>Needs macOS 15 or later. Or <a href="https://github.com/Fanzzzd/agent-screen/releases/latest">download the notarized DMG</a>. It updates itself through Sparkle, never while an agent is working.</p>
       </li>
       <li>
         <h3>Connect your agents</h3>
-        <p>The Agent pane lists every agent client it finds on your Mac. Press <strong>Connect All Detected</strong> (right-click the menu bar icon and choose <strong>Settings…</strong>), or run:</p>
+        <p>Open Agent Screen, turn on Screen Recording and Accessibility in Settings, then press <strong>Connect All Detected</strong> to configure every supported client found on your Mac. Or run:</p>
         <div class="code">
           <div class="code-bar"><span>Terminal</span><button class="copy" type="button" data-copy="&quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot; mcp install">Copy</button></div>
           <pre><code>"/Applications/<wbr>Agent Screen.app/<wbr>Contents/<wbr>MacOS/<wbr>AgentScreen" mcp install</code></pre>
         </div>
-        <p>This registers the MCP server with each of the 14 clients it supports and finds on this Mac: Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code and Copilot CLI, Windsurf, Devin, Zed, Cline, Roo Code and Goose. It edits each client's own config file and keeps your other servers and settings. It also writes the Agent Screen skill to <code>~/.agents/skills/agent-screen</code> and <code>~/.claude/skills/agent-screen</code>. The skill tells agents when a task needs a screen, so they use their display instead of <code class="nw">open -a</code> or AppleScript on yours. Each update of the app brings the skill up to date. The <a href="/mcp-clients/">MCP client guide</a> has each client's config file and entry.</p>
-        <p>For Cursor, Gemini CLI and other agents that read Agent Skills, add the skill with:</p>
-        <div class="code">
-          <div class="code-bar"><span>Terminal</span><button class="copy" type="button" data-copy="npx skills add Fanzzzd/agent-screen -g">Copy</button></div>
-          <pre class="cmds"><code><span class="ln">npx skills add <span class="arg">Fanzzzd/agent-screen</span> <span class="arg">-g</span></span></code></pre>
-        </div>
-        <p>In Claude Code you can install the skill as a plugin instead. See the <a href="/claude-code/">Claude Code guide</a> or <a href="https://github.com/Fanzzzd/agent-screen#install">the README</a> for the command.</p>
+        <p>Per-client configs and skill setup are in the <a href="/mcp-clients/">MCP client guide</a>.</p>
       </li>
       <li>
         <h3>Ask for something</h3>
-        <p>Start a new session and ask your agent something like:</p>
+        <p>Start a new session and ask your agent:</p>
         <blockquote>Use Agent Screen to open Calculator on your own display and work out 12&nbsp;×&nbsp;34.</blockquote>
       </li>
     </ol>
@@ -353,33 +331,30 @@
   <section class="limits">
     <div>
       <h2>Privacy</h2>
-      <p>Agent Screen runs on your Mac and collects no telemetry. It checks GitHub for updates at launch and every 4 hours, through Sparkle. The Web Preview listens on 127.0.0.1 only, so other machines can't open it. Agents reach Agent Screen through a socket only your user account can open, and a session can only see and drive its own display.</p>
-      <p>App state stays in local SQLite databases. The Autonomy setting is sealed with a key in your login keychain, so a script or an agent's shell that edits it gets Ask on the next launch.</p>
-      <p>This website is separate from the app. agentscreen.app counts page visits, guide traffic and install link clicks with cookie-free PostHog analytics hosted in the EU and proxied through <code>agentscreen.app/ingest</code>. It sets no cookies, writes nothing to local storage, records no sessions, and sends nothing when your browser asks for Do Not Track or Global Privacy Control.</p>
+      <p>The app collects no telemetry and checks GitHub for updates. Agents reach it through a socket only your user account can open, each session sees only its own display, and Web Preview listens on <code>127.0.0.1</code>. Your Autonomy Mode is sealed with a key in your login keychain.</p>
+      <p>This website is separate. agentscreen.app counts visits and install clicks with cookie-free PostHog hosted in the EU and proxied through <code>agentscreen.app/ingest</code>: no cookies, no local storage, no recordings, and nothing sent under Do Not Track or Global Privacy Control.</p>
     </div>
     <div>
       <h2>Limits</h2>
       <ul>
         <li>It uses private macOS APIs, so it can't be in the App Store, and a future macOS may break it.</li>
-        <li>Copy, paste and undo shortcuts do nothing in an app on an agent's display. Agents copy and paste through the accessibility tree instead.</li>
-        <li>Canvas apps and games that filter per-process events may ignore forwarded input.</li>
-        <li>A web drag with no background route waits in the Input Queue for your answer. Allow lets it use your pointer; Not Now declines it.</li>
+        <li>It is not a security sandbox: agents drive your real apps and accounts.</li>
+        <li>Copy, paste and undo shortcuts do nothing on an agent's display; agents use accessibility instead.</li>
+        <li>Some canvas apps and games ignore forwarded input.</li>
       </ul>
-      <p><a href="https://github.com/Fanzzzd/agent-screen#known-limits">The README lists every known limit.</a></p>
+      <p><a href="https://github.com/Fanzzzd/agent-screen#known-limits">Every known limit &rarr;</a></p>
     </div>
   </section>
 
   <section class="guides" id="guides" aria-labelledby="guides-h">
     <div class="guides-head">
       <h2 id="guides-h">Guides and architecture</h2>
-      <p>Setup for each agent and MCP client, phones, Autonomy Modes, and how Agent Screen handles virtual displays, background input, and macOS quirks.</p>
     </div>
     <div class="guides-grid">
       <a class="guide-card" href="/claude-code/">
         <div>
           <span class="guide-kicker">Claude Code</span>
           <h3>Let Claude Code use your Mac without taking your mouse</h3>
-          <p>Register the MCP server and skill, watch sessions from Peek, and handle logins with Takeover and Help Cards.</p>
         </div>
         <span class="guide-more">Read guide &rarr;</span>
       </a>
@@ -387,7 +362,6 @@
         <div>
           <span class="guide-kicker">Codex</span>
           <h3>Codex computer use on macOS, in the background</h3>
-          <p>Connect the Codex CLI, IDE extension and app, set the timeouts, and give each Codex conversation its own display.</p>
         </div>
         <span class="guide-more">Read guide &rarr;</span>
       </a>
@@ -395,7 +369,6 @@
         <div>
           <span class="guide-kicker">MCP Clients</span>
           <h3>MCP computer use on macOS for 14 clients</h3>
-          <p>Config files and entries for Cursor, Gemini CLI, Antigravity, VS Code, Zed, Goose and more, plus the full tool list.</p>
         </div>
         <span class="guide-more">Read guide &rarr;</span>
       </a>
@@ -403,7 +376,6 @@
         <div>
           <span class="guide-kicker">Phones</span>
           <h3>Let agents operate an iPhone or Android phone from your Mac</h3>
-          <p>ADB, WebDriverAgent, iPhone Mirroring and iOS Simulators through <code>use_display</code>, with Peek and Takeover.</p>
         </div>
         <span class="guide-more">Read guide &rarr;</span>
       </a>
@@ -411,7 +383,6 @@
         <div>
           <span class="guide-kicker">Autonomy</span>
           <h3>Ask, Auto and YOLO: how much agents may do without asking</h3>
-          <p>What each mode takes, what always stays with you, the Stop chord, and the sealed setting.</p>
         </div>
         <span class="guide-more">Read guide &rarr;</span>
       </a>
@@ -419,7 +390,6 @@
         <div>
           <span class="guide-kicker">Architecture</span>
           <h3>AI agent virtual display: SkyLight vs VMs and built-in computer use</h3>
-          <p>How CGVirtualDisplay, SkyLight input, window ownership and recovery, and ColorSync cleanup work under the hood.</p>
         </div>
         <span class="guide-more">Read guide &rarr;</span>
       </a>
@@ -429,62 +399,42 @@
   <section class="faq" id="faq" aria-labelledby="faq-h">
     <div class="faq-head">
       <h2 id="faq-h">Frequently asked questions</h2>
-      <p>Short answers on how Agent Screen works, which agents it supports, and where a virtual machine is a better fit.</p>
     </div>
     <div class="faq-list">
       <details class="faq-item">
         <summary>How can Claude Code or Codex use my Mac without taking my mouse?</summary>
         <div class="faq-body">
-          <p>Agent Screen creates a virtual display per agent session with <code>CGVirtualDisplay</code> and sends clicks and keys straight to the target app process in the background through SkyLight, plus macOS Accessibility actions. Your real pointer, keyboard focus, and windows stay on your own screen. <a href="/virtual-display/">See how it works.</a></p>
+          <p>Agent Screen gives each agent session a virtual display and sends its clicks and keys straight to the app's process through SkyLight and Accessibility. Your pointer, keyboard focus and windows stay on your screen. <a href="/virtual-display/">How it works &rarr;</a></p>
         </div>
       </details>
       <details class="faq-item">
         <summary>Which MCP clients work with Agent Screen?</summary>
         <div class="faq-body">
-          <p>Agent Screen works with any MCP client that starts a local stdio server. <strong>Connect All Detected</strong> in Settings, or <code>AgentScreen mcp install</code> in Terminal, registers the server with each of the 14 clients it supports and finds on your Mac: Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code and Copilot CLI, Windsurf, Devin, Zed, Cline, Roo Code, and Goose. It edits each client's own config file, keeps your other servers, and writes the Agent Screen skill. Any other client adds the same stdio command by hand. <a href="/mcp-clients/">View all client configs.</a></p>
+          <p>Any MCP client that starts a local stdio server. <strong>Connect All Detected</strong> sets up the 14 supported clients it finds on your Mac, including Claude Code, Codex, Cursor, Claude Desktop, Gemini CLI, VS Code, Zed and Goose, while keeping your other servers. <a href="/mcp-clients/">All 14 clients &rarr;</a></p>
         </div>
       </details>
       <details class="faq-item">
-        <summary>How is Agent Screen different from a macOS virtual machine or built-in computer use?</summary>
+        <summary>How is it different from a virtual machine or built-in computer use?</summary>
         <div class="faq-body">
-          <p>Built-in computer use drives your real pointer and keyboard, so you cannot work while the agent works. A virtual machine isolates the agent, but requires setting up apps and logins again inside each VM. Agent Screen uses the real Mac apps and logins you already have on a separate virtual display, with one-click Takeover from the menu bar, though it is not a security sandbox.</p>
+          <p>Built-in computer use drives your real pointer, so you stop working. A VM isolates the agent but needs your apps and logins set up again. Agent Screen uses your real apps on a separate display. It is not a security sandbox.</p>
         </div>
       </details>
       <details class="faq-item">
-        <summary>What happens when an AI agent hits a login screen or captcha?</summary>
+        <summary>Can agents control an iPhone or Android phone?</summary>
         <div class="faq-body">
-          <p>The agent calls <code>request_help</code>, which drops a Help Card under the menu bar icon with the display image and reason, and pauses. You can press <strong>Take Over</strong> to sign in yourself and hand control back, press <strong>Continue</strong> if you handled it elsewhere, send a <strong>Reply</strong>, or give the agent one of your windows.</p>
+          <p>Yes. An agent calls <code>use_display</code> with <code>phone</code> to attach to an Android device or emulator, a USB iPhone, iPhone Mirroring or a booted iOS Simulator. It then taps, swipes and types with its usual tools while your Mac's pointer and keyboard stay yours. <a href="/phone-screens/">Phone guide &rarr;</a></p>
         </div>
       </details>
       <details class="faq-item">
-        <summary>Is Agent Screen private, and is it a security sandbox?</summary>
+        <summary>Can agents work without asking each time (Auto and YOLO)?</summary>
         <div class="faq-body">
-          <p>Agent Screen runs locally on your Mac and collects no telemetry. It checks GitHub for updates through Sparkle at launch and every 4 hours, and installs releases only unless you choose the <strong>Nightly</strong> channel in Settings. Web Preview listens on <code>127.0.0.1</code> only, agents connect over a socket only your user account can open, and app state stays in local SQLite databases. This website, agentscreen.app, counts page visits, guide traffic and install link clicks with cookie-free PostHog analytics hosted in the EU and proxied through agentscreen.app/ingest: no cookies, no local storage, no session recordings, and nothing at all when your browser sends Do Not Track or Global Privacy Control. It is not a security sandbox: the agent drives your real apps with your accounts. Use a VM if you need OS isolation.</p>
+          <p>Yes, if you choose it. Ask, the default, asks for each window, your mouse or your keyboard. Auto takes what you've left alone and stops at your touch. YOLO takes them at once. Protected Apps still ask by default, and <kbd>⌃⌥⌘.</kbd> returns to Ask. <a href="/autonomy/">Autonomy guide &rarr;</a></p>
         </div>
       </details>
       <details class="faq-item">
-        <summary>Why does Agent Screen require macOS 15 or later and use private APIs?</summary>
+        <summary>Is Agent Screen private?</summary>
         <div class="faq-body">
-          <p>Sending clicks and keys to background apps on a virtual display without warping the user's cursor relies on private macOS SkyLight APIs and <code>CGVirtualDisplay</code>. Because of those private APIs, Agent Screen cannot be listed on the Mac App Store and a future macOS release may break it. The app is Developer ID signed, notarized by Apple, and MIT licensed.</p>
-        </div>
-      </details>
-      <details class="faq-item">
-        <summary>Can Claude Code or Codex control an iPhone, iOS Simulator, or Android phone?</summary>
-        <div class="faq-body">
-          <p>Yes. An agent calls <code>use_display</code> with <code>phone</code> to attach to a phone connected to your Mac: an Android device or emulator through ADB, an iPhone over USB through WebDriverAgent, iPhone Mirroring, or a booted Xcode iOS Simulator. It then taps, swipes, types, presses phone keys, reads the element tree, and opens apps with the <code>computer</code>, <code>get_window_state</code>, <code>act_on_element</code>, and <code>launch_app</code> tools it already uses. None of this uses your Mac's pointer or keyboard. Each phone shows live in Peek, and in the Viewer your own taps and keys go to the phone and start a Takeover. <a href="/phone-screens/">Read the phone guide.</a></p>
-        </div>
-      </details>
-      <details class="faq-item">
-        <summary>Can AI agents work without asking for every window or click (Auto and YOLO modes)?</summary>
-        <div class="faq-body">
-          <p>Yes, if you choose a mode for it. <strong>Ask</strong>, the default, asks for each window, your mouse, or your keyboard. <strong>Auto</strong> takes a window you have not used for two minutes and uses your mouse and keyboard once you have left them for five seconds, stopping the moment you touch either. <strong>YOLO</strong> takes them at once and stays on across lock, sleep, and restarts until you pick another mode or press Stop. The setting is sealed with a key in your login keychain, so only your click in Agent Screen turns YOLO on.</p>
-          <p>The red glow shows whenever an agent has your mouse or keyboard, <kbd>⌃⌥⌘.</kbd> stops it and returns to Ask, and Protected Apps such as System Settings and password managers still ask. Agents reach your own physical screens only after you turn on <strong>Allow agents on your screens</strong>. <a href="/autonomy/">Read the Autonomy guide.</a></p>
-        </div>
-      </details>
-      <details class="faq-item">
-        <summary>Can multiple AI agents share the same Mac app at the same time?</summary>
-        <div class="faq-body">
-          <p>Yes. With Window Turn, agents take turns at a window with no card, in every Autonomy Mode. An agent that wants another agent's window waits in line, and the window moves when the holder says it is done, marks it free, promises to yield, or makes no call on it for 30 seconds. A Protected App's window still asks while No restrictions is off, and a Review Display's window asks in Ask and Auto and moves at once in YOLO. With App Turn, agents that each have their own window of one app, such as two WeCom chats, send it input one at a time, so one agent's text never lands in the other's window (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0030-sessions-take-turns-at-a-window.md">ADR 0030</a>). Google Chrome started by an agent runs as a separate instance on its own profile, shared by agent sessions and apart from yours (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0022-agents-get-their-own-browser-instance.md">ADR 0022</a>).</p>
+          <p>The app collects no telemetry and checks GitHub for updates. Agents reach it through a socket only your user account can open, and each session sees only its own display. This website's cookie-free EU analytics are described under Privacy.</p>
         </div>
       </details>
     </div>
@@ -522,6 +472,19 @@
 <p class="sr-only" id="copy-status" aria-live="polite"></p>
 
 <script>
+  // Guides menu in the header: a click outside, Escape, or focus leaving it closes it.
+  {
+    const guides = document.querySelector('.nav-guides');
+    const close = () => { guides.open = false; };
+    document.addEventListener('click', (e) => { if (guides.open && !guides.contains(e.target)) close(); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || !guides.open) return;
+      const inside = guides.contains(document.activeElement);
+      close();
+      if (inside) guides.querySelector('summary').focus();
+    });
+    guides.addEventListener('focusout', (e) => { if (e.relatedTarget && !guides.contains(e.relatedTarget)) close(); });
+  }
   // Films load as they come near the viewport; phones get their own cut where there is one.
   const small = matchMedia('(max-width: 600px)').matches;
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -582,7 +545,10 @@
   const wrap = document.querySelector('.peek-wrap');
   const btn = wrap.querySelector('.peek-btn');
   const tiles = wrap.querySelectorAll('video');
+  // Peek and the Guides menu never show together: opening one closes the other.
+  const guides = document.querySelector('.nav-guides');
   const show = (on) => {
+    if (on) guides.open = false;
     wrap.classList.toggle('open', on);
     btn.setAttribute('aria-expanded', on);
     tiles.forEach((v) => { if (on) { if (!v.src) v.src = pick(v); if (!still && !paused) start(v); } else v.pause(); });
@@ -609,6 +575,7 @@
   wrap.addEventListener('focusout', (e) => { if (e.relatedTarget && !wrap.contains(e.relatedTarget)) set(false); });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') set(false); });
   document.addEventListener('click', (e) => { if (!wrap.contains(e.target)) set(false); });
+  guides.addEventListener('toggle', () => { if (guides.open) set(false); });
 
   // With reduced motion the films have their own controls and nothing loops by itself.
   const motion = document.querySelector('.motion');

@@ -29,8 +29,8 @@
 <link rel="icon" href="/favicon.ico" sizes="32x32">
 <link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="stylesheet" href="/styles.css?v=0b2f1db41f">
-<script defer src="/analytics.js?v=c17cfe24d1"></script>
+<link rel="stylesheet" href="/styles.css?v=d3dec6c2ab">
+<script defer src="/analytics.js?v=d97db21f9f"></script>
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -78,7 +78,7 @@
           "name": "How do I stop an agent that is using my mouse or keyboard?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Press Control-Option-Command-Period, Stop on the bar at the bottom of the screen, or Stop and Switch to Ask in the menu. Each ends what runs and returns the mode to Ask. In Ask and Auto, moving the mouse or pressing a key also takes control back."
+            "text": "Press ⌃⌥⌘. (Control-Option-Command-Period), Stop on the bar at the bottom of the screen, or Stop and Switch to Ask in the menu. Each ends what runs and returns the mode to Ask. In Ask and Auto, moving the mouse or pressing a key also takes control back."
           }
         },
         {
@@ -99,13 +99,25 @@
 
 <header class="top">
   <div class="top-in">
-    <a class="brand" href="/"><img src="/logo-dark.svg" alt="" width="26" height="25"><span>Agent Screen</span></a>
-    <nav>
-      <a href="/#features">Features</a>
-      <a class="nav-install" href="/#install">Install</a>
-      <a class="nav-sec" href="/phone-screens/">Phones</a>
-      <a class="nav-sec" href="/virtual-display/">How it works</a>
+    <a class="brand" href="/" aria-label="Agent Screen"><img src="/logo-dark.svg" alt="" width="26" height="25"><span>Agent Screen</span></a>
+    <nav aria-label="Main">
+      <a class="nav-home" href="/">Home</a>
+      <a class="nav-anchor" href="/#features">Features</a>
+      <a class="nav-anchor" href="/#install">Install</a>
+      <a class="nav-mcp" href="/mcp-clients/">MCP</a>
+      <details class="nav-guides is-active">
+        <summary class="nav-guides-btn">Guides<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></summary>
+        <div class="nav-menu">
+          <a href="/claude-code/">Claude Code</a>
+          <a href="/codex/">Codex</a>
+          <a href="/mcp-clients/">MCP Clients</a>
+          <a href="/phone-screens/">Phone Screens</a>
+          <a href="/autonomy/" aria-current="page">Autonomy Modes</a>
+          <a href="/virtual-display/">Virtual Display</a>
+        </div>
+      </details>
       <a class="gh" aria-label="GitHub" href="https://github.com/Fanzzzd/agent-screen"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span>GitHub</span></a>
+      <button class="motion" type="button" aria-label="Pause films" title="Pause films"><svg class="i-pause" viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="2.5" width="3" height="11" rx="1"/><rect x="9.5" y="2.5" width="3" height="11" rx="1"/></svg><svg class="i-play" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 2.9v10.2a.8.8 0 0 0 1.2.7l8-5.1a.8.8 0 0 0 0-1.4l-8-5.1a.8.8 0 0 0-1.2.7z"/></svg></button>
     </nav>
   </div>
 </header>
@@ -114,7 +126,7 @@
   <article>
     <header class="doc-hero">
       <nav class="breadcrumb" aria-label="Breadcrumb">
-        <a href="/">Agent Screen</a>
+        <a class="crumb-home" href="/"><span aria-hidden="true">←</span> Home</a>
         <span aria-hidden="true">/</span>
         <span aria-current="page">Autonomy Modes</span>
       </nav>
@@ -127,6 +139,11 @@
     </header>
 
     <div class="doc-body">
+      <figure class="doc-figure lead">
+        <video width="1440" height="810" muted loop playsinline preload="none" poster="/media/autonomy.webp?v=365cacb8a2" data-poster="/media/autonomy.webp?v=365cacb8a2" data-src="/media/autonomy.mp4?v=25a809bde7" data-av1="/media/autonomy.av1.mp4?v=cd4254a06d" aria-label="Autonomy settings switch from Ask to Auto and YOLO with a confirmation box. When an agent drags a card with your pointer, a red glow outlines the screen and the Input Bar appears with Stop; pressing Control-Option-Command-Period clears the glow and switches back to Ask."></video>
+        <figcaption>Switching Ask → Auto → YOLO in Settings, the full-screen Red Glow and Input Bar, and stopping back to Ask with ⌃⌥⌘.</figcaption>
+      </figure>
+
       <nav class="doc-toc" aria-label="On this page">
         <p class="doc-toc-title">On this page</p>
         <ul>
@@ -143,7 +160,7 @@
 
       <section id="modes">
         <h2>1. The three modes</h2>
-        <p>Pick a mode under Autonomy in Settings or from the menu bar icon's menu. One mode covers every agent session, since your pointer, keyboard and front app are one resource. Peek shows the mode while it isn't Ask.</p>
+        <p>Pick a mode under Autonomy in Settings or from the menu bar. One mode covers every agent session, since your pointer, keyboard and front app are one resource. Peek shows the mode unless it is Ask.</p>
         <div class="table-wrap">
           <table class="doc-table">
             <thead>
@@ -176,60 +193,66 @@
             </tbody>
           </table>
         </div>
-        <p>A window that isn't on your screen is not a crossing. When an agent calls <code>place_window</code> or <code>launch_app</code>, a window that is closed, minimized, hidden or on another Space comes to its display by itself, in every mode, Ask included, with no card. A Protected App's window (while No restrictions is off), a Kept Window and a window you took back still ask. The front app's minimized window and a hidden app with other visible windows stay where they are, since taking them would take your typing or show windows on your screen. A window another agent session holds moves by Window Turn in every mode (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0030-sessions-take-turns-at-a-window.md">ADR 0030</a>), except a Protected App's window, which asks while No restrictions is off, and a window on a Review Display, which asks in Ask and Auto and moves at once in YOLO.</p>
+        <p>A window that isn't on your screen is not a crossing. On <code>place_window</code> or <code>launch_app</code>, a closed, minimized, hidden or other-Space window comes to the agent's display by itself in every mode, Ask included, with no card. A Protected App's window (while No restrictions is off), a Kept Window and a window you took back skip automatic recovery and follow the mode's usual consent path. The front app's minimized window and a hidden app with other windows stay put, since taking them would take your typing or show windows on your screen. A window another session holds moves by Window Turn in every mode (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0030-sessions-take-turns-at-a-window.md">ADR 0030</a>), except a Protected App's window, which asks while No restrictions is off, and a Review Display's window, which asks in Ask and Auto and moves at once in YOLO.</p>
       </section>
 
       <section id="auto">
         <h2>2. Auto: what you leave alone</h2>
         <ul>
-          <li><strong>Windows.</strong> An agent takes a window you haven't clicked, typed into, scrolled or pointed at for two minutes, and whose app isn't playing video or holding a call. For a window you are using, its display in Peek and the Viewer shows a waiting line with <strong>Hand Over</strong> and <strong>Keep</strong>, and the window moves once you leave it alone. Every take is a Handover and comes back to you.</li>
-          <li><strong>Mouse and keyboard.</strong> Auto uses them, with no card, once you've left them for five seconds: no input, no button held, no input-method composition, no secure input, the screen unlocked. The red glow shows 400 ms before the first event.</li>
-          <li><strong>Your touch wins.</strong> The moment you touch the mouse or keyboard, Auto stops. What you typed in that moment still reaches your window, and the pointer and the front app go back to where they were. After you interrupt, the next use waits for 30 seconds of rest.</li>
+          <li><strong>Windows.</strong> An agent takes a window you haven't clicked, typed into, scrolled or pointed at for two minutes, whose app isn't playing video or holding a call. For a window in use, Peek and the Viewer show a waiting line with <strong>Hand Over</strong> and <strong>Keep</strong>; it moves once you leave it. Every take is a Handover and comes back to you.</li>
+          <li><strong>Mouse and keyboard.</strong> Auto uses them with no card after five seconds of rest: no input, no button held, no input-method composition, no secure input, screen unlocked. The red glow shows 400 ms before the first event.</li>
+          <li><strong>Your touch wins.</strong> Touch the mouse or keyboard and Auto stops. What you typed still reaches your window, and the pointer and front app go back. After you interrupt, the next use waits for 30 seconds of rest.</li>
         </ul>
       </section>
 
       <section id="yolo">
         <h2>3. YOLO: at once, until you stop it</h2>
-        <p>In YOLO, agents take windows, your mouse and your keyboard at once. Your keys typed during an agent's action are held for up to 3 seconds, then delivered in order to your window. YOLO asks you to confirm first, shows a red glow preview, and turns the menu bar icon red while it is on.</p>
+        <p>YOLO takes windows, your mouse and your keyboard at once. Keys you type during an agent's action wait up to 3 seconds (up to 512 events), then reach your window in order once Agent Screen confirms your window has focus back; if focus can't be confirmed, held key presses are dropped rather than sent to the agent's window. Turning it on asks you to confirm and previews the red glow; the menu bar icon stays red while it is on.</p>
+        <figure class="doc-figure">
+          <img src="/media/autonomy-yolo.webp?v=603e7af9cd" alt="Agent Screen Settings, Autonomy pane, with Auto selected and an inline Turn on YOLO? confirmation listing what YOLO does, with Cancel and Turn On YOLO buttons." loading="lazy" decoding="async" width="1440" height="810">
+          <figcaption>Turning on YOLO requires an explicit inline confirmation in Settings; password fields, macOS prompts and Protected Apps stay guarded while No restrictions is off.</figcaption>
+        </figure>
         <p>YOLO stays on across a screen lock, sleep, a user switch, an update and a restart, until you pick another mode or press Stop. While your screen is locked or asleep, or shows another user's session, agents send no real input in any mode; YOLO waits and goes on once you are back.</p>
       </section>
 
       <section id="stop">
         <h2>4. The red glow and the Stop chord</h2>
-        <p>The edges of your screens glow red whenever an agent has your mouse or keyboard, and no real input is sent without it. The bar at the bottom of the screen names the agent and has <strong>Stop</strong>.</p>
-        <p>Press <kbd>⌃⌥⌘.</kbd> (Control-Option-Command-Period), <strong>Stop</strong> on that bar, or <strong>Stop and Switch to Ask</strong> in the menu. Each ends what runs and returns the mode to Ask. A Stop that only ended one action would be followed by the next one 5 seconds later, so Stop changes the mode too.</p>
-        <p>Background input stays first in every mode. A mode removes the asking, never the reason for real input: agents use your pointer only for what background input can't do, such as a drag from one window to another.</p>
+        <figure class="doc-figure">
+          <img src="/media/autonomy-glow.webp?v=1da5836a06" alt="A red glow frames the screen while Claude Code drags a Launch board card with the user's pointer; the Input Bar at the bottom reads Claude Code is using your mouse, YOLO, Control-Option-Command-Period to stop, with a Stop button." loading="lazy" decoding="async" width="1440" height="810">
+          <figcaption>The Red Glow frames your screens while an agent has your mouse or keyboard, with the Input Bar's Stop button and the ⌃⌥⌘. chord.</figcaption>
+        </figure>
+        <p>No real input is sent without the red glow. The Input Bar names the agent and has <strong>Stop</strong>.</p>
+        <p>Press <kbd>⌃⌥⌘.</kbd> (Control-Option-Command-Period), <strong>Stop</strong> on that bar, or <strong>Stop and Switch to Ask</strong> in the menu. Each ends what runs and returns the mode to Ask, since a Stop that ended one action would see the next one 5 seconds later.</p>
+        <p>Background input stays first in every mode: agents use your pointer only for what background input can't do, such as a drag between windows.</p>
       </section>
 
       <section id="always">
         <h2>5. What stays with you in every mode</h2>
         <ul>
-          <li><strong>Protected Apps.</strong> System Settings, Keychain Access, Passwords, password managers, the app your agent's client runs in, and apps you add. The client's app is there because an agent that took its own client's window could press its own permission prompt.</li>
+          <li><strong>Protected Apps.</strong> System Settings, Keychain Access, Passwords, password managers, the app your agent's client runs in, and apps you add. The client's app is there so an agent can't press its own permission prompt.</li>
           <li><strong>Password fields, macOS prompts and a locked screen.</strong> Secure input, a system prompt in front and a locked screen send nothing.</li>
           <li><strong>Kept Windows.</strong> A window you took back, or answered Keep for, stays yours.</li>
-          <li><strong>Takeovers and Help Requests.</strong> A mode decides what an agent may take. It never answers a question the agent has for you, and never ends your own Takeover.</li>
-          <li><strong>Captchas and account consent.</strong> They stay with you.</li>
+          <li><strong>Takeovers, Help Requests, captchas and account consent.</strong> A mode never answers an agent's question for you and never ends your Takeover.</li>
         </ul>
       </section>
 
       <section id="switches">
         <h2>6. Allow agents on your screens, and No restrictions</h2>
-        <p>Two switches under Autonomy in Settings and the menu bar extend the modes. Both are off by default (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0032-user-displays-and-unrestricted-mode.md">ADR 0032</a>).</p>
+        <p>Two switches under Autonomy extend the modes, both off by default (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0032-user-displays-and-unrestricted-mode.md">ADR 0032</a>).</p>
         <h3>Allow agents on your screens</h3>
-        <p>Lets agents attach to your main or external physical screen with <code>use_display</code>, once you confirm, for a task that must happen there, such as a macOS permission dialog or a window that can't move. Every pointer, keyboard and changing <code>act_on_element</code> action there goes through the Input Queue under your Autonomy Mode. <code>end_display</code> detaches without moving or closing any window, and turning the switch off detaches agents at once. Phones need no such switch; see <a href="/phone-screens/">phone screens</a>.</p>
+        <p>Once you confirm, agents can attach to your main or external screen with <code>use_display</code> for a task that must happen there, such as a macOS permission dialog or a window that can't move. Every pointer, keyboard and changing <code>act_on_element</code> action there goes through the Input Queue under your Autonomy Mode. <code>end_display</code> detaches without moving or closing a window; turning the switch off detaches agents at once. Phones need no such switch; see <a href="/phone-screens/">phone screens</a>.</p>
         <h3>No restrictions</h3>
-        <p>Lifts Agent Screen's own blocks on Protected Apps, macOS prompts, Secure Input, password fields and Kept Windows. It warns you that it is dangerous and asks you to confirm first. Once on, it stays on through a lock, sleep, a user switch, a restart and Stop, until you turn it off. A locked screen, the Stop chord and the red glow still apply, and macOS itself can still block synthetic clicks on privileged system privacy sheets.</p>
-        <p>Without it, an agent's click on a macOS prompt or in a Protected App on your screen waits for your <strong>Allow</strong> on its card in every mode, and that Allow covers that one action. Password fields stay out.</p>
+        <p>Lifts Agent Screen's own blocks on Protected Apps, macOS prompts, Secure Input, password fields and Kept Windows. It warns that it is dangerous and asks you to confirm. Once on, it stays on through a lock, sleep, a user switch, a restart and Stop, until you turn it off. A locked screen, the Stop chord and the red glow still apply, and macOS itself can still block synthetic clicks on privileged system privacy sheets.</p>
+        <p>Without it, an agent's click on a macOS prompt or in a Protected App on your screen waits for your one-action <strong>Allow</strong> on its card in every mode. Password fields stay out.</p>
       </section>
 
       <section id="seal">
         <h2>7. Why the setting is sealed</h2>
-        <p>The Autonomy Mode, Allow agents on your screens and No restrictions live in Agent Screen's local SQLite store. Anything running as you could once write that row, an agent's shell included, and start the next launch in Auto with No restrictions on.</p>
-        <p>Since 0.1.50 the setting is sealed with an HMAC-SHA256 key that Agent Screen keeps in your login keychain, as a generic password that does not sync, readable only by this app. Agent Screen never shows a keychain dialog for it.</p>
+        <p>The mode and both switches live in Agent Screen's local SQLite store. Anything running as you, an agent's shell included, could once write that row and start the next launch in Auto with No restrictions on.</p>
+        <p>Since 0.1.50 the setting is sealed with an HMAC-SHA256 key in your login keychain: a generic password that does not sync, readable only by this app, with no keychain dialog.</p>
         <ul>
           <li>A setting changed outside Agent Screen, or an older copy put back, loads as Ask with both switches off, and Settings' Autonomy pane says so.</li>
-          <li>No tool sets the mode, and an instruction the agent relays from your chat does not either.</li>
-          <li>Only your click in Agent Screen turns YOLO on.</li>
+          <li>No tool or relayed chat instruction sets the mode. Only your click in Agent Screen turns YOLO on.</li>
         </ul>
         <div class="callout warn">
           <p><strong>Not a security sandbox.</strong> The seal keeps agents from raising their own permissions in Agent Screen. In any mode, agents still drive your real apps with your accounts. Use a macOS virtual machine for untrusted tasks.</p>
@@ -335,5 +358,83 @@
     </nav>
   </div>
 </footer>
+<script>
+  // Guides menu in the header: a click outside, Escape, or focus leaving it closes it.
+  {
+    const guides = document.querySelector('.nav-guides');
+    const close = () => { guides.open = false; };
+    document.addEventListener('click', (e) => { if (guides.open && !guides.contains(e.target)) close(); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || !guides.open) return;
+      const inside = guides.contains(document.activeElement);
+      close();
+      if (inside) guides.querySelector('summary').focus();
+    });
+    guides.addEventListener('focusout', (e) => { if (e.relatedTarget && !guides.contains(e.relatedTarget)) close(); });
+  }
+  // Films in guides: the poster shows as it nears the viewport, the film plays muted while in view.
+  // AV1 goes only to a browser that decodes it smoothly; with reduced motion nothing plays by itself.
+  {
+    const films = document.querySelectorAll('.doc-figure video[data-src]');
+    const motion = document.querySelector('.motion');
+    const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const av1Type = 'video/mp4; codecs="av01.0.08M.08"';
+    let av1 = false;
+    let paused = false;
+    const pick = (v) => (av1 && v.dataset.av1) || v.dataset.src;
+    async function canAv1() {
+      const said = document.createElement('video').canPlayType(av1Type);
+      if (!navigator.mediaCapabilities) return said === 'probably';
+      if (!said) return false;
+      const info = await navigator.mediaCapabilities.decodingInfo({ type: 'file', video: { contentType: av1Type, width: 1920, height: 1080, bitrate: 1000000, framerate: 30 } });
+      return info.smooth;
+    }
+    const inView = new Set();
+    const start = (v) => v.play().then(() => { if (!still) v.controls = false; }).catch((err) => {
+      if (err && err.name === 'NotAllowedError') { v.controls = true; setPaused(true); }
+    });
+    function setPaused(on) {
+      paused = on;
+      const label = on ? 'Play films' : 'Pause films';
+      motion.setAttribute('aria-label', label);
+      motion.title = label;
+      motion.classList.toggle('paused', on);
+      document.documentElement.classList.toggle('films-paused', on);
+      for (const v of inView) {
+        if (on) v.pause();
+        else { if (!v.src) v.src = pick(v); start(v); }
+      }
+    }
+    if (still) motion.hidden = true;
+    else motion.addEventListener('click', () => setPaused(!paused));
+    const near = new IntersectionObserver((entries) => {
+      for (const e of entries) if (e.isIntersecting) { if (!e.target.poster) e.target.poster = e.target.dataset.poster; near.unobserve(e.target); }
+    }, { rootMargin: '900px' });
+    const play = new IntersectionObserver((entries) => {
+      for (const e of entries) {
+        const v = e.target;
+        if (e.isIntersecting) { inView.add(v); if (!v.src) v.src = pick(v); if (!paused) start(v); } else { inView.delete(v); v.pause(); }
+      }
+    }, { rootMargin: '200px' });
+    films.forEach((v) => near.observe(v));
+    // A browser that never answers gets H.264 after 300 ms; an AV1 file that fails sends every film to H.264.
+    Promise.race([canAv1().catch(() => false), new Promise((r) => setTimeout(r, 300, false))]).then((ok) => {
+      av1 = ok;
+      films.forEach((v) => {
+        v.addEventListener('play', () => {
+          if (!still) v.controls = false;
+          if (paused) setPaused(false);
+        });
+        v.addEventListener('error', () => {
+          if (!v.src.includes('.av1.')) return;
+          av1 = false;
+          v.src = pick(v);
+          if (!still && !paused && inView.has(v)) start(v);
+        });
+        if (still) { v.controls = true; v.src = pick(v); } else play.observe(v);
+      });
+    });
+  }
+</script>
 </body>
 </html>
