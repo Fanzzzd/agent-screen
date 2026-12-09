@@ -2502,6 +2502,77 @@ pub fn wda_type_timeout(char_count: usize) -> std::time::Duration {
     std::time::Duration::from_secs(secs as u64)
 }
 
+/// The length of the HTTP/1.1 response at the start of `raw` once all of it
+/// has arrived: its head through the blank line, then `Content-Length` bytes
+/// or a chunked body through its last chunk and trailers. `None` while more
+/// must come, and for a response that has neither header, which ends only
+/// when the server closes the connection.
+///
+/// WebDriverAgent 16 keeps the connection open after its response whatever
+/// the request's `Connection: close` says, so a client that reads until the
+/// close gets the whole answer and then times out.
+pub fn http_response_len(raw: &[u8]) -> Option<usize> {
+    let head_end = find_bytes(raw, b"\r\n\r\n")? + 4;
+    let head = String::from_utf8_lossy(&raw[..head_end]);
+    let mut lines = head.lines();
+    let status = lines.next()?.split_whitespace().nth(1)?.parse::<u16>().ok();
+    // No Content, Not Modified: no body, whatever the headers say.
+    if matches!(status, Some(204 | 304)) {
+        return Some(head_end);
+    }
+    let mut content_length = None;
+    let mut chunked = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            chunked |= value
+                .split(',')
+                .any(|coding| coding.trim().eq_ignore_ascii_case("chunked"));
+        } else if name.eq_ignore_ascii_case("content-length") {
+            content_length = value.parse::<usize>().ok();
+        }
+    }
+    if chunked {
+        return chunked_body_len(&raw[head_end..]).map(|len| head_end + len);
+    }
+    let total = head_end.checked_add(content_length?)?;
+    (raw.len() >= total).then_some(total)
+}
+
+/// The length of the chunked body at the start of `body`, through the empty
+/// line after its zero-size chunk; `None` while more must come or when a
+/// chunk size is not a hex number.
+fn chunked_body_len(body: &[u8]) -> Option<usize> {
+    let mut at = 0usize;
+    loop {
+        let line_end = at + find_bytes(body.get(at..)?, b"\r\n")?;
+        let size_line = std::str::from_utf8(&body[at..line_end]).ok()?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        at = line_end + 2;
+        if size == 0 {
+            // Trailers, if any, then the empty line that ends the body.
+            loop {
+                let end = at + find_bytes(&body[at..], b"\r\n")?;
+                let empty = end == at;
+                at = end + 2;
+                if empty {
+                    return Some(at);
+                }
+            }
+        }
+        // The chunk's bytes and the line break after them.
+        at = at.checked_add(size)?.checked_add(2)?;
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
 /// Longest side of an iPhone USB MJPEG frame for Peek and the cards.
 pub const MJPEG_PEEK_DIM: u32 = 420;
 /// Longest side of an iPhone USB MJPEG frame for the Viewer.
@@ -2555,6 +2626,59 @@ pub fn mjpeg_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_response_ends_at_its_content_length_without_a_close() {
+        // WebDriverAgent 16.17.7's /status answer: a Content-Length, no
+        // Connection header, and the connection stays open after it.
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json;charset=UTF-8\r\ncontent-length: 11\r\nServer: WebDriverAgent/1.0\r\n\r\n";
+        let whole = format!("{head}{{\"value\":1}}");
+        let bytes = whole.as_bytes();
+        assert_eq!(http_response_len(bytes), Some(bytes.len()));
+        // Every shorter prefix still waits: the head, then the body.
+        for cut in 0..bytes.len() {
+            assert_eq!(http_response_len(&bytes[..cut]), None, "cut at {cut}");
+        }
+        // Bytes after the body are not part of this response.
+        let mut more = bytes.to_vec();
+        more.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+        assert_eq!(http_response_len(&more), Some(bytes.len()));
+        // An empty body ends with the head.
+        let empty = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(http_response_len(empty), Some(empty.len()));
+    }
+
+    #[test]
+    fn http_response_ends_at_its_last_chunk_or_only_at_the_close() {
+        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, Chunked\r\n\r\n";
+        let whole = format!("{head}4;ext=1\r\nWiki\r\nA\r\n0123456789\r\n0\r\n\r\n");
+        let bytes = whole.as_bytes();
+        assert_eq!(http_response_len(bytes), Some(bytes.len()));
+        for cut in 0..bytes.len() {
+            assert_eq!(http_response_len(&bytes[..cut]), None, "cut at {cut}");
+        }
+        // Trailers come between the zero chunk and the empty line.
+        let trailers = format!("{head}1\r\nx\r\n0\r\nExpires: never\r\n\r\n");
+        assert_eq!(http_response_len(trailers.as_bytes()), Some(trailers.len()));
+        assert_eq!(
+            http_response_len(&trailers.as_bytes()[..trailers.len() - 2]),
+            None
+        );
+        // A chunk size that is no hex number never completes the response.
+        let bad = format!("{head}zz\r\nWiki\r\n0\r\n\r\n");
+        assert_eq!(http_response_len(bad.as_bytes()), None);
+
+        // Neither header: only the close ends the body.
+        let until_close = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"value\":1}";
+        assert_eq!(http_response_len(until_close), None);
+        let bad_length = b"HTTP/1.1 200 OK\r\nContent-Length: many\r\n\r\n{}";
+        assert_eq!(http_response_len(bad_length), None);
+        // No Content has no body even with neither header.
+        let no_content = b"HTTP/1.1 204 No Content\r\n\r\n";
+        assert_eq!(http_response_len(no_content), Some(no_content.len()));
+        assert_eq!(http_response_len(b""), None);
+        assert_eq!(http_response_len(b"\r\n\r\n"), None);
+    }
 
     #[test]
     fn shared_wda_port_only_for_sole_connected_udid() {

@@ -326,6 +326,7 @@ pub const SCRIPTS: &[Script] = &[
     script("holdmode", &[Displays], Full, Agent, 1),
     script("ime", &[InputMethod, AgentInput], Core, Real, 1).hands_off(),
     script("inputqueue", &[InputQueue], Full, Hook, 1).hands_off(),
+    script("iosusb", &[Phones, Viewer], Full, Hook, 0).hands_off(),
     script("keys", &[AgentInput, Browser], Full, Agent, 1),
     script("lastapp", &[Displays, Windows], Full, Agent, 1),
     script("latewindow", &[Windows], Full, Agent, 1).hands_off(),

@@ -6,8 +6,9 @@
 
 use super::{ActionKind, ActionOutput, ActionRequest, PhoneShot, frame};
 use agent_screen_model::phone::{
-    PhoneInfo, PhoneKey, PhonePlatform, TunnelRecord, allow_shared_wda_port, ios_usb_id,
-    is_leftover_tunnel, parse_tunnel_ledger, scroll_to_swipe, wda_point_scale, wda_type_timeout,
+    PhoneInfo, PhoneKey, PhonePlatform, TunnelRecord, allow_shared_wda_port, http_response_len,
+    ios_usb_id, is_leftover_tunnel, parse_tunnel_ledger, scroll_to_swipe, wda_point_scale,
+    wda_type_timeout,
 };
 use agent_screen_model::phone_tree::{PhoneTree, parse_ios_xml};
 use base64::Engine;
@@ -15,7 +16,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -223,15 +224,31 @@ impl WdaState {
             if env_ports.contains(&port) || self.port_in_use_by_state(port) {
                 continue;
             }
-            // Probe bind to skip ports occupied by any other local process.
-            if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
-                drop(listener);
+            // Skip ports occupied by any other local process.
+            if port_is_free(port) {
                 self.pending_ports.insert(port);
                 return Some(port);
             }
         }
         None
     }
+}
+
+/// Whether no process listens on TCP `port`, at 127.0.0.1 or at the IPv6
+/// wildcard address. `iproxy` listens on the wildcard, which takes IPv4
+/// connections too, and macOS lets a bind to 127.0.0.1 succeed beside it:
+/// with that bind alone, a port another `iproxy` holds looked free, and the
+/// tunnel started on it exited with "Address already in use".
+fn port_is_free(port: u16) -> bool {
+    if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err() {
+        return false;
+    }
+    // Only a taken address counts: a Mac without IPv6 fails this bind for
+    // every port.
+    !matches!(
+        TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse
+    )
 }
 
 /// Whether `port` is still a valid MJPEG endpoint for `udid`. Dedicated
@@ -1501,6 +1518,13 @@ fn http_request_for(
             Ok(0) => break,
             Ok(n) => {
                 raw.extend_from_slice(&buf[..n]);
+                // WebDriverAgent 16 keeps the connection open after its
+                // response, whatever `Connection: close` asked for: the
+                // response ends at its declared length, not at the close.
+                if let Some(len) = http_response_len(&raw) {
+                    raw.truncate(len);
+                    break;
+                }
                 if start.elapsed() > timeout {
                     return Err("WDA response read timed out".into());
                 }
@@ -1866,6 +1890,89 @@ mod tests {
     }
 
     #[test]
+    fn port_held_at_the_ipv6_wildcard_or_at_localhost_is_not_free() {
+        // An `iproxy` left by an earlier run listens as this one does: at
+        // the IPv6 wildcard address, which a bind to 127.0.0.1 doesn't see.
+        let (wildcard, wildcard_port) = (8101..=8199u16)
+            .find_map(|port| {
+                let listener = TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)).ok()?;
+                Some((listener, port))
+            })
+            .expect("a port free at the IPv6 wildcard address");
+        assert!(!port_is_free(wildcard_port));
+        let mut st = WdaState::new_with_leftovers(Vec::new());
+        st.next_port = wildcard_port;
+        let picked = st.reserve_free_port(false, &[]).expect("free port");
+        assert_ne!(picked, wildcard_port, "must skip the other iproxy's port");
+        drop(wildcard);
+
+        let local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        assert!(!port_is_free(local.local_addr().unwrap().port()));
+    }
+
+    /// Answers each connection's request with `response`, then keeps the
+    /// connection open until the client closes it, as WebDriverAgent 16 does.
+    fn serve_without_closing(listener: TcpListener, response: &'static [u8], requests: usize) {
+        for stream in listener.incoming().take(requests) {
+            let Ok(mut s) = stream else { break };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut request = Vec::new();
+            let mut tmp = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut tmp) {
+                    Ok(n) if n > 0 => request.extend_from_slice(&tmp[..n]),
+                    _ => break,
+                }
+            }
+            let _ = s.write_all(response);
+            let _ = s.flush();
+            // Returns at the client's close, or after 10 s without one.
+            while matches!(s.read(&mut tmp), Ok(n) if n > 0) {}
+        }
+    }
+
+    #[test]
+    fn wda_response_is_read_to_its_length_when_the_connection_stays_open() {
+        // WebDriverAgent 16.17.7 on iOS 27.2: /status answered in 10 ms and
+        // the connection stayed open, so reading until the close timed out
+        // and discovery said WebDriverAgent wasn't answering.
+        for response in [
+            &b"HTTP/1.1 200 OK\r\nContent-Type: application/json;charset=UTF-8\r\nContent-Length: 38\r\nServer: WebDriverAgent/1.0\r\n\r\n{\"value\":{\"ready\":true},\"sessionId\":1}"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1a\r\n{\"value\":{\"ready\":true},\"s\r\nc\r\nessionId\":1}\r\n0\r\n\r\n"[..],
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || serve_without_closing(listener, response, 1));
+            let st = Mutex::new(WdaState::new_with_leftovers(Vec::new()));
+            let route = ResolvedPort {
+                port,
+                epoch: 0,
+                shared: false,
+            };
+            let started = Instant::now();
+            let answer = http_request_for(
+                &st,
+                "A",
+                route,
+                "GET",
+                "/status",
+                None,
+                Duration::from_secs(5),
+            );
+            assert_eq!(
+                answer,
+                Ok(json!({ "value": { "ready": true }, "sessionId": 1 }))
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "waited for the close: {:?}",
+                started.elapsed()
+            );
+            let _ = server.join();
+        }
+    }
+
+    #[test]
     fn wda_session_post_recovers_from_stale_session_and_reads_screen_scale() {
         // Mock loopback WDA server:
         // 1. First tap with stale session "old-sid" returns 404 invalid session id.
@@ -1986,6 +2093,37 @@ mod tests {
         let _ = server.join();
         invalidate_session(&udid, port);
         state().lock().unwrap().metrics.remove(&(udid, port));
+    }
+
+    /// Discovers each USB iPhone in `AGENTSCREEN_IOS_USB_UDIDS`
+    /// (comma-separated) and takes a screenshot of it through WebDriverAgent:
+    /// `AGENTSCREEN_IOS_USB_UDIDS=00008130-… cargo test -p agent-screen
+    /// ios_usb::tests::live -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a connected iPhone running WebDriverAgent"]
+    fn live() {
+        let Ok(wanted) = std::env::var("AGENTSCREEN_IOS_USB_UDIDS") else {
+            eprintln!("SKIP AGENTSCREEN_IOS_USB_UDIDS is not set");
+            return;
+        };
+        let started = Instant::now();
+        let found = discover();
+        eprintln!("discover took {:?}", started.elapsed());
+        for udid in wanted.split(',').filter(|s| !s.is_empty()) {
+            let phone = found
+                .iter()
+                .find(|p| p.serial == udid)
+                .unwrap_or_else(|| panic!("{udid} is not connected"));
+            assert!(
+                phone.available,
+                "{udid}: discovery says {:?}",
+                phone.status_note
+            );
+            let shot = capture(udid).expect("screenshot");
+            assert!(shot.width > 0 && shot.height > 0 && !shot.png.is_empty());
+            eprintln!("ok {udid}: {}x{} screenshot", shot.width, shot.height);
+            stop_tunnels(udid);
+        }
     }
 
     #[test]
