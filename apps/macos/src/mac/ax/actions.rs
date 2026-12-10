@@ -1,8 +1,9 @@
 use super::Element;
 use super::ffi::{
-    Budget, application, attribute, element_attribute, elements_attribute, input_turn, pid_of,
-    set_attribute, set_attribute_answer_if, settable, string_attribute, window_id,
+    Budget, application, attribute, element_attribute, elements_attribute, pid_of, set_attribute,
+    set_attribute_answer_if, settable, string_attribute, window_id,
 };
+use super::guarded::{Outcome, write_action};
 use super::menus::item_name;
 use super::placement::MoveError;
 use super::window::{frame, window_element};
@@ -12,62 +13,37 @@ use objc2_core_foundation::{CFArray, CFBoolean, CFNumber, CFRetained, CFString, 
 use std::ptr::NonNull;
 
 pub fn perform(element: &AXUIElement, action: &str) -> bool {
-    if !input_turn(element) {
-        return false;
-    }
-    let action = CFString::from_str(action);
-    unsafe { element.perform_action(&action) == AXError::Success }
+    write_action(element, action, || true) == Outcome::Done
 }
 
 /// Take the process's App Turn, re-check `allowed`, and perform `action`
-/// only if `allowed` still returns `true`. Returns `None` when aborted.
+/// only if `allowed` still returns `true`. Returns `None` when nothing was
+/// sent: the turn was missed or `allowed` said no.
 pub fn perform_if(
     element: &AXUIElement,
     action: &str,
     allowed: impl FnOnce() -> bool,
 ) -> Option<bool> {
-    if !input_turn(element) {
-        return None;
-    }
-    if !allowed() {
-        return None;
-    }
-    let action = CFString::from_str(action);
-    Some(unsafe { element.perform_action(&action) == AXError::Success })
+    write_action(element, action, allowed).succeeded()
 }
 
 /// Perform an action, and say whether the element took it. An action that
 /// opens a modal often outlasts the messaging timeout and reports
 /// CannotComplete although it ran, so only an unsupported action counts as
-/// not taken: a fallback click then cannot press twice.
+/// not taken: a fallback click then cannot press twice. A missed App Turn
+/// sent nothing, so it is not taken either.
 pub fn try_action(element: &AXUIElement, action: &str) -> bool {
-    !matches!(super::action_result(element, action), Action::NotTaken)
+    try_action_if(element, action, || true).unwrap_or(false)
 }
 
 /// Take the process's App Turn, re-check `allowed`, and try `action` only
-/// if `allowed` still returns `true`. Returns `None` when aborted.
+/// if `allowed` still returns `true`. Returns `None` when nothing was sent.
 pub fn try_action_if(
     element: &AXUIElement,
     action: &str,
     allowed: impl FnOnce() -> bool,
 ) -> Option<bool> {
-    if !input_turn(element) {
-        return None;
-    }
-    if !allowed() {
-        return None;
-    }
-    let action = CFString::from_str(action);
-    let res = match unsafe { element.perform_action(&action) } {
-        AXError::Success => Action::Done,
-        AXError::ActionUnsupported
-        | AXError::AttributeUnsupported
-        | AXError::IllegalArgument
-        | AXError::InvalidUIElement
-        | AXError::NoValue => Action::NotTaken,
-        error => Action::Unsure(error),
-    };
-    Some(!matches!(res, Action::NotTaken))
+    action_result_if(element, action, allowed).map(|result| result != Action::NotTaken)
 }
 
 /// What an app answered to an action.
@@ -81,35 +57,14 @@ pub enum Action {
     Unsure(AXError),
 }
 
-/// Perform an action and say what the app answered, for a caller that
-/// checks what the action did rather than trusting the answer.
-pub fn action_result(element: &AXUIElement, action: &str) -> Action {
-    action_result_if(element, action, || true).unwrap_or(Action::NotTaken)
-}
-
 /// Take the process's App Turn, re-check `allowed`, and perform `action` only
-/// if `allowed` still returns `true`. Returns `None` when aborted.
+/// if `allowed` still returns `true`. Returns `None` when nothing was sent.
 pub fn action_result_if(
     element: &AXUIElement,
     action: &str,
     allowed: impl FnOnce() -> bool,
 ) -> Option<Action> {
-    if !input_turn(element) {
-        return None;
-    }
-    if !allowed() {
-        return None;
-    }
-    let action = CFString::from_str(action);
-    Some(match unsafe { element.perform_action(&action) } {
-        AXError::Success => Action::Done,
-        AXError::ActionUnsupported
-        | AXError::AttributeUnsupported
-        | AXError::IllegalArgument
-        | AXError::InvalidUIElement
-        | AXError::NoValue => Action::NotTaken,
-        error => Action::Unsure(error),
-    })
+    write_action(element, action, allowed).action()
 }
 
 /// Make `target` its app's main window, as a click on it would, without

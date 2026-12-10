@@ -1,5 +1,6 @@
 use super::Element;
 use super::actions::Action;
+use super::guarded::{Outcome, guarded, write_attribute};
 use super::menus::MENU_NAMES;
 use super::tree::web_area;
 use super::window::window_element;
@@ -219,36 +220,20 @@ pub fn settable(element: &AXUIElement, name: &str) -> bool {
     error == AXError::Success && settable != 0
 }
 
-/// A mutation into a process goes in its App Turn (ADR 0030): from a
-/// display's input thread it takes the turn, from elsewhere it waits out a
-/// real-input loan. False when it may not go in.
-pub(super) fn input_turn(element: &AXUIElement) -> bool {
-    let mut pid = 0;
-    unsafe { element.pid(NonNull::from(&mut pid)) };
-    crate::mac::app_turn::take(pid, agent_screen_model::app_turn::What::Pointer)
-}
-
 pub fn set_attribute(element: &AXUIElement, name: &str, value: &CFType) -> bool {
-    set_attribute_answer(element, name, value) == AXError::Success
+    write_attribute(element, name, value, || true) == Outcome::Done
 }
 
 /// Take the process's App Turn, re-check `allowed`, and set the attribute
-/// only if `allowed` still returns `true`. Returns `None` when aborted by
-/// `allowed` without touching Accessibility.
+/// only if `allowed` still returns `true`. Returns `None` when nothing was
+/// sent: the turn was missed or `allowed` said no.
 pub fn set_attribute_if(
     element: &AXUIElement,
     name: &str,
     value: &CFType,
     allowed: impl FnOnce() -> bool,
 ) -> Option<bool> {
-    if !input_turn(element) {
-        return None;
-    }
-    if !allowed() {
-        return None;
-    }
-    let name = CFString::from_str(name);
-    Some(unsafe { element.set_attribute_value(&name, value) } == AXError::Success)
+    write_attribute(element, name, value, allowed).succeeded()
 }
 
 /// Take the process's App Turn, then compute the attribute value (or abort by
@@ -259,12 +244,12 @@ pub(super) fn set_computed_attribute_if<T: AsRef<CFType>>(
     name: &str,
     compute: impl FnOnce() -> Option<T>,
 ) -> Option<bool> {
-    if !input_turn(element) {
-        return None;
-    }
-    let value = compute()?;
     let name = CFString::from_str(name);
-    Some(unsafe { element.set_attribute_value(&name, value.as_ref()) } == AXError::Success)
+    guarded(element, || {
+        let value = compute()?;
+        Some(unsafe { element.set_attribute_value(&name, value.as_ref()) })
+    })
+    .succeeded()
 }
 
 /// Take the process's App Turn, re-check `allowed`, and set the attribute
@@ -277,50 +262,19 @@ pub fn set_attribute_result_if(
     value: &CFType,
     allowed: impl FnOnce() -> bool,
 ) -> Option<Action> {
-    if !input_turn(element) {
-        return None;
-    }
-    if !allowed() {
-        return None;
-    }
-    let name = CFString::from_str(name);
-    Some(match unsafe { element.set_attribute_value(&name, value) } {
-        AXError::Success => Action::Done,
-        AXError::ActionUnsupported
-        | AXError::AttributeUnsupported
-        | AXError::IllegalArgument
-        | AXError::InvalidUIElement
-        | AXError::NoValue => Action::NotTaken,
-        error => Action::Unsure(error),
-    })
+    write_attribute(element, name, value, allowed).action()
 }
 
-/// Set an attribute and return the app's answer.
-fn set_attribute_answer(element: &AXUIElement, name: &str, value: &CFType) -> AXError {
-    if !input_turn(element) {
-        return AXError::CannotComplete;
-    }
-    let name = CFString::from_str(name);
-    unsafe { element.set_attribute_value(&name, value) }
-}
-
-/// Take the process's App Turn, re-check `allowed`, and set the attribute
-/// only if `allowed` still returns `true`, returning `None` when aborted
-/// before mutating Accessibility.
+/// Set an attribute as `set_attribute_if` does and return the app's raw
+/// answer (`CannotComplete` when the App Turn was missed), or `None` when
+/// `allowed` aborted the write.
 pub(super) fn set_attribute_answer_if(
     element: &AXUIElement,
     name: &str,
     value: &CFType,
     allowed: impl FnOnce() -> bool,
 ) -> Option<AXError> {
-    if !input_turn(element) {
-        return Some(AXError::CannotComplete);
-    }
-    if !allowed() {
-        return None;
-    }
-    let name = CFString::from_str(name);
-    Some(unsafe { element.set_attribute_value(&name, value) })
+    write_attribute(element, name, value, allowed).answer()
 }
 
 pub fn window_id(element: &AXUIElement) -> Option<u32> {
