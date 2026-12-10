@@ -1,0 +1,572 @@
+use crate::runner::{FIRST_FAILURE, PASSES};
+use crate::{
+    Control, card_of, command, env_is, failed, json, locked, manifest, now_ms, probe, sh, sleep_ms,
+    tool,
+};
+use anyhow::{Context, Result};
+use std::process::Stdio;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+/// Select a plain keyboard layout for a script whose posted keys must
+/// reach a field as typed: with an input method current, as Pinyin, a key
+/// starts a composition instead, and the text arrives later, if at all.
+/// The source it replaced, for [`restore_input_source`]; None when a
+/// layout was already current.
+pub fn plain_keyboard() -> Option<String> {
+    let source = probe(&["source"]).ok()?.trim().to_string();
+    if source.starts_with("com.apple.keylayout.") {
+        return None;
+    }
+    let picked = ["com.apple.keylayout.ABC", "com.apple.keylayout.US"]
+        .iter()
+        .any(|layout| {
+            hid(&["source", layout]).is_ok()
+                && probe(&["source"]).is_ok_and(|now| now.trim() == *layout)
+        });
+    if !picked {
+        println!("note: no plain keyboard layout to select; {source} stays current");
+    }
+    Some(source)
+}
+
+/// Put back the input source [`plain_keyboard`] replaced.
+pub fn restore_input_source(source: Option<String>) {
+    if let Some(source) = source
+        && probe(&["source"]).is_ok_and(|now| now.trim() != source)
+    {
+        let _ = hid(&["source", &source]);
+    }
+}
+
+/// The sign `run` shows on every real screen (`tools/overlay.swift`): a
+/// badge in the bottom-right corner while the script prepares, a count
+/// from 3 in the middle with the script's name before it acts, then the
+/// badge again with the current step and each check, then the
+/// result and "可以操作了" when the script ends, whatever the result: a
+/// skip, an error and a panic too. One per process, however many
+/// threads the script runs. E2E_NO_SIGN=1 turns it off.
+struct Sign {
+    child: std::process::Child,
+    acks: std::io::BufReader<std::process::ChildStdout>,
+    hidden: usize,
+}
+
+static SIGN: std::sync::Mutex<Option<Sign>> = std::sync::Mutex::new(None);
+
+fn sign() -> std::sync::MutexGuard<'static, Option<Sign>> {
+    SIGN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Sign {
+    fn say(&mut self, line: &str) {
+        use std::io::Write;
+        if let Some(stdin) = self.child.stdin.as_mut() {
+            let _ = writeln!(stdin, "{line}");
+        }
+    }
+}
+
+/// The running script's name, its binary's.
+pub(crate) fn script_name() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "e2e".into())
+}
+
+/// Set once `run` has started the body: only then does an action count
+/// down first.
+pub(crate) static RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static COUNTDOWN: std::sync::Once = std::sync::Once::new();
+
+/// Count down from 3 on the sign, once per run, and return once the count
+/// is over. A script calls it after its setup, right before its first step
+/// that needs hands off. A script that doesn't call it counts down at its
+/// first real input, create_display, launch_app or debugShow. Later calls return at
+/// once; other threads wait for the count to end. Outside `run`, nothing.
+pub fn countdown() {
+    if !RUNNING.load(Ordering::SeqCst) {
+        return;
+    }
+    COUNTDOWN.call_once(|| start_sign(&script_name()));
+}
+
+/// Count down first when a tool or control method is one that acts.
+pub(crate) fn countdown_before(method: &str) {
+    // debugShow puts a surface on the user's screen.
+    const ACTS: &[&str] = &[
+        "create_display",
+        "createDisplay",
+        "launch_app",
+        "launchApp",
+        "debugShow",
+    ];
+    if ACTS.contains(&method) {
+        countdown();
+    }
+}
+
+/// Count down from 3 and return once the count is over, the sign shrunk to
+/// its badge, for a script that needs the user's hands off or asks them to
+/// act. Any other script stays on Agent Displays: its badge only says it
+/// runs, with no count and no watch for the user's input. A sign that can't
+/// start leaves the script to run without.
+fn start_sign(name: &str) {
+    let acts = manifest::user_acts(name);
+    if !counts_down() {
+        sign_step("running, you can keep working / 运行中，可以继续操作");
+        return;
+    }
+    if !open_sign() {
+        return;
+    }
+    let Some(mut sign) = self::sign().take() else {
+        return;
+    };
+    match acts {
+        Some(text) => sign.say(&format!("count 3 {name}: {text}")),
+        None => sign.say(&format!(
+            "count 3 {name}: don't touch the mouse or keyboard / 请勿操作鼠标和键盘"
+        )),
+    }
+    sleep_ms(3000);
+    sign.say(&format!("badge {name}"));
+    sign.say(if acts.is_some() {
+        "step running / 运行中"
+    } else {
+        "step running, hands off / 运行中，请勿操作"
+    });
+    *self::sign() = Some(sign);
+    // The user's input is what the script asked for.
+    if acts.is_none() {
+        watch_for_you();
+    }
+}
+
+/// Start the sign's process, once: the wait for the user shows on it too.
+/// False when there is none.
+pub(crate) fn open_sign() -> bool {
+    if env_is("E2E_NO_SIGN", "1") {
+        return false;
+    }
+    if sign().is_some() {
+        return true;
+    }
+    let started = tool("overlay").and_then(|overlay| {
+        Ok(command(overlay)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?)
+    });
+    let mut child = match started {
+        Ok(child) => child,
+        Err(e) => {
+            println!("no sign: {e:#}");
+            return false;
+        }
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return false;
+    };
+    let mut sign = Sign {
+        child,
+        acks: std::io::BufReader::new(stdout),
+        hidden: 0,
+    };
+    {
+        use std::io::BufRead;
+        let mut ready = String::new();
+        let _ = sign.acks.read_line(&mut ready);
+    }
+    sign.say(&format!("badge {}", script_name()));
+    *self::sign() = Some(sign);
+    true
+}
+
+/// When the script last sent real pointer or key input itself, in ms since
+/// 1970: the watch for the user's input leaves it out.
+static OWN_INPUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// When the user first used the Mac during the run, in seconds into it.
+pub(super) static YOU_ACTED: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+/// With E2E_ABORT_ON_INPUT=1, a run the user touched stops acting: from
+/// then on every action, new display and real input of the script fails,
+/// so it ends through its usual cleanup. Reads, ends and closes still go.
+pub fn stop_if_you_acted(what: &str) -> Result<()> {
+    const ACTS: &[&str] = &[
+        "click",
+        "mouseDown",
+        "mouseUp",
+        "move",
+        "drag",
+        "scroll",
+        "type",
+        "key",
+        "holdKey",
+        "elementAction",
+        "launchApp",
+        "placeWindow",
+        "createDisplay",
+        "computer",
+        "act_on_element",
+        "launch_app",
+        "place_window",
+        "create_display",
+        "hid",
+    ];
+    if !env_is("E2E_ABORT_ON_INPUT", "1") || !ACTS.contains(&what) {
+        return Ok(());
+    }
+    match *YOU_ACTED.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some(at) => {
+            anyhow::bail!("stopped: you used the Mac {at} s into the run, so {what} wasn't sent")
+        }
+        None => Ok(()),
+    }
+}
+
+/// Watch for the user's mouse and keyboard while the script runs. A run
+/// they touched may fail for that alone: the sign and the result say so.
+fn watch_for_you() {
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        loop {
+            sleep_ms(500);
+            let own = OWN_INPUT.load(Ordering::SeqCst) as u128;
+            let ours = own > 0 && now_ms().saturating_sub(own) < 1500;
+            if idle_seconds() == 0 && !ours && started.elapsed() > Duration::from_secs(1) {
+                let at = started.elapsed().as_secs();
+                *YOU_ACTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+                println!(
+                    "     you used the mouse or keyboard {at} s into the run; results may be off"
+                );
+                sign_step("you used the Mac: results may be off / 检测到你的操作，结果可能不准");
+                return;
+            }
+        }
+    });
+}
+
+/// What the script does now, on the sign's badge.
+pub fn sign_step(text: &str) {
+    if let Some(sign) = sign().as_mut() {
+        sign.say(&format!("step {}", text.replace('\n', " ")));
+    }
+}
+
+/// How a script ended, as the sign shows it.
+pub(crate) enum Outcome<'a> {
+    Passed,
+    Failed,
+    Skipped(&'a str),
+}
+
+/// The sign shows the result and goes a few seconds later, by itself.
+pub(crate) fn finish_sign(outcome: Outcome) {
+    let Some(mut sign) = sign().take() else {
+        return;
+    };
+    let name = script_name();
+    let line = match outcome {
+        Outcome::Passed => {
+            let n = PASSES.load(Ordering::SeqCst);
+            format!("pass 全部通过 / all passed ({n})\t{name}")
+        }
+        Outcome::Failed => {
+            let n = failed().max(1);
+            let first = FIRST_FAILURE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_default();
+            format!("fail {n} 项失败 / {n} failed\t{name}: {first}")
+        }
+        Outcome::Skipped(reason) => format!("skip 跳过 / skipped\t{name}: {reason}"),
+    };
+    sign.say(&format!("done {}", line.replace('\n', " ")));
+    drop(sign.child.stdin.take());
+}
+
+/// The sign stays off the screen while this lives, so a capture of the
+/// main screen doesn't show it.
+pub struct SignHidden(());
+
+pub fn hide_sign() -> SignHidden {
+    if let Some(sign) = sign().as_mut() {
+        sign.hidden += 1;
+        if sign.hidden == 1 {
+            use std::io::BufRead;
+            sign.say("hide");
+            // The overlay answers once WindowServer stops listing it.
+            let mut ack = String::new();
+            let _ = sign.acks.read_line(&mut ack);
+        }
+    }
+    SignHidden(())
+}
+
+impl Drop for SignHidden {
+    fn drop(&mut self) {
+        if let Some(sign) = sign().as_mut() {
+            sign.hidden = sign.hidden.saturating_sub(1);
+            if sign.hidden == 0 {
+                sign.say("show");
+            }
+        }
+    }
+}
+
+/// Real pointer and key input; `hover` with a region captures it, without
+/// the sign.
+pub fn hid(args: &[&str]) -> Result<String> {
+    countdown();
+    stop_if_you_acted("hid")?;
+    let _hidden = (args.first() == Some(&"hover") && args.len() > 3).then(hide_sign);
+    OWN_INPUT.store(now_ms() as u64, Ordering::SeqCst);
+    let result = sh(tool("hid")?, args);
+    OWN_INPUT.store(now_ms() as u64, Ordering::SeqCst);
+    result
+}
+
+/// A script posts real input of its own now, through another tool than
+/// `hid`: the watch for the user's input leaves it out.
+pub fn own_input_now() {
+    countdown();
+    OWN_INPUT.store(now_ms() as u64, Ordering::SeqCst);
+}
+
+/// Click a painted Help Card button in the test app through real HID input.
+/// Leave the pointer there: moving it back would revoke an Input Grant.
+/// The caller restores the pointer after the grant ends.
+pub fn click_card_button(control: &Control, pid: u32, button: &str) -> Result<(f64, f64)> {
+    let card = card_of(pid, 320.0).context("no test card; refusing to click")?;
+    let painted = control.call("debugCard", json!({}))?;
+    let b = &painted["buttons"][button];
+    let rect: Vec<f64> = (0..4).filter_map(|i| b[i].as_f64()).collect();
+    anyhow::ensure!(
+        rect.len() == 4
+            && rect[0] >= 0.0
+            && rect[1] >= 0.0
+            && rect[2] > 0.0
+            && rect[3] > 0.0
+            && rect[0] + rect[2] <= card.width + 0.5
+            && rect[1] + rect[3] <= card.height + 0.5,
+        "invalid {button} bounds: {painted}"
+    );
+    let x = card.x + rect[0] + rect[2] / 2.0;
+    let y = card.y + rect[1] + rect[3] / 2.0;
+    println!(
+        "     actual HID click {button} at ({x}, {y}), card {} bounds {b}",
+        card.id
+    );
+    hid(&["click", &x.to_string(), &y.to_string(), "--stay"])?;
+    Ok((x, y))
+}
+
+/// Wait for `ready`, which says what it still waits for. The sign shows
+/// that from the start, so the user knows the script will begin as soon as
+/// they stop, and can stop now rather than leave.
+fn wait_until(limit: Duration, mut ready: impl FnMut() -> Option<&'static str>) -> bool {
+    let start = Instant::now();
+    let mut shown = None;
+    while start.elapsed() < limit {
+        let Some(waiting) = ready() else {
+            return true;
+        };
+        if shown != Some(waiting) {
+            println!("waiting: {waiting}");
+            if open_sign() {
+                sign_step(&format!("waiting / 等待中: {waiting}"));
+            }
+            shown = Some(waiting);
+        }
+        sleep_ms(500);
+    }
+    false
+}
+
+/// Whether the running script needs the user's hands off or asks them to
+/// act: only then does it count down and wait for them to stop.
+fn counts_down() -> bool {
+    let name = script_name();
+    manifest::hands_off(&name) || manifest::user_acts(&name).is_some()
+}
+
+/// Seconds without mouse or keyboard input before a script starts:
+/// E2E_IDLE_SECS, 3 by default.
+fn quiet_seconds() -> u64 {
+    std::env::var("E2E_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3)
+}
+
+const YOU: &str = "starts 3 s after you stop using the mouse and keyboard / 停手 3 秒后自动开始";
+const LOCK: &str = "the screen is locked / 屏幕已锁定";
+const DISPLAYS: &str =
+    "close your Agent Displays first; restarting the app ends them / 请先关闭 Agent Display";
+
+fn idle_seconds() -> u64 {
+    probe(&["idle"])
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Wait until the user has stopped for a moment (`quiet_seconds`), has no
+/// Agent Display open (restarting the app ends every display) and the
+/// screen is unlocked. E2E_NOW=1 skips the wait.
+pub fn wait_for_quiet() -> bool {
+    if env_is("E2E_NOW", "1") {
+        return true;
+    }
+    wait_until(Duration::from_secs(3600), || {
+        if locked() {
+            Some(LOCK)
+        } else if !probe(&["displays"]).is_ok_and(|s| s == "0") {
+            Some(DISPLAYS)
+        } else {
+            (idle_seconds() < quiet_seconds() && counts_down()).then_some(YOU)
+        }
+    })
+}
+
+/// Wait until the user has stopped for a moment with the screen unlocked.
+/// Tests beside the user's app that open windows need it: macOS shows a new
+/// window on the user's screen for a moment before Agent Screen moves it.
+pub fn wait_for_idle() -> bool {
+    if env_is("E2E_NOW", "1") {
+        return !locked();
+    }
+    wait_until(Duration::from_secs(3600), || {
+        if locked() {
+            Some(LOCK)
+        } else {
+            (idle_seconds() < quiet_seconds() && counts_down()).then_some(YOU)
+        }
+    })
+}
+
+/// Wait until the screen is unlocked.
+pub fn wait_for_unlocked() -> bool {
+    wait_until(Duration::from_secs(3600), || locked().then_some(LOCK))
+}
+
+/// tools/keyholder.swift as the user's front app on their screen, its
+/// field's text reported (ADR 0025's scripts): keys the armed hold held
+/// for the user land there.
+pub struct Holder {
+    child: std::process::Child,
+    printed: std::sync::Arc<std::sync::Mutex<String>>,
+}
+
+impl Holder {
+    /// Start it for `seconds`; it takes the front and its field the
+    /// keyboard.
+    pub fn start(seconds: u32) -> Result<Holder> {
+        use std::io::Read;
+        let mut child = command(tool("keyholder")?)
+            .arg(seconds.to_string())
+            .env("KEYHOLDER_TEXT", "1")
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut stdout = child.stdout.take().context("keyholder's stdout")?;
+        let printed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = printed.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            while let Ok(n) = stdout.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut s) = sink.lock() {
+                    s.push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+            }
+        });
+        Ok(Holder { child, printed })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Everything it printed: key changes and each text, in order.
+    pub fn printed(&self) -> String {
+        self.printed.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// The field's text now.
+    pub fn text(&self) -> String {
+        let printed = self.printed.lock().map(|s| s.clone()).unwrap_or_default();
+        printed
+            .lines()
+            .rev()
+            .find_map(|l| l.strip_prefix("text "))
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// Bring it to the front again.
+    pub fn activate(&self) {
+        let _ = probe(&["activate", &self.pid().to_string()]);
+    }
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The Red Glow's states and the mode that opened the Input Grant
+/// (`debugAutonomy`'s `grant`), as a second connection reads them every
+/// 30 ms until `stop` is set.
+pub fn watch_glow(stop: &std::sync::atomic::AtomicBool) -> (Vec<String>, Vec<String>) {
+    let mut glow = Vec::new();
+    let mut opened = Vec::new();
+    let Ok(control) = Control::connect() else {
+        return (glow, opened);
+    };
+    while !stop.load(Ordering::Relaxed) {
+        if let Ok(g) = control.call("debugGlow", serde_json::json!({ "alpha": false }))
+            && let Some(state) = g["state"].as_str()
+            && glow.last().map(String::as_str) != Some(state)
+        {
+            glow.push(state.to_string());
+        }
+        if let Ok(a) = control.call("debugAutonomy", serde_json::json!({}))
+            && let Some(by) = a["grant"].as_str()
+            && opened.last().map(String::as_str) != Some(by)
+        {
+            opened.push(by.to_string());
+        }
+        sleep_ms(30);
+    }
+    (glow, opened)
+}
+
+/// Wait up to `ms` for the Red Glow to read `state`.
+pub fn wait_glow(control: &Control, state: &str, ms: u64) -> bool {
+    let until = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < until {
+        if control
+            .call("debugGlow", serde_json::json!({ "alpha": false }))
+            .is_ok_and(|g| g["state"] == state)
+        {
+            return true;
+        }
+        sleep_ms(15);
+    }
+    false
+}
+
+/// Whether the user's hands are At Rest to the e2e instance now.
+pub fn at_rest(control: &Control) -> bool {
+    control
+        .call("debugAutonomy", serde_json::json!({}))
+        .is_ok_and(|s| s["tracker"]["hands"]["atRest"] == true)
+}
