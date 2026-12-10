@@ -1,0 +1,502 @@
+//! Validates claims and keeps placed windows on the right Agent Display.
+
+mod guard;
+
+pub(in crate::control::agent) use guard::guard_placed_with;
+
+use super::super::access::request::same_lifetime_in;
+use super::reopen::{
+    keep_reopened_with_user, reopened_can_return, reopened_token, reopened_user_took_for,
+};
+use crate::control::off;
+use crate::core::Core;
+use crate::mac::{app, ax, windows};
+use crate::model::{DisplayId, Origin, WindowTarget};
+use agent_screen_model::held;
+use agent_screen_model::new_window::Follow;
+use gpui::{AsyncApp, Entity};
+use objc2::MainThreadMarker;
+use std::time::Duration;
+
+#[derive(Clone)]
+pub(in crate::control::agent) enum MoveAuth {
+    /// Automatic Review Display transfer under YOLO (#414).
+    Review(Option<String>),
+    /// Post-placement retry of a Review Display transfer: also refuses to pull
+    /// a bounced window while the user is pressing on it (ADR 0025, #414).
+    ReviewRetry(Option<String>),
+    /// Automatic User Window placement under Auto/YOLO (#414).
+    UserWindow {
+        bundle: Option<String>,
+        in_transit: bool,
+    },
+    /// Mover-driven Window Turn transfer to a waiting session (#414).
+    TurnWaiter(Option<String>),
+}
+
+impl MoveAuth {
+    pub(in crate::control::agent) fn for_retry(self) -> Self {
+        match self {
+            MoveAuth::Review(b) | MoveAuth::ReviewRetry(b) => MoveAuth::ReviewRetry(b),
+            MoveAuth::UserWindow { bundle, in_transit } => {
+                MoveAuth::UserWindow { bundle, in_transit }
+            }
+            MoveAuth::TurnWaiter(b) => MoveAuth::TurnWaiter(b),
+        }
+    }
+
+    fn allowed_now(&self, window: u32) -> bool {
+        match self {
+            MoveAuth::Review(b) => crate::autonomy::review_window_allowed_now(window, b.as_deref()),
+            MoveAuth::ReviewRetry(b) => {
+                !crate::mac::activity::pressed_on(window)
+                    && crate::autonomy::review_window_allowed_now(window, b.as_deref())
+            }
+            MoveAuth::UserWindow { bundle, in_transit } => {
+                crate::autonomy::user_window_allowed_now(window, bundle.as_deref(), *in_transit)
+            }
+            MoveAuth::TurnWaiter(b) => {
+                crate::autonomy::unrestricted() || !crate::autonomy::is_protected_raw(b.as_deref())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::control::agent) enum ReopenCheck {
+    None,
+    /// Bound to a specific reopen token (`settle_following`, `guard_placed_with`,
+    /// or a resolved stray placement). Never re-resolves to `None` if a newer
+    /// Hand Over clears `REOPEN` (#413).
+    Token(u64),
+    /// Bound to a specific reopen token with a known source Agent Display
+    /// `from`. `allow_from_source` lets the initial hop move off `from`;
+    /// retries set `allow_from_source = false` while keeping `from` so
+    /// rollback never marks a window still sitting on `from` as returned (#413).
+    TokenFrom {
+        token: u64,
+        from: DisplayId,
+        allow_from_source: bool,
+    },
+    /// Resolve once at the entry of a stray placement.
+    IfReopened,
+}
+
+impl ReopenCheck {
+    pub(super) fn resolve_initial(self, target: WindowTarget) -> Self {
+        match self {
+            ReopenCheck::IfReopened => reopened_token(target)
+                .map(ReopenCheck::Token)
+                .unwrap_or(ReopenCheck::None),
+            other => other,
+        }
+    }
+
+    fn for_retry(self) -> Self {
+        match self {
+            ReopenCheck::TokenFrom { token, from, .. } => ReopenCheck::TokenFrom {
+                token,
+                from,
+                allow_from_source: false,
+            },
+            other => other,
+        }
+    }
+
+    /// `(token, source_display, allow_moving_from_source)`
+    fn spec(self) -> Option<(u64, Option<DisplayId>, bool)> {
+        match self {
+            ReopenCheck::None | ReopenCheck::IfReopened => None,
+            ReopenCheck::Token(tok) => Some((tok, None, false)),
+            ReopenCheck::TokenFrom {
+                token,
+                from,
+                allow_from_source,
+            } => Some((token, Some(from), allow_from_source)),
+        }
+    }
+}
+
+pub(in crate::control::agent) const REOPEN_USER_TAKEN_MSG: &str =
+    "the user activated or used the app since its window was reopened; it stays with them";
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::control::agent) async fn place_once_for_lifetime(
+    core: &Entity<Core>,
+    target: WindowTarget,
+    id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
+    move_auth: Option<MoveAuth>,
+    review_source: Option<(DisplayId, bool)>,
+    request_seq: Option<u64>,
+    expected_record_serial: Option<u64>,
+    own_handover_serial: Option<u64>,
+    reopen_check: ReopenCheck,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
+    let (forwarder, live_flag, seq_guard) = core.update(cx, |c, _| {
+        let Some(live_flag) = initial.and_then(|(_, lt)| c.live_flag(id, lt)) else {
+            return Err("the display ended".to_string());
+        };
+        if request_seq.is_some_and(|s| !c.is_current_window_request(id, s)) {
+            return Err("your request was withdrawn: you asked for another window".to_string());
+        }
+        let seq_guard = request_seq.map(|s| (c.window_request_atomic(id), s));
+        Ok((c.forwarder(id), live_flag, seq_guard))
+    })?;
+    let expected_record = initial
+        .zip(expected_record_serial)
+        .map(|((_, lt), ser)| (lt, ser));
+    let screen = MainThreadMarker::new().and_then(|mtm| app::screen_name(id, mtm));
+    let reopen_spec = reopen_check.resolve_initial(target).spec();
+    let placed = cx
+        .background_executor()
+        .spawn(async move {
+            let valid = move || {
+                let fast_state_ok = || {
+                    live_flag.load(std::sync::atomic::Ordering::Acquire)
+                        && !forwarder.agent_stopped()
+                        && seq_guard
+                            .as_ref()
+                            .is_none_or(|(a, s)| a.load(std::sync::atomic::Ordering::Acquire) == *s)
+                        && expected_record.is_none_or(|(lt, ser)| {
+                            windows::has_record_serial(
+                                id,
+                                lt,
+                                target.window_id,
+                                ser,
+                                own_handover_serial,
+                            )
+                        })
+                };
+                if !fast_state_ok() {
+                    return false;
+                }
+                // Run any blocking autonomy/OS probes BEFORE the final
+                // fast ownership & reopen check so a Hand Over or onward
+                // transfer during those probes cancels immediately (#413).
+                if move_auth
+                    .as_ref()
+                    .is_some_and(|auth| !auth.allowed_now(target.window_id))
+                {
+                    return false;
+                }
+                let Some((tok, from_src, allow_from)) = reopen_spec else {
+                    return fast_state_ok();
+                };
+                if !reopened_can_return(target, tok) {
+                    return false;
+                }
+                let user_took = reopened_user_took_for(target, Some(tok));
+                let allowed = !user_took
+                    || (allow_from
+                        && from_src.is_some_and(|src| {
+                            windows::physically_on_display(src, target)
+                                || windows::physically_on_display(id, target)
+                        }));
+                allowed && reopened_can_return(target, tok) && fast_state_ok()
+            };
+            match review_source {
+                Some((src, true)) => {
+                    windows::place_stranded_on_review_if(target, id, screen.as_deref(), src, valid)
+                }
+                Some((src, false)) => {
+                    windows::place_from_review_if(target, id, screen.as_deref(), src, valid)
+                }
+                None => windows::place_for_agent_if(target, id, screen.as_deref(), valid),
+            }
+        })
+        .await;
+    if placed.is_err()
+        && let Some((tok, from_src, _)) = reopen_spec
+        && off(cx, move || reopened_user_took_for(target, Some(tok))).await
+    {
+        // Lane-serialized check & return if AXPosition landed on `id` before
+        // AXSize cancelled, gated on `reopened_can_return` + active record
+        // serial AFTER the source-display geometry check, and only returning
+        // `true` when positively confirmed on a physical User Display (#413).
+        let off_id_and_ours = off(cx, move || {
+            windows::return_reopened_if(target, id, || {
+                let owns_now = || {
+                    reopened_can_return(target, tok)
+                        && expected_record.is_none_or(|(lt, ser)| {
+                            windows::has_record_serial(
+                                id,
+                                lt,
+                                target.window_id,
+                                ser,
+                                own_handover_serial,
+                            )
+                        })
+                };
+                if !owns_now() {
+                    return false;
+                }
+                if from_src.is_some_and(|src| windows::physically_on_display(src, target)) {
+                    return false;
+                }
+                owns_now()
+            })
+        })
+        .await;
+        if off_id_and_ours {
+            let committed = core.update(cx, |c, cx| {
+                windows::try_in_window_lane(target.window_id, || {
+                    if same_lifetime_in(c, id, initial)
+                        && reopened_can_return(target, tok)
+                        && c.displays.get(id).is_some_and(|d| {
+                            d.handing_over_serial(target.window_id) == own_handover_serial
+                                && expected_record_serial.is_none_or(|ser| {
+                                    d.record_serial(target.window_id) == Some(ser)
+                                })
+                        })
+                        && windows::confirmed_on_user_display(target)
+                        && reopened_can_return(target, tok)
+                    {
+                        keep_reopened_with_user(c, id, target);
+                        cx.notify();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false)
+            });
+            if committed {
+                return Err(REOPEN_USER_TAKEN_MSG.into());
+            }
+        }
+    }
+    placed
+}
+
+/// Move a window onto display `id` and keep it there, stopping immediately
+/// before any initial or retry move if display `id` no longer matches `initial`
+/// (ended, entered Review, or was replaced by a new display with the same ID).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::control::agent) async fn place_and_hold_for_lifetime_with(
+    core: &Entity<Core>,
+    target: WindowTarget,
+    id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
+    move_auth: Option<MoveAuth>,
+    review_source: Option<(DisplayId, bool)>,
+    request_seq: Option<u64>,
+    expected_record_serial: Option<u64>,
+    own_handover_serial: Option<u64>,
+    reopen_check: ReopenCheck,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
+    let reopen_check = reopen_check.resolve_initial(target);
+    let mut outcome = place_once_for_lifetime(
+        core,
+        target,
+        id,
+        initial,
+        move_auth.clone(),
+        review_source,
+        request_seq,
+        expected_record_serial,
+        own_handover_serial,
+        reopen_check,
+        cx,
+    )
+    .await;
+    let mut moves = 1;
+    let mut checks = 0;
+    let mut stayed = 0;
+    while outcome.is_ok() && !(checks >= 6 && stayed >= 2) {
+        cx.background_executor()
+            .timer(Duration::from_millis(250))
+            .await;
+        let still_live = core.read_with(cx, |c, _| {
+            initial.is_some_and(|(_, lt)| {
+                c.displays.is_same_live_display(id, lt)
+                    && !c.displays.get(id).is_some_and(|d| d.takeover)
+            })
+        });
+        if !still_live {
+            return Err("the display ended".into());
+        }
+        checks += 1;
+        if held(target, id, cx).await {
+            stayed += 1;
+            continue;
+        }
+        let retry_auth = move_auth.clone().map(MoveAuth::for_retry);
+        if let Some(ref auth) = retry_auth {
+            let auth = auth.clone();
+            let allowed = off(cx, move || auth.allowed_now(target.window_id)).await;
+            if !allowed {
+                return Err("the Autonomy Mode or window protection changed".into());
+            }
+        }
+        if request_seq
+            .is_some_and(|s| !core.read_with(cx, |c, _| c.is_current_window_request(id, s)))
+        {
+            return Err("your request was withdrawn: you asked for another window".into());
+        }
+        if moves == 4 {
+            return Err(
+                "it kept going back to the user's screen, moved there by its app or by AeroSpace"
+                    .into(),
+            );
+        }
+        log::info!(
+            "window {} left display {id} after place_window; placing again",
+            target.window_id
+        );
+        moves += 1;
+        stayed = 0;
+        outcome = place_once_for_lifetime(
+            core,
+            target,
+            id,
+            initial,
+            retry_auth,
+            None,
+            request_seq,
+            expected_record_serial,
+            own_handover_serial,
+            reopen_check.for_retry(),
+            cx,
+        )
+        .await;
+    }
+    if outcome.is_ok() {
+        let still_live = core.read_with(cx, |c, _| {
+            initial.is_some_and(|(_, lt)| {
+                c.displays.is_same_live_display(id, lt)
+                    && !c.displays.get(id).is_some_and(|d| d.takeover)
+            })
+        });
+        if !still_live {
+            return Err("the display ended".into());
+        }
+    }
+    // The window primitives don't check the lock shield (the Viewer and
+    // background tidies call them too): ask once here, for the agent (#423).
+    match outcome {
+        Err(e) if e != "the display ended" => match off(cx, ax::lock_shield_error_message).await {
+            Some(why) => Err(format!("{e}: {why}")),
+            None => Err(e),
+        },
+        outcome => outcome,
+    }
+}
+
+/// Move a window onto display `id` and keep it there. AeroSpace can lay
+/// the window out again in the user's workspace right after a display
+/// appears (`windows::kept_on`), and an app can put it back on its own
+/// screen: watch it for 1.5 s and move it back each time. Done once it has
+/// stayed 0.5 s since the last move (#47).
+pub(crate) async fn place_and_hold(
+    target: WindowTarget,
+    id: DisplayId,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
+    let mut outcome = place(target, id, cx).await;
+    let mut moves = 1;
+    let mut checks = 0;
+    let mut stayed = 0;
+    while outcome.is_ok() && !(checks >= 6 && stayed >= 2) {
+        cx.background_executor()
+            .timer(Duration::from_millis(250))
+            .await;
+        checks += 1;
+        if held(target, id, cx).await {
+            stayed += 1;
+            continue;
+        }
+        if moves == 4 {
+            return Err(
+                "it kept going back to the user's screen, moved there by its app or by AeroSpace"
+                    .into(),
+            );
+        }
+        log::info!(
+            "window {} left display {id} after place_window; placing again",
+            target.window_id
+        );
+        moves += 1;
+        stayed = 0;
+        outcome = place(target, id, cx).await;
+    }
+    outcome
+}
+
+/// Record a window Agent Screen put on a display, returning its record serial.
+pub(in crate::control::agent) fn claim(
+    core: &Entity<Core>,
+    id: DisplayId,
+    target: WindowTarget,
+    origin: Origin,
+    cx: &mut AsyncApp,
+) -> Option<u64> {
+    core.update(cx, |c, cx| {
+        let serial = c.displays.claim_on(id, target, origin, None);
+        if serial.is_some() {
+            cx.notify();
+        }
+        serial
+    })
+}
+
+/// Move a window onto a display, off the main thread.
+pub(in crate::control::agent) async fn held(
+    target: WindowTarget,
+    id: DisplayId,
+    cx: &mut AsyncApp,
+) -> bool {
+    let screen = MainThreadMarker::new().and_then(|mtm| app::screen_name(id, mtm));
+    cx.background_executor()
+        .spawn(async move { windows::held(target, id, screen.as_deref()) })
+        .await
+}
+
+/// Move a window onto a display for the agent, off the main thread. A
+/// window the user took back stays where it went.
+pub async fn place(target: WindowTarget, id: DisplayId, cx: &mut AsyncApp) -> Result<(), String> {
+    let screen = MainThreadMarker::new().and_then(|mtm| app::screen_name(id, mtm));
+    cx.background_executor()
+        .spawn(async move { windows::place_for_agent(target, id, screen.as_deref()) })
+        .await
+}
+
+/// Whether `target` has closed, and with `Follow::App` another window of
+/// its app then: one no display has, the newest first.
+pub(in crate::control::agent) async fn replacement(
+    core: &Entity<Core>,
+    target: WindowTarget,
+    follow: Follow,
+    cx: &mut AsyncApp,
+) -> (bool, Option<WindowTarget>) {
+    let claimed: std::collections::HashSet<u32> = core.read_with(cx, |c, _| {
+        c.displays
+            .list
+            .iter()
+            .flat_map(|d| d.records.keys().copied())
+            .collect()
+    });
+    cx.background_executor()
+        .spawn(async move {
+            let all = windows::all();
+            if all.iter().any(|w| w.target == target) || ax::window_element(target).is_some() {
+                return (false, None);
+            }
+            if follow == Follow::Exact {
+                return (true, None);
+            }
+            let other = all
+                .into_iter()
+                .filter(|w| {
+                    w.target.pid == target.pid
+                        && w.layer == 0
+                        && !claimed.contains(&w.target.window_id)
+                })
+                .map(|w| w.target)
+                .max_by_key(|t| t.window_id);
+            (true, other)
+        })
+        .await
+}

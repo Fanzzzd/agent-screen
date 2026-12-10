@@ -1,0 +1,375 @@
+//! Keeps the pop-ups shown to an agent tied to its next input.
+
+use super::super::{Args, Params};
+use super::{global, takeover};
+use crate::control::off;
+use crate::control::server::{ControlError, Reply};
+use crate::core::Core;
+use crate::mac::{cg, windows};
+use crate::model::DisplayId;
+use gpui::{AsyncApp, Entity};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+thread_local! {
+    /// The pop-up menus open on each display after the agent's last call.
+    static MENUS: std::cell::RefCell<std::collections::HashMap<DisplayId, Vec<u32>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    /// The pop-up menus the agent's last input on each display closed,
+    /// which may still be fading out.
+    static CLOSED: std::cell::RefCell<std::collections::HashMap<DisplayId, Vec<u32>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    /// The windows a press can reach that the agent's last screenshot of
+    /// each display showed, front to back: what a click is aimed at
+    /// (`open_menu::aimed_popup`).
+    static SHOWN: std::cell::RefCell<std::collections::HashMap<DisplayId, Vec<Listed>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    /// The pop-ups on a display and the windows a press can reach, as its
+    /// screenshot was taken, from the screenshot's handler to `handle`.
+    static SHOT: std::cell::RefCell<std::collections::HashMap<DisplayId, Shot>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+use agent_screen_model::open_menu::{Listed, Menu};
+
+/// What was on a display as its screenshot was taken: its pop-ups, and the
+/// windows a press can reach, front to back.
+type Shot = (Vec<Menu>, Vec<Listed>);
+
+/// The parameter that carries the pop-up a click, a press or a drag's
+/// press is aimed at from `handle` to the press (`Aimed`). Set by `handle`
+/// only.
+pub(in crate::control) const AIMED_POPUP: &str = "aimedPopup";
+
+/// The pop-up a press is aimed at: `open_menu::aimed_popup` of the agent's
+/// last screenshot, at the press's point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::control::agent) struct Aimed {
+    /// The pop-up's window.
+    pub(in crate::control::agent) window: u32,
+    /// Where the press goes, in global points, as `press_point` resolved
+    /// it for the look that found the pop-up.
+    pub(in crate::control::agent) at: (f64, f64),
+}
+
+impl Aimed {
+    pub(in crate::control::agent) fn to_json(self) -> Value {
+        json!({ "window": self.window, "x": self.at.0, "y": self.at.1 })
+    }
+}
+
+/// The pop-up a click, press or drag is aimed at (`AIMED_POPUP`), if any.
+pub(in crate::control::agent) fn aimed_popup(p: &Args<'_>) -> Option<Aimed> {
+    let aim = p.0.get(AIMED_POPUP)?;
+    Some(Aimed {
+        window: aim.get("window")?.as_u64()? as u32,
+        at: (aim.get("x")?.as_f64()?, aim.get("y")?.as_f64()?),
+    })
+}
+
+/// Where the Agent Pointer is on display `id`, in global points: where a
+/// press without coordinates goes.
+pub(in crate::control::agent) fn pointer_point(
+    core: &Entity<Core>,
+    id: DisplayId,
+    cx: &mut AsyncApp,
+) -> Option<(f64, f64)> {
+    let bounds = cg::display_bounds(id);
+    core.read_with(cx, |c, _| {
+        c.displays
+            .get(id)
+            .and_then(|d| d.pointer)
+            .map(|p| (p.x, p.y))
+    })
+    .map(|(x, y)| (bounds.x + x, bounds.y + y))
+}
+
+/// Where the press of a click, a press or a drag goes, in global points:
+/// its coordinates, a drag's start, and for a press without coordinates
+/// the Agent Pointer. Resolved here for every such call, so the look for
+/// the pop-up it is aimed at is at the point the press goes to. None when
+/// the call has no such point, which is its own error.
+fn press_point(
+    core: &Entity<Core>,
+    id: DisplayId,
+    method: &str,
+    p: &Args<'_>,
+    cx: &mut AsyncApp,
+) -> Option<(f64, f64)> {
+    let (x, y) = match method {
+        "drag" => (p.number("fromX"), p.number("fromY")),
+        _ => (p.number("x"), p.number("y")),
+    };
+    match (x, y) {
+        (Some(x), Some(y)) => global(core, id, x, y, cx).ok(),
+        _ if method == "mouseDown" => pointer_point(core, id, cx),
+        _ => None,
+    }
+}
+
+/// The refusal of a click, press or drag aimed at a pop-up that is no
+/// longer at its point, with nothing sent.
+pub(in crate::control::agent) fn popup_closed(id: DisplayId, p: &Args<'_>) -> ControlError {
+    let (action, x, y) = match (p.number("fromX"), p.number("fromY")) {
+        (Some(x), Some(y)) => ("drag", Some(x), Some(y)),
+        _ => ("click", p.number("x"), p.number("y")),
+    };
+    let at = match (x, y) {
+        (Some(x), Some(y)) => format!(" at ({}, {})", x as i64, y as i64),
+        _ => " under the pointer".into(),
+    };
+    ControlError::failed(format!(
+        "{} It was a pop-up the app drew{at}, and the {action} would have landed on the window under it. Some apps show their pop-ups only while they are in front, and close them when the user's front app comes back. Take a screenshot and open the pop-up again, with real_input: true if a background click opens none: Agent Screen then keeps the app in front until your next action on this display. Choose in the pop-up in that next call",
+        menu_closed(id, action),
+    ))
+}
+
+/// The one check of a press aimed at a pop-up, which every route a press
+/// can take makes just before it presses: an accessibility press, a
+/// title-bar grab, a press or drag through the DevTools pipe, a slider's
+/// drag, and a request for the user's pointer, whose loan makes it again
+/// before each event (`loan`). What a press at `at` hits now must be the
+/// pop-up (`open_menu::press_reaches`), by the hit test and the rule the
+/// input thread uses for a posted press as it goes out
+/// (`Forwarder::click_in`, `button`, `drag`). Otherwise the pop-up closed
+/// or moved since `handle`'s first look, the route would press the window
+/// under it, and the call is refused with nothing sent.
+pub(in crate::control::agent) async fn aimed_at(
+    id: DisplayId,
+    p: &Args<'_>,
+    aim: Option<Aimed>,
+    at: (f64, f64),
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
+    let Some(aim) = aim else {
+        return Ok(());
+    };
+    let hit = off(cx, move || crate::mac::input::press_hit_at(at)).await;
+    if agent_screen_model::open_menu::press_reaches(aim.window, hit) {
+        return Ok(());
+    }
+    log::info!(
+        "input: a press at {at:?} now finds {hit:?} there, not the pop-up {} it is aimed at; nothing sent",
+        aim.window
+    );
+    forget_shown(id);
+    Err(popup_closed(id, p))
+}
+
+/// Wait until no menu the agent's last input closed (`closed`) is still
+/// fading out on display `id`: a click in that time gets lost
+/// (`agent_screen_model::open_menu::closing`). 400 ms at most, and not
+/// in a Takeover, where the input is refused at once: control is checked
+/// after every look.
+async fn until_faded(core: &Entity<Core>, id: DisplayId, closed: Vec<u32>, cx: &mut AsyncApp) {
+    use agent_screen_model::open_menu::{FADED_WAIT_MS, LOOK_EVERY_MS, closing};
+    if closed.is_empty() {
+        return;
+    }
+    let closed = std::sync::Arc::new(closed);
+    // One deadline for all of it, slow WindowServer queries too.
+    let deadline = cx
+        .background_executor()
+        .timer(Duration::from_millis(FADED_WAIT_MS));
+    let wait = async {
+        while !takeover(core, id, cx) {
+            let closed = closed.clone();
+            let fading = off(cx, move || closing(&closed, &windows::menus_on(id))).await;
+            if !fading || takeover(core, id, cx) {
+                return;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(LOOK_EVERY_MS))
+                .await;
+        }
+    };
+    futures::future::select(std::pin::pin!(wait), deadline).await;
+}
+
+/// `type`'s note when its text went to a menu open before and after it.
+const TYPED_INTO_MENU: &str = "A menu was open, and still is, so the text went to the menu, not to a field: type-ahead in an open menu moves its highlight and chooses nothing. Press Return to choose the highlighted item, or Escape to close the menu.";
+
+/// Refuse a click or key meant for a menu that closed since the agent's
+/// last call. macOS ends an app's open menu at the user's next click or
+/// key anywhere, their own screen included, and the agent's input would
+/// land on the page under it instead (#48, #79).
+async fn menu_still_open(
+    id: DisplayId,
+    method: &str,
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
+    let seen = MENUS.with(|m| m.borrow().get(&id).cloned().unwrap_or_default());
+    if seen.is_empty() {
+        return Ok(());
+    }
+    let listed = off(cx, move || windows::menus_on(id)).await;
+    if agent_screen_model::open_menu::input_may_go(&seen, &listed) {
+        return Ok(());
+    }
+    let open = agent_screen_model::open_menu::open(&listed);
+    MENUS.with(|m| m.borrow_mut().insert(id, open));
+    let action = match method {
+        "type" => "typing",
+        "key" => "key",
+        _ => "click",
+    };
+    Err(ControlError::failed(format!(
+        "{} macOS closes an app's open menu at the user's next click or key anywhere, on their own screen too. For a pop-up button or a web page's select, call act_on_element set_value with the item's exact full title: it chooses the item with the menu closed. Otherwise take a screenshot, open the menu again and choose its item in the next call, with act_on_element press on the item or a click on it",
+        menu_closed(id, action)
+    )))
+}
+
+/// How every refusal of an input meant for a closed menu begins.
+fn menu_closed(id: DisplayId, action: &str) -> String {
+    format!(
+        "the menu open on display {id} closed before this {action}, with no choice made, so nothing was sent."
+    )
+}
+
+/// The pop-up a click, a press or a drag's press is aimed at: one its app
+/// drew itself, as a chat app's profile card or its "more" menu, that the
+/// agent's last screenshot showed in front at the point the press goes to
+/// (`press_point`, `open_menu::aimed_popup`). Refused when it has closed
+/// since: the press would land on the window under it (#348). Such an app
+/// closes its pop-ups when it leaves the front, as when a grant the
+/// Autonomy Mode opened ends. This is the first look; the route that
+/// presses looks again as it does (`aimed_at`).
+pub(in crate::control::agent) async fn popup_still_open(
+    core: &Entity<Core>,
+    id: DisplayId,
+    method: &str,
+    p: &Params,
+    cx: &mut AsyncApp,
+) -> Result<Option<Aimed>, ControlError> {
+    // A release aims at nothing, and a point outside the screenshot is
+    // the call's own error.
+    let Some(at) = press_point(core, id, method, &Args(p), cx) else {
+        return Ok(None);
+    };
+    let aim = SHOWN.with(|m| {
+        m.borrow()
+            .get(&id)
+            .and_then(|shown| agent_screen_model::open_menu::aimed_popup(shown, at))
+    });
+    let Some(aim) = aim else {
+        return Ok(None);
+    };
+    let now = off(cx, crate::mac::input::reachable_listed).await;
+    if agent_screen_model::open_menu::aim_holds(&aim, at, &now) {
+        return Ok(Some(Aimed {
+            window: aim.window,
+            at,
+        }));
+    }
+    forget_shown(id);
+    Err(popup_closed(id, &Args(p)))
+}
+
+/// A click aimed at a pop-up was refused: the same click again goes to
+/// what is there now.
+pub(in crate::control::agent) fn forget_shown(id: DisplayId) {
+    SHOWN.with(|m| m.borrow_mut().remove(&id));
+}
+
+/// What the last background click on display `id` showed about its app's
+/// pop-ups, told once, with the reply that follows the click: a pop-up
+/// that opened and closed at once, or one the app put at the user's
+/// pointer (ADR 0028). Main thread.
+pub(in crate::control::agent) fn add_popup_note(id: DisplayId, result: &mut Value) {
+    if let Some(note) = crate::mac::popups::take_note(id) {
+        log::info!("popups: display {id}: the reply says {note:?}");
+        result["popupNote"] = json!(note.text());
+    }
+}
+
+pub(in crate::control::agent) async fn finish_menu_close(
+    core: &Entity<Core>,
+    id: DisplayId,
+    method: &str,
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
+    let closed = CLOSED.with(|m| m.borrow_mut().remove(&id).unwrap_or_default());
+    until_faded(core, id, closed, cx).await;
+    menu_still_open(id, method, cx).await
+}
+
+pub(in crate::control::agent) fn open_menus(id: DisplayId) -> Vec<u32> {
+    MENUS.with(|m| m.borrow().get(&id).cloned().unwrap_or_default())
+}
+
+pub(in crate::control::agent) fn remember_shot(id: DisplayId, shot: Shot) {
+    SHOT.with(|s| s.borrow_mut().insert(id, shot));
+}
+
+pub(in crate::control::agent) async fn update_menus(
+    id: DisplayId,
+    method: &str,
+    seen: Vec<u32>,
+    reply: &mut Reply,
+    cx: &mut AsyncApp,
+) {
+    if !matches!(
+        method,
+        "screenshot"
+            | "windowState"
+            | "listWindows"
+            | "click"
+            | "mouseDown"
+            | "mouseUp"
+            | "move"
+            | "drag"
+            | "scroll"
+            | "key"
+            | "holdKey"
+            | "type"
+            | "elementAction"
+    ) {
+        return;
+    }
+    // An input may have chosen an item of a menu open before it, which
+    // stays on screen a moment (#276). Other calls change no menu.
+    let chooses = matches!(
+        method,
+        "click" | "mouseUp" | "drag" | "key" | "holdKey" | "type" | "elementAction"
+    );
+    let waited = !chooses || reply.is_err();
+    let before = seen.clone();
+    // A screenshot's pop-ups were read as it was taken: what it shows,
+    // not what is left once a grant has put the user's front app back
+    // (#348).
+    let shot = (method == "screenshot")
+        .then(|| SHOT.with(|s| s.borrow_mut().remove(&id)))
+        .flatten();
+    let menus = match shot {
+        Some((menus, windows)) => {
+            SHOWN.with(|m| m.borrow_mut().insert(id, windows));
+            agent_screen_model::open_menu::open(&menus)
+        }
+        None => off(cx, move || windows::menus_after_input(id, &before, waited)).await,
+    };
+    // The agent's own input may have closed the pop-ups it saw, and a
+    // pointer move may not: a hover opens a submenu.
+    if reply.is_ok()
+        && !matches!(
+            method,
+            "screenshot" | "windowState" | "listWindows" | "move"
+        )
+    {
+        SHOWN.with(|m| m.borrow_mut().remove(&id));
+    }
+    if method == "type"
+        && agent_screen_model::open_menu::typed_into_menu(&seen, &menus)
+        && let Ok(object) = reply
+    {
+        let note = match object.get("note").and_then(Value::as_str) {
+            Some(note) => format!("{note} {TYPED_INTO_MENU}"),
+            None => TYPED_INTO_MENU.to_string(),
+        };
+        object.insert("note".into(), json!(note));
+    }
+    if chooses {
+        let closed = agent_screen_model::open_menu::closed_by(&seen, &menus);
+        CLOSED.with(|m| m.borrow_mut().insert(id, closed));
+    }
+    MENUS.with(|m| m.borrow_mut().insert(id, menus));
+}
