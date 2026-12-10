@@ -573,17 +573,29 @@ impl PhoneDriver for IosCoreDeviceDriver {
 ///
 /// Supported ops: `"status"`, `"mount"`, `"gate"`, `"screenshot"`, `"stop"`, `"debug"`.
 pub(crate) fn debug_handle(op: &str, args: &Map<String, Value>) -> Result<Value, String> {
-    match op {
-        "status" => session::rt().block_on(op_status(args)),
-        "mount" => session::rt().block_on(op_mount(args)),
-        "gate" => session::rt().block_on(op_gate(args)),
-        "screenshot" => session::rt().block_on(op_screenshot(args)),
-        "stop" => session::rt().block_on(op_stop(args)),
-        "debug" => Ok(op_debug()),
-        other => Err(format!(
-            "unknown debugIosCd op '{other}' (expected status, mount, gate, screenshot, stop, or debug)"
-        )),
+    if op == "debug" {
+        return Ok(op_debug());
     }
+    let op_owned = op.to_string();
+    let args_owned = args.clone();
+    // GPUI background executor uses macOS GCD threads (512 KB stack); run large
+    // CoreDevice futures on an 8 MB thread so unoptimized debug builds never overflow.
+    std::thread::Builder::new()
+        .name(format!("ios-cd-dbg-{op_owned}"))
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || match op_owned.as_str() {
+            "status" => session::rt().block_on(Box::pin(op_status(&args_owned))),
+            "mount" => session::rt().block_on(Box::pin(op_mount(&args_owned))),
+            "gate" => session::rt().block_on(Box::pin(op_gate(&args_owned))),
+            "screenshot" => session::rt().block_on(Box::pin(op_screenshot(&args_owned))),
+            "stop" => session::rt().block_on(Box::pin(op_stop(&args_owned))),
+            other => Err(format!(
+                "unknown debugIosCd op '{other}' (expected status, mount, gate, screenshot, stop, or debug)"
+            )),
+        })
+        .map_err(|e| format!("failed to spawn debugIosCd worker thread: {e}"))?
+        .join()
+        .map_err(|_| "debugIosCd worker thread panicked".to_string())?
 }
 
 async fn resolve_udid(args: &Map<String, Value>) -> Result<String, String> {
@@ -700,6 +712,11 @@ async fn op_mount(args: &Map<String, Value>) -> Result<Value, String> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+
+    if force {
+        // Stop any live session holding /System/Developer services before replacing the DDI.
+        let _stopped = session::stop(&udid).await;
+    }
 
     let mut tunnel = session::open_tunnel(&udid)
         .await

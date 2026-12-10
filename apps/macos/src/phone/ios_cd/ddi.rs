@@ -654,7 +654,17 @@ pub(crate) async fn ensure_ddi_mounted(
         decide_ddi(&before, &avail)
     };
 
-    let (source, replaced_old) = match step {
+    enum ReplaceAction {
+        Cryptex {
+            identifier: String,
+            old_version: String,
+        },
+        Legacy {
+            old_label: String,
+        },
+    }
+
+    let (source, replace_action) = match step {
         DdiStep::AlreadyMounted { version } => {
             log::info!("ios_cd {udid}: DDI {version} already mounted; skipping install");
             return Ok(MountReport {
@@ -686,20 +696,13 @@ pub(crate) async fn ensure_ddi_mounted(
                     }));
                 }
             }
-            on_stage(CdStage::ReplacingOldDdi {
-                old_build: old_version.clone(),
-            });
-            log::info!(
-                "ios_cd {udid}: uninstalling older cryptex DDI {identifier} ({old_version})"
-            );
-            let client = connect_cryptexd(handle, handshake)
-                .await
-                .map_err(map_device_err)?;
-            client
-                .uninstall(&identifier, None)
-                .await
-                .map_err(map_device_err)?;
-            (source, true)
+            (
+                source,
+                Some(ReplaceAction::Cryptex {
+                    identifier,
+                    old_version,
+                }),
+            )
         }
         DdiStep::ReplaceLegacy { old_label, source } => {
             let label_str = old_label.unwrap_or_else(|| "legacy".into());
@@ -717,25 +720,20 @@ pub(crate) async fn ensure_ddi_mounted(
                     }));
                 }
             }
-            on_stage(CdStage::ReplacingOldDdi {
-                old_build: label_str,
-            });
-            log::info!(
-                "ios_cd {udid}: unmounting legacy mobile_image_mounter image at {LEGACY_MOUNT_PATH}"
-            );
-            let mut mounter = ImageMounter::connect(provider)
-                .await
-                .map_err(map_device_err)?;
-            mounter
-                .unmount_image(LEGACY_MOUNT_PATH)
-                .await
-                .map_err(map_device_err)?;
-            (source, true)
+            (
+                source,
+                Some(ReplaceAction::Legacy {
+                    old_label: label_str,
+                }),
+            )
         }
-        DdiStep::Install { source } => (source, false),
+        DdiStep::Install { source } => (source, None),
     };
 
-    // Acquire DDI files (blocking curl/shasum runs cleanly on blocking thread pool).
+    // Acquire DDI files and sign with Apple TSS BEFORE uninstalling any existing DDI:
+    // 1. If download or TSS fails, the phone keeps whatever DDI it already had.
+    // 2. Keeping /System/Developer occupied until the exact moment of install closes the
+    //    multi-second race window where Xcode / CoreDeviceService auto-mounts a legacy DDI.
     let local_dir_owned = local_xcode.map(|(_, p)| p);
     let explicit_owned = explicit_ddi_dir.map(Path::to_path_buf);
     let on_stage_bg = on_stage.clone();
@@ -809,23 +807,101 @@ pub(crate) async fn ensure_ddi_mounted(
         })?
         .to_vec();
 
+    let replaced_old = replace_action.is_some();
+    if let Some(action) = replace_action {
+        match action {
+            ReplaceAction::Cryptex {
+                identifier,
+                old_version,
+            } => {
+                on_stage(CdStage::ReplacingOldDdi {
+                    old_build: old_version.clone(),
+                });
+                log::info!(
+                    "ios_cd {udid}: uninstalling older cryptex DDI {identifier} ({old_version})"
+                );
+                let client = connect_cryptexd(handle, handshake)
+                    .await
+                    .map_err(map_device_err)?;
+                client
+                    .uninstall(&identifier, None)
+                    .await
+                    .map_err(map_device_err)?;
+            }
+            ReplaceAction::Legacy { old_label } => {
+                on_stage(CdStage::ReplacingOldDdi {
+                    old_build: old_label,
+                });
+                log::info!(
+                    "ios_cd {udid}: unmounting legacy mobile_image_mounter image at {LEGACY_MOUNT_PATH}"
+                );
+                let mut mounter = ImageMounter::connect(provider)
+                    .await
+                    .map_err(map_device_err)?;
+                mounter
+                    .unmount_image(LEGACY_MOUNT_PATH)
+                    .await
+                    .map_err(map_device_err)?;
+            }
+        }
+    }
+
     // Step D: Upload 17.2 MB image + install via cryptexd (fast with jktcp mss=1440!).
     on_stage(CdStage::Installing);
     let cryptex1_props = assets.cryptex1_properties().map_err(map_device_err)?;
     let install_req = cryptexd::CryptexInstallRequest::new(
-        assets.image,
-        assets.trustcache,
-        im4m,
-        assets.info,
-        assets.volumehash,
-        cryptex1_props,
+        assets.image.clone(),
+        assets.trustcache.clone(),
+        im4m.clone(),
+        assets.info.clone(),
+        assets.volumehash.clone(),
+        cryptex1_props.clone(),
     );
-    connect_cryptexd(handle, handshake)
+    let install_res = connect_cryptexd(handle, handshake)
         .await
         .map_err(map_device_err)?
         .install(install_req)
-        .await
-        .map_err(map_device_err)?;
+        .await;
+    if let Err(err) = install_res {
+        let mapped = map_device_err(err);
+        let is_mount_eexist = matches!(
+            &mapped,
+            DdiOpError::Failure(CdFailure::DdiInstall { detail, .. })
+                if detail.contains("File exists") || detail.contains("posix: 17")
+        );
+        if is_mount_eexist {
+            log::warn!(
+                "ios_cd {udid}: cryptexd install hit /System/Developer EEXIST; clearing conflicting mount and retrying once"
+            );
+            if let Ok(Some(existing)) = query_installed_cryptex_ddi(handle, handshake).await
+                && let Ok(client) = connect_cryptexd(handle, handshake).await
+                && let Err(e) = client.uninstall(&existing.identifier, None).await
+            {
+                log::debug!("ios_cd {udid}: retry uninstall cryptex ignored error: {e}");
+            }
+            if let Ok(mut mounter) = ImageMounter::connect(provider).await
+                && let Err(e) = mounter.unmount_image(LEGACY_MOUNT_PATH).await
+            {
+                log::debug!("ios_cd {udid}: retry unmount legacy DDI ignored error: {e}");
+            }
+            let retry_req = cryptexd::CryptexInstallRequest::new(
+                assets.image,
+                assets.trustcache,
+                im4m,
+                assets.info,
+                assets.volumehash,
+                cryptex1_props,
+            );
+            connect_cryptexd(handle, handshake)
+                .await
+                .map_err(map_device_err)?
+                .install(retry_req)
+                .await
+                .map_err(map_device_err)?;
+        } else {
+            return Err(mapped);
+        }
+    }
 
     let installed = query_installed_cryptex_ddi(handle, handshake)
         .await

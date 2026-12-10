@@ -357,11 +357,32 @@ fn lane_a(
         phones["coredevice"][udid]["ddi"] == "27B52",
         phones["coredevice"][udid].to_string(),
     );
-    let missing: Vec<&str> = DDI_FILES
+    let mut missing: Vec<&str> = DDI_FILES
         .iter()
         .copied()
         .filter(|f| !cache.join("27B52").join(f).is_file())
         .collect();
+    // If 27B52 was already mounted on the iPhone before this run (not restarted),
+    // Viewer rightly took the sub-second fast path. Force one fresh mount into the
+    // empty cache so we still prove GitHub/jsDelivr download + SHA-384 + TSS + install.
+    if !missing.is_empty() {
+        control.call("debugShow", json!({ "surface": "collapse" }))?;
+        sleep_ms(500);
+        let mount = control.call(
+            "debugIosCd",
+            json!({ "op": "mount", "udid": udid, "force": true }),
+        )?;
+        check(
+            &format!("{tag}: A3 forced fresh DDI download & mount into empty cache"),
+            mount["installedFresh"] == true,
+            mount.to_string(),
+        );
+        missing = DDI_FILES
+            .iter()
+            .copied()
+            .filter(|f| !cache.join("27B52").join(f).is_file())
+            .collect();
+    }
     check(
         &format!("{tag}: A3 all five pinned files were fetched into the cache"),
         missing.is_empty(),

@@ -124,12 +124,20 @@ fn forbidden_children(pid: u32) -> Vec<String> {
 }
 
 /// `exec:` ledger lines in the app's log that spawn a forbidden program.
+///
+/// Unlike `iosclean` (which simulates a Mac without Xcode), `ioscd` runs in the
+/// normal developer environment where `ios_sim` legitimately discovers booted
+/// iOS Simulators via `xcrun simctl`. Every other `xcrun` invocation (such as
+/// `xcrun devicectl`) and all other forbidden tools remain disallowed.
 fn forbidden_execs(log: &str) -> Vec<String> {
     log.lines()
         .filter_map(|line| {
             let rest = line.split_once("exec: ")?.1;
             let program = rest.split_whitespace().next()?;
             let name = program.rsplit('/').next()?;
+            if name == "xcrun" && rest.contains("\"simctl\"") {
+                return None;
+            }
             FORBIDDEN.contains(&name).then(|| line.to_string())
         })
         .collect()
