@@ -3,6 +3,7 @@
 //! legacy file imported verbatim decodes as its record.
 
 use crate::{Record, Scope};
+use agent_screen_model::app_notes::AppNotes;
 use agent_screen_model::autonomy::Setting;
 use agent_screen_model::landing::{BadUnits, RecentMirrors, StoredSets};
 use agent_screen_model::model::SerialSizes;
@@ -218,5 +219,20 @@ impl Record for Identities {
     }
     fn encode(&self) -> String {
         serde_json::to_string_pretty(&self.0).unwrap_or_default()
+    }
+}
+
+/// App Notes (ADR 0037): learned notes by bundle id and the built-in
+/// notes deleted. Plain, not sealed (ADR 0036): a note is a UI tip and
+/// grants agents nothing. Per instance, so the e2e instance never
+/// changes the user's notes.
+impl Record for AppNotes {
+    const KEY: &'static str = "app-notes";
+    const SCOPE: Scope = Scope::Instance;
+    fn decode(text: &str) -> Option<Self> {
+        AppNotes::from_json(&parse(text)?)
+    }
+    fn encode(&self) -> String {
+        self.to_json().to_string()
     }
 }

@@ -473,6 +473,8 @@ pub struct Shell {
         agent_screen_model::arrangement::ParkSetting,
         Option<agent_screen_model::arrangement::Side>,
     ),
+    /// The App Notes revision Settings last showed (ADR 0037).
+    app_notes_seen: u64,
     /// The agents whose MCP servers loaded the tools, first to last.
     agent_ready: Vec<String>,
     /// The client that last loaded the tools, in this run or an earlier
@@ -1244,6 +1246,7 @@ impl Shell {
             recordings: None,
             displays: None,
             park_seen: Default::default(),
+            app_notes_seen: crate::app_notes::revision(),
             agent_ready: Vec::new(),
             tools_last: native::tools_last_loaded(),
             report_card: None,
@@ -1513,6 +1516,12 @@ impl Shell {
             let core = self.core.read(cx);
             (core.park_setting(), core.uc_recommended)
         };
+        // An agent changed an App Note (ADR 0037).
+        let notes = crate::app_notes::revision();
+        if notes != self.app_notes_seen {
+            self.app_notes_seen = notes;
+            self.push_setup(cx);
+        }
         if park != self.park_seen {
             self.park_seen = park;
             self.push_setup(cx);
@@ -8931,6 +8940,7 @@ impl Shell {
                 setup.update_channel = update_channel;
                 setup.reports_on = reports_on;
                 setup.transit_on = transit_on;
+                setup.app_notes = crate::app_notes::all();
                 setup.temporary = temporary;
                 setup.moving = moving;
                 setup.reset = reset;

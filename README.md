@@ -67,6 +67,8 @@ With foreground computer use, your real mouse and keyboard are driven while an a
 
 - **Connected phones.** Agents can drive Android devices and emulators (ADB), USB iPhones (WebDriverAgent), iPhone Mirroring, and booted iOS Simulators through `use_display` ([ADR 0033](docs/adr/0033-connected-phone-screens.md)). Android streams at up to 60 fps through the bundled `scrcpy-server` on your Mac's GPU, and falls back to screenshots, and Peek and the Viewer support direct touch and hardware keys.
 
+- **App Notes.** Agents keep short notes on how to operate each app, by bundle id: which controls work in the background, shortcuts and workarounds. The next session gets the note with its first look at the app's window, so it skips the blind clicks. Built-in notes cover WeChat and WeCom. You can read, delete or reset every note in Settings > App Notes, and notes never hold messages, personal data or credentials ([ADR 0037](docs/adr/0037-app-memory.md)).
+
 - **Autonomy modes.** Settings has three modes: **Ask** is the default, **Auto** waits until a window has been idle for 2 min and your input for 5 s and stops if you move or type, and **YOLO** acts right away with a red glow on the screen edge where `⌃⌥⌘.` stops it back to Ask ([ADR 0025](docs/adr/0025-autonomy-modes.md)).
 
 - **Opt-in switches and keychain seal.** Settings has separate opt-in switches for physical screens and Protected Apps ([ADR 0032](docs/adr/0032-user-displays-and-unrestricted-mode.md)). In signed releases, the SQLite database where autonomy settings are stored is sealed with a key from your login keychain, so a shell script cannot raise them ([ADR 0036](docs/adr/0036-seal-autonomy-settings.md)).
@@ -98,6 +100,7 @@ With foreground computer use, your real mouse and keyboard are driven while an a
 | Screen & UI | `computer`, `get_window_state`, `act_on_element`, `wait_for_change` | Display actions, numbered accessibility trees, element actions, change waits |
 | Control | `request_help`, `wait_for_control`, `request_control`, `input_queue` | Ask for help, coordinate Takeover handback, inspect queued approvals |
 | Media & debug | `record_display`, `get_diagnostics`, `report_issue` | Record MP4 with audio, read build info, draft redacted bug reports |
+| Memory | `app_notes` | Read and record per-app notes on what works, by bundle id |
 
 Each session only drives its own display. Agents are guided in their use of the tools by the bundled [skill](skills/agent-screen/SKILL.md).
 

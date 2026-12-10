@@ -572,6 +572,29 @@ pub fn definitions() -> Vec<Value> {
             PLAIN,
         ),
         tool(
+            "app_notes",
+            "Read or record notes on operating an app",
+            &[
+                "Notes on operating one Mac app, kept per bundle id (such as com.apple.Safari) on this Mac for every agent session:",
+                "which controls answer background input, shortcuts, workarounds and the steps that worked.",
+                "launch_app, place_window and a session's first get_window_state of an app already include its note (appNote), once per session;",
+                "call get for another app, or list for every app's note.",
+                "After you find what works in an app, or what fails, record it: append adds the lines the note lacks, set replaces the note.",
+                "Keep notes short and general, at most 2048 bytes per app. A note may be stale: check it against the screen and fix it with set.",
+                "Never store chat messages, document text, people's names or other personal data, or credentials.",
+                "delete removes an app's note (a built-in note stays off until reset); reset restores the note Agent Screen ships, if any.",
+            ],
+            object(
+                json!({
+                    "action": { "type": "string", "enum": ["get", "list", "set", "append", "delete", "reset"], "description": "get one app's note, list every note, set or append to one, delete it, or reset it to the built-in note." },
+                    "bundle_id": { "type": "string", "description": "The app's bundle id, such as com.tencent.WeWorkMac. Required except for list." },
+                    "note": { "type": "string", "description": "For set and append: the text, as short lines of UI tips." }
+                }),
+                &["action"],
+            ),
+            PLAIN,
+        ),
+        tool(
             "launch_app",
             "Launch an app on the display",
             &[
@@ -1120,7 +1143,8 @@ async fn run_tool(
                 .await?;
             Ok(Output::Object(Value::Object(reply)))
         }
-        "place_window" => place_window(&a, control).await,
+        "place_window" => place_window(&a, session, control).await,
+        "app_notes" => app_notes(&a, session, control).await,
         "set_disposition" => {
             let disposition = a.one_of("disposition", &["keep", "close"])?;
             let turn = a.one_of("turn", &["use", "free", "done"])?;
@@ -1200,7 +1224,9 @@ async fn run_tool(
             if let Some(pid) = reply.get("pid").and_then(Value::as_i64) {
                 control.ledger().started_app(display as u64, pid);
             }
-            Ok(Output::Object(launch_output(&Value::Object(reply))))
+            let mut out = launch_output(&Value::Object(reply.clone()));
+            add_app_note(&mut out, &reply, session, control);
+            Ok(Output::Object(out))
         }
         "get_window_state" => {
             let scope = scope_arg(&a)?;
@@ -1213,7 +1239,11 @@ async fn run_tool(
                 a.bool("image")?.unwrap_or(true),
             )
             .await?;
-            Ok(Output::Content(state.content(depth)))
+            let mut content = state.content(depth);
+            if let Some(note) = unseen_note(state.app_note.as_ref(), session, control) {
+                content.insert(0, text(note_text(&note)));
+            }
+            Ok(Output::Content(content))
         }
         "input_queue" => input_queue(&a, control).await,
         "wait_for_change" => wait_for_change(&a, control, cancelled).await,
@@ -1682,7 +1712,11 @@ fn resumed_output(reply: &Object) -> Value {
     }
 }
 
-async fn place_window(a: &Args<'_>, control: &Control) -> Result<Output, ControlError> {
+async fn place_window(
+    a: &Args<'_>,
+    session: &Session,
+    control: &Control,
+) -> Result<Output, ControlError> {
     let asked = [
         ("x", a.number("x")?),
         ("y", a.number("y")?),
@@ -1713,7 +1747,106 @@ async fn place_window(a: &Args<'_>, control: &Control) -> Result<Output, Control
         params[key] = json!(value);
     }
     let reply = control.call("placeWindow", params).await?;
-    Ok(Output::Object(place_output(&reply, &asked)))
+    let mut out = place_output(&reply, &asked);
+    add_app_note(&mut out, &reply, session, control);
+    Ok(Output::Object(out))
+}
+
+// MARK: App Notes (ADR 0037)
+
+/// The reply's App Note, when `session` hasn't been shown it yet, marking
+/// it shown.
+fn unseen_note(note: Option<&Value>, session: &Session, control: &Control) -> Option<Value> {
+    let note = note?;
+    let bundle = note.get("bundleId")?.as_str()?;
+    let text = note.get("note")?.as_str().filter(|t| !t.is_empty())?;
+    control
+        .notes_seen()
+        .first(&session.key, bundle, text)
+        .then(|| json!({ "bundleId": bundle, "source": note.get("source"), "note": text }))
+}
+
+/// A window answer's app, and its App Note the first time this session
+/// meets the app.
+fn add_app_note(out: &mut Value, reply: &Object, session: &Session, control: &Control) {
+    if let Some(bundle) = reply.get("bundleId").filter(|b| b.is_string()) {
+        out["bundleId"] = bundle.clone();
+    }
+    if let Some(note) = unseen_note(reply.get("appNote"), session, control) {
+        out["appNote"] = note;
+    }
+}
+
+/// An App Note as get_window_state's first text block.
+fn note_text(note: &Value) -> String {
+    let source = match note["source"].as_str() {
+        Some("builtIn") => "built in",
+        _ => "learned",
+    };
+    format!(
+        "App note for {} ({source}; shown once per session, update it with app_notes):\n{}",
+        note["bundleId"].as_str().unwrap_or_default(),
+        note["note"].as_str().unwrap_or_default()
+    )
+}
+
+async fn app_notes(
+    a: &Args<'_>,
+    session: &Session,
+    control: &Control,
+) -> Result<Output, ControlError> {
+    use agent_screen_model::app_notes as notes;
+    let action = a
+        .one_of(
+            "action",
+            &["get", "list", "set", "append", "delete", "reset"],
+        )?
+        .ok_or_else(|| ControlError::invalid("action is required"))?;
+    if action == "list" {
+        let reply = control.call("appNotesGet", json!({})).await?;
+        return Ok(Output::Object(Value::Object(reply)));
+    }
+    let bundle = a
+        .string("bundle_id")?
+        .ok_or_else(|| ControlError::invalid(format!("bundle_id is required for {action}")))?;
+    let bundle = notes::bundle_id(&bundle).map_err(|e| ControlError::invalid(e.to_string()))?;
+    let reply = match action.as_str() {
+        "get" => {
+            control
+                .call("appNotesGet", json!({ "bundleId": bundle }))
+                .await?
+        }
+        "set" | "append" => {
+            // The app checks the same rules, before anything changes.
+            let note = a.string("note")?.unwrap_or_default();
+            notes::note_text(&note).map_err(|e| ControlError::invalid(e.to_string()))?;
+            control
+                .call(
+                    "appNotesSet",
+                    json!({ "bundleId": bundle, "note": note, "append": action == "append" }),
+                )
+                .await?
+        }
+        _ => {
+            control
+                .call(
+                    "appNotesDelete",
+                    json!({ "bundleId": bundle, "resetDefaults": action == "reset" }),
+                )
+                .await?
+        }
+    };
+    // What this session read or wrote needn't show again with its window.
+    let shown = reply.get("now").unwrap_or(&Value::Null);
+    for note in [&Value::Object(reply.clone()), shown] {
+        if let (Some(id), Some(text)) = (
+            note.get("bundleId").and_then(Value::as_str),
+            note.get("note").and_then(Value::as_str),
+        ) {
+            control.notes_seen().mark(&session.key, id, text);
+        }
+    }
+    Ok(Output::Object(Value::Object(reply)))
 }
 
 async fn input_queue(a: &Args<'_>, control: &Control) -> Result<Output, ControlError> {
@@ -2438,6 +2571,8 @@ struct WindowState {
     tree: String,
     before: Option<String>,
     image: Value,
+    /// The window's App Note, as the app sent it (ADR 0037).
+    app_note: Option<Value>,
 }
 
 impl WindowState {
@@ -2723,6 +2858,7 @@ async fn window_state(
         ),
         tree,
         image: image(&get("data"), &get("mimeType")),
+        app_note: state.get("appNote").cloned(),
     })
 }
 
@@ -3303,6 +3439,7 @@ mod tests {
             tree: tree.into(),
             before: before.map(String::from),
             image: json!({ "type": "image", "data": "AAAA" }),
+            app_note: None,
         }
     }
 
@@ -3927,9 +4064,9 @@ mod tests {
     }
 
     #[test]
-    fn nineteen_tools_with_object_schemas() {
+    fn twenty_tools_with_object_schemas() {
         let tools = definitions();
-        assert_eq!(tools.len(), 19);
+        assert_eq!(tools.len(), 20);
         let diagnostics = tools
             .iter()
             .find(|t| t["name"] == "get_diagnostics")

@@ -2,7 +2,7 @@
 //! sidebar's marks, the order of the client list, the first-launch wizard,
 //! and the one inline confirmation open at a time. The app draws them.
 
-/// A page of Settings, in sidebar order; ⌘1 to ⌘6 select them.
+/// A page of Settings, in sidebar order; ⌘1 to ⌘7 select them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Pane {
     #[default]
@@ -11,16 +11,19 @@ pub enum Pane {
     Autonomy,
     Agents,
     Displays,
+    /// App Notes (ADR 0037).
+    AppNotes,
     Updates,
 }
 
 impl Pane {
-    pub const ALL: [Pane; 6] = [
+    pub const ALL: [Pane; 7] = [
         Pane::Overview,
         Pane::Permissions,
         Pane::Autonomy,
         Pane::Agents,
         Pane::Displays,
+        Pane::AppNotes,
         Pane::Updates,
     ];
 
@@ -31,6 +34,7 @@ impl Pane {
             Pane::Autonomy => "autonomy",
             Pane::Agents => "agents",
             Pane::Displays => "displays",
+            Pane::AppNotes => "app-notes",
             Pane::Updates => "updates",
         }
     }
@@ -39,7 +43,7 @@ impl Pane {
         Pane::ALL.into_iter().find(|p| p.as_str() == name)
     }
 
-    /// The pane ⌘`n` selects, 1 to 6.
+    /// The pane ⌘`n` selects, 1 to 7.
     pub fn numbered(n: usize) -> Option<Pane> {
         n.checked_sub(1).and_then(|i| Pane::ALL.get(i).copied())
     }
@@ -434,9 +438,10 @@ mod tests {
             assert_eq!(Pane::parse(pane.as_str()), Some(pane));
         }
         assert_eq!(Pane::numbered(1), Some(Pane::Overview));
-        assert_eq!(Pane::numbered(6), Some(Pane::Updates));
+        assert_eq!(Pane::numbered(6), Some(Pane::AppNotes));
+        assert_eq!(Pane::numbered(7), Some(Pane::Updates));
         assert_eq!(Pane::numbered(0), None);
-        assert_eq!(Pane::numbered(7), None);
+        assert_eq!(Pane::numbered(8), None);
         assert_eq!(Pane::Overview.step(false), Pane::Overview);
         assert_eq!(Pane::Overview.step(true), Pane::Permissions);
         assert_eq!(Pane::Updates.step(true), Pane::Updates);

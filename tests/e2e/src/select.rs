@@ -16,6 +16,8 @@ pub const PATHS: &[(&str, &[Area])] = &[
     // The app.
     ("apps/macos/src/main.rs", &[]),
     ("apps/macos/src/state.rs", &[Settings, Autonomy, Displays]),
+    ("apps/macos/src/app_notes.rs", &[Settings, Elements]),
+    ("apps/macos/src/control/app_notes.rs", &[Settings, Elements]),
     ("apps/macos/src/mac/keychain.rs", &[Settings, Autonomy]),
     (
         "apps/macos/src/autonomy.rs",
@@ -145,6 +147,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/access.rs", &[WindowAccess]),
     ("crates/model/src/agent_browser.rs", &[Browser, AgentInput]),
     ("crates/model/src/alerts.rs", &[Windows]),
+    ("crates/model/src/app_notes.rs", &[Settings, Elements]),
     ("crates/model/src/app_turn.rs", &[AgentInput, Windows]),
     ("crates/model/src/arrangement.rs", &[Displays]),
     ("crates/model/src/assist.rs", &[Settings]),
