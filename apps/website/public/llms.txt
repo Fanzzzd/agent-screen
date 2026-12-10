@@ -1,6 +1,6 @@
 # Agent Screen
 
-> Give every AI agent its own screen. Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over. Ships on macOS 15+ today with Linux and Windows on the roadmap. Current release: 0.1.50 (2026-12-08).
+> Give every AI agent its own screen. Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over. Ships on macOS 15+ today with Linux and Windows on the roadmap. Current release: 0.1.51 (2026-12-10).
 
 - Website: https://agentscreen.app/
 - Full reference for agents and AI search: https://agentscreen.app/llms-full.txt

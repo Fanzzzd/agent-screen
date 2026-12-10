@@ -3,7 +3,7 @@
 // A /media/, /styles.css or /analytics.js URL with ?v= names one version of the file
 // (scripts/version-media.mjs writes them), so browsers may keep it for a year.
 // /ingest/ forwards the site's cookie-free analytics to PostHog's EU region (public/analytics.js).
-const LATEST = "0.1.50";
+const LATEST = "0.1.51";
 const LATEST_DMG = `https://github.com/Fanzzzd/agent-screen/releases/download/v${LATEST}/AgentScreen-${LATEST}.dmg`;
 const VERSIONED = "public, max-age=31536000, immutable";
 const DAY_CACHE = "public, max-age=86400";

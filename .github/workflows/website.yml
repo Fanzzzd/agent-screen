@@ -1,0 +1,129 @@
+# Checks apps/website on pull requests and deploys it to Cloudflare Workers on
+# pushes to main. App releases stay on knope + .changeset (release.yml); the
+# website deploys continuously when its own files change and after a release
+# updates the pinned /download version.
+#
+# Secrets, in the `website` environment, which is limited to main:
+# - CLOUDFLARE_API_TOKEN: Cloudflare API token with Workers Scripts Edit access
+#   for account 02f00bd6bcd6b515d4dac565f620d92c (apps/website/wrangler.jsonc).
+name: Website
+
+on:
+  pull_request:
+    paths:
+      - "apps/website/**"
+      - "skills/agent-screen/SKILL.md"
+      - ".github/workflows/website.yml"
+  push:
+    branches: [main]
+    paths:
+      - "apps/website/**"
+      - "skills/agent-screen/SKILL.md"
+      - ".github/workflows/website.yml"
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: "Deploy apps/website to Cloudflare Workers"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: website-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Website checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --filter website...
+      - name: Check media versions, download version and SKILL.md
+        run: node apps/website/scripts/version-media.mjs --check
+      - name: Check Worker and analytics syntax
+        run: |
+          node --check apps/website/src/index.js
+          node --check apps/website/public/analytics.js
+      - name: Test website scripts
+        run: node --test apps/website/scripts/set-release-version.test.mjs
+      - name: Dry-run Wrangler bundle
+        run: pnpm --dir apps/website exec wrangler deploy --dry-run
+
+  deploy:
+    name: Deploy to Cloudflare Workers
+    needs: check
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.deploy)
+    runs-on: ubuntu-latest
+    environment: website
+    concurrency:
+      group: website-deploy
+      cancel-in-progress: false
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --filter website...
+      - name: Deploy Worker and static assets
+        env:
+          CI: "1"
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: pnpm --dir apps/website run deploy
+
+      - name: Smoke check live endpoints
+        run: |
+          set -euo pipefail
+          latest="$(awk -F'"' '/^const LATEST = / { print $2; exit }' apps/website/src/index.js)"
+          test -n "$latest"
+
+          # Apex serves 200 with HSTS.
+          home_headers="$(curl -fsSI --retry 3 https://agentscreen.app/)"
+          echo "$home_headers" | grep -qi '^strict-transport-security:'
+
+          # /404 returns HTTP 404 (not 200).
+          status_404="$(curl -sS -o /dev/null -w '%{http_code}' https://agentscreen.app/404)"
+          [[ "$status_404" == "404" ]] || { echo "::error::/404 returned $status_404"; exit 1; }
+
+          # /download redirects 302 to the pinned DMG.
+          dl_headers="$(curl -sSI https://agentscreen.app/download)"
+          echo "$dl_headers" | grep -qE '^HTTP/[0-9.]+ 302'
+          echo "$dl_headers" | grep -qi "AgentScreen-${latest}\.dmg"
+
+          # Byte ranges work on /media/ (required by Safari).
+          status_range="$(curl -sS -o /dev/null -w '%{http_code}' -r 0-1023 https://agentscreen.app/media/compare-display.mp4)"
+          [[ "$status_range" == "206" ]] || { echo "::error::/media/ range request returned $status_range"; exit 1; }
+
+      - name: Notify IndexNow (best effort)
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const sitemap = fs.readFileSync("apps/website/public/sitemap.xml", "utf8");
+            const urls = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
+            const key = "2bb31b40b4644233a22f593ba335e60f";
+            fetch("https://api.indexnow.org/indexnow", {
+              method: "POST",
+              headers: { "content-type": "application/json; charset=utf-8" },
+              body: JSON.stringify({
+                host: "agentscreen.app",
+                key,
+                keyLocation: `https://agentscreen.app/${key}.txt`,
+                urlList: urls,
+              }),
+            })
+              .then((r) => console.log("IndexNow status:", r.status, "urls:", urls.length))
+              .catch((e) => console.log("::warning::IndexNow ping failed:", e.message));
+          '

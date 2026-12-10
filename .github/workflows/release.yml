@@ -414,3 +414,51 @@ jobs:
           done
           echo "::error::Could not refresh nightly appcast.xml cleanly after 5 attempts"
           exit 1
+
+  # Updates apps/website's pinned /download DMG version only after the release
+  # assets and Homebrew tap are live, so /download never redirects to a 404.
+  # Pushing with RELEASE_DEPLOY_KEY triggers website.yml to deploy the update;
+  # release-decision.sh skips this commit because v<version> is already tagged.
+  sync-website:
+    needs: [build, publish]
+    if: github.event_name != 'workflow_dispatch' || inputs.publish
+    runs-on: ubuntu-latest
+    environment: release
+    concurrency:
+      group: release-sync-website
+      cancel-in-progress: false
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: main
+          fetch-depth: 0
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
+      - name: Update website download version and push to main
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          today="$(date -u +%Y-%m-%d)"
+          for attempt in 1 2 3 4 5; do
+            git fetch origin main
+            git reset --hard origin/main
+            node apps/website/scripts/set-release-version.mjs "$VERSION" "$today"
+            node apps/website/scripts/version-media.mjs --check
+            if git diff --quiet apps/website; then
+              echo "Website already points at v$VERSION."
+              exit 0
+            fi
+            git add apps/website/src/index.js apps/website/public/index.html apps/website/public/llms.txt apps/website/public/llms-full.txt
+            git commit -m "chore(website): update download to v$VERSION"
+            if git push origin HEAD:main; then
+              echo "Pushed website version bump for v$VERSION; website.yml will deploy it."
+              exit 0
+            fi
+            echo "Push to main raced with another commit (attempt $attempt); retrying..."
+            sleep 5
+          done
+          echo "::error::Could not push website version update for v$VERSION after 5 attempts"
+          exit 1
