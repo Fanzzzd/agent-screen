@@ -2,16 +2,25 @@
 //! iPhone USB (WebDriverAgent), macOS iPhone Mirroring, and iOS Simulators.
 
 pub mod android;
+pub(crate) mod driver;
+pub(crate) mod exec;
 pub mod frame;
+pub(crate) mod hub;
 pub(crate) mod ios_capture;
+pub(crate) mod ios_cd;
 pub mod ios_mirroring;
 pub mod ios_sim;
 pub mod ios_usb;
 pub mod remote;
+pub(crate) mod runtime;
 pub mod scrcpy;
+pub(crate) mod setup;
 pub mod stream;
+pub(crate) mod synthetic;
+pub(crate) mod viewer_input;
 pub mod wda;
 pub mod window_input;
+pub(crate) mod xcode;
 
 use agent_screen_model::phone::{PhoneId, PhoneInfo, PhonePlatform, ScrollDirection};
 use agent_screen_model::phone_tree::{PhoneNode, PhoneTree};
@@ -2039,6 +2048,7 @@ mod tests {
         let info = PhoneInfo {
             id: "ios-sim:udid-1".into(),
             platform: PhonePlatform::IosSimulator,
+            route: agent_screen_model::phone::PhoneRoute::IosSimulator,
             name: "iPhone 16 (Simulator)".into(),
             serial: "udid-1".into(),
             os_version: Some("iOS 18.2".into()),
@@ -2121,6 +2131,7 @@ mod tests {
         let info = PhoneInfo {
             id: "ios-usb:udid-1".into(),
             platform: PhonePlatform::IosUsb,
+            route: agent_screen_model::phone::PhoneRoute::IosWda,
             name: "iPhone".into(),
             serial: "udid-1".into(),
             os_version: None,
@@ -2203,6 +2214,7 @@ mod tests {
         let info = PhoneInfo {
             id: "ios-usb:udid-scroll".into(),
             platform: PhonePlatform::IosUsb,
+            route: agent_screen_model::phone::PhoneRoute::IosWda,
             name: "iPhone".into(),
             serial: "udid-scroll".into(),
             os_version: None,

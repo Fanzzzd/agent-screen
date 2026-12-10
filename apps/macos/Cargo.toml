@@ -19,9 +19,10 @@ agent-screen-model = { path = "../../crates/model" }
 serde_json = "1"
 anyhow = "1"
 base64 = "0.22"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "fs"] }
 log = "0.4"
 regex = "1"
+uuid = { version = "1", features = ["v4"] }
 agent-screen-mcp = { path = "../../crates/mcp" }
 agent-screen-colorsync = { path = "../../crates/colorsync" }
 agent-screen-store = { path = "../../crates/store" }
@@ -29,6 +30,16 @@ idevice = { version = "0.1.68", default-features = false, features = [
     "ring",
     "usbmuxd",
     "tcp",
+    "pair",
+    "amfi",
+    "cryptexd",
+    "mobile_image_mounter",
+    "tss",
+    "core_device",
+    "core_device_proxy",
+    "tunnel_tcp_stack",
+    "rsd",
+    "display_stream",
     "wda",
     "xctest",
     "installation_proxy",

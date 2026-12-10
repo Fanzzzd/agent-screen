@@ -727,6 +727,7 @@ pub fn discover() -> Vec<PhoneInfo> {
             PhoneInfo {
                 id: ios_usb_id(&dev.udid),
                 platform: PhonePlatform::IosUsb,
+                route: agent_screen_model::phone::PhoneRoute::IosWda,
                 name: dev.name,
                 serial: dev.udid,
                 os_version: dev.os_version,
@@ -3423,6 +3424,7 @@ mod tests {
         let info = PhoneInfo {
             id: ios_usb_id(&serial),
             platform: PhonePlatform::IosUsb,
+            route: agent_screen_model::phone::PhoneRoute::IosWda,
             name: "Test iPhone".into(),
             serial,
             os_version: Some("iOS 18.4".into()),

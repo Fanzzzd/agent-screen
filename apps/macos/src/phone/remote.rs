@@ -917,6 +917,7 @@ fn merge_remote_android_with<D, C, R>(
             all.push(PhoneInfo {
                 id,
                 platform: PhonePlatform::Android,
+                route: agent_screen_model::phone::PhoneRoute::AdbEndpoint,
                 name: ep.display_name(),
                 serial: ep.serial(),
                 os_version: None,
@@ -1068,6 +1069,7 @@ pub(super) fn merge_remote_android(all: &mut Vec<PhoneInfo>) {
             all.push(PhoneInfo {
                 id,
                 platform: PhonePlatform::Android,
+                route: agent_screen_model::phone::PhoneRoute::AdbEndpoint,
                 name: ep.display_name(),
                 serial: ep.serial(),
                 os_version: None,
@@ -1098,6 +1100,7 @@ pub(super) fn discover_remote_ios() -> Vec<PhoneInfo> {
         PhoneInfo {
             id,
             platform: PhonePlatform::IosUsb,
+            route: agent_screen_model::phone::PhoneRoute::IosWdaEndpoint,
             name: ep.display_name(),
             serial,
             os_version: None,
@@ -2453,6 +2456,7 @@ mod tests {
             PhoneInfo {
                 id: ep_offline.phone_id(),
                 platform: PhonePlatform::Android,
+                route: agent_screen_model::phone::PhoneRoute::AdbEndpoint,
                 name: "Pixel 8".into(),
                 serial: "10.223.1.5:5555".into(),
                 os_version: None,
@@ -2464,6 +2468,7 @@ mod tests {
             PhoneInfo {
                 id: "android:10.223.1.9:5555".into(),
                 platform: PhonePlatform::Android,
+                route: agent_screen_model::phone::PhoneRoute::Adb,
                 name: "Pixel 9".into(),
                 serial: "10.223.1.9:5555".into(),
                 os_version: Some("Android 15".into()),
@@ -2496,6 +2501,7 @@ mod tests {
                     vec![PhoneInfo {
                         id: ep_offline.phone_id(),
                         platform: PhonePlatform::Android,
+                        route: agent_screen_model::phone::PhoneRoute::AdbEndpoint,
                         name: "Pixel 8".into(),
                         serial: "10.223.1.5:5555".into(),
                         os_version: Some("Android 15".into()),

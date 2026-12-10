@@ -165,6 +165,7 @@ pub fn discover() -> Vec<PhoneInfo> {
             vec![PhoneInfo {
                 id: iphone_mirroring_id("default"),
                 platform: PhonePlatform::IphoneMirroring,
+                route: agent_screen_model::phone::PhoneRoute::IphoneMirroring,
                 name,
                 serial: BUNDLE_ID.to_string(),
                 os_version: None,
@@ -177,6 +178,7 @@ pub fn discover() -> Vec<PhoneInfo> {
         None => vec![PhoneInfo {
             id: iphone_mirroring_id("default"),
             platform: PhonePlatform::IphoneMirroring,
+            route: agent_screen_model::phone::PhoneRoute::IphoneMirroring,
             name: "iPhone Mirroring".to_string(),
             serial: BUNDLE_ID.to_string(),
             os_version: None,

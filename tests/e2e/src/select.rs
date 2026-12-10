@@ -189,7 +189,11 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/passthrough.rs", &[ViewerInput, Viewer]),
     ("crates/model/src/peek.rs", &[Peek]),
     ("crates/model/src/phone.rs", &[Phones]),
+    ("crates/model/src/phone_caps.rs", &[Phones]),
     ("crates/model/src/phone_tree.rs", &[Phones]),
+    ("crates/model/src/ios_coredevice.rs", &[Phones]),
+    ("crates/model/src/stream_policy.rs", &[Phones]),
+    ("crates/model/src/touch_scroll.rs", &[Phones]),
     ("crates/model/src/remote_phone.rs", &[Phones]),
     ("crates/model/src/wda.rs", &[Phones]),
     (

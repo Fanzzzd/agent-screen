@@ -105,11 +105,89 @@ pub fn ios_sim_id(udid: &str) -> PhoneId {
     format!("ios-sim:{udid}")
 }
 
+/// Specific transport/backend route selected for a discovered phone (ADR 0037).
+///
+/// Unlike [`PhonePlatform`], which names the user-facing device family and
+/// identity prefix (`android:`, `ios-usb:`, `ios-mirror:`, `ios-sim:`),
+/// `PhoneRoute` names the exact backend adapter that owns discovery, streaming,
+/// capabilities, setup, and input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PhoneRoute {
+    /// USB, emulator, or wireless ADB discovered directly from ADB.
+    Adb,
+    /// Saved remote Android endpoint managed by Agent Screen (`host:port`).
+    AdbEndpoint,
+    /// Physical USB iPhone/iPad running iOS/iPadOS 27+ via CoreDevice (`displayservice` + `dtuhidd`).
+    IosCoreDevice,
+    /// Physical USB iPhone/iPad running iOS 17–26 via WebDriverAgent over usbmuxd.
+    IosWda,
+    /// Saved remote WDA endpoint (`remote://host:port`).
+    IosWdaEndpoint,
+    /// Physical USB iPhone/iPad not yet paired or unlocked (route not decided yet).
+    IosUsbPending,
+    /// macOS iPhone Mirroring (`com.apple.ScreenContinuity`).
+    IphoneMirroring,
+    /// Xcode iOS Simulator (`simctl` + `Simulator.app`).
+    IosSimulator,
+    /// Synthetic test phone registered via `debugRegisterPhone`.
+    Synthetic,
+}
+
+impl PhoneRoute {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Adb => "adb",
+            Self::AdbEndpoint => "adb_endpoint",
+            Self::IosCoreDevice => "ios_coredevice",
+            Self::IosWda => "ios_wda",
+            Self::IosWdaEndpoint => "ios_wda_endpoint",
+            Self::IosUsbPending => "ios_usb_pending",
+            Self::IphoneMirroring => "iphone_mirroring",
+            Self::IosSimulator => "ios_simulator",
+            Self::Synthetic => "synthetic",
+        }
+    }
+
+    pub fn is_remote(self) -> bool {
+        matches!(self, Self::AdbEndpoint | Self::IosWdaEndpoint)
+    }
+
+    pub fn platform(self) -> Option<PhonePlatform> {
+        match self {
+            Self::Adb | Self::AdbEndpoint => Some(PhonePlatform::Android),
+            Self::IosCoreDevice | Self::IosWda | Self::IosWdaEndpoint | Self::IosUsbPending => {
+                Some(PhonePlatform::IosUsb)
+            }
+            Self::IphoneMirroring => Some(PhonePlatform::IphoneMirroring),
+            Self::IosSimulator => Some(PhonePlatform::IosSimulator),
+            Self::Synthetic => None,
+        }
+    }
+
+    /// Default route for a `(platform, serial)` pair when no explicit CoreDevice
+    /// or synthetic route is specified.
+    pub fn default_for(platform: PhonePlatform, serial: &str) -> Self {
+        match platform {
+            PhonePlatform::Android => Self::Adb,
+            PhonePlatform::IosUsb => {
+                if crate::remote_phone::is_remote_ios_serial(serial) {
+                    Self::IosWdaEndpoint
+                } else {
+                    Self::IosWda
+                }
+            }
+            PhonePlatform::IphoneMirroring => Self::IphoneMirroring,
+            PhonePlatform::IosSimulator => Self::IosSimulator,
+        }
+    }
+}
+
 /// Static + probed metadata of a discovered phone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PhoneInfo {
     pub id: PhoneId,
     pub platform: PhonePlatform,
+    pub route: PhoneRoute,
     pub name: String,
     pub serial: String,
     pub os_version: Option<String>,
@@ -131,7 +209,7 @@ impl PhoneInfo {
 
     pub fn platform_label_en(&self) -> &'static str {
         if self.platform == PhonePlatform::IosUsb
-            && crate::remote_phone::is_remote_ios_serial(&self.serial)
+            && (self.route.is_remote() || crate::remote_phone::is_remote_ios_serial(&self.serial))
         {
             "iPhone (Remote)"
         } else {
@@ -141,7 +219,7 @@ impl PhoneInfo {
 
     pub fn platform_label_zh(&self) -> &'static str {
         if self.platform == PhonePlatform::IosUsb
-            && crate::remote_phone::is_remote_ios_serial(&self.serial)
+            && (self.route.is_remote() || crate::remote_phone::is_remote_ios_serial(&self.serial))
         {
             "iPhone（远程）"
         } else {
@@ -3067,6 +3145,7 @@ mod tests {
         PhoneSession::new(PhoneInfo {
             id: id.into(),
             platform,
+            route: PhoneRoute::default_for(platform, id),
             name: name.into(),
             serial: id.into(),
             os_version: None,
@@ -3250,6 +3329,7 @@ mod tests {
         PhoneInfo {
             id: android_id(serial),
             platform: PhonePlatform::Android,
+            route: PhoneRoute::Adb,
             name: if physical {
                 "Pixel 9"
             } else {
@@ -4210,6 +4290,7 @@ mod tests {
         let usb = PhoneInfo {
             id: "ios-usb:udid-1".into(),
             platform: PhonePlatform::IosUsb,
+            route: PhoneRoute::IosWda,
             name: "My iPhone".into(),
             serial: "udid-1".into(),
             os_version: Some("18.0".into()),
@@ -4221,6 +4302,7 @@ mod tests {
         let mirroring = PhoneInfo {
             id: "ios-mirroring:1".into(),
             platform: PhonePlatform::IphoneMirroring,
+            route: PhoneRoute::IphoneMirroring,
             name: "My iPhone".into(),
             serial: "1".into(),
             os_version: Some("18.0".into()),
@@ -4253,6 +4335,7 @@ mod tests {
         let mirroring = PhoneInfo {
             id: "ios-mirroring:1".into(),
             platform: PhonePlatform::IphoneMirroring,
+            route: PhoneRoute::IphoneMirroring,
             name: "My iPhone".into(),
             serial: "1".into(),
             os_version: Some("18.0".into()),
@@ -4264,6 +4347,7 @@ mod tests {
         let usb = PhoneInfo {
             id: "ios-usb:udid-1".into(),
             platform: PhonePlatform::IosUsb,
+            route: PhoneRoute::IosWda,
             name: "My iPhone".into(),
             serial: "udid-1".into(),
             os_version: Some("18.0".into()),
@@ -4312,6 +4396,7 @@ mod tests {
         let placeholder = PhoneInfo {
             id: "iphone-mirroring:default".into(),
             platform: PhonePlatform::IphoneMirroring,
+            route: PhoneRoute::IphoneMirroring,
             name: "iPhone Mirroring".into(),
             serial: "com.apple.ScreenContinuity".into(),
             os_version: None,
@@ -4323,6 +4408,7 @@ mod tests {
         let usb = PhoneInfo {
             id: "ios-usb:udid-other".into(),
             platform: PhonePlatform::IosUsb,
+            route: PhoneRoute::IosWda,
             name: "Work iPhone".into(),
             serial: "udid-other".into(),
             os_version: Some("18.0".into()),
@@ -4357,6 +4443,7 @@ mod tests {
         let mirroring_open = PhoneInfo {
             id: "iphone-mirroring:default".into(),
             platform: PhonePlatform::IphoneMirroring,
+            route: PhoneRoute::IphoneMirroring,
             name: "iPhone Mirroring (My iPhone)".into(),
             serial: "com.apple.ScreenContinuity".into(),
             os_version: None,
@@ -4374,6 +4461,7 @@ mod tests {
         let usb = PhoneInfo {
             id: "ios-usb:udid-1".into(),
             platform: PhonePlatform::IosUsb,
+            route: PhoneRoute::IosWda,
             name: "My iPhone".into(),
             serial: "udid-1".into(),
             os_version: Some("18.0".into()),
@@ -4631,6 +4719,7 @@ mod tests {
         let ipad = PhoneInfo {
             id: "ios-usb:ipad-1".into(),
             platform: PhonePlatform::IosUsb,
+            route: PhoneRoute::IosWda,
             name: "My iPhone".into(),
             serial: "ipad-1".into(),
             os_version: Some("iPadOS 18.0".into()),
@@ -4653,6 +4742,7 @@ mod tests {
         let info = PhoneInfo {
             id: "android:emu-5554".into(),
             platform: PhonePlatform::Android,
+            route: PhoneRoute::Adb,
             name: "Pixel".into(),
             serial: "emu-5554".into(),
             os_version: Some("15".into()),
@@ -4761,6 +4851,7 @@ mod tests {
         let info = PhoneInfo {
             id: android_id("SER1"),
             platform: PhonePlatform::Android,
+            route: PhoneRoute::Adb,
             name: "Pixel".into(),
             serial: "SER1".into(),
             os_version: Some("15".into()),
@@ -4810,6 +4901,7 @@ mod tests {
         let info = PhoneInfo {
             id: ios_usb_id("UDID-1"),
             platform: PhonePlatform::IosUsb,
+            route: PhoneRoute::IosWda,
             name: "iPhone".into(),
             serial: "UDID-1".into(),
             os_version: Some("18.2".into()),

@@ -614,6 +614,7 @@ pub fn discover() -> Vec<PhoneInfo> {
         phones.push(PhoneInfo {
             id: android_id(&dev.serial),
             platform: PhonePlatform::Android,
+            route: agent_screen_model::phone::PhoneRoute::Adb,
             name,
             serial: dev.serial,
             os_version,

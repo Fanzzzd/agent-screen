@@ -16,6 +16,8 @@
 //!   back to `screencap -p` polling (retrying scrcpy every 15 s) when the
 //!   server can't start.
 
+pub(crate) mod tiers;
+
 use super::frame::{self, WarnThrottle};
 use super::ios_capture::{self, CameraAuth, CaptureErrorKind, CaptureStartError, IosUsbCapture};
 use super::{android, ios_mirroring, ios_sim, ios_usb, scrcpy};
@@ -1101,6 +1103,7 @@ impl PhoneStreams {
                 info: PhoneInfo {
                     id: id.clone(),
                     platform: PhonePlatform::Android,
+                    route: agent_screen_model::phone::PhoneRoute::Adb,
                     name: id.clone(),
                     serial: String::new(),
                     os_version: None,
@@ -1144,6 +1147,7 @@ impl PhoneStreams {
                 info: PhoneInfo {
                     id: id.clone(),
                     platform: PhonePlatform::Android,
+                    route: agent_screen_model::phone::PhoneRoute::Adb,
                     name: id.clone(),
                     serial: String::new(),
                     os_version: None,
@@ -3149,6 +3153,7 @@ mod tests {
         PhoneInfo {
             id: id.to_string(),
             platform: PhonePlatform::IosUsb,
+            route: agent_screen_model::phone::PhoneRoute::IosWda,
             name: "iPhone".to_string(),
             serial: "udid-1".to_string(),
             os_version: None,

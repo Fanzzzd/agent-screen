@@ -126,6 +126,7 @@ pub(super) async fn handle(
             let info = agent_screen_model::phone::PhoneInfo {
                 id: id.clone(),
                 platform,
+                route: agent_screen_model::phone::PhoneRoute::Synthetic,
                 name,
                 serial: id.clone(),
                 os_version: p.string("osVersion").or_else(|| Some("Android 15".into())),
@@ -160,6 +161,15 @@ pub(super) async fn handle(
             });
             Ok(json!({ "phoneId": id }))
         }
+        "debugIosCd" => {
+            let op = p.string("op").unwrap_or_else(|| "status".into());
+            let args = p.0.clone();
+            let res = off(cx, move || crate::phone::ios_cd::debug_handle(&op, &args)).await;
+            res.map_err(ControlError::invalid)
+        }
+        "debugPhoneViewerPointer" => Err(ControlError::invalid(
+            "debugPhoneViewerPointer is not wired yet (Phase 3b)",
+        )),
         "debugPhoneActions" => {
             let id = p
                 .string("phoneId")

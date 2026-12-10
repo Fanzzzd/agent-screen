@@ -103,6 +103,7 @@ pub fn discover() -> Vec<PhoneInfo> {
             PhoneInfo {
                 id: ios_sim_id(&e.udid),
                 platform: PhonePlatform::IosSimulator,
+                route: agent_screen_model::phone::PhoneRoute::IosSimulator,
                 name: format!("{} (Simulator)", e.name),
                 serial: e.udid,
                 os_version: e.os_version,
