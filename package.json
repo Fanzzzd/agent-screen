@@ -4,9 +4,10 @@
   "packageManager": "pnpm@10.5.2",
   "scripts": {
     "check": "turbo run check:rust",
+    "check:lines": ".github/scripts/check-file-lines.py",
     "dev": "turbo run dev",
     "deploy": "turbo run deploy",
-    "check:rust": "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"
+    "check:rust": ".github/scripts/check-file-lines.py && cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"
   },
   "devDependencies": {
     "turbo": "^2.11.10"

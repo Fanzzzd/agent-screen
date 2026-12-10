@@ -23,6 +23,7 @@ This file is for agents working on Agent Screen's code. `docs/agents/AGENTS.md` 
 - UI copy: `t("English", "中文")` or `tf!(…)` at the call site, both languages every time. Text sent to agents and log lines are English only.
 - Test-only control methods (`debugShow`, `debugTakeover`, …) sit behind `debug_methods()`. Give every new UI surface a `debugShow` entry so scripts can drive it without a real click. List each new method in `debug_gate::METHODS`, and each new surface in its preview or consent list, with its reach (ADR 0036); an unlisted one answers only on `e2e`.
 - App state is a `Record` in `crates/store` (ADR 0035); add no JSON state file. Settings that grant agents more are sealed (ADR 0036), and no CLI or debug method outside the `e2e` instance writes them.
+- Source files outside `vendor/` must stay at or below 800 lines, enforced by `.github/scripts/check-file-lines.py` (with `rustfmt.toml` and `clippy.toml` at the repo root). Split growing files along `CONTEXT.md` domain seams rather than slicing mechanically by line count, and extract large `#[cfg(test)]` suites into dedicated test modules. Never add entries to or raise budgets in `.github/scripts/file-lines-ratchet.txt`; after shrinking or finishing a ratcheted file, run `.github/scripts/check-file-lines.py --tighten`.
 
 ## Testing on this Mac
 
@@ -42,7 +43,7 @@ The developer's Agent Screen, AeroSpace and apps are running while you work.
 Before committing, run what CI runs:
 
 ```sh
-pnpm check   # cargo fmt --all --check, clippy -D warnings, cargo test --workspace
+pnpm check   # <= 800-line check, cargo fmt --all --check, clippy -D warnings, cargo test --workspace
 ```
 
 The test scripts are Rust too, in `tests/e2e` (see `docs/DEVELOPMENT.md`, Test). Clippy covers them; CI doesn't run them, since they need a Mac with the app's grants.

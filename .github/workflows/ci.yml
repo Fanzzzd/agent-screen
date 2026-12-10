@@ -35,6 +35,10 @@ jobs:
       # rust-toolchain.toml pins the version; rustup installs it on first use.
       - run: rustup show active-toolchain
       - run: cargo fmt --all --check
+      - name: Does every source file stay within the 800-line limit?
+        run: .github/scripts/check-file-lines.py
+      - name: Do the source file line-limit rules hold?
+        run: .github/scripts/test-file-lines.sh
 
       # knope's single [package] is named default. Any other key leaves the
       # change out of the release without an error (0.1.18 and 0.1.19 lost

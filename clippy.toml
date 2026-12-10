@@ -1,0 +1,7 @@
+# Modularity and readability thresholds for clippy.
+# Source-file length (<= 800 lines) is enforced separately by
+# .github/scripts/check-file-lines.py.
+too-many-lines-threshold = 120
+too-many-arguments-threshold = 7
+cognitive-complexity-threshold = 25
+type-complexity-threshold = 250

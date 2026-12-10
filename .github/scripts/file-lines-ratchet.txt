@@ -1,0 +1,83 @@
+# Decreasing line-count ratchet for legacy files > 800 lines.
+# Format: <max_lines> <repo_relative_path>
+#
+# Rules:
+# - Never add new entries or increase any number here.
+# - New and unratcheted source files must stay <= 800 lines.
+# - After splitting or shrinking a listed file, run:
+#     .github/scripts/check-file-lines.py --tighten
+18647 apps/macos/src/control/agent.rs
+2072 apps/macos/src/control/debug.rs
+1143 apps/macos/src/control/phone.rs
+1055 apps/macos/src/control/server.rs
+4150 apps/macos/src/control/shared_app.rs
+839 apps/macos/src/control/turn.rs
+2162 apps/macos/src/control/values.rs
+3585 apps/macos/src/core.rs
+2304 apps/macos/src/input_queue.rs
+1392 apps/macos/src/loan.rs
+881 apps/macos/src/mac/aerospace.rs
+1449 apps/macos/src/mac/app.rs
+3028 apps/macos/src/mac/armed_hold.rs
+4048 apps/macos/src/mac/ax.rs
+1085 apps/macos/src/mac/catch.rs
+1223 apps/macos/src/mac/cg.rs
+1906 apps/macos/src/mac/devtools.rs
+2023 apps/macos/src/mac/display.rs
+3757 apps/macos/src/mac/ime.rs
+5028 apps/macos/src/mac/input.rs
+2595 apps/macos/src/mac/native.rs
+2857 apps/macos/src/mac/real_input.rs
+2385 apps/macos/src/mac/recording.rs
+985 apps/macos/src/mac/screenshot.rs
+1078 apps/macos/src/mac/shared_app.rs
+3341 apps/macos/src/mac/viewer_input.rs
+2677 apps/macos/src/mac/windows.rs
+1027 apps/macos/src/main.rs
+2009 apps/macos/src/phone/ios_usb.rs
+1536 apps/macos/src/phone/mod.rs
+1605 apps/macos/src/phone/scrcpy.rs
+1536 apps/macos/src/phone/stream.rs
+1891 apps/macos/src/ui/displays.rs
+1355 apps/macos/src/ui/help_card.rs
+1636 apps/macos/src/ui/peek.rs
+1268 apps/macos/src/ui/queue_card.rs
+1046 apps/macos/src/ui/setup/mod.rs
+11595 apps/macos/src/ui/shell.rs
+1002 apps/macos/src/ui/stream.rs
+3000 apps/macos/src/ui/viewer.rs
+1326 apps/macos/src/web/mod.rs
+818 crates/mcp/src/install/mod.rs
+910 crates/mcp/src/ledger.rs
+1109 crates/mcp/src/pipe.rs
+1080 crates/mcp/src/report.rs
+4828 crates/mcp/src/tools.rs
+1586 crates/mcp/tests/queue_adapter.rs
+2893 crates/model/src/arrangement.rs
+1510 crates/model/src/autonomy.rs
+947 crates/model/src/direct_input.rs
+1706 crates/model/src/held.rs
+3813 crates/model/src/input_queue.rs
+1686 crates/model/src/landing.rs
+1183 crates/model/src/launch.rs
+4688 crates/model/src/model.rs
+1216 crates/model/src/new_window.rs
+834 crates/model/src/passthrough.rs
+4399 crates/model/src/phone.rs
+861 crates/model/src/phone_tree.rs
+818 crates/model/src/popup_hold.rs
+849 crates/model/src/real_click.rs
+838 crates/model/src/regather.rs
+2082 crates/model/src/report.rs
+1495 crates/model/src/request.rs
+860 crates/model/src/screen_edge.rs
+1147 crates/model/src/shared_app.rs
+1135 crates/model/src/takeover_end.rs
+1181 crates/model/src/uc.rs
+3626 crates/model/src/window_turn.rs
+1357 crates/store/src/lib.rs
+850 tests/e2e/src/bin/agentbrowser.rs
+1467 tests/e2e/src/bin/sharedbrowser.rs
+2651 tests/e2e/src/lib.rs
+863 tests/e2e/src/select.rs
+947 tests/e2e/src/visual.rs
