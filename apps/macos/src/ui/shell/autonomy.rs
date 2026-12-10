@@ -1,0 +1,556 @@
+use super::Shell;
+use crate::i18n::t;
+use crate::mac::native;
+use crate::mac::update;
+use crate::model::DisplayId;
+use crate::ui::displays::Displays;
+use crate::ui::input_bar;
+use crate::ui::recordings::Recordings;
+use crate::ui::setup;
+use agent_screen_model::glow::{self, Glow};
+use gpui::{
+    App, AppContext, Context, Task, TitlebarOptions, WindowBounds, WindowKind, WindowOptions,
+    point, px, size,
+};
+use std::time::{Duration, Instant};
+
+impl Shell {
+    /// Show the Red Glow as the Input Queue, a Keyboard Borrow, a front
+    /// hold and a preview call for (`agent_screen_model::glow`). Returns
+    /// whether every user screen shows it, as real input may run only then.
+    pub fn sync_glow(&mut self, cx: &mut Context<Self>) -> bool {
+        self.sync_glow_result(cx).covered
+    }
+
+    pub(super) fn sync_glow_result(&mut self, cx: &mut Context<Self>) -> native::GlowShown {
+        use agent_screen_model::input_queue::Status;
+        let core = self.core.read(cx);
+        let input = &core.input_queue;
+        let facts = glow::Facts {
+            grant_open: input.queue.grant().is_some(),
+            loan: self.loan_running
+                || input
+                    .queue
+                    .active()
+                    .is_some_and(|r| matches!(r.status, Status::Running | Status::Stopping(_))),
+            restoring: self.restoring,
+            // From the workers: one can still type after its display ended.
+            keyboard_borrow: crate::mac::ime::borrowing(),
+            front_hold: input.hold().is_some(),
+            preview: self.glow_preview.map(|(glow, _)| glow),
+        };
+        let state = glow::state(&facts);
+        if state != self.glow {
+            log::info!(
+                "red glow: {} -> {} ({facts:?})",
+                self.glow.name(),
+                state.name()
+            );
+            if state == Glow::Off
+                && let Some(at) = self.glow_stop_at.take()
+            {
+                self.glow_stop_to_off = Some(at.elapsed());
+            }
+            self.glow = state;
+        }
+        let shown = native::show_glow(state);
+        self.auto_lead
+            .sync(state, shown.covered, shown.fresh, Instant::now());
+        if self.loan_running && self.core.read(cx).input_queue.queue.grant().is_some() {
+            let mode_grant = self.core.read(cx).input_queue.queue.mode_grant();
+            let is_auto =
+                self.mode_opened && mode_grant == Some(agent_screen_model::autonomy::Mode::Auto);
+            if !shown.covered || (is_auto && shown.fresh) {
+                log::warn!(
+                    "red glow: sync during a loan was not ready (covered={}, fresh={}); revoking grant",
+                    shown.covered,
+                    shown.fresh
+                );
+                if !shown.covered && mode_grant.is_some() {
+                    self.mode_blocked(agent_screen_model::autonomy::Blocker::Glow, cx);
+                }
+                self.core.update(cx, |core, cx| {
+                    core.input_queue.revoke();
+                    cx.notify();
+                });
+            }
+        }
+        // The bar names the agent during a Keyboard Borrow too; during a
+        // grant `drive_queue` shows it.
+        if facts.keyboard_borrow || input_bar::previewing() {
+            self.sync_bar(true, cx);
+        } else if !facts.grant_open {
+            self.sync_bar(false, cx);
+        }
+        shown
+    }
+
+    /// Preview the Red Glow in `glow`, or end the preview with Off. It ends
+    /// by itself after `glow::PREVIEW_MS`.
+    pub(super) fn preview_glow(&mut self, glow: Glow, cx: &mut Context<Self>) {
+        self.preview_glow_for(glow, glow::PREVIEW_MS, cx);
+    }
+
+    /// As `preview_glow`, for `ms`.
+    fn preview_glow_for(&mut self, glow: Glow, ms: u64, cx: &mut Context<Self>) {
+        self.glow_previews += 1;
+        let number = self.glow_previews;
+        self.glow_preview = (glow != Glow::Off).then_some((glow, number));
+        self.sync_glow(cx);
+        if glow == Glow::Off {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(ms))
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.glow_preview.is_some_and(|(_, n)| n == number) {
+                    shell.glow_preview = None;
+                    shell.glow_caption = false;
+                    shell.sync_glow(cx);
+                    shell.push_setup(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The user picked `mode` in Settings, the menu or a preview: Ask and
+    /// Auto apply at once; YOLO opens Settings at the Autonomy row with its
+    /// confirmation, the one place it is turned on (ADR 0025).
+    pub fn choose_autonomy(
+        &mut self,
+        mode: agent_screen_model::autonomy::Mode,
+        source: crate::autonomy::Source,
+        cx: &mut Context<Self>,
+    ) {
+        use agent_screen_model::autonomy::Mode;
+        use agent_screen_model::settings::Confirm;
+        if mode == Mode::Yolo && crate::autonomy::mode() != Mode::Yolo {
+            self.open_confirm(Confirm::Yolo, cx);
+            return;
+        }
+        if self.confirm == Some(Confirm::Yolo) {
+            self.confirm = None;
+        }
+        self.core
+            .update(cx, |core, cx| core.choose_autonomy(mode, source, cx));
+        self.push_setup(cx);
+        self.drive_queue(cx);
+    }
+
+    /// Allow or disallow agents attaching to physical User Displays (ADR
+    /// 0032): off applies at once; on opens Settings at the Autonomy pane
+    /// with its confirmation, as No restrictions' does.
+    pub fn choose_user_displays(
+        &mut self,
+        on: bool,
+        source: crate::autonomy::Source,
+        cx: &mut Context<Self>,
+    ) {
+        use agent_screen_model::settings::Confirm;
+        if on && !crate::autonomy::user_displays() {
+            self.open_confirm(Confirm::UserDisplays, cx);
+            return;
+        }
+        if self.confirm == Some(Confirm::UserDisplays) {
+            self.confirm = None;
+        }
+        self.core
+            .update(cx, |core, cx| core.set_user_displays(on, source, cx));
+        self.push_setup(cx);
+        self.drive_queue(cx);
+    }
+
+    /// No restrictions (ADR 0032): off applies at once; on opens Settings
+    /// at the Autonomy section with its confirmation, the one place it is
+    /// turned on, as YOLO's.
+    pub fn choose_unrestricted(
+        &mut self,
+        on: bool,
+        source: crate::autonomy::Source,
+        cx: &mut Context<Self>,
+    ) {
+        use agent_screen_model::settings::Confirm;
+        if on && !crate::autonomy::unrestricted() {
+            self.open_confirm(Confirm::Unrestricted, cx);
+            return;
+        }
+        if self.confirm == Some(Confirm::Unrestricted) {
+            self.confirm = None;
+        }
+        self.core
+            .update(cx, |core, cx| core.set_unrestricted(on, source, cx));
+        self.push_setup(cx);
+        self.drive_queue(cx);
+    }
+
+    /// Turn On, in No restrictions' confirmation.
+    pub fn confirm_unrestricted(
+        &mut self,
+        source: crate::autonomy::Source,
+        cx: &mut Context<Self>,
+    ) {
+        if self.confirm != Some(agent_screen_model::settings::Confirm::Unrestricted) {
+            return;
+        }
+        self.confirm = None;
+        self.core
+            .update(cx, |core, cx| core.set_unrestricted(true, source, cx));
+        self.push_setup(cx);
+        self.drive_queue(cx);
+    }
+
+    pub fn cancel_unrestricted(&mut self, cx: &mut Context<Self>) {
+        self.close_confirm(cx);
+    }
+
+    /// Whether Settings shows No restrictions' confirmation, for
+    /// `debugShow`.
+    pub fn unrestricted_confirming(&self) -> bool {
+        self.confirm == Some(agent_screen_model::settings::Confirm::Unrestricted)
+    }
+
+    /// Turn On, in Allow agents on your screens' confirmation.
+    pub fn confirm_user_displays(
+        &mut self,
+        source: crate::autonomy::Source,
+        cx: &mut Context<Self>,
+    ) {
+        if self.confirm != Some(agent_screen_model::settings::Confirm::UserDisplays) {
+            return;
+        }
+        self.confirm = None;
+        self.core
+            .update(cx, |core, cx| core.set_user_displays(true, source, cx));
+        self.push_setup(cx);
+        self.drive_queue(cx);
+    }
+
+    /// Whether Settings shows Allow agents on your screens' confirmation,
+    /// for `debugShow`.
+    pub fn user_displays_confirming(&self) -> bool {
+        self.confirm == Some(agent_screen_model::settings::Confirm::UserDisplays)
+    }
+
+    /// Show `confirm` in Settings, at its pane, closing any other: Settings
+    /// shows one question at a time. While permissions miss, the setup
+    /// shows instead and nothing asks behind it.
+    pub fn open_confirm(
+        &mut self,
+        confirm: agent_screen_model::settings::Confirm,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.setup_ready() {
+            self.open_setup(cx);
+            self.push_setup(cx);
+            return;
+        }
+        self.confirm = Some(confirm);
+        self.reset = setup::ResetStep::Idle;
+        self.show_setup_pane(confirm.pane(), cx);
+    }
+
+    /// Cancel on any confirmation, or leaving its pane.
+    pub fn close_confirm(&mut self, cx: &mut Context<Self>) {
+        self.confirm = None;
+        self.push_setup(cx);
+    }
+
+    /// Auto, Left or Right, as Settings' and the Displays window's
+    /// selector sets it.
+    pub fn choose_park(
+        &mut self,
+        choice: agent_screen_model::arrangement::ParkChoice,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let changed = self
+            .core
+            .update(cx, |core, cx| core.choose_park(choice, cx));
+        self.push_setup(cx);
+        changed
+    }
+
+    /// The side setting and Universal Control's side, for the Displays
+    /// window.
+    pub fn park_state(
+        &self,
+        cx: &App,
+    ) -> (
+        agent_screen_model::arrangement::ParkSetting,
+        Option<agent_screen_model::arrangement::Side>,
+    ) {
+        let core = self.core.read(cx);
+        (core.park_setting(), core.uc_recommended)
+    }
+
+    /// A fresh read the Displays window made: Auto follows it at once.
+    pub fn uc_read(
+        &mut self,
+        recommended: Option<agent_screen_model::arrangement::Side>,
+        cx: &mut Context<Self>,
+    ) {
+        self.core
+            .update(cx, |core, cx| core.follow_uc(recommended, cx));
+    }
+
+    /// Move the user's displays to `origins` in one display change, Agent
+    /// Displays parked off the new arrangement in the same change.
+    pub fn arrange(
+        &mut self,
+        tiles: Vec<agent_screen_model::display_drag::Tile>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), crate::mac::display::ArrangeError>> {
+        self.core.update(cx, |core, cx| core.arrange(tiles, cx))
+    }
+
+    /// The update channel, as Settings' segment sets it (ADR 0012).
+    pub fn choose_update_channel(
+        &mut self,
+        channel: agent_screen_model::update::Channel,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let changed = update::set_channel(channel);
+        self.push_setup(cx);
+        changed
+    }
+
+    /// Turn On YOLO, in the confirmation: the glow previews once for 2 s.
+    pub fn confirm_yolo(&mut self, source: crate::autonomy::Source, cx: &mut Context<Self>) {
+        if self.confirm != Some(agent_screen_model::settings::Confirm::Yolo) {
+            return;
+        }
+        self.confirm = None;
+        let changed = self.core.update(cx, |core, cx| {
+            core.choose_autonomy(agent_screen_model::autonomy::Mode::Yolo, source, cx)
+        });
+        if changed {
+            self.preview_glow_for(Glow::Live, 2_000, cx);
+        }
+        self.push_setup(cx);
+        self.drive_queue(cx);
+    }
+
+    /// The screen locked, the Mac is going to sleep, or the session was
+    /// switched out: a Keyboard Borrow stops, a front hold ends and any
+    /// grant ends, the user's own included. The Autonomy Mode stays as the
+    /// user chose it.
+    pub fn session_paused(&mut self, why: &'static str, cx: &mut Context<Self>) {
+        crate::mac::ime::stop_typing_revoked();
+        let held = self.core.update(cx, |core, _| {
+            let held = core.input_queue.hold().is_some();
+            if held {
+                core.input_queue.end_hold();
+            }
+            held
+        });
+        if self.core.read(cx).input_queue.queue.grant().is_some() {
+            log::info!("input queue: {why}; the grant ends");
+            self.revoke_input(cx);
+        } else {
+            log::info!("session: {why}");
+            if held {
+                self.drive_queue(cx);
+            }
+        }
+    }
+
+    pub fn cancel_yolo(&mut self, cx: &mut Context<Self>) {
+        self.close_confirm(cx);
+    }
+
+    /// Settings' "Show the Red Glow": Live for 3 s, with its caption.
+    pub fn show_red_glow(&mut self, cx: &mut Context<Self>) {
+        self.glow_caption = true;
+        self.preview_glow_for(Glow::Live, 3_000, cx);
+        self.push_setup(cx);
+    }
+
+    /// What `debugGlow` reports of the shell: the state, the preview, how
+    /// long the last Stop took to turn the glow off, and how long the last
+    /// cleanup restored the pointer and front.
+    pub fn glow_debug(&self) -> (Glow, Option<Glow>, Option<Duration>, Option<Duration>) {
+        (
+            self.glow,
+            self.glow_preview.map(|(glow, _)| glow),
+            self.glow_stop_to_off,
+            self.glow_restore,
+        )
+    }
+
+    /// Stop, in Auto or YOLO, from the chord, the Input Bar or the menu: the
+    /// grant and its loan end, a front hold ends, a Keyboard Borrow stops,
+    /// the pointer and front come back, and the mode is Ask (ADR 0025).
+    pub fn stop_autonomy(&mut self, source: crate::autonomy::Source, cx: &mut Context<Self>) {
+        crate::mac::ime::stop_typing();
+        let switched = self.core.update(cx, |core, cx| {
+            if core.input_queue.hold().is_some() {
+                core.input_queue.end_hold();
+            }
+            core.stop_autonomy(source, cx)
+        });
+        if self.core.read(cx).input_queue.queue.grant().is_some() {
+            self.revoke_input(cx);
+        }
+        // The Input Bar says "Switched to Ask" for 3 s, only when the mode
+        // changed: in Ask the chord only stops input on a User Display.
+        if !switched {
+            let granted = self.core.read(cx).input_queue.queue.grant().is_some();
+            self.sync_bar(granted, cx);
+            self.drive_queue(cx);
+            self.push_setup(cx);
+            return;
+        }
+        input_bar::note_switched();
+        self.sync_bar(true, cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(input_bar::SWITCHED_MS + 50))
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                let granted = shell.core.read(cx).input_queue.queue.grant().is_some();
+                shell.sync_bar(granted, cx);
+            });
+        })
+        .detach();
+        self.drive_queue(cx);
+        self.push_setup(cx);
+    }
+
+    /// Whether Settings shows YOLO's confirmation, for `debugAutonomy`.
+    pub fn yolo_confirming(&self) -> bool {
+        self.confirm == Some(agent_screen_model::settings::Confirm::Yolo)
+    }
+
+    /// Open the Displays window, or show `preview` in it. From the menu
+    /// and Settings it comes forward like Settings; from `debugShow` it
+    /// opens without activating the app.
+    pub fn open_displays(
+        &mut self,
+        preview: Option<&'static str>,
+        activate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(handle) = self.displays
+            && handle
+                .update(cx, |displays, window, cx| {
+                    displays.show(preview, cx);
+                    if activate {
+                        window.activate_window();
+                    }
+                })
+                .is_ok()
+        {
+            if activate {
+                cx.set_activation_policy(gpui::ActivationPolicy::Regular);
+                cx.activate(true);
+            }
+            return;
+        }
+        if activate {
+            cx.set_activation_policy(gpui::ActivationPolicy::Regular);
+        }
+        let (display_id, bounds) = self.window_home(
+            size(
+                px(crate::ui::displays::WIDTH),
+                px(crate::ui::displays::HEIGHT),
+            ),
+            size(px(40.), px(80.)),
+            cx,
+        );
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
+            titlebar: Some(TitlebarOptions {
+                title: Some(t("Displays", "显示器").into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(14.), px(14.))),
+            }),
+            focus: activate,
+            show: true,
+            kind: WindowKind::Normal,
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        };
+        let weak = cx.entity().downgrade();
+        let park = self.park_state(cx);
+        match cx.open_window(options, |window, cx| {
+            cx.new(|cx| {
+                let mut displays = Displays::new(weak, preview, window, cx);
+                displays.set_park(park, cx);
+                displays
+            })
+        }) {
+            Ok(handle) => {
+                self.displays = Some(handle);
+                if activate {
+                    cx.activate(true);
+                }
+            }
+            Err(error) => log::warn!("displays window: {error}"),
+        }
+    }
+
+    /// A script's action in the Displays window's arrangement editor
+    /// (`Displays::debug_arrange`). Err while the window is closed.
+    pub fn displays_arrange(
+        &mut self,
+        action: &str,
+        id: Option<DisplayId>,
+        to: Option<(f64, f64)>,
+        fail: bool,
+        hold: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        let handle = self.displays.ok_or("the Displays window is closed")?;
+        handle
+            .update(cx, |displays, _, cx| {
+                displays.debug_arrange(action, id, to, fail, hold, cx)
+            })
+            .map_err(|e| e.to_string())?
+    }
+
+    /// What the Displays window shows, or None while it is closed.
+    pub fn displays_state(&self, cx: &mut Context<Self>) -> Option<serde_json::Value> {
+        let handle = self.displays?;
+        handle
+            .read_with(cx, |displays, _| displays.debug_state())
+            .ok()
+    }
+
+    pub(super) fn open_recordings(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.recordings
+            && handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            cx.activate(true);
+            return;
+        }
+        cx.set_activation_policy(gpui::ActivationPolicy::Regular);
+        let (display_id, bounds) =
+            self.window_home(size(px(1060.), px(680.)), size(px(0.), px(0.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
+            titlebar: Some(TitlebarOptions {
+                title: Some(t("Recordings", "录制列表").into()),
+                ..Default::default()
+            }),
+            window_min_size: Some(size(px(720.), px(440.))),
+            focus: true,
+            show: true,
+            kind: WindowKind::Normal,
+            ..Default::default()
+        };
+        match cx.open_window(options, |_, cx| cx.new(Recordings::new)) {
+            Ok(handle) => {
+                self.recordings = Some(handle);
+                cx.activate(true);
+            }
+            Err(error) => log::warn!("recordings window: {error}"),
+        }
+    }
+}

@@ -1,0 +1,361 @@
+use super::bootstrap::leave_dock;
+use super::{Shell, shown_client};
+use crate::i18n::t;
+use crate::mac::permissions::{self, Permission};
+use crate::mac::{assist, notify, update};
+use crate::ui::setup::{self, Setup};
+use gpui::{
+    App, AppContext, Context, TitlebarOptions, WindowBounds, WindowKind, WindowOptions, point, px,
+    size,
+};
+
+impl Shell {
+    /// Permissions on and no restart pending, as Settings shows them: its
+    /// panes rather than the setup.
+    pub(super) fn setup_ready(&self) -> bool {
+        !self.setup_preview && self.permissions.complete() && !self.restart
+    }
+
+    /// Open Settings at `pane`.
+    pub fn show_setup_pane(
+        &mut self,
+        pane: agent_screen_model::settings::Pane,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_setup(cx);
+        self.push_setup(cx);
+        if let Some(handle) = self.setup {
+            let _ = handle.update(cx, |setup, _, cx| setup.show_pane(pane, cx));
+        }
+    }
+
+    /// Escape in Settings: an open question closes first, then the window.
+    pub fn setup_escape(&mut self, cx: &mut Context<Self>) {
+        use agent_screen_model::settings::{Escape, escape};
+        let open = self.confirm.is_some()
+            || self.reset != setup::ResetStep::Idle
+            || self.moving == setup::MoveStep::AskReplace;
+        match escape(open) {
+            Escape::CloseConfirm => {
+                self.confirm = None;
+                if self.reset != setup::ResetStep::Idle {
+                    self.reset = setup::ResetStep::Idle;
+                }
+                if self.moving == setup::MoveStep::AskReplace {
+                    self.moving = setup::MoveStep::Idle;
+                }
+                self.push_setup(cx);
+            }
+            Escape::CloseWindow => self.close_setup(cx),
+        }
+    }
+
+    /// Settings' Restart to Update…: installs at once, or while agents use
+    /// displays asks first in place; `anyway` is that question's Restart
+    /// Anyway. A preview never installs.
+    pub fn settings_restart(&mut self, anyway: bool, cx: &mut Context<Self>) {
+        use agent_screen_model::settings::Confirm;
+        let agents = agent_screen_model::update::agents_using(&self.display_uses(cx));
+        if !anyway && (agents > 0 || self.update_preview) {
+            self.open_confirm(Confirm::Restart, cx);
+            return;
+        }
+        self.confirm = None;
+        if self.update_preview {
+            log::info!("update: preview, nothing installed");
+            self.push_setup(cx);
+            return;
+        }
+        log::info!("update: the user chose Restart to Update in Settings");
+        update::install();
+    }
+
+    /// Settings came to the front: fixes made in System Settings, Finder
+    /// or a config file show without a click.
+    pub fn settings_became_key(&mut self, cx: &mut Context<Self>) {
+        notify::check();
+        self.core.update(cx, |core, cx| core.read_uc(cx));
+        self.probe_agents(cx);
+        self.check_aerospace(cx);
+    }
+
+    /// Whether a window that puts Agent Screen in the Dock is open:
+    /// Settings, Recordings or Displays.
+    pub(super) fn dock_windows_open(&self) -> bool {
+        self.setup.is_some() || self.recordings.is_some() || self.displays.is_some()
+    }
+
+    pub fn open_setup(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.setup
+            && handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            cx.activate(true);
+            return;
+        }
+        // In the Dock and the app switcher while the window is open, so it
+        // can be found behind other windows.
+        cx.set_activation_policy(gpui::ActivationPolicy::Regular);
+        let weak = cx.entity().downgrade();
+        let status = self.permissions;
+        let (display_id, bounds) = self.window_home(
+            size(px(setup::WIDTH), px(setup::HEIGHT)),
+            size(px(0.), px(0.)),
+            cx,
+        );
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
+            titlebar: Some(TitlebarOptions {
+                title: Some(t("Agent Screen Settings", "Agent Screen 设置").into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(14.), px(14.))),
+            }),
+            focus: true,
+            show: true,
+            kind: WindowKind::Normal,
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        };
+        match cx.open_window(options, |window, cx| {
+            cx.new(|cx| Setup::new(weak, status, window, cx))
+        }) {
+            Ok(handle) => {
+                self.setup = Some(handle);
+                self.push_setup(cx);
+                self.probe_agents(cx);
+                self.check_aerospace(cx);
+                cx.activate(true);
+            }
+            Err(error) => log::info!("setup window: {error}"),
+        }
+    }
+
+    /// An agent's call failed for want of `state`'s permissions or a
+    /// reopen: show the setup window, once per state, so closing it sticks.
+    pub fn setup_for_agent(&mut self, state: (Vec<Permission>, bool), cx: &mut Context<Self>) {
+        if self.setup_shown_for.as_ref() == Some(&state) {
+            return;
+        }
+        self.setup_shown_for = Some(state);
+        let open = self
+            .setup
+            .is_some_and(|h| h.update(cx, |_, _, _| ()).is_ok());
+        if !open {
+            self.open_setup(cx);
+        }
+    }
+
+    pub fn close_setup(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.setup.take() {
+            // After this update: closing it tells `window_closed`, which
+            // needs the shell.
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            });
+        }
+        self.forget_setup(cx);
+    }
+
+    /// What an open Settings window kept, cleared however it closed:
+    /// previews, an open confirmation or reset, a copied snippet.
+    pub(super) fn forget_setup(&mut self, cx: &mut Context<Self>) {
+        self.perm_wait.clear();
+        self.setup_preview = false;
+        if self.location_preview {
+            self.location_preview = false;
+            self.moving = setup::MoveStep::Idle;
+        }
+        self.reset_preview = false;
+        self.reset = setup::ResetStep::Idle;
+        self.agents_preview = None;
+        self.update_preview = false;
+        self.notifications_preview = false;
+        self.confirm = None;
+        self.snippet_copied = None;
+        assist::hide();
+        if !self.dock_windows_open() {
+            leave_dock(cx);
+        }
+    }
+
+    /// The Agent Displays Settings' Overview lists, in Peek's order and
+    /// words.
+    fn settings_displays(&self, cx: &App) -> Vec<setup::LiveDisplay> {
+        self.settings_displays_of(self.core.read(cx))
+    }
+
+    pub(super) fn settings_displays_of(&self, core: &crate::core::Core) -> Vec<setup::LiveDisplay> {
+        use crate::ui::status::{Kind, Status};
+        // Status picks colors from a palette; Settings picks its own by
+        // the window's appearance, so only which color matters here.
+        let palette = crate::ui::theme::palette(true);
+        crate::ui::peek::ordered(core)
+            .into_iter()
+            .filter(|id| core.displays.transit.display != Some(*id))
+            .filter_map(|id| {
+                let display = core.displays.get(id)?;
+                let count = self.window_counts.get(&id).copied().unwrap_or(0);
+                let status = Status::of(display, count, &palette);
+                let tone = match status.kind {
+                    Kind::Agent if status.color == palette.orange => setup::Tone::Orange,
+                    Kind::Agent => setup::Tone::Green,
+                    Kind::Help | Kind::Review => setup::Tone::Orange,
+                    Kind::Takeover => setup::Tone::Accent,
+                    Kind::Manual | Kind::Disconnected => setup::Tone::Secondary,
+                };
+                Some(setup::LiveDisplay {
+                    label: crate::ui::peek::label(core, id),
+                    status: status.short,
+                    tone,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn push_setup(&mut self, cx: &mut Context<Self>) {
+        let (status, waiting, restart) = if self.setup_preview {
+            let none = permissions::Status {
+                screen: false,
+                accessibility: false,
+            };
+            (none, Some(Permission::ALL[0]), false)
+        } else {
+            (self.permissions, self.perm_wait.permission, self.restart)
+        };
+        let stuck_reason = if self.setup_preview {
+            self.preview_stuck
+        } else {
+            self.perm_wait.stuck.reason()
+        };
+        let had_missing_before = !self.setup_preview && self.had_missing_before();
+        let agent = self.agents_ready();
+        let earlier = self
+            .tools_last
+            .as_ref()
+            .map(|(client, at)| (shown_client(client), crate::i18n::day(*at)));
+        let Some(handle) = self.setup else { return };
+        let ready = status.complete() && !restart;
+        let rows = match self.agents_preview {
+            Some(surface) => Some(setup::preview_rows(surface)),
+            None => self.agent_rows(),
+        };
+        let configured = rows
+            .iter()
+            .flatten()
+            .any(|r| matches!(r.pill, setup::Pill::Live | setup::Pill::Configured));
+        let prompt = match self.agents_preview {
+            Some("setup-agents-prompt") => setup::Prompt::Waiting {
+                copied: self.prompt_copied,
+            },
+            Some("setup-agents-prompt-done") => setup::Prompt::Done("Claude Code".into()),
+            Some(_) => setup::Prompt::Hidden,
+            None => self.test_prompt(ready, configured),
+        };
+        let agents = setup::Agents {
+            rows,
+            busy: self.agents_busy,
+            copied: self.snippet_copied,
+            prompt,
+            prompt_copied: self.prompt_copied,
+        };
+        let registered = self.registered.clone();
+        let notifications = if self.notifications_preview {
+            notify::Auth::Denied
+        } else {
+            self.notifications
+        };
+        let colorsync = (
+            self.colorsync,
+            self.colorsync_busy,
+            self.colorsync_error.clone(),
+        );
+        let aerospace = self.aerospace;
+        let pinned: Vec<String> = self.conflicts.iter().map(|(w, _)| w.clone()).collect();
+        let wallpaper = (
+            crate::mac::app::custom_wallpaper(),
+            crate::mac::app::wallpaper_choice(),
+        );
+        let park = self.park_state(cx);
+        let update_channel = update::channel();
+        let reports_on = self.reports.automatic;
+        let transit_on = self.core.read(cx).displays.transit.enabled;
+        let temporary = if self.location_preview {
+            Some(agent_screen_model::location::Temporary::DiskImage)
+        } else {
+            self.location.temporary()
+        };
+        let moving = self.moving.clone();
+        let reset = self.reset.clone();
+        let autonomy = {
+            let a = &self.core.read(cx).autonomy;
+            (a.mode(), a.setting.user_displays, a.setting.unrestricted)
+        };
+        let update_state = setup::UpdateState {
+            available: update::available() || self.update_preview,
+            pending: if self.update_preview {
+                Some("0.2.0".into())
+            } else {
+                update::pending()
+            },
+            agents_using: agent_screen_model::update::agents_using(&self.display_uses(cx)),
+        };
+        if update_state.pending.is_none()
+            && self.confirm == Some(agent_screen_model::settings::Confirm::Restart)
+        {
+            self.confirm = None;
+        }
+        let confirm = self.confirm;
+        self.settings_displays = self.settings_displays(cx);
+        let displays = self.settings_displays.clone();
+        let glow_caption = self.glow_caption && self.glow_preview.is_some();
+        if handle
+            .update(cx, |setup, _, cx| {
+                (setup.autonomy, setup.user_displays, setup.unrestricted) = autonomy;
+                setup.confirm = confirm;
+                setup.update = update_state;
+                setup.displays = displays;
+                setup.glow_caption = glow_caption;
+                setup.aerospace = aerospace;
+                setup.pinned = pinned;
+                (setup.wallpaper, setup.wallpaper_choice) = wallpaper;
+                (setup.park, setup.uc_recommended) = park;
+                setup.update_channel = update_channel;
+                setup.reports_on = reports_on;
+                setup.transit_on = transit_on;
+                setup.app_notes = crate::app_notes::all();
+                setup.temporary = temporary;
+                setup.moving = moving;
+                setup.reset = reset;
+                setup.had_missing_before = had_missing_before;
+                setup.status = status;
+                setup.notifications = notifications;
+                (setup.colorsync, setup.colorsync_busy, setup.colorsync_error) = colorsync;
+                setup.waiting = waiting;
+                setup.stuck_reason = stuck_reason;
+                setup.restart = restart;
+                setup.agent = agent;
+                setup.earlier = earlier;
+                setup.agents = agents;
+                setup.registered = registered;
+                setup.settle();
+                cx.notify();
+            })
+            .is_err()
+        {
+            // The user closed it with its close button.
+            self.setup = None;
+            self.perm_wait.clear();
+            assist::hide();
+        }
+    }
+
+    pub(super) fn activate_setup_window(&self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.setup {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            cx.activate(true);
+        }
+    }
+}
