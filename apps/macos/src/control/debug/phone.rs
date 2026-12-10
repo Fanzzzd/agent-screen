@@ -102,24 +102,24 @@ pub(super) async fn handle(
         // `AGENTSCREEN_DEBUG=1` on a release build can never replay privileged
         // Viewer input against a real phone.
         "debugPhoneViewerClick" => {
-            let control = p.string("control").unwrap_or_default();
+            let control = required!(p.require_str("control"));
             cx.update(|cx| {
                 crate::ui::shell::current()
                     .and_then(|shell| shell.upgrade())
                     .ok_or_else(|| "no shell".to_string())
-                    .and_then(|shell| shell.read(cx).debug_phone_viewer_click(&control))
+                    .and_then(|shell| shell.read(cx).debug_phone_viewer_click(control))
             })
             .map(|()| json!({ "clicked": control }))
             .map_err(ControlError::failed)
         }
         "debugPhoneTakeover" => {
-            let id = p.string("phoneId").unwrap_or_default();
+            let id = required!(p.require_str("phoneId"));
             let active = p.flag("active");
             let changed = core.update(cx, |c, cx| {
                 if active {
-                    c.take_over_phone(&id, cx)
+                    c.take_over_phone(id, cx)
                 } else {
-                    c.hand_back_phone(&id, cx)
+                    c.hand_back_phone(id, cx)
                 }
             });
             Ok(json!({ "changed": changed }))

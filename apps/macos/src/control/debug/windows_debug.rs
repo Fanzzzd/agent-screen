@@ -65,7 +65,7 @@ pub(super) fn debug_answer_help(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let id = display(core, p, false, cx)?;
-    let answer = p.string("answer").unwrap_or_default();
+    let answer = p.require_str("answer")?;
     let text = p.string("text").unwrap_or_default();
     let via_notification = p.string("via").as_deref() == Some("notification");
     let request = p.int("requestId").map(|r| r as RequestId);
@@ -86,7 +86,7 @@ pub(super) fn debug_answer_help(
     }
     let answered = shell
         .update(cx, |shell, cx| {
-            shell.debug_answer_help(id, &answer, text, via_notification, request, cx)
+            shell.debug_answer_help(id, answer, text, via_notification, request, cx)
         })
         .map_err(|e| ControlError::failed(e.to_string()))?
         .map_err(ControlError::invalid)?;
@@ -122,7 +122,7 @@ pub(super) async fn debug_user_window(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let id = p.int("displayId").unwrap_or(0) as DisplayId;
+    let id = p.require_int("displayId")? as DisplayId;
     usable(core, connection, p, id, "debugUserWindow", cx)?;
     if !cg::window_display_role(id).accepts_window_request() {
         return Err(ControlError::invalid(
@@ -164,7 +164,7 @@ pub(super) async fn debug_activated(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let pid = p.int("pid").unwrap_or(0) as i32;
+    let pid = p.require_int("pid")? as i32;
     let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
     let front = match (p.bool("user"), p.bool("observed")) {
         (_, Some(true)) => Some(off(cx, move || crate::mac::catch::activation_front(pid)).await),

@@ -15,6 +15,17 @@ use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+/// `?` for `handle`, which answers `Option<Result>`: a missing required
+/// parameter ends the call with its error.
+macro_rules! required {
+    ($param:expr) => {
+        match $param {
+            Ok(value) => value,
+            Err(error) => return Some(Err(error)),
+        }
+    };
+}
+
 mod inspection;
 mod phone;
 mod surfaces;
@@ -105,13 +116,13 @@ pub(super) async fn handle(
                 Ok(id) => id,
                 Err(e) => return Some(Err(e)),
             };
-            let signal = p.string("signal").unwrap_or_default();
+            let signal = required!(p.require_str("signal"));
             let now = std::time::Instant::now();
             let ago = Duration::from_millis(p.int("agoMs").unwrap_or(0).max(0) as u64);
             let at = now.checked_sub(ago).unwrap_or(now);
             core.update(cx, |c, cx| {
                 let d = &mut c.displays;
-                match signal.as_str() {
+                match signal {
                     "input" => d.note_takeover_input(id, at),
                     "press" | "release" => d.note_takeover_press(id, at, signal == "press"),
                     _ => return Err(ControlError::invalid("signal is input, press or release")),
@@ -138,8 +149,8 @@ pub(super) async fn handle(
         // system alert on an agent display with it.
         "debugMoveWindow" => {
             let target = WindowTarget {
-                pid: p.int("pid").unwrap_or(0) as i32,
-                window_id: p.int("windowId").unwrap_or(0) as u32,
+                pid: required!(p.require_int("pid")) as i32,
+                window_id: required!(p.require_int("windowId")) as u32,
             };
             let (x, y) = (p.number("x").unwrap_or(0.0), p.number("y").unwrap_or(0.0));
             let moved = off(cx, move || {
@@ -185,8 +196,8 @@ pub(super) async fn handle(
         // Move any window to a Space by id, as the Space gather does, so a
         // test can strand a window on a Space no display shows.
         "debugMoveToSpace" => {
-            let window = p.int("windowId").unwrap_or(0) as u32;
-            let space = p.int("space").unwrap_or(0) as u64;
+            let window = required!(p.require_int("windowId")) as u32;
+            let space = required!(p.require_int("space")) as u64;
             let moved = off(cx, move || {
                 crate::mac::cg::move_window_to_space(window, space)
             })
@@ -211,7 +222,7 @@ pub(super) async fn handle(
         }
         // The Spaces holding a window, as the Space gather reads them.
         "debugWindowSpaces" => {
-            let window = p.int("windowId").unwrap_or(0) as u32;
+            let window = required!(p.require_int("windowId")) as u32;
             let spaces = off(cx, move || crate::mac::cg::window_spaces(window)).await;
             Ok(json!({ "spaces": spaces }))
         }
@@ -262,7 +273,7 @@ pub(super) async fn handle(
         // off first; with `windowId`, each element of that window's page
         // with the actions it lists.
         "debugEnhancedUi" => {
-            let pid = p.int("pid").unwrap_or(0) as i32;
+            let pid = required!(p.require_int("pid")) as i32;
             let on = p.bool("on");
             let window = p.int("windowId").map(|w| WindowTarget {
                 pid,
@@ -396,7 +407,7 @@ pub(super) async fn handle(
         // instance `pid` came to the front by another app, from the user's
         // latest input, without doing it (ADR 0022).
         "debugAgentsActivated" => {
-            let pid = p.int("pid").unwrap_or(0) as i32;
+            let pid = required!(p.require_int("pid")) as i32;
             let agents = devtools::is_agents(pid);
             let decided = off(cx, move || devtools::on_agents_activated(pid)).await;
             Ok(json!({ "agents": agents, "decision": format!("{decided:?}") }))
@@ -405,8 +416,8 @@ pub(super) async fn handle(
         // `pid`, in the page `target` when given, for verifying a browser
         // (ADR 0022).
         "debugDevtools" => {
-            let pid = p.int("pid").unwrap_or(0) as i32;
-            let method = p.string("method").unwrap_or_default();
+            let pid = required!(p.require_int("pid")) as i32;
+            let method = required!(p.require_str("method")).to_string();
             let params = p.0.get("params").cloned().unwrap_or(json!({}));
             let target = p.string("target");
             off(cx, move || {
@@ -421,7 +432,7 @@ pub(super) async fn handle(
         // Test hook: a key press of the user's that went to `pid`, as the
         // global key monitor reports one typed into Spotlight.
         "debugUserKey" => {
-            let pid = p.int("pid").unwrap_or(0) as i32;
+            let pid = required!(p.require_int("pid")) as i32;
             off(cx, move || crate::mac::catch::user_key_to(pid)).await;
             Ok(json!({}))
         }
@@ -452,8 +463,8 @@ pub(super) async fn handle(
         // as the banner's button runs it, without opening the copy. The
         // e2e instance only, and never into an Applications folder.
         "debugMoveApp" => {
-            let from = std::path::PathBuf::from(p.string("from").unwrap_or_default());
-            let to = std::path::PathBuf::from(p.string("to").unwrap_or_default());
+            let from = std::path::PathBuf::from(required!(p.require_str("from")));
+            let to = std::path::PathBuf::from(required!(p.require_str("to")));
             let replace = p.0.get("replace").and_then(Value::as_bool).unwrap_or(false);
             let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
             let applications = to.starts_with("/Applications")
@@ -483,12 +494,12 @@ pub(super) async fn handle(
                     "debugResetHelper needs AGENTSCREEN_TCCUTIL and AGENTSCREEN_OPEN",
                 )));
             }
-            let id = p.string("bundleId").unwrap_or_default();
-            let bundle = std::path::PathBuf::from(p.string("bundlePath").unwrap_or_default());
-            let pid = p.int("pid").unwrap_or(0) as u32;
+            let id = required!(p.require_str("bundleId"));
+            let bundle = std::path::PathBuf::from(required!(p.require_str("bundlePath")));
+            let pid = required!(p.require_int("pid")) as u32;
             reset_tools()
                 .and_then(|tools| {
-                    reset_commands(&id, &bundle, pid, &tools).map_err(|e| e.to_string())
+                    reset_commands(id, &bundle, pid, &tools).map_err(|e| e.to_string())
                 })
                 .and_then(|script| spawn_reset(&script).map(|()| script.steps))
                 .map(|steps| json!({ "steps": steps }))

@@ -52,7 +52,7 @@ pub(super) fn debug_displays_arrange(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let action = p.string("action").unwrap_or_default();
+    let action = p.require_str("action")?;
     let id = p.int("id").map(|v| v as DisplayId);
     let to = p.number("x").zip(p.number("y"));
     let fail = p.flag("fail");
@@ -61,7 +61,7 @@ pub(super) fn debug_displays_arrange(
         None => Err(ControlError::failed("no UI")),
         Some(shell) => shell
             .update(cx, |shell, cx| {
-                shell.displays_arrange(&action, id, to, fail, hold, cx)
+                shell.displays_arrange(action, id, to, fail, hold, cx)
             })
             .map_err(|e| ControlError::failed(e.to_string()))
             .and_then(|r| r.map_err(ControlError::invalid)),

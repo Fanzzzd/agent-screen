@@ -509,4 +509,19 @@ impl Args<'_> {
         self.number(key)
             .ok_or_else(|| ControlError::invalid(format!("{key} is required")))
     }
+    /// A string the method cannot run without: missing, empty or not a
+    /// string is an error, never an empty default.
+    pub(super) fn require_str(&self, key: &str) -> Result<&str, ControlError> {
+        self.0
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ControlError::invalid(format!("{key} must be a non-empty string")))
+    }
+    /// An integer the method cannot run without: missing or not a number
+    /// is an error, never `0`.
+    pub(super) fn require_int(&self, key: &str) -> Result<i64, ControlError> {
+        self.int(key)
+            .ok_or_else(|| ControlError::invalid(format!("{key} must be an integer")))
+    }
 }
