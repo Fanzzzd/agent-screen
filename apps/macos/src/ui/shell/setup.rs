@@ -200,11 +200,11 @@ impl Shell {
                 let count = self.window_counts.get(&id).copied().unwrap_or(0);
                 let status = Status::of(display, count, &palette);
                 let tone = match status.kind {
-                    Kind::Agent if status.color == palette.orange => setup::Tone::Orange,
-                    Kind::Agent => setup::Tone::Green,
-                    Kind::Help | Kind::Review => setup::Tone::Orange,
-                    Kind::Takeover => setup::Tone::Accent,
-                    Kind::Manual | Kind::Disconnected => setup::Tone::Secondary,
+                    Kind::Agent if status.color == palette.orange => setup::StatusTone::Orange,
+                    Kind::Agent => setup::StatusTone::Green,
+                    Kind::Help | Kind::Review => setup::StatusTone::Orange,
+                    Kind::Takeover => setup::StatusTone::Accent,
+                    Kind::Manual | Kind::Disconnected => setup::StatusTone::Secondary,
                 };
                 Some(setup::LiveDisplay {
                     label: crate::ui::peek::label(core, id),
