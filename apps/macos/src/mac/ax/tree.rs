@@ -1,0 +1,388 @@
+use super::actions::actions;
+use super::ffi::{
+    application, ask_for_web_tree, attribute, element_attribute, elements, elements_attribute,
+    multiple_values, string_attribute,
+};
+use super::window::{frame, frame_from, window_element};
+use super::{Element, in_window, window_or_sheet};
+use crate::model::{Rect, WindowTarget};
+use objc2_application_services::{AXError, AXUIElement};
+use objc2_core_foundation::{CFBoolean, CFNumber, CFRetained, CFString};
+use std::ptr::NonNull;
+
+/// Each element of the first web area of `target`'s window, breadth
+/// first, at most `limit`: its role, its label and the actions it lists.
+pub fn web_actions(target: WindowTarget, limit: usize) -> Vec<(String, String, Vec<String>)> {
+    let Some(area) = window_element(target).and_then(|w| web_area(&w)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut queue = std::collections::VecDeque::from([area]);
+    while let Some(element) = queue.pop_front() {
+        if out.len() >= limit {
+            break;
+        }
+        let role = string_attribute(&element, "AXRole").unwrap_or_default();
+        let label = ["AXTitle", "AXDescription", "AXValue"]
+            .iter()
+            .filter_map(|a| string_attribute(&element, a))
+            .find(|t| !t.trim().is_empty())
+            .unwrap_or_default();
+        out.push((role, label, actions(&element)));
+        queue.extend(elements_attribute(&element, "AXChildren"));
+    }
+    out
+}
+
+/// The address of the page in `target`'s window: its first web area's
+/// AXURL, which Chromium and WebKit give as a URL. None where the window
+/// shows no page or the app doesn't say.
+pub fn web_url(target: WindowTarget) -> Option<String> {
+    let window = window_element(target)?;
+    let area = web_area(&window)?;
+    let value = attribute(&area, "AXURL")?;
+    if let Some(url) = value.downcast_ref::<objc2_core_foundation::CFURL>() {
+        return Some(url.string().to_string());
+    }
+    value.downcast_ref::<CFString>().map(|s| s.to_string())
+}
+
+/// The window's first web area, breadth first.
+pub fn web_area(window: &AXUIElement) -> Option<Element> {
+    let window = unsafe { CFRetained::retain(NonNull::from(window)) };
+    let mut queue = std::collections::VecDeque::from([(window, 0)]);
+    let mut visited = 0;
+    while let Some((element, depth)) = queue.pop_front() {
+        visited += 1;
+        if visited > 3000 {
+            return None;
+        }
+        if string_attribute(&element, "AXRole").as_deref() == Some("AXWebArea") {
+            return Some(element);
+        }
+        if depth < 40 {
+            queue.extend(
+                elements_attribute(&element, "AXChildren")
+                    .into_iter()
+                    .map(|c| (c, depth + 1)),
+            );
+        }
+    }
+    None
+}
+
+/// The frame of the web page at a global point of a window: the outermost
+/// web area there, whose frame is the page's viewport, an iframe's own web
+/// area inside it left aside. None where the point is on anything else,
+/// such as a toolbar, a native control or a title bar, and where the app
+/// publishes no page tree at all. Chromium and WebKit both report web
+/// content as AXWebArea.
+pub fn web_area_at(target: WindowTarget, at: (f64, f64)) -> Option<Rect> {
+    let window = window_element(target)?;
+    ask_for_web_tree(target.pid, &window);
+    let mut raw: *const AXUIElement = std::ptr::null();
+    let error = unsafe {
+        application(target.pid).copy_element_at_position(
+            at.0 as f32,
+            at.1 as f32,
+            NonNull::from(&mut raw),
+        )
+    };
+    let raw = NonNull::new(raw as *mut AXUIElement)?;
+    let mut element = unsafe { CFRetained::from_raw(raw) };
+    if error != AXError::Success {
+        return None;
+    }
+    let mut outermost = None;
+    for _ in 0..200 {
+        match string_attribute(&element, "AXRole").as_deref() {
+            Some("AXWebArea") => outermost = Some(element.clone()),
+            Some("AXWindow" | "AXSheet" | "AXApplication") => break,
+            _ => {}
+        }
+        match element_attribute(&element, "AXParent") {
+            Some(parent) => element = parent,
+            None => break,
+        }
+    }
+    frame(&outermost?.clone())
+}
+
+/// A browser window's page, by its first web area's AXLoaded, as Chromium
+/// and WebKit browsers publish it.
+#[derive(Debug, PartialEq)]
+pub enum Page {
+    Loading,
+    Loaded,
+    /// A web page that doesn't say.
+    Unknown,
+    /// No web page in the window, or none yet: Chromium builds a new
+    /// window's page tree a moment after it opens.
+    Blank,
+    /// Accessibility doesn't list the window yet, as just after it opened.
+    NoWindow,
+}
+
+pub fn page(target: WindowTarget) -> Page {
+    let Some(window) = window_element(target) else {
+        return Page::NoWindow;
+    };
+    ask_for_web_tree(target.pid, &window);
+    let Some(area) = web_area(&window) else {
+        return Page::Blank;
+    };
+    // Chromium answers a number, WebKit a boolean.
+    let loaded = attribute(&area, "AXLoaded").and_then(|v| {
+        v.downcast_ref::<CFBoolean>()
+            .map(|b| b.as_bool())
+            .or_else(|| v.downcast_ref::<CFNumber>()?.as_i64().map(|n| n != 0))
+    });
+    match loaded {
+        Some(true) => Page::Loaded,
+        Some(false) => Page::Loading,
+        None => Page::Unknown,
+    }
+}
+
+/// A window as an agent that works per window sees it: numbered elements it
+/// can act on. Coordinates are points from the window's top-left corner.
+pub struct Snapshot {
+    pub tree: String,
+    pub elements: Vec<Element>,
+    pub truncated: bool,
+    pub depth_limited: bool,
+}
+// See Sendable.
+unsafe impl Send for Snapshot {}
+
+/// The window's elements, positioned by their centers in display points
+/// from `origin`, the display's top-left corner: the space the computer
+/// tool clicks in.
+/// `origin` is the display's top-left corner; `scale` turns its points
+/// into screenshot pixels.
+pub enum SnapshotError {
+    WindowUnavailable,
+    RootUnavailable,
+}
+
+pub fn snapshot(
+    target: WindowTarget,
+    origin: (f64, f64),
+    scale: f64,
+    root: Option<Element>,
+    max_depth: Option<usize>,
+) -> Result<Snapshot, SnapshotError> {
+    let window = window_or_sheet(target).ok_or(SnapshotError::WindowUnavailable)?;
+    if root
+        .as_ref()
+        .is_some_and(|element| !in_window(element, target, false))
+    {
+        return Err(SnapshotError::RootUnavailable);
+    }
+    ask_for_web_tree(target.pid, &window);
+    let mut walker = TreeWalker {
+        origin,
+        scale,
+        lines: Vec::new(),
+        elements: Vec::new(),
+    };
+    let scoped = root.is_some();
+    let read =
+        agent_screen_model::tree::walk(root.unwrap_or(window), max_depth, |element, depth| {
+            walker.read(element, depth)
+        });
+    // One line per named element so far: mark each cut branch under its
+    // element, from the last so earlier places stay put.
+    for cut in read.cuts.iter().rev() {
+        walker
+            .lines
+            .insert(cut.after + 1, agent_screen_model::tree::cut_line(cut));
+    }
+    // The menu bar the agent's display shows belongs to the user's front
+    // app, so list this app's menu titles here; pressing one lists its items.
+    let titles = if scoped {
+        Vec::new()
+    } else {
+        element_attribute(&application(target.pid), "AXMenuBar")
+            .map(|bar| elements_attribute(&bar, "AXChildren"))
+            .unwrap_or_default()
+    };
+    // The first title is the Apple menu.
+    for (n, item) in titles.into_iter().skip(1).enumerate() {
+        let Some(title) = string_attribute(&item, "AXTitle").filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        if n == 0 {
+            walker
+                .lines
+                .push("Menu bar (press a title to list its items):".into());
+        }
+        walker.lines.push(format!(
+            "[{}] menubaritem \"{title}\"",
+            walker.elements.len()
+        ));
+        walker.elements.push(item);
+    }
+    Ok(Snapshot {
+        tree: walker.lines.join("\n"),
+        elements: walker.elements,
+        truncated: read.truncated,
+        depth_limited: read.depth_limited,
+    })
+}
+
+/// Whether an element is in a web page: it has an AXWebArea above it,
+/// below its window. None when that can't be told, as when a role or
+/// parent read fails or times out before the window: callers that act on
+/// a "no" must treat None as "maybe".
+pub fn in_web_area(element: &AXUIElement) -> Option<bool> {
+    let mut above = element_attribute(element, "AXParent")?;
+    for _ in 0..200 {
+        match string_attribute(&above, "AXRole")?.as_str() {
+            "AXWebArea" => return Some(true),
+            "AXWindow" | "AXSheet" | "AXApplication" => return Some(false),
+            _ => {}
+        }
+        above = element_attribute(&above, "AXParent")?;
+    }
+    None
+}
+
+/// Depth-first walk that numbers every element worth naming. Unlabelled
+/// containers are skipped but their children are kept, which keeps the tree
+/// short without losing anything an agent could act on.
+struct TreeWalker {
+    origin: (f64, f64),
+    scale: f64,
+    lines: Vec<String>,
+    elements: Vec<Element>,
+}
+
+const CONTAINERS: [&str; 7] = [
+    "AXGroup",
+    "AXSplitGroup",
+    "AXScrollArea",
+    "AXLayoutArea",
+    "AXUnknown",
+    "AXSplitter",
+    "AXLayoutItem",
+];
+
+impl TreeWalker {
+    fn read(
+        &mut self,
+        element: &AXUIElement,
+        depth: usize,
+    ) -> Option<agent_screen_model::tree::Branch<Element>> {
+        let values = multiple_values(element)?;
+        let string = |i: usize| {
+            let text = values[i].downcast_ref::<CFString>()?.to_string();
+            // Apps wrap numbers and names in invisible direction marks.
+            let text: String = text.chars().filter(|c| !is_direction_mark(*c)).collect();
+            agent_screen_model::tree::preview(&text)
+        };
+        let boolean = |i: usize| values[i].downcast_ref::<CFBoolean>().map(|b| b.as_bool());
+        let role = string(0).unwrap_or_else(|| "AXUnknown".into());
+        // A ruler's tick marks: dozens of elements nobody acts on.
+        if role == "AXRulerMarker" {
+            return None;
+        }
+        let label = string(2).or_else(|| string(3));
+        let value = values[4]
+            .downcast_ref::<CFNumber>()
+            .and_then(|n| n.as_f64())
+            .map(|n| {
+                if n.fract() == 0.0 {
+                    format!("{}", n as i64)
+                } else {
+                    format!("{n}")
+                }
+            })
+            .or_else(|| boolean(4).map(|b| if b { "1".into() } else { "0".into() }))
+            .or_else(|| string(4));
+        let children = elements(&values[9]);
+
+        let named = !CONTAINERS.contains(&role.as_str()) || label.is_some();
+        if named {
+            let mut line = format!("[{}] {}", self.elements.len(), short(&role));
+            if let Some(subrole) = string(1) {
+                line += &format!("({})", short(&subrole));
+            }
+            if let Some(label) = &label {
+                line += &format!(" \"{label}\"");
+            }
+            if let Some(value) = &value
+                && Some(value) != label.as_ref()
+            {
+                line += &format!(" value=\"{value}\"");
+            }
+            if boolean(5) == Some(false) {
+                line += " disabled";
+            }
+            if boolean(6) == Some(true) {
+                line += " focused";
+            }
+            if let Some(f) =
+                frame_from(&values[7], &values[8]).filter(|f| f.width > 0.0 && f.height > 0.0)
+            {
+                let s = self.scale;
+                let x = ((f.x - self.origin.0 + f.width / 2.0) * s).round() as i64;
+                let y = ((f.y - self.origin.1 + f.height / 2.0) * s).round() as i64;
+                let (w, h) = ((f.width * s).round() as i64, (f.height * s).round() as i64);
+                line += &format!(" at ({x},{y}) {w}×{h}");
+            }
+            self.lines.push(format!("{}{line}", "  ".repeat(depth)));
+            self.elements
+                .push(unsafe { CFRetained::retain(NonNull::from(element)) });
+        }
+        Some(agent_screen_model::tree::Branch { named, children })
+    }
+}
+
+/// Left-to-right and right-to-left marks, embeddings and isolates.
+fn is_direction_mark(c: char) -> bool {
+    matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// "AXButton" → "button".
+fn short(name: &str) -> String {
+    name.strip_prefix("AX").unwrap_or(name).to_lowercase()
+}
+
+/// A digest of what a page shows: each element's role, subrole, title,
+/// description, value, enabled state and number of children, in tree
+/// order, as far as `limit` elements go. Focus and frames are left out:
+/// a press focuses what it presses, and a frame moves when the page
+/// scrolls. The digest, and whether elements were left out past `limit`.
+pub fn page_digest(root: &AXUIElement, limit: usize) -> (u64, bool) {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut stack = vec![unsafe { CFRetained::retain(NonNull::from(root)) }];
+    let mut visits = 0;
+    while let Some(element) = stack.pop() {
+        if visits >= limit {
+            return (hasher.finish(), true);
+        }
+        visits += 1;
+        let Some(values) = multiple_values(&element) else {
+            0u8.hash(&mut hasher);
+            continue;
+        };
+        for i in [0, 1, 2, 3, 4, 5] {
+            let v = &values[i];
+            if let Some(s) = v.downcast_ref::<CFString>() {
+                s.to_string().hash(&mut hasher);
+            } else if let Some(n) = v.downcast_ref::<CFNumber>().and_then(|n| n.as_f64()) {
+                n.to_bits().hash(&mut hasher);
+            } else if let Some(b) = v.downcast_ref::<CFBoolean>() {
+                b.as_bool().hash(&mut hasher);
+            } else {
+                i.hash(&mut hasher);
+            }
+        }
+        let children = elements(&values[9]);
+        children.len().hash(&mut hasher);
+        stack.extend(children.into_iter().rev());
+    }
+    (hasher.finish(), false)
+}
