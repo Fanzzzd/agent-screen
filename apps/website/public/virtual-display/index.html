@@ -64,7 +64,7 @@
           "name": "How is Agent Screen different from a macOS VM (UTM or Tart) or cua-driver?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "macOS VMs like UTM and Tart provide real OS sandboxing, but require reinstalling apps and signing in again. cua-driver (trycua/cua) avoids cursor theft yet clicks windows stacked on your main desktop. Agent Screen ports trycua/cua's MIT SkyLight click recipe onto per-session virtual displays with live menu-bar Peek, one-click Takeover, CJK IME protection, and connected Android/iOS screens. It is not a security sandbox."
+            "text": "macOS VMs like UTM and Tart provide real OS sandboxing, but require reinstalling apps and signing in again. cua-driver (trycua/cua) avoids cursor theft yet clicks windows stacked on your main desktop. Agent Screen ports trycua/cua's MIT SkyLight click recipe onto per-session virtual displays with live view, click-in takeover, CJK IME protection, and connected Android/iOS screens. It is not a security sandbox."
           }
         },
         {
@@ -206,7 +206,7 @@
               </tr>
               <tr>
                 <td>Watch and take over</td>
-                <td>Menu bar Peek, Help Cards, one-click Takeover</td>
+                <td>Live view, click-in takeover, prompts when stuck</td>
                 <td>Watch your own screen</td>
                 <td>Overlays or CLI</td>
                 <td>Open the VM window</td>
@@ -221,7 +221,7 @@
             </tbody>
           </table>
         </div>
-        <p><strong>Choose a VM (such as Cua Spaces, UTM, or Tart)</strong> for untrusted code or OS-level sandboxing. Background host drivers such as <code>cua-driver</code> (<a href="https://github.com/trycua/cua">trycua/cua</a>, whose MIT click recipe Agent Screen ports) and OpenAI's Codex App avoid cursor theft while operating windows on your host desktop. <strong>Choose Agent Screen</strong> when any MCP agent should use the apps, local builds, VPN, and accounts already on your machine on separate off-screen displays, with Peek, Help Cards, and one-click Takeover.</p>
+        <p><strong>Choose a VM (such as Cua Spaces, UTM, or Tart)</strong> for untrusted code or OS-level sandboxing. Background host drivers such as <code>cua-driver</code> (<a href="https://github.com/trycua/cua">trycua/cua</a>, whose MIT click recipe Agent Screen ports) and OpenAI's Codex App avoid cursor theft while operating windows on your host desktop. <strong>Choose Agent Screen</strong> when any MCP agent should use the apps, local builds, VPN, and accounts already on your machine on separate off-screen displays, while letting you watch live or click straight in to take over when needed.</p>
       </section>
 
       <section id="skylight">
@@ -298,7 +298,7 @@
           <details class="faq-item">
             <summary>How is Agent Screen different from a macOS VM (UTM or Tart) or cua-driver?</summary>
             <div class="faq-body">
-              <p>macOS VMs like UTM and Tart provide real OS sandboxing, but require reinstalling apps and signing in again. <code>cua-driver</code> (<code>trycua/cua</code>) avoids cursor theft yet clicks windows stacked on your main desktop. Agent Screen ports <code>trycua/cua</code>'s MIT SkyLight click recipe onto per-session virtual displays with live menu-bar Peek, one-click Takeover, CJK IME protection, and connected Android/iOS screens. It is not a security sandbox.</p>
+              <p>macOS VMs like UTM and Tart provide real OS sandboxing, but require reinstalling apps and signing in again. <code>cua-driver</code> (<code>trycua/cua</code>) avoids cursor theft yet clicks windows stacked on your main desktop. Agent Screen ports <code>trycua/cua</code>'s MIT SkyLight click recipe onto per-session virtual displays with live view, click-in takeover, CJK IME protection, and connected Android/iOS screens. It is not a security sandbox.</p>
             </div>
           </details>
           <details class="faq-item">
