@@ -478,15 +478,13 @@ pub struct Shell {
     /// The client that last loaded the tools, in this run or an earlier
     /// one, and when.
     tools_last: Option<(String, f64)>,
-    /// The permission whose pane the user was sent to.
-    waiting: Option<Permission>,
-    /// When the user was sent there.
-    waiting_since: Option<std::time::Instant>,
-    /// The pane has been open a while, Agent Screen is in its list, and
-    /// macOS still says no: the helper asks to add it again.
-    still_off: bool,
-    /// `debugShow setup-still-off`: the preview shows that note.
-    preview_still_off: bool,
+    /// Active permission-grant wait state (which permission, stuck watch,
+    /// deferred focus return across sheets, and throttled AX list scans).
+    perm_wait: PermissionWait,
+    /// Permissions previously observed granted on this instance (`crates/store`).
+    permissions_seen: agent_screen_store::records::PermissionsSeen,
+    /// `debugShow setup-still-off` / `setup-duplicate`: the preview shows that note.
+    preview_stuck: Option<agent_screen_model::assist::StuckReason>,
     /// Screen Recording came on while running and capture still fails.
     restart: bool,
     /// Every agent client found on this Mac, or with Agent Screen in its
@@ -639,9 +637,8 @@ fn panel_options() -> WindowOptions {
 /// Watch the user's HID input and take the Viewer's presses (ADR 0014),
 /// once Accessibility is on: at launch, or as soon as the user turns it
 /// on. Without it, a tap that listens to keys makes macOS ask for Input
-/// Monitoring ("Keystroke Receiving") at launch, and a request for Screen
-/// Recording waits behind that prompt without putting Agent Screen in its
-/// list. The press tap can't be made without Accessibility anyway.
+/// Monitoring ("Keystroke Receiving") at launch. The press tap can't be
+/// made without Accessibility anyway.
 fn watch_input() {
     static WATCHING: std::sync::Once = std::sync::Once::new();
     WATCHING.call_once(|| {
@@ -717,6 +714,14 @@ pub fn start(core: Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<Shell>> 
     // rarely after, to notice one being turned off.
     shell.update(cx, |shell, cx| {
         let status = shell.permissions;
+        shell.record_permissions_seen(status);
+        log::info!(
+            "permissions at launch: screen={} (preflight={:?}), ax={} (preflight={:?})",
+            status.screen,
+            permissions::tcc_preflight_raw(Permission::ScreenRecording),
+            status.accessibility,
+            permissions::tcc_preflight_raw(Permission::Accessibility),
+        );
         shell.icon.set_needs_setup(!status.complete());
         // Reopened from the setup window: finish setup with the agents.
         let reopened = std::env::args().any(|a| a == "--setup");
@@ -1005,7 +1010,7 @@ fn spawn_permission_watcher(checked: WeakEntity<Shell>, cx: &mut App) {
             let (fast, complete) = checked
                 .update(cx, |shell, _| {
                     (
-                        shell.setup.is_some() || assist::is_shown(),
+                        shell.perm_wait.watching_settings(shell.setup.is_some()),
                         shell.permissions.complete(),
                     )
                 })
@@ -1020,12 +1025,40 @@ fn spawn_permission_watcher(checked: WeakEntity<Shell>, cx: &mut App) {
             cx.background_executor()
                 .timer(Duration::from_millis(wait))
                 .await;
+            let (watch_settings, inspect_list) = checked
+                .update(cx, |shell, _| {
+                    let watch = shell.perm_wait.watching_settings(shell.setup.is_some());
+                    let inspect = shell
+                        .perm_wait
+                        .should_scan_list(shell.permissions, assist::now_ms());
+                    (watch, inspect)
+                })
+                .unwrap_or((false, false));
             // Both ask WindowServer, which can keep them waiting a second.
-            let (now, settings) = cx
-                .background_spawn(async move { (permissions::status(), fast.then(assist::look)) })
+            let (now, settings, list_scan) = cx
+                .background_spawn(async move {
+                    let now = permissions::status();
+                    let settings = watch_settings.then(assist::look);
+                    let list_scan = match settings {
+                        Some(s)
+                            if inspect_list
+                                && now.accessibility
+                                && !now.screen
+                                && s.running
+                                && s.front
+                                && !s.has_sheet =>
+                        {
+                            Some(s.pid.and_then(assist::inspect_screen_recording_list))
+                        }
+                        _ => None,
+                    };
+                    (now, settings, list_scan)
+                })
                 .await;
             if checked
-                .update(cx, |shell, cx| shell.check_permissions(now, settings, cx))
+                .update(cx, |shell, cx| {
+                    shell.check_permissions(now, settings, list_scan, cx)
+                })
                 .is_err()
             {
                 break;
@@ -1236,10 +1269,11 @@ impl Shell {
             update_card_shown: false,
             reports: crate::reports::load(),
             report_previews: HashSet::new(),
-            waiting: None,
-            waiting_since: None,
-            still_off: false,
-            preview_still_off: false,
+            perm_wait: PermissionWait::default(),
+            permissions_seen: crate::state::store()
+                .get::<agent_screen_store::records::PermissionsSeen>()
+                .unwrap_or_default(),
+            preview_stuck: None,
             restart: false,
             debug_menu_at: None,
             debug_phone: None,
@@ -5697,7 +5731,7 @@ impl Shell {
                 };
                 permissions::PRETEND_OFF.store(bits, Ordering::Relaxed);
                 let now = permissions::status();
-                self.check_permissions(now, None, cx);
+                self.check_permissions(now, None, None, cx);
             }
             // Held open, as a click holds it, so scripts can look at it.
             "peek" => {
@@ -5816,7 +5850,7 @@ impl Shell {
             "setup-wizard-1" | "setup-wizard-2" | "setup-wizard-3" => {
                 let step = surface.as_bytes()[13] - b'0';
                 self.setup_preview = step == 1;
-                self.preview_still_off = false;
+                self.preview_stuck = None;
                 self.agents_preview = match step {
                     1 => None,
                     2 => Some("setup-agents-mixed"),
@@ -5945,40 +5979,32 @@ impl Shell {
             }
             // Connect All Detected, as a click presses it.
             "setup-agents-connect-all" => self.connect_client(None, cx),
-            "setup-waiting" | "setup-still-off" => {
+            "setup-waiting" | "setup-still-off" | "setup-duplicate" => {
                 self.setup_preview = true;
-                self.preview_still_off = surface == "setup-still-off";
-                self.push_setup(cx);
-            }
-            // The pane and its helper, without the system prompt.
-            "assist-screen" | "assist-ax" => {
-                let p = if surface == "assist-screen" {
-                    Permission::ScreenRecording
-                } else {
-                    Permission::Accessibility
+                self.preview_stuck = match surface {
+                    "setup-still-off" => Some(agent_screen_model::assist::StuckReason::StillOff),
+                    "setup-duplicate" => Some(agent_screen_model::assist::StuckReason::Duplicate),
+                    _ => None,
                 };
-                permissions::open_pane(p);
-                assist::show(p, permissions::listed(p).unwrap_or(true));
-                self.wait_for(p);
                 self.push_setup(cx);
             }
-            // The setup window's Turn On for a permission, as a click
-            // presses it: asking macOS, the pane and its helper.
-            "grant-screen" => self.grant(Permission::ScreenRecording, cx),
-            "grant-ax" => self.grant(Permission::Accessibility, cx),
+            // The pane and its drag/toggle helper, as Turn On… opens them.
+            "assist-screen" | "grant-screen" => self.grant(Permission::ScreenRecording, cx),
+            "assist-ax" | "grant-ax" => self.grant(Permission::Accessibility, cx),
             // The helper alone at the top-left corner of the main screen.
-            "assist-preview" | "assist-preview-unlisted" | "assist-preview-still-off" => {
-                assist::preview(
-                    Permission::Accessibility,
-                    match surface {
-                        "assist-preview" => assist::Step::Listed,
-                        "assist-preview-unlisted" => assist::Step::Unlisted,
-                        _ => assist::Step::StillOff,
-                    },
-                    40.0,
-                    60.0,
-                )
-            }
+            "assist-preview"
+            | "assist-preview-unlisted"
+            | "assist-preview-still-off"
+            | "assist-preview-duplicate" => assist::preview(
+                Permission::Accessibility,
+                match surface {
+                    "assist-preview" | "assist-preview-unlisted" => assist::Step::Drag,
+                    "assist-preview-duplicate" => assist::Step::Duplicate,
+                    _ => assist::Step::StillOff,
+                },
+                40.0,
+                60.0,
+            ),
             "assist-hide" => assist::hide(),
             // The Help Card's buttons, as a click would press them.
             "card-later" => self.card_later(id, cx),
@@ -8172,7 +8198,7 @@ impl Shell {
     /// What an open Settings window kept, cleared however it closed:
     /// previews, an open confirmation or reset, a copied snippet.
     fn forget_setup(&mut self, cx: &mut Context<Self>) {
-        self.waiting = None;
+        self.perm_wait.clear();
         self.setup_preview = false;
         if self.location_preview {
             self.location_preview = false;
@@ -8376,49 +8402,100 @@ impl Shell {
     pub fn allow_notifications(&mut self) {
         match self.notifications {
             notify::Auth::Denied => {
-                let _ = std::process::Command::new("/usr/bin/open")
-                    .arg("x-apple.systempreferences:com.apple.Notifications-Settings.extension")
-                    .spawn();
+                permissions::open_settings_url(
+                    "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
+                );
             }
             _ => notify::request(),
         }
     }
 
-    /// The user clicked 开启… for `p`: Agent Screen asks, which puts it in
-    /// the list, and the pane opens with the helper pinned to it.
+    /// Record any permission observed granted so a future missing permission
+    /// signals a likely stale or revoked TCC entry.
+    fn record_permissions_seen(&mut self, status: permissions::Status) {
+        let mut seen = self.permissions_seen;
+        seen.screen |= status.screen;
+        seen.accessibility |= status.accessibility;
+        if seen != self.permissions_seen {
+            self.permissions_seen = seen;
+            let _ = crate::state::store().put(&seen);
+        }
+    }
+
+    fn had_before(&self, p: Permission) -> bool {
+        match p {
+            Permission::ScreenRecording => self.permissions_seen.screen,
+            Permission::Accessibility => self.permissions_seen.accessibility,
+        }
+    }
+
+    fn had_missing_before(&self) -> bool {
+        self.permissions
+            .missing()
+            .into_iter()
+            .any(|p| self.had_before(p))
+    }
+
+    /// The user clicked 开启… for `p`: open its System Settings pane with the
+    /// helper pinned to it, without invoking macOS's separate consent alert.
     pub fn grant(&mut self, p: Permission, cx: &mut Context<Self>) {
-        permissions::request(p);
-        // Asking puts Agent Screen in the list, switched off. Still not
-        // there, the helper says to drag the icon in.
-        let listed = permissions::listed(p).unwrap_or(true);
-        assist::show(p, listed);
-        self.wait_for(p);
+        self.perm_wait.return_focus.cancel();
+        let preflight = permissions::tcc_preflight_raw(p);
+        log::info!("{p:?}: opening System Settings (preflight={preflight:?})");
+        let now_ms = assist::now_ms();
+        self.perm_wait.since_ms = now_ms;
+        self.perm_wait.last_list = None;
+        self.perm_wait.last_list_scan_ms = 0;
+        permissions::open_pane(p);
+        assist::show(p);
+        if self.perm_wait.permission != Some(p) {
+            self.perm_wait.permission = Some(p);
+            self.perm_wait.stuck.begin(now_ms);
+        } else {
+            self.perm_wait.stuck.reopen(self.had_before(p), now_ms);
+            if let Some(reason) = self.perm_wait.stuck.reason() {
+                assist::set_content(p, step_for_stuck(reason));
+            }
+        }
         self.push_setup(cx);
     }
 
-    /// The user goes to `p`'s pane now.
-    fn wait_for(&mut self, p: Permission) {
-        self.waiting = Some(p);
-        self.waiting_since = Some(std::time::Instant::now());
-        self.still_off = false;
-    }
-
-    /// Thirty seconds after the pane opened, with Agent Screen in its list and
-    /// the permission still off, the switch may be on for an entry macOS
-    /// no longer matches to this copy of the app (#280). The helper and the
-    /// row then ask to remove the entry and add it again.
-    fn check_still_off(&mut self, now: permissions::Status) {
-        let Some(p) = self.waiting else { return };
-        if self.still_off || now.has(p) || !assist::is_shown() {
+    /// Detect when a waited-for permission is blocked by duplicate entries,
+    /// an already-ON stale entry, or a failed drag-drop (#280).
+    fn check_still_off(
+        &mut self,
+        now: permissions::Status,
+        settings: Option<assist::Settings>,
+        list_scan: Option<Option<agent_screen_model::assist::ListSnapshot>>,
+    ) {
+        let Some(p) = self.perm_wait.permission else {
+            return;
+        };
+        if now.has(p) {
             return;
         }
-        let long = self
-            .waiting_since
-            .is_some_and(|since| since.elapsed() >= std::time::Duration::from_secs(30));
-        if long && permissions::listed(p) == Some(true) {
-            log::info!("{p:?} still off 30 s after its pane opened");
-            self.still_off = true;
-            assist::show_step(p, assist::Step::StillOff);
+        let Some(settings) = settings else { return };
+        if !settings.front || !settings.running {
+            self.perm_wait.last_list = None;
+        } else if let Some(scanned) = list_scan {
+            self.perm_wait.last_list = scanned;
+            self.perm_wait.last_list_scan_ms = assist::now_ms();
+        }
+        if let Some(reason) = self.perm_wait.stuck.tick(
+            settings.running,
+            settings.front,
+            settings.has_sheet,
+            assist::last_drop_ms(),
+            self.perm_wait.last_list,
+            assist::now_ms(),
+        ) {
+            log::info!(
+                "{p:?} still off after opening System Settings ({reason:?}, list={:?}); suggesting reset",
+                self.perm_wait.last_list,
+            );
+            if assist::is_shown() {
+                assist::set_content(p, step_for_stuck(reason));
+            }
         }
     }
 
@@ -8476,11 +8553,16 @@ impl Shell {
     }
 
     /// Reset Permissions… or the stuck row's button: ask first, in the
-    /// Permissions section.
+    /// Permissions section (or in place while on Wizard Step 1).
     pub fn ask_reset(&mut self, cx: &mut Context<Self>) {
         self.reset = setup::ResetStep::Confirm;
         self.confirm = None;
-        if self.setup.is_some() {
+        let in_wizard_step_1 = self.setup.is_some_and(|handle| {
+            handle
+                .update(cx, |setup, _, _| setup.on_wizard_step_one())
+                .unwrap_or(false)
+        });
+        if self.setup.is_some() && !in_wizard_step_1 {
             self.show_setup_pane(agent_screen_model::settings::Pane::Permissions, cx);
         }
         self.push_setup(cx);
@@ -8745,15 +8827,16 @@ impl Shell {
                 screen: false,
                 accessibility: false,
             };
-            (none, Some(Permission::ScreenRecording), false)
+            (none, Some(Permission::ALL[0]), false)
         } else {
-            (self.permissions, self.waiting, self.restart)
+            (self.permissions, self.perm_wait.permission, self.restart)
         };
-        let still_off = if self.setup_preview {
-            self.preview_still_off
+        let stuck_reason = if self.setup_preview {
+            self.preview_stuck
         } else {
-            self.still_off
+            self.perm_wait.stuck.reason()
         };
+        let had_missing_before = !self.setup_preview && self.had_missing_before();
         let agent = self.agents_ready();
         let earlier = self
             .tools_last
@@ -8851,11 +8934,12 @@ impl Shell {
                 setup.temporary = temporary;
                 setup.moving = moving;
                 setup.reset = reset;
+                setup.had_missing_before = had_missing_before;
                 setup.status = status;
                 setup.notifications = notifications;
                 (setup.colorsync, setup.colorsync_busy, setup.colorsync_error) = colorsync;
                 setup.waiting = waiting;
-                setup.still_off = still_off;
+                setup.stuck_reason = stuck_reason;
                 setup.restart = restart;
                 setup.agent = agent;
                 setup.earlier = earlier;
@@ -8868,8 +8952,15 @@ impl Shell {
         {
             // The user closed it with its close button.
             self.setup = None;
-            self.waiting = None;
+            self.perm_wait.clear();
             assist::hide();
+        }
+    }
+
+    fn activate_setup_window(&self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.setup {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            cx.activate(true);
         }
     }
 
@@ -8877,6 +8968,7 @@ impl Shell {
         &mut self,
         now: permissions::Status,
         settings: Option<assist::Settings>,
+        list_scan: Option<Option<agent_screen_model::assist::ListSnapshot>>,
         cx: &mut Context<Self>,
     ) {
         if let Some(settings) = settings
@@ -8886,34 +8978,56 @@ impl Shell {
             // System Settings quit.
             assist::hide();
         }
+        if let Some(settings) = settings
+            && self.perm_wait.return_focus.tick(
+                settings.running,
+                settings.front,
+                settings.has_sheet,
+                assist::now_ms(),
+            )
+        {
+            self.activate_setup_window(cx);
+        }
         let before = self.permissions;
         if self.setup.is_some() {
             // The user may answer in System Settings.
             notify::check();
         }
-        self.check_still_off(now);
+        self.check_still_off(now, settings, list_scan);
         if now == before {
             self.recheck_capture(cx);
             self.push_setup(cx);
             return;
         }
         self.permissions = now;
+        self.record_permissions_seen(now);
         if now.accessibility {
             watch_input();
         }
         self.icon.set_needs_setup(!now.complete());
         // The Viewer covers its picture while Screen Recording is off.
         self.repaint(cx);
-        if self.waiting.is_some_and(|p| now.has(p)) {
-            // Granted: back to the setup window, which shows the next step.
-            self.waiting = None;
+        if let Some(p) = self.perm_wait.permission.filter(|&p| now.has(p)) {
+            // Granted: hide helper at once, then return to Settings once any
+            // System Settings modal sheet ("Quit & Reopen / Later") is gone.
+            self.perm_wait.clear();
             assist::hide();
-            if let Some(handle) = self.setup {
-                let _ = handle.update(cx, |_, window, _| window.activate_window());
-                cx.activate(true);
+            let expect_sheet =
+                p == Permission::ScreenRecording && !permissions::screen_recording_at_launch();
+            let has_sheet = settings.is_some_and(|s| s.has_sheet);
+            if expect_sheet || has_sheet {
+                self.perm_wait
+                    .return_focus
+                    .arm(assist::now_ms(), expect_sheet);
+            } else {
+                self.activate_setup_window(cx);
             }
         }
         if now.screen && !before.screen && !permissions::screen_recording_at_launch() {
+            log::info!(
+                "ScreenRecording granted mid-session (preflight={:?})",
+                permissions::tcc_preflight_raw(Permission::ScreenRecording)
+            );
             // macOS may apply Screen Recording only to a new process.
             cx.spawn(async move |shell, cx| {
                 let works = cx
@@ -11410,6 +11524,45 @@ mod onboarding_tests {
         assert_eq!(agents_home_for(true, None), None);
         assert_eq!(agents_home_for(true, Some("".into())), None);
         assert_eq!(agents_home_for(true, Some("rel/home".into())), None);
+    }
+}
+
+/// State for an in-progress permission grant flow: which permission we sent
+/// the user to System Settings for, its stuck detector, deferred focus return
+/// across System Settings' modal sheets, and throttled AX list scans.
+#[derive(Default)]
+struct PermissionWait {
+    permission: Option<Permission>,
+    since_ms: u64,
+    stuck: agent_screen_model::assist::StuckWatch,
+    return_focus: agent_screen_model::assist::ReturnFocus,
+    last_list: Option<agent_screen_model::assist::ListSnapshot>,
+    last_list_scan_ms: u64,
+}
+
+impl PermissionWait {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn watching_settings(&self, setup_open: bool) -> bool {
+        setup_open || assist::is_shown() || self.return_focus.is_armed()
+    }
+
+    fn should_scan_list(&self, status: permissions::Status, now_ms: u64) -> bool {
+        self.permission == Some(Permission::ScreenRecording)
+            && !self.stuck.is_stuck()
+            && status.accessibility
+            && !status.screen
+            && now_ms.saturating_sub(self.since_ms) >= 1_000
+            && now_ms.saturating_sub(self.last_list_scan_ms) >= 1_200
+    }
+}
+
+fn step_for_stuck(reason: agent_screen_model::assist::StuckReason) -> assist::Step {
+    match reason {
+        agent_screen_model::assist::StuckReason::Duplicate => assist::Step::Duplicate,
+        agent_screen_model::assist::StuckReason::StillOff => assist::Step::StillOff,
     }
 }
 

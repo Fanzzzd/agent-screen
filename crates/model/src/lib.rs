@@ -8,6 +8,7 @@ pub mod agent_browser;
 pub mod alerts;
 pub mod app_turn;
 pub mod arrangement;
+pub mod assist;
 pub mod autonomy;
 pub mod bring_out;
 pub mod budget;

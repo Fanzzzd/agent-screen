@@ -2,7 +2,7 @@
 //! two handles at once, the legacy import, corruption and newer schemas.
 
 use agent_screen_model::autonomy::{Mode, Setting};
-use agent_screen_store::records::{DesktopPicture, Identities, Transit};
+use agent_screen_store::records::{DesktopPicture, Identities, PermissionsSeen, Transit};
 use agent_screen_store::{Health, Record, Scope, Store};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
@@ -696,4 +696,20 @@ fn volatile_put_is_not_durable() {
     assert_eq!(store.get::<Count>(), Some(Count(5)));
     assert!(Store::open_in_memory().put(&Count(5)));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn permissions_seen_round_trips() {
+    let seen = PermissionsSeen {
+        screen: true,
+        accessibility: false,
+    };
+    let store = Store::open_in_memory();
+    assert!(store.put(&seen));
+    assert_eq!(store.get::<PermissionsSeen>(), Some(seen));
+    assert_eq!(
+        PermissionsSeen::decode("{}"),
+        Some(PermissionsSeen::default())
+    );
+    assert_eq!(PermissionsSeen::decode("not json"), None);
 }

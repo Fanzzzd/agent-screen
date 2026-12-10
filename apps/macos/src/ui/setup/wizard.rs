@@ -32,7 +32,11 @@ impl Setup {
                 if ready {
                     t("Done", "已完成").to_string()
                 } else {
-                    t("2 required", "2 项必需").to_string()
+                    match self.status.missing().len() {
+                        0 => t("Reopen needed", "需重新打开").to_string(),
+                        1 => t("1 required", "1 项必需").to_string(),
+                        _ => t("2 required", "2 项必需").to_string(),
+                    }
                 },
             ),
             (
@@ -198,9 +202,15 @@ impl Setup {
             1 => {
                 let shell = self.shell.clone();
                 blocks.add(Some(self.wizard_header(theme)));
+                let show_reset = agent_screen_model::settings::show_wizard_reset(
+                    wizard.returning,
+                    self.had_missing_before,
+                    self.stuck_reason.is_some(),
+                    self.reset != super::ResetStep::Idle,
+                );
                 blocks.add(widgets::section(
                     t("Required", "必需"),
-                    Some(self.reset_link(theme)),
+                    show_reset.then(|| self.reset_link(theme)),
                     self.required_rows(!ready, theme),
                     None,
                     Frame::default(),

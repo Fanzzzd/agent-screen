@@ -625,8 +625,8 @@ fn main() {
             agent_screen_mcp::diagnostics::release_version(env!("CARGO_PKG_VERSION")),
             mac::update::channel().as_str()
         ));
-        // No permission prompts at launch: the setup window asks when
-        // the user clicks, so each prompt comes with its reason.
+        // Never trigger macOS permission prompts at launch; Settings guides
+        // the user through System Settings directly.
         mac::permissions::screen_recording_at_launch();
         mac::ax::set_global_timeout();
         let core = cx.new(|_| core::Core::new());

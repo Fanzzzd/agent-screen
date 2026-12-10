@@ -84,7 +84,8 @@ impl Setup {
         let shell = self.shell.clone();
         let restart_here = p == Permission::ScreenRecording && granted && self.restart;
         let waiting = self.waiting == Some(p) && !granted;
-        let stuck = waiting && self.still_off;
+        let stuck_reason = waiting.then_some(self.stuck_reason).flatten();
+        let stuck = stuck_reason.is_some();
         let blue = accent.then_some(theme.accent);
         let action = if stuck {
             let reset = shell.clone();
@@ -130,19 +131,23 @@ impl Setup {
                 ),
                 theme.orange,
             ))
-        } else if stuck {
-            Some((
-                t(
+        } else if let Some(reason) = stuck_reason {
+            let text = match reason {
+                agent_screen_model::assist::StuckReason::Duplicate => t(
+                    "Multiple Agent Screen entries in System Settings. Reset clears old entries",
+                    "系统设置中存在重名条目，重置可清除旧条目",
+                ),
+                agent_screen_model::assist::StuckReason::StillOff => t(
                     "Already on? Reset clears the old entry",
                     "已开启仍无效？重置可清除旧条目",
                 ),
-                theme.orange,
-            ))
+            };
+            Some((text, theme.orange))
         } else if waiting {
             Some((
                 t(
-                    "Turn on Agent Screen in System Settings. This row updates by itself.",
-                    "在系统设置中打开 Agent Screen 的开关，此处会自动更新",
+                    "Drag or turn on Agent Screen in System Settings. This row updates by itself.",
+                    "在系统设置中拖入或开启 Agent Screen，此处会自动更新",
                 ),
                 theme.secondary,
             ))

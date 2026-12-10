@@ -58,9 +58,8 @@ pub struct Setup {
     pub status: Status,
     /// The permission whose pane the user was sent to.
     pub waiting: Option<Permission>,
-    /// That permission is still off a while after, with Agent Screen in
-    /// its list.
-    pub still_off: bool,
+    /// Why that permission appears stuck (duplicate entries, already on, etc.).
+    pub stuck_reason: Option<agent_screen_model::assist::StuckReason>,
     /// Screen Recording came on while running, and capture still fails:
     /// macOS applies it to a new process.
     pub restart: bool,
@@ -106,6 +105,9 @@ pub struct Setup {
     pub temporary: Option<Temporary>,
     pub moving: MoveStep,
     pub reset: ResetStep,
+    /// A currently-missing permission was previously observed granted on this
+    /// instance, signalling a likely stale or revoked TCC entry.
+    pub had_missing_before: bool,
     /// The Autonomy Mode, and whether the glow preview's caption shows
     /// (ADR 0025).
     pub autonomy: Mode,
@@ -380,7 +382,7 @@ impl Setup {
             focused: false,
             status,
             waiting: None,
-            still_off: false,
+            stuck_reason: None,
             restart: false,
             agent: None,
             earlier: None,
@@ -406,6 +408,7 @@ impl Setup {
             temporary: None,
             moving: MoveStep::Idle,
             reset: ResetStep::Idle,
+            had_missing_before: false,
             autonomy: crate::autonomy::mode(),
             glow_caption: false,
             user_displays: crate::autonomy::user_displays(),
@@ -427,6 +430,11 @@ impl Setup {
     /// Permissions are on and need no reopen.
     fn ready(&self) -> bool {
         self.status.complete() && !self.restart
+    }
+
+    /// True while the first-launch wizard is on Step 1 (Turn On Permissions).
+    pub fn on_wizard_step_one(&self) -> bool {
+        self.wizard.is_some_and(|w| w.current(self.ready()) == 1)
     }
 
     /// The permission to grant next, top to bottom.
@@ -545,6 +553,9 @@ impl Setup {
         self.wizard = None;
         self.pane = Pane::Overview;
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        if self.reset != ResetStep::Idle {
+            tell(&self.shell, cx, |shell, cx| shell.cancel_reset(cx));
+        }
         cx.notify();
     }
 
@@ -554,8 +565,12 @@ impl Setup {
         if let Some(w) = &mut self.wizard {
             let before = w.current(ready);
             w.go(n, ready, connected);
-            if w.current(ready) != before {
+            let after = w.current(ready);
+            if after != before {
                 self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                if after != 1 && self.reset != ResetStep::Idle {
+                    tell(&self.shell, cx, |shell, cx| shell.cancel_reset(cx));
+                }
             }
         }
         cx.notify();

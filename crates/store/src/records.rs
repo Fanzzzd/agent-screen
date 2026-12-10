@@ -27,6 +27,36 @@ impl Record for Setting {
     }
 }
 
+/// Permissions this instance has previously observed granted:
+/// `{"screen": true, "accessibility": true}`. Losing one later signals a
+/// likely stale or revoked TCC entry. Cleared on Reset Permissions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PermissionsSeen {
+    pub screen: bool,
+    pub accessibility: bool,
+}
+
+impl Record for PermissionsSeen {
+    const KEY: &'static str = "permissions-seen";
+    const SCOPE: Scope = Scope::Instance;
+    fn decode(text: &str) -> Option<Self> {
+        let value = parse(text)?;
+        Some(PermissionsSeen {
+            screen: value
+                .get("screen")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            accessibility: value
+                .get("accessibility")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+    fn encode(&self) -> String {
+        json!({ "screen": self.screen, "accessibility": self.accessibility }).to_string()
+    }
+}
+
 /// Whether returned windows wait on the Transit Display (ADR 0031):
 /// `{"on": true}`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

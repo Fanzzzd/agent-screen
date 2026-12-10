@@ -335,6 +335,19 @@ pub fn returning(connected: usize, loaded_before: bool) -> bool {
     connected > 0 || loaded_before
 }
 
+/// Whether Wizard Step 1 should surface the `Reset Permissions…` link.
+/// Hidden on a clean first install so new users see only the grant actions;
+/// appears automatically once the user is returning, previously had a now-
+/// missing permission, hit a stuck grant, or already opened a reset prompt.
+pub fn show_wizard_reset(
+    returning: bool,
+    had_missing_before: bool,
+    stuck: bool,
+    reset_open: bool,
+) -> bool {
+    returning || had_missing_before || stuck || reset_open
+}
+
 impl Wizard {
     pub fn open(returning: bool) -> Wizard {
         Wizard { step: 1, returning }
@@ -621,6 +634,15 @@ mod tests {
         let g = groups(&fixed, &order);
         assert!(g.fixing.is_empty());
         assert_eq!(g.listed, vec![0, 1]);
+    }
+
+    #[test]
+    fn wizard_reset_link_hides_on_clean_first_install() {
+        assert!(!show_wizard_reset(false, false, false, false));
+        assert!(show_wizard_reset(true, false, false, false));
+        assert!(show_wizard_reset(false, true, false, false));
+        assert!(show_wizard_reset(false, false, true, false));
+        assert!(show_wizard_reset(false, false, false, true));
     }
 
     #[test]

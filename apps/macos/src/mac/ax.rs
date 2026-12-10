@@ -38,15 +38,6 @@ pub fn is_trusted() -> bool {
     unsafe { objc2_application_services::AXIsProcessTrusted() }
 }
 
-/// Ask for Accessibility, showing the system prompt once.
-pub fn request_trust() {
-    use objc2_core_foundation::CFDictionary;
-    let key = CFString::from_static_str("AXTrustedCheckOptionPrompt");
-    let options =
-        CFDictionary::<CFString, CFBoolean>::from_slices(&[&*key], &[CFBoolean::new(true)]);
-    unsafe { objc2_application_services::AXIsProcessTrustedWithOptions(Some(options.as_opaque())) };
-}
-
 /// Wait at most 1 s for any app to answer, not the default 6 s. Set on
 /// the system-wide element, the timeout applies to every element.
 pub fn set_global_timeout() {

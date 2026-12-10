@@ -1758,7 +1758,7 @@ async fn handle_one(
                         cx.background_executor()
                             .timer(std::time::Duration::from_millis(100))
                             .await;
-                        match crate::mac::permissions::spawn_reset(&script) {
+                        match crate::mac::permissions::spawn_reset_and_clear(&script) {
                             Ok(()) => cx.update(|cx| cx.quit()),
                             Err(error) => log::warn!("reset permissions: {error}"),
                         }
@@ -4133,10 +4133,9 @@ async fn permitted(cx: &mut AsyncApp) -> Result<(), ControlError> {
         format!(
             "Agent Screen is missing the macOS {} permission, and only the user can grant it. \
              Agent Screen has put its Settings window on the user's screen (also reachable from its \
-             menu bar icon). Tell the user to press Turn On… beside it in that window: Agent Screen \
-             then appears in System Settings' list, where they switch it on. Opened directly, \
-             System Settings may not list Agent Screen yet. Retry after that; until then every \
-             call fails the same way.",
+             menu bar icon). Tell the user to press Turn On… beside it in that window, which opens \
+             System Settings with a helper to add or switch on Agent Screen. Retry after that; until \
+             then every call fails the same way.",
             names.join(" and ")
         ),
     ))

@@ -99,6 +99,7 @@ const PREVIEW_SURFACES: &[&str] = &[
     "add-device",
     "assist-hide",
     "assist-preview",
+    "assist-preview-duplicate",
     "assist-preview-still-off",
     "assist-preview-unlisted",
     "card-hover",
@@ -135,6 +136,7 @@ const PREVIEW_SURFACES: &[&str] = &[
     "setup-confirm-unrestricted",
     "setup-confirm-userdisplays",
     "setup-confirm-yolo",
+    "setup-duplicate",
     "setup-escape",
     "setup-pane-agents",
     "setup-pane-autonomy",
@@ -232,7 +234,7 @@ fn jump_row(row: &str) -> bool {
 /// Settings jumps are `Test` and the listed consent controls `Consent`;
 /// everything else, a surface added later included, is `E2e`: the
 /// Autonomy Mode and its grants, Input Queue and hands-off cards, saved
-/// settings, permission prompts, client configs, updates and the user's
+/// settings, permission helpers, client configs, updates and the user's
 /// real screens.
 fn surface_reach(surface: &str) -> Reach {
     if PREVIEW_SURFACES.contains(&surface)
@@ -493,7 +495,7 @@ mod tests {
             assert!(!show(surface, None), "{surface}");
             assert!(show(surface, Some("dev")), "{surface}");
         }
-        // Real grants, permission prompts, configs, saved settings and
+        // Real grants, permission helpers, configs, saved settings and
         // anything not listed: the e2e instance alone.
         for surface in [
             "hands-wait-continue",
