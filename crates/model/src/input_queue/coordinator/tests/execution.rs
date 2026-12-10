@@ -4,7 +4,7 @@ use super::*;
 /// the agent's call waits; how it ended is what the agent sees.
 #[test]
 fn the_executor_runs_allowed_drags_in_order_and_reports_how_they_ended() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &owner(1));
     input.register(2, &owner(2));
     let a = input.owner(1, 1).unwrap();
@@ -76,7 +76,7 @@ fn the_executor_runs_allowed_drags_in_order_and_reports_how_they_ended() {
 
 #[test]
 fn a_detached_drag_does_not_run_until_its_call_waits_again() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &owner(1));
     let a = input.owner(1, 1).unwrap();
     let id = input
@@ -104,7 +104,7 @@ fn a_detached_drag_does_not_run_until_its_call_waits_again() {
 
 #[test]
 fn a_takeover_or_an_ended_display_stops_the_running_loan() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &owner(1));
     let a = input.owner(1, 1).unwrap();
     let id = input
@@ -143,7 +143,7 @@ fn a_takeover_or_an_ended_display_stops_the_running_loan() {
 /// back. Another session's waiting drag keeps the grant open.
 #[test]
 fn a_menu_item_loan_ends_its_grant_when_nothing_else_waits() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &owner(1));
     input.register(2, &owner(2));
     let a = input.owner(1, 1).unwrap();
@@ -215,8 +215,8 @@ fn a_menu_item_loan_ends_its_grant_when_nothing_else_waits() {
 /// grant ends at once and puts the pointer and front app back.
 #[test]
 fn a_click_loan_runs_only_when_allowed_and_ends_its_grant() {
-    use agent_screen_model::real_click;
-    let mut input = InputQueue::default();
+    use crate::real_click;
+    let mut input = queue();
     input.register(1, &owner(1));
     let a = input.owner(1, 1).unwrap();
     let click = Plan::Click(Click {
@@ -284,7 +284,7 @@ fn a_click_loan_runs_only_when_allowed_and_ends_its_grant() {
 /// changed is counted, so the agent hears that the area keeps changing.
 #[test]
 fn a_click_refused_for_changing_content_counts_its_repeats() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &owner(1));
     let a = input.owner(1, 1).unwrap();
     assert_eq!(input.content_changed(&a, Some("click:7:1,2:left:1:0")), 1);
@@ -296,7 +296,7 @@ fn a_click_refused_for_changing_content_counts_its_repeats() {
 
 #[test]
 fn a_retried_element_action_finds_its_queued_click_even_past_the_operation_cut() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &owner(1));
     let a = input.owner(1, 1).unwrap();
     let front = Front {
@@ -318,7 +318,7 @@ fn a_retried_element_action_finds_its_queued_click_even_past_the_operation_cut()
 
 #[test]
 fn a_front_request_runs_when_its_app_leaves_the_front_without_asking() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &owner(1));
     let a = input.owner(1, 1).unwrap();
     let front = Front {
@@ -361,7 +361,7 @@ fn a_front_request_runs_when_its_app_leaves_the_front_without_asking() {
 
 #[test]
 fn a_waiting_line_shows_after_30_s_and_goes_with_the_next_action() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &owner(1));
     let a = input.owner(1, 1).unwrap();
     assert_eq!(WAITING_LINE_MS, 30_000);
@@ -377,7 +377,7 @@ fn a_waiting_line_shows_after_30_s_and_goes_with_the_next_action() {
 
 #[test]
 fn a_failed_front_request_says_why() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &owner(1));
     let a = input.owner(1, 1).unwrap();
     let front = Front {
@@ -402,7 +402,7 @@ fn a_failed_front_request_says_why() {
 
 #[test]
 fn a_background_run_keeps_its_outcome_for_the_next_call() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &owner(1));
     let a = input.owner(1, 1).unwrap();
     let front = Front {
@@ -437,7 +437,7 @@ fn a_background_run_keeps_its_outcome_for_the_next_call() {
 
 #[test]
 fn a_front_hold_counts_the_actions_on_its_app_and_stops_new_ones_as_it_ends() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &owner(1));
     input.register(2, &owner(2));
     let front = |pid: i32| Front {

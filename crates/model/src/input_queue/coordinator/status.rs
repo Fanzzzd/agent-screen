@@ -1,7 +1,7 @@
 use super::{EXECUTOR_AVAILABLE, InputQueue};
+use crate::input_queue::{Owner, RequestId, Status};
 use crate::model::{DisplayId, Displays};
-use agent_screen_model::input_queue::{Owner, RequestId, Status};
-use agent_screen_model::popup_hold;
+use crate::popup_hold;
 use serde_json::{Value, json};
 
 const LAPSED_NEXT: &str = "The user allowed this request, but the approval ended before it ran and they will not be asked about it again. Waiting or retrying the same operation returns at once. Make a new request to ask again, use a background alternative or request_help, then withdraw this one.";
@@ -29,14 +29,14 @@ impl InputQueue {
             && self.queue.request(id).is_some_and(|r| {
                 r.status == Status::Queued
                     && !self.queue.grant_covers(r)
-                    && (r.ask_only || !crate::autonomy::mode().acts())
+                    && (r.ask_only || !(self.gate.mode)().acts())
             })
     }
 
     /// In Auto or YOLO, a runnable request waiting for the mode to open a
     /// grant: no card, and the call keeps waiting.
     pub fn mode_waits(&self, id: RequestId) -> bool {
-        crate::autonomy::mode().acts()
+        (self.gate.mode)().acts()
             && self.queue.grant().is_none()
             && self.plans.contains_key(&id)
             && self
@@ -50,12 +50,11 @@ impl InputQueue {
     /// the agent continue", which is the user's Allow.
     pub fn hands_line(&self, display: DisplayId) -> bool {
         self.hands_preview.contains(&display)
-            || (crate::autonomy::mode() == agent_screen_model::autonomy::Mode::Auto
+            || ((self.gate.mode)() == crate::autonomy::Mode::Auto
                 && self.queue.waiting().any(|r| {
                     r.owner.display == display
                         && self.mode_waits(r.id)
-                        && r.times.elapsed_ms(self.now())
-                            >= agent_screen_model::user_activity::HANDS_LINE_MS
+                        && r.times.elapsed_ms(self.now()) >= crate::user_activity::HANDS_LINE_MS
                 }))
     }
 
@@ -102,7 +101,7 @@ impl InputQueue {
 
     /// When a request was asked, allowed, started and ended, in
     /// milliseconds since 1970, and the waits between, in milliseconds.
-    fn timing(&self, id: RequestId, times: &agent_screen_model::input_queue::Times) -> Value {
+    fn timing(&self, id: RequestId, times: &crate::input_queue::Times) -> Value {
         let walls = self.walls.get(&id).copied().unwrap_or_default();
         json!({
             "askedAt": walls.asked,
@@ -207,7 +206,7 @@ impl InputQueue {
                     "timing": self.timing(request.id, &request.times),
                     "waitingOn": match state {
                         "queued" if self.mode_waits(request.id) => Some(
-                            agent_screen_model::autonomy::mode_waiting_on(
+                            crate::autonomy::mode_waiting_on(
                                 request.attached(),
                                 self.waiting_on,
                             ),
@@ -221,7 +220,7 @@ impl InputQueue {
             .collect();
         json!({
             "executorAvailable": EXECUTOR_AVAILABLE,
-            "mode": crate::autonomy::mode().as_str(),
+            "mode": (self.gate.mode)().as_str(),
             "grantActive": self.queue.grant().is_some(),
             "openedBy": self.queue.grant().map(|_| match self.queue.mode_grant() {
                 Some(_) => "mode",
@@ -253,7 +252,7 @@ pub(super) fn peer_label<H>(displays: &Displays<H>, owner: &Owner) -> String {
         .and_then(|d| {
             d.owner
                 .as_ref()
-                .map(|o| agent_screen_model::window_turn::peer(&o.client, &o.title))
+                .map(|o| crate::window_turn::peer(&o.client, &o.title))
         })
         .unwrap_or_else(|| format!("display-{}", owner.display))
 }

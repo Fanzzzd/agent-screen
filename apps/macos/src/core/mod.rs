@@ -227,7 +227,7 @@ impl Core {
             phone_trees: HashMap::new(),
             phone_access_waiters: HashMap::new(),
             phone_control_waiters: HashMap::new(),
-            input_queue: Default::default(),
+            input_queue: crate::input_queue::InputQueue::new(crate::autonomy::gate()),
             autonomy: crate::autonomy::Autonomy::load(),
             window_waits: HashMap::new(),
             window_wait_serial: 0,

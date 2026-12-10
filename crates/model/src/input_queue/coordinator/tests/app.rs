@@ -1,7 +1,7 @@
-use super::status::seconds;
+use super::super::status::seconds;
 use super::*;
+use crate::input_queue::Status;
 use crate::model::Owner as DisplayOwner;
-use agent_screen_model::input_queue::Status;
 
 fn display_owner(connection: u64) -> DisplayOwner {
     DisplayOwner {
@@ -17,11 +17,8 @@ fn display_owner(connection: u64) -> DisplayOwner {
 /// user's, which a touch ends without restoring (ADR 0013).
 #[test]
 fn in_ask_a_request_asks_and_no_mode_opens_a_grant() {
-    assert_eq!(
-        crate::autonomy::mode(),
-        agent_screen_model::autonomy::Mode::Ask
-    );
-    let mut input = InputQueue::default();
+    assert_eq!((gate::THREAD.mode)(), crate::autonomy::Mode::Ask);
+    let mut input = queue();
     input.register(1, &display_owner(1));
     let owner = input.owner(1, 1).unwrap();
     let id = input
@@ -36,8 +33,8 @@ fn in_ask_a_request_asks_and_no_mode_opens_a_grant() {
     );
     // A look left from Auto or YOLO doesn't outlive the switch to
     // Ask: the request asks for approval.
-    input.waiting_on = Some(agent_screen_model::autonomy::ModeWait::Hands(
-        agent_screen_model::autonomy::Busy::Active,
+    input.waiting_on = Some(crate::autonomy::ModeWait::Hands(
+        crate::autonomy::Busy::Active,
     ));
     assert_eq!(
         input.status(&owner, Some(id), false)["requests"][0]["waitingOn"],
@@ -54,7 +51,7 @@ fn in_ask_a_request_asks_and_no_mode_opens_a_grant() {
 
 #[test]
 fn approval_never_reports_an_unexecuted_action_as_completed() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &display_owner(1));
     let owner = input.owner(1, 1).unwrap();
     let id = input
@@ -73,8 +70,8 @@ fn approval_never_reports_an_unexecuted_action_as_completed() {
 /// runs only after that Allow (ADR 0032).
 #[test]
 fn an_each_request_in_an_open_grant_asks_for_its_own_allow() {
-    use agent_screen_model::input_queue::IDLE_MS;
-    let mut input = InputQueue::default();
+    use crate::input_queue::IDLE_MS;
+    let mut input = queue();
     input.register(1, &display_owner(1));
     let owner = input.owner(1, 1).unwrap();
     input
@@ -116,7 +113,7 @@ fn an_each_request_in_an_open_grant_asks_for_its_own_allow() {
 
 #[test]
 fn an_agent_cannot_see_or_withdraw_another_sessions_request() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &display_owner(1));
     input.register(2, &display_owner(2));
     let a = input.owner(1, 1).unwrap();
@@ -142,7 +139,7 @@ fn an_agent_cannot_see_or_withdraw_another_sessions_request() {
 
 #[test]
 fn a_closed_connection_cannot_submit_work_after_a_display_is_reused() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &display_owner(1));
     let old = input.owner(1, 1).unwrap();
     input.disconnect(1);
@@ -157,10 +154,10 @@ fn a_closed_connection_cannot_submit_work_after_a_display_is_reused() {
 
 #[test]
 fn done_and_closed_owners_do_not_permanently_fill_the_queue() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &display_owner(1));
     let owner = input.owner(1, 1).unwrap();
-    for i in 0..agent_screen_model::input_queue::MAX_SESSION_REQUESTS {
+    for i in 0..crate::input_queue::MAX_SESSION_REQUESTS {
         input
             .submit(owner.clone(), format!("drag{i}"), "Drag".into(), None)
             .unwrap();
@@ -209,13 +206,13 @@ fn drag(x: f64) -> Plan {
 
 /// A grant Auto opened, with one loan of display 1's session running.
 fn loan_in_auto() -> (InputQueue, Owner, RequestId) {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &display_owner(1));
     let owner = input.owner(1, 1).unwrap();
     let click = input
         .submit(owner.clone(), "a".into(), "Click".into(), Some(drag(10.0)))
         .unwrap();
-    assert!(input.open_by_mode(agent_screen_model::autonomy::Mode::Auto));
+    assert!(input.open_by_mode(crate::autonomy::Mode::Auto));
     assert_eq!(input.start_loan().map(|(id, _)| id), Some(click));
     (input, owner, click)
 }
@@ -262,7 +259,7 @@ fn input_queue_done_ends_the_hold() {
 
 #[test]
 fn a_pop_up_in_a_grant_the_user_opened_is_named_and_not_held() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &display_owner(1));
     let owner = input.owner(1, 1).unwrap();
     let click = input
@@ -377,7 +374,7 @@ fn a_grants_end_forgets_the_pop_up_it_was_held_for() {
 
 #[test]
 fn giving_a_window_away_stops_the_requests_aimed_at_it() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &display_owner(1));
     let owner = input.owner(1, 1).unwrap();
     let on_it = input
@@ -394,15 +391,13 @@ fn giving_a_window_away_stops_the_requests_aimed_at_it() {
     assert_eq!(input.window_given(1, 1), 1);
     assert_eq!(
         input.queue.request(on_it).map(|r| r.status),
-        Some(Status::Stopped(
-            agent_screen_model::input_queue::Stop::Withdrawn
-        ))
+        Some(Status::Stopped(crate::input_queue::Stop::Withdrawn))
     );
 }
 
 #[test]
 fn a_grant_keeps_the_loans_it_ran_in_order_until_it_ends() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &display_owner(1));
     input.register(2, &display_owner(2));
     let first = input.owner(1, 1).unwrap();
@@ -435,7 +430,7 @@ fn a_grant_keeps_the_loans_it_ran_in_order_until_it_ends() {
 
 #[test]
 fn a_finished_request_reports_when_it_was_asked_allowed_started_and_ended() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &display_owner(1));
     let owner = input.owner(1, 1).unwrap();
     let id = input
@@ -470,7 +465,7 @@ fn a_finished_request_reports_when_it_was_asked_allowed_started_and_ended() {
 
 #[test]
 fn a_call_that_leaves_for_a_takeover_leaves_its_request_detached() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &display_owner(1));
     let owner = input.owner(1, 1).unwrap();
     let id = input
@@ -497,7 +492,7 @@ fn a_call_that_leaves_for_a_takeover_leaves_its_request_detached() {
 
 #[test]
 fn a_click_runs_only_while_a_call_still_waits_for_it() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &display_owner(1));
     let owner = input.owner(1, 1).unwrap();
     let id = input
@@ -522,7 +517,7 @@ fn a_click_runs_only_while_a_call_still_waits_for_it() {
 
 #[test]
 fn paused_displays_are_not_presented_as_approved() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &display_owner(1));
     input.register(2, &display_owner(2));
     let a = input.owner(1, 1).unwrap();
@@ -541,9 +536,9 @@ fn paused_displays_are_not_presented_as_approved() {
 
 #[test]
 fn hidden_lapsed_protected_request_is_not_approved_beside_mode_grant() {
-    use agent_screen_model::input_queue::IDLE_MS;
+    use crate::input_queue::IDLE_MS;
 
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &display_owner(1));
     input.register(2, &display_owner(2));
     input.register(3, &display_owner(3));
@@ -558,11 +553,7 @@ fn hidden_lapsed_protected_request_is_not_approved_beside_mode_grant() {
             to_pids: None,
             action: DirectAction::Click {
                 at: (x, 100.0),
-                click: agent_screen_model::real_click::Click::new(
-                    agent_screen_model::real_click::Button::Left,
-                    1,
-                )
-                .unwrap(),
+                click: crate::real_click::Click::new(crate::real_click::Button::Left, 1).unwrap(),
                 flags: 0,
             },
             needs_allow: true,
@@ -606,7 +597,7 @@ fn hidden_lapsed_protected_request_is_not_approved_beside_mode_grant() {
             Some(drag(30.0)),
         )
         .unwrap();
-    assert!(input.open_by_mode(agent_screen_model::autonomy::Mode::Auto));
+    assert!(input.open_by_mode(crate::autonomy::Mode::Auto));
     assert_eq!(input.start_loan().map(|(id, _)| id), Some(unprot));
     let id_b = input
         .submit(
@@ -632,7 +623,7 @@ fn hidden_lapsed_protected_request_is_not_approved_beside_mode_grant() {
 
 #[test]
 fn long_front_operations_with_same_prefix_never_collide() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &display_owner(1));
     let owner = input.owner(1, 1).unwrap();
     let prefix = "a".repeat(OPERATION_CHARS + 100);

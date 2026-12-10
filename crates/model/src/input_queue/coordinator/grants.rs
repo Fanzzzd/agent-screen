@@ -1,7 +1,7 @@
 use super::{Direct, DirectAction, HeldPopup, InputQueue, Plan, wall_now};
+use crate::input_queue::{GrantEnd, Owner, RequestId, Status};
 use crate::model::DisplayId;
-use agent_screen_model::input_queue::{GrantEnd, Owner, RequestId, Status};
-use agent_screen_model::popup_hold::{self, Transient};
+use crate::popup_hold::{self, Transient};
 use std::sync::atomic::Ordering;
 
 impl InputQueue {
@@ -370,7 +370,7 @@ impl InputQueue {
     }
 
     /// The mode opens a grant: no card, no Allow.
-    pub fn open_by_mode(&mut self, mode: agent_screen_model::autonomy::Mode) -> bool {
+    pub fn open_by_mode(&mut self, mode: crate::autonomy::Mode) -> bool {
         let opened = self.queue.open_by_mode(mode, self.now());
         self.waiting_on = None;
         self.tick();

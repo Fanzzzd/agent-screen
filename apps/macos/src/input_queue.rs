@@ -1,6 +1,4 @@
-//! Entry point for the MCP crate's queue adapter test harness.
+//! The Input Queue coordinator now lives in the model crate; this re-export
+//! keeps the app's callers unchanged until they name it directly.
 
-#[path = "input_queue/mod.rs"]
-mod input_queue;
-
-pub use input_queue::*;
+pub use agent_screen_model::input_queue::*;

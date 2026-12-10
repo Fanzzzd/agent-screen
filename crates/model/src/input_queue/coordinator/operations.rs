@@ -3,9 +3,9 @@ use super::{
     Direct, DirectAction, Front, InputQueue, OPERATION_CHARS, Outcome, Plan, REASON_CHARS,
     WAITING_LINE_MS, compact_front_operation,
 };
+use crate::front_hold;
+use crate::input_queue::{EnqueueError, Owner, RequestId, Status};
 use crate::model::{DisplayId, Displays, Owner as DisplayOwner};
-use agent_screen_model::front_hold;
-use agent_screen_model::input_queue::{EnqueueError, Owner, RequestId, Status};
 use serde_json::json;
 use std::collections::BTreeSet;
 
@@ -85,7 +85,7 @@ impl InputQueue {
         // (ADR 0025, ADR 0032).
         let protected = plan
             .as_ref()
-            .is_some_and(|p| p.involves_pid(crate::autonomy::protected_pid));
+            .is_some_and(|p| p.involves_pid(self.gate.protected));
         let each = protected || matches!(&plan, Some(Plan::Direct(d)) if d.needs_allow);
         let upgraded_to_each = each
             && self

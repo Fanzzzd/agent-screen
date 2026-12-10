@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn approval_decline_withdraw_done_and_revoke_use_the_app_coordinator() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &owner(1));
     input.register(2, &owner(2));
     let a = input.owner(1, 1).unwrap();
@@ -44,7 +44,7 @@ fn approval_decline_withdraw_done_and_revoke_use_the_app_coordinator() {
 
 #[test]
 fn an_approved_batch_is_not_asked_again_when_its_unexecuted_grant_idles_out() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &owner(1));
     input.register(2, &owner(2));
     let d = displays(&[1, 2]);
@@ -86,7 +86,7 @@ fn an_approved_batch_is_not_asked_again_when_its_unexecuted_grant_idles_out() {
 
 #[test]
 fn a_request_from_a_takeover_display_is_still_asked_after_the_grant() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &owner(1));
     input.register(2, &owner(2));
     let a = input.owner(1, 1).unwrap();
@@ -106,7 +106,7 @@ fn a_request_from_a_takeover_display_is_still_asked_after_the_grant() {
 /// asked about again, so the agent must not be told to keep waiting.
 #[test]
 fn a_lapsed_approval_is_its_own_state_and_ends_the_wait() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &owner(1));
     let a = input.owner(1, 1).unwrap();
     let id = input
@@ -158,7 +158,7 @@ fn a_lapsed_approval_is_its_own_state_and_ends_the_wait() {
 
 #[test]
 fn ended_or_withdrawn_approved_requests_leave_the_approved_set() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &owner(1));
     input.register(2, &owner(2));
     let a = input.owner(1, 1).unwrap();
@@ -186,7 +186,7 @@ fn ended_or_withdrawn_approved_requests_leave_the_approved_set() {
 
 #[test]
 fn a_takeover_during_the_grant_keeps_the_request_allowed() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &owner(1));
     let a = input.owner(1, 1).unwrap();
     let id = input
@@ -206,8 +206,8 @@ fn a_takeover_during_the_grant_keeps_the_request_allowed() {
 
 #[test]
 fn a_help_request_outranks_an_open_grant_card() {
-    use agent_screen_model::card::{self, Card};
-    let mut input = InputQueue::default();
+    use crate::card::{self, Card};
+    let mut input = queue();
     input.register(1, &owner(1));
     input.register(2, &owner(2));
     let mut d = displays(&[1, 2]);
@@ -232,7 +232,7 @@ fn a_help_request_outranks_an_open_grant_card() {
 /// included, so Not Now answers the whole batch the user saw.
 #[test]
 fn not_now_on_a_later_card_declines_a_lapsed_request_it_lists() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &owner(1));
     input.register(2, &owner(2));
     let a = input.owner(1, 1).unwrap();
@@ -260,7 +260,7 @@ fn not_now_on_a_later_card_declines_a_lapsed_request_it_lists() {
 /// once it ran, with restoration.
 #[test]
 fn the_mode_hooks_keep_asks_decisions_and_a_mode_grant_restores() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &owner(1));
     let a = input.owner(1, 1).unwrap();
     assert!(!input.hands_line(1));
@@ -282,11 +282,8 @@ fn the_mode_hooks_keep_asks_decisions_and_a_mode_grant_restores() {
         .submit(a.clone(), "drag".into(), "Drag A".into(), Some(plan(1.0)))
         .unwrap();
     assert!(input.asks(id), "Ask shows the card");
-    assert!(input.open_by_mode(agent_screen_model::autonomy::Mode::Auto));
-    assert_eq!(
-        input.queue.mode_grant(),
-        Some(agent_screen_model::autonomy::Mode::Auto)
-    );
+    assert!(input.open_by_mode(crate::autonomy::Mode::Auto));
+    assert_eq!(input.queue.mode_grant(), Some(crate::autonomy::Mode::Auto));
     let (loan, _) = input.start_loan().expect("the drag runs");
     assert_eq!(loan, id);
     input.finish_loan(id, None, true);
@@ -295,8 +292,8 @@ fn the_mode_hooks_keep_asks_decisions_and_a_mode_grant_restores() {
 
 #[test]
 fn direct_user_display_plan_tracks_ended_only_direct() {
-    use agent_screen_model::keychord::KeyChord;
-    use agent_screen_model::real_click::{Button, Click as RealClick};
+    use crate::keychord::KeyChord;
+    use crate::real_click::{Button, Click as RealClick};
 
     let area = model::Rect::new(0.0, 0.0, 1440.0, 900.0);
     let chord = KeyChord::parse("return").unwrap();
@@ -343,7 +340,7 @@ fn direct_user_display_plan_tracks_ended_only_direct() {
         },
     ];
 
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &owner(1));
     let a = input.owner(1, 1).unwrap();
     for (i, action) in actions.into_iter().enumerate() {
@@ -363,7 +360,7 @@ fn direct_user_display_plan_tracks_ended_only_direct() {
                 Some(direct),
             )
             .unwrap();
-        assert!(input.open_by_mode(agent_screen_model::autonomy::Mode::Auto));
+        assert!(input.open_by_mode(crate::autonomy::Mode::Auto));
         let (loan, _) = input.start_loan().expect("direct loan starts");
         assert_eq!(loan, id);
         input.finish_loan(id, None, true);
@@ -387,23 +384,17 @@ fn a_direct_plan_that_needs_allow_runs_only_on_the_users_allow() {
         width: 1440.0,
         height: 900.0,
     };
-    let mut input = InputQueue::default();
+    let mut input = queue();
     input.register(1, &owner(1));
     let a = input.owner(1, 1).unwrap();
     let prompt = Plan::Direct(Direct {
         area,
         display_name: "Built-in Retina Display".into(),
-        target_pids: Some(agent_screen_model::direct_input::EndpointPids::host_only(
-            77,
-        )),
+        target_pids: Some(crate::direct_input::EndpointPids::host_only(77)),
         to_pids: None,
         action: DirectAction::Click {
             at: (700.0, 400.0),
-            click: agent_screen_model::real_click::Click::new(
-                agent_screen_model::real_click::Button::Left,
-                1,
-            )
-            .unwrap(),
+            click: crate::real_click::Click::new(crate::real_click::Button::Left, 1).unwrap(),
             flags: 0,
         },
         needs_allow: true,
@@ -419,7 +410,7 @@ fn a_direct_plan_that_needs_allow_runs_only_on_the_users_allow() {
     let r = input.queue.request(id).unwrap();
     assert!(r.each && r.ask_only && !r.approved);
     // The mode opens no grant for it, and the card asks the user.
-    assert!(!input.open_by_mode(agent_screen_model::autonomy::Mode::Yolo));
+    assert!(!input.open_by_mode(crate::autonomy::Mode::Yolo));
     assert!(input.start_loan().is_none());
     assert!(input.asks(id));
     // The user's Allow covers this very request.
@@ -432,7 +423,7 @@ fn a_direct_plan_that_needs_allow_runs_only_on_the_users_allow() {
 
 #[test]
 fn rebind_owner_migrates_same_session_and_retires_element_tokens() {
-    let mut input = InputQueue::default();
+    let mut input = queue();
     let area = model::Rect {
         x: 0.0,
         y: 0.0,
@@ -451,9 +442,7 @@ fn rebind_owner_migrates_same_session_and_retires_element_tokens() {
         Plan::Direct(Direct {
             area,
             display_name: "Built-in Retina Display".into(),
-            target_pids: Some(agent_screen_model::direct_input::EndpointPids::host_only(
-                42,
-            )),
+            target_pids: Some(crate::direct_input::EndpointPids::host_only(42)),
             to_pids: None,
             action: DirectAction::Element {
                 token,

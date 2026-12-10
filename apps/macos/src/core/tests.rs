@@ -91,7 +91,7 @@ fn core_session_wiring_reregisters_input_queue_owners_and_rejects_closed_connect
     use crate::model::Owner;
 
     let mut displays = Displays::<()>::default();
-    let mut input_queue = crate::input_queue::InputQueue::default();
+    let mut input_queue = crate::input_queue::InputQueue::new(crate::input_queue::Gate::ASK);
     let mut closed = HashSet::new();
     let mut closed_order = std::collections::VecDeque::new();
     let mut sessions = HashMap::new();

@@ -1,6 +1,7 @@
-//! App-wide admission, scheduling and presentation for Input Requests. No
-//! input is sent here: the shell runs each loan this hands out through the
-//! executor, and reports back how it ended.
+//! The Input Queue's coordinator: admission, scheduling and presentation of
+//! Input Requests under the Autonomy Mode its `Gate` reads. No input is sent
+//! here: the shell runs each Input Loan this hands out through the executor,
+//! and reports back how it ended.
 
 mod grants;
 mod operations;
@@ -9,11 +10,12 @@ mod status;
 #[cfg(test)]
 mod tests;
 
+use crate::autonomy::Mode;
+use crate::direct_input::EndpointPids;
+use crate::front_hold;
+use crate::input_queue::{Owner, Queue, RequestId};
 use crate::model::{DisplayId, Rect, WindowTarget};
-use agent_screen_model::direct_input::EndpointPids;
-use agent_screen_model::front_hold;
-use agent_screen_model::input_queue::{Owner, Queue, RequestId};
-use agent_screen_model::popup_hold::Transient;
+use crate::popup_hold::Transient;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -41,7 +43,25 @@ fn wall_now() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// What the platform decides for the queue: the Autonomy Mode now, and
+/// whether a process runs a Protected App. A queue is built with one, so it
+/// never falls back to a mode nobody chose.
+#[derive(Clone, Copy)]
+pub struct Gate {
+    pub mode: fn() -> Mode,
+    pub protected: fn(i32) -> bool,
+}
+
+impl Gate {
+    /// Ask, with no Protected App: how the queue decided in 0.1.44.
+    pub const ASK: Self = Self {
+        mode: || Mode::Ask,
+        protected: |_| false,
+    };
+}
+
 pub struct InputQueue {
+    gate: Gate,
     pub queue: Queue,
     clock: Instant,
     /// When each request was asked, allowed, started and ended, read from
@@ -51,7 +71,7 @@ pub struct InputQueue {
     /// Requests the user already allowed whose grant ended with nothing
     /// executed. Presentation only: they stay queued for the agent, and
     /// only a new request or a revocation asks again.
-    pub(crate) approved: BTreeSet<RequestId>,
+    pub approved: BTreeSet<RequestId>,
     /// What each runnable request does. A request without one, made with
     /// input_queue's request action, only asks for approval.
     plans: BTreeMap<RequestId, Plan>,
@@ -94,7 +114,7 @@ pub struct InputQueue {
     /// reads it.
     driven: BTreeSet<RequestId>,
     outcomes: BTreeMap<RequestId, Outcome>,
-    /// The front hold going on, if any (`agent_screen_model::front_hold`).
+    /// The front hold going on, if any (`crate::front_hold`).
     hold: Option<front_hold::Hold>,
     /// How long a front request waits before its display's card says so:
     /// `WAITING_LINE_MS`, shorter in scripts (`debugFrontWait`).
@@ -102,7 +122,7 @@ pub struct InputQueue {
     /// In Auto or YOLO, what the last look found for the requests that
     /// wait for the mode (`autonomy::mode_waiting_on`); none before the
     /// first look.
-    pub waiting_on: Option<agent_screen_model::autonomy::ModeWait>,
+    pub waiting_on: Option<crate::autonomy::ModeWait>,
     /// Displays `debugShow hands-wait` shows the hands line on.
     pub hands_preview: BTreeSet<DisplayId>,
 }
@@ -175,7 +195,7 @@ pub struct Direct {
 pub enum DirectAction {
     Click {
         at: (f64, f64),
-        click: agent_screen_model::real_click::Click,
+        click: crate::real_click::Click,
         flags: u64,
     },
     Move {
@@ -185,7 +205,7 @@ pub enum DirectAction {
     Drag {
         from: (f64, f64),
         to: (f64, f64),
-        button: agent_screen_model::real_click::Button,
+        button: crate::real_click::Button,
         flags: u64,
     },
     Scroll {
@@ -197,11 +217,11 @@ pub enum DirectAction {
         text: String,
     },
     Key {
-        chords: Vec<agent_screen_model::keychord::KeyChord>,
+        chords: Vec<crate::keychord::KeyChord>,
         label: String,
     },
     HoldKey {
-        chord: agent_screen_model::keychord::KeyChord,
+        chord: crate::keychord::KeyChord,
         duration_ms: u64,
         label: String,
     },
@@ -268,7 +288,7 @@ pub struct Click {
     pub ax_pid: i32,
     pub area: Rect,
     pub at: (f64, f64),
-    pub click: agent_screen_model::real_click::Click,
+    pub click: crate::real_click::Click,
     /// CGEventFlags bits.
     pub flags: u64,
     /// The app's name and the window's title, for the card.
@@ -279,7 +299,7 @@ pub struct Click {
     /// point. The loan clicks only if both still look the same.
     pub region: Rect,
     pub look: Vec<u8>,
-    pub element: Option<Box<agent_screen_model::real_click::Identity>>,
+    pub element: Option<Box<crate::real_click::Identity>>,
     /// When the agent first asked, by the queue's clock.
     pub asked_ms: u64,
     /// The pop-up the agent's screenshot showed at `at`, when the click is
@@ -350,9 +370,10 @@ pub struct HeldPopup {
     pub acted: bool,
 }
 
-impl Default for InputQueue {
-    fn default() -> Self {
+impl InputQueue {
+    pub fn new(gate: Gate) -> Self {
         Self {
+            gate,
             queue: Queue::default(),
             clock: Instant::now(),
             walls: BTreeMap::new(),

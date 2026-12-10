@@ -8,9 +8,15 @@ use crate::model::DisplayId;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod coordinator;
 mod enqueue;
 mod grant;
 mod loan;
+
+pub use coordinator::{
+    Click, Direct, DirectAction, Drag, Front, Gate, HeldPopup, InputQueue, Look, MenuItem, Plan,
+    WAITING_LINE_MS,
+};
 
 pub const IDLE_MS: u64 = 30_000;
 pub const MAX_REQUESTS: usize = 256;

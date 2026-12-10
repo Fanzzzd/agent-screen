@@ -11,7 +11,6 @@ mod control;
 mod core;
 mod crash;
 mod dismissal;
-#[path = "input_queue/mod.rs"]
 mod input_queue;
 mod lifecycle;
 mod loan;
