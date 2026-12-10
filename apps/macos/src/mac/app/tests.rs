@@ -1,0 +1,154 @@
+use super::process::{PidPathCheck, classify_pid_path};
+use super::{
+    BUILT_IN_PICTURES, ProcessWatch, bundle_from_executable_path, is_bundle_pid_running,
+    read_handles_web, resolve, running_pids,
+};
+use std::path::{Path, PathBuf};
+
+/// Settings shows `wallpaper::BUILT_IN`; each needs its picture here.
+#[test]
+fn every_built_in_wallpaper_has_its_picture() {
+    let ids: Vec<&str> = BUILT_IN_PICTURES.iter().map(|(id, _, _)| *id).collect();
+    let listed: Vec<&str> = agent_screen_model::wallpaper::BUILT_IN
+        .iter()
+        .map(|b| b.id)
+        .collect();
+    assert_eq!(ids, listed);
+    for (id, picture, thumb) in BUILT_IN_PICTURES {
+        assert!(picture.starts_with(b"\x89PNG"), "{id}");
+        assert!(thumb.starts_with(b"\x89PNG"), "{id}");
+    }
+}
+
+/// Finder lives in /System/Library/CoreServices (#168).
+#[test]
+fn finder_resolves_by_name_and_bundle_id() {
+    let finder = Some(PathBuf::from("/System/Library/CoreServices/Finder.app"));
+    assert_eq!(resolve("Finder"), finder);
+    assert_eq!(resolve("finder"), finder);
+    assert_eq!(resolve("com.apple.finder"), finder);
+    assert_eq!(
+        resolve("Calculator"),
+        Some(PathBuf::from("/System/Applications/Calculator.app"))
+    );
+    assert_eq!(resolve("No Such App Anywhere"), None);
+}
+
+#[test]
+fn bundle_path_extracts_app_appex_and_xpc_bundles() {
+    assert_eq!(
+        bundle_from_executable_path(
+            "/System/Library/ExtensionKit/Extensions/TimeMachineSettings.appex/Contents/MacOS/TimeMachineSettings"
+        ),
+        Some(PathBuf::from(
+            "/System/Library/ExtensionKit/Extensions/TimeMachineSettings.appex"
+        ))
+    );
+    assert_eq!(bundle_from_executable_path("/usr/bin/true"), None);
+}
+
+#[test]
+fn handles_web_parses_info_plist_in_process() {
+    let safari = Path::new("/Applications/Safari.app");
+    if safari.join("Contents/Info.plist").exists() {
+        assert!(read_handles_web(safari));
+    }
+    assert!(!read_handles_web(Path::new(
+        "/System/Applications/Calculator.app"
+    )));
+}
+
+#[test]
+fn process_watch_and_single_pid_check_match_running_pids() {
+    let finder = Path::new("/System/Library/CoreServices/Finder.app");
+    let expected = running_pids(finder);
+    let mut watch = ProcessWatch::new(finder, None);
+    // First tick (full scan) and subsequent incremental ticks must agree.
+    assert_eq!(watch.poll_running_pids(), expected);
+    assert_eq!(watch.poll_running_pids(), expected);
+    if let Some(&pid) = expected.first() {
+        assert!(is_bundle_pid_running(pid, finder));
+        assert!(!is_bundle_pid_running(
+            pid,
+            Path::new("/System/Applications/Calculator.app")
+        ));
+        let mut only_watch = ProcessWatch::new(finder, Some(pid));
+        assert_eq!(only_watch.poll_running_pids(), vec![pid]);
+    }
+}
+
+#[test]
+fn process_watch_catches_xpcproxy_exec_failed_pidpath_and_pid_reuse_immediately() {
+    use std::collections::HashMap;
+
+    let target = b"/Applications/Demo.app/Contents/MacOS/Demo";
+    let mut watch = ProcessWatch::with_wanted(Some(target.to_vec()), None);
+    let mut probed = Vec::new();
+
+    let run = |watch: &mut ProcessWatch,
+               pids: Vec<i32>,
+               paths: &HashMap<i32, Option<&[u8]>>,
+               apps: &[i32],
+               probed: &mut Vec<i32>| {
+        probed.clear();
+        watch.poll_with(
+            || pids,
+            |pid, wanted| {
+                probed.push(pid);
+                match paths.get(&pid).copied().flatten() {
+                    None => PidPathCheck::Failed,
+                    Some(p) => classify_pid_path(p, wanted),
+                }
+            },
+            |pid| apps.contains(&pid),
+        )
+    };
+
+    // Tick 1 (pre-launch): 10 and 20 are unrelated, 15 is an already-running
+    // xpcproxy trampoline, and 30 fails proc_pidpath.
+    let mut paths: HashMap<i32, Option<&[u8]>> = HashMap::from([
+        (10, Some(b"/usr/sbin/syslogd".as_slice())),
+        (15, Some(b"/usr/libexec/xpcproxy".as_slice())),
+        (20, Some(b"/usr/bin/other".as_slice())),
+        (30, None),
+    ]);
+    assert_eq!(
+        run(&mut watch, vec![10, 15, 20, 30], &paths, &[], &mut probed),
+        Vec::<i32>::new()
+    );
+    assert_eq!(probed, vec![10, 15, 20, 30]);
+
+    // Tick 2: new PID 99 spawns as xpcproxy (not yet exec'd into Demo),
+    // preexisting PID 15 is still xpcproxy, preexisting PID 20 exits,
+    // and PID 30 still fails proc_pidpath.
+    paths.insert(99, Some(b"/usr/libexec/xpcproxy".as_slice()));
+    assert_eq!(
+        run(&mut watch, vec![10, 15, 30, 99], &paths, &[], &mut probed),
+        Vec::<i32>::new()
+    );
+    // Preexisting PID 10 is skipped; 15 (pre-existing xpcproxy), 30 (failed),
+    // and 99 (new) are all probed.
+    assert_eq!(probed, vec![15, 30, 99]);
+
+    // Tick 3: both 15 (pre-existing xpcproxy) and 99 (post-launch xpcproxy)
+    // exec into Demo under the same PIDs; PID 20 is reused by another Demo
+    // instance; PID 30 stops failing and matches.
+    paths.insert(15, Some(target.as_slice()));
+    paths.insert(99, Some(target.as_slice()));
+    paths.insert(20, Some(target.as_slice()));
+    paths.insert(30, Some(target.as_slice()));
+    assert_eq!(
+        run(
+            &mut watch,
+            vec![10, 15, 20, 30, 99],
+            &paths,
+            &[15, 20, 30, 99],
+            &mut probed
+        ),
+        vec![15, 20, 30, 99]
+    );
+    // Preexisting PID 10 was still skipped; 15 (pre-existing xpcproxy -> exec),
+    // 20 (reused), 30 (previously failed), and 99 (new xpcproxy -> exec)
+    // were all caught on the very next tick.
+    assert_eq!(probed, vec![15, 20, 30, 99]);
+}

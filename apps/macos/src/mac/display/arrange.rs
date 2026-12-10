@@ -1,0 +1,464 @@
+use super::unmirror::{
+    CGBeginDisplayConfiguration, CGCancelDisplayConfiguration, CGCompleteDisplayConfiguration,
+    CGConfigureDisplayOrigin, FOR_SESSION, PERMANENTLY,
+};
+use super::{SERIALS, VirtualDisplay, knob};
+use crate::mac::cg;
+use agent_screen_model::arrangement;
+
+/// Displays that got a taken unit number, kept online while Agent Screen has
+/// displays. WindowServer numbers a new display by how many are online, so
+/// once a unit is gone from the middle, as when the user unplugs a monitor
+/// that came before AeroSpace's closet, every new display gets a taken one.
+/// Making it again and releasing the twin each time is two display changes
+/// more, and each change moves the other displays and may drop their
+/// windows on the user's screen. A kept twin fills the gap.
+pub(super) static FILLERS: std::sync::Mutex<Vec<VirtualDisplay>> =
+    std::sync::Mutex::new(Vec::new());
+pub(super) const MAX_FILLERS: usize = 2;
+
+/// Whether `id` is one of this instance's displays, Spares included: an
+/// Agent Screen display whose serial this app holds. Serial ranges differ
+/// per instance.
+pub fn is_ours(id: u32) -> bool {
+    cg::is_agent_screen(id)
+        && SERIALS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&cg::serial(id))
+}
+
+/// Ids of the kept twins.
+pub fn filler_ids() -> Vec<u32> {
+    FILLERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|d| d.id)
+        .collect()
+}
+
+/// Whether `id` shares its unit number with a display of Agent Screen's,
+/// any instance's. Capture refuses both of a pair, so a filler like that
+/// would leave a display in use with no picture for as long as it stays.
+pub(super) fn twins_ours(id: u32) -> bool {
+    cg::unit_twin(id).is_some_and(cg::is_agent_screen)
+}
+
+/// Release kept twins that share a unit number with a display of Agent
+/// Screen's: the displays changed, and a filler that filled a gap may now
+/// pair with one in use. One frozen on the old side stays: it takes part in
+/// the arrangement, and a busy display may hang on it (ADR 0026).
+/// `virtual_ids` are this instance's displays.
+pub fn release_fillers_twinning_ours(virtual_ids: &[u32]) {
+    if filler_ids().is_empty() {
+        return;
+    }
+    let old = old_side(virtual_ids);
+    let mut fillers = FILLERS.lock().unwrap_or_else(|e| e.into_inner());
+    let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *fillers)
+        .into_iter()
+        .partition(|f| twins_ours(f.id) && !old.frozen(f.id));
+    *fillers = kept;
+    drop(fillers);
+    for filler in gone {
+        log::warn!(
+            "released filler {}: it shared a unit number with an Agent Display",
+            filler.id
+        );
+        crate::lifecycle::note("released", filler.id, "filler twinning an agent display");
+    }
+}
+
+/// Release the kept twins, once Agent Screen has no other display, but
+/// those `old` keeps on the old side (`OldSide::stays`). Whether one went.
+pub fn release_fillers(old: &arrangement::OldSide) -> bool {
+    let mut fillers = FILLERS.lock().unwrap_or_else(|e| e.into_inner());
+    let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut *fillers)
+        .into_iter()
+        .partition(|f| old.stays(f.id));
+    *fillers = kept;
+    drop(fillers);
+    for filler in &gone {
+        crate::lifecycle::note("released", filler.id, "filler");
+    }
+    !gone.is_empty()
+}
+
+/// Park Agent Screen's displays where `arrangement::plan` puts them: a
+/// compact grid off a top corner of the user's displays, on the side the
+/// user picked (`side`), out of the real cursor's way.
+///
+/// True once display `id` sits somewhere `arrangement::out_of_the_way`
+/// accepts, or stays frozen on the other side (`arrangement::OldSide`), the
+/// plan or wherever macOS attached it instead. A display
+/// WindowServer has only just added ignores the configuration, so callers
+/// try again.
+pub fn tuck_away(id: u32, virtual_ids: &[u32]) -> bool {
+    if knob("AGENTSCREEN_NO_PARK").is_some() {
+        return true;
+    }
+    tuck_away_restoring(id, virtual_ids, &[], &[])
+}
+
+/// Where every display is now, to put back with `tuck_away_restoring`.
+pub fn origins() -> Vec<(u32, (f64, f64))> {
+    cg::active_displays()
+        .into_iter()
+        .map(|d| {
+            let b = cg::display_bounds(d);
+            (d, (b.x, b.y))
+        })
+        .collect()
+}
+
+/// `tuck_away` for a display just made, putting the other displays back
+/// where `before` had them in the same change. macOS adds a display beside
+/// the main one and moves a display already there out of its way, then
+/// remembers that arrangement for this set of displays: without this, the
+/// user's monitor would stay moved, and move again each time. `arriving`
+/// are the displays just made, which park on the current side wherever
+/// macOS put them (`OldSide::arriving`).
+pub(super) fn tuck_away_restoring(
+    id: u32,
+    virtual_ids: &[u32],
+    before: &[(u32, (f64, f64))],
+    arriving: &[u32],
+) -> bool {
+    if knob("AGENTSCREEN_NO_PARK").is_some() {
+        return true;
+    }
+    let online = cg::active_displays();
+    let restore: Vec<(u32, (f64, f64))> = before
+        .iter()
+        .copied()
+        .filter(|&(d, (x, y))| {
+            let now = cg::display_bounds(d);
+            d != id && online.contains(&d) && (now.x, now.y) != (x, y)
+        })
+        .collect();
+    let screens = screens(&online, virtual_ids, &restore);
+    let mut moves: Vec<(u32, (f64, f64))> = plan(&screens, arriving)
+        .into_iter()
+        .filter(|&(d, (x, y))| {
+            let now = cg::display_bounds(d);
+            (now.x, now.y) != (x, y)
+        })
+        .collect();
+    for &(d, pos) in &restore {
+        if !moves.iter().any(|&(m, _)| m == d) {
+            moves.push((d, pos));
+        }
+    }
+    if !restore.is_empty() {
+        log::info!("display {id}: putting back displays macOS moved for it: {restore:?}");
+    }
+    if !moves.is_empty() {
+        unsafe {
+            let mut config = std::ptr::null_mut();
+            if CGBeginDisplayConfiguration(&mut config) == 0 {
+                for &(d, (x, y)) in &moves {
+                    CGConfigureDisplayOrigin(config, d, x as i32, y as i32);
+                }
+                // For this session only. Made permanent, macOS took a second
+                // longer to finish, 2.3 s against 1.3 s, and still showed the
+                // next display with the serial at its default spot first.
+                CGCompleteDisplayConfiguration(config, FOR_SESSION);
+            }
+        }
+    }
+    let after = cg::active_displays();
+    let restored = restore.iter().all(|&(d, (x, y))| {
+        let now = cg::display_bounds(d);
+        !after.contains(&d) || (now.x, now.y) == (x, y)
+    });
+    !parking_refused() && restored && placed(id, &self::screens(&after, virtual_ids, &[]), arriving)
+}
+
+/// Why the user's arrangement from the Displays window didn't apply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArrangeError {
+    /// macOS refused the display configuration, with its `CGError`.
+    Refused(i32),
+    /// A display to move is no longer online, or is no user display.
+    Changed,
+    /// macOS took the configuration but put display `id` elsewhere.
+    Moved(u32),
+}
+
+/// Move the user's displays to `origins`, the main display at 0,0, in one
+/// display configuration, and park this instance's displays off the new
+/// arrangement in the same configuration, so no Agent Display ever meets
+/// a moved screen along an edge. Stored permanently, as System Settings
+/// stores the user's arrangement. Runs on the display worker
+/// (`configure`): the configuration waits on WindowServer.
+pub fn arrange(
+    tiles: &[agent_screen_model::display_drag::Tile],
+    virtual_ids: &[u32],
+) -> Result<(), ArrangeError> {
+    let online = cg::active_displays();
+    let mut live_editable: Vec<u32> = online
+        .iter()
+        .copied()
+        .filter(|&d| !cg::is_agent_screen(d) && !cg::is_closet(d) && cg::mirrors(d).is_none())
+        .collect();
+    live_editable.sort_unstable();
+    let mut draft_ids: Vec<u32> = tiles.iter().map(|t| t.id).collect();
+    draft_ids.sort_unstable();
+    draft_ids.dedup();
+    if tiles.is_empty()
+        || draft_ids != live_editable
+        || tiles.iter().any(|t| {
+            let now = cg::display_bounds(t.id);
+            (now.width - t.rect.width).abs() > 0.5 || (now.height - t.rect.height).abs() > 0.5
+        })
+        || !agent_screen_model::display_drag::valid(tiles)
+    {
+        return Err(ArrangeError::Changed);
+    }
+    let origins: Vec<(u32, (f64, f64))> =
+        tiles.iter().map(|t| (t.id, (t.rect.x, t.rect.y))).collect();
+    let screens = screens(&online, virtual_ids, &origins);
+    let parked = plan(&screens, &[]);
+    let code = unsafe {
+        let mut config = std::ptr::null_mut();
+        let begun = CGBeginDisplayConfiguration(&mut config);
+        if begun != 0 {
+            return Err(ArrangeError::Refused(begun));
+        }
+        for &(d, (x, y)) in origins.iter().chain(&parked) {
+            let err = CGConfigureDisplayOrigin(config, d, x.round() as i32, y.round() as i32);
+            if err != 0 {
+                CGCancelDisplayConfiguration(config);
+                log::warn!("arrangement {origins:?}: stage display {d} refused ({err})");
+                return Err(ArrangeError::Refused(err));
+            }
+        }
+        CGCompleteDisplayConfiguration(config, PERMANENTLY)
+    };
+    if code != 0 {
+        log::warn!("arrangement {origins:?}: refused ({code})");
+        return Err(ArrangeError::Refused(code));
+    }
+    log::info!("arrangement: user displays {origins:?}, Agent Displays {parked:?}");
+    // WindowServer reports the new bounds a moment after the change.
+    let started = std::time::Instant::now();
+    loop {
+        let off = origins.iter().find(|&&(d, (x, y))| {
+            let now = cg::display_bounds(d);
+            (now.x - x).abs() > 0.5 || (now.y - y).abs() > 0.5
+        });
+        match off {
+            None => return Ok(()),
+            Some(&(d, _)) if started.elapsed().as_secs() >= 3 => {
+                log::warn!(
+                    "arrangement: display {d} is at {:?}, not where it was put",
+                    cg::display_bounds(d)
+                );
+                return Err(ArrangeError::Moved(d));
+            }
+            Some(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+}
+
+/// The side Agent Screen's displays park on, and the displays of ours that
+/// are busy: with a session (`in_use`), or with windows left on a spare or
+/// ended display (`with_windows`). While one of them sits on the old side
+/// after a change of side, that side is frozen (`arrangement::OldSide`).
+/// `Core` sets them; the display worker reads them, and so does every
+/// release and hand-out path, at the moment it acts (`old_side`).
+struct Parking {
+    side: arrangement::Side,
+    in_use: Vec<u32>,
+    with_windows: Vec<u32>,
+    /// False from a change of side until a probe has counted the windows on
+    /// the unused displays: till then the old side stays whole
+    /// (`OldSide::unprobed`).
+    probed: bool,
+}
+
+static PARKING: std::sync::Mutex<Parking> = std::sync::Mutex::new(Parking {
+    side: arrangement::Side::Right,
+    in_use: Vec::new(),
+    with_windows: Vec::new(),
+    probed: true,
+});
+
+fn parking() -> std::sync::MutexGuard<'static, Parking> {
+    PARKING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The side the user picked for Agent Displays.
+pub fn side() -> arrangement::Side {
+    parking().side
+}
+
+/// The side at launch, from the setting's file.
+pub fn set_side(side: arrangement::Side) {
+    parking().side = side;
+}
+
+/// The user changed the side. What the last probe counted on the unused
+/// displays was counted for the other side, or not at all: the old side
+/// stays whole until the next probe (`set_strays`).
+pub fn switch_side(side: arrangement::Side) {
+    let mut p = parking();
+    p.side = side;
+    p.probed = false;
+}
+
+/// The displays of ours with a session, as `Core` has them now. Set on the
+/// UI thread only, so a probe that started earlier never puts back an
+/// older list.
+pub fn set_in_use(in_use: Vec<u32>) {
+    parking().in_use = in_use;
+}
+
+/// The unused displays of ours a probe found windows on.
+pub fn set_strays(with_windows: Vec<u32>) {
+    let mut p = parking();
+    p.with_windows = with_windows;
+    p.probed = true;
+}
+
+fn old_side_in(screens: &[arrangement::Screen]) -> (arrangement::OldSide, arrangement::Side) {
+    let p = parking();
+    let old = if p.probed {
+        arrangement::OldSide::new(screens, p.side, &p.in_use, &p.with_windows)
+    } else {
+        arrangement::OldSide::unprobed(screens, p.side, &p.in_use)
+    };
+    (old, p.side)
+}
+
+/// The old side as the displays stand now, among `virtual_ids`, the
+/// displays of this instance: what every release and hand-out path asks
+/// at the moment it lets a display go (ADR 0026). A few display queries
+/// and the model's rule, cheap enough for the UI thread.
+pub fn old_side(virtual_ids: &[u32]) -> arrangement::OldSide {
+    let online = cg::active_displays();
+    old_side_in(&screens(&online, virtual_ids, &[])).0
+}
+
+/// `screens` as the plan sees them for the current side, and the frozen
+/// displays of ours on the other side. The `arriving` ones, just made, are
+/// never among them.
+fn for_side(
+    screens: &[arrangement::Screen],
+    arriving: &[u32],
+) -> (Vec<arrangement::Screen>, arrangement::Side, Vec<u32>) {
+    let (old, side) = old_side_in(screens);
+    let frozen = old.arriving(arriving).frozen_ids();
+    (arrangement::as_fixed(screens, &frozen), side, frozen)
+}
+
+/// `arrangement::plan` on the current side, the frozen old side kept where
+/// it is.
+pub(super) fn plan(screens: &[arrangement::Screen], arriving: &[u32]) -> Vec<(u32, (f64, f64))> {
+    let (screens, side, _) = for_side(screens, arriving);
+    arrangement::plan(&screens, side)
+}
+
+/// Whether display `id` of ours sits where it belongs: parked safely on the
+/// current side, or frozen on the other side, where it was parked safely.
+fn placed(id: u32, screens: &[arrangement::Screen], arriving: &[u32]) -> bool {
+    let (screens, side, kept) = for_side(screens, arriving);
+    kept.contains(&id) || arrangement::parked_safely(id, &screens, side)
+}
+
+/// Exercise an unverified parking result without leaving a test display
+/// beside the user's screen. The real configuration and restoration still
+/// run; only their verification is refused, in an isolated debug instance.
+fn parking_refused() -> bool {
+    knob("AGENTSCREEN_TEST_PARK_REFUSED").is_some()
+        && std::env::var("AGENTSCREEN_INSTANCE").as_deref() == Ok("e2e")
+}
+
+/// The displays `online`, as the arrangement sees them, with the user's at
+/// the origins in `restore` where it has one. With no user display online
+/// at all, as with the lid closed, a stand-in for the main display with
+/// the closet's bounds (`arrangement::with_stand_in`, #363). Parking only:
+/// the landing check and the snapshot of the user's displays take `listed`.
+fn screens(
+    online: &[u32],
+    virtual_ids: &[u32],
+    restore: &[(u32, (f64, f64))],
+) -> Vec<arrangement::Screen> {
+    let screens = listed(online, virtual_ids, restore);
+    if screens.iter().any(|s| s.role == arrangement::Role::User) {
+        return screens;
+    }
+    // An empty list is a failed query: no closet, no stand-in.
+    let all = cg::online();
+    let users_online = all
+        .iter()
+        .any(|&d| !cg::is_closet(d) && !cg::is_agent_screen(d));
+    let closet = all
+        .iter()
+        .find(|&&d| cg::is_closet(d))
+        .map(|&d| cg::display_bounds(d));
+    arrangement::with_stand_in(&screens, users_online, closet)
+}
+
+/// `screens` without the stand-in.
+pub(super) fn listed(
+    online: &[u32],
+    virtual_ids: &[u32],
+    restore: &[(u32, (f64, f64))],
+) -> Vec<arrangement::Screen> {
+    online
+        .iter()
+        .map(|&d| {
+            let mut rect = cg::display_bounds(d);
+            if let Some(&(_, (x, y))) = restore.iter().find(|(r, _)| *r == d) {
+                (rect.x, rect.y) = (x, y);
+            }
+            let role = if virtual_ids.contains(&d) {
+                arrangement::Role::Ours {
+                    order: u64::from(cg::serial(d)),
+                }
+            } else if cg::is_agent_screen(d) {
+                arrangement::Role::Fixed
+            } else {
+                arrangement::Role::User
+            };
+            arrangement::Screen { id: d, rect, role }
+        })
+        .collect()
+}
+
+/// Whether display `id` is still out of the cursor's way, on its side of
+/// the user's displays and touching them at most at a corner. The user may have
+/// dragged it elsewhere in System Settings.
+pub fn is_tucked(id: u32, virtual_ids: &[u32]) -> bool {
+    tucked(id, virtual_ids, &[])
+}
+
+/// `is_tucked`, with the displays just made (`arriving`) held to the
+/// current side.
+pub(super) fn tucked(id: u32, virtual_ids: &[u32], arriving: &[u32]) -> bool {
+    if parking_refused() {
+        return false;
+    }
+    // Only the existing debug-only cost comparison may skip parking.
+    if knob("AGENTSCREEN_NO_PARK").is_some() {
+        return true;
+    }
+    let online = cg::active_displays();
+    if !online.contains(&id) || !virtual_ids.contains(&id) {
+        return false;
+    }
+    placed(id, &screens(&online, virtual_ids, &[]), arriving)
+}
+
+/// Whether every online virtual display of ours in `virtual_ids` reaches a
+/// user display through touching displays. When a corner display is released,
+/// a sibling to its right may briefly float until `tuck_away` compacts it.
+pub fn arrangement_connected(virtual_ids: &[u32]) -> bool {
+    if knob("AGENTSCREEN_NO_PARK").is_some() {
+        return true;
+    }
+    let online = cg::active_displays();
+    arrangement::connected(&screens(&online, virtual_ids, &[]))
+}
