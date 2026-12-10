@@ -1,10 +1,9 @@
 //! Internal seam shared by every phone backend adapter (ADR 0037).
 
-#![allow(dead_code)] // Wired by Phase 2 Track S.
-
 use super::setup::{SetupAction, SetupPlan};
 use super::{ActionOutput, ActionRequest, DirectInput, PhoneShot};
 use agent_screen_model::phone::{PhoneId, PhoneInfo};
+use agent_screen_model::phone_caps::PhoneCaps;
 use agent_screen_model::phone_tree::PhoneTree;
 use std::fmt;
 use std::sync::Arc;
@@ -44,6 +43,7 @@ impl PhoneError {
         Self::new(PhoneErrorKind::Refused, message)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn gone(message: impl Into<String>) -> Self {
         Self::new(PhoneErrorKind::Gone, message)
     }
@@ -82,6 +82,8 @@ pub(crate) type Changed = Arc<dyn Fn() + Send + Sync>;
 pub(crate) trait PhoneDriver: Send + Sync + 'static {
     /// Blocking, off the main thread. Reads only: never pairs, mounts, or starts a helper.
     fn discover(&self) -> Vec<PhoneInfo>;
+    /// No I/O; main thread. What this connection can do now.
+    fn caps(&self, info: &PhoneInfo) -> PhoneCaps;
     /// No I/O; main thread. `None` means the phone is live.
     fn setup(&self, info: &PhoneInfo, retrying: bool) -> Option<SetupPlan>;
     /// Returns at once; work runs in the background and calls `changed` on every state change.
@@ -95,7 +97,7 @@ pub(crate) trait PhoneDriver: Send + Sync + 'static {
     fn capture(&self, info: &PhoneInfo) -> Result<PhoneShot, PhoneError>;
     /// Blocking accessibility tree capture.
     fn ui_tree(&self, info: &PhoneInfo) -> Result<PhoneTree, PhoneError>;
-    /// Blocking agent/viewer action execution.
+    /// Blocking agent/viewer action execution. Post-action screenshots are taken once in `hub::perform`.
     fn perform(&self, info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, PhoneError>;
     /// Viewer pointer and wheel events. Never blocks on the device for `Live` routes.
     fn live_input(&self, info: &PhoneInfo, input: DirectInput) -> Result<(), PhoneError>;

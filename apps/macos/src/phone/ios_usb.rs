@@ -12,18 +12,20 @@
 //!   `InstallationProxyClient` + `XCUITestService` (iOS 17+ userspace RSD
 //!   tunnel and iOS 11-16 lockdown, zero `xcodebuild` / zero sudo).
 
-use super::{ActionKind, ActionOutput, ActionRequest, PhoneShot, frame};
+use super::driver::{Changed, PhoneDriver, PhoneError};
+use super::setup::{SetupAction, SetupPlan, plan_for_ios_wda};
+use super::{ActionKind, ActionOutput, ActionRequest, DirectInput, PhoneShot, frame};
 use agent_screen_model::phone::{
-    PhoneInfo, PhoneKey, PhonePlatform, allow_shared_wda_port, ios_usb_id, is_leftover_tunnel,
-    parse_tunnel_ledger, scroll_to_swipe, wda_type_timeout,
+    PhoneId, PhoneInfo, PhoneKey, PhonePlatform, PhoneRoute, allow_shared_wda_port, ios_usb_id,
+    is_leftover_tunnel, parse_tunnel_ledger, scroll_to_swipe, wda_type_timeout,
 };
+use agent_screen_model::phone_caps::{PhoneCaps, WdaKey, base_caps, ios_edge_back_path, wda_key};
 use agent_screen_model::phone_tree::{PhoneTree, parse_ios_xml};
 use agent_screen_model::remote_phone::{
-    DEFAULT_MJPEG_PORT, DEFAULT_WDA_PORT, RemoteEndpoint, RemoteIosTarget, parse_remote_ios_serial,
+    DEFAULT_MJPEG_PORT, DEFAULT_WDA_PORT, RemoteEndpoint, RemoteIosTarget, RemoteKind,
+    parse_remote_ios_serial,
 };
-use agent_screen_model::wda::{
-    normalize_udid, select_installed_wda_bundle, try_parse_devicectl_devices,
-};
+use agent_screen_model::wda::{normalize_udid, select_installed_wda_bundle};
 use base64::Engine as _;
 use idevice::provider::{IdeviceProvider, UsbmuxdProvider};
 use idevice::services::dvt::xctest::listener::XCUITestListener;
@@ -35,10 +37,9 @@ use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdDevice};
 use idevice::{Idevice, IdeviceError, IdeviceService, ReadWrite, pairing_file::PairingFile};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ffi::OsString;
 use std::future::Future;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,7 +50,6 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const UI_TREE_TIMEOUT: Duration = Duration::from_secs(25);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-const DEVICECTL_TIMEOUT: Duration = Duration::from_secs(4);
 /// How long discovery caches a negative probe before checking again.
 const PROBE_TTL: Duration = Duration::from_secs(4);
 const FALLBACK_WARN_INTERVAL: Duration = Duration::from_secs(30);
@@ -64,17 +64,79 @@ const SNAPSHOT_INTERACTIVE_CHILDREN: i32 = 1;
 const SNAPSHOT_FULL_TREE_DEPTH: i32 = 50;
 const SNAPSHOT_FULL_TREE_CHILDREN: i32 = i32::MAX;
 
-/// Shared Tokio runtime for `idevice` async transport and XCTest runners.
-pub(crate) fn rt() -> &'static tokio::runtime::Runtime {
-    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("agent-screen-idevice")
-            .enable_all()
-            .build()
-            .expect("idevice tokio runtime")
-    })
+/// Shared Tokio runtime re-exported from `phone::runtime` for `stream/mod.rs`
+/// compatibility.
+pub(crate) use super::runtime::rt;
+
+/// Type-level proof that an iPhone is on a WebDriverAgent route (`IosWda` or
+/// `IosWdaEndpoint`), preventing iOS 27+ `IosCoreDevice` or `IosUsbPending`
+/// phones from ever reaching WDA probing, routing, or managed startup (ADR 0037).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WdaTarget {
+    serial: String,
+    remote: bool,
+}
+
+impl WdaTarget {
+    /// Construct a [`WdaTarget`] ONLY from `PhoneRoute::IosWda` or
+    /// `PhoneRoute::IosWdaEndpoint`. Returns `None` for `IosCoreDevice`,
+    /// `IosUsbPending`, and every non-WDA route.
+    pub(crate) fn from_info(info: &PhoneInfo) -> Option<Self> {
+        match info.route {
+            PhoneRoute::IosWda => Some(Self {
+                serial: info.serial.clone(),
+                remote: false,
+            }),
+            PhoneRoute::IosWdaEndpoint => Some(Self {
+                serial: info.serial.clone(),
+                remote: true,
+            }),
+            PhoneRoute::Adb
+            | PhoneRoute::AdbEndpoint
+            | PhoneRoute::IosCoreDevice
+            | PhoneRoute::IosUsbPending
+            | PhoneRoute::IphoneMirroring
+            | PhoneRoute::IosSimulator
+            | PhoneRoute::Synthetic => None,
+        }
+    }
+
+    pub(crate) fn from_remote_endpoint(endpoint: &RemoteEndpoint) -> Option<Self> {
+        (endpoint.kind == RemoteKind::IosWda).then(|| Self {
+            serial: endpoint.serial(),
+            remote: true,
+        })
+    }
+
+    pub(crate) fn usb_wda(udid: impl Into<String>) -> Self {
+        Self {
+            serial: udid.into(),
+            remote: false,
+        }
+    }
+
+    pub(crate) fn remote_wda(serial: impl Into<String>) -> Self {
+        Self {
+            serial: serial.into(),
+            remote: true,
+        }
+    }
+
+    fn from_wda_serial(serial: &str) -> Self {
+        if parse_remote_ios_serial(serial).is_some() {
+            Self::remote_wda(serial)
+        } else {
+            Self::usb_wda(serial)
+        }
+    }
+
+    pub(crate) fn serial(&self) -> &str {
+        &self.serial
+    }
+
+    pub(crate) fn is_remote(&self) -> bool {
+        self.remote
+    }
 }
 
 /// TCP `IdeviceProvider` for remote EraMesh/Tailscale WDA endpoints and local
@@ -427,10 +489,11 @@ pub fn invalidate_probe(serial: &str) {
     st.probe_errors.remove(serial);
 }
 
-/// Fast async liveness check for `serial` (bypasses discovery probe cache).
-/// Safe to `.await` from inside `rt().block_on(...)` (e.g. `share-ios`).
-pub(crate) async fn probe_now_async(serial: &str) -> bool {
-    let route = resolve_wda_route(serial);
+/// Fast async liveness check for a WDA-routed target (bypasses discovery probe
+/// cache). Safe to `.await` from inside `rt().block_on(...)` (e.g. `share-ios`).
+pub(crate) async fn probe_now_async(target: &WdaTarget) -> bool {
+    let serial = target.serial();
+    let route = resolve_wda_route(target);
     let (provider, ports) = match resolve_provider(serial, route, PROBE_TIMEOUT).await {
         Ok(resolved) => resolved,
         Err(err) => {
@@ -458,9 +521,10 @@ pub(crate) async fn probe_now_async(serial: &str) -> bool {
     }
 }
 
-/// Fast synchronous liveness check for `serial` (bypasses discovery probe cache).
-pub fn probe_now(serial: &str) -> bool {
-    rt().block_on(probe_now_async(serial))
+/// Fast synchronous liveness check for a WDA-routed target (bypasses discovery
+/// probe cache).
+pub(crate) fn probe_now(target: &WdaTarget) -> bool {
+    rt().block_on(probe_now_async(target))
 }
 
 /// Probe a remote EraMesh/Tailscale iOS WDA endpoint and return its pixel size
@@ -468,8 +532,9 @@ pub fn probe_now(serial: &str) -> bool {
 pub(crate) fn probe_remote_endpoint_detailed(
     endpoint: &RemoteEndpoint,
 ) -> Result<(u32, u32), String> {
-    let serial = endpoint.serial();
-    rt().block_on(probe_for_discovery_detailed_async(&serial))
+    let target = WdaTarget::from_remote_endpoint(endpoint)
+        .ok_or_else(|| "endpoint is not a remote iOS WDA target".to_string())?;
+    rt().block_on(probe_for_discovery_detailed_async(&target))
         .map_err(|err| {
             if err.is_empty() {
                 format!(
@@ -665,9 +730,11 @@ pub(crate) fn start_installed_wda_managed(
 }
 
 /// Discover physical iPhones/iPads connected over USB via `idevice`'s
-/// `UsbmuxdConnection` + `LockdownClient` (falling back to `xcrun devicectl`
-/// ONLY when `/var/run/usbmuxd` itself fails) and probe WDA reachability
+/// `UsbmuxdConnection` + `LockdownClient` and probe WDA reachability
 /// concurrently across attached devices.
+///
+/// Never shells out to `xcrun devicectl` and never initializes CoreMediaIO
+/// during discovery (ADR 0037).
 pub fn discover() -> Vec<PhoneInfo> {
     static DISCOVER_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = DISCOVER_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
@@ -675,17 +742,12 @@ pub fn discover() -> Vec<PhoneInfo> {
     let raw_devices = match discover_via_usbmux() {
         Ok(devices) => devices,
         Err(err) => {
-            log::warn!(
-                "ios_usb: usbmuxd discovery failed ({err}); falling back to xcrun devicectl"
-            );
-            discover_via_devicectl()
+            log::warn!("ios_usb: usbmuxd discovery failed: {err}");
+            return Vec::new();
         }
     };
 
     let udids: BTreeSet<String> = raw_devices.iter().map(|d| d.udid.clone()).collect();
-    if !udids.is_empty() {
-        super::ios_capture::prepare_cmio();
-    }
     {
         let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
         st.publish_connected_udids(seq, udids);
@@ -709,7 +771,8 @@ pub fn discover() -> Vec<PhoneInfo> {
             let (available, status_note, screen_size) = if let Some(lock_note) = dev.pairing_note {
                 (false, Some(lock_note), (0, 0))
             } else {
-                match probe_for_discovery_detailed_async(&dev.udid).await {
+                let target = WdaTarget::usb_wda(&dev.udid);
+                match probe_for_discovery_detailed_async(&target).await {
                     Ok(size) => (true, None, size),
                     Err(err) => {
                         log::debug!("ios_usb {}: WDA discovery probe failed: {err}", dev.udid);
@@ -727,7 +790,7 @@ pub fn discover() -> Vec<PhoneInfo> {
             PhoneInfo {
                 id: ios_usb_id(&dev.udid),
                 platform: PhonePlatform::IosUsb,
-                route: agent_screen_model::phone::PhoneRoute::IosWda,
+                route: PhoneRoute::IosWda,
                 name: dev.name,
                 serial: dev.udid,
                 os_version: dev.os_version,
@@ -999,74 +1062,6 @@ async fn read_lockdown_metadata(
     })
 }
 
-fn discover_via_devicectl() -> Vec<DiscoveredIos> {
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = std::env::temp_dir().join(format!(
-        "agent-screen-devicectl-{}-{seq}.json",
-        std::process::id()
-    ));
-    let args = [
-        OsString::from("devicectl"),
-        OsString::from("list"),
-        OsString::from("devices"),
-        OsString::from("--json-output"),
-        tmp.as_os_str().to_os_string(),
-    ];
-    let out = super::run_cmd_with_timeout(Path::new("/usr/bin/xcrun"), &args, DEVICECTL_TIMEOUT);
-    let data = std::fs::read_to_string(&tmp);
-    if let Err(err) = std::fs::remove_file(&tmp)
-        && err.kind() != io::ErrorKind::NotFound
-    {
-        log::warn!(
-            "ios_usb: failed to remove temporary devicectl file {}: {err}",
-            tmp.display()
-        );
-    }
-    let out = match out {
-        Ok(o) => o,
-        Err(err) => {
-            log::warn!("ios_usb: xcrun devicectl fallback failed to run: {err}");
-            return Vec::new();
-        }
-    };
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        log::warn!(
-            "ios_usb: xcrun devicectl fallback exited with {} ({})",
-            out.status,
-            stderr.trim()
-        );
-        return Vec::new();
-    }
-    let text = match data {
-        Ok(text) => text,
-        Err(err) => {
-            log::warn!(
-                "ios_usb: failed to read xcrun devicectl output {}: {err}",
-                tmp.display()
-            );
-            return Vec::new();
-        }
-    };
-    match try_parse_devicectl_devices(&text) {
-        Ok(devices) => devices
-            .into_iter()
-            .map(|dev| DiscoveredIos {
-                udid: dev.udid,
-                name: dev.name,
-                os_version: dev.os_version,
-                pairing_note: dev.pairing_note,
-                provider: None,
-            })
-            .collect(),
-        Err(err) => {
-            log::warn!("ios_usb: failed to parse xcrun devicectl JSON: {err}");
-            Vec::new()
-        }
-    }
-}
-
 fn parse_local_port(url: &str) -> Option<u16> {
     let stripped = url
         .trim()
@@ -1078,7 +1073,8 @@ fn parse_local_port(url: &str) -> Option<u16> {
     port_str.parse().ok()
 }
 
-fn resolve_wda_route(serial: &str) -> WdaRoute {
+fn resolve_wda_route(target: &WdaTarget) -> WdaRoute {
+    let serial = target.serial();
     if let Some(RemoteIosTarget {
         http_port,
         mjpeg_port,
@@ -1369,11 +1365,13 @@ async fn resolve_provider(
 
 #[cfg(test)]
 fn probe_for_discovery(serial: &str) -> Option<(u32, u32)> {
-    rt().block_on(probe_for_discovery_detailed_async(serial))
+    let target = WdaTarget::from_wda_serial(serial);
+    rt().block_on(probe_for_discovery_detailed_async(&target))
         .ok()
 }
 
-async fn probe_for_discovery_detailed_async(serial: &str) -> Result<(u32, u32), String> {
+async fn probe_for_discovery_detailed_async(target: &WdaTarget) -> Result<(u32, u32), String> {
+    let serial = target.serial();
     let epoch = {
         let st = state().lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, answer)) = st.probes.get(serial)
@@ -1387,7 +1385,7 @@ async fn probe_for_discovery_detailed_async(serial: &str) -> Result<(u32, u32), 
         st.topology_epoch
     };
 
-    let route = resolve_wda_route(serial);
+    let route = resolve_wda_route(target);
     let result = probe_wda_dimensions_detailed(serial, route, PROBE_TIMEOUT).await;
     let (answer, err) = match &result {
         Ok(dims) => (Some(*dims), None),
@@ -1508,7 +1506,8 @@ async fn apply_session_settings_if_needed(
 /// Reuses any existing `sessionId` reported by `GET /status` without killing it;
 /// only calls `POST /session` if `/status` reports no `sessionId`.
 pub(crate) async fn ensure_mjpeg_tuned_async(serial: &str) {
-    let route = resolve_wda_route(serial);
+    let target = WdaTarget::from_wda_serial(serial);
+    let route = resolve_wda_route(&target);
     let (provider, ports) = match resolve_provider(serial, route, PROBE_TIMEOUT).await {
         Ok(resolved) => resolved,
         Err(err) => {
@@ -2685,9 +2684,10 @@ fn format_wda_capture_err(err: impl std::fmt::Display) -> String {
     }
 }
 
-/// Capture a PNG screenshot from USB or remote TCP iPhone `serial` via WDA.
-pub fn capture(serial: &str) -> Result<PhoneShot, String> {
-    let route = resolve_wda_route(serial);
+/// Capture a PNG screenshot from a WDA-routed USB or remote TCP iPhone.
+pub(crate) fn capture_target(target: &WdaTarget) -> Result<PhoneShot, String> {
+    let serial = target.serial();
+    let route = resolve_wda_route(target);
     rt().block_on(async {
         let (provider, ports) = resolve_provider(serial, route, HTTP_TIMEOUT).await?;
         let pool = http_conn_slot(serial, route, ports.http);
@@ -2735,13 +2735,20 @@ pub fn capture(serial: &str) -> Result<PhoneShot, String> {
     })
 }
 
+/// Test helper to capture a PNG screenshot via WDA from a raw WDA serial.
+#[cfg(test)]
+fn capture(serial: &str) -> Result<PhoneShot, String> {
+    capture_target(&WdaTarget::from_wda_serial(serial))
+}
+
 /// Dump the live XCUI accessibility hierarchy via WDA `/source`.
 ///
 /// Temporarily raises `snapshotMaxDepth` / `snapshotMaxChildren` to full-tree
 /// limits around `GET /session/{sid}/source` and unconditionally restores the
 /// fast interactive `1 / 1` limits immediately afterward.
-pub fn ui_tree(serial: &str) -> Result<PhoneTree, String> {
-    let route = resolve_wda_route(serial);
+pub(crate) fn ui_tree_target(target: &WdaTarget) -> Result<PhoneTree, String> {
+    let serial = target.serial();
+    let route = resolve_wda_route(target);
     rt().block_on(async {
         let (provider, ports) = resolve_provider(serial, route, HTTP_TIMEOUT).await?;
         let pool = http_conn_slot(serial, route, ports.http);
@@ -2908,6 +2915,11 @@ pub fn ui_tree(serial: &str) -> Result<PhoneTree, String> {
     })
 }
 
+#[cfg(test)]
+fn ui_tree(serial: &str) -> Result<PhoneTree, String> {
+    ui_tree_target(&WdaTarget::from_wda_serial(serial))
+}
+
 async fn perform_action_once(
     route: WdaRoute,
     provider: &dyn IdeviceProvider,
@@ -3021,52 +3033,47 @@ async fn perform_action_once(
                 .ok_or_else(|| WdaHttpError::other("key requires text"))?;
             let key = PhoneKey::parse(raw)
                 .ok_or_else(|| WdaHttpError::other(format!("unsupported phone key: {raw}")))?;
-            match key {
-                PhoneKey::Home => wda_press_button(provider, pool, port, sid, "home", HTTP_TIMEOUT)
+            match wda_key(key) {
+                Some(WdaKey::Button(btn)) => {
+                    wda_press_button(provider, pool, port, sid, btn, HTTP_TIMEOUT)
+                        .await
+                        .map(|()| (None, None))
+                }
+                Some(WdaKey::ToggleLock) => toggle_lock_or_wake(provider, pool, port, HTTP_TIMEOUT)
                     .await
                     .map(|()| (None, None)),
-                PhoneKey::VolumeUp => {
-                    wda_press_button(provider, pool, port, sid, "volumeUp", HTTP_TIMEOUT)
-                        .await
-                        .map(|()| (None, None))
-                }
-                PhoneKey::VolumeDown => {
-                    wda_press_button(provider, pool, port, sid, "volumeDown", HTTP_TIMEOUT)
-                        .await
-                        .map(|()| (None, None))
-                }
-                PhoneKey::Lock | PhoneKey::Power => {
-                    toggle_lock_or_wake(provider, pool, port, HTTP_TIMEOUT)
-                        .await
-                        .map(|()| (None, None))
-                }
-                PhoneKey::Sleep => {
+                Some(WdaKey::Lock) => {
                     raw_wda_post_pooled(provider, pool, port, "/wda/lock", None, HTTP_TIMEOUT)
                         .await
                         .map(|()| (None, None))
                 }
-                PhoneKey::Unlock | PhoneKey::Wake => unlock_wda(provider, pool, port, HTTP_TIMEOUT)
+                Some(WdaKey::Unlock) => unlock_wda(provider, pool, port, HTTP_TIMEOUT)
                     .await
                     .map(|()| (None, None)),
-                PhoneKey::Enter => wda_send_keys(provider, pool, port, sid, "\n", HTTP_TIMEOUT)
-                    .await
-                    .map(|()| (None, None)),
-                PhoneKey::Backspace => {
-                    wda_send_keys(provider, pool, port, sid, "\u{0008}", HTTP_TIMEOUT)
+                Some(WdaKey::Keys(seq)) => {
+                    wda_send_keys(provider, pool, port, sid, seq, HTTP_TIMEOUT)
                         .await
                         .map(|()| (None, None))
                 }
-                PhoneKey::Escape => {
-                    wda_send_keys(provider, pool, port, sid, "\u{001b}", HTTP_TIMEOUT)
-                        .await
-                        .map(|()| (None, None))
-                }
-                PhoneKey::Tab => wda_send_keys(provider, pool, port, sid, "\t", HTTP_TIMEOUT)
+                Some(WdaKey::EdgeBack) => {
+                    let (sx, sy) = wda_scale(serial, route, provider, pool, port).await?;
+                    let (start, end) = ios_edge_back_path(info.screen_size);
+                    wda_swipe(
+                        provider,
+                        pool,
+                        port,
+                        sid,
+                        (start.0 / sx, start.1 / sy),
+                        (end.0 / sx, end.1 / sy),
+                        240,
+                        HTTP_TIMEOUT,
+                    )
                     .await
-                    .map(|()| (None, None)),
-                other => Err(WdaHttpError::other(format!(
+                    .map(|()| (Some("Performed iOS edge-back swipe.".into()), None))
+                }
+                None => Err(WdaHttpError::other(format!(
                     "key '{}' is not supported on physical iOS over WDA",
-                    other.as_str()
+                    key.as_str()
                 ))),
             }
         }
@@ -3107,10 +3114,15 @@ async fn perform_action_once(
     }
 }
 
-/// Execute an action on a USB or remote TCP iPhone via WebDriverAgent.
-pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, String> {
-    let serial = &info.serial;
-    let route = resolve_wda_route(serial);
+/// Execute an action on a WDA-routed iPhone without taking the post-action
+/// screenshot (owned by `hub::perform`).
+fn perform_action(
+    target: &WdaTarget,
+    info: &PhoneInfo,
+    req: &ActionRequest,
+) -> Result<ActionOutput, String> {
+    let serial = target.serial();
+    let route = resolve_wda_route(target);
 
     let (note, apps) = if req.kind == ActionKind::Type {
         let text = req.text.as_deref().ok_or("type requires text")?;
@@ -3153,20 +3165,112 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
         perform_via_wda(serial, route, info, req)?
     };
 
-    let shot = if req.screenshot {
-        std::thread::sleep(Duration::from_millis(120));
-        match capture(serial) {
-            Ok(shot) => Some(shot),
-            Err(err) => {
-                log::warn!("ios_usb {serial}: post-action screenshot failed: {err}");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    Ok(ActionOutput {
+        note,
+        apps,
+        shot: None,
+    })
+}
 
-    Ok(ActionOutput { note, apps, shot })
+/// Execute an action on a USB or remote TCP iPhone via WebDriverAgent (with
+/// post-action screenshot delegated to `hub::perform`).
+#[cfg(test)]
+pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, String> {
+    super::hub::perform(info, req).map_err(Into::into)
+}
+
+pub(crate) struct IosWdaDriver;
+
+impl PhoneDriver for IosWdaDriver {
+    fn discover(&self) -> Vec<PhoneInfo> {
+        discover()
+    }
+
+    fn caps(&self, info: &PhoneInfo) -> PhoneCaps {
+        base_caps(info.route)
+    }
+
+    fn setup(&self, info: &PhoneInfo, retrying: bool) -> Option<SetupPlan> {
+        plan_for_ios_wda(info, retrying)
+    }
+
+    fn run_setup(
+        &self,
+        info: &PhoneInfo,
+        action: SetupAction,
+        changed: Changed,
+    ) -> Result<(), PhoneError> {
+        match action {
+            SetupAction::StartWda => {
+                let target = WdaTarget::from_info(info).ok_or_else(|| {
+                    PhoneError::unsupported("WDA setup is only available on WDA-routed iPhones")
+                })?;
+                super::wda::start_async(target, move || changed());
+                Ok(())
+            }
+            SetupAction::Retry => {
+                invalidate_probe(&info.serial);
+                if info.route.is_remote() {
+                    super::remote::retry_endpoint(&info.id);
+                }
+                changed();
+                Ok(())
+            }
+            SetupAction::RetryEndpoint => {
+                super::remote::retry_endpoint(&info.id);
+                changed();
+                Ok(())
+            }
+            SetupAction::OpenMirroring => super::ios_mirroring::run_open_app_setup(changed),
+            _ => Err(PhoneError::unsupported(
+                "setup action does not apply to USB iPhone WDA",
+            )),
+        }
+    }
+
+    fn capture(&self, info: &PhoneInfo) -> Result<PhoneShot, PhoneError> {
+        let target = WdaTarget::from_info(info).ok_or_else(|| {
+            PhoneError::unsupported("WDA capture is only available on WDA-routed iPhones")
+        })?;
+        capture_target(&target).map_err(PhoneError::failed)
+    }
+
+    fn ui_tree(&self, info: &PhoneInfo) -> Result<PhoneTree, PhoneError> {
+        let target = WdaTarget::from_info(info).ok_or_else(|| {
+            PhoneError::unsupported("WDA element tree is only available on WDA-routed iPhones")
+        })?;
+        ui_tree_target(&target).map_err(PhoneError::failed)
+    }
+
+    fn perform(&self, info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, PhoneError> {
+        let target = WdaTarget::from_info(info).ok_or_else(|| {
+            PhoneError::unsupported("WDA actions are only available on WDA-routed iPhones")
+        })?;
+        perform_action(&target, info, req).map_err(PhoneError::failed)
+    }
+
+    fn live_input(&self, _info: &PhoneInfo, _input: DirectInput) -> Result<(), PhoneError> {
+        Err(PhoneError::unsupported(
+            "WebDriverAgent does not support live pointer streaming",
+        ))
+    }
+
+    fn release(&self, id: &PhoneId) {
+        if let Some(serial) = id.strip_prefix("ios-usb:") {
+            stop_tunnels(serial);
+        }
+    }
+
+    fn disconnect(&self, id: &PhoneId) {
+        if let Some(serial) = id.strip_prefix("ios-usb:") {
+            super::wda::stop_for_device(serial);
+            stop_tunnels(serial);
+        }
+    }
+
+    fn debug(&self) -> Value {
+        super::wda::debug_state()
+    }
 }
 
 fn perform_via_wda(
@@ -3424,7 +3528,7 @@ mod tests {
         let info = PhoneInfo {
             id: ios_usb_id(&serial),
             platform: PhonePlatform::IosUsb,
-            route: agent_screen_model::phone::PhoneRoute::IosWda,
+            route: PhoneRoute::IosWdaEndpoint,
             name: "Test iPhone".into(),
             serial,
             os_version: Some("iOS 18.4".into()),
@@ -3434,6 +3538,31 @@ mod tests {
             is_physical: true,
         };
         (info, route)
+    }
+
+    #[test]
+    fn wda_target_only_constructs_for_wda_routes() {
+        for route in PhoneRoute::ALL {
+            let info = PhoneInfo {
+                id: "ios-usb:test".into(),
+                platform: route.platform().unwrap_or(PhonePlatform::IosUsb),
+                route,
+                name: "Test".into(),
+                serial: "test".into(),
+                os_version: Some("iOS 27.2".into()),
+                screen_size: (1179, 2556),
+                available: true,
+                status_note: None,
+                is_physical: true,
+            };
+            let target = WdaTarget::from_info(&info);
+            let allowed = matches!(route, PhoneRoute::IosWda | PhoneRoute::IosWdaEndpoint);
+            assert_eq!(
+                target.is_some(),
+                allowed,
+                "WdaTarget construction mismatch for route={route:?}"
+            );
+        }
     }
 
     fn empty_req(kind: ActionKind) -> ActionRequest {
@@ -3724,7 +3853,8 @@ mod tests {
         });
 
         let serial = format!("remote://127.0.0.1:{port}");
-        let ok = rt().block_on(async { probe_now_async(&serial).await });
+        let target = WdaTarget::remote_wda(serial.clone());
+        let ok = rt().block_on(async { probe_now_async(&target).await });
         server.join().unwrap();
         assert!(ok);
         stop_tunnels(&serial);
@@ -4360,8 +4490,9 @@ mod tests {
         });
 
         let serial = format!("remote://127.0.0.1:{port}");
+        let target = WdaTarget::remote_wda(serial.clone());
         let err = rt()
-            .block_on(probe_for_discovery_detailed_async(&serial))
+            .block_on(probe_for_discovery_detailed_async(&target))
             .expect_err("failed /wda/screens must propagate error without hardcoded (1179, 2556)");
         server.join().unwrap();
         assert!(err.contains("screens unavailable"), "{err}");

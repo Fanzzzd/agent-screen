@@ -1,1 +1,1163 @@
-//! Per-UDID CoreDevice session actor, tunnel, RSD handshake, and lease manager (Phase 2 Track E).
+//! Per-UDID CoreDevice session actor: userspace `CoreDeviceProxy` + `jktcp`
+//! (`mss = 1440`) tunnel, DDI mount + fresh-tunnel RSD discovery, bounded media/HID
+//! lease (auto-releasing 15 s after last agent action when no Viewer/Peek holds it),
+//! coalesced pointer moves, and structured `debug_state()` telemetry.
+
+use super::ddi::{self, DdiOpError};
+use super::input::CdInput;
+use super::pair::{self, DevModeStatus};
+use super::video::{CdVideoStream, FrameCallback, VideoStats};
+use agent_screen_model::ios_coredevice::{
+    CdFailure, CdStage, DDI_BUILD, LEASE_IDLE_TIMEOUT, is_ddi_version_acceptable,
+    missing_required_services,
+};
+use agent_screen_model::phone::PhoneKey;
+use agent_screen_model::touch_scroll::WheelEvent;
+use idevice::provider::{RsdProvider, UsbmuxdProvider};
+use idevice::services::core_device_proxy::CoreDeviceProxy;
+use idevice::services::rsd::RsdHandshake;
+use idevice::tcp::handle::AdapterHandle;
+use idevice::{IdeviceError, IdeviceService};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::{Notify, mpsc, oneshot};
+
+/// Phase 1 Fact #1 (NON-NEGOTIABLE): upstream `idevice` defaults MSS to `mtu - 60 = 15940`,
+/// which causes 17.2 MB `cryptexd` uploads to time out silently. `1440` completes in 630 ms.
+pub(crate) const TUNNEL_MSS: usize = 1440;
+const FRESH_TUNNEL_DELAY: Duration = Duration::from_millis(300);
+const SCROLL_TICK_INTERVAL: Duration = Duration::from_millis(50);
+const DEFAULT_DIMS: (u32, u32) = (1179, 2556);
+
+/// Private shared Tokio runtime for CoreDevice sessions (Phase 3a unifies onto `phone::runtime::rt()`).
+pub(crate) fn rt() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("agent-screen-ios-cd")
+            .enable_all()
+            .build()
+            .expect("ios_cd tokio runtime")
+    })
+}
+
+fn process_origin() -> Instant {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    *ORIGIN.get_or_init(Instant::now)
+}
+
+fn monotonic_now() -> Duration {
+    process_origin().elapsed()
+}
+
+/// Callback fired on every session state transition so the Viewer refreshes immediately.
+pub(crate) type ChangedCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// High-level lifecycle state of a [`CdSessionHandle`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SessionState {
+    Idle,
+    Preparing(CdStage),
+    Ready,
+    Failed(CdFailure),
+}
+
+impl SessionState {
+    pub(crate) fn stage_tag(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Preparing(stage) => stage.as_str(),
+            Self::Ready => "ready",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
+
+/// Media stream + HID client lease state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeaseState {
+    Off,
+    Starting,
+    On,
+}
+
+impl LeaseState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Starting => "starting",
+            Self::On => "on",
+        }
+    }
+}
+
+/// An open `CoreDeviceProxy` + `jktcp` (`mss = 1440`) userspace tunnel with completed RSD handshake.
+pub(crate) struct TunnelConn {
+    pub provider: UsbmuxdProvider,
+    pub host_ip: String,
+    pub peer_ip: String,
+    #[allow(dead_code)] // Useful for diagnostics.
+    pub rsd_port: u16,
+    pub handle: AdapterHandle,
+    pub handshake: RsdHandshake,
+}
+
+impl TunnelConn {
+    pub(crate) async fn close(mut self) {
+        if let Err(err) = self.handle.close().await {
+            log::debug!(
+                "ios_cd {}: tunnel close returned error: {err}",
+                self.provider.udid
+            );
+        }
+    }
+}
+
+/// Open a fresh `CoreDeviceProxy` + `jktcp` (`mss = 1440`) tunnel and run `RsdHandshake`.
+pub(crate) async fn open_tunnel(udid: &str) -> Result<TunnelConn, DdiOpError> {
+    let provider = pair::provider_for_udid(udid).await.map_err(|e| match e {
+        IdeviceError::DeviceNotFound => DdiOpError::Failure(CdFailure::UsbLost {
+            detail: format!("USB iPhone {udid} not found in usbmuxd"),
+        }),
+        other => DdiOpError::Failure(CdFailure::UsbLost {
+            detail: format!("usbmuxd lookup failed: {other}"),
+        }),
+    })?;
+
+    let proxy = CoreDeviceProxy::connect(&provider)
+        .await
+        .map_err(map_tunnel_err)?;
+    let info = proxy.tunnel_info().clone();
+    let mut adapter = proxy.create_software_tunnel().map_err(|e| {
+        DdiOpError::Failure(CdFailure::UsbLost {
+            detail: format!("create_software_tunnel failed: {e}"),
+        })
+    })?;
+    // Phase 1 Fact #1: MUST clamp MSS to 1440 on EVERY userspace tunnel.
+    adapter.set_mss(TUNNEL_MSS);
+
+    let mut handle = adapter.to_async_handle();
+    let rsd_stream = handle
+        .connect_to_service_port(info.server_rsd_port)
+        .await
+        .map_err(map_tunnel_err)?;
+    let handshake = RsdHandshake::new(rsd_stream)
+        .await
+        .map_err(map_tunnel_err)?;
+
+    Ok(TunnelConn {
+        provider,
+        host_ip: info.client_address,
+        peer_ip: info.server_address,
+        rsd_port: info.server_rsd_port,
+        handle,
+        handshake,
+    })
+}
+
+fn map_tunnel_err(err: IdeviceError) -> DdiOpError {
+    match err {
+        IdeviceError::DeviceLocked | IdeviceError::PasswordProtected => DdiOpError::Locked,
+        IdeviceError::DeveloperModeNotEnabled => DdiOpError::DeveloperModeOff,
+        other => DdiOpError::Failure(CdFailure::UsbLost {
+            detail: format!("CoreDevice tunnel failed: {other}"),
+        }),
+    }
+}
+
+#[derive(Clone)]
+struct SharedTelemetry {
+    inner: Arc<Mutex<TelemetryInner>>,
+}
+
+struct TelemetryInner {
+    state: SessionState,
+    lease: LeaseState,
+    ddi_build: Option<String>,
+    ddi_version: Option<String>,
+    video_stats: Option<Arc<VideoStats>>,
+    hid_sent: u64,
+    hid_p95_ms: f64,
+    dims: (u32, u32),
+    changed: Option<ChangedCallback>,
+}
+
+impl SharedTelemetry {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(TelemetryInner {
+                state: SessionState::Idle,
+                lease: LeaseState::Off,
+                ddi_build: None,
+                ddi_version: None,
+                video_stats: None,
+                hid_sent: 0,
+                hid_p95_ms: 0.0,
+                dims: DEFAULT_DIMS,
+                changed: None,
+            })),
+        }
+    }
+
+    fn set_changed(&self, cb: Option<ChangedCallback>) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).changed = cb;
+    }
+
+    fn set_state(&self, next: SessionState) {
+        let cb = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.state == next {
+                return;
+            }
+            g.state = next;
+            g.changed.clone()
+        };
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    fn set_lease(&self, next: LeaseState) {
+        let cb = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.lease == next {
+                return;
+            }
+            g.lease = next;
+            g.changed.clone()
+        };
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    fn set_ddi(&self, version: String) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let build = if is_ddi_version_acceptable(&version) {
+            DDI_BUILD.to_string()
+        } else {
+            version.clone()
+        };
+        g.ddi_build = Some(build);
+        g.ddi_version = Some(version);
+    }
+
+    fn set_video_stats(&self, stats: Option<Arc<VideoStats>>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .video_stats = stats;
+    }
+
+    fn sync_hid(&self, input: &CdInput) {
+        let m = input.metrics();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.hid_sent = m.sent;
+        g.hid_p95_ms = m.p95_ms();
+    }
+
+    fn current_dims(&self) -> (u32, u32) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref vs) = g.video_stats
+            && let Some(d) = vs.dims()
+        {
+            return d;
+        }
+        g.dims
+    }
+
+    fn state(&self) -> SessionState {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state
+            .clone()
+    }
+
+    fn debug_json(&self) -> Value {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (fps, frames_decoded, decode_errors, dims) = match &g.video_stats {
+            Some(vs) => (
+                (vs.fps() * 10.0).round() / 10.0,
+                vs.frames_decoded.load(std::sync::atomic::Ordering::Relaxed),
+                vs.decode_errors.load(std::sync::atomic::Ordering::Relaxed),
+                vs.dims().unwrap_or(g.dims),
+            ),
+            None => (0.0, 0, 0, g.dims),
+        };
+        let failure = match &g.state {
+            SessionState::Failed(f) => Some(json!({
+                "code": f.setup_code(),
+                "summary": f.summary_en(),
+            })),
+            _ => None,
+        };
+        json!({
+            "stage": g.state.stage_tag(),
+            "ddi": g.ddi_build,
+            "ddiVersion": g.ddi_version,
+            "lease": g.lease.as_str(),
+            "fps": fps,
+            "framesDecoded": frames_decoded,
+            "decodeErrors": decode_errors,
+            "dims": [dims.0, dims.1],
+            "hid": {
+                "sent": g.hid_sent,
+                "p95Ms": (g.hid_p95_ms * 100.0).round() / 100.0,
+            },
+            "failure": failure,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingMove {
+    pt: (f64, f64),
+    size: (u32, u32),
+}
+
+enum HidAction {
+    Down((f64, f64), (u32, u32)),
+    Move((f64, f64), (u32, u32)),
+    Up((f64, f64), (u32, u32)),
+    Wheel(WheelEvent, Duration),
+    Tap((f64, f64), (u32, u32)),
+    Drag((f64, f64), (f64, f64), (u32, u32), u64),
+    Key(PhoneKey, (u32, u32)),
+}
+
+enum SessionCmd {
+    Prepare {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    SetViewerHeld {
+        held: bool,
+        frame_cb: Option<FrameCallback>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    PointerDown {
+        pt: (f64, f64),
+        size: (u32, u32),
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    PointerUp {
+        pt: (f64, f64),
+        size: (u32, u32),
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Wheel {
+        event: WheelEvent,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Tap {
+        pt: (f64, f64),
+        size: (u32, u32),
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Drag {
+        from: (f64, f64),
+        to: (f64, f64),
+        size: (u32, u32),
+        duration_ms: u64,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    PressKey {
+        key: PhoneKey,
+        size: (u32, u32),
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    TypeText {
+        text: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    CapturePng {
+        reply: oneshot::Sender<Result<Vec<u8>, String>>,
+    },
+    Release {
+        reply: oneshot::Sender<()>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
+}
+
+/// Cloneable handle to one per-UDID `CdSession` actor running on [`rt`].
+#[derive(Clone)]
+pub(crate) struct CdSessionHandle {
+    udid: String,
+    tx: mpsc::Sender<SessionCmd>,
+    pending_move: Arc<Mutex<Option<PendingMove>>>,
+    move_notify: Arc<Notify>,
+    telemetry: SharedTelemetry,
+}
+
+impl CdSessionHandle {
+    fn spawn(udid: String) -> Self {
+        let (tx, rx) = mpsc::channel(64);
+        let pending_move = Arc::new(Mutex::new(None));
+        let move_notify = Arc::new(Notify::new());
+        let telemetry = SharedTelemetry::new();
+
+        let actor = CdSessionActor {
+            udid: udid.clone(),
+            rx,
+            pending_move: pending_move.clone(),
+            move_notify: move_notify.clone(),
+            telemetry: telemetry.clone(),
+            tunnel: None,
+            video: None,
+            input: None,
+            viewer_held: false,
+            frame_cb: None,
+            last_agent_action: None,
+        };
+        // Drive the actor inside a dedicated single-threaded `LocalSet` runtime so
+        // `idevice`'s `#[allow(async_fn_in_trait)]` `IdeviceService::connect` futures
+        // (which are not `Send`-bounded in upstream `idevice 0.1.68`) run natively,
+        // and the thread exits cleanly when `Shutdown` completes or all handles drop.
+        let thread_name = format!("ios-cd-{}", &udid[..udid.len().min(8)]);
+        let spawned = std::thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => {
+                        let local = tokio::task::LocalSet::new();
+                        local.block_on(&runtime, actor.run());
+                    }
+                    Err(err) => {
+                        log::error!("ios_cd: failed to start session runtime: {err}");
+                    }
+                }
+            });
+        if let Err(err) = spawned {
+            log::error!("ios_cd {udid}: failed to spawn session actor thread: {err}");
+        }
+
+        Self {
+            udid,
+            tx,
+            pending_move,
+            move_notify,
+            telemetry,
+        }
+    }
+
+    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
+    pub(crate) fn udid(&self) -> &str {
+        &self.udid
+    }
+
+    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
+    pub(crate) fn state(&self) -> SessionState {
+        self.telemetry.state()
+    }
+
+    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
+    pub(crate) fn set_changed_callback(&self, cb: Option<ChangedCallback>) {
+        self.telemetry.set_changed(cb);
+    }
+
+    /// Snapshot of `debugPhones.coredevice[udid]` fields (Fable §3c).
+    pub(crate) fn debug_state(&self) -> Value {
+        self.telemetry.debug_json()
+    }
+
+    /// Non-blocking coalesced pointer-move enqueue: overwrites any older unconsumed move
+    /// so high-frequency Viewer mouse moves never back up the actor queue.
+    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
+    pub(crate) fn enqueue_pointer_move(&self, pt: (f64, f64), size: (u32, u32)) {
+        *self.pending_move.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(PendingMove { pt, size });
+        self.move_notify.notify_one();
+    }
+
+    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
+    pub(crate) async fn prepare(&self) -> Result<(), String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SessionCmd::Prepare { reply })
+            .await
+            .map_err(|_| format!("CoreDevice session {} stopped", self.udid))?;
+        rx.await
+            .map_err(|_| format!("CoreDevice session {} dropped reply", self.udid))?
+    }
+
+    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver & stream tier.
+    pub(crate) async fn set_viewer_held(
+        &self,
+        held: bool,
+        frame_cb: Option<FrameCallback>,
+    ) -> Result<(), String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SessionCmd::SetViewerHeld {
+                held,
+                frame_cb,
+                reply,
+            })
+            .await
+            .map_err(|_| format!("CoreDevice session {} stopped", self.udid))?;
+        rx.await
+            .map_err(|_| format!("CoreDevice session {} dropped reply", self.udid))?
+    }
+
+    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
+    pub(crate) async fn pointer_down(
+        &self,
+        pt: (f64, f64),
+        size: (u32, u32),
+    ) -> Result<(), String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SessionCmd::PointerDown { pt, size, reply })
+            .await
+            .map_err(|_| format!("CoreDevice session {} stopped", self.udid))?;
+        rx.await
+            .map_err(|_| format!("CoreDevice session {} dropped reply", self.udid))?
+    }
+
+    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
+    pub(crate) async fn pointer_up(&self, pt: (f64, f64), size: (u32, u32)) -> Result<(), String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SessionCmd::PointerUp { pt, size, reply })
+            .await
+            .map_err(|_| format!("CoreDevice session {} stopped", self.udid))?;
+        rx.await
+            .map_err(|_| format!("CoreDevice session {} dropped reply", self.udid))?
+    }
+
+    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
+    pub(crate) async fn wheel(&self, event: WheelEvent) -> Result<(), String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SessionCmd::Wheel { event, reply })
+            .await
+            .map_err(|_| format!("CoreDevice session {} stopped", self.udid))?;
+        rx.await
+            .map_err(|_| format!("CoreDevice session {} dropped reply", self.udid))?
+    }
+
+    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
+    pub(crate) async fn tap(&self, pt: (f64, f64), size: (u32, u32)) -> Result<(), String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SessionCmd::Tap { pt, size, reply })
+            .await
+            .map_err(|_| format!("CoreDevice session {} stopped", self.udid))?;
+        rx.await
+            .map_err(|_| format!("CoreDevice session {} dropped reply", self.udid))?
+    }
+
+    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
+    pub(crate) async fn drag(
+        &self,
+        from: (f64, f64),
+        to: (f64, f64),
+        size: (u32, u32),
+        duration_ms: u64,
+    ) -> Result<(), String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SessionCmd::Drag {
+                from,
+                to,
+                size,
+                duration_ms,
+                reply,
+            })
+            .await
+            .map_err(|_| format!("CoreDevice session {} stopped", self.udid))?;
+        rx.await
+            .map_err(|_| format!("CoreDevice session {} dropped reply", self.udid))?
+    }
+
+    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
+    pub(crate) async fn press_key(&self, key: PhoneKey, size: (u32, u32)) -> Result<(), String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SessionCmd::PressKey { key, size, reply })
+            .await
+            .map_err(|_| format!("CoreDevice session {} stopped", self.udid))?;
+        rx.await
+            .map_err(|_| format!("CoreDevice session {} dropped reply", self.udid))?
+    }
+
+    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
+    pub(crate) async fn type_text(&self, text: String) -> Result<(), String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SessionCmd::TypeText { text, reply })
+            .await
+            .map_err(|_| format!("CoreDevice session {} stopped", self.udid))?;
+        rx.await
+            .map_err(|_| format!("CoreDevice session {} dropped reply", self.udid))?
+    }
+
+    /// Capture a standalone PNG screenshot via `ScreenCaptureServiceClient` without taking a lease.
+    pub(crate) async fn capture_png(&self) -> Result<Vec<u8>, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SessionCmd::CapturePng { reply })
+            .await
+            .map_err(|_| format!("CoreDevice session {} stopped", self.udid))?;
+        rx.await
+            .map_err(|_| format!("CoreDevice session {} dropped reply", self.udid))?
+    }
+
+    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
+    pub(crate) async fn release(&self) {
+        let (reply, rx) = oneshot::channel();
+        if self.tx.send(SessionCmd::Release { reply }).await.is_ok() && rx.await.is_err() {
+            log::debug!("ios_cd {}: session ended during release", self.udid);
+        }
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        let (reply, rx) = oneshot::channel();
+        if self.tx.send(SessionCmd::Shutdown { reply }).await.is_ok() && rx.await.is_err() {
+            log::debug!("ios_cd {}: session ended during shutdown", self.udid);
+        }
+    }
+}
+
+struct CdSessionActor {
+    udid: String,
+    rx: mpsc::Receiver<SessionCmd>,
+    pending_move: Arc<Mutex<Option<PendingMove>>>,
+    move_notify: Arc<Notify>,
+    telemetry: SharedTelemetry,
+    tunnel: Option<TunnelConn>,
+    video: Option<CdVideoStream>,
+    input: Option<CdInput>,
+    viewer_held: bool,
+    frame_cb: Option<FrameCallback>,
+    last_agent_action: Option<Instant>,
+}
+
+impl CdSessionActor {
+    async fn run(mut self) {
+        let mut tick = tokio::time::interval(SCROLL_TICK_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                biased;
+
+                cmd = self.rx.recv() => {
+                    let Some(cmd) = cmd else {
+                        break;
+                    };
+                    if self.handle_cmd(cmd).await {
+                        break;
+                    }
+                }
+
+                _ = self.move_notify.notified() => {
+                    self.flush_pending_move().await;
+                }
+
+                _ = tick.tick() => {
+                    self.handle_tick().await;
+                }
+            }
+        }
+
+        self.teardown_all().await;
+    }
+
+    async fn handle_cmd(&mut self, cmd: SessionCmd) -> bool {
+        match cmd {
+            SessionCmd::Prepare { reply } => {
+                let res = self.ensure_prepared().await;
+                send_reply(reply, res);
+            }
+            SessionCmd::SetViewerHeld {
+                held,
+                frame_cb,
+                reply,
+            } => {
+                self.viewer_held = held;
+                self.frame_cb = frame_cb.clone();
+                if let Some(ref video) = self.video {
+                    video.set_frame_callback(frame_cb);
+                }
+                let res = if held {
+                    self.ensure_lease().await
+                } else {
+                    if let Some(ref mut input) = self.input {
+                        let dims = self.telemetry.current_dims();
+                        if let Err(err) = input.release_active_touches(dims).await {
+                            log::debug!(
+                                "ios_cd {}: release_active_touches on viewer close failed: {err}",
+                                self.udid
+                            );
+                        }
+                    }
+                    if self
+                        .last_agent_action
+                        .is_none_or(|t| t.elapsed() >= LEASE_IDLE_TIMEOUT)
+                    {
+                        self.release_lease().await;
+                    }
+                    Ok(())
+                };
+                send_reply(reply, res);
+            }
+            SessionCmd::PointerDown { pt, size, reply } => {
+                // Discard any stale move queued before this new press.
+                *self.pending_move.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let res = self.run_hid_action(HidAction::Down(pt, size)).await;
+                send_reply(reply, res);
+            }
+            SessionCmd::PointerUp { pt, size, reply } => {
+                // Flush the latest move before lifting so fast drags land at their endpoint.
+                self.flush_pending_move().await;
+                let res = self.run_hid_action(HidAction::Up(pt, size)).await;
+                send_reply(reply, res);
+            }
+            SessionCmd::Wheel { event, reply } => {
+                let now = monotonic_now();
+                let res = self.run_hid_action(HidAction::Wheel(event, now)).await;
+                send_reply(reply, res);
+            }
+            SessionCmd::Tap { pt, size, reply } => {
+                let res = self.run_hid_action(HidAction::Tap(pt, size)).await;
+                send_reply(reply, res);
+            }
+            SessionCmd::Drag {
+                from,
+                to,
+                size,
+                duration_ms,
+                reply,
+            } => {
+                let res = self
+                    .run_hid_action(HidAction::Drag(from, to, size, duration_ms))
+                    .await;
+                send_reply(reply, res);
+            }
+            SessionCmd::PressKey { key, size, reply } => {
+                let res = self.run_hid_action(HidAction::Key(key, size)).await;
+                send_reply(reply, res);
+            }
+            SessionCmd::TypeText { text, reply } => {
+                let res = self.handle_type_text(&text).await;
+                send_reply(reply, res);
+            }
+            SessionCmd::CapturePng { reply } => {
+                let res = self.handle_capture_png().await;
+                send_reply(reply, res);
+            }
+            SessionCmd::Release { reply } => {
+                *self.pending_move.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.viewer_held = false;
+                self.frame_cb = None;
+                self.last_agent_action = None;
+                self.release_lease().await;
+                send_reply(reply, ());
+            }
+            SessionCmd::Shutdown { reply } => {
+                *self.pending_move.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.teardown_all().await;
+                send_reply(reply, ());
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn flush_pending_move(&mut self) {
+        let next = self
+            .pending_move
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some(mv) = next else {
+            return;
+        };
+        if let Err(err) = self.run_hid_action(HidAction::Move(mv.pt, mv.size)).await {
+            log::warn!("ios_cd {}: pointer move failed: {err}", self.udid);
+        }
+    }
+
+    async fn handle_tick(&mut self) {
+        if let Some(ref mut input) = self.input
+            && input.has_active_scroll()
+        {
+            let dims = self.telemetry.current_dims();
+            let res = input.on_scroll_tick(monotonic_now(), dims).await;
+            self.telemetry.sync_hid(input);
+            if let Err(err) = res {
+                log::warn!("ios_cd {}: scroll tick lift failed: {err}", self.udid);
+                self.fail_transport(err).await;
+                return;
+            }
+        }
+
+        // Auto-release media + HID lease 15 s after the last agent action when no Viewer/Peek holds it.
+        if (self.video.is_some() || self.input.is_some())
+            && !self.viewer_held
+            && self
+                .last_agent_action
+                .is_none_or(|t| t.elapsed() >= LEASE_IDLE_TIMEOUT)
+        {
+            log::info!(
+                "ios_cd {}: releasing CoreDevice media/HID lease after {}s idle (tunnel stays up)",
+                self.udid,
+                LEASE_IDLE_TIMEOUT.as_secs()
+            );
+            self.release_lease().await;
+        }
+    }
+
+    async fn run_hid_action(&mut self, action: HidAction) -> Result<(), String> {
+        self.ensure_lease().await?;
+        self.last_agent_action = Some(Instant::now());
+        let Some(input) = self.input.as_mut() else {
+            return Err("CoreDevice HID client is not connected".into());
+        };
+        let res = match action {
+            HidAction::Down(pt, size) => input.touch_down(pt, size).await,
+            HidAction::Move(pt, size) => input.touch_move(pt, size).await,
+            HidAction::Up(pt, size) => input.touch_up(pt, size).await,
+            HidAction::Wheel(event, now) => input.on_wheel(event, now).await,
+            HidAction::Tap(pt, size) => input.tap(pt, size).await,
+            HidAction::Drag(from, to, size, duration_ms) => {
+                input.drag(from, to, size, duration_ms).await
+            }
+            HidAction::Key(key, size) => input.press_key(key, size).await,
+        };
+        self.telemetry.sync_hid(input);
+        if let Err(ref err) = res {
+            log::warn!("ios_cd {}: HID send failed: {err}", self.udid);
+            self.fail_transport(err.clone()).await;
+        }
+        res
+    }
+
+    async fn handle_type_text(&mut self, text: &str) -> Result<(), String> {
+        self.ensure_lease().await?;
+        self.last_agent_action = Some(Instant::now());
+        let (Some(input), Some(tunnel)) = (self.input.as_mut(), self.tunnel.as_mut()) else {
+            return Err("CoreDevice session is not ready for text input".into());
+        };
+        let res = input
+            .type_text(&mut tunnel.handle, &mut tunnel.handshake, text)
+            .await;
+        self.telemetry.sync_hid(input);
+        if let Err(ref err) = res {
+            log::warn!("ios_cd {}: pasteboard type_text failed: {err}", self.udid);
+            self.fail_transport(err.clone()).await;
+        }
+        res
+    }
+
+    async fn handle_capture_png(&mut self) -> Result<Vec<u8>, String> {
+        // Standalone screenshot does NOT take the displaystream/HID lease (Fable §1a).
+        self.ensure_prepared().await?;
+        let Some(tunnel) = self.tunnel.as_mut() else {
+            return Err("CoreDevice tunnel is not connected".into());
+        };
+        let res = super::input::take_screenshot(&mut tunnel.handle, &mut tunnel.handshake).await;
+        if let Err(ref err) = res {
+            log::warn!("ios_cd {}: take_screenshot failed: {err}", self.udid);
+            self.fail_transport(err.clone()).await;
+        }
+        res
+    }
+
+    /// Ensure AMFI Developer Mode is on, tunnel (`mss=1440`) is open, `27B52` DDI is mounted
+    /// (with fresh tunnel reopen after mount), and required RSD services are present.
+    async fn ensure_prepared(&mut self) -> Result<(), String> {
+        if let Some(ref tunnel) = self.tunnel {
+            let missing =
+                missing_required_services(tunnel.handshake.services.keys().map(String::as_str));
+            if missing.is_empty() {
+                return Ok(());
+            }
+        }
+
+        self.telemetry
+            .set_state(SessionState::Preparing(CdStage::Checking));
+
+        match pair::check_developer_mode(&self.udid).await {
+            DevModeStatus::Enabled => {}
+            DevModeStatus::Disabled => {
+                self.telemetry
+                    .set_state(SessionState::Preparing(CdStage::DeveloperModeOff));
+                return Err("Developer Mode is turned off on this iPhone".into());
+            }
+            DevModeStatus::Locked => {
+                self.telemetry
+                    .set_state(SessionState::Preparing(CdStage::Locked));
+                return Err("iPhone is locked; unlock it to continue".into());
+            }
+            DevModeStatus::NotConnected(detail) => {
+                let fail = CdFailure::UsbLost { detail };
+                let msg = fail.summary_en();
+                self.telemetry.set_state(SessionState::Failed(fail));
+                return Err(msg);
+            }
+            DevModeStatus::Failed(detail) => {
+                log::warn!(
+                    "ios_cd {}: AMFI status check failed ({detail}); continuing to tunnel probe",
+                    self.udid
+                );
+            }
+        }
+
+        if self.tunnel.is_none() {
+            match open_tunnel(&self.udid).await {
+                Ok(t) => self.tunnel = Some(t),
+                Err(err) => return Err(self.apply_ddi_err(err)),
+            }
+        }
+
+        let telemetry_cb = self.telemetry.clone();
+        let on_stage: Arc<dyn Fn(CdStage) + Send + Sync> = Arc::new(move |stage: CdStage| {
+            telemetry_cb.set_state(SessionState::Preparing(stage));
+        });
+
+        let mount_res = {
+            let tunnel = self.tunnel.as_mut().expect("tunnel opened above");
+            ddi::ensure_ddi_mounted(
+                &self.udid,
+                &tunnel.provider,
+                &mut tunnel.handle,
+                &mut tunnel.handshake,
+                None,
+                false,
+                on_stage,
+            )
+            .await
+        };
+
+        let report = match mount_res {
+            Ok(r) => r,
+            Err(err) => {
+                self.close_tunnel().await;
+                return Err(self.apply_ddi_err(err));
+            }
+        };
+        self.telemetry.set_ddi(report.installed_version.clone());
+
+        // Phase 1 Fact #3 (NON-NEGOTIABLE): same-tunnel RsdHandshake fails after DDI mount.
+        // Always close and open a fresh tunnel (`mss = 1440`) + RsdHandshake.
+        if report.installed_fresh {
+            self.close_tunnel().await;
+            tokio::time::sleep(FRESH_TUNNEL_DELAY).await;
+            match open_tunnel(&self.udid).await {
+                Ok(t) => self.tunnel = Some(t),
+                Err(err) => return Err(self.apply_ddi_err(err)),
+            }
+        }
+
+        let missing: Vec<String> = self
+            .tunnel
+            .as_ref()
+            .map(|t| {
+                missing_required_services(t.handshake.services.keys().map(String::as_str))
+                    .into_iter()
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if !missing.is_empty() {
+            let fail = CdFailure::NoServices {
+                ios_build: "iOS 27+".into(),
+                ddi_build: report.installed_version,
+                missing,
+            };
+            let msg = fail.summary_en();
+            self.telemetry.set_state(SessionState::Failed(fail));
+            return Err(msg);
+        }
+
+        Ok(())
+    }
+
+    async fn ensure_lease(&mut self) -> Result<(), String> {
+        if self.video.is_some() && self.input.is_some() {
+            return Ok(());
+        }
+        self.ensure_prepared().await?;
+
+        self.telemetry.set_lease(LeaseState::Starting);
+        self.telemetry
+            .set_state(SessionState::Preparing(CdStage::Starting));
+
+        let Some(tunnel) = self.tunnel.as_mut() else {
+            return Err("CoreDevice tunnel unavailable".into());
+        };
+
+        let video = match CdVideoStream::start(
+            &self.udid,
+            &mut tunnel.handle,
+            &mut tunnel.handshake,
+            &tunnel.host_ip,
+            &tunnel.peer_ip,
+            self.frame_cb.clone(),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                self.fail_transport(err.clone()).await;
+                return Err(err);
+            }
+        };
+
+        let input =
+            match CdInput::connect(&self.udid, &mut tunnel.handle, &mut tunnel.handshake).await {
+                Ok(i) => i,
+                Err(err) => {
+                    video.stop().await;
+                    self.fail_transport(err.clone()).await;
+                    return Err(err);
+                }
+            };
+
+        self.telemetry.set_video_stats(Some(video.stats().clone()));
+        self.telemetry.sync_hid(&input);
+        self.video = Some(video);
+        self.input = Some(input);
+        self.telemetry.set_lease(LeaseState::On);
+        self.telemetry.set_state(SessionState::Ready);
+        Ok(())
+    }
+
+    async fn release_lease(&mut self) {
+        let dims = self.telemetry.current_dims();
+        if let Some(mut input) = self.input.take() {
+            input.shutdown(dims).await;
+            self.telemetry.sync_hid(&input);
+        }
+        if let Some(video) = self.video.take() {
+            video.stop().await;
+        }
+        self.telemetry.set_video_stats(None);
+        self.telemetry.set_lease(LeaseState::Off);
+    }
+
+    async fn close_tunnel(&mut self) {
+        if let Some(tunnel) = self.tunnel.take() {
+            tunnel.close().await;
+        }
+    }
+
+    async fn teardown_all(&mut self) {
+        self.release_lease().await;
+        self.close_tunnel().await;
+        self.telemetry.set_state(SessionState::Idle);
+    }
+
+    async fn fail_transport(&mut self, detail: String) {
+        self.release_lease().await;
+        self.close_tunnel().await;
+        self.telemetry
+            .set_state(SessionState::Failed(CdFailure::UsbLost { detail }));
+    }
+
+    fn apply_ddi_err(&self, err: DdiOpError) -> String {
+        match err {
+            DdiOpError::Locked => {
+                self.telemetry
+                    .set_state(SessionState::Preparing(CdStage::Locked));
+                "iPhone is locked; unlock it and try again".into()
+            }
+            DdiOpError::DeveloperModeOff => {
+                self.telemetry
+                    .set_state(SessionState::Preparing(CdStage::DeveloperModeOff));
+                "Developer Mode is turned off on this iPhone".into()
+            }
+            DdiOpError::Failure(f) => {
+                let msg = f.summary_en();
+                self.telemetry.set_state(SessionState::Failed(f));
+                msg
+            }
+        }
+    }
+}
+
+fn send_reply<T>(tx: oneshot::Sender<T>, val: T) {
+    if tx.send(val).is_err() {
+        log::debug!("ios_cd: session command caller dropped before receiving reply");
+    }
+}
+
+// MARK: - Per-UDID session registry
+
+fn sessions() -> &'static Mutex<HashMap<String, CdSessionHandle>> {
+    static MAP: OnceLock<Mutex<HashMap<String, CdSessionHandle>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Get the existing session actor for `udid`, or spawn one lazily.
+#[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
+pub(crate) fn get_or_create(udid: &str) -> CdSessionHandle {
+    let mut guard = sessions().lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(udid.to_string())
+        .or_insert_with(|| CdSessionHandle::spawn(udid.to_string()))
+        .clone()
+}
+
+/// Look up an already-running session actor for `udid` without creating one.
+pub(crate) fn get(udid: &str) -> Option<CdSessionHandle> {
+    sessions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(udid)
+        .cloned()
+}
+
+/// Stop and remove the session actor for `udid`, awaiting clean teardown.
+pub(crate) async fn stop(udid: &str) -> bool {
+    let handle = sessions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(udid);
+    if let Some(h) = handle {
+        h.shutdown().await;
+        true
+    } else {
+        false
+    }
+}
+
+/// Stop and remove every active CoreDevice session actor.
+pub(crate) async fn stop_all() -> Vec<String> {
+    let all: Vec<(String, CdSessionHandle)> = {
+        let mut guard = sessions().lock().unwrap_or_else(|e| e.into_inner());
+        guard.drain().collect()
+    };
+    let mut stopped = Vec::with_capacity(all.len());
+    for (udid, handle) in all {
+        handle.shutdown().await;
+        stopped.push(udid);
+    }
+    stopped
+}
+
+/// Snapshot of every active CoreDevice session keyed by UDID (`debugPhones.coredevice`).
+pub(crate) fn debug_all() -> Value {
+    let handles: Vec<(String, CdSessionHandle)> = sessions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut map = serde_json::Map::new();
+    for (udid, handle) in handles {
+        map.insert(udid, handle.debug_state());
+    }
+    Value::Object(map)
+}

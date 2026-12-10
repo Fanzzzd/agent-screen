@@ -7,7 +7,10 @@
 //! `xcodebuild test-without-building`, auto-rebuilds on 7-day free-account
 //! profile expiry, and reports structured `WdaFailure` guidance to the UI.
 
-use super::ios_usb::{self, ManagedIdeviceWdaStart};
+use super::exec;
+use super::ios_usb::{self, ManagedIdeviceWdaStart, WdaTarget};
+use super::runtime;
+use super::xcode;
 use agent_screen_model::wda::{
     WdaFailure, WdaPhase, classify_xcodebuild_error, parse_signing_identities, select_xctestrun,
     wda_bundle_id,
@@ -98,6 +101,15 @@ fn manager() -> &'static Mutex<WdaManager> {
 
 /// Return cached host WDA environment (never blocks UI render threads).
 pub fn cached_environment() -> WdaEnvironment {
+    if xcode::no_xcode_override() {
+        return WdaEnvironment {
+            has_xcode: false,
+            team_id: std::env::var("AGENTSCREEN_WDA_TEAM")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            has_xctestrun: find_xctestrun().is_some(),
+        };
+    }
     let g = manager().lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, env)) = &g.env_cache {
         return env.clone();
@@ -105,8 +117,7 @@ pub fn cached_environment() -> WdaEnvironment {
     drop(g);
     // Cheap filesystem-only initial estimate until background probe fills cache.
     WdaEnvironment {
-        has_xcode: Path::new("/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild")
-            .is_file(),
+        has_xcode: xcode::cached_has_xcode(),
         team_id: std::env::var("AGENTSCREEN_WDA_TEAM")
             .ok()
             .filter(|s| !s.trim().is_empty()),
@@ -117,7 +128,7 @@ pub fn cached_environment() -> WdaEnvironment {
 /// Probe Xcode, Keychain signing identities, and existing `.xctestrun` off the
 /// main thread and cache the result for [`ENV_CACHE_TTL`].
 pub fn probe_environment(force: bool) -> WdaEnvironment {
-    if !force {
+    if !force && !xcode::no_xcode_override() {
         let g = manager().lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, env)) = &g.env_cache
             && at.elapsed() < ENV_CACHE_TTL
@@ -125,9 +136,17 @@ pub fn probe_environment(force: bool) -> WdaEnvironment {
             return env.clone();
         }
     }
+    let has_xcode = detect_xcode();
+    let team_id = if has_xcode {
+        detect_team_id()
+    } else {
+        std::env::var("AGENTSCREEN_WDA_TEAM")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    };
     let env = WdaEnvironment {
-        has_xcode: detect_xcode(),
-        team_id: detect_team_id(),
+        has_xcode,
+        team_id,
         has_xctestrun: find_xctestrun().is_some(),
     };
     manager()
@@ -256,7 +275,7 @@ where
         on_change();
     }
 
-    ios_usb::rt().spawn(async move {
+    runtime::rt().spawn(async move {
         let exit_res = tokio::select! {
             _ = cancel_rx => {
                 if let Some(h) = abort {
@@ -377,10 +396,18 @@ fn handle_idevice_exit(
     );
 }
 
-/// Start (and build/sign if needed) WebDriverAgentRunner on USB iPhone `udid`
-/// in a background thread. Invokes `on_change` whenever the setup phase
-/// advances or WDA begins answering on port 8100.
-pub fn start_async(udid: String, on_change: impl Fn() + Send + Sync + 'static) {
+/// Start (and build/sign if needed) WebDriverAgentRunner on a WDA-routed USB
+/// iPhone in a background thread. Accepting [`WdaTarget`] guarantees an iOS 27+
+/// `IosCoreDevice` phone can never invoke WDA setup (ADR 0037).
+pub(crate) fn start_async(target: WdaTarget, on_change: impl Fn() + Send + Sync + 'static) {
+    if target.is_remote() {
+        log::warn!(
+            "wda: ignoring start_async for remote WDA endpoint {}",
+            target.serial()
+        );
+        return;
+    }
+    let udid = target.serial().to_string();
     let (generation, prev) = {
         let mut g = manager().lock().unwrap_or_else(|e| e.into_inner());
         let entry = g.runners.entry(udid.clone()).or_default();
@@ -399,12 +426,11 @@ pub fn start_async(udid: String, on_change: impl Fn() + Send + Sync + 'static) {
     let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(on_change);
     on_change();
 
-    let udid_bg = udid.clone();
     let on_change_bg = Arc::clone(&on_change);
     if let Err(err) = std::thread::Builder::new()
         .name(format!("wda-runner-{udid}"))
         .spawn(move || {
-            run_for_device(&udid_bg, generation, on_change_bg);
+            run_for_device(&target, generation, on_change_bg);
         })
     {
         log::warn!("wda {udid}: failed to spawn runner thread: {err}");
@@ -453,8 +479,9 @@ pub fn shutdown_all() {
     }
 }
 
-fn run_for_device(udid: &str, generation: u64, on_change: Arc<dyn Fn() + Send + Sync>) {
-    if ios_usb::probe_now(udid) {
+fn run_for_device(target: &WdaTarget, generation: u64, on_change: Arc<dyn Fn() + Send + Sync>) {
+    let udid = target.serial();
+    if ios_usb::probe_now(target) {
         ios_usb::invalidate_probe(udid);
         set_phase(udid, generation, WdaPhase::Running, on_change.as_ref());
         return;
@@ -646,10 +673,18 @@ fn launch_and_watch(
         "wda {udid}: starting xcodebuild test-without-building ({})",
         xctestrun.display()
     );
+    let dest = format!("id={udid}");
+    let xctestrun_arg = xctestrun.to_string_lossy().into_owned();
+    let launch_args = [
+        "test-without-building",
+        "-xctestrun",
+        &xctestrun_arg,
+        "-destination",
+        &dest,
+    ];
+    exec::log_spawn(Path::new("/usr/bin/xcodebuild"), &launch_args);
     let mut child = match Command::new("/usr/bin/xcodebuild")
-        .args(["test-without-building", "-xctestrun"])
-        .arg(xctestrun)
-        .args(["-destination", &format!("id={udid}")])
+        .args(launch_args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -755,7 +790,8 @@ fn launch_and_watch(
             return LaunchOutcome::Failed(classified);
         }
 
-        if !announced_running && ios_usb::probe_now(udid) {
+        let usb_target = WdaTarget::usb_wda(udid);
+        if !announced_running && ios_usb::probe_now(&usb_target) {
             announced_running = true;
             log::info!(
                 "wda {udid}: WebDriverAgent answering in {} ms",
@@ -1147,31 +1183,7 @@ fn download_wda_source() -> Result<PathBuf, WdaFailure> {
 }
 
 fn detect_xcode() -> bool {
-    let out = match super::run_cmd_with_timeout(
-        Path::new("/usr/bin/xcode-select"),
-        &["-p"],
-        Duration::from_secs(2),
-    ) {
-        Ok(out) => out,
-        Err(err) => {
-            log::warn!("wda: xcode-select -p failed: {err}");
-            return false;
-        }
-    };
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        log::debug!(
-            "wda: xcode-select -p exited with {} ({})",
-            out.status,
-            stderr.trim()
-        );
-        return false;
-    }
-    let dev_dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if dev_dir.is_empty() || dev_dir.contains("CommandLineTools") {
-        return false;
-    }
-    Path::new(&dev_dir).join("usr/bin/xcodebuild").is_file()
+    xcode::full_xcode().is_some()
 }
 
 fn detect_team_id() -> Option<String> {
@@ -1283,7 +1295,7 @@ mod tests {
             changes_cb.fetch_add(1, Ordering::SeqCst);
         });
 
-        let bg_task = ios_usb::rt().spawn(async {
+        let bg_task = runtime::rt().spawn(async {
             tokio::time::sleep(Duration::from_secs(60)).await;
         });
         let abort = bg_task.abort_handle();
@@ -1303,7 +1315,7 @@ mod tests {
         assert_eq!(phase(&udid), WdaPhase::Idle);
 
         // Background runner task must be aborted by stop_for_device.
-        let join_res = ios_usb::rt()
+        let join_res = runtime::rt()
             .block_on(async { tokio::time::timeout(Duration::from_secs(2), bg_task).await });
         assert!(
             matches!(join_res, Ok(Err(e)) if e.is_cancelled()),

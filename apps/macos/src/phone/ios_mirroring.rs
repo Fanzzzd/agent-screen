@@ -4,10 +4,20 @@
 //! captures its screen via ScreenCaptureKit, and sends touch/swipe/key events
 //! directly to the mirroring window via background SkyLight input.
 
-use super::{ActionKind, ActionOutput, ActionRequest, PhoneShot, window_input};
+use super::driver::{Changed, PhoneDriver, PhoneError};
+use super::setup::{SetupAction, SetupPlan, plan_for_mirroring};
+use super::{
+    ActionKind, ActionOutput, ActionRequest, DirectInput, PhoneShot, exec, viewer_input,
+    window_input,
+};
 use crate::mac::{screenshot, windows};
 use crate::model::{Rect, WindowTarget};
-use agent_screen_model::phone::{PhoneInfo, PhoneKey, PhonePlatform, iphone_mirroring_id};
+use agent_screen_model::phone::{
+    PhoneId, PhoneInfo, PhoneKey, PhonePlatform, PhoneRoute, iphone_mirroring_id,
+};
+use agent_screen_model::phone_caps::{
+    MirrorKey, PhoneCaps, base_caps, ios_edge_back_path, mirroring_key,
+};
 use agent_screen_model::phone_tree::PhoneTree;
 use objc2_core_graphics::CGEventFlags;
 use std::path::Path;
@@ -104,6 +114,7 @@ pub fn open_app() -> Result<(), String> {
     if !app_installed() {
         return Err("iPhone Mirroring is not installed on this Mac.".into());
     }
+    exec::log_spawn(Path::new("/usr/bin/open"), &["-a", APP_PATH]);
     let status = std::process::Command::new("/usr/bin/open")
         .args(["-a", APP_PATH])
         .stdin(std::process::Stdio::null())
@@ -113,6 +124,35 @@ pub fn open_app() -> Result<(), String> {
         .map_err(|e| format!("could not open iPhone Mirroring: {e}"))?;
     if !status.success() {
         return Err(format!("open iPhone Mirroring failed ({status})"));
+    }
+    Ok(())
+}
+
+/// Open iPhone Mirroring asynchronously for setup flows and notify `changed`
+/// as its window comes up.
+pub(crate) fn run_open_app_setup(changed: Changed) -> Result<(), PhoneError> {
+    if !app_installed() {
+        return Err(PhoneError::unsupported(
+            "iPhone Mirroring is not installed on this Mac.",
+        ));
+    }
+    if let Err(err) = std::thread::Builder::new()
+        .name("phone-open-mirroring".into())
+        .spawn(move || {
+            if let Err(err) = open_app() {
+                log::warn!("phone: open iPhone Mirroring failed: {err}");
+                changed();
+                return;
+            }
+            for delay_ms in [1200u64, 2500] {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                changed();
+            }
+        })
+    {
+        return Err(PhoneError::failed(format!(
+            "could not open iPhone Mirroring: {err}"
+        )));
     }
     Ok(())
 }
@@ -308,64 +348,31 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
             // macOS iPhone Mirroring View menu items (⌘1 Home, ⌘2 App Switcher,
             // ⌘3 Spotlight): trigger via AXPress first so they work reliably in
             // the background across all macOS languages, falling back to key_chord.
-            match key {
-                PhoneKey::Home => {
-                    if !window_input::press_menu_shortcut(target, "1", 0) {
-                        window_input::key_chord(target, bounds, 18, CGEventFlags::MaskCommand)?;
+            match mirroring_key(key) {
+                Some(MirrorKey::MenuShortcut { shortcut, keycode }) => {
+                    if !window_input::press_menu_shortcut(target, shortcut, 0) {
+                        window_input::key_chord(
+                            target,
+                            bounds,
+                            keycode,
+                            CGEventFlags::MaskCommand,
+                        )?;
                     }
                 }
-                PhoneKey::Recents => {
-                    if !window_input::press_menu_shortcut(target, "2", 0) {
-                        window_input::key_chord(target, bounds, 19, CGEventFlags::MaskCommand)?;
-                    }
+                Some(MirrorKey::KeyCode(keycode)) => {
+                    window_input::key_chord(target, bounds, keycode, CGEventFlags::empty())?;
                 }
-                PhoneKey::Menu => {
-                    if !window_input::press_menu_shortcut(target, "3", 0) {
-                        window_input::key_chord(target, bounds, 20, CGEventFlags::MaskCommand)?;
-                    }
-                }
-                PhoneKey::Enter => {
-                    window_input::key_chord(target, bounds, 36, CGEventFlags::empty())?;
-                }
-                PhoneKey::Backspace => {
-                    window_input::key_chord(target, bounds, 51, CGEventFlags::empty())?;
-                }
-                PhoneKey::Tab => {
-                    window_input::key_chord(target, bounds, 48, CGEventFlags::empty())?;
-                }
-                PhoneKey::Escape => {
-                    window_input::key_chord(target, bounds, 53, CGEventFlags::empty())?;
-                }
-                PhoneKey::Up => {
-                    window_input::key_chord(target, bounds, 126, CGEventFlags::empty())?;
-                }
-                PhoneKey::Down => {
-                    window_input::key_chord(target, bounds, 125, CGEventFlags::empty())?;
-                }
-                PhoneKey::Left => {
-                    window_input::key_chord(target, bounds, 123, CGEventFlags::empty())?;
-                }
-                PhoneKey::Right => {
-                    window_input::key_chord(target, bounds, 124, CGEventFlags::empty())?;
-                }
-                PhoneKey::Back => {
-                    let p1 = window_input::phone_to_window_point(
-                        (6.0, screen.1 as f64 * 0.5),
-                        screen,
-                        content,
-                    );
-                    let p2 = window_input::phone_to_window_point(
-                        (screen.0 as f64 * 0.72, screen.1 as f64 * 0.5),
-                        screen,
-                        content,
-                    );
+                Some(MirrorKey::EdgeBack) => {
+                    let (start, end) = ios_edge_back_path(screen);
+                    let p1 = window_input::phone_to_window_point(start, screen, content);
+                    let p2 = window_input::phone_to_window_point(end, screen, content);
                     window_input::swipe(target, bounds, p1, p2, 240)?;
                     note = Some("Performed iOS edge-back swipe.".into());
                 }
-                other => {
+                None => {
                     return Err(format!(
                         "key {} is not supported in macOS iPhone Mirroring",
-                        other.as_str()
+                        key.as_str()
                     ));
                 }
             }
@@ -378,17 +385,69 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
         }
     }
 
-    let shot = if req.screenshot {
-        std::thread::sleep(Duration::from_millis(140));
-        Some(capture()?)
-    } else {
-        None
-    };
     Ok(ActionOutput {
         note,
         apps: None,
-        shot,
+        shot: None,
     })
+}
+
+pub(crate) struct IosMirroringDriver;
+
+impl PhoneDriver for IosMirroringDriver {
+    fn discover(&self) -> Vec<PhoneInfo> {
+        discover()
+    }
+
+    fn caps(&self, _info: &PhoneInfo) -> PhoneCaps {
+        base_caps(PhoneRoute::IphoneMirroring)
+    }
+
+    fn setup(&self, info: &PhoneInfo, retrying: bool) -> Option<SetupPlan> {
+        plan_for_mirroring(info, retrying)
+    }
+
+    fn run_setup(
+        &self,
+        _info: &PhoneInfo,
+        action: SetupAction,
+        changed: Changed,
+    ) -> Result<(), PhoneError> {
+        match action {
+            SetupAction::OpenMirroring => run_open_app_setup(changed),
+            SetupAction::Retry => {
+                changed();
+                Ok(())
+            }
+            _ => Err(PhoneError::unsupported(
+                "setup action does not apply to iPhone Mirroring",
+            )),
+        }
+    }
+
+    fn capture(&self, _info: &PhoneInfo) -> Result<PhoneShot, PhoneError> {
+        capture().map_err(PhoneError::failed)
+    }
+
+    fn ui_tree(&self, _info: &PhoneInfo) -> Result<PhoneTree, PhoneError> {
+        ui_tree().map_err(PhoneError::unsupported)
+    }
+
+    fn perform(&self, info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, PhoneError> {
+        perform(info, req).map_err(PhoneError::failed)
+    }
+
+    fn live_input(&self, info: &PhoneInfo, input: DirectInput) -> Result<(), PhoneError> {
+        viewer_input::dispatch_window_direct(info, input).map_err(PhoneError::failed)
+    }
+
+    fn release(&self, _id: &PhoneId) {}
+
+    fn disconnect(&self, _id: &PhoneId) {}
+
+    fn debug(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
 }
 
 #[cfg(test)]

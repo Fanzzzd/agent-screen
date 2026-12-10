@@ -5,12 +5,20 @@
 //! and SkyLight background window input into the matching `Simulator.app` window
 //! for taps, swipes, typing, and hardware shortcuts (`⇧⌘H`, `⌘L`).
 
-use super::{ActionKind, ActionOutput, ActionRequest, PhoneShot, frame, window_input};
+use super::driver::{Changed, PhoneDriver, PhoneError};
+use super::setup::{SetupAction, SetupPlan, plan_for_simulator};
+use super::{
+    ActionKind, ActionOutput, ActionRequest, DirectInput, PhoneShot, frame, viewer_input,
+    window_input, xcode,
+};
 use crate::mac::windows;
 use crate::model::Rect;
 use agent_screen_model::phone::{
-    BootedSimulator, PhoneInfo, PhoneKey, PhonePlatform, SimulatorWindowLookup, ios_sim_id,
-    lookup_simulator_window_for_device, scroll_to_swipe,
+    BootedSimulator, PhoneId, PhoneInfo, PhoneKey, PhonePlatform, PhoneRoute,
+    SimulatorWindowLookup, ios_sim_id, lookup_simulator_window_for_device, scroll_to_swipe,
+};
+use agent_screen_model::phone_caps::{
+    PhoneCaps, SimKey, base_caps, ios_edge_back_path, simulator_key,
 };
 use agent_screen_model::phone_tree::PhoneTree;
 use objc2_core_graphics::CGEventFlags;
@@ -35,6 +43,9 @@ struct BootedEntry {
 }
 
 fn query_booted_simulators() -> Option<Vec<BootedEntry>> {
+    // Never invoke `/usr/bin/xcrun` on a clean Mac without full Xcode (avoids
+    // macOS's "install command line developer tools" modal dialog).
+    xcode::full_xcode()?;
     let out = super::run_cmd_with_timeout(
         Path::new(XCRUN),
         &["simctl", "list", "devices", "booted", "-j"],
@@ -264,6 +275,9 @@ pub fn capture(udid: &str) -> Result<PhoneShot, String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(1);
 
+    if xcode::full_xcode().is_none() {
+        return Err("Xcode is not installed".into());
+    }
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp =
         std::env::temp_dir().join(format!("agent-screen-sim-{}-{seq}.png", std::process::id()));
@@ -410,65 +424,37 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
                     let key_str = req.key.as_deref().ok_or("key is required for key")?;
                     let key = PhoneKey::parse(key_str)
                         .ok_or_else(|| format!("unsupported phone key: {key_str}"))?;
-                    match key {
-                        // ⇧⌘H: Home in Simulator.app
-                        PhoneKey::Home => {
-                            let flags = CGEventFlags(
-                                CGEventFlags::MaskCommand.0 | CGEventFlags::MaskShift.0,
-                            );
-                            window_input::key_chord(win.target, win.bounds, 4, flags)?;
-                        }
-                        // ⌘L: Lock Screen in Simulator.app
-                        PhoneKey::Lock | PhoneKey::Power => {
+                    match simulator_key(key) {
+                        Some(SimKey::Chord {
+                            keycode,
+                            command,
+                            shift,
+                        }) => {
+                            let mut raw_flags = 0u64;
+                            if command {
+                                raw_flags |= CGEventFlags::MaskCommand.0;
+                            }
+                            if shift {
+                                raw_flags |= CGEventFlags::MaskShift.0;
+                            }
                             window_input::key_chord(
                                 win.target,
                                 win.bounds,
-                                37,
-                                CGEventFlags::MaskCommand,
+                                keycode,
+                                CGEventFlags(raw_flags),
                             )?;
                         }
-                        PhoneKey::Enter => {
-                            window_input::key_chord(
-                                win.target,
-                                win.bounds,
-                                36,
-                                CGEventFlags::empty(),
-                            )?;
-                        }
-                        PhoneKey::Backspace => {
-                            window_input::key_chord(
-                                win.target,
-                                win.bounds,
-                                51,
-                                CGEventFlags::empty(),
-                            )?;
-                        }
-                        PhoneKey::Escape => {
-                            window_input::key_chord(
-                                win.target,
-                                win.bounds,
-                                53,
-                                CGEventFlags::empty(),
-                            )?;
-                        }
-                        PhoneKey::Back => {
-                            let p1 = window_input::phone_to_window_point(
-                                (6.0, screen.1 as f64 * 0.5),
-                                screen,
-                                content,
-                            );
-                            let p2 = window_input::phone_to_window_point(
-                                (screen.0 as f64 * 0.72, screen.1 as f64 * 0.5),
-                                screen,
-                                content,
-                            );
+                        Some(SimKey::EdgeBack) => {
+                            let (start, end) = ios_edge_back_path(screen);
+                            let p1 = window_input::phone_to_window_point(start, screen, content);
+                            let p2 = window_input::phone_to_window_point(end, screen, content);
                             window_input::swipe(win.target, win.bounds, p1, p2, 240)?;
                             note = Some("Performed iOS edge-back swipe.".into());
                         }
-                        other => {
+                        None => {
                             return Err(format!(
                                 "key {} is not supported on iOS Simulator",
-                                other.as_str()
+                                key.as_str()
                             ));
                         }
                     }
@@ -478,18 +464,74 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
         }
     }
 
-    let shot = if req.screenshot {
-        if !matches!(req.kind, ActionKind::ListApps) {
-            std::thread::sleep(Duration::from_millis(120));
+    Ok(ActionOutput {
+        note,
+        apps,
+        shot: None,
+    })
+}
+
+pub(crate) struct IosSimDriver;
+
+impl PhoneDriver for IosSimDriver {
+    fn discover(&self) -> Vec<PhoneInfo> {
+        discover()
+    }
+
+    fn caps(&self, _info: &PhoneInfo) -> PhoneCaps {
+        base_caps(PhoneRoute::IosSimulator)
+    }
+
+    fn setup(&self, info: &PhoneInfo, retrying: bool) -> Option<SetupPlan> {
+        plan_for_simulator(info, retrying)
+    }
+
+    fn run_setup(
+        &self,
+        _info: &PhoneInfo,
+        action: SetupAction,
+        changed: Changed,
+    ) -> Result<(), PhoneError> {
+        match action {
+            SetupAction::Retry => {
+                changed();
+                Ok(())
+            }
+            _ => Err(PhoneError::unsupported(
+                "setup action does not apply to iOS Simulator",
+            )),
         }
-        Some(capture(udid)?)
-    } else {
-        None
-    };
-    Ok(ActionOutput { note, apps, shot })
+    }
+
+    fn capture(&self, info: &PhoneInfo) -> Result<PhoneShot, PhoneError> {
+        capture(&info.serial).map_err(PhoneError::failed)
+    }
+
+    fn ui_tree(&self, info: &PhoneInfo) -> Result<PhoneTree, PhoneError> {
+        ui_tree(&info.serial).map_err(PhoneError::unsupported)
+    }
+
+    fn perform(&self, info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, PhoneError> {
+        perform(info, req).map_err(PhoneError::failed)
+    }
+
+    fn live_input(&self, info: &PhoneInfo, input: DirectInput) -> Result<(), PhoneError> {
+        viewer_input::dispatch_window_direct(info, input).map_err(PhoneError::failed)
+    }
+
+    fn release(&self, _id: &PhoneId) {}
+
+    fn disconnect(&self, _id: &PhoneId) {}
+
+    fn debug(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
 }
 
 fn run_simctl(args: &[&str]) -> Result<String, String> {
+    if xcode::full_xcode().is_none() {
+        return Err("Xcode is not installed".into());
+    }
     let mut full = vec!["simctl"];
     full.extend_from_slice(args);
     let out = super::run_cmd_with_timeout(Path::new(XCRUN), &full, CMD_TIMEOUT)

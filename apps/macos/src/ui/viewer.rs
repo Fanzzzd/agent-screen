@@ -11,12 +11,13 @@ use crate::dismissal::Item;
 use crate::i18n::t;
 use crate::mac::viewer_input;
 use crate::model::{DisplayId, Fate};
+use crate::phone::setup::{SetupPlan, SetupTone};
 use crate::phone::stream::{PhoneFrame, PhoneStreamNotice, PhoneStreams};
 use crate::phone::{DirectInput, window_input::ScrollPhase};
 use agent_screen_model::phone::{
-    PhoneId, PhoneKey, PhonePlatform, PointerAction, ScrollDirection, ViewerPointer,
-    classify_gesture, map_viewer_point,
+    PhoneId, PhoneKey, PointerAction, ViewerPointer, classify_gesture, map_viewer_point,
 };
+use agent_screen_model::phone_caps::{PointerMode, dock_keys, side_keys};
 use gpui::{
     Animation, AnimationExt, App, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler,
     FocusHandle, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -152,7 +153,6 @@ pub struct Viewer {
     phone_focus: FocusHandle,
     phone_press: Option<(PhoneId, Instant, (f32, f32))>,
     phone_pointer: ViewerPointer<PhoneId>,
-    phone_last_scroll: Option<Instant>,
     phone_rect: PhoneRect,
     /// Why the phone didn't take the user's last input, shown in place of
     /// the status line until it times out, and how many have shown.
@@ -245,7 +245,6 @@ impl Viewer {
             phone_focus: cx.focus_handle(),
             phone_press: None,
             phone_pointer: ViewerPointer::default(),
-            phone_last_scroll: None,
             phone_notice: None,
             phone_notices: 0,
             phone_stream_notice_dismissed: None,
@@ -769,13 +768,14 @@ fn steps_view(steps: &[String], theme: &Theme) -> gpui::Div {
 /// One clickable pill button inside the phone Viewer's Setup view.
 fn setup_button(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     primary: bool,
     disabled: bool,
     theme: &Theme,
     on_press: impl Fn(&mut Shell, &mut Context<Shell>) + 'static,
     shell: WeakEntity<Shell>,
 ) -> gpui::Stateful<gpui::Div> {
+    let label = label.into();
     let bg = if primary {
         if disabled {
             theme.accent.opacity(0.45)
@@ -796,7 +796,7 @@ fn setup_button(
     div()
         .id(id)
         .role(Role::Button)
-        .aria_label(label)
+        .aria_label(label.clone())
         .h(px(30.))
         .px(px(14.))
         .rounded(px(8.))
@@ -827,487 +827,50 @@ fn setup_button(
         .child(measure(id))
 }
 
-/// What a phone in Setup needed lacks and how to set it up, where its
-/// picture would be (#378). Includes one-click actions (Start USB Control,
-/// Open iPhone Mirroring, Restart ADB) and updates automatically as soon as
-/// the phone answers.
+/// Data-driven Setup view rendered from [`SetupPlan`] (#378, ADR 0037).
 fn setup_view(
     phone: &agent_screen_model::phone::PhoneInfo,
     retrying: bool,
     theme: &Theme,
     shell: &WeakEntity<Shell>,
 ) -> gpui::Div {
-    use agent_screen_model::phone::{AndroidSetupKind, classify_android_setup};
-    use agent_screen_model::remote_phone::{
-        format_host_port, is_remote_ios_serial, parse_remote_ios_serial,
-    };
-    use agent_screen_model::wda::WdaPhase;
-
-    let mut actions: Vec<gpui::AnyElement> = Vec::new();
-    let mut detail_box: Option<(String, gpui::Hsla)> = None;
-    let retry_label = if retrying {
-        t("Checking…", "正在检测…")
-    } else {
-        t("Retry Connection", "重试连接")
-    };
-    let reconnect_label = if retrying {
-        t("Checking…", "正在检测…")
-    } else {
-        t("Reconnect", "重新连接")
-    };
-
-    let (title, steps, other): (&str, Vec<&str>, Option<&str>) = match phone.platform {
-        PhonePlatform::IosUsb if is_remote_ios_serial(&phone.serial) => {
-            let retry_id = phone.id.clone();
-            let remove_id = phone.id.clone();
-            let target_addr = parse_remote_ios_serial(&phone.serial)
-                .map(|t| format_host_port(&t.host, t.http_port))
-                .unwrap_or_else(|| phone.serial.clone());
-            if retrying {
-                detail_box = Some((
-                    tf!("Checking {target_addr}…", "正在检测 {target_addr}…"),
-                    theme.label,
-                ));
-            } else if let Some(note) = phone
-                .status_note
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let text = if note.contains(&target_addr) {
-                    note.to_string()
-                } else {
-                    format!("{target_addr}\n{note}")
-                };
-                detail_box = Some((text, theme.orange));
-            } else {
-                detail_box = Some((target_addr, theme.secondary));
-            }
-            actions.push(
-                setup_button(
-                    "setup-retry-remote",
-                    retry_label,
-                    true,
-                    retrying,
-                    theme,
-                    move |shell, cx| shell.retry_remote_phone(retry_id.clone(), cx),
-                    shell.clone(),
-                )
-                .into_any_element(),
-            );
-            actions.push(
-                setup_button(
-                    "setup-remove-remote",
-                    t("Remove", "移除"),
-                    false,
-                    false,
-                    theme,
-                    move |shell, cx| shell.remove_phone(remove_id.clone(), cx),
-                    shell.clone(),
-                )
-                .into_any_element(),
-            );
-            (
-                t(
-                    "Remote iPhone isn’t reachable yet",
-                    "暂时连不上这台远程 iPhone",
-                ),
-                vec![
-                    t(
-                        "Check that Tailscale or EraMesh is connected on both devices",
-                        "确认两端设备的 Tailscale 或 EraMesh 已连接",
-                    ),
-                    t(
-                        "Ensure WebDriverAgent or AgentScreen share-ios is running on the remote side",
-                        "确认远端正在运行 WebDriverAgent 或 AgentScreen share-ios",
-                    ),
-                ],
-                None,
+    let plan = crate::phone::setup(phone, retrying).unwrap_or_else(|| SetupPlan {
+        code: "connecting",
+        title: t("Connecting to phone…", "正在连接手机…").into(),
+        detail: None,
+        steps: Vec::new(),
+        actions: Vec::new(),
+        progress: None,
+        note: None,
+    });
+    let detail_box = plan.detail.map(|(text, tone)| {
+        let color = match tone {
+            SetupTone::Neutral => theme.label,
+            SetupTone::Secondary => theme.secondary,
+            SetupTone::Warning => theme.orange,
+            SetupTone::Error => theme.red,
+        };
+        (text, color)
+    });
+    let actions: Vec<gpui::AnyElement> = plan
+        .actions
+        .into_iter()
+        .map(|btn| {
+            let pid = phone.id.clone();
+            let action = btn.action;
+            setup_button(
+                btn.id,
+                btn.label,
+                btn.primary,
+                btn.busy,
+                theme,
+                move |shell, cx| shell.run_phone_setup_action(pid.clone(), action, cx),
+                shell.clone(),
             )
-        }
-        PhonePlatform::IosUsb => {
-            let phase = crate::phone::wda::phase(&phone.serial);
-            let env = crate::phone::wda::cached_environment();
-            let has_mirroring = crate::phone::ios_mirroring::is_installed();
-            let udid = phone.serial.clone();
+            .into_any_element()
+        })
+        .collect();
 
-            match phase {
-                WdaPhase::Downloading | WdaPhase::Building | WdaPhase::Starting => {
-                    let status = match phase {
-                        WdaPhase::Downloading => t(
-                            "Downloading WebDriverAgent source…",
-                            "正在下载 WebDriverAgent 源码…",
-                        ),
-                        WdaPhase::Building => t(
-                            "Building and signing WebDriverAgent with Xcode (first time takes ~1 min)…",
-                            "正在通过 Xcode 编译并签名 WebDriverAgent（首次约需 1 分钟）…",
-                        ),
-                        _ => t(
-                            "Starting WebDriverAgent on your iPhone…",
-                            "正在 iPhone 上启动 WebDriverAgent…",
-                        ),
-                    };
-                    detail_box = Some((status.to_string(), theme.label));
-                    if has_mirroring {
-                        actions.push(
-                            setup_button(
-                                "setup-open-mirroring",
-                                t("Use iPhone Mirroring", "改用“iPhone 镜像”"),
-                                false,
-                                false,
-                                theme,
-                                |shell, cx| shell.open_iphone_mirroring(cx),
-                                shell.clone(),
-                            )
-                            .into_any_element(),
-                        );
-                    }
-                    (
-                        t("Setting up USB control…", "正在配置 USB 控制…"),
-                        Vec::new(),
-                        None,
-                    )
-                }
-                WdaPhase::Failed(failure) => {
-                    let reconnect_id = phone.id.clone();
-                    let msg = match crate::i18n::lang() {
-                        crate::i18n::Lang::ZhHans => failure.summary_zh(),
-                        crate::i18n::Lang::En => failure.summary_en(),
-                    };
-                    detail_box = Some((msg, theme.orange));
-                    actions.push(
-                        setup_button(
-                            "setup-start-wda",
-                            t("Retry USB Control", "重试 USB 控制"),
-                            env.has_xcode || !has_mirroring,
-                            false,
-                            theme,
-                            move |shell, cx| shell.start_ios_wda(udid.clone(), cx),
-                            shell.clone(),
-                        )
-                        .into_any_element(),
-                    );
-                    actions.push(
-                        setup_button(
-                            "setup-reconnect",
-                            reconnect_label,
-                            false,
-                            retrying,
-                            theme,
-                            move |shell, cx| shell.reconnect_phone(reconnect_id.clone(), cx),
-                            shell.clone(),
-                        )
-                        .into_any_element(),
-                    );
-                    if has_mirroring {
-                        actions.push(
-                            setup_button(
-                                "setup-open-mirroring",
-                                t("Open iPhone Mirroring", "打开“iPhone 镜像”"),
-                                !env.has_xcode,
-                                false,
-                                theme,
-                                |shell, cx| shell.open_iphone_mirroring(cx),
-                                shell.clone(),
-                            )
-                            .into_any_element(),
-                        );
-                    }
-                    (
-                        t("USB control needs a quick step", "USB 控制需要完成一步"),
-                        Vec::new(),
-                        None,
-                    )
-                }
-                WdaPhase::Idle | WdaPhase::Running => {
-                    let reconnect_id = phone.id.clone();
-                    actions.push(
-                        setup_button(
-                            "setup-start-wda",
-                            t("Start USB Control", "启动 USB 控制"),
-                            env.has_xcode || !has_mirroring,
-                            false,
-                            theme,
-                            move |shell, cx| shell.start_ios_wda(udid.clone(), cx),
-                            shell.clone(),
-                        )
-                        .into_any_element(),
-                    );
-                    actions.push(
-                        setup_button(
-                            "setup-reconnect",
-                            reconnect_label,
-                            false,
-                            retrying,
-                            theme,
-                            move |shell, cx| shell.reconnect_phone(reconnect_id.clone(), cx),
-                            shell.clone(),
-                        )
-                        .into_any_element(),
-                    );
-                    if has_mirroring {
-                        actions.push(
-                            setup_button(
-                                "setup-open-mirroring",
-                                t(
-                                    "Open iPhone Mirroring (No Setup)",
-                                    "打开“iPhone 镜像”（免配置）",
-                                ),
-                                !env.has_xcode,
-                                false,
-                                theme,
-                                |shell, cx| shell.open_iphone_mirroring(cx),
-                                shell.clone(),
-                            )
-                            .into_any_element(),
-                        );
-                    }
-                    if env.has_xcode {
-                        (
-                            t(
-                                "Ready for USB control on this iPhone",
-                                "这台 iPhone 可一键启动 USB 控制",
-                            ),
-                            vec![
-                                t(
-                                    "Unlock your iPhone and tap Trust This Computer",
-                                    "解锁 iPhone 并点击“信任此电脑”",
-                                ),
-                                t(
-                                    "Turn on Developer Mode in Settings -> Privacy & Security",
-                                    "在“设置 -> 隐私与安全性”中打开“开发者模式”",
-                                ),
-                                t("Click Start USB Control below", "点击下方“启动 USB 控制”"),
-                            ],
-                            None,
-                        )
-                    } else {
-                        (
-                            t(
-                                "Start USB Control or open iPhone Mirroring",
-                                "启动 USB 控制或打开“iPhone 镜像”",
-                            ),
-                            vec![
-                                t(
-                                    "Click Open iPhone Mirroring below (no setup needed)",
-                                    "点击下方“打开 iPhone 镜像”（无需额外配置）",
-                                ),
-                                t(
-                                    "Or click Start USB Control if WebDriverAgent is already installed on this iPhone",
-                                    "如果这台 iPhone 已安装 WebDriverAgent，也可直接点“启动 USB 控制”",
-                                ),
-                            ],
-                            Some(t(
-                                "First-time USB WebDriverAgent signing requires Xcode from the App Store.",
-                                "首次签名安装 WebDriverAgent 需要从 App Store 安装 Xcode。",
-                            )),
-                        )
-                    }
-                }
-            }
-        }
-        PhonePlatform::IphoneMirroring => {
-            let reconnect_id = phone.id.clone();
-            if crate::phone::ios_mirroring::is_installed() {
-                actions.push(
-                    setup_button(
-                        "setup-open-mirroring",
-                        t("Open iPhone Mirroring", "打开“iPhone 镜像”"),
-                        true,
-                        false,
-                        theme,
-                        |shell, cx| shell.open_iphone_mirroring(cx),
-                        shell.clone(),
-                    )
-                    .into_any_element(),
-                );
-            }
-            actions.push(
-                setup_button(
-                    "setup-reconnect",
-                    reconnect_label,
-                    false,
-                    retrying,
-                    theme,
-                    move |shell, cx| shell.reconnect_phone(reconnect_id.clone(), cx),
-                    shell.clone(),
-                )
-                .into_any_element(),
-            );
-            (
-                t("iPhone Mirroring isn’t open", "“iPhone 镜像”未打开"),
-                vec![
-                    t(
-                        "Click Open iPhone Mirroring below",
-                        "点击下方“打开 iPhone 镜像”",
-                    ),
-                    t(
-                        "Unlock it once with your Mac password or Touch ID",
-                        "用 Mac 密码或触控 ID 解锁一次",
-                    ),
-                ],
-                None,
-            )
-        }
-        PhonePlatform::Android
-            if crate::phone::remote::endpoint_for_phone_id(&phone.id).is_some() =>
-        {
-            let retry_id = phone.id.clone();
-            let remove_id = phone.id.clone();
-            let target_addr = crate::phone::remote::endpoint_for_phone_id(&phone.id)
-                .map(|ep| ep.addr_string())
-                .unwrap_or_else(|| phone.serial.clone());
-            if retrying {
-                detail_box = Some((
-                    tf!("Checking {target_addr}…", "正在检测 {target_addr}…"),
-                    theme.label,
-                ));
-            } else if let Some(note) = phone
-                .status_note
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let text = if note.contains(&target_addr) {
-                    note.to_string()
-                } else {
-                    format!("{target_addr}\n{note}")
-                };
-                detail_box = Some((text, theme.orange));
-            } else {
-                detail_box = Some((target_addr, theme.secondary));
-            }
-            actions.push(
-                setup_button(
-                    "setup-retry-remote",
-                    retry_label,
-                    true,
-                    retrying,
-                    theme,
-                    move |shell, cx| shell.retry_remote_phone(retry_id.clone(), cx),
-                    shell.clone(),
-                )
-                .into_any_element(),
-            );
-            actions.push(
-                setup_button(
-                    "setup-remove-remote",
-                    t("Remove", "移除"),
-                    false,
-                    false,
-                    theme,
-                    move |shell, cx| shell.remove_phone(remove_id.clone(), cx),
-                    shell.clone(),
-                )
-                .into_any_element(),
-            );
-            (
-                t(
-                    "Remote Android isn’t reachable yet",
-                    "暂时连不上这台远程 Android",
-                ),
-                vec![
-                    t(
-                        "Check that Tailscale or EraMesh is connected and the port forward is active",
-                        "确认 Tailscale 或 EraMesh 已连接且端口转发正常",
-                    ),
-                    t(
-                        "Ensure wireless ADB (for example adb tcpip 5555) is listening on the phone",
-                        "确认手机已开启无线 ADB（例如 adb tcpip 5555）",
-                    ),
-                ],
-                None,
-            )
-        }
-        PhonePlatform::Android => {
-            let reconnect_id = phone.id.clone();
-            actions.push(
-                setup_button(
-                    "setup-restart-adb",
-                    t("Restart ADB", "重启 ADB"),
-                    true,
-                    false,
-                    theme,
-                    |shell, cx| shell.restart_adb(cx),
-                    shell.clone(),
-                )
-                .into_any_element(),
-            );
-            actions.push(
-                setup_button(
-                    "setup-scan-again",
-                    t("Reconnect", "重新连接"),
-                    false,
-                    false,
-                    theme,
-                    move |shell, cx| shell.reconnect_phone(reconnect_id.clone(), cx),
-                    shell.clone(),
-                )
-                .into_any_element(),
-            );
-            match classify_android_setup(phone.status_note.as_deref()) {
-                AndroidSetupKind::Unauthorized => (
-                    t(
-                        "Allow USB debugging on this Android phone",
-                        "请在这台 Android 手机上允许 USB 调试",
-                    ),
-                    vec![
-                        t(
-                            "Unlock the phone and check the USB debugging dialog",
-                            "解锁手机，查看屏幕上的“允许 USB 调试”弹窗",
-                        ),
-                        t(
-                            "Tick Always allow from this computer and tap Allow",
-                            "勾选“一律允许使用这台计算机进行调试”并点“允许”",
-                        ),
-                    ],
-                    None,
-                ),
-                AndroidSetupKind::Offline => (
-                    t(
-                        "This Android phone is offline",
-                        "这台 Android 手机处于离线状态",
-                    ),
-                    vec![
-                        t(
-                            "Click Restart ADB below, or reconnect the USB cable",
-                            "点击下方“重启 ADB”，或重新插拔 USB 数据线",
-                        ),
-                        t(
-                            "Keep the phone unlocked and allow USB debugging",
-                            "保持手机解锁并允许 USB 调试",
-                        ),
-                    ],
-                    None,
-                ),
-                AndroidSetupKind::Other => (
-                    t(
-                        "This Android phone isn’t ready yet",
-                        "这台 Android 手机尚未就绪",
-                    ),
-                    vec![
-                        t(
-                            "Unlock the phone and allow USB debugging for this Mac",
-                            "解锁手机，并允许这台 Mac 进行 USB 调试",
-                        ),
-                        t(
-                            "If it stays offline, click Restart ADB below",
-                            "如果仍然离线，请点击下方“重启 ADB”",
-                        ),
-                    ],
-                    None,
-                ),
-            }
-        }
-        PhonePlatform::IosSimulator => (
-            t("This simulator isn’t running", "这个模拟器未运行"),
-            vec![t(
-                "Boot it in Xcode’s Simulator",
-                "在 Xcode 的模拟器中启动它",
-            )],
-            None,
-        ),
-    };
     div()
         .size_full()
         .flex()
@@ -1329,7 +892,7 @@ fn setup_view(
                 .text_size(px(13.))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.label)
-                .child(title),
+                .child(plan.title),
         )
         .children(detail_box.map(|(text, color)| {
             div()
@@ -1342,9 +905,24 @@ fn setup_view(
                 .text_color(color)
                 .child(text)
         }))
-        .when(!steps.is_empty(), |d| {
+        .children(plan.progress.map(|progress| {
+            div()
+                .w_full()
+                .h(px(4.))
+                .rounded_full()
+                .bg(theme.label.opacity(0.1))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .rounded_full()
+                        .bg(theme.accent)
+                        .w(gpui::relative(progress.clamp(0.0, 1.0))),
+                )
+        }))
+        .when(!plan.steps.is_empty(), |d| {
             d.child(div().flex().flex_col().gap(px(5.)).children(
-                steps.into_iter().enumerate().map(|(index, step)| {
+                plan.steps.into_iter().enumerate().map(|(index, step)| {
                     div()
                         .flex()
                         .gap(px(6.))
@@ -1371,7 +949,7 @@ fn setup_view(
                     .children(actions),
             )
         })
-        .children(other.map(|other| {
+        .children(plan.note.map(|other| {
             div()
                 .text_size(px(11.5))
                 .text_color(theme.secondary)
@@ -2047,7 +1625,8 @@ impl Viewer {
             .clone()
             .filter(|_| is_live)
             .map(|words| tf!("The agent relayed: “{words}”", "agent 转达：“{words}”"));
-        let is_direct = crate::phone::takes_direct(&phone.info);
+        let caps = crate::phone::caps(&phone.info);
+        let is_direct = caps.pointer == PointerMode::Live;
 
         // As a display's Viewer says it (`status::Status::of`).
         let (status_text, status_color, dot_color): (String, Hsla, Hsla) = if in_takeover {
@@ -2262,7 +1841,7 @@ impl Viewer {
                 .into_any_element(),
             None if phone.info.available => {
                 let reconnect_id = phone.info.id.clone();
-                let is_ios_usb = phone.info.platform == PhonePlatform::IosUsb;
+                let show_unlock_hint = caps.unlock_hint;
                 div()
                     .size_full()
                     .flex()
@@ -2284,7 +1863,7 @@ impl Viewer {
                             .text_center()
                             .child(t("Connecting to phone…", "正在连接手机画面…")),
                     )
-                    .when(is_ios_usb, |d| {
+                    .when(show_unlock_hint, |d| {
                         d.child(
                             div()
                                 .text_size(px(11.))
@@ -2376,7 +1955,7 @@ impl Viewer {
         let pid_up = phone.info.id.clone();
         let pid_scroll = phone.info.id.clone();
         let pid_key = phone.info.id.clone();
-        let platform = phone.info.platform;
+        let pointer_mode = caps.pointer;
         let available = phone.info.available;
 
         // The phone's screen sits straight on the card, inset on each side,
@@ -2451,122 +2030,49 @@ impl Viewer {
                 cx.listener({
                     let pid_up = pid_up.clone();
                     move |viewer, ev: &MouseUpEvent, _, cx| {
-                        viewer.phone_release(&pid_up, platform, screen_size, ev, cx);
+                        viewer.phone_release(&pid_up, pointer_mode, screen_size, ev, cx);
                     }
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(move |viewer, ev: &MouseUpEvent, _, cx| {
-                    viewer.phone_release(&pid_up, platform, screen_size, ev, cx);
+                    viewer.phone_release(&pid_up, pointer_mode, screen_size, ev, cx);
                 }),
             )
             .on_scroll_wheel(cx.listener(move |viewer, ev: &ScrollWheelEvent, _, cx| {
                 if !available {
                     return;
                 }
-                if is_direct {
-                    let (dx, dy) = match ev.delta {
-                        ScrollDelta::Lines(p) => (p.x as f64 * 28.0, p.y as f64 * 28.0),
-                        ScrollDelta::Pixels(p) => (f32::from(p.x) as f64, f32::from(p.y) as f64),
-                    };
-                    let phase = map_scroll_phase(ev.touch_phase);
-                    if (phase == ScrollPhase::Changed || platform == PhonePlatform::Android)
-                        && dx.abs() < 0.25
-                        && dy.abs() < 0.25
-                    {
-                        return;
-                    }
-                    let (px_x, px_y) = viewer
-                        .phone_rect
-                        .get()
-                        .and_then(|r| {
-                            let (rect, clamped) = clamp_to_rect(ev.position, r);
-                            map_viewer_point(clamped, rect, screen_size)
-                        })
-                        .unwrap_or((screen_size.0 as f64 * 0.5, screen_size.1 as f64 * 0.5));
-                    let pid = pid_scroll.clone();
-                    tell(&viewer.shell, cx, move |shell, cx| {
-                        shell.phone_direct_input(
-                            pid,
-                            DirectInput::Scroll {
-                                x: px_x,
-                                y: px_y,
-                                dx,
-                                dy,
-                                phase,
-                            },
-                            cx,
-                        );
-                    });
-                    return;
-                }
-                if platform == PhonePlatform::IosUsb {
-                    let (dx, dy) = match ev.delta {
-                        ScrollDelta::Lines(p) => (p.x as f64 * 2.0, p.y as f64 * 2.0),
-                        ScrollDelta::Pixels(p) => {
-                            (f32::from(p.x) as f64 / 18.0, f32::from(p.y) as f64 / 18.0)
-                        }
-                    };
-                    let phase = map_scroll_phase(ev.touch_phase);
-                    if !should_forward_ios_usb_scroll(phase, dx, dy) {
-                        return;
-                    }
-                    let (px_x, px_y) = viewer
-                        .phone_rect
-                        .get()
-                        .and_then(|r| {
-                            let (rect, clamped) = clamp_to_rect(ev.position, r);
-                            map_viewer_point(clamped, rect, screen_size)
-                        })
-                        .unwrap_or((screen_size.0 as f64 * 0.5, screen_size.1 as f64 * 0.5));
-                    let pid = pid_scroll.clone();
-                    tell(&viewer.shell, cx, move |shell, cx| {
-                        shell.phone_direct_input(
-                            pid,
-                            DirectInput::Scroll {
-                                x: px_x,
-                                y: px_y,
-                                dx,
-                                dy,
-                                phase,
-                            },
-                            cx,
-                        );
-                    });
-                    return;
-                }
-                // Non-direct Android fallback (before scrcpy connects): throttle
-                // wheel events so trackpad inertia fires clean discrete swipes.
-                let now = Instant::now();
-                if viewer
-                    .phone_last_scroll
-                    .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(220))
-                {
-                    return;
-                }
                 let (dx, dy) = match ev.delta {
-                    ScrollDelta::Lines(p) => (p.x, p.y),
-                    ScrollDelta::Pixels(p) => (f32::from(p.x) / 24.0, f32::from(p.y) / 24.0),
+                    ScrollDelta::Lines(p) => (p.x as f64 * 28.0, p.y as f64 * 28.0),
+                    ScrollDelta::Pixels(p) => (f32::from(p.x) as f64, f32::from(p.y) as f64),
                 };
-                if dx.abs() < 0.35 && dy.abs() < 0.35 {
+                let phase = map_scroll_phase(ev.touch_phase);
+                if !should_forward_viewer_scroll(phase, dx, dy) {
                     return;
                 }
-                viewer.phone_last_scroll = Some(now);
-                let dir = if dy.abs() >= dx.abs() {
-                    if dy < 0.0 {
-                        ScrollDirection::Down
-                    } else {
-                        ScrollDirection::Up
-                    }
-                } else if dx < 0.0 {
-                    ScrollDirection::Right
-                } else {
-                    ScrollDirection::Left
-                };
+                let (px_x, px_y) = viewer
+                    .phone_rect
+                    .get()
+                    .and_then(|r| {
+                        let (rect, clamped) = clamp_to_rect(ev.position, r);
+                        map_viewer_point(clamped, rect, screen_size)
+                    })
+                    .unwrap_or((screen_size.0 as f64 * 0.5, screen_size.1 as f64 * 0.5));
                 let pid = pid_scroll.clone();
                 tell(&viewer.shell, cx, move |shell, cx| {
-                    shell.phone_scroll(pid, dir, cx);
+                    shell.phone_direct_input(
+                        pid,
+                        DirectInput::Scroll {
+                            x: px_x,
+                            y: px_y,
+                            dx,
+                            dy,
+                            phase,
+                        },
+                        cx,
+                    );
                 });
             }))
             .on_key_down(cx.listener(move |viewer, ev: &KeyDownEvent, _, cx| {
@@ -2632,57 +2138,47 @@ impl Viewer {
                 }
             }));
 
-        // The phone's hardware keys, per platform.
+        // The phone's dock keys, derived from its live connection capabilities.
+        let is_ios = phone.info.platform.is_ios();
         let dock_keys: Vec<(&'static str, &'static str, &'static str, PhoneKey)> =
-            match phone.info.platform {
-                PhonePlatform::IphoneMirroring => vec![
-                    (
-                        "phone-home",
-                        t("Home", "主屏"),
-                        t("Home Screen (⌘1)", "返回主屏幕 (⌘1)"),
-                        PhoneKey::Home,
-                    ),
-                    (
-                        "phone-recents",
-                        t("Switcher", "多任务"),
-                        t("App Switcher (⌘2)", "应用切换器 (⌘2)"),
-                        PhoneKey::Recents,
-                    ),
-                    (
-                        "phone-menu",
-                        t("Spotlight", "搜索"),
-                        t("Spotlight Search (⌘3)", "聚焦搜索 (⌘3)"),
-                        PhoneKey::Menu,
-                    ),
-                ],
-                PhonePlatform::Android => vec![
-                    (
+            dock_keys(caps.keys, phone.info.platform)
+                .into_iter()
+                .filter_map(|key| match key {
+                    PhoneKey::Back => Some((
                         "phone-back",
                         t("Back", "返回"),
                         t("Android Back", "返回上一级"),
-                        PhoneKey::Back,
-                    ),
-                    (
+                        key,
+                    )),
+                    PhoneKey::Home => Some((
                         "phone-home",
                         t("Home", "主屏"),
                         t("Home Screen (⌘1)", "返回主屏幕 (⌘1)"),
-                        PhoneKey::Home,
-                    ),
-                    (
+                        key,
+                    )),
+                    PhoneKey::Recents => Some((
                         "phone-recents",
-                        t("Recents", "多任务"),
-                        t("Recent Apps (⌘2)", "最近应用 (⌘2)"),
-                        PhoneKey::Recents,
-                    ),
-                ],
-                // Lock is the side key on the right, as on the phone.
-                PhonePlatform::IosUsb | PhonePlatform::IosSimulator => vec![(
-                    "phone-home",
-                    t("Home", "主屏"),
-                    t("Home Screen (⌘1)", "返回主屏幕 (⌘1)"),
-                    PhoneKey::Home,
-                )],
-            };
+                        if is_ios {
+                            t("Switcher", "多任务")
+                        } else {
+                            t("Recents", "多任务")
+                        },
+                        if is_ios {
+                            t("App Switcher (⌘2)", "应用切换器 (⌘2)")
+                        } else {
+                            t("Recent Apps (⌘2)", "最近应用 (⌘2)")
+                        },
+                        key,
+                    )),
+                    PhoneKey::Menu => Some((
+                        "phone-menu",
+                        t("Spotlight", "搜索"),
+                        t("Spotlight Search (⌘3)", "聚焦搜索 (⌘3)"),
+                        key,
+                    )),
+                    _ => None,
+                })
+                .collect();
 
         // One capsule, segmented, as wide as the screen above it and
         // concentric with the card's bottom corners. On a landscape phone it
@@ -2748,7 +2244,7 @@ impl Viewer {
             .flex()
             .items_center()
             .justify_center()
-            .child(dock_bar);
+            .when(count > 0, |d| d.child(dock_bar));
 
         let stream_notice = self.active_phone_stream_notice(cx);
         let card = div()
@@ -2795,7 +2291,7 @@ impl Viewer {
         // none the card has no gutter beside it.
         let portrait = screen_size.1 >= screen_size.0;
         let keys = if portrait {
-            PhoneKey::side_keys(phone.info.platform)
+            side_keys(caps.keys)
         } else {
             Vec::new()
         };
@@ -3085,11 +2581,7 @@ fn phone_stream_notice_banner(
 ) -> impl IntoElement {
     let text = phone_stream_notice_text(&notice);
     let is_camera = notice.is_camera_permission();
-    let action_label = if is_camera {
-        t("Open Camera Settings", "打开相机设置")
-    } else {
-        t("Retry 60 FPS", "重试 60 FPS")
-    };
+    let action_label = notice.retry_label();
     let action_shell = shell.clone();
     let action_pid = phone_id.clone();
     let dismiss_pid = phone_id;
@@ -3581,11 +3073,11 @@ fn map_scroll_phase(phase: TouchPhase) -> ScrollPhase {
     }
 }
 
-/// Forward `Began` / `Ended` phase markers for USB iPhones even with zero
-/// delta so the scroll worker tracks gesture boundaries, while filtering
-/// sub-threshold `Changed` micro-jitter.
-fn should_forward_ios_usb_scroll(phase: ScrollPhase, dx: f64, dy: f64) -> bool {
-    phase != ScrollPhase::Changed || dx.abs() >= 0.15 || dy.abs() >= 0.15
+/// Forward `Began` / `Ended` phase markers even with zero delta so downstream
+/// scroll workers track gesture boundaries, while filtering sub-threshold
+/// `Changed` micro-jitter.
+fn should_forward_viewer_scroll(phase: ScrollPhase, dx: f64, dy: f64) -> bool {
+    phase != ScrollPhase::Changed || dx.abs() >= 0.25 || dy.abs() >= 0.25
 }
 
 /// Promote `rect` to `f64` before clamping `p`, so a right/bottom edge release
@@ -3661,7 +3153,7 @@ impl Viewer {
     fn phone_release(
         &mut self,
         pid: &PhoneId,
-        platform: PhonePlatform,
+        pointer: PointerMode,
         screen_size: (u32, u32),
         ev: &MouseUpEvent,
         cx: &mut App,
@@ -3698,13 +3190,13 @@ impl Viewer {
         let end_px = map_viewer_point(clamped, rect, screen_size).unwrap_or(start_px);
         let held_ms = started.elapsed().as_millis() as u64;
         let mut gesture = classify_gesture(start_px, end_px, held_ms, screen_size);
-        if platform == PhonePlatform::IosUsb
+        if let PointerMode::Gesture {
+            swipe_ms: (min_ms, max_ms),
+        } = pointer
             && let agent_screen_model::phone::ViewerGesture::Swipe { duration_ms, .. } =
                 &mut gesture
         {
-            *duration_ms = agent_screen_model::phone::viewer_wda_swipe_duration_ms(
-                (*duration_ms).min(u32::MAX as u64) as u32,
-            ) as u64;
+            *duration_ms = (*duration_ms).clamp(min_ms as u64, max_ms as u64);
         }
         let pid = pid.clone();
         tell(&self.shell, cx, move |shell, cx| {
@@ -3871,20 +3363,20 @@ mod tests {
     }
 
     #[test]
-    fn ios_usb_scroll_preserves_touch_phase_and_forwards_zero_delta_boundaries() {
+    fn viewer_scroll_preserves_touch_phase_and_forwards_zero_delta_boundaries() {
         assert_eq!(map_scroll_phase(TouchPhase::Started), ScrollPhase::Began);
         assert_eq!(map_scroll_phase(TouchPhase::Moved), ScrollPhase::Changed);
         assert_eq!(map_scroll_phase(TouchPhase::Ended), ScrollPhase::Ended);
         assert_eq!(map_scroll_phase(TouchPhase::Cancelled), ScrollPhase::Ended);
 
-        assert!(should_forward_ios_usb_scroll(ScrollPhase::Began, 0.0, 0.0));
-        assert!(should_forward_ios_usb_scroll(ScrollPhase::Ended, 0.0, 0.0));
-        assert!(!should_forward_ios_usb_scroll(
+        assert!(should_forward_viewer_scroll(ScrollPhase::Began, 0.0, 0.0));
+        assert!(should_forward_viewer_scroll(ScrollPhase::Ended, 0.0, 0.0));
+        assert!(!should_forward_viewer_scroll(
             ScrollPhase::Changed,
             0.05,
             -0.10
         ));
-        assert!(should_forward_ios_usb_scroll(
+        assert!(should_forward_viewer_scroll(
             ScrollPhase::Changed,
             0.0,
             -0.25

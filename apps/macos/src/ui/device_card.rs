@@ -12,7 +12,7 @@ use super::theme::{self, Theme};
 use crate::core::Core;
 use crate::i18n::t;
 use crate::mac::native;
-use crate::phone::remote;
+use crate::phone::endpoints;
 use agent_screen_model::phone::{PhoneId, PhoneSession};
 use agent_screen_model::remote_phone::{
     MeshSnapshot, RemoteEndpoint, RemoteKind, parse_remote_input,
@@ -117,8 +117,8 @@ fn collect_mesh_suggestions(mesh: &MeshSnapshot, saved: &[RemoteEndpoint]) -> Ve
 
 /// Number of quick-connect EraMesh/Tailscale rows currently shown in the card.
 pub fn mesh_suggestion_count() -> usize {
-    let mesh = remote::cached_mesh();
-    let saved = remote::endpoints();
+    let mesh = endpoints::cached_mesh();
+    let saved = endpoints::endpoints();
     collect_mesh_suggestions(&mesh, &saved).len()
 }
 
@@ -299,8 +299,8 @@ impl DeviceCard {
         let active_count = active.len();
         let offline_removed = core.phones.dismissed_offline_count();
 
-        let mesh = remote::cached_mesh();
-        let saved = remote::endpoints();
+        let mesh = endpoints::cached_mesh();
+        let saved = endpoints::endpoints();
         let suggestions = collect_mesh_suggestions(&mesh, &saved);
         let suggestion_count = suggestions.len();
         let eramesh_proxy = mesh.eramesh_running
@@ -521,7 +521,7 @@ impl DeviceCard {
                                     "Open iPhone Mirroring (no setup), or plug in over USB.",
                                     "打开“iPhone 镜像”（免配置），或通过 USB 连接。",
                                 ),
-                                crate::phone::ios_mirroring::is_installed().then(|| {
+                                crate::phone::mirroring_installed().then(|| {
                                     let open_shell = self.shell.clone();
                                     GuideAction {
                                         id: "device-open-mirroring",

@@ -113,10 +113,18 @@ impl fmt::Display for CaptureStartError {
     }
 }
 
-/// Opt into CoreMediaIO iOS screen capture devices early so `iOSScreenCapture`
-/// finishes cold-starting before the user opens a Viewer.
+/// Opt into CoreMediaIO iOS screen capture devices lazily when the `"cmio"`
+/// stream tier opens (never during discovery and never on `IosCoreDevice`
+/// routes, so CoreDevice phones never touch macOS Camera/CoreMediaIO).
 pub fn prepare_cmio() {
-    unsafe { as_ios_prepare_cmio() };
+    static PREPARED: AtomicBool = AtomicBool::new(false);
+    if PREPARED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
+        log::info!("ios_capture: prepare_cmio");
+        unsafe { as_ios_prepare_cmio() };
+    }
 }
 
 /// Camera TCC authorization status (`AVMediaTypeVideo`, never `AVMediaTypeMuxed`).

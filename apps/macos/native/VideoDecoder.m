@@ -1,7 +1,8 @@
-// VideoToolbox hardware decoders (H.264 for Android scrcpy, JPEG for iOS WDA
-// MJPEG) and Accelerate/vImage SIMD 420f conversion. Every decoder emits
-// IOSurface-backed 420f CVPixelBuffers directly so GPUI's Metal surface() draws
-// frames with zero CPU copies. No windows or input APIs.
+// VideoToolbox hardware decoders (H.264 for Android scrcpy, HEVC for iOS 27+
+// CoreDevice displayservice, JPEG for iOS WDA MJPEG) and Accelerate/vImage SIMD
+// 420f conversion. Every decoder emits IOSurface-backed 420f CVPixelBuffers
+// directly so GPUI's Metal surface() draws frames with zero CPU copies. No
+// windows or input APIs.
 #import "AgentScreenPrivate.h"
 
 #import <Accelerate/Accelerate.h>
@@ -47,9 +48,15 @@ static ASLogThrottle gVImageErrThrottle = {0, 0};
 typedef struct {
     CMVideoFormatDescriptionRef format;
     VTDecompressionSessionRef session;
+    CFDataRef vps;
     CFDataRef sps;
     CFDataRef pps;
+    const char *codec_label;
 } ASVideoDecoder;
+
+static const char *ASVideoDecoderCodecLabel(const ASVideoDecoder *dec) {
+    return (dec && dec->codec_label) ? dec->codec_label : "H.264";
+}
 
 typedef struct {
     CVPixelBufferRef frame;
@@ -94,8 +101,8 @@ static void ASVideoDecoderDropSession(ASVideoDecoder *dec) {
     if (dec->session) {
         OSStatus waitStatus = VTDecompressionSessionWaitForAsynchronousFrames(dec->session);
         if (waitStatus != noErr) {
-            NSLog(@"[AgentScreen][VideoDecoder] H.264 WaitForAsynchronousFrames failed during teardown: OSStatus=%d",
-                  (int)waitStatus);
+            NSLog(@"[AgentScreen][VideoDecoder] %s WaitForAsynchronousFrames failed during teardown: OSStatus=%d",
+                  ASVideoDecoderCodecLabel(dec), (int)waitStatus);
         }
         VTDecompressionSessionInvalidate(dec->session);
         CFRelease(dec->session);
@@ -109,6 +116,10 @@ static void ASVideoDecoderDropFormat(ASVideoDecoder *dec) {
         CFRelease(dec->format);
         dec->format = NULL;
     }
+    if (dec->vps) {
+        CFRelease(dec->vps);
+        dec->vps = NULL;
+    }
     if (dec->sps) {
         CFRelease(dec->sps);
         dec->sps = NULL;
@@ -117,11 +128,13 @@ static void ASVideoDecoderDropFormat(ASVideoDecoder *dec) {
         CFRelease(dec->pps);
         dec->pps = NULL;
     }
+    dec->codec_label = NULL;
 }
 
 static OSStatus ASVideoDecoderMakeSession(ASVideoDecoder *dec) {
     ASVideoDecoderDropSession(dec);
     if (!dec->format) return kVTParameterErr;
+    const char *label = ASVideoDecoderCodecLabel(dec);
     NSDictionary *spec = @{
         (id)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES,
     };
@@ -135,12 +148,12 @@ static OSStatus ASVideoDecoderMakeSession(ASVideoDecoder *dec) {
         kCFAllocatorDefault, dec->format, (__bridge CFDictionaryRef)spec,
         (__bridge CFDictionaryRef)attributes, &callback, &dec->session);
     if (status != noErr) {
-        NSLog(@"[AgentScreen][VideoDecoder] H.264 VTDecompressionSessionCreate failed: OSStatus=%d",
-              (int)status);
+        NSLog(@"[AgentScreen][VideoDecoder] %s VTDecompressionSessionCreate failed: OSStatus=%d",
+              label, (int)status);
         dec->session = NULL;
         return status;
     }
-    ASConfigureRealtimeSession(dec->session, "H.264");
+    ASConfigureRealtimeSession(dec->session, label);
     return noErr;
 }
 
@@ -167,7 +180,8 @@ int32_t ASVideoDecoderConfigureH264(void * _Nullable raw, const uint8_t *sps, si
                                     const uint8_t *pps, size_t pps_len) {
     ASVideoDecoder *dec = (ASVideoDecoder *)raw;
     if (!dec || !sps || !pps || !sps_len || !pps_len) return kVTParameterErr;
-    if (dec->session && ASSameData(dec->sps, sps, sps_len) && ASSameData(dec->pps, pps, pps_len)) {
+    if (dec->session && !dec->vps && ASSameData(dec->sps, sps, sps_len) &&
+        ASSameData(dec->pps, pps, pps_len)) {
         return noErr;
     }
 
@@ -187,6 +201,11 @@ int32_t ASVideoDecoderConfigureH264(void * _Nullable raw, const uint8_t *sps, si
     if (dec->session && VTDecompressionSessionCanAcceptFormatDescription(dec->session, newFormat)) {
         if (dec->format) CFRelease(dec->format);
         dec->format = newFormat;
+        dec->codec_label = "H.264";
+        if (dec->vps) {
+            CFRelease(dec->vps);
+            dec->vps = NULL;
+        }
         if (dec->sps) CFRelease(dec->sps);
         if (dec->pps) CFRelease(dec->pps);
         dec->sps = CFDataCreate(kCFAllocatorDefault, sps, (CFIndex)sps_len);
@@ -196,11 +215,67 @@ int32_t ASVideoDecoderConfigureH264(void * _Nullable raw, const uint8_t *sps, si
 
     ASVideoDecoderDropFormat(dec);
     dec->format = newFormat;
+    dec->codec_label = "H.264";
     status = ASVideoDecoderMakeSession(dec);
     if (status != noErr) {
         ASVideoDecoderDropFormat(dec);
         return status;
     }
+    dec->sps = CFDataCreate(kCFAllocatorDefault, sps, (CFIndex)sps_len);
+    dec->pps = CFDataCreate(kCFAllocatorDefault, pps, (CFIndex)pps_len);
+    return noErr;
+}
+
+// Set the stream's VPS, SPS, and PPS (HEVC NAL units without start codes).
+// Identical sets or compatible updates accepted by the running session keep
+// it alive without tearing down the GPU decoder pool.
+int32_t ASVideoDecoderConfigureHEVC(void * _Nullable raw, const uint8_t *vps, size_t vps_len,
+                                    const uint8_t *sps, size_t sps_len,
+                                    const uint8_t *pps, size_t pps_len) {
+    ASVideoDecoder *dec = (ASVideoDecoder *)raw;
+    if (!dec || !vps || !sps || !pps || !vps_len || !sps_len || !pps_len) {
+        return kVTParameterErr;
+    }
+    if (dec->session && ASSameData(dec->vps, vps, vps_len) &&
+        ASSameData(dec->sps, sps, sps_len) && ASSameData(dec->pps, pps, pps_len)) {
+        return noErr;
+    }
+
+    const uint8_t *sets[3] = {vps, sps, pps};
+    const size_t sizes[3] = {vps_len, sps_len, pps_len};
+    CMVideoFormatDescriptionRef newFormat = NULL;
+    OSStatus status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+        kCFAllocatorDefault, 3, sets, sizes, 4, NULL, &newFormat);
+    if (status != noErr || !newFormat) {
+        OSStatus ret = status != noErr ? status : kVTParameterErr;
+        NSLog(@"[AgentScreen][VideoDecoder] CMVideoFormatDescriptionCreateFromHEVCParameterSets failed: OSStatus=%d (vps=%zu, sps=%zu, pps=%zu)",
+              (int)ret, vps_len, sps_len, pps_len);
+        if (newFormat) CFRelease(newFormat);
+        return ret;
+    }
+
+    if (dec->session && VTDecompressionSessionCanAcceptFormatDescription(dec->session, newFormat)) {
+        if (dec->format) CFRelease(dec->format);
+        dec->format = newFormat;
+        dec->codec_label = "HEVC";
+        if (dec->vps) CFRelease(dec->vps);
+        if (dec->sps) CFRelease(dec->sps);
+        if (dec->pps) CFRelease(dec->pps);
+        dec->vps = CFDataCreate(kCFAllocatorDefault, vps, (CFIndex)vps_len);
+        dec->sps = CFDataCreate(kCFAllocatorDefault, sps, (CFIndex)sps_len);
+        dec->pps = CFDataCreate(kCFAllocatorDefault, pps, (CFIndex)pps_len);
+        return noErr;
+    }
+
+    ASVideoDecoderDropFormat(dec);
+    dec->format = newFormat;
+    dec->codec_label = "HEVC";
+    status = ASVideoDecoderMakeSession(dec);
+    if (status != noErr) {
+        ASVideoDecoderDropFormat(dec);
+        return status;
+    }
+    dec->vps = CFDataCreate(kCFAllocatorDefault, vps, (CFIndex)vps_len);
     dec->sps = CFDataCreate(kCFAllocatorDefault, sps, (CFIndex)sps_len);
     dec->pps = CFDataCreate(kCFAllocatorDefault, pps, (CFIndex)pps_len);
     return noErr;
@@ -278,7 +353,7 @@ done:
     return frame;
 }
 
-// Decode one access unit in AVCC form (4-byte big-endian lengths) and
+// Decode one access unit in AVCC/HVCC form (4-byte big-endian lengths) and
 // return the retained frame, or NULL when the decoder gave none. Decoding
 // is synchronous, so the frame is ready on return. `status_out` gets the
 // OSStatus; after an invalid session (sleep, GPU change) the session is
@@ -290,7 +365,8 @@ CVPixelBufferRef _Nullable ASVideoDecoderDecodeAvcc(void * _Nullable raw, const 
     CVPixelBufferRef frame = NULL;
     if (!dec || !dec->session || !data || !len) goto done;
 
-    frame = ASDecodeBlockSync(dec->session, dec->format, "H.264", data, len, &status);
+    const char *label = ASVideoDecoderCodecLabel(dec);
+    frame = ASDecodeBlockSync(dec->session, dec->format, label, data, len, &status);
     if (status == kVTInvalidSessionErr) {
         if (frame) {
             CVPixelBufferRelease(frame);
@@ -298,10 +374,11 @@ CVPixelBufferRef _Nullable ASVideoDecoderDecodeAvcc(void * _Nullable raw, const 
         }
         OSStatus rebuildStatus = ASVideoDecoderMakeSession(dec);
         if (rebuildStatus != noErr) {
-            NSLog(@"[AgentScreen][VideoDecoder] H.264 session rebuild after kVTInvalidSessionErr failed: OSStatus=%d",
-                  (int)rebuildStatus);
+            NSLog(@"[AgentScreen][VideoDecoder] %s session rebuild after kVTInvalidSessionErr failed: OSStatus=%d",
+                  label, (int)rebuildStatus);
         } else {
-            NSLog(@"[AgentScreen][VideoDecoder] H.264 session rebuilt after kVTInvalidSessionErr; awaiting keyframe");
+            NSLog(@"[AgentScreen][VideoDecoder] %s session rebuilt after kVTInvalidSessionErr; awaiting keyframe",
+                  label);
         }
     }
 

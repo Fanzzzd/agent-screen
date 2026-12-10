@@ -77,10 +77,6 @@ impl PhonePlatform {
         }
     }
 
-    pub fn has_back_button(self) -> bool {
-        matches!(self, Self::Android)
-    }
-
     pub fn is_ios(self) -> bool {
         matches!(
             self,
@@ -134,6 +130,18 @@ pub enum PhoneRoute {
 }
 
 impl PhoneRoute {
+    pub const ALL: [Self; 9] = [
+        Self::Adb,
+        Self::AdbEndpoint,
+        Self::IosCoreDevice,
+        Self::IosWda,
+        Self::IosWdaEndpoint,
+        Self::IosUsbPending,
+        Self::IphoneMirroring,
+        Self::IosSimulator,
+        Self::Synthetic,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Adb => "adb",
@@ -208,9 +216,7 @@ impl PhoneInfo {
     }
 
     pub fn platform_label_en(&self) -> &'static str {
-        if self.platform == PhonePlatform::IosUsb
-            && (self.route.is_remote() || crate::remote_phone::is_remote_ios_serial(&self.serial))
-        {
+        if self.platform == PhonePlatform::IosUsb && self.route.is_remote() {
             "iPhone (Remote)"
         } else {
             self.platform.display_name_en()
@@ -218,9 +224,7 @@ impl PhoneInfo {
     }
 
     pub fn platform_label_zh(&self) -> &'static str {
-        if self.platform == PhonePlatform::IosUsb
-            && (self.route.is_remote() || crate::remote_phone::is_remote_ios_serial(&self.serial))
-        {
+        if self.platform == PhonePlatform::IosUsb && self.route.is_remote() {
             "iPhone（远程）"
         } else {
             self.platform.display_name_zh()
@@ -315,6 +319,7 @@ impl PhoneSession {
         json!({
             "phoneId": self.info.id,
             "platform": self.info.platform.as_str(),
+            "route": self.info.route.as_str(),
             "name": self.info.name,
             "serial": self.info.serial,
             "osVersion": self.info.os_version,
@@ -448,7 +453,7 @@ pub fn mirrored_usb<'a>(
         .copied()
         .filter(|p| {
             p.info.platform == PhonePlatform::IosUsb
-                && !crate::remote_phone::is_remote_ios_serial(&p.info.serial)
+                && !p.info.route.is_remote()
                 && !p
                     .info
                     .os_version
@@ -1647,6 +1652,54 @@ pub enum PhoneKey {
 }
 
 impl PhoneKey {
+    pub const ALL: [Self; 20] = [
+        Self::Home,
+        Self::Back,
+        Self::Recents,
+        Self::Power,
+        Self::Lock,
+        Self::Unlock,
+        Self::Mute,
+        Self::VolumeUp,
+        Self::VolumeDown,
+        Self::Enter,
+        Self::Backspace,
+        Self::Tab,
+        Self::Escape,
+        Self::Up,
+        Self::Down,
+        Self::Left,
+        Self::Right,
+        Self::Menu,
+        Self::Wake,
+        Self::Sleep,
+    ];
+
+    pub const fn index(self) -> u8 {
+        match self {
+            Self::Home => 0,
+            Self::Back => 1,
+            Self::Recents => 2,
+            Self::Power => 3,
+            Self::Lock => 4,
+            Self::Unlock => 5,
+            Self::Mute => 6,
+            Self::VolumeUp => 7,
+            Self::VolumeDown => 8,
+            Self::Enter => 9,
+            Self::Backspace => 10,
+            Self::Tab => 11,
+            Self::Escape => 12,
+            Self::Up => 13,
+            Self::Down => 14,
+            Self::Left => 15,
+            Self::Right => 16,
+            Self::Menu => 17,
+            Self::Wake => 18,
+            Self::Sleep => 19,
+        }
+    }
+
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "home" => Some(Self::Home),
@@ -1698,106 +1751,10 @@ impl PhoneKey {
         }
     }
 
-    /// Standard Android `KeyEvent` integer keycode.
+    /// Standard Android `KeyEvent` integer keycode (single source of truth in
+    /// [`crate::phone_caps::android_keycode`]).
     pub fn android_keycode(self) -> Option<u32> {
-        Some(match self {
-            Self::Home => 3,
-            Self::Back => 4,
-            Self::Up => 19,
-            Self::Down => 20,
-            Self::Left => 21,
-            Self::Right => 22,
-            Self::VolumeUp => 24,
-            Self::VolumeDown => 25,
-            Self::Power | Self::Lock => 26,
-            Self::Tab => 61,
-            Self::Enter => 66,
-            Self::Backspace => 67,
-            Self::Menu => 82,
-            Self::Escape => 111,
-            Self::Mute => 164,
-            Self::Recents => 187,
-            Self::Sleep => 223,
-            Self::Wake | Self::Unlock => 224,
-        })
-    }
-
-    /// WebDriverAgent `/wda/pressButton` hardware button name, if applicable.
-    pub fn wda_button(self) -> Option<&'static str> {
-        match self {
-            Self::Home => Some("home"),
-            Self::VolumeUp => Some("volumeUp"),
-            Self::VolumeDown => Some("volumeDown"),
-            _ => None,
-        }
-    }
-
-    /// The keys on a portrait phone's sides that the Viewer draws, with
-    /// whether each sits on the right: the mute switch and volume keys on
-    /// the left, the power key on the right. Only those `platform` can
-    /// press: a key that does nothing is not drawn, and a phone that can
-    /// press none (iPhone Mirroring) shows its card alone.
-    pub fn side_keys(platform: PhonePlatform) -> Vec<(PhoneKey, bool)> {
-        let power = if platform == PhonePlatform::Android {
-            Self::Power
-        } else {
-            Self::Lock
-        };
-        [
-            (Self::Mute, false),
-            (Self::VolumeUp, false),
-            (Self::VolumeDown, false),
-            (power, true),
-        ]
-        .into_iter()
-        .filter(|(key, _)| key.supported_on(platform))
-        .collect()
-    }
-
-    /// Whether `platform`'s backend can trigger this hardware/navigation key.
-    pub fn supported_on(self, platform: PhonePlatform) -> bool {
-        match platform {
-            PhonePlatform::Android => self.android_keycode().is_some(),
-            PhonePlatform::IosUsb => matches!(
-                self,
-                Self::Home
-                    | Self::Lock
-                    | Self::Power
-                    | Self::Sleep
-                    | Self::Unlock
-                    | Self::Wake
-                    | Self::VolumeUp
-                    | Self::VolumeDown
-                    | Self::Enter
-                    | Self::Backspace
-                    | Self::Back
-            ),
-            PhonePlatform::IosSimulator => matches!(
-                self,
-                Self::Home
-                    | Self::Lock
-                    | Self::Power
-                    | Self::Enter
-                    | Self::Backspace
-                    | Self::Escape
-                    | Self::Back
-            ),
-            PhonePlatform::IphoneMirroring => matches!(
-                self,
-                Self::Home
-                    | Self::Recents
-                    | Self::Menu
-                    | Self::Enter
-                    | Self::Backspace
-                    | Self::Tab
-                    | Self::Escape
-                    | Self::Up
-                    | Self::Down
-                    | Self::Left
-                    | Self::Right
-                    | Self::Back
-            ),
-        }
+        crate::phone_caps::android_keycode(self)
     }
 }
 
@@ -3055,15 +3012,16 @@ mod tests {
 
     #[test]
     fn side_keys_are_only_those_the_phone_can_press() {
-        let keys = |p| {
-            PhoneKey::side_keys(p)
+        use crate::phone_caps::{base_caps, side_keys};
+        let keys = |r| {
+            side_keys(base_caps(r).keys)
                 .into_iter()
                 .map(|(k, _)| k)
                 .collect::<Vec<_>>()
         };
-        assert!(keys(PhonePlatform::IphoneMirroring).is_empty());
+        assert!(keys(PhoneRoute::IphoneMirroring).is_empty());
         assert_eq!(
-            keys(PhonePlatform::Android),
+            keys(PhoneRoute::Adb),
             [
                 PhoneKey::Mute,
                 PhoneKey::VolumeUp,
@@ -3072,12 +3030,12 @@ mod tests {
             ]
         );
         assert_eq!(
-            keys(PhonePlatform::IosUsb),
-            [PhoneKey::VolumeUp, PhoneKey::VolumeDown, PhoneKey::Lock]
+            keys(PhoneRoute::IosWda),
+            [PhoneKey::VolumeUp, PhoneKey::VolumeDown, PhoneKey::Power]
         );
         assert_eq!(
-            PhoneKey::side_keys(PhonePlatform::IosSimulator),
-            [(PhoneKey::Lock, true)]
+            side_keys(base_caps(PhoneRoute::IosSimulator).keys),
+            [(PhoneKey::Power, true)]
         );
     }
 
@@ -3277,6 +3235,7 @@ mod tests {
             true,
         );
         remote.info.serial = "remote://10.223.179.181:8100".into();
+        remote.info.route = PhoneRoute::IosWdaEndpoint;
         assert_eq!(remote.info.platform_label_en(), "iPhone (Remote)");
         assert_eq!(
             shown_ids(&registry(&[&b, &remote, &mirror])),
@@ -4139,6 +4098,7 @@ mod tests {
 
     #[test]
     fn key_parsing_and_platform_mappings() {
+        use crate::phone_caps::{WdaKey, base_caps, wda_key};
         assert_eq!(PhoneKey::parse("HOME"), Some(PhoneKey::Home));
         assert_eq!(PhoneKey::parse("app_switcher"), Some(PhoneKey::Recents));
         assert_eq!(PhoneKey::parse("mute"), Some(PhoneKey::Mute));
@@ -4146,23 +4106,30 @@ mod tests {
         assert_eq!(PhoneKey::Home.android_keycode(), Some(3));
         assert_eq!(PhoneKey::Back.android_keycode(), Some(4));
         assert_eq!(PhoneKey::Mute.android_keycode(), Some(164));
-        assert_eq!(PhoneKey::Home.wda_button(), Some("home"));
+        assert_eq!(wda_key(PhoneKey::Home), Some(WdaKey::Button("home")));
 
-        assert!(PhoneKey::Mute.supported_on(PhonePlatform::Android));
-        assert!(PhoneKey::VolumeUp.supported_on(PhonePlatform::Android));
-        assert!(PhoneKey::Power.supported_on(PhonePlatform::Android));
+        let android = base_caps(PhoneRoute::Adb).keys;
+        assert!(android.contains(PhoneKey::Mute));
+        assert!(android.contains(PhoneKey::VolumeUp));
+        assert!(android.contains(PhoneKey::Power));
 
-        assert!(!PhoneKey::Mute.supported_on(PhonePlatform::IosUsb));
-        assert!(PhoneKey::VolumeUp.supported_on(PhonePlatform::IosUsb));
-        assert!(PhoneKey::VolumeDown.supported_on(PhonePlatform::IosUsb));
-        assert!(PhoneKey::Lock.supported_on(PhonePlatform::IosUsb));
+        let wda = base_caps(PhoneRoute::IosWda).keys;
+        assert!(!wda.contains(PhoneKey::Mute));
+        assert!(wda.contains(PhoneKey::VolumeUp));
+        assert!(wda.contains(PhoneKey::VolumeDown));
+        assert!(wda.contains(PhoneKey::Lock));
+        assert!(wda.contains(PhoneKey::Escape));
+        assert!(wda.contains(PhoneKey::Tab));
+        assert!(wda.contains(PhoneKey::Back));
 
-        assert!(!PhoneKey::VolumeUp.supported_on(PhonePlatform::IosSimulator));
-        assert!(PhoneKey::Lock.supported_on(PhonePlatform::IosSimulator));
+        let sim = base_caps(PhoneRoute::IosSimulator).keys;
+        assert!(!sim.contains(PhoneKey::VolumeUp));
+        assert!(sim.contains(PhoneKey::Lock));
 
-        assert!(!PhoneKey::VolumeUp.supported_on(PhonePlatform::IphoneMirroring));
-        assert!(!PhoneKey::Lock.supported_on(PhonePlatform::IphoneMirroring));
-        assert!(PhoneKey::Home.supported_on(PhonePlatform::IphoneMirroring));
+        let mirror = base_caps(PhoneRoute::IphoneMirroring).keys;
+        assert!(!mirror.contains(PhoneKey::VolumeUp));
+        assert!(!mirror.contains(PhoneKey::Lock));
+        assert!(mirror.contains(PhoneKey::Home));
     }
 
     #[test]
@@ -4764,6 +4731,7 @@ mod tests {
         assert_eq!(p.purpose.as_deref(), Some("login check"));
         assert_eq!(p.expect_secs, Some(15));
         let j = p.to_json();
+        assert_eq!(j["route"], "adb");
         assert_eq!(j["attachedTo"]["purpose"], "login check");
         assert_eq!(j["attachedTo"]["expectSeconds"], 15);
 

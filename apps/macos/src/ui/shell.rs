@@ -32,7 +32,7 @@ use agent_screen_model::access::Authority;
 use agent_screen_model::card;
 use agent_screen_model::glow::{self, Glow};
 use agent_screen_model::peek as peek_intent;
-use agent_screen_model::phone::{PhoneCard, PhoneId, PhoneKey, ScrollDirection, ViewerGesture};
+use agent_screen_model::phone::{PhoneCard, PhoneId, PhoneKey, ViewerGesture};
 use agent_screen_model::report::{Filed, Filing, Reports, Via};
 use agent_screen_model::request::{
     Answer, Ask, Kind, NamedWindow, REPLY_CHARS, RequestId, Unanswered,
@@ -4870,7 +4870,17 @@ impl Shell {
                 .and_then(|v| v.active_phone_stream_notice(cx))
                 .map(|n| viewer::phone_stream_notice_text(&n))
         });
-        serde_json::json!({
+        let shown_infos: Vec<agent_screen_model::phone::PhoneInfo> = self
+            .core
+            .read(cx)
+            .phones
+            .shown()
+            .iter()
+            .map(|p| p.info.clone())
+            .collect();
+        let phone_debug =
+            crate::phone::debug_state(&shown_infos, self.phone_streams.read(cx).debug());
+        let mut out = serde_json::json!({
             "viewerPhone": viewer_phone,
             "viewerFrame": frame,
             "viewerShadow": shadow,
@@ -4889,24 +4899,13 @@ impl Shell {
                 .iter()
                 .cloned()
                 .collect::<Vec<_>>(),
-            "phoneStreams": self.phone_streams.read(cx).debug(),
-            "phoneDirect": self
-                .core
-                .read(cx)
-                .phones
-                .shown()
-                .iter()
-                .map(|p| (p.info.id.clone(), serde_json::json!(crate::phone::takes_direct(&p.info))))
-                .collect::<serde_json::Map<_, _>>(),
-            "adbSource": crate::phone::android::adb_resolved().map(|(s, _)| match s {
-                agent_screen_model::phone::AdbSource::Env => "env",
-                agent_screen_model::phone::AdbSource::System => "system",
-                agent_screen_model::phone::AdbSource::Bundled => "bundled",
-                agent_screen_model::phone::AdbSource::DevTarget => "dev_target",
-            }),
-            "wda": crate::phone::wda::debug_state(),
-            "mesh": crate::phone::remote::debug_state(),
-        })
+        });
+        if let (Some(dst), Some(src)) = (out.as_object_mut(), phone_debug.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        out
     }
 
     /// Tests: a click on the phone Viewer's control `id`, at its middle,
@@ -4998,7 +4997,8 @@ impl Shell {
             return;
         };
         let portrait = info.logical_size().1 >= info.logical_size().0;
-        let keys = portrait && !PhoneKey::side_keys(info.platform).is_empty();
+        let keys = portrait
+            && !agent_screen_model::phone_caps::side_keys(phone::caps(&info).keys).is_empty();
         let (w, h) = Viewer::phone_card_size(
             info.logical_size(),
             (visible.size.width, visible.size.height),
@@ -5061,17 +5061,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let discovered = cx
                 .background_executor()
-                .spawn(async {
-                    let found = phone::discover_all();
-                    if found.iter().any(|p| {
-                        p.platform == agent_screen_model::phone::PhonePlatform::IosUsb
-                            && !p.available
-                            && !agent_screen_model::remote_phone::is_remote_ios_serial(&p.serial)
-                    }) {
-                        let _ = phone::wda::probe_environment(false);
-                    }
-                    found
-                })
+                .spawn(async { phone::discover_all() })
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 shell.phone_discovering = false;
@@ -5150,7 +5140,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async { phone::ios_mirroring::open_app() })
+                .spawn(async { phone::open_iphone_mirroring() })
                 .await;
             if let Err(err) = res {
                 log::warn!("phone: open iPhone Mirroring failed: {err}");
@@ -5171,25 +5161,48 @@ impl Shell {
         .detach();
     }
 
-    /// Start (and build/sign on first run) WebDriverAgentRunner on USB iPhone
-    /// `udid` using Agent Screen's built-in WDA manager.
-    pub fn start_ios_wda(&mut self, udid: String, cx: &mut Context<Self>) {
+    /// Run a data-driven [`phone::setup::SetupAction`] triggered from the phone
+    /// Viewer's setup screen (ADR 0037).
+    pub(crate) fn run_phone_setup_action(
+        &mut self,
+        id: PhoneId,
+        action: phone::setup::SetupAction,
+        cx: &mut Context<Self>,
+    ) {
         use futures::StreamExt;
-        let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
-        cx.spawn(async move |this, cx| {
-            while rx.next().await.is_some() {
-                let _ = this.update(cx, |shell, cx| {
-                    if let Some((viewer, _)) = &shell.viewer {
-                        let _ = viewer.update(cx, |_, _, cx| cx.notify());
+        use phone::setup::SetupAction;
+
+        match action {
+            SetupAction::Retry => self.reconnect_phone(id, cx),
+            SetupAction::RetryEndpoint => self.retry_remote_phone(id, cx),
+            SetupAction::RemoveEndpoint => self.remove_phone(id, cx),
+            SetupAction::OpenCameraSettings => self.open_camera_settings(cx),
+            SetupAction::OpenMirroring => self.open_iphone_mirroring(cx),
+            SetupAction::RestartAdb => self.restart_adb(cx),
+            SetupAction::StartWda | SetupAction::AskTrust | SetupAction::RevealDeveloperMode => {
+                let Some(info) = self.core.read(cx).phones.get(&id).map(|p| p.info.clone()) else {
+                    return;
+                };
+                let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+                cx.spawn(async move |this, cx| {
+                    while rx.next().await.is_some() {
+                        let _ = this.update(cx, |shell, cx| {
+                            if let Some((viewer, _)) = &shell.viewer {
+                                let _ = viewer.update(cx, |_, _, cx| cx.notify());
+                            }
+                            shell.refresh_phones(cx);
+                        });
                     }
-                    shell.refresh_phones(cx);
+                })
+                .detach();
+                let changed = std::sync::Arc::new(move || {
+                    let _ = tx.unbounded_send(());
                 });
+                if let Err(err) = phone::run_setup(&info, action, changed) {
+                    self.phone_refused(&id, "setup", err.message, cx);
+                }
             }
-        })
-        .detach();
-        phone::wda::start_async(udid, move || {
-            let _ = tx.unbounded_send(());
-        });
+        }
     }
 
     /// Refresh EraMesh and Tailscale peer/forward status off the main thread
@@ -5198,7 +5211,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let _ = cx
                 .background_executor()
-                .spawn(async { phone::remote::refresh_mesh(true) })
+                .spawn(async { phone::endpoints::refresh_mesh(true) })
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 if let Some((card, _)) = &shell.device_card {
@@ -5219,7 +5232,7 @@ impl Shell {
         endpoint: agent_screen_model::remote_phone::RemoteEndpoint,
         cx: &mut Context<Self>,
     ) {
-        let added = phone::remote::add_endpoint(endpoint);
+        let added = phone::endpoints::add_endpoint(endpoint);
         let pid = added.phone_id();
         self.core.update(cx, |core, cx| {
             core.restore_phone(&pid, cx);
@@ -5238,17 +5251,10 @@ impl Shell {
     /// device scan immediately (Reconnect button).
     pub fn reconnect_phone(&mut self, id: PhoneId, cx: &mut Context<Self>) {
         if let Some(info) = self.core.read(cx).phones.get(&id).map(|p| p.info.clone()) {
-            match info.platform {
-                agent_screen_model::phone::PhonePlatform::IosUsb => {
-                    phone::ios_usb::invalidate_probe(&info.serial);
-                }
-                agent_screen_model::phone::PhonePlatform::Android => {
-                    phone::remote::retry_endpoint(&id);
-                }
-                _ => {}
-            }
+            phone::prepare_retry(&info);
+        } else {
+            phone::endpoints::retry_endpoint(&id);
         }
-        phone::remote::retry_endpoint(&id);
         self.phone_streams.update(cx, |s, cx| {
             s.retry(&id, cx);
         });
@@ -5274,7 +5280,7 @@ impl Shell {
     /// Clear retry backoff for a configured remote phone, restart any active
     /// stream without dropping subscribers, and scan immediately.
     pub fn retry_remote_phone(&mut self, id: PhoneId, cx: &mut Context<Self>) {
-        phone::remote::retry_endpoint(&id);
+        phone::endpoints::retry_endpoint(&id);
         self.phone_streams.update(cx, |s, cx| {
             s.retry(&id, cx);
         });
@@ -5293,7 +5299,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async { phone::android::restart_server() })
+                .spawn(async { phone::restart_adb() })
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 if let Err(err) = res {
@@ -5394,7 +5400,7 @@ impl Shell {
     /// back from Add Device. Closes its Viewer if open, detaches any live
     /// agent, stops streaming, and persists the removal.
     pub fn remove_phone(&mut self, id: PhoneId, cx: &mut Context<Self>) {
-        if let Some(ep) = phone::remote::remove_endpoint_returning(&id) {
+        if let Some(ep) = phone::endpoints::remove_endpoint_returning(&id) {
             if self.viewer_open && self.viewer_phone.as_ref() == Some(&id) {
                 self.close_viewer(By::User, cx);
             }
@@ -5436,7 +5442,7 @@ impl Shell {
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .spawn(async move {
-                        phone::remote::disconnect_remote(&ep);
+                        phone::endpoints::disconnect_remote(&ep);
                     })
                     .await;
                 let _ = this.update(cx, |shell, cx| {
@@ -5683,26 +5689,6 @@ impl Shell {
         self.run_phone_viewer_action(id, req, cx);
     }
 
-    pub fn phone_scroll(&mut self, id: PhoneId, dir: ScrollDirection, cx: &mut Context<Self>) {
-        self.run_phone_viewer_action(
-            id,
-            ActionRequest {
-                kind: ActionKind::Scroll,
-                coordinate: None,
-                start_coordinate: None,
-                duration_ms: None,
-                scroll_direction: Some(dir),
-                scroll_amount: Some(3),
-                text: None,
-                key: None,
-                app: None,
-                url: None,
-                screenshot: false,
-            },
-            cx,
-        );
-    }
-
     pub fn phone_key(&mut self, id: PhoneId, key: PhoneKey, cx: &mut Context<Self>) {
         self.run_phone_viewer_action(
             id,
@@ -5769,14 +5755,11 @@ impl Shell {
         // `testmanagerd` and stalls `FBMjpegServer` into 2–10s backoff).
         let viewer_showing = self.viewer_open && self.viewer_phone.as_deref() == Some(id.as_str());
         let has_live = self.phone_streams.read(cx).has_live_stream(&id);
+        let caps = phone::caps(&info);
         let needs_shot = !viewer_showing
             && !has_live
-            && !matches!(
-                info.platform,
-                agent_screen_model::phone::PhonePlatform::IphoneMirroring
-                    | agent_screen_model::phone::PhonePlatform::IosSimulator
-                    | agent_screen_model::phone::PhonePlatform::Android
-            );
+            && caps.unlock_hint
+            && caps.pointer != agent_screen_model::phone_caps::PointerMode::Live;
         req.screenshot = needs_shot;
         let what = match req.kind {
             ActionKind::Key => "key",

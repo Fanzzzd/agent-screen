@@ -756,12 +756,23 @@ pub(super) async fn on_display(
                     "{keys} is not a phone key; use home, back, recents, power, lock, unlock, volume_up, volume_down, mute, enter, backspace, tab, escape or an arrow"
                 ))
             })?;
-            if !key.supported_on(info.platform) {
-                return Err(ControlError::invalid(format!(
-                    "{} has no {} key over this connection",
-                    info.name,
-                    key.as_str()
-                )));
+            let caps = phone::caps(&info);
+            if !caps.keys.contains(key) {
+                let supported = caps.keys.names();
+                return Err(ControlError::invalid(if supported.is_empty() {
+                    format!(
+                        "{} has no {} key over this connection",
+                        info.name,
+                        key.as_str()
+                    )
+                } else {
+                    format!(
+                        "{} has no {} key over this connection (supported: {})",
+                        info.name,
+                        key.as_str(),
+                        supported.join(", ")
+                    )
+                }));
             }
             let mut req = request(ActionKind::Key);
             req.key = Some(key.as_str().into());

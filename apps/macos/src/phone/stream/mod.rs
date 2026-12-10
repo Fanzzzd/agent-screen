@@ -1,44 +1,40 @@
 //! High-performance live frame engine for connected phones.
 //!
-//! Uses the fastest zero-copy / streaming transport available per platform:
-//! - **iPhone Mirroring & iOS Simulator**: native window-level `SCStream`
-//!   delivering GPU-backed 420f `CVPixelBuffer`s directly at up to 60 FPS
-//!   (zero PNG encode/decode, zero CPU YUV conversion, dark background so
-//!   rounded bezels never show white corner artifacts).
-//! - **iPhone USB**: Tier 1 native macOS CoreMediaIO / `AVFoundation` capture
-//!   delivering hardware-decoded 420f `CVPixelBuffer`s at 60 FPS, falling back
-//!   loudly to Tier 2 decoupled async WDA MJPEG on port 9100 (also the primary
-//!   transport for remote TCP iPhones). Real iOS devices never fall back to
-//!   HTTP `/screenshot` polling (which stalls WDA); if MJPEG is also
-//!   unavailable, an explicit stream notice is surfaced in the Viewer.
-//! - **Android (ADB)**: scrcpy-server v5.0.1 streaming H.264 that VideoToolbox
-//!   decodes into GPU-backed 420f `CVPixelBuffer`s at up to 60 FPS, falling
-//!   back to `screencap -p` polling (retrying scrcpy every 15 s) when the
-//!   server can't start.
+//! Dispatches every phone strictly by [`PhoneRoute`] through a uniform
+//! [`tiers::StreamTransport`] seam supervised by [`TierPolicy`]:
+//! - `IosCoreDevice`: `cd-hevc` (wired to `ios_cd::video` in Phase 3a; never
+//!   touches CoreMediaIO or Camera TCC).
+//! - `IosWda`: `cmio` (60 FPS CoreMediaIO) -> `wda-mjpeg` (decoupled async
+//!   WDA port 9100 MJPEG).
+//! - `IosWdaEndpoint`: `wda-mjpeg`.
+//! - `Adb | AdbEndpoint`: `scrcpy` (H.264 -> VideoToolbox) -> `poll`.
+//! - `IphoneMirroring | IosSimulator`: `sc-window` (zero-copy `SCStream`) -> `poll`.
+//! - `Synthetic`: `poll`.
+//! - `IosUsbPending`: none.
 
 pub(crate) mod tiers;
 
 use super::frame::{self, WarnThrottle};
-use super::ios_capture::{self, CameraAuth, CaptureErrorKind, CaptureStartError, IosUsbCapture};
-use super::{android, ios_mirroring, ios_sim, ios_usb, scrcpy};
-use agent_screen_model::phone::{
-    MjpegAction, PhoneId, PhoneInfo, PhonePlatform, mjpeg_action, mjpeg_max_dim,
-};
-use agent_screen_model::remote_phone::parse_remote_ios_serial;
-use core_foundation::base::TCFType;
-use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef};
+use agent_screen_model::phone::{PhoneId, PhoneInfo, PhoneRoute};
+use agent_screen_model::stream_policy::{TierAction, TierEvent, TierPolicy, TierState};
+use core_video::pixel_buffer::CVPixelBuffer;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{Context, Entity, EventEmitter, WeakEntity};
-use screencapturekit::cm::{CMTime, SCFrameStatus};
-use screencapturekit::prelude::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::Notify;
+use tiers::{StreamCtx, StreamFault, StreamHealth, StreamTier, StreamTransport, SurfaceMode};
+
+pub(crate) const STREAM_WARN_INTERVAL: Duration = Duration::from_secs(5);
+const STARTING_POLL_INTERVAL: Duration = Duration::from_millis(40);
+const LIVE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const UNAVAILABLE_WAIT_INTERVAL: Duration = Duration::from_millis(500);
+
+static WARN_WAKE_CLOSED: WarnThrottle = WarnThrottle::new();
 
 /// Owning wrapper to transfer an unlocked `CVPixelBuffer` across threads.
 pub struct SendPixelBuffer(pub CVPixelBuffer);
@@ -48,13 +44,17 @@ pub struct SendPixelBuffer(pub CVPixelBuffer);
 unsafe impl Send for SendPixelBuffer {}
 unsafe impl Sync for SendPixelBuffer {}
 
-/// Latest-only frame slot shared between a capture thread (`SCStream`,
-/// MJPEG reader, or ADB worker) and GPUI's main thread.
+/// Emitted whenever a connected phone produces a new `CVPixelBuffer` frame or
+/// its stream notice / availability frame state changes.
+#[derive(Clone, Debug)]
+pub struct PhoneFrame(pub PhoneId);
+
+/// Latest-only frame slot shared between capture threads and GPUI's main thread.
 ///
-/// `epoch` is bumped atomically under `buffer` on [`Self::clear`] so any
-/// in-flight async decode or capture started before disconnect/unavailable
-/// cannot write a stale frame back after `clear()`.
-struct LatestSlot<T> {
+/// `epoch` is bumped atomically under `buffer` on [`Self::bump_epoch`] and
+/// [`Self::clear`] so any in-flight decode or capture started before
+/// unsubscribe, retry, or disconnect cannot write a stale frame afterward.
+pub(crate) struct LatestSlot<T> {
     buffer: Mutex<Option<T>>,
     frame_count: AtomicU64,
     epoch: AtomicU64,
@@ -62,7 +62,7 @@ struct LatestSlot<T> {
 }
 
 impl<T> LatestSlot<T> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             buffer: Mutex::new(None),
             frame_count: AtomicU64::new(0),
@@ -71,12 +71,12 @@ impl<T> LatestSlot<T> {
         }
     }
 
-    fn epoch(&self) -> u64 {
+    pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
     }
 
     /// Publish `value` only if `epoch` still matches `expected_epoch`.
-    fn store(&self, value: T, expected_epoch: u64) -> bool {
+    pub(crate) fn store(&self, value: T, expected_epoch: u64) -> bool {
         let mut guard = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
         if self.epoch.load(Ordering::Acquire) != expected_epoch {
             return false;
@@ -86,20 +86,20 @@ impl<T> LatestSlot<T> {
         true
     }
 
-    /// Publish `value` only while `installed` is true, `broken` is false, and
-    /// `epoch` still matches `expected_epoch`, synchronized under `self.buffer`
-    /// so an un-installed replacement never publishes before registration and
-    /// [`Self::halt`] / [`Self::clear`] establish a strict barrier once stopped.
-    fn store_if_active(
+    /// Publish `value` only while `halted` is false, optional `extra_broken`
+    /// is false, and `epoch` still matches `expected_epoch`, synchronized under
+    /// `self.buffer` so [`Self::halt`], [`Self::bump_epoch`], and
+    /// [`Self::clear`] establish a strict happens-before barrier.
+    pub(crate) fn store_if_active(
         &self,
         value: T,
-        installed: &AtomicBool,
-        broken: &AtomicBool,
+        halted: &AtomicBool,
+        extra_broken: Option<&AtomicBool>,
         expected_epoch: u64,
     ) -> bool {
         let mut guard = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
-        if !installed.load(Ordering::Acquire)
-            || broken.load(Ordering::Acquire)
+        if halted.load(Ordering::Acquire)
+            || extra_broken.is_some_and(|b| b.load(Ordering::Acquire))
             || self.epoch.load(Ordering::Acquire) != expected_epoch
         {
             return false;
@@ -109,20 +109,29 @@ impl<T> LatestSlot<T> {
         true
     }
 
-    /// Atomically flip `broken` to true under `self.buffer`, guaranteeing no
-    /// already-running capture callback can publish a frame afterward.
-    fn halt(&self, broken: &AtomicBool) {
+    /// Atomically flip `flag` to true under `self.buffer`, guaranteeing no
+    /// concurrent capture callback holding this flag can publish afterward.
+    pub(crate) fn halt(&self, flag: &AtomicBool) {
         let _guard = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
-        broken.store(true, Ordering::Release);
+        flag.store(true, Ordering::Release);
     }
 
-    fn clear(&self) {
+    /// Bump `epoch` under `self.buffer` while preserving any cached frame
+    /// (used on unsubscribe or retry so stale captures cannot publish).
+    pub(crate) fn bump_epoch(&self) {
+        let _guard = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Bump `epoch` and clear the cached frame under `self.buffer` (used when
+    /// a phone transitions `available: true -> false`).
+    pub(crate) fn clear(&self) {
         let mut guard = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
         self.epoch.fetch_add(1, Ordering::AcqRel);
         *guard = None;
     }
 
-    fn count(&self) -> u64 {
+    pub(crate) fn count(&self) -> u64 {
         self.frame_count.load(Ordering::Relaxed)
     }
 
@@ -135,7 +144,7 @@ impl<T> LatestSlot<T> {
     }
 }
 
-type LatestPhoneFrame = LatestSlot<SendPixelBuffer>;
+pub(crate) type LatestPhoneFrame = LatestSlot<SendPixelBuffer>;
 
 impl LatestPhoneFrame {
     fn get(&self) -> Option<CVPixelBuffer> {
@@ -153,19 +162,101 @@ impl LatestPhoneFrame {
     fn store_pb_if_active(
         &self,
         pb: CVPixelBuffer,
-        installed: &AtomicBool,
-        broken: &AtomicBool,
+        halted: &AtomicBool,
+        extra_broken: Option<&AtomicBool>,
         expected_epoch: u64,
     ) -> bool {
-        self.store_if_active(SendPixelBuffer(pb), installed, broken, expected_epoch)
+        self.store_if_active(SendPixelBuffer(pb), halted, extra_broken, expected_epoch)
     }
 }
 
-const STREAM_WARN_INTERVAL: Duration = Duration::from_secs(5);
-static WARN_WAKE_CLOSED: WarnThrottle = WarnThrottle::new();
-static WARN_MJPEG_DECODE: WarnThrottle = WarnThrottle::new();
-static WARN_MJPEG_PARSE: WarnThrottle = WarnThrottle::new();
-static WARN_WINDOW_START: WarnThrottle = WarnThrottle::new();
+/// Per-transport frame publishing handle enforcing epoch + halt barriers and
+/// coalesced GPUI wake notifications.
+#[derive(Clone)]
+pub(crate) struct FrameSink {
+    latest: Arc<LatestPhoneFrame>,
+    expected_epoch: u64,
+    halted: Arc<AtomicBool>,
+    published: Arc<AtomicU64>,
+    wake_tx: mpsc::UnboundedSender<PhoneId>,
+    phone_id: PhoneId,
+}
+
+impl FrameSink {
+    pub(crate) fn new(
+        latest: Arc<LatestPhoneFrame>,
+        expected_epoch: u64,
+        wake_tx: mpsc::UnboundedSender<PhoneId>,
+        phone_id: PhoneId,
+    ) -> Self {
+        Self {
+            latest,
+            expected_epoch,
+            halted: Arc::new(AtomicBool::new(false)),
+            published: Arc::new(AtomicU64::new(0)),
+            wake_tx,
+            phone_id,
+        }
+    }
+
+    pub(crate) fn phone_id(&self) -> &PhoneId {
+        &self.phone_id
+    }
+
+    pub(crate) fn published_count(&self) -> u64 {
+        self.published.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_halted(&self) -> bool {
+        self.halted.load(Ordering::Acquire)
+    }
+
+    /// Halt this transport's sink under the `LatestSlot` mutex barrier. Once
+    /// this returns, no clone of this sink can publish another frame.
+    pub(crate) fn halt(&self) {
+        self.latest.halt(&self.halted);
+    }
+
+    /// Halt an auxiliary per-capture flag (for example during in-place
+    /// `WindowCapture` replacement) under the same `LatestSlot` mutex barrier.
+    pub(crate) fn halt_flag(&self, flag: &AtomicBool) {
+        self.latest.halt(flag);
+    }
+
+    pub(crate) fn publish(&self, pb: CVPixelBuffer) -> bool {
+        self.publish_inner(pb, None)
+    }
+
+    pub(crate) fn publish_if_not_broken(&self, pb: CVPixelBuffer, broken: &AtomicBool) -> bool {
+        self.publish_inner(pb, Some(broken))
+    }
+
+    fn publish_inner(&self, pb: CVPixelBuffer, broken: Option<&AtomicBool>) -> bool {
+        if !self
+            .latest
+            .store_pb_if_active(pb, &self.halted, broken, self.expected_epoch)
+        {
+            return false;
+        }
+        self.published.fetch_add(1, Ordering::Release);
+        if self
+            .latest
+            .wake_pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+            && let Err(err) = self.wake_tx.unbounded_send(self.phone_id.clone())
+        {
+            self.latest.wake_pending.store(false, Ordering::Release);
+            if let Some(suppressed) = WARN_WAKE_CLOSED.should_log(STREAM_WARN_INTERVAL) {
+                log::warn!(
+                    "phone stream {}: wake channel send failed ({err}, suppressed={suppressed})",
+                    self.phone_id
+                );
+            }
+        }
+        true
+    }
+}
 
 /// User-visible reason why an iOS stream is degraded or unavailable (for
 /// example macOS Camera permission denied/restricted, CoreMediaIO falling back
@@ -215,417 +306,56 @@ impl PhoneStreamNotice {
             Self::StreamUnavailable { .. } => "stream_unavailable",
         }
     }
-}
 
-fn cmio_notice_for_auth(auth: CameraAuth) -> Option<PhoneStreamNotice> {
-    match auth {
-        CameraAuth::Authorized => None,
-        CameraAuth::Denied => Some(PhoneStreamNotice::CameraPermissionDenied),
-        CameraAuth::Restricted => Some(PhoneStreamNotice::CameraPermissionRestricted),
-        CameraAuth::NotDetermined => Some(PhoneStreamNotice::CameraPermissionPending),
-    }
-}
-
-fn cmio_notice_for_error(err: &CaptureStartError) -> PhoneStreamNotice {
-    match err.kind {
-        CaptureErrorKind::CameraDenied => PhoneStreamNotice::CameraPermissionDenied,
-        CaptureErrorKind::CameraRestricted => PhoneStreamNotice::CameraPermissionRestricted,
-        CaptureErrorKind::CameraNotDetermined => PhoneStreamNotice::CameraPermissionPending,
-        CaptureErrorKind::InUseByOtherApp => PhoneStreamNotice::CmioInUseByOtherApp,
-        CaptureErrorKind::AmbiguousDevice => PhoneStreamNotice::CmioAmbiguousDevice,
-        CaptureErrorKind::DeviceNotFound
-        | CaptureErrorKind::SessionFailed
-        | CaptureErrorKind::InvalidArg => PhoneStreamNotice::CmioUnavailable(err.message.clone()),
-    }
-}
-
-fn ios_stream_unavailable_notice(
-    is_local_usb: bool,
-    auth: CameraAuth,
-    mjpeg_reason: Option<&str>,
-) -> PhoneStreamNotice {
-    let mjpeg_part = mjpeg_reason
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("WDA MJPEG port 9100 unavailable");
-    if is_local_usb && auth != CameraAuth::Authorized {
-        return PhoneStreamNotice::StreamUnavailable {
-            detail: mjpeg_part.to_string(),
-            needs_camera: true,
-        };
-    }
-    PhoneStreamNotice::StreamUnavailable {
-        detail: mjpeg_part.to_string(),
-        needs_camera: false,
-    }
-}
-
-struct FrameSink {
-    latest: Arc<LatestPhoneFrame>,
-    expected_epoch: u64,
-    wake_tx: mpsc::UnboundedSender<PhoneId>,
-    phone_id: PhoneId,
-}
-
-impl FrameSink {
-    fn publish(&self, pb: CVPixelBuffer) -> bool {
-        if !self.latest.store_pb(pb, self.expected_epoch) {
-            return false;
-        }
-        if self
-            .latest
-            .wake_pending
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-            && let Err(err) = self.wake_tx.unbounded_send(self.phone_id.clone())
-        {
-            self.latest.wake_pending.store(false, Ordering::Release);
-            if let Some(suppressed) = WARN_WAKE_CLOSED.should_log(STREAM_WARN_INTERVAL) {
-                log::warn!(
-                    "phone stream {}: wake channel send failed ({err}, suppressed={suppressed})",
-                    self.phone_id
-                );
+    /// Bilingual action button label `(English, Chinese)` for this notice.
+    ///
+    /// Camera-permission notices open System Settings; CoreMediaIO fallback
+    /// notices offer `"Retry 60 FPS"` / `"重试 60 FPS"`; stream-unavailable
+    /// notices without a Camera-TCC cause (including remote TCP iPhones that
+    /// have no 60 FPS CoreMediaIO tier) offer `"Retry"` / `"重试"`.
+    #[allow(dead_code)]
+    pub fn retry_label_en_zh(&self) -> (&'static str, &'static str) {
+        if self.is_camera_permission() {
+            ("Open Camera Settings", "打开相机设置")
+        } else {
+            match self {
+                Self::CmioInUseByOtherApp
+                | Self::CmioAmbiguousDevice
+                | Self::CmioNoFramesTimeout
+                | Self::CmioUnavailable(_) => ("Retry 60 FPS", "重试 60 FPS"),
+                Self::StreamUnavailable { .. } => ("Retry", "重试"),
+                Self::CameraPermissionDenied
+                | Self::CameraPermissionRestricted
+                | Self::CameraPermissionPending => ("Open Camera Settings", "打开相机设置"),
             }
         }
-        true
+    }
+
+    /// Localized action button label for this notice via [`crate::i18n::t`].
+    #[allow(dead_code)]
+    pub fn retry_label(&self) -> &'static str {
+        let (en, zh) = self.retry_label_en_zh();
+        crate::i18n::t(en, zh)
     }
 }
 
-/// Live window-level `SCStream` capturing a macOS phone window (`iPhone Mirroring`
-/// or `Simulator.app`) straight to GPU-backed 420f `CVPixelBuffer`s.
-struct WindowCapture {
-    stream: SCStream,
-    window_id: u32,
-    pixels: (u32, u32),
-    source_rect: (f64, f64, f64, f64),
-    fps: i32,
-    /// Set to `true` only after the main thread verifies generation/wants and
-    /// stops any previous transport, so a replacement capture never publishes
-    /// frames before registration or after unsubscribe.
-    installed: Arc<AtomicBool>,
-    broken: Arc<AtomicBool>,
-    stopped: AtomicBool,
-    latest: Arc<LatestPhoneFrame>,
-}
-
-impl WindowCapture {
-    fn start(
-        window_id: u32,
-        pixels: (u32, u32),
-        source_rect: (f64, f64, f64, f64),
-        fps: i32,
-        latest: Arc<LatestPhoneFrame>,
-        expected_epoch: u64,
-        on_frame: impl Fn() + Send + Sync + 'static,
-    ) -> Result<Self, String> {
-        let content = SCShareableContent::create()
-            .with_on_screen_windows_only(true)
-            .get()
-            .map_err(|e| format!("could not list windows for phone stream: {e}"))?;
-        let window = content
-            .windows()
-            .into_iter()
-            .find(|w| w.window_id() == window_id)
-            .ok_or_else(|| format!("phone window {window_id} is not capturable"))?;
-
-        let filter = SCContentFilter::create()
-            .with_window(&window)
-            .build()
-            .map_err(|e| e.to_string())?;
-
-        let installed = Arc::new(AtomicBool::new(false));
-        let broken = Arc::new(AtomicBool::new(false));
-        let broken_flag = broken.clone();
-        let delegate =
-            screencapturekit::stream::delegate_trait::StreamCallbacks::new().on_stop(move |err| {
-                if let Some(err) = err {
-                    log::warn!("phone window stream {window_id} stopped with error: {err}");
-                } else {
-                    log::debug!("phone window stream {window_id} stopped");
-                }
-                broken_flag.store(true, Ordering::Relaxed);
-            });
-
-        let config = window_stream_config(pixels, source_rect, fps);
-        let mut stream = SCStream::new_with_delegate(&filter, &config, delegate)
-            .map_err(|e| format!("SCStream creation failed: {e}"))?;
-
-        let installed_out = installed.clone();
-        let broken_out = broken.clone();
-        let latest_out = latest.clone();
-        stream
-            .add_output_handler(
-                move |sample: CMSampleBuffer, kind: SCStreamOutputType| {
-                    if !installed_out.load(Ordering::Acquire)
-                        || broken_out.load(Ordering::Acquire)
-                        || kind != SCStreamOutputType::Screen
-                        || sample.frame_status() != Some(SCFrameStatus::Complete)
-                    {
-                        return;
-                    }
-                    let raw = sample.image_buffer_ptr_borrowed();
-                    if raw.is_null() {
-                        return;
-                    }
-                    let buffer =
-                        unsafe { CVPixelBuffer::wrap_under_get_rule(raw as CVPixelBufferRef) };
-                    if latest_out.store_pb_if_active(
-                        buffer,
-                        &installed_out,
-                        &broken_out,
-                        expected_epoch,
-                    ) {
-                        on_frame();
-                    }
-                },
-                SCStreamOutputType::Screen,
-            )
-            .map_err(|e| format!("add_output_handler failed: {e}"))?;
-
-        stream
-            .start_capture()
-            .map_err(|e| format!("start_capture failed: {e}"))?;
-
-        Ok(Self {
-            stream,
-            window_id,
-            pixels,
-            source_rect,
-            fps,
-            installed,
-            broken,
-            stopped: AtomicBool::new(false),
-            latest,
-        })
-    }
-
-    fn is_broken(&self) -> bool {
-        self.broken.load(Ordering::Acquire)
-    }
-
-    fn stop(&mut self) {
-        self.latest.halt(&self.broken);
-        if !self.stopped.swap(true, Ordering::AcqRel)
-            && let Err(err) = self.stream.stop_capture()
-        {
-            log::warn!(
-                "phone window stream {} stop_capture failed: {err}",
-                self.window_id
-            );
-        }
-    }
-
-    fn reconfigure(
-        &mut self,
-        pixels: (u32, u32),
-        source_rect: (f64, f64, f64, f64),
-        fps: i32,
-    ) -> Result<(), String> {
-        let config = window_stream_config(pixels, source_rect, fps);
-        self.stream
-            .update_configuration(&config)
-            .map_err(|e| format!("update_configuration failed: {e}"))?;
-        self.pixels = pixels;
-        self.source_rect = source_rect;
-        self.fps = fps;
-        Ok(())
-    }
-}
-
-impl Drop for WindowCapture {
-    fn drop(&mut self) {
-        if !self.stopped.swap(true, Ordering::AcqRel)
-            && let Err(err) = self.stream.stop_capture()
-        {
-            log::warn!(
-                "phone window stream {} stop_capture failed on drop: {err}",
-                self.window_id
-            );
-        }
-    }
-}
-
-fn window_stream_config(
-    pixels: (u32, u32),
-    source_rect: (f64, f64, f64, f64),
-    fps: i32,
-) -> SCStreamConfiguration {
-    let w = (pixels.0 & !1).max(2);
-    let h = (pixels.1 & !1).max(2);
-    let mut config = SCStreamConfiguration::new()
-        .with_width(w)
-        .with_height(h)
-        .with_pixel_format(PixelFormat::YCbCr_420f)
-        .with_minimum_frame_interval(&CMTime::new(1, fps.clamp(1, 60)))
-        .with_shows_cursor(false)
-        .with_queue_depth(4);
-    if let Err(err) = config.set_ignores_shadows_single_window(true) {
-        log::warn!("phone window stream: set_ignores_shadows_single_window failed: {err}");
-    }
-    if let Err(err) = config.set_capture_resolution_type(
-        screencapturekit::stream::configuration::SCCaptureResolutionType::Best,
-    ) {
-        log::warn!("phone window stream: set_capture_resolution_type(Best) failed: {err}");
-    }
-    config.set_background_color(0.0, 0.0, 0.0);
-    let (sx, sy, sw, sh) = source_rect;
-    if sw > 20.0 && sh > 20.0 {
-        config.set_source_rect(screencapturekit::cg::CGRect::new(sx, sy, sw, sh));
-    }
-    config
-}
-
-fn target_window_pixels(source_rect: (f64, f64, f64, f64), is_viewer: bool) -> (u32, u32) {
-    let src_w = source_rect.2.max(2.0);
-    let src_h = source_rect.3.max(2.0);
-    let (scale, max_dim) = if is_viewer {
-        (2.0, 1680.0)
-    } else {
-        (1.0, 480.0)
-    };
-    let mut w = src_w * scale;
-    let mut h = src_h * scale;
-    let longest = w.max(h);
-    if longest > max_dim {
-        let factor = max_dim / longest;
-        w *= factor;
-        h *= factor;
-    }
-    (
-        ((w.round() as u32) & !1).max(2),
-        ((h.round() as u32) & !1).max(2),
-    )
-}
-
-enum StreamWindow {
-    Unique(u32, (f64, f64, f64, f64)),
-    NotFound,
-    /// Ambiguous match, failed peer check, or an iOS Simulator whose booted
-    /// UDID/window is no longer verified: tear down any active SCStream and
-    /// fall back to UDID-based polling immediately.
-    Invalid(String),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WindowCapAction {
-    Healthy,
-    Reconfigure,
-    Start,
-    StopAndPoll,
-}
-
-fn source_rect_changed(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
-    (a.0 - b.0).abs() > 1.0
-        || (a.1 - b.1).abs() > 1.0
-        || (a.2 - b.2).abs() > 1.0
-        || (a.3 - b.3).abs() > 1.0
-}
-
-fn window_cap_action(
-    broken: bool,
-    current_wid: u32,
-    current_rect: (f64, f64, f64, f64),
-    lookup: &StreamWindow,
-) -> WindowCapAction {
-    match lookup {
-        StreamWindow::Unique(wid, rect) if !broken && *wid == current_wid => {
-            if source_rect_changed(current_rect, *rect) {
-                WindowCapAction::Reconfigure
-            } else {
-                WindowCapAction::Healthy
-            }
-        }
-        StreamWindow::Unique(_, _) => WindowCapAction::Start,
-        StreamWindow::Invalid(_) => WindowCapAction::StopAndPoll,
-        StreamWindow::NotFound if broken => WindowCapAction::StopAndPoll,
-        StreamWindow::NotFound => WindowCapAction::Healthy,
-    }
-}
-
-fn lookup_stream_window(info: &PhoneInfo) -> StreamWindow {
-    match info.platform {
-        PhonePlatform::IphoneMirroring => match ios_mirroring::stream_window() {
-            Some((wid, rect)) => StreamWindow::Unique(wid, rect),
-            None => StreamWindow::NotFound,
-        },
-        PhonePlatform::IosSimulator => {
-            match ios_sim::stream_window_checked(
-                &info.serial,
-                &info.name,
-                info.os_version.as_deref(),
-            ) {
-                Ok((wid, sz)) => {
-                    let inset = 28.0_f64.min(sz.1 as f64 * 0.10);
-                    StreamWindow::Unique(
-                        wid,
-                        (0.0, inset, sz.0 as f64, (sz.1 as f64 - inset).max(2.0)),
-                    )
-                }
-                // Any failure for an iOS Simulator (missing booted UDID,
-                // missing/renamed window, ambiguity, or simctl error) must
-                // tear down an active SCStream and fall back to UDID capture.
-                Err(err) => StreamWindow::Invalid(format!("{err:?}")),
-            }
-        }
-        _ => StreamWindow::NotFound,
-    }
-}
-
-/// Refit a live window capture to the phone window's current rect for the
-/// Viewer (60 FPS) or Peek (10 FPS). Blocking: off the main thread. `seq`
-/// counts the refits asked for; one overtaken by a later ask (the user
-/// toggling Viewer and Peek quickly) is dropped, so the last ask wins.
-fn reconfigure_for(
-    info: &PhoneInfo,
-    cap: &Mutex<WindowCapture>,
-    is_viewer: bool,
-    seq: &AtomicU64,
-    mine: u64,
-) {
-    match lookup_stream_window(info) {
-        StreamWindow::Unique(wid, source_rect) => {
-            let target_px = target_window_pixels(source_rect, is_viewer);
-            let fps = if is_viewer { 60 } else { 10 };
-            let mut guard = cap.lock().unwrap_or_else(|e| {
-                log::warn!(
-                    "phone stream {}: window capture lock poisoned during refit",
-                    info.id
-                );
-                e.into_inner()
-            });
-            if seq.load(Ordering::SeqCst) == mine && !guard.is_broken() {
-                if guard.window_id == wid {
-                    if let Err(err) = guard.reconfigure(target_px, source_rect, fps) {
-                        log::warn!(
-                            "phone stream {}: live SCStream reconfigure failed ({err}); stopping stream to recover",
-                            info.id
-                        );
-                        guard.stop();
-                    }
-                } else {
-                    guard.stop();
-                }
-            }
-        }
-        StreamWindow::Invalid(reason) => {
-            // Stop the live SCStream immediately only if this refit is still
-            // the latest one (a superseded check must not stop a newer refit).
-            let mut guard = cap.lock().unwrap_or_else(|e| {
-                log::warn!(
-                    "phone stream {}: window capture lock poisoned on invalid lookup",
-                    info.id
-                );
-                e.into_inner()
-            });
-            if seq.load(Ordering::SeqCst) == mine {
-                log::warn!(
-                    "phone stream {}: window lookup became invalid during refit ({reason}); stopping SCStream",
-                    info.id
-                );
-                guard.stop();
-            }
-        }
-        StreamWindow::NotFound => {}
+/// Combine a tier-0 degraded notice with the final tier's fault when every tier
+/// fails, preserving `needs_camera: true` if tier 0 failed on Camera TCC.
+fn combine_unavailable_notice(
+    degraded_notice: Option<&PhoneStreamNotice>,
+    last_fault: Option<&StreamFault>,
+) -> Option<PhoneStreamNotice> {
+    let needs_camera = degraded_notice.is_some_and(PhoneStreamNotice::is_camera_permission);
+    match last_fault.and_then(|f| f.notice.clone()) {
+        Some(PhoneStreamNotice::StreamUnavailable {
+            detail,
+            needs_camera: nc,
+        }) => Some(PhoneStreamNotice::StreamUnavailable {
+            detail,
+            needs_camera: nc || needs_camera,
+        }),
+        Some(other) => Some(other),
+        None => None,
     }
 }
 
@@ -641,335 +371,116 @@ pub fn global() -> Option<Entity<PhoneStreams>> {
     GLOBAL.with(|slot| slot.borrow().as_ref().and_then(WeakEntity::upgrade))
 }
 
-const CMIO_VIEWER_FPS: u32 = 60;
-const CMIO_PEEK_FPS: u32 = 15;
-
-const fn cmio_fps(is_viewer: bool) -> u32 {
-    if is_viewer {
-        CMIO_VIEWER_FPS
-    } else {
-        CMIO_PEEK_FPS
-    }
+struct TransportSlot {
+    tier_idx: usize,
+    tier_name: &'static str,
+    generation: u64,
+    transport: Option<Box<dyn StreamTransport>>,
+    sink: FrameSink,
+    live: bool,
 }
 
-fn is_local_ios_usb(info: &PhoneInfo) -> bool {
-    info.platform == PhonePlatform::IosUsb
-        && !super::is_test_phone(&info.id)
-        && parse_remote_ios_serial(&info.serial).is_none()
-}
-
-struct CmioCapture {
-    udid: String,
-    inner: IosUsbCapture,
-    fps: u32,
-}
-
-impl CmioCapture {
-    fn is_broken(&self) -> bool {
-        self.inner.is_broken()
+impl TransportSlot {
+    fn halt_and_take(&mut self) -> Option<Box<dyn StreamTransport>> {
+        self.sink.halt();
+        self.transport.take()
     }
 
-    fn broken_reason(&self) -> Option<String> {
-        self.inner.broken_reason()
-    }
-
-    fn ensure_fps(&mut self, fps: u32) {
-        if self.fps != fps && !self.inner.is_broken() {
-            match self.inner.set_fps(fps) {
-                Ok(()) => self.fps = fps,
-                Err(err) => {
-                    log::warn!(
-                        "phone stream {}: CoreMediaIO set_fps({fps}) failed: {err}",
-                        self.udid
-                    );
-                }
-            }
+    fn drop_background(mut self) {
+        if let Some(transport) = self.halt_and_take() {
+            std::thread::spawn(move || drop(transport));
         }
     }
 
-    fn stop(&mut self) {
-        self.inner.stop();
+    #[cfg(test)]
+    fn drop_sync(mut self) {
+        drop(self.halt_and_take());
     }
 }
 
-/// Emitted whenever a connected phone produces a new `CVPixelBuffer` frame.
-#[derive(Clone, Debug)]
-pub struct PhoneFrame(pub PhoneId);
-
-struct ActiveTransport {
-    /// Stop signal shared with any background thread (MJPEG or SCStream owner).
-    stop: Arc<AtomicBool>,
-    /// True once a real-time push stream (`SCStream`, `CMIO`, `scrcpy`, or `MJPEG`) is delivering frames.
-    push_active: Arc<AtomicBool>,
-    /// Live `SCStream` handle when streaming a macOS window directly.
-    window_capture: Option<Arc<Mutex<WindowCapture>>>,
-    /// Shared broken/stopped flag and frame slot of `window_capture`, halted
-    /// synchronously under `latest.buffer` on `stop_now()` so no already-running
-    /// callback can publish a frame after `stop_now()` returns.
-    window_broken: Option<(Arc<AtomicBool>, Arc<LatestPhoneFrame>)>,
-    /// Live CoreMediaIO / AVFoundation 60 FPS capture for a local USB iPhone.
-    ios_capture: Option<Arc<Mutex<CmioCapture>>>,
-    /// Shared halted flag and frame slot of `ios_capture`, halted synchronously
-    /// under `latest.buffer` on `stop_now()`.
-    ios_capture_halted: Option<(Arc<AtomicBool>, Arc<LatestPhoneFrame>)>,
-    /// Live scrcpy session when streaming an Android phone.
-    scrcpy: Option<scrcpy::Session>,
-    /// Phone id owning `scrcpy`, so teardown drains queued Viewer lifts first.
-    scrcpy_phone: Option<PhoneId>,
-    /// Live MJPEG pipeline when streaming an iOS device over WDA port 9100.
-    mjpeg: Option<MjpegState>,
-}
-
-const MJPEG_RECYCLE_CAP: usize = 3;
-const MJPEG_MAX_RECYCLE_BYTES: usize = 2 * 1024 * 1024;
-const MJPEG_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
-
-struct LatestJpegSlot {
-    latest: Option<Vec<u8>>,
-    closed: bool,
-}
-
-/// 1-slot latest-frame handoff with a 3-buffer recycle pool between the async
-/// WDA MJPEG reader and the dedicated VideoToolbox decode thread.
-///
-/// Unconsumed stale JPEGs are overwritten immediately and their `Vec<u8>`
-/// returned to `recycle`, so socket buffers never back up and steady-state
-/// streaming allocates zero frame buffers.
-struct LatestJpeg {
-    state: Mutex<LatestJpegSlot>,
-    recycle: Mutex<Vec<Vec<u8>>>,
-    cv: Condvar,
-}
-
-impl LatestJpeg {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(LatestJpegSlot {
-                latest: None,
-                closed: false,
-            }),
-            recycle: Mutex::new(Vec::with_capacity(MJPEG_RECYCLE_CAP)),
-            cv: Condvar::new(),
-        }
-    }
-
-    fn take_buf(&self, min_cap: usize) -> Vec<u8> {
-        let mut buf = self
-            .recycle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop()
-            .unwrap_or_else(|| Vec::with_capacity(min_cap.max(128 * 1024)));
-        buf.clear();
-        if buf.capacity() < min_cap {
-            buf.reserve(min_cap - buf.capacity());
-        }
-        buf
-    }
-
-    fn recycle_buf(&self, mut buf: Vec<u8>) {
-        buf.clear();
-        if buf.capacity() > MJPEG_MAX_RECYCLE_BYTES {
-            return;
-        }
-        let mut pool = self.recycle.lock().unwrap_or_else(|e| e.into_inner());
-        if pool.len() < MJPEG_RECYCLE_CAP {
-            pool.push(buf);
-        }
-    }
-
-    fn publish(&self, frame: Vec<u8>) -> bool {
-        let evicted = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.closed {
-                drop(st);
-                self.recycle_buf(frame);
-                return false;
-            }
-            let prev = st.latest.replace(frame);
-            self.cv.notify_one();
-            prev
-        };
-        if let Some(old) = evicted {
-            self.recycle_buf(old);
-        }
-        true
-    }
-
-    fn take(&self) -> Option<Vec<u8>> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if let Some(frame) = st.latest.take() {
-                return Some(frame);
-            }
-            if st.closed {
-                return None;
-            }
-            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    fn close(&self) {
-        let leftover = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.closed = true;
-            let prev = st.latest.take();
-            self.cv.notify_all();
-            prev
-        };
-        if let Some(buf) = leftover {
-            self.recycle_buf(buf);
-        }
-    }
-}
-
-/// The dynamic decode cap, latest-frame slot, last error, and liveness of a WDA MJPEG pipeline.
-struct MjpegState {
-    max_dim: Arc<AtomicU32>,
-    /// Set by the decode thread's drop guard on any exit, panics included.
-    ended: Arc<AtomicBool>,
-    latest_jpeg: Arc<LatestJpeg>,
-    stop_notify: Arc<Notify>,
-    last_error: Arc<Mutex<Option<String>>>,
-}
-
-/// Marks an MJPEG decode worker as ended and no longer pushing, however it exits.
-struct MjpegEndGuard {
-    ended: Arc<AtomicBool>,
-    push_active: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    stop_notify: Arc<Notify>,
-    latest_jpeg: Arc<LatestJpeg>,
-}
-
-impl Drop for MjpegEndGuard {
+impl Drop for TransportSlot {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        self.push_active.store(false, Ordering::Relaxed);
-        self.ended.store(true, Ordering::Release);
-        self.stop_notify.notify_one();
-        self.latest_jpeg.close();
+        if let Some(transport) = self.halt_and_take() {
+            std::thread::spawn(move || drop(transport));
+        }
     }
 }
 
-impl ActiveTransport {
-    fn stop_now(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        self.push_active.store(false, Ordering::Relaxed);
-        if let Some((broken, latest)) = self.window_broken.take() {
-            latest.halt(&broken);
-        }
-        if let Some(cap) = self.window_capture.take() {
-            // Stop and drop `SCStream` off the main thread so `stop_capture`
-            // never blocks UI and halts immediately even if an in-flight refit
-            // still holds a clone of `cap`.
-            std::thread::spawn(move || {
-                let mut guard = cap.lock().unwrap_or_else(|e| {
-                    log::warn!("phone stream: window capture lock poisoned on stop");
-                    e.into_inner()
-                });
-                guard.stop();
-                drop(guard);
-                drop(cap);
-            });
-        }
-        if let Some((halted, latest)) = self.ios_capture_halted.take() {
-            latest.halt(&halted);
-        }
-        if let Some(cap) = self.ios_capture.take() {
-            // Stop and drop `IosUsbCapture` off the main thread so draining
-            // AVFoundation's capture queue never blocks GPUI.
-            std::thread::spawn(move || {
-                let mut guard = cap.lock().unwrap_or_else(|e| {
-                    log::warn!("phone stream: CoreMediaIO capture lock poisoned on stop");
-                    e.into_inner()
-                });
-                guard.stop();
-                drop(guard);
-                drop(cap);
-            });
-        }
-        if let Some(mjpeg) = self.mjpeg.take() {
-            mjpeg.stop_notify.notify_one();
-            mjpeg.latest_jpeg.close();
-        }
-        if let Some(session) = self.scrcpy.take() {
-            // Teardown waits on adb: never on the main thread. Hand off via the
-            // phone's FIFO input queue so any already-queued Viewer PointerUp
-            // writes to scrcpy before the session closes.
-            if let Some(phone_id) = self.scrcpy_phone.take() {
-                super::enqueue_viewer_job(&phone_id, move || {
-                    std::thread::spawn(move || drop(session));
-                });
-            } else {
-                std::thread::spawn(move || drop(session));
-            }
-        }
+fn drop_opt_background(slot: &mut Option<TransportSlot>) {
+    if let Some(s) = slot.take() {
+        s.drop_background();
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SupervisorStatus {
+    active_tier: Option<&'static str>,
+    active_live: bool,
+    unavailable: bool,
+    notice: Option<PhoneStreamNotice>,
 }
 
 struct PhoneEntry {
-    info: PhoneInfo,
+    info: Option<PhoneInfo>,
     /// Subscribers (`"peek"`, `"viewer"`, `"card"`) mapped to desired interval ms.
     wants: HashMap<&'static str, u64>,
     latest: Arc<LatestPhoneFrame>,
-    transport: Option<ActiveTransport>,
-    /// User-visible reason when a local USB iPhone cannot run on 60 FPS CoreMediaIO.
+    /// Name of the currently active [`StreamTier`], if any.
+    active_tier: Option<&'static str>,
+    /// True while a real-time push tier is actively delivering frames.
+    active_live: bool,
+    /// True while every tier has failed and the supervisor is in 15 s backoff.
+    unavailable: bool,
+    /// User-visible reason when capture is degraded or unavailable.
     notice: Option<PhoneStreamNotice>,
     running: bool,
     generation: u64,
-    /// Bumped whenever `available` transitions `false -> true` or on manual
-    /// retry so the active supervisor clears CMIO/MJPEG/scrcpy retry backoff.
+    /// Bumped on `available: false -> true` or explicit `retry()`.
     recovery_seq: u64,
-    /// Live refits asked for ([`reconfigure_for`] / [`CmioCapture::ensure_fps`]).
-    refits: Arc<AtomicU64>,
+    /// Wake channel into the active supervisor task; dropping wakes it to exit.
+    signal_tx: Option<mpsc::UnboundedSender<()>>,
 }
 
 impl PhoneEntry {
-    /// Refit the window capture for the Viewer or Peek off the main thread.
-    fn refit(&self, cap: Arc<Mutex<WindowCapture>>, is_viewer: bool) {
-        let mine = self.refits.fetch_add(1, Ordering::SeqCst) + 1;
-        let seq = self.refits.clone();
-        let info = self.info.clone();
-        std::thread::spawn(move || reconfigure_for(&info, &cap, is_viewer, &seq, mine));
+    fn new(info: Option<PhoneInfo>) -> Self {
+        Self {
+            info,
+            wants: HashMap::new(),
+            latest: Arc::new(LatestPhoneFrame::new()),
+            active_tier: None,
+            active_live: false,
+            unavailable: false,
+            notice: None,
+            running: false,
+            generation: 0,
+            recovery_seq: 0,
+            signal_tx: None,
+        }
     }
 
-    /// Update a live CoreMediaIO capture's target frame rate (60 FPS Viewer /
-    /// 15 FPS Peek) off the main thread without tearing down the session.
-    fn update_cmio_fps(&self, cap: Arc<Mutex<CmioCapture>>, is_viewer: bool) {
-        let mine = self.refits.fetch_add(1, Ordering::SeqCst) + 1;
-        let seq = self.refits.clone();
-        let fps = cmio_fps(is_viewer);
-        let id = self.info.id.clone();
-        std::thread::spawn(move || {
-            let mut guard = cap.lock().unwrap_or_else(|e| {
-                log::warn!("phone stream {id}: CoreMediaIO lock poisoned during FPS update");
-                e.into_inner()
-            });
-            if seq.load(Ordering::SeqCst) == mine {
-                guard.ensure_fps(fps);
-            }
-        });
+    fn surface_mode(&self) -> SurfaceMode {
+        if self.wants.contains_key("viewer") {
+            SurfaceMode::Viewer
+        } else {
+            SurfaceMode::Peek
+        }
     }
 
-    /// Apply a Peek <-> Viewer transition in place on any active push
-    /// transport (`WindowCapture`, `IosUsbCapture`, or WDA MJPEG) without
-    /// tearing down or reconnecting the underlying stream.
-    fn sync_surface_mode(&self, is_viewer: bool) {
-        let Some(transport) = self.transport.as_ref() else {
-            return;
-        };
-        if let Some(cap) = transport.window_capture.clone() {
-            self.refit(cap, is_viewer);
+    fn wake_supervisor(&self) {
+        if let Some(tx) = &self.signal_tx {
+            let _ = tx.unbounded_send(());
         }
-        if let Some(cap) = transport.ios_capture.clone() {
-            self.update_cmio_fps(cap, is_viewer);
-        }
-        if let Some(mjpeg) = transport.mjpeg.as_ref() {
-            mjpeg
-                .max_dim
-                .store(mjpeg_max_dim(is_viewer), Ordering::Relaxed);
-        }
+    }
+
+    fn stop_state(&mut self, next_gen: &mut u64) {
+        self.latest.bump_epoch();
+        self.generation = PhoneStreams::alloc_generation(next_gen);
+        self.running = false;
+        self.active_tier = None;
+        self.active_live = false;
+        self.unavailable = false;
+        self.notice = None;
+        self.signal_tx = None;
     }
 }
 
@@ -1031,55 +542,36 @@ impl PhoneStreams {
         self.entries.get(id).and_then(|e| e.latest.get())
     }
 
-    /// Active capture degradation notice for `id`, when a local USB iPhone
-    /// cannot use 60 FPS CoreMediaIO capture.
+    /// Active capture degradation or unavailability notice for `id`.
     pub fn stream_notice(&self, id: &str) -> Option<&PhoneStreamNotice> {
         self.entries.get(id).and_then(|e| e.notice.as_ref())
     }
 
-    /// True while a real-time push stream (`SCStream` 60 FPS or WDA MJPEG) is
-    /// actively delivering frames for `id`, so Viewer actions don't need to
-    /// block on a synchronous PNG roundtrip.
+    /// True while a real-time push stream (`cd-hevc`, `cmio`, `wda-mjpeg`,
+    /// `scrcpy`, or `sc-window`) is actively delivering frames for `id`, so
+    /// Viewer actions don't need to block on a synchronous PNG roundtrip.
     pub fn has_live_stream(&self, id: &str) -> bool {
-        self.entries.get(id).is_some_and(|e| {
-            e.transport
-                .as_ref()
-                .is_some_and(|t| t.push_active.load(Ordering::Relaxed))
-        })
+        self.entries.get(id).is_some_and(|e| e.active_live)
     }
 
-    /// Each phone stream for `debugPhones`: how frames arrive, whether a
-    /// push stream is live, and the frames shown so far.
+    /// Each phone stream for `debugPhones`: backward-compatible `transport`,
+    /// canonical `tier`, liveness, frames received, subscribers, and notice.
     pub fn debug(&self) -> serde_json::Value {
         let map: serde_json::Map<String, serde_json::Value> = self
             .entries
             .iter()
             .map(|(id, e)| {
-                let transport = e.transport.as_ref().map(|t| {
-                    if t.scrcpy.is_some() {
-                        "scrcpy"
-                    } else if t.window_capture.is_some() {
-                        "window"
-                    } else if t.ios_capture.is_some() {
-                        "cmio"
-                    } else {
-                        "mjpeg"
-                    }
-                });
-                let live = e
-                    .transport
-                    .as_ref()
-                    .is_some_and(|t| t.push_active.load(Ordering::Relaxed));
-                let fallback_transport = if !e.running {
-                    "none"
-                } else if e.info.platform == PhonePlatform::IosUsb && !super::is_test_phone(id) {
-                    "unavailable"
-                } else {
-                    "poll"
+                let tier = e.active_tier;
+                let transport = match tier {
+                    Some(name) => tiers::transport_label(name),
+                    None if !e.running => "none",
+                    None if e.unavailable => "unavailable",
+                    None => "none",
                 };
                 let value = serde_json::json!({
-                    "transport": transport.unwrap_or(fallback_transport),
-                    "live": live,
+                    "transport": transport,
+                    "tier": tier,
+                    "live": e.active_live,
                     "frames": e.latest.count(),
                     "wants": e.wants.keys().copied().collect::<Vec<_>>(),
                     "notice": e.notice.as_ref().map(PhoneStreamNotice::code),
@@ -1091,36 +583,13 @@ impl PhoneStreams {
     }
 
     /// Store an already-decoded pixel buffer into the live UI frame cache
-    /// synchronously on the main thread, so callers that already verified the
-    /// phone's `attachment_id` cannot race an async PNG decode against a
-    /// detach and reattach.
+    /// synchronously on the main thread.
     pub fn push_pixel_buffer(&mut self, id: PhoneId, pb: SendPixelBuffer, cx: &mut Context<Self>) {
         let tx = self.ensure_wake_pump(cx);
         let latest = self
             .entries
             .entry(id.clone())
-            .or_insert_with(|| PhoneEntry {
-                info: PhoneInfo {
-                    id: id.clone(),
-                    platform: PhonePlatform::Android,
-                    route: agent_screen_model::phone::PhoneRoute::Adb,
-                    name: id.clone(),
-                    serial: String::new(),
-                    os_version: None,
-                    screen_size: (390, 844),
-                    available: true,
-                    status_note: None,
-                    is_physical: true,
-                },
-                wants: HashMap::new(),
-                latest: Arc::new(LatestPhoneFrame::new()),
-                transport: None,
-                notice: None,
-                running: false,
-                generation: 0,
-                recovery_seq: 0,
-                refits: Arc::default(),
-            })
+            .or_insert_with(|| PhoneEntry::new(None))
             .latest
             .clone();
         let expected_epoch = latest.epoch();
@@ -1143,36 +612,10 @@ impl PhoneStreams {
         let latest = self
             .entries
             .entry(id.clone())
-            .or_insert_with(|| PhoneEntry {
-                info: PhoneInfo {
-                    id: id.clone(),
-                    platform: PhonePlatform::Android,
-                    route: agent_screen_model::phone::PhoneRoute::Adb,
-                    name: id.clone(),
-                    serial: String::new(),
-                    os_version: None,
-                    screen_size: (390, 844),
-                    available: true,
-                    status_note: None,
-                    is_physical: true,
-                },
-                wants: HashMap::new(),
-                latest: Arc::new(LatestPhoneFrame::new()),
-                transport: None,
-                notice: None,
-                running: false,
-                generation: 0,
-                recovery_seq: 0,
-                refits: Arc::default(),
-            })
+            .or_insert_with(|| PhoneEntry::new(None))
             .latest
             .clone();
-        let sink = FrameSink {
-            expected_epoch: latest.epoch(),
-            latest,
-            wake_tx: tx,
-            phone_id: id,
-        };
+        let sink = FrameSink::new(latest.clone(), latest.epoch(), tx, id);
 
         cx.background_executor()
             .spawn(async move {
@@ -1183,7 +626,7 @@ impl PhoneStreams {
                     Err(err) => {
                         log::warn!(
                             "phone stream {}: failed to decode pushed PNG: {err}",
-                            sink.phone_id
+                            sink.phone_id()
                         );
                     }
                 }
@@ -1202,55 +645,39 @@ impl PhoneStreams {
     ) {
         let tx = self.ensure_wake_pump(cx);
         let id = info.id.clone();
+        let next_gen = &mut self.next_generation;
         let entry = self
             .entries
             .entry(id.clone())
-            .or_insert_with(|| PhoneEntry {
-                info: info.clone(),
-                wants: HashMap::new(),
-                latest: Arc::new(LatestPhoneFrame::new()),
-                transport: None,
-                notice: None,
-                running: false,
-                generation: 0,
-                recovery_seq: 0,
-                refits: Arc::default(),
-            });
-        let was_viewer = entry.wants.contains_key("viewer");
-        entry.info = info;
+            .or_insert_with(|| PhoneEntry::new(Some(info.clone())));
+        let prev_mode = entry.surface_mode();
+        let prev_route = entry.info.as_ref().map(|i| i.route);
+        let prev_avail = entry.info.as_ref().map(|i| i.available);
+        entry.info = Some(info);
         if interval_ms > 0 {
             entry.wants.insert(who, interval_ms);
         } else {
             entry.wants.remove(who);
         }
         if entry.wants.is_empty() {
-            entry.generation = Self::alloc_generation(&mut self.next_generation);
-            entry.running = false;
-            entry.notice = None;
-            if let Some(mut t) = entry.transport.take() {
-                t.stop_now();
-            }
+            entry.stop_state(next_gen);
             return;
         }
-        let is_viewer = entry.wants.contains_key("viewer");
-        if is_local_ios_usb(&entry.info) {
-            ios_capture::prepare_cmio();
-            if is_viewer && ios_capture::camera_auth_status() == CameraAuth::NotDetermined {
-                ios_capture::request_camera_access_once();
-            }
+        let next_mode = entry.surface_mode();
+        let next_route = entry.info.as_ref().map(|i| i.route);
+        let next_avail = entry.info.as_ref().map(|i| i.available);
+        if entry.running
+            && (prev_mode != next_mode || prev_route != next_route || prev_avail != next_avail)
+        {
+            entry.wake_supervisor();
         }
-        // If a live push stream is already running and viewer state changed
-        // (e.g. Peek <-> Viewer), update WindowCapture / CoreMediaIO FPS /
-        // MJPEG max_dim in place in 0 ms without tearing down the stream.
-        if entry.running && was_viewer != is_viewer {
-            entry.sync_surface_mode(is_viewer);
-        }
-
         if !entry.running {
             entry.running = true;
-            let generation = Self::alloc_generation(&mut self.next_generation);
+            let generation = Self::alloc_generation(next_gen);
             entry.generation = generation;
-            self.start_stream_supervisor(id, generation, tx, cx);
+            let (sig_tx, sig_rx) = mpsc::unbounded();
+            entry.signal_tx = Some(sig_tx);
+            self.start_stream_supervisor(id, generation, tx, sig_rx, cx);
         }
     }
 
@@ -1258,26 +685,20 @@ impl PhoneStreams {
         self.keep_subscriber(who, &[]);
     }
 
-    /// Unsubscribe `who` from every phone but `keep`, leaving the streams
-    /// of the kept phones running: Peek after it swapped which entry of
-    /// one iPhone it shows (#378).
+    /// Unsubscribe `who` from every phone but `keep`, leaving kept streams
+    /// running (for example Peek swapping which entry of one iPhone it shows).
     pub fn keep_subscriber(&mut self, who: &'static str, keep: &[PhoneId]) {
         let next_gen = &mut self.next_generation;
         for (id, entry) in self.entries.iter_mut() {
             if keep.contains(id) || !entry.wants.contains_key(who) {
                 continue;
             }
-            let was_viewer = entry.wants.contains_key("viewer");
+            let prev_mode = entry.surface_mode();
             entry.wants.remove(who);
             if entry.wants.is_empty() {
-                entry.generation = Self::alloc_generation(next_gen);
-                entry.running = false;
-                entry.notice = None;
-                if let Some(mut t) = entry.transport.take() {
-                    t.stop_now();
-                }
-            } else if was_viewer && !entry.wants.contains_key("viewer") {
-                entry.sync_surface_mode(false);
+                entry.stop_state(next_gen);
+            } else if prev_mode != entry.surface_mode() {
+                entry.wake_supervisor();
             }
         }
     }
@@ -1287,30 +708,32 @@ impl PhoneStreams {
     /// and its cached frame was cleared (so callers emit [`PhoneFrame`]).
     fn apply_info_update(&mut self, info: &PhoneInfo) -> bool {
         if let Some(entry) = self.entries.get_mut(&info.id) {
-            let became_unavailable = entry.info.available && !info.available;
-            let became_available = !entry.info.available && info.available;
-            entry.info = info.clone();
+            let prev_avail = entry.info.as_ref().is_some_and(|i| i.available);
+            let prev_route = entry.info.as_ref().map(|i| i.route);
+            let became_unavailable = prev_avail && !info.available;
+            let became_available = !prev_avail && info.available;
+            let route_changed = prev_route.is_some_and(|r| r != info.route);
+            entry.info = Some(info.clone());
             if became_available {
                 entry.recovery_seq = entry.recovery_seq.wrapping_add(1);
+                entry.wake_supervisor();
+            } else if route_changed {
+                entry.wake_supervisor();
             }
             if became_unavailable {
                 entry.latest.clear();
+                entry.active_tier = None;
+                entry.active_live = false;
+                entry.unavailable = false;
                 entry.notice = None;
-                if let Some(mut t) = entry.transport.take() {
-                    t.stop_now();
-                }
+                entry.wake_supervisor();
                 return true;
             }
         }
         false
     }
 
-    /// A fresh discovery's view of `info`'s phone, for a stream already
-    /// running: a phone that was in Setup needed starts its picture once
-    /// it answers, while the Viewer stays open on it. When a phone drops back
-    /// to unavailable, clear any frozen frame, bump its epoch, stop its
-    /// transport, and emit [`PhoneFrame`] so Viewer and Peek immediately clear
-    /// stale frames.
+    /// Apply a fresh discovery view of `info` to an existing stream entry.
     pub fn update_info(&mut self, info: &PhoneInfo, cx: &mut Context<Self>) {
         if self.apply_info_update(info) {
             cx.emit(PhoneFrame(info.id.clone()));
@@ -1319,14 +742,15 @@ impl PhoneStreams {
     }
 
     /// Tear down any active transport and bump generation + `recovery_seq` for
-    /// `id` while preserving all existing subscribers (`wants`). Returns the
-    /// new supervisor generation if any subscriber is active.
-    fn prepare_retry(&mut self, id: &str) -> Option<u64> {
+    /// `id` while preserving all existing subscribers (`wants`).
+    fn prepare_retry(&mut self, id: &str) -> Option<(u64, mpsc::UnboundedReceiver<()>)> {
         let entry = self.entries.get_mut(id)?;
-        if let Some(mut t) = entry.transport.take() {
-            t.stop_now();
-        }
+        entry.latest.bump_epoch();
+        entry.active_tier = None;
+        entry.active_live = false;
+        entry.unavailable = false;
         entry.notice = None;
+        entry.signal_tx = None;
         entry.recovery_seq = entry.recovery_seq.wrapping_add(1);
         let generation = Self::alloc_generation(&mut self.next_generation);
         entry.generation = generation;
@@ -1335,25 +759,26 @@ impl PhoneStreams {
             None
         } else {
             entry.running = true;
-            Some(generation)
+            let (sig_tx, sig_rx) = mpsc::unbounded();
+            entry.signal_tx = Some(sig_tx);
+            Some((generation, sig_rx))
         }
     }
 
     /// Restart streaming for `id` with cleared retry backoff without dropping
     /// active subscribers (`"viewer"`, `"peek"`, `"card"`).
     pub fn retry(&mut self, id: &PhoneId, cx: &mut Context<Self>) {
-        if let Some(generation) = self.prepare_retry(id) {
+        if let Some((generation, sig_rx)) = self.prepare_retry(id) {
             let tx = self.ensure_wake_pump(cx);
-            self.start_stream_supervisor(id.clone(), generation, tx, cx);
+            self.start_stream_supervisor(id.clone(), generation, tx, sig_rx, cx);
         }
     }
 
     pub fn drop_phone(&mut self, id: &str) {
         if let Some(mut entry) = self.entries.remove(id) {
+            entry.latest.bump_epoch();
             entry.generation = entry.generation.wrapping_add(1);
-            if let Some(mut t) = entry.transport.take() {
-                t.stop_now();
-            }
+            entry.signal_tx = None;
         }
     }
 
@@ -1362,52 +787,30 @@ impl PhoneStreams {
         id: PhoneId,
         generation: u64,
         wake_tx: mpsc::UnboundedSender<PhoneId>,
+        mut signal_rx: mpsc::UnboundedReceiver<()>,
         cx: &mut Context<Self>,
     ) {
-        struct MjpegSnapshot {
-            max_dim: u32,
-            ended: bool,
-            last_error: Arc<Mutex<Option<String>>>,
-        }
-
-        struct SupervisorSnapshot {
+        struct Snapshot {
             info: PhoneInfo,
             latest: Arc<LatestPhoneFrame>,
             expected_epoch: u64,
             recovery_seq: u64,
-            is_viewer: bool,
-            min_ms: u64,
-            has_transport: bool,
-            window_cap: Option<Arc<Mutex<WindowCapture>>>,
-            ios_cap: Option<Arc<Mutex<CmioCapture>>>,
-            push_active: bool,
-            scrcpy_ended: bool,
-            mjpeg: Option<MjpegSnapshot>,
-        }
-
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum InstallStatus {
-            Installed,
-            Unavailable,
-            Gone,
-        }
-
-        #[derive(Clone, Copy)]
-        enum MjpegWaitState {
-            Waiting,
-            Ready,
-            Ended,
-            Gone,
+            mode: SurfaceMode,
         }
 
         cx.spawn(async move |this, cx| {
-            let mut cmio_failed_at: Option<Instant> = None;
-            let mut mjpeg_failed_at: Option<Instant> = None;
-            let mut scrcpy_failed_at: Option<Instant> = None;
+            let started_at = Instant::now();
+            let mut current_route: Option<PhoneRoute> = None;
+            let mut policy = TierPolicy::new(0);
+            let mut active: Option<TransportSlot> = None;
+            let mut probe: Option<TransportSlot> = None;
+            let mut degraded_notice: Option<PhoneStreamNotice> = None;
+            let mut last_fault: Option<StreamFault> = None;
+            let mut notice: Option<PhoneStreamNotice> = None;
+            let mut current_mode = SurfaceMode::Peek;
             let mut seen_recovery_seq: Option<u64> = None;
             let mut was_unavailable = false;
-            let mut last_logged_camera_auth: Option<CameraAuth> = None;
-            let mut in_poll_fallback = false;
+
             loop {
                 let snapshot = this
                     .read_with(cx, |streams, _| {
@@ -1415,1745 +818,747 @@ impl PhoneStreams {
                         if entry.generation != generation || entry.wants.is_empty() {
                             return None;
                         }
-                        let is_viewer = entry.wants.contains_key("viewer");
-                        let min_ms = entry.wants.values().copied().min().unwrap_or(500);
-                        let has_transport = entry.transport.is_some();
-                        let window_cap = (entry.info.available
-                            && matches!(
-                                entry.info.platform,
-                                PhonePlatform::IphoneMirroring | PhonePlatform::IosSimulator
-                            ))
-                        .then(|| {
-                            entry
-                                .transport
-                                .as_ref()
-                                .and_then(|t| t.window_capture.clone())
-                        })
-                        .flatten();
-                        let ios_cap = (entry.info.available && is_local_ios_usb(&entry.info))
-                            .then(|| {
-                                entry
-                                    .transport
-                                    .as_ref()
-                                    .and_then(|t| t.ios_capture.clone())
-                            })
-                            .flatten();
-                        let push_active = entry
-                            .transport
-                            .as_ref()
-                            .is_some_and(|t| t.push_active.load(Ordering::Relaxed));
-                        let scrcpy_ended = entry
-                            .transport
-                            .as_ref()
-                            .and_then(|t| t.scrcpy.as_ref())
-                            .is_some_and(scrcpy::Session::ended);
-                        let mjpeg = entry
-                            .transport
-                            .as_ref()
-                            .and_then(|t| t.mjpeg.as_ref())
-                            .map(|m| MjpegSnapshot {
-                                max_dim: m.max_dim.load(Ordering::Relaxed),
-                                ended: m.ended.load(Ordering::Relaxed),
-                                last_error: m.last_error.clone(),
-                            });
-                        Some(SupervisorSnapshot {
-                            info: entry.info.clone(),
+                        let info = entry.info.clone()?;
+                        Some(Snapshot {
+                            info,
                             expected_epoch: entry.latest.epoch(),
                             latest: entry.latest.clone(),
                             recovery_seq: entry.recovery_seq,
-                            is_viewer,
-                            min_ms,
-                            has_transport,
-                            window_cap,
-                            ios_cap,
-                            push_active,
-                            scrcpy_ended,
-                            mjpeg,
+                            mode: entry.surface_mode(),
                         })
                     })
                     .ok()
                     .flatten();
 
-                let Some(SupervisorSnapshot {
+                let Some(Snapshot {
                     info,
                     latest,
                     expected_epoch,
                     recovery_seq,
-                    is_viewer,
-                    min_ms,
-                    mut has_transport,
-                    window_cap,
-                    ios_cap,
-                    mut push_active,
-                    scrcpy_ended,
-                    mut mjpeg,
+                    mode: desired_mode,
                 }) = snapshot
                 else {
                     break;
                 };
 
-                if seen_recovery_seq.is_some_and(|prev| prev != recovery_seq) {
-                    cmio_failed_at = None;
-                    mjpeg_failed_at = None;
-                    scrcpy_failed_at = None;
-                    last_logged_camera_auth = None;
-                    in_poll_fallback = false;
-                }
-                seen_recovery_seq = Some(recovery_seq);
-
                 if !info.available {
                     was_unavailable = true;
-                    in_poll_fallback = false;
-                    cx.background_executor()
-                        .timer(Duration::from_millis(500))
-                        .await;
+                    if active.is_some() || probe.is_some() || policy.state() != TierState::Idle {
+                        drop_opt_background(&mut active);
+                        drop_opt_background(&mut probe);
+                        policy.step(TierEvent::Stop, started_at.elapsed());
+                        degraded_notice = None;
+                        last_fault = None;
+                        notice = None;
+                        sync_entry_status(
+                            &this,
+                            &id,
+                            generation,
+                            SupervisorStatus {
+                                active_tier: None,
+                                active_live: false,
+                                unavailable: false,
+                                notice: None,
+                            },
+                            cx,
+                        );
+                    }
+                    wait_for_signal_or_timer(&mut signal_rx, UNAVAILABLE_WAIT_INTERVAL, cx).await;
                     continue;
                 }
 
-                if was_unavailable {
+                let route = info.route;
+                let route_tiers = tiers::tiers(route);
+                let mut pending_action = TierAction::None;
+
+                if current_route != Some(route) {
+                    drop_opt_background(&mut active);
+                    drop_opt_background(&mut probe);
+                    current_route = Some(route);
+                    policy = TierPolicy::new(route_tiers.len());
+                    degraded_notice = None;
+                    last_fault = None;
+                    notice = None;
+                    current_mode = desired_mode;
                     was_unavailable = false;
-                    cmio_failed_at = None;
-                    mjpeg_failed_at = None;
-                    scrcpy_failed_at = None;
-                    last_logged_camera_auth = None;
-                    in_poll_fallback = false;
-                }
+                    seen_recovery_seq = Some(recovery_seq);
+                    pending_action = policy.step(TierEvent::Start, started_at.elapsed());
+                } else if was_unavailable
+                    || seen_recovery_seq.is_some_and(|prev| prev != recovery_seq)
+                {
+                    was_unavailable = false;
+                    seen_recovery_seq = Some(recovery_seq);
+                    current_mode = desired_mode;
+                    drop_opt_background(&mut active);
+                    drop_opt_background(&mut probe);
+                    degraded_notice = None;
+                    last_fault = None;
+                    notice = None;
+                    pending_action = policy.step(TierEvent::Retry, started_at.elapsed());
+                } else {
+                    seen_recovery_seq = Some(recovery_seq);
 
-                // 1) Native zero-copy 60 FPS SCStream for iPhone Mirroring & iOS Simulator.
-                if matches!(
-                    info.platform,
-                    PhonePlatform::IphoneMirroring | PhonePlatform::IosSimulator
-                ) {
-                    // The capture's lock and the window lookup wait on
-                    // ScreenCaptureKit and WindowServer: never on the main
-                    // thread, where they stalled the UI every 800 ms.
-                    let (action, reconfig_target, stop_reason) = match window_cap.clone() {
-                        None => (WindowCapAction::Start, None, None),
-                        Some(cap) => {
-                            let info_bg = info.clone();
-                            cx.background_executor()
-                                .spawn(async move {
-                                    let (broken, current_wid, current_rect) = cap
-                                        .lock()
-                                        .map(|c| (c.is_broken(), c.window_id, c.source_rect))
-                                        .unwrap_or_else(|e| {
-                                            log::warn!(
-                                                "phone stream {}: window capture lock poisoned",
-                                                info_bg.id
-                                            );
-                                            let c = e.into_inner();
-                                            (c.is_broken(), c.window_id, c.source_rect)
-                                        });
-                                    let lookup = lookup_stream_window(&info_bg);
-                                    let action = window_cap_action(
-                                        broken,
-                                        current_wid,
-                                        current_rect,
-                                        &lookup,
-                                    );
-                                    let stop_reason = match &lookup {
-                                        StreamWindow::Invalid(why) => Some(why.clone()),
-                                        StreamWindow::NotFound if broken => {
-                                            Some("window disappeared after SCStream broke".into())
-                                        }
-                                        _ => None,
-                                    };
-                                    let target = match lookup {
-                                        StreamWindow::Unique(wid, rect) => Some((wid, rect)),
-                                        _ => None,
-                                    };
-                                    (action, target, stop_reason)
-                                })
-                                .await
-                        }
-                    };
+                    // 1) Apply Peek <-> Viewer mode transitions in place.
+                    if desired_mode != current_mode {
+                        let upgraded_to_viewer = current_mode == SurfaceMode::Peek
+                            && desired_mode == SurfaceMode::Viewer;
+                        current_mode = desired_mode;
 
-                    match action {
-                        WindowCapAction::StopAndPoll => {
-                            // Lookup became ambiguous (or the stream broke and
-                            // the window vanished): tear down the SCStream and
-                            // fall through to UDID-based polling immediately.
-                            log::warn!(
-                                "phone stream {}: stopping SCStream and falling back to polling ({})",
-                                info.id,
-                                stop_reason.as_deref().unwrap_or("window lookup invalid")
-                            );
-                            teardown_transport(&this, &id, generation, cx);
-                            has_transport = false;
-                            push_active = false;
-                        }
-                        WindowCapAction::Reconfigure => {
-                            let mut reconfigured = false;
-                            if let (Some(cap), Some((wid, source_rect))) =
-                                (window_cap, reconfig_target)
-                            {
-                                let target_px = target_window_pixels(source_rect, is_viewer);
-                                let fps = if is_viewer { 60 } else { 10 };
-                                let phone_id = id.clone();
-                                reconfigured = cx
-                                    .background_executor()
-                                    .spawn(async move {
-                                        let mut guard = cap.lock().unwrap_or_else(|e| {
-                                            log::warn!(
-                                                "phone stream {phone_id}: window capture lock poisoned during reconfigure"
-                                            );
-                                            e.into_inner()
-                                        });
-                                        if !guard.is_broken() && guard.window_id == wid {
-                                            match guard.reconfigure(target_px, source_rect, fps) {
-                                                Ok(()) => true,
-                                                Err(err) => {
-                                                    log::warn!(
-                                                        "phone stream {phone_id}: SCStream reconfigure failed ({err}); tearing down to restart"
-                                                    );
-                                                    false
-                                                }
-                                            }
-                                        } else {
-                                            false
-                                        }
-                                    })
-                                    .await;
-                            }
-                            if reconfigured {
-                                cx.background_executor()
-                                    .timer(Duration::from_millis(800))
-                                    .await;
-                                continue;
-                            }
-                            teardown_transport(&this, &id, generation, cx);
-                            has_transport = false;
-                            push_active = false;
-                        }
-                        WindowCapAction::Start => {
-                            let info_bg = info.clone();
-                            let latest_bg = latest.clone();
-                            let tx_bg = wake_tx.clone();
-                            let id_bg = id.clone();
-                            let started = cx
-                                .background_executor()
-                                .spawn(async move {
-                                    let (wid, source_rect) = match lookup_stream_window(&info_bg) {
-                                        StreamWindow::Unique(wid, rect) => (wid, rect),
-                                        StreamWindow::Invalid(why) => {
-                                            return Err(format!(
-                                                "phone window lookup unavailable or ambiguous ({why})"
-                                            ));
-                                        }
-                                        StreamWindow::NotFound => {
-                                            return Err("phone window not found".to_string());
-                                        }
-                                    };
-                                    let target_px = target_window_pixels(source_rect, is_viewer);
-                                    let fps = if is_viewer { 60 } else { 10 };
-                                    let latest_cb = latest_bg.clone();
-                                    WindowCapture::start(
-                                        wid,
-                                        target_px,
-                                        source_rect,
-                                        fps,
-                                        latest_bg,
-                                        expected_epoch,
-                                        move || {
-                                            if latest_cb
-                                                .wake_pending
-                                                .compare_exchange(
-                                                    false,
-                                                    true,
-                                                    Ordering::AcqRel,
-                                                    Ordering::Relaxed,
-                                                )
-                                                .is_ok()
-                                                && let Err(err) =
-                                                    tx_bg.unbounded_send(id_bg.clone())
-                                            {
-                                                latest_cb
-                                                    .wake_pending
-                                                    .store(false, Ordering::Release);
-                                                if let Some(suppressed) = WARN_WAKE_CLOSED
-                                                    .should_log(STREAM_WARN_INTERVAL)
-                                                {
-                                                    log::warn!(
-                                                        "phone stream {id_bg}: window wake channel send failed ({err}, suppressed={suppressed})"
-                                                    );
-                                                }
-                                            }
-                                        },
-                                    )
-                                })
-                                .await;
-
-                            match started {
-                                Ok(cap) => {
-                                    // A rejected capture must not drop on the main
-                                    // thread: `SCStream::stop_capture` blocks. It
-                                    // stays in `slot` until installed, and any
-                                    // leftover (also when the update never ran) is
-                                    // dropped on a background thread.
-                                    let slot = Arc::new(Mutex::new(Some(cap)));
-                                    let slot_in = slot.clone();
-                                    let status = this
-                                        .update(cx, |streams, _| {
-                                            let Some(entry) = streams.entries.get_mut(&id) else {
-                                                return InstallStatus::Gone;
-                                            };
-                                            if entry.generation != generation
-                                                || entry.wants.is_empty()
-                                            {
-                                                return InstallStatus::Gone;
-                                            }
-                                            if !entry.info.available
-                                                || entry.latest.epoch() != expected_epoch
-                                            {
-                                                return InstallStatus::Unavailable;
-                                            }
-                                            let Some(cap) = slot_in
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner())
-                                                .take()
-                                            else {
-                                                return InstallStatus::Gone;
-                                            };
-                                            if let Some(mut old) = entry.transport.take() {
-                                                old.stop_now();
-                                            }
-                                            let installed = cap.installed.clone();
-                                            let window_broken =
-                                                (cap.broken.clone(), cap.latest.clone());
-                                            entry.transport = Some(ActiveTransport {
-                                                stop: Arc::new(AtomicBool::new(false)),
-                                                push_active: Arc::new(AtomicBool::new(true)),
-                                                window_capture: Some(Arc::new(Mutex::new(cap))),
-                                                window_broken: Some(window_broken),
-                                                ios_capture: None,
-                                                ios_capture_halted: None,
-                                                scrcpy: None,
-                                                scrcpy_phone: None,
-                                                mjpeg: None,
-                                            });
-                                            installed.store(true, Ordering::Release);
-                                            InstallStatus::Installed
-                                        })
-                                        .unwrap_or(InstallStatus::Gone);
-                                    let leftover =
-                                        slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-                                    if let Some(cap) = leftover {
-                                        std::thread::spawn(move || drop(cap));
-                                    }
-                                    match status {
-                                        InstallStatus::Gone => break,
-                                        InstallStatus::Unavailable => continue,
-                                        InstallStatus::Installed => {
-                                            in_poll_fallback = false;
-                                            cx.background_executor()
-                                                .timer(Duration::from_millis(800))
-                                                .await;
-                                            continue;
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    if !super::is_test_phone(&info.id)
-                                        && let Some(suppressed) =
-                                            WARN_WINDOW_START.should_log(STREAM_WARN_INTERVAL)
-                                    {
-                                        log::warn!(
-                                            "phone stream {}: SCStream start failed ({err}); falling back to polling (suppressed={suppressed})",
-                                            info.id
-                                        );
-                                    }
-                                    if has_transport {
-                                        // Replacing a broken or retargeted SCStream
-                                        // failed (e.g. window became ambiguous): drop
-                                        // the stale transport and fall back to polling.
-                                        teardown_transport(&this, &id, generation, cx);
-                                        has_transport = false;
-                                        push_active = false;
-                                    }
-                                }
-                            }
-                        }
-                        WindowCapAction::Healthy => {
-                            // SCStream is healthy and pushing frames at 60 FPS!
-                            // Just sleep and periodically verify the window hasn't closed/recreated/resized.
-                            in_poll_fallback = false;
-                            cx.background_executor()
-                                .timer(Duration::from_millis(800))
-                                .await;
-                            continue;
-                        }
-                    }
-                }
-
-                // 2a) Tier 1 native macOS CoreMediaIO / AVFoundation 60 FPS
-                //     capture for local USB iPhones (zero WDA screenshot IPC).
-                if is_local_ios_usb(&info) {
-                    if let Some(cap) = ios_cap.clone() {
-                        let target_fps = cmio_fps(is_viewer);
-                        let serial_bg = info.serial.clone();
-                        let broken_reason = cx
-                            .background_executor()
-                            .spawn(async move {
-                                let mut guard = cap.lock().unwrap_or_else(|e| {
-                                    log::warn!(
-                                        "phone stream {serial_bg}: CoreMediaIO capture lock poisoned"
-                                    );
-                                    e.into_inner()
-                                });
-                                if guard.is_broken() {
-                                    Some(guard.broken_reason().unwrap_or_else(|| {
-                                        "CoreMediaIO capture session interrupted or disconnected"
-                                            .into()
-                                    }))
-                                } else {
-                                    guard.ensure_fps(target_fps);
-                                    None
-                                }
-                            })
-                            .await;
-                        if broken_reason.is_none() {
-                            in_poll_fallback = false;
-                            set_stream_notice(&this, &id, generation, None, cx);
-                            cx.background_executor()
-                                .timer(Duration::from_millis(600))
-                                .await;
-                            continue;
-                        }
-                        let reason = broken_reason.unwrap_or_else(|| {
-                            "CoreMediaIO capture session broke unexpectedly".into()
-                        });
-                        log::warn!(
-                            "phone stream {}: active CoreMediaIO capture broke ({reason}); falling back to WDA MJPEG",
-                            info.serial
-                        );
-                        set_stream_notice(
-                            &this,
-                            &id,
-                            generation,
-                            Some(PhoneStreamNotice::CmioUnavailable(reason)),
-                            cx,
-                        );
-                        cmio_failed_at = Some(Instant::now());
-                        teardown_transport(&this, &id, generation, cx);
-                        has_transport = false;
-                        push_active = false;
-                    } else {
-                        let auth = ios_capture::camera_auth_status();
-                        if auth != CameraAuth::Authorized {
-                            if auth == CameraAuth::NotDetermined && is_viewer {
-                                ios_capture::request_camera_access_once();
-                            }
-                            if last_logged_camera_auth != Some(auth) {
-                                log::warn!(
-                                    "phone stream {}: macOS Camera permission is {}; cannot use 60 FPS CoreMediaIO, falling back to WDA MJPEG",
-                                    info.serial,
-                                    auth.as_str()
-                                );
-                                last_logged_camera_auth = Some(auth);
-                            }
-                            set_stream_notice(
-                                &this,
-                                &id,
-                                generation,
-                                cmio_notice_for_auth(auth),
-                                cx,
-                            );
-                        } else {
-                            last_logged_camera_auth = None;
-                        }
-                        // Also promote an active MJPEG stream to 60 FPS CoreMediaIO
-                        // once the user grants Camera access (only if CMIO hasn't
-                        // already failed/backed off).
-                        let can_promote_mjpeg = has_transport
-                            && mjpeg.is_some()
-                            && auth == CameraAuth::Authorized
-                            && cmio_failed_at.is_none();
-                        let cmio_backoff_elapsed =
-                            cmio_failed_at.is_none_or(|t| t.elapsed() > Duration::from_secs(15));
-                        if auth == CameraAuth::Authorized
-                            && ((!has_transport && cmio_backoff_elapsed) || can_promote_mjpeg)
+                        if let Some(slot) = active.as_mut()
+                            && !apply_set_mode(slot, current_mode, cx).await
                         {
-                            let udid = info.serial.clone();
-                            let device_name = info.name.clone();
-                            let usb_count = ios_usb::connected_usb_count().max(1);
-                            let target_fps = cmio_fps(is_viewer);
-                            let installed = Arc::new(AtomicBool::new(false));
-                            let halted = Arc::new(AtomicBool::new(false));
-                            let push_arc = Arc::new(AtomicBool::new(false));
-                            let installed_cb = installed.clone();
-                            let halted_cb = halted.clone();
-                            let push_cb = push_arc.clone();
-                            let latest_cb = latest.clone();
-                            let wake_cb = wake_tx.clone();
-                            let id_cb = id.clone();
-
-                            let started = cx
-                                .background_executor()
-                                .spawn(async move {
-                                    IosUsbCapture::start(
-                                        &udid,
-                                        &device_name,
-                                        usb_count,
-                                        target_fps,
-                                        move |pb| {
-                                            if latest_cb.store_pb_if_active(
-                                                pb,
-                                                &installed_cb,
-                                                &halted_cb,
-                                                expected_epoch,
-                                            ) {
-                                                push_cb.store(true, Ordering::Relaxed);
-                                                if latest_cb
-                                                    .wake_pending
-                                                    .compare_exchange(
-                                                        false,
-                                                        true,
-                                                        Ordering::AcqRel,
-                                                        Ordering::Relaxed,
-                                                    )
-                                                    .is_ok()
-                                                    && let Err(err) =
-                                                        wake_cb.unbounded_send(id_cb.clone())
-                                                {
-                                                    latest_cb
-                                                        .wake_pending
-                                                        .store(false, Ordering::Release);
-                                                    if let Some(suppressed) = WARN_WAKE_CLOSED
-                                                        .should_log(STREAM_WARN_INTERVAL)
-                                                    {
-                                                        log::warn!(
-                                                            "phone stream {id_cb}: CMIO wake channel send failed ({err}, suppressed={suppressed})"
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        },
-                                    )
-                                })
+                            // Transport asked to reopen for the new mode.
+                            let tier_idx = slot.tier_idx;
+                            let tier_gen = slot.generation;
+                            drop_opt_background(&mut active);
+                            if let Some(tier) = route_tiers.get(tier_idx) {
+                                let open_res = open_tier_bg(
+                                    *tier,
+                                    &info,
+                                    latest.clone(),
+                                    expected_epoch,
+                                    wake_tx.clone(),
+                                    id.clone(),
+                                    current_mode,
+                                    cx,
+                                )
                                 .await;
-
-                            match started {
-                                Ok(cap) => {
-                                    let before = latest.count();
-                                    let cap_arc = Arc::new(Mutex::new(CmioCapture {
-                                        udid: info.serial.clone(),
-                                        inner: cap,
-                                        fps: target_fps,
-                                    }));
-                                    let slot = Arc::new(Mutex::new(Some(cap_arc.clone())));
-                                    let slot_in = slot.clone();
-                                    let status = this
-                                        .update(cx, |streams, _| {
-                                            let Some(entry) = streams.entries.get_mut(&id) else {
-                                                return InstallStatus::Gone;
-                                            };
-                                            if entry.generation != generation
-                                                || entry.wants.is_empty()
-                                            {
-                                                return InstallStatus::Gone;
+                                match open_res {
+                                    Ok((transport, sink)) => {
+                                        match check_entry_valid(
+                                            &this,
+                                            &id,
+                                            generation,
+                                            expected_epoch,
+                                            route,
+                                            cx,
+                                        ) {
+                                            ValidCheck::Valid => {
+                                                active = Some(TransportSlot {
+                                                    tier_idx,
+                                                    tier_name: tier.name,
+                                                    generation: tier_gen,
+                                                    transport: Some(transport),
+                                                    sink,
+                                                    live: false,
+                                                });
                                             }
-                                            if !entry.info.available
-                                                || entry.latest.epoch() != expected_epoch
-                                            {
-                                                return InstallStatus::Unavailable;
+                                            ValidCheck::Changed => {
+                                                sink.halt();
+                                                std::thread::spawn(move || drop(transport));
+                                                continue;
                                             }
-                                            let Some(cap) = slot_in
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner())
-                                                .take()
-                                            else {
-                                                return InstallStatus::Gone;
-                                            };
-                                            if let Some(mut old) = entry.transport.take() {
-                                                old.stop_now();
+                                            ValidCheck::Gone => {
+                                                sink.halt();
+                                                std::thread::spawn(move || drop(transport));
+                                                break;
                                             }
-                                            entry.transport = Some(ActiveTransport {
-                                                stop: Arc::new(AtomicBool::new(false)),
-                                                push_active: push_arc.clone(),
-                                                window_capture: None,
-                                                window_broken: None,
-                                                ios_capture: Some(cap),
-                                                ios_capture_halted: Some((
-                                                    halted.clone(),
-                                                    latest.clone(),
-                                                )),
-                                                scrcpy: None,
-                                                scrcpy_phone: None,
-                                                mjpeg: None,
-                                            });
-                                            installed.store(true, Ordering::Release);
-                                            InstallStatus::Installed
-                                        })
-                                        .unwrap_or(InstallStatus::Gone);
-                                    if let Some(leftover) =
-                                        slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-                                    {
-                                        std::thread::spawn(move || {
-                                            let mut g = leftover
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner());
-                                            g.stop();
-                                            drop(g);
-                                            drop(leftover);
-                                        });
-                                    }
-                                    match status {
-                                        InstallStatus::Gone => break,
-                                        InstallStatus::Unavailable => continue,
-                                        InstallStatus::Installed => {}
-                                    }
-
-                                    // 2.0s first-frame watchdog: if the iPhone is
-                                    // locked, idle, or CoreMediaIO is blocked, fall
-                                    // back loudly to Tier 2 WDA MJPEG.
-                                    let deadline = Instant::now() + Duration::from_secs(2);
-                                    let mut cmio_ready = false;
-                                    let mut cmio_gone = false;
-                                    let mut cmio_broken_reason: Option<String> = None;
-                                    while Instant::now() < deadline {
-                                        if latest.count() > before
-                                            || push_arc.load(Ordering::Relaxed)
-                                        {
-                                            cmio_ready = true;
-                                            break;
                                         }
-                                        let still_ours = this
-                                            .read_with(cx, |streams, _| {
-                                                streams.entries.get(&id).is_some_and(|e| {
-                                                    e.generation == generation
-                                                        && !e.wants.is_empty()
-                                                        && e.transport.as_ref().is_some_and(|t| {
-                                                            Arc::ptr_eq(&t.push_active, &push_arc)
-                                                        })
-                                                })
-                                            })
-                                            .unwrap_or(false);
-                                        if !still_ours {
-                                            cmio_gone = true;
-                                            break;
-                                        }
-                                        let broken_state = cap_arc
-                                            .lock()
-                                            .map(|g| {
-                                                g.is_broken().then(|| {
-                                                    g.broken_reason().unwrap_or_else(|| {
-                                                        "CoreMediaIO capture interrupted before first frame"
-                                                            .into()
-                                                    })
-                                                })
-                                            })
-                                            .unwrap_or_else(|_| {
-                                                Some("CoreMediaIO capture lock poisoned".into())
-                                            });
-                                        if let Some(reason) = broken_state {
-                                            cmio_broken_reason = Some(reason);
-                                            break;
-                                        }
-                                        cx.background_executor()
-                                            .timer(Duration::from_millis(40))
-                                            .await;
                                     }
-                                    if cmio_gone {
-                                        break;
-                                    }
-                                    if cmio_ready || latest.count() > before {
-                                        in_poll_fallback = false;
-                                        set_stream_notice(&this, &id, generation, None, cx);
-                                        continue;
-                                    }
-                                    let notice = if let Some(reason) = cmio_broken_reason {
-                                        log::warn!(
-                                            "phone stream {}: CoreMediaIO capture broke before first frame ({reason}); falling back to WDA MJPEG",
-                                            info.serial
+                                    Err(fault) => {
+                                        log::debug!(
+                                            "phone stream {id}: tier {} reopen fault: {}",
+                                            tier.name,
+                                            fault.detail
                                         );
-                                        PhoneStreamNotice::CmioUnavailable(reason)
-                                    } else {
-                                        log::warn!(
-                                            "phone stream {}: CoreMediaIO capture sent no frame within 2s (phone may be locked or idle); falling back to WDA MJPEG",
-                                            info.serial
+                                        if tier_idx == 0 {
+                                            degraded_notice = fault.notice.clone();
+                                        }
+                                        last_fault = Some(fault);
+                                        pending_action = policy.step(
+                                            TierEvent::Fault {
+                                                generation: tier_gen,
+                                            },
+                                            started_at.elapsed(),
                                         );
-                                        PhoneStreamNotice::CmioNoFramesTimeout
-                                    };
-                                    set_stream_notice(&this, &id, generation, Some(notice), cx);
-                                    cmio_failed_at = Some(Instant::now());
-                                    teardown_transport(&this, &id, generation, cx);
-                                    has_transport = false;
-                                    push_active = false;
-                                    mjpeg = None;
-                                }
-                                Err(err) => {
-                                    log::warn!(
-                                        "phone stream {}: CoreMediaIO capture unavailable ({:?}: {}); falling back to WDA MJPEG",
-                                        info.serial,
-                                        err.kind,
-                                        err.message
-                                    );
-                                    set_stream_notice(
-                                        &this,
-                                        &id,
-                                        generation,
-                                        Some(cmio_notice_for_error(&err)),
-                                        cx,
-                                    );
-                                    cmio_failed_at = Some(Instant::now());
+                                    }
                                 }
                             }
                         }
+
+                        if let Some(slot) = probe.as_mut()
+                            && !apply_set_mode(slot, current_mode, cx).await
+                        {
+                            let probe_gen = slot.generation;
+                            drop_opt_background(&mut probe);
+                            if pending_action == TierAction::None {
+                                pending_action = policy.step(
+                                    TierEvent::Fault {
+                                        generation: probe_gen,
+                                    },
+                                    started_at.elapsed(),
+                                );
+                            }
+                        }
+
+                        if pending_action == TierAction::None
+                            && upgraded_to_viewer
+                            && policy.is_degraded()
+                            && degraded_notice == Some(PhoneStreamNotice::CameraPermissionPending)
+                        {
+                            pending_action =
+                                policy.step(TierEvent::PromoteNow, started_at.elapsed());
+                        }
+                    }
+
+                    // 2) Poll active transport health off the main thread.
+                    if pending_action == TierAction::None
+                        && let Some(slot) = active.as_mut()
+                    {
+                        match poll_health(slot, cx).await {
+                            StreamHealth::Starting => {
+                                slot.live = false;
+                            }
+                            StreamHealth::Live => {
+                                let was_live = slot.live;
+                                slot.live = true;
+                                if !was_live {
+                                    if slot.tier_idx == 0 {
+                                        degraded_notice = None;
+                                        notice = None;
+                                    } else {
+                                        notice = degraded_notice.clone();
+                                    }
+                                    pending_action = policy.step(
+                                        TierEvent::Live {
+                                            generation: slot.generation,
+                                        },
+                                        started_at.elapsed(),
+                                    );
+                                }
+                            }
+                            StreamHealth::Ended(fault) => {
+                                let tier_idx = slot.tier_idx;
+                                let tier_name = slot.tier_name;
+                                let tier_gen = slot.generation;
+                                log::debug!(
+                                    "phone stream {id}: active tier {tier_name} ended: {}",
+                                    fault.detail
+                                );
+                                drop_opt_background(&mut active);
+                                if tier_idx == 0 {
+                                    degraded_notice = fault.notice.clone();
+                                }
+                                last_fault = Some(fault);
+                                pending_action = policy.step(
+                                    TierEvent::Fault {
+                                        generation: tier_gen,
+                                    },
+                                    started_at.elapsed(),
+                                );
+                            }
+                        }
+                    }
+
+                    // 3) Poll promotion probe health if one is in flight.
+                    if pending_action == TierAction::None
+                        && let Some(slot) = probe.as_mut()
+                    {
+                        match poll_health(slot, cx).await {
+                            StreamHealth::Starting => {}
+                            StreamHealth::Live => {
+                                slot.live = true;
+                                pending_action = policy.step(
+                                    TierEvent::Live {
+                                        generation: slot.generation,
+                                    },
+                                    started_at.elapsed(),
+                                );
+                            }
+                            StreamHealth::Ended(fault) => {
+                                let probe_gen = slot.generation;
+                                let tier_name = slot.tier_name;
+                                log::debug!(
+                                    "phone stream {id}: promotion probe {tier_name} ended: {}",
+                                    fault.detail
+                                );
+                                drop_opt_background(&mut probe);
+                                if fault.notice.is_some() {
+                                    degraded_notice = fault.notice.clone();
+                                    notice = degraded_notice.clone();
+                                }
+                                last_fault = Some(fault);
+                                pending_action = policy.step(
+                                    TierEvent::Fault {
+                                        generation: probe_gen,
+                                    },
+                                    started_at.elapsed(),
+                                );
+                            }
+                        }
+                    }
+
+                    // 4) Drive policy timers (15 s promotion / unavailable retry).
+                    if pending_action == TierAction::None {
+                        let ev = if policy.state() == TierState::Idle && !route_tiers.is_empty() {
+                            TierEvent::Start
+                        } else {
+                            TierEvent::Tick
+                        };
+                        pending_action = policy.step(ev, started_at.elapsed());
                     }
                 }
 
-                // 2b) Tier 2 decoupled async WDA MJPEG stream (port 9100) for
-                //     real iOS USB (fallback) and remote TCP iOS devices.
-                //     Real iOS devices never fall back to Tier 3 HTTP `/screenshot`
-                //     polling (which stalls WDA's main queue).
-                if info.platform == PhonePlatform::IosUsb && !super::is_test_phone(&info.id) {
-                    let is_local_usb = is_local_ios_usb(&info);
-                    let desired_dim = mjpeg_max_dim(is_viewer);
-                    let backoff_elapsed =
-                        mjpeg_failed_at.is_none_or(|t| t.elapsed() > Duration::from_secs(15));
-                    let action = mjpeg_action(
-                        mjpeg.as_ref().map(|m| m.max_dim),
-                        mjpeg.as_ref().is_some_and(|m| m.ended),
-                        desired_dim,
-                        backoff_elapsed,
-                    );
-                    let max_dim = match action {
-                        MjpegAction::Keep => None,
-                        MjpegAction::CleanupAndBackoff => {
-                            let reason = mjpeg
-                                .as_ref()
-                                .and_then(|m| {
-                                    m.last_error
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .clone()
-                                })
-                                .unwrap_or_else(|| "WDA MJPEG stream closed".to_string());
-                            log::warn!(
-                                "phone stream {}: WDA MJPEG stream ended ({reason}); backing off 15s (HTTP /screenshot polling disabled)",
-                                info.serial
-                            );
-                            let auth = if is_local_usb {
-                                ios_capture::camera_auth_status()
-                            } else {
-                                CameraAuth::Authorized
+                // 5) Execute TierPolicy actions (bounded so multi-tier fallbacks
+                //    open tier+1 immediately without sleeping between failures).
+                let mut exit_supervisor = false;
+                let mut restart_loop = false;
+                let max_steps = route_tiers.len().saturating_add(3);
+                for _ in 0..max_steps {
+                    match pending_action {
+                        TierAction::None => break,
+                        TierAction::Open {
+                            tier: tier_idx,
+                            generation: tier_gen,
+                        } => {
+                            drop_opt_background(&mut active);
+                            drop_opt_background(&mut probe);
+                            let Some(tier) = route_tiers.get(tier_idx).copied() else {
+                                break;
                             };
-                            set_stream_notice(
+                            let open_res = open_tier_bg(
+                                tier,
+                                &info,
+                                latest.clone(),
+                                expected_epoch,
+                                wake_tx.clone(),
+                                id.clone(),
+                                current_mode,
+                                cx,
+                            )
+                            .await;
+
+                            let valid = check_entry_valid(
                                 &this,
                                 &id,
                                 generation,
-                                Some(ios_stream_unavailable_notice(
-                                    is_local_usb,
-                                    auth,
-                                    Some(&reason),
-                                )),
+                                expected_epoch,
+                                route,
                                 cx,
                             );
-                            mjpeg_failed_at = Some(Instant::now());
-                            teardown_transport(&this, &id, generation, cx);
-                            has_transport = false;
-                            push_active = false;
-                            None
-                        }
-                        MjpegAction::Start { max_dim } => Some(max_dim),
-                    };
-                    if let Some(max_dim) = max_dim
-                        && !has_transport
-                    {
-                        let udid = info.serial.clone();
-                        let stop = Arc::new(AtomicBool::new(false));
-                        let push_arc = Arc::new(AtomicBool::new(false));
-                        let ended = Arc::new(AtomicBool::new(false));
-                        let max_dim_arc = Arc::new(AtomicU32::new(max_dim));
-                        let latest_jpeg = Arc::new(LatestJpeg::new());
-                        let stop_notify = Arc::new(Notify::new());
-                        let last_error = Arc::new(Mutex::new(None));
 
-                        let guard = MjpegEndGuard {
-                            ended: ended.clone(),
-                            push_active: push_arc.clone(),
-                            stop: stop.clone(),
-                            stop_notify: stop_notify.clone(),
-                            latest_jpeg: latest_jpeg.clone(),
-                        };
-                        let sink = FrameSink {
-                            latest: latest.clone(),
-                            expected_epoch,
-                            wake_tx: wake_tx.clone(),
-                            phone_id: id.clone(),
-                        };
-
-                        let status = this
-                            .update(cx, |streams, _| {
-                                let Some(entry) = streams.entries.get_mut(&id) else {
-                                    return InstallStatus::Gone;
-                                };
-                                if entry.generation != generation || entry.wants.is_empty() {
-                                    return InstallStatus::Gone;
+                            match valid {
+                                ValidCheck::Gone => {
+                                    if let Ok((transport, sink)) = open_res {
+                                        sink.halt();
+                                        std::thread::spawn(move || drop(transport));
+                                    }
+                                    exit_supervisor = true;
+                                    break;
                                 }
-                                if !entry.info.available || entry.latest.epoch() != expected_epoch {
-                                    return InstallStatus::Unavailable;
+                                ValidCheck::Changed => {
+                                    if let Ok((transport, sink)) = open_res {
+                                        sink.halt();
+                                        std::thread::spawn(move || drop(transport));
+                                    }
+                                    restart_loop = true;
+                                    break;
                                 }
-                                entry.transport = Some(ActiveTransport {
-                                    stop: stop.clone(),
-                                    push_active: push_arc.clone(),
-                                    window_capture: None,
-                                    window_broken: None,
-                                    ios_capture: None,
-                                    ios_capture_halted: None,
-                                    scrcpy: None,
-                                    scrcpy_phone: None,
-                                    mjpeg: Some(MjpegState {
-                                        max_dim: max_dim_arc.clone(),
-                                        ended: ended.clone(),
-                                        latest_jpeg: latest_jpeg.clone(),
-                                        stop_notify: stop_notify.clone(),
-                                        last_error: last_error.clone(),
-                                    }),
-                                });
-                                InstallStatus::Installed
-                            })
-                            .unwrap_or(InstallStatus::Gone);
-                        match status {
-                            InstallStatus::Gone => break,
-                            InstallStatus::Unavailable => continue,
-                            InstallStatus::Installed => {}
+                                ValidCheck::Valid => {}
+                            }
+
+                            match open_res {
+                                Ok((transport, sink)) => {
+                                    let mut slot = TransportSlot {
+                                        tier_idx,
+                                        tier_name: tier.name,
+                                        generation: tier_gen,
+                                        transport: Some(transport),
+                                        sink,
+                                        live: false,
+                                    };
+                                    match poll_health(&mut slot, cx).await {
+                                        StreamHealth::Live => {
+                                            slot.live = true;
+                                            if tier_idx == 0 {
+                                                degraded_notice = None;
+                                                notice = None;
+                                            } else {
+                                                notice = degraded_notice.clone();
+                                            }
+                                            active = Some(slot);
+                                            pending_action = policy.step(
+                                                TierEvent::Live {
+                                                    generation: tier_gen,
+                                                },
+                                                started_at.elapsed(),
+                                            );
+                                        }
+                                        StreamHealth::Starting => {
+                                            if tier_idx > 0 {
+                                                notice = degraded_notice.clone();
+                                            }
+                                            active = Some(slot);
+                                            pending_action = TierAction::None;
+                                        }
+                                        StreamHealth::Ended(fault) => {
+                                            log::debug!(
+                                                "phone stream {id}: tier {} ended immediately after open: {}",
+                                                tier.name,
+                                                fault.detail
+                                            );
+                                            slot.drop_background();
+                                            if tier_idx == 0 {
+                                                degraded_notice = fault.notice.clone();
+                                            }
+                                            last_fault = Some(fault);
+                                            pending_action = policy.step(
+                                                TierEvent::Fault {
+                                                    generation: tier_gen,
+                                                },
+                                                started_at.elapsed(),
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(fault) => {
+                                    log::debug!(
+                                        "phone stream {id}: tier {} open fault: {}",
+                                        tier.name,
+                                        fault.detail
+                                    );
+                                    if tier_idx == 0 {
+                                        degraded_notice = fault.notice.clone();
+                                    }
+                                    last_fault = Some(fault);
+                                    pending_action = policy.step(
+                                        TierEvent::Fault {
+                                            generation: tier_gen,
+                                        },
+                                        started_at.elapsed(),
+                                    );
+                                }
+                            }
                         }
-
-                        spawn_wda_mjpeg_pipeline(
-                            udid,
-                            max_dim_arc,
-                            stop,
-                            stop_notify,
-                            push_arc,
-                            latest_jpeg,
-                            last_error.clone(),
-                            sink,
-                            guard,
-                        );
-
-                        // Wait up to 2.0s while `!ended` for MJPEG to connect
-                        // (800ms connect timeout) and deliver its first frame,
-                        // returning early if the worker exits or a frame arrives.
-                        let before = latest.count();
-                        let deadline = Instant::now() + Duration::from_secs(2);
-                        let mut mjpeg_ready = false;
-                        let mut mjpeg_gone = false;
-                        while Instant::now() < deadline {
-                            if latest.count() > before {
-                                mjpeg_ready = true;
+                        TierAction::Promote {
+                            tier: tier_idx,
+                            generation: probe_gen,
+                        } => {
+                            drop_opt_background(&mut probe);
+                            let Some(tier) = route_tiers.get(tier_idx).copied() else {
                                 break;
-                            }
-                            let wait_state = this
-                                .read_with(cx, |streams, _| {
-                                    let Some(entry) = streams.entries.get(&id) else {
-                                        return MjpegWaitState::Gone;
-                                    };
-                                    if entry.generation != generation || entry.wants.is_empty() {
-                                        return MjpegWaitState::Gone;
-                                    }
-                                    let Some(t) = entry.transport.as_ref() else {
-                                        return MjpegWaitState::Gone;
-                                    };
-                                    if t.push_active.load(Ordering::Relaxed) {
-                                        MjpegWaitState::Ready
-                                    } else if t
-                                        .mjpeg
-                                        .as_ref()
-                                        .is_none_or(|m| m.ended.load(Ordering::Relaxed))
-                                    {
-                                        MjpegWaitState::Ended
-                                    } else {
-                                        MjpegWaitState::Waiting
-                                    }
-                                })
-                                .unwrap_or(MjpegWaitState::Gone);
-                            match wait_state {
-                                MjpegWaitState::Ready => {
-                                    mjpeg_ready = true;
-                                    break;
-                                }
-                                MjpegWaitState::Gone => {
-                                    mjpeg_gone = true;
-                                    break;
-                                }
-                                MjpegWaitState::Ended => break,
-                                MjpegWaitState::Waiting => {}
-                            }
-                            cx.background_executor()
-                                .timer(Duration::from_millis(40))
-                                .await;
-                        }
-                        if mjpeg_gone {
-                            break;
-                        }
-                        if mjpeg_ready || latest.count() > before {
-                            in_poll_fallback = false;
-                            // Remote TCP iPhones have no CoreMediaIO tier, so a
-                            // healthy MJPEG stream clears any prior unavailable notice.
-                            if !is_local_usb {
-                                set_stream_notice(&this, &id, generation, None, cx);
-                            }
-                            continue;
-                        }
-                        // Port 9100 didn't stream; surface explicit notice and
-                        // back off 15s (never fall back to HTTP `/screenshot` polling).
-                        let reason = last_error
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone()
-                            .unwrap_or_else(|| {
-                                "WDA MJPEG port 9100 produced no frame within 2s".to_string()
-                            });
-                        log::warn!(
-                            "phone stream {}: WDA MJPEG unavailable ({reason}); backing off 15s (HTTP /screenshot polling disabled)",
-                            info.serial
-                        );
-                        let auth = if is_local_usb {
-                            ios_capture::camera_auth_status()
-                        } else {
-                            CameraAuth::Authorized
-                        };
-                        set_stream_notice(
-                            &this,
-                            &id,
-                            generation,
-                            Some(ios_stream_unavailable_notice(
-                                is_local_usb,
-                                auth,
-                                Some(&reason),
-                            )),
-                            cx,
-                        );
-                        mjpeg_failed_at = Some(Instant::now());
-                        teardown_transport(&this, &id, generation, cx);
-                        push_active = false;
-                    }
-                    // Real iOS devices never enter Tier 3 HTTP `/screenshot`
-                    // polling: wait cleanly for retry backoff, Camera TCC
-                    // approval, or a manual Retry.
-                    if !push_active {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(500))
+                            };
+                            let open_res = open_tier_bg(
+                                tier,
+                                &info,
+                                latest.clone(),
+                                expected_epoch,
+                                wake_tx.clone(),
+                                id.clone(),
+                                current_mode,
+                                cx,
+                            )
                             .await;
-                        continue;
-                    }
-                }
 
-                // 3) scrcpy-server H.264 stream for Android, decoded by VideoToolbox.
-                if info.platform == PhonePlatform::Android && !super::is_test_phone(&info.id) {
-                    if scrcpy_ended {
-                        // The phone went away or the server died: poll, and
-                        // try again after the back-off.
-                        log::warn!(
-                            "phone stream {}: scrcpy session ended; backing off 15s and falling back to screencap polling",
-                            info.serial
-                        );
-                        scrcpy_failed_at = Some(Instant::now());
-                        teardown_transport(&this, &id, generation, cx);
-                        has_transport = false;
-                        push_active = false;
-                    }
-                    if !has_transport
-                        && scrcpy_failed_at.is_none_or(|t| t.elapsed() > Duration::from_secs(15))
-                    {
-                        let sink = FrameSink {
-                            latest: latest.clone(),
-                            expected_epoch,
-                            wake_tx: wake_tx.clone(),
-                            phone_id: id.clone(),
-                        };
-                        match start_scrcpy(&this, generation, &info, sink, cx).await {
-                            ScrcpyStart::Streaming => {
-                                in_poll_fallback = false;
-                                continue;
+                            let valid = check_entry_valid(
+                                &this,
+                                &id,
+                                generation,
+                                expected_epoch,
+                                route,
+                                cx,
+                            );
+
+                            match valid {
+                                ValidCheck::Gone => {
+                                    if let Ok((transport, sink)) = open_res {
+                                        sink.halt();
+                                        std::thread::spawn(move || drop(transport));
+                                    }
+                                    exit_supervisor = true;
+                                    break;
+                                }
+                                ValidCheck::Changed => {
+                                    if let Ok((transport, sink)) = open_res {
+                                        sink.halt();
+                                        std::thread::spawn(move || drop(transport));
+                                    }
+                                    restart_loop = true;
+                                    break;
+                                }
+                                ValidCheck::Valid => {}
                             }
-                            ScrcpyStart::Unavailable => continue,
-                            ScrcpyStart::Gone => break,
-                            ScrcpyStart::Failed => scrcpy_failed_at = Some(Instant::now()),
+
+                            match open_res {
+                                Ok((transport, sink)) => {
+                                    let mut slot = TransportSlot {
+                                        tier_idx,
+                                        tier_name: tier.name,
+                                        generation: probe_gen,
+                                        transport: Some(transport),
+                                        sink,
+                                        live: false,
+                                    };
+                                    match poll_health(&mut slot, cx).await {
+                                        StreamHealth::Live => {
+                                            slot.live = true;
+                                            probe = Some(slot);
+                                            pending_action = policy.step(
+                                                TierEvent::Live {
+                                                    generation: probe_gen,
+                                                },
+                                                started_at.elapsed(),
+                                            );
+                                        }
+                                        StreamHealth::Starting => {
+                                            probe = Some(slot);
+                                            pending_action = TierAction::None;
+                                        }
+                                        StreamHealth::Ended(fault) => {
+                                            log::debug!(
+                                                "phone stream {id}: promotion probe {} ended immediately: {}",
+                                                tier.name,
+                                                fault.detail
+                                            );
+                                            slot.drop_background();
+                                            if fault.notice.is_some() {
+                                                degraded_notice = fault.notice.clone();
+                                                notice = degraded_notice.clone();
+                                            }
+                                            last_fault = Some(fault);
+                                            pending_action = policy.step(
+                                                TierEvent::Fault {
+                                                    generation: probe_gen,
+                                                },
+                                                started_at.elapsed(),
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(fault) => {
+                                    log::debug!(
+                                        "phone stream {id}: promotion probe {} open fault: {}",
+                                        tier.name,
+                                        fault.detail
+                                    );
+                                    if fault.notice.is_some() {
+                                        degraded_notice = fault.notice.clone();
+                                        notice = degraded_notice.clone();
+                                    }
+                                    last_fault = Some(fault);
+                                    pending_action = policy.step(
+                                        TierEvent::Fault {
+                                            generation: probe_gen,
+                                        },
+                                        started_at.elapsed(),
+                                    );
+                                }
+                            }
+                        }
+                        TierAction::CommitPromotion { .. } => {
+                            drop_opt_background(&mut active);
+                            active = probe.take();
+                            degraded_notice = None;
+                            notice = None;
+                            pending_action = TierAction::None;
+                        }
+                        TierAction::DropActiveKeepProbe { .. } => {
+                            drop_opt_background(&mut active);
+                            active = probe.take();
+                            pending_action = TierAction::None;
+                        }
+                        TierAction::Unavailable { .. } => {
+                            drop_opt_background(&mut active);
+                            drop_opt_background(&mut probe);
+                            notice = combine_unavailable_notice(
+                                degraded_notice.as_ref(),
+                                last_fault.as_ref(),
+                            );
+                            pending_action = TierAction::None;
                         }
                     }
                 }
 
-                if push_active {
-                    in_poll_fallback = false;
-                    cx.background_executor()
-                        .timer(Duration::from_millis(600))
-                        .await;
+                if exit_supervisor {
+                    break;
+                }
+                if restart_loop {
                     continue;
                 }
 
-                // 4) Polling fallback (Android screencap, macOS window capture
-                //    fallback, and synthetic test phones — never real IosUsb):
-                if !in_poll_fallback && !super::is_test_phone(&info.id) {
-                    in_poll_fallback = true;
-                    log::warn!(
-                        "phone stream {} ({:?}): entering screenshot polling fallback",
-                        info.id,
-                        info.platform
-                    );
-                }
-                let max_dim = if is_viewer { 1080 } else { 420 };
-                let info_bg = info.clone();
-                let sink = FrameSink {
-                    latest: latest.clone(),
-                    expected_epoch,
-                    wake_tx: wake_tx.clone(),
-                    phone_id: id.clone(),
+                // 6) Publish latest supervisor snapshot to `PhoneEntry`.
+                let status = SupervisorStatus {
+                    active_tier: active.as_ref().map(|s| s.tier_name),
+                    active_live: active
+                        .as_ref()
+                        .is_some_and(|s| s.live && tiers::is_push_tier(s.tier_name)),
+                    unavailable: policy.is_unavailable(),
+                    notice: notice.clone(),
                 };
-                cx.background_executor()
-                    .spawn(async move {
-                        let decoded = match info_bg.platform {
-                            PhonePlatform::Android => {
-                                android::capture_pixel_buffer(&info_bg.serial, Some(max_dim))
-                            }
-                            _ => super::capture(&info_bg).and_then(|shot| {
-                                frame::decode_to_pixel_buffer(&shot.png, Some(max_dim))
-                            }),
-                        };
-                        match decoded {
-                            Ok((pb, _, _)) => {
-                                sink.publish(pb);
-                            }
-                            Err(err) => {
-                                log::warn!(
-                                    "phone stream {} ({:?}): fallback screenshot capture/decode failed: {err}",
-                                    info_bg.id,
-                                    info_bg.platform
-                                );
-                            }
-                        }
-                    })
-                    .await;
+                if !sync_entry_status(&this, &id, generation, status, cx) {
+                    break;
+                }
 
-                cx.background_executor()
-                    .timer(Duration::from_millis(min_ms.max(60)))
-                    .await;
+                // 7) Sleep until the next poll interval or immediate wake signal.
+                let any_starting = active.as_ref().is_some_and(|s| !s.live)
+                    || probe.as_ref().is_some_and(|s| !s.live);
+                let sleep_dur = if any_starting {
+                    STARTING_POLL_INTERVAL
+                } else {
+                    LIVE_POLL_INTERVAL
+                };
+                wait_for_signal_or_timer(&mut signal_rx, sleep_dur, cx).await;
             }
+
+            drop_opt_background(&mut active);
+            drop_opt_background(&mut probe);
         })
         .detach();
     }
 }
 
-/// Update the phone's user-visible degraded-capture notice and notify the Viewer
-/// whenever the notice actually changes.
-fn set_stream_notice(
+enum ValidCheck {
+    Valid,
+    Changed,
+    Gone,
+}
+
+fn check_entry_valid(
     this: &WeakEntity<PhoneStreams>,
     id: &PhoneId,
     generation: u64,
-    notice: Option<PhoneStreamNotice>,
+    expected_epoch: u64,
+    route: PhoneRoute,
+    cx: &mut gpui::AsyncApp,
+) -> ValidCheck {
+    this.read_with(cx, |streams, _| {
+        let Some(entry) = streams.entries.get(id) else {
+            return ValidCheck::Gone;
+        };
+        if entry.generation != generation || entry.wants.is_empty() {
+            return ValidCheck::Gone;
+        }
+        if !entry.info.as_ref().is_some_and(|i| i.available)
+            || entry.latest.epoch() != expected_epoch
+            || entry.info.as_ref().map(|i| i.route) != Some(route)
+        {
+            return ValidCheck::Changed;
+        }
+        ValidCheck::Valid
+    })
+    .unwrap_or(ValidCheck::Gone)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_tier_bg(
+    tier: StreamTier,
+    info: &PhoneInfo,
+    latest: Arc<LatestPhoneFrame>,
+    expected_epoch: u64,
+    wake_tx: mpsc::UnboundedSender<PhoneId>,
+    phone_id: PhoneId,
+    mode: SurfaceMode,
+    cx: &mut gpui::AsyncApp,
+) -> Result<(Box<dyn StreamTransport>, FrameSink), StreamFault> {
+    let info_bg = info.clone();
+    let sink = FrameSink::new(latest, expected_epoch, wake_tx, phone_id);
+    let sink_handle = sink.clone();
+    let open_fn = tier.open;
+    let res = cx
+        .background_executor()
+        .spawn(async move { (open_fn)(&info_bg, StreamCtx { sink, mode }) })
+        .await;
+    match res {
+        Ok(transport) => Ok((transport, sink_handle)),
+        Err(fault) => {
+            sink_handle.halt();
+            Err(fault)
+        }
+    }
+}
+
+async fn poll_health(slot: &mut TransportSlot, cx: &mut gpui::AsyncApp) -> StreamHealth {
+    let Some(mut transport) = slot.transport.take() else {
+        return StreamHealth::Ended(StreamFault {
+            notice: None,
+            detail: "stream transport missing".into(),
+        });
+    };
+    let (transport, health) = cx
+        .background_executor()
+        .spawn(async move {
+            let health = transport.health();
+            (transport, health)
+        })
+        .await;
+    slot.transport = Some(transport);
+    health
+}
+
+async fn apply_set_mode(
+    slot: &mut TransportSlot,
+    mode: SurfaceMode,
+    cx: &mut gpui::AsyncApp,
+) -> bool {
+    let Some(mut transport) = slot.transport.take() else {
+        return false;
+    };
+    let (transport, ok) = cx
+        .background_executor()
+        .spawn(async move {
+            let ok = transport.set_mode(mode);
+            (transport, ok)
+        })
+        .await;
+    slot.transport = Some(transport);
+    ok
+}
+
+async fn wait_for_signal_or_timer(
+    signal_rx: &mut mpsc::UnboundedReceiver<()>,
+    dur: Duration,
     cx: &mut gpui::AsyncApp,
 ) {
-    let _ = this.update(cx, |streams, cx| {
-        if let Some(entry) = streams.entries.get_mut(id)
-            && entry.generation == generation
-            && entry.notice != notice
-        {
-            entry.notice = notice;
+    let timer = pin!(cx.background_executor().timer(dur));
+    let sig = pin!(signal_rx.next());
+    let _ = futures::future::select(sig, timer).await;
+    while signal_rx.try_recv().is_ok() {}
+}
+
+/// Synchronize active tier, liveness, unavailability, and notice onto
+/// `PhoneEntry`. Returns `false` if this supervisor generation is no longer
+/// active.
+fn sync_entry_status(
+    this: &WeakEntity<PhoneStreams>,
+    id: &PhoneId,
+    generation: u64,
+    status: SupervisorStatus,
+    cx: &mut gpui::AsyncApp,
+) -> bool {
+    this.update(cx, |streams, cx| {
+        let Some(entry) = streams.entries.get_mut(id) else {
+            return false;
+        };
+        if entry.generation != generation || entry.wants.is_empty() {
+            return false;
+        }
+        entry.active_tier = status.active_tier;
+        entry.active_live = status.active_live;
+        entry.unavailable = status.unavailable;
+        if entry.notice != status.notice {
+            entry.notice = status.notice;
             cx.emit(PhoneFrame(id.clone()));
             cx.notify();
         }
-    });
-}
-
-/// Stop and remove the phone's transport, unless a newer supervisor owns it.
-fn teardown_transport(
-    this: &WeakEntity<PhoneStreams>,
-    id: &PhoneId,
-    generation: u64,
-    cx: &mut gpui::AsyncApp,
-) {
-    let _ = this.update(cx, |streams, _| {
-        if let Some(entry) = streams.entries.get_mut(id)
-            && entry.generation == generation
-            && let Some(mut t) = entry.transport.take()
-        {
-            t.stop_now();
-        }
-    });
-}
-
-enum ScrcpyStart {
-    /// The session runs and delivered its first frame.
-    Streaming,
-    /// Nobody wants the phone any more.
-    Gone,
-    /// Phone became unavailable while starting; wait without backoff penalty.
-    Unavailable,
-    /// The server didn't start or stream; poll instead.
-    Failed,
-}
-
-const SCRCPY_RESET_AFTER: Duration = Duration::from_secs(3);
-const SCRCPY_FIRST_FRAME_DEADLINE: Duration = Duration::from_secs(6);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ScrcpyWaitAction {
-    Wait,
-    SendReset,
-    Timeout,
-}
-
-fn scrcpy_wait_action(elapsed: Duration, sent_reset: bool) -> ScrcpyWaitAction {
-    if elapsed >= SCRCPY_FIRST_FRAME_DEADLINE {
-        ScrcpyWaitAction::Timeout
-    } else if !sent_reset && elapsed >= SCRCPY_RESET_AFTER {
-        ScrcpyWaitAction::SendReset
-    } else {
-        ScrcpyWaitAction::Wait
-    }
-}
-
-/// Start a scrcpy session for an Android phone off the main thread and
-/// install it as the phone's transport once it delivers a frame.
-async fn start_scrcpy(
-    this: &WeakEntity<PhoneStreams>,
-    generation: u64,
-    info: &PhoneInfo,
-    sink: FrameSink,
-    cx: &mut gpui::AsyncApp,
-) -> ScrcpyStart {
-    let push_active = Arc::new(AtomicBool::new(false));
-    let serial = info.serial.clone();
-    let phone_id = sink.phone_id.clone();
-    let expected_epoch = sink.expected_epoch;
-    let started = {
-        let active = push_active.clone();
-        cx.background_executor()
-            .spawn(async move {
-                scrcpy::Session::start(&serial, move |pb| {
-                    if sink.publish(pb) {
-                        active.store(true, Ordering::Relaxed);
-                    }
-                })
-            })
-            .await
-    };
-    let session = match started {
-        Ok(session) => session,
-        Err(e) => {
-            log::warn!(
-                "scrcpy stream of {} unavailable, polling screencap: {e}",
-                info.serial
-            );
-            return ScrcpyStart::Failed;
-        }
-    };
-    let mut session_slot = Some(session);
-    #[derive(Clone, Copy)]
-    enum InstallOutcome {
-        Installed,
-        Unavailable,
-        Gone,
-    }
-    let outcome = this
-        .update(cx, |streams, _| {
-            let Some(entry) = streams.entries.get_mut(&phone_id) else {
-                return InstallOutcome::Gone;
-            };
-            if entry.generation != generation || entry.wants.is_empty() {
-                return InstallOutcome::Gone;
-            }
-            if !entry.info.available || entry.latest.epoch() != expected_epoch {
-                return InstallOutcome::Unavailable;
-            }
-            if let Some(mut old) = entry.transport.take() {
-                old.stop_now();
-            }
-            entry.transport = Some(ActiveTransport {
-                stop: Arc::new(AtomicBool::new(false)),
-                push_active: push_active.clone(),
-                window_capture: None,
-                window_broken: None,
-                ios_capture: None,
-                ios_capture_halted: None,
-                scrcpy: session_slot.take(),
-                scrcpy_phone: Some(phone_id.clone()),
-                mjpeg: None,
-            });
-            InstallOutcome::Installed
-        })
-        .unwrap_or(InstallOutcome::Gone);
-    if let Some(session) = session_slot.take() {
-        std::thread::spawn(move || drop(session));
-    }
-    match outcome {
-        InstallOutcome::Gone => return ScrcpyStart::Gone,
-        InstallOutcome::Unavailable => return ScrcpyStart::Unavailable,
-        InstallOutcome::Installed => {}
-    }
-    // The encoder usually sends its first frame right away; nudge once with
-    // `reset_video()` at 3 s and wait up to 6 s before falling back to polling.
-    #[derive(Clone, Copy)]
-    enum WaitState {
-        Waiting,
-        Ended,
-        Gone,
-    }
-    let started_wait = Instant::now();
-    let mut sent_reset = false;
-    while !push_active.load(Ordering::Relaxed) {
-        let state = this
-            .read_with(cx, |streams, _| {
-                let Some(entry) = streams.entries.get(&phone_id) else {
-                    return WaitState::Gone;
-                };
-                if entry.generation != generation {
-                    return WaitState::Gone;
-                }
-                let Some(t) = entry.transport.as_ref() else {
-                    return WaitState::Gone;
-                };
-                if !Arc::ptr_eq(&t.push_active, &push_active) {
-                    return WaitState::Gone;
-                }
-                if t.scrcpy.as_ref().is_some_and(scrcpy::Session::ended) {
-                    WaitState::Ended
-                } else {
-                    WaitState::Waiting
-                }
-            })
-            .unwrap_or(WaitState::Gone);
-        match state {
-            WaitState::Waiting => {}
-            WaitState::Ended => break,
-            WaitState::Gone => return ScrcpyStart::Gone,
-        }
-        match scrcpy_wait_action(started_wait.elapsed(), sent_reset) {
-            ScrcpyWaitAction::Timeout => break,
-            ScrcpyWaitAction::SendReset => {
-                sent_reset = true;
-                let serial = info.serial.clone();
-                cx.background_executor()
-                    .spawn(async move {
-                        if let Some(ctrl) = scrcpy::control(&serial)
-                            && let Err(e) = ctrl.reset_video()
-                        {
-                            log::warn!("scrcpy reset_video nudge for {serial} failed: {e}");
-                        }
-                    })
-                    .await;
-            }
-            ScrcpyWaitAction::Wait => {}
-        }
-        cx.background_executor()
-            .timer(Duration::from_millis(30))
-            .await;
-    }
-    if push_active.load(Ordering::Relaxed) {
-        return ScrcpyStart::Streaming;
-    }
-    log::warn!(
-        "scrcpy stream of {} sent no frame, polling screencap",
-        info.serial
-    );
-    let _ = this.update(cx, |streams, _| {
-        if let Some(entry) = streams.entries.get_mut(&phone_id)
-            && entry.generation == generation
-            && entry
-                .transport
-                .as_ref()
-                .is_some_and(|t| Arc::ptr_eq(&t.push_active, &push_active))
-            && let Some(mut t) = entry.transport.take()
-        {
-            t.stop_now();
-        }
-    });
-    ScrcpyStart::Failed
-}
-
-const MJPEG_STALL_IDLE_TIMEOUTS: u32 = 8; // ~4s at 500ms read timeout
-const MJPEG_STALL_BREAK_TIMEOUTS: u32 = 20; // ~10s at 500ms read timeout
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MjpegTimeoutAction {
-    Continue,
-    MarkInactive,
-    Break,
-}
-
-fn mjpeg_timeout_action(consecutive_timeouts: u32, push_active: bool) -> MjpegTimeoutAction {
-    if consecutive_timeouts >= MJPEG_STALL_BREAK_TIMEOUTS {
-        MjpegTimeoutAction::Break
-    } else if consecutive_timeouts >= MJPEG_STALL_IDLE_TIMEOUTS && push_active {
-        MjpegTimeoutAction::MarkInactive
-    } else {
-        MjpegTimeoutAction::Continue
-    }
-}
-
-/// Stateful multipart MJPEG parser that parses `Content-Length` once per part
-/// and fills recycled `Vec<u8>` buffers directly without re-scanning headers or
-/// `memmove`-draining partial JPEG payloads on every socket chunk.
-enum MjpegParseState {
-    Header(Vec<u8>),
-    Body { buf: Vec<u8>, target: usize },
-}
-
-struct MjpegStreamParser {
-    state: MjpegParseState,
-    warned_no_content_length: bool,
-}
-
-impl MjpegStreamParser {
-    fn new() -> Self {
-        Self {
-            state: MjpegParseState::Header(Vec::with_capacity(4096)),
-            warned_no_content_length: false,
-        }
-    }
-
-    fn reset(&mut self, latest: &LatestJpeg) {
-        let old = std::mem::replace(
-            &mut self.state,
-            MjpegParseState::Header(Vec::with_capacity(4096)),
-        );
-        self.warned_no_content_length = false;
-        if let MjpegParseState::Body { buf, .. } = old {
-            latest.recycle_buf(buf);
-        }
-    }
-
-    /// Feed incoming socket bytes, calling `on_frame` for each completed JPEG.
-    /// Returns `false` if `on_frame` asked to stop.
-    fn feed(
-        &mut self,
-        mut input: &[u8],
-        latest: &LatestJpeg,
-        mut on_frame: impl FnMut(Vec<u8>) -> bool,
-    ) -> bool {
-        while !input.is_empty() {
-            match &mut self.state {
-                MjpegParseState::Body { buf, target } => {
-                    let need = target.saturating_sub(buf.len());
-                    let take = need.min(input.len());
-                    buf.extend_from_slice(&input[..take]);
-                    input = &input[take..];
-                    if buf.len() == *target {
-                        let completed = match std::mem::replace(
-                            &mut self.state,
-                            MjpegParseState::Header(Vec::with_capacity(4096)),
-                        ) {
-                            MjpegParseState::Body { buf, .. } => buf,
-                            MjpegParseState::Header(_) => unreachable!(),
-                        };
-                        if completed.len() >= 4 && completed[0] == 0xFF && completed[1] == 0xD8 {
-                            if !on_frame(completed) {
-                                return false;
-                            }
-                        } else {
-                            if let Some(suppressed) =
-                                WARN_MJPEG_PARSE.should_log(STREAM_WARN_INTERVAL)
-                            {
-                                log::warn!(
-                                    "phone stream: MJPEG part body ({} bytes) missing JPEG SOI header; discarding (suppressed={suppressed})",
-                                    completed.len()
-                                );
-                            }
-                            latest.recycle_buf(completed);
-                        }
-                    }
-                }
-                MjpegParseState::Header(hdr) => {
-                    hdr.extend_from_slice(input);
-                    input = &[];
-                    if hdr.len() > MJPEG_MAX_FRAME_BYTES {
-                        if let Some(suppressed) = WARN_MJPEG_PARSE.should_log(STREAM_WARN_INTERVAL)
-                        {
-                            log::warn!(
-                                "phone stream: MJPEG header buffer exceeded {MJPEG_MAX_FRAME_BYTES} bytes ({}); clearing buffer (suppressed={suppressed})",
-                                hdr.len()
-                            );
-                        }
-                        hdr.clear();
-                        return true;
-                    }
-                    loop {
-                        let header_sep = hdr.windows(4).position(|w| w == b"\r\n\r\n");
-                        let soi = hdr.windows(2).position(|w| w == [0xFF, 0xD8]);
-
-                        if let Some(sep) = header_sep
-                            && soi.is_none_or(|s| sep < s)
-                        {
-                            let headers = String::from_utf8_lossy(&hdr[..sep]);
-                            let is_multipart_outer = headers.lines().any(|line| {
-                                line.split_once(':').is_some_and(|(k, v)| {
-                                    k.trim().eq_ignore_ascii_case("content-type")
-                                        && v.to_ascii_lowercase().contains("multipart/")
-                                })
-                            });
-                            let raw_content_len = if is_multipart_outer {
-                                None
-                            } else {
-                                headers.lines().find_map(|line| {
-                                    let (k, v) = line.split_once(':')?;
-                                    k.trim()
-                                        .eq_ignore_ascii_case("content-length")
-                                        .then(|| v.trim())
-                                })
-                            };
-                            let content_len = match raw_content_len {
-                                Some(raw) => match raw.parse::<usize>() {
-                                    Ok(cl) if cl > 0 && cl <= MJPEG_MAX_FRAME_BYTES => Some(cl),
-                                    Ok(cl) => {
-                                        if let Some(suppressed) =
-                                            WARN_MJPEG_PARSE.should_log(STREAM_WARN_INTERVAL)
-                                        {
-                                            log::warn!(
-                                                "phone stream: MJPEG part Content-Length out of bounds ({cl}); falling back to SOI/EOI scan (suppressed={suppressed})"
-                                            );
-                                        }
-                                        None
-                                    }
-                                    Err(err) => {
-                                        if let Some(suppressed) =
-                                            WARN_MJPEG_PARSE.should_log(STREAM_WARN_INTERVAL)
-                                        {
-                                            log::warn!(
-                                                "phone stream: invalid MJPEG Content-Length '{raw}' ({err}); falling back to SOI/EOI scan (suppressed={suppressed})"
-                                            );
-                                        }
-                                        None
-                                    }
-                                },
-                                None => None,
-                            };
-                            let body_start = sep + 4;
-                            if let Some(cl) = content_len {
-                                let leftover_len = hdr.len() - body_start;
-                                if leftover_len >= cl {
-                                    let body = &hdr[body_start..body_start + cl];
-                                    if body.len() >= 4 && body[0] == 0xFF && body[1] == 0xD8 {
-                                        let mut frame = latest.take_buf(cl);
-                                        frame.extend_from_slice(body);
-                                        hdr.drain(..body_start + cl);
-                                        if !on_frame(frame) {
-                                            return false;
-                                        }
-                                        continue;
-                                    }
-                                    if let Some(suppressed) =
-                                        WARN_MJPEG_PARSE.should_log(STREAM_WARN_INTERVAL)
-                                    {
-                                        log::warn!(
-                                            "phone stream: inline MJPEG part ({cl} bytes) missing JPEG SOI header; discarding (suppressed={suppressed})"
-                                        );
-                                    }
-                                    hdr.drain(..body_start + cl);
-                                    continue;
-                                }
-                                let mut buf = latest.take_buf(cl);
-                                buf.extend_from_slice(&hdr[body_start..]);
-                                self.state = MjpegParseState::Body { buf, target: cl };
-                                break;
-                            }
-                            hdr.drain(..body_start);
-                            continue;
-                        }
-
-                        // Fallback when a server omits Content-Length: scan FF D8..FF D9.
-                        let Some(s) = soi else {
-                            if hdr.len() > 16 * 1024 {
-                                let keep = hdr.len().saturating_sub(4096);
-                                hdr.drain(..keep);
-                            }
-                            break;
-                        };
-                        if s > 0 {
-                            hdr.drain(..s);
-                        }
-                        let Some(eoi_rel) = hdr[2..].windows(2).position(|w| w == [0xFF, 0xD9])
-                        else {
-                            break;
-                        };
-                        if !self.warned_no_content_length {
-                            self.warned_no_content_length = true;
-                            log::warn!(
-                                "phone stream: MJPEG server omitted Content-Length; using SOI/EOI marker scan fallback"
-                            );
-                        }
-                        let end = 2 + eoi_rel + 2;
-                        let mut frame = latest.take_buf(end);
-                        frame.extend_from_slice(&hdr[..end]);
-                        hdr.drain(..end);
-                        if !on_frame(frame) {
-                            return false;
-                        }
-                    }
-                }
-            }
-        }
         true
-    }
-}
-
-/// Spawn the decoupled 2-stage WDA MJPEG pipeline:
-/// - Stage A (async task on `ios_usb::rt()`): tunes WDA settings, opens the
-///   raw usbmuxd/TCP port-9100 socket, reads 128 KB chunks continuously, and
-///   publishes completed JPEGs into the 1-slot `LatestJpeg` (dropping stale
-///   unconsumed frames at zero decode cost).
-/// - Stage B (dedicated decode thread): takes only the newest JPEG from
-///   `LatestJpeg`, decodes via VideoToolbox `420f` at the live `max_dim`,
-///   recycles the buffer, and publishes to `sink`.
-#[allow(clippy::too_many_arguments)]
-fn spawn_wda_mjpeg_pipeline(
-    udid: String,
-    max_dim: Arc<AtomicU32>,
-    stop: Arc<AtomicBool>,
-    stop_notify: Arc<Notify>,
-    push_active: Arc<AtomicBool>,
-    latest_jpeg: Arc<LatestJpeg>,
-    last_error: Arc<Mutex<Option<String>>>,
-    sink: FrameSink,
-    guard: MjpegEndGuard,
-) {
-    let reader_udid = udid.clone();
-    let reader_stop = stop.clone();
-    let reader_notify = stop_notify.clone();
-    let reader_active = push_active.clone();
-    let reader_latest = latest_jpeg.clone();
-    ios_usb::rt().spawn(async move {
-        run_wda_mjpeg_reader_async(
-            &reader_udid,
-            &reader_stop,
-            &reader_notify,
-            &reader_active,
-            &reader_latest,
-            &last_error,
-        )
-        .await;
-        reader_latest.close();
-    });
-
-    std::thread::spawn(move || {
-        let _guard = guard;
-        while !stop.load(Ordering::Acquire) {
-            let Some(jpg) = latest_jpeg.take() else {
-                break;
-            };
-            if stop.load(Ordering::Acquire) {
-                latest_jpeg.recycle_buf(jpg);
-                break;
-            }
-            let cap = max_dim.load(Ordering::Relaxed) as usize;
-            let decoded = frame::decode_to_pixel_buffer(&jpg, Some(cap));
-            latest_jpeg.recycle_buf(jpg);
-            match decoded {
-                Ok((pb, _, _)) => {
-                    if !sink.publish(pb) {
-                        break;
-                    }
-                    push_active.store(true, Ordering::Relaxed);
-                }
-                Err(err) => {
-                    if let Some(suppressed) = WARN_MJPEG_DECODE.should_log(STREAM_WARN_INTERVAL) {
-                        log::warn!(
-                            "phone stream {}: WDA MJPEG frame decode failed: {err} (suppressed={suppressed})",
-                            sink.phone_id
-                        );
-                    }
-                }
-            }
-        }
-    });
-}
-
-fn record_mjpeg_error(slot: &Mutex<Option<String>>, msg: String) {
-    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
-}
-
-async fn run_wda_mjpeg_reader_async(
-    udid: &str,
-    stop: &AtomicBool,
-    stop_notify: &Notify,
-    push_active: &AtomicBool,
-    latest_jpeg: &LatestJpeg,
-    last_error: &Mutex<Option<String>>,
-) {
-    ios_usb::ensure_mjpeg_tuned_async(udid).await;
-    if stop.load(Ordering::Acquire) {
-        return;
-    }
-
-    let mut empty_route_changes = 0u32;
-    let mut chunk = vec![0u8; 128 * 1024];
-    let mut parser = MjpegStreamParser::new();
-
-    while !stop.load(Ordering::Acquire) {
-        let (mut socket, route, host) =
-            match ios_usb::open_mjpeg_socket(udid, Duration::from_millis(800)).await {
-                Ok(conn) => conn,
-                Err(err) => {
-                    log::warn!("phone stream {udid}: failed to open WDA MJPEG socket: {err}");
-                    record_mjpeg_error(last_error, err);
-                    return;
-                }
-            };
-        if !ios_usb::mjpeg_route_is_valid(udid, route) {
-            empty_route_changes += 1;
-            log::warn!(
-                "phone stream {udid}: WDA MJPEG route invalidated before HTTP request ({empty_route_changes}/3)"
-            );
-            if empty_route_changes >= 3 {
-                record_mjpeg_error(
-                    last_error,
-                    "WDA MJPEG route invalidated before HTTP request".into(),
-                );
-                return;
-            }
-            continue;
-        }
-        let req = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: keep-alive\r\n\r\n");
-        match tokio::time::timeout(Duration::from_millis(500), socket.write_all(req.as_bytes()))
-            .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                log::warn!("phone stream {udid}: WDA MJPEG HTTP request write failed: {err}");
-                record_mjpeg_error(last_error, format!("MJPEG request write failed: {err}"));
-                return;
-            }
-            Err(_) => {
-                log::warn!(
-                    "phone stream {udid}: WDA MJPEG HTTP request write timed out after 500ms"
-                );
-                record_mjpeg_error(
-                    last_error,
-                    "WDA MJPEG HTTP request write timed out".to_string(),
-                );
-                return;
-            }
-        }
-
-        parser.reset(latest_jpeg);
-        let mut consecutive_timeouts = 0u32;
-        let mut route_changed = false;
-        let mut published_any = false;
-
-        while !stop.load(Ordering::Acquire) {
-            if !ios_usb::mjpeg_route_is_valid(udid, route) {
-                route_changed = true;
-                break;
-            }
-            let read_res = tokio::select! {
-                biased;
-                _ = stop_notify.notified() => break,
-                res = tokio::time::timeout(Duration::from_millis(500), socket.read(&mut chunk)) => res,
-            };
-            match read_res {
-                Ok(Ok(0)) => {
-                    if !ios_usb::mjpeg_route_is_valid(udid, route) {
-                        route_changed = true;
-                    }
-                    if !stop.load(Ordering::Acquire) {
-                        log::warn!(
-                            "phone stream {udid}: WDA MJPEG socket closed (EOF, route_changed={route_changed}, published_any={published_any})"
-                        );
-                        record_mjpeg_error(last_error, "WDA MJPEG socket closed (EOF)".into());
-                    }
-                    break;
-                }
-                Ok(Ok(n)) => {
-                    consecutive_timeouts = 0;
-                    if !ios_usb::mjpeg_route_is_valid(udid, route) {
-                        route_changed = true;
-                        break;
-                    }
-                    let keep_going = parser.feed(&chunk[..n], latest_jpeg, |jpg| {
-                        if stop.load(Ordering::Acquire)
-                            || !ios_usb::mjpeg_route_is_valid(udid, route)
-                        {
-                            latest_jpeg.recycle_buf(jpg);
-                            return false;
-                        }
-                        if !latest_jpeg.publish(jpg) {
-                            return false;
-                        }
-                        published_any = true;
-                        empty_route_changes = 0;
-                        true
-                    });
-                    if !keep_going {
-                        if !ios_usb::mjpeg_route_is_valid(udid, route) {
-                            route_changed = true;
-                        }
-                        break;
-                    }
-                }
-                Err(_) => {
-                    if !ios_usb::mjpeg_route_is_valid(udid, route) {
-                        route_changed = true;
-                        break;
-                    }
-                    consecutive_timeouts += 1;
-                    match mjpeg_timeout_action(
-                        consecutive_timeouts,
-                        push_active.load(Ordering::Relaxed),
-                    ) {
-                        MjpegTimeoutAction::Continue => {}
-                        MjpegTimeoutAction::MarkInactive => {
-                            log::warn!(
-                                "phone stream {udid}: WDA MJPEG stalled for ~4s; marking push stream inactive"
-                            );
-                            push_active.store(false, Ordering::Relaxed);
-                        }
-                        MjpegTimeoutAction::Break => {
-                            log::warn!(
-                                "phone stream {udid}: WDA MJPEG stalled for ~10s; closing stream"
-                            );
-                            record_mjpeg_error(
-                                last_error,
-                                "WDA MJPEG stream stalled for 10s".into(),
-                            );
-                            break;
-                        }
-                    }
-                }
-                Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Ok(Err(err)) => {
-                    if !ios_usb::mjpeg_route_is_valid(udid, route) {
-                        route_changed = true;
-                    }
-                    if !stop.load(Ordering::Acquire) {
-                        log::warn!(
-                            "phone stream {udid}: WDA MJPEG socket read error: {err} (route_changed={route_changed})"
-                        );
-                        record_mjpeg_error(last_error, format!("WDA MJPEG read error: {err}"));
-                    }
-                    break;
-                }
-            }
-        }
-        parser.reset(latest_jpeg);
-        push_active.store(false, Ordering::Relaxed);
-        if !route_changed {
-            return;
-        }
-        if !published_any {
-            empty_route_changes += 1;
-            log::warn!(
-                "phone stream {udid}: WDA MJPEG route changed before any frame ({empty_route_changes}/3)"
-            );
-            if empty_route_changes >= 3 {
-                record_mjpeg_error(
-                    last_error,
-                    "WDA MJPEG route changed repeatedly before first frame".into(),
-                );
-                return;
-            }
-        }
-    }
+    })
+    .unwrap_or(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core_video::pixel_buffer::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+    use std::sync::atomic::AtomicUsize;
 
-    fn sample_info(id: &str, available: bool) -> PhoneInfo {
+    fn sample_info(id: &str, route: PhoneRoute, available: bool) -> PhoneInfo {
+        let platform = route
+            .platform()
+            .unwrap_or_else(|| PhoneRoute::Adb.platform().unwrap());
         PhoneInfo {
             id: id.to_string(),
-            platform: PhonePlatform::IosUsb,
-            route: agent_screen_model::phone::PhoneRoute::IosWda,
+            platform,
+            route,
             name: "iPhone".to_string(),
             serial: "udid-1".to_string(),
             os_version: None,
@@ -3164,154 +1569,697 @@ mod tests {
         }
     }
 
+    fn tiny_pixel_buffer() -> CVPixelBuffer {
+        CVPixelBuffer::new(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, 2, 2, None)
+            .expect("allocate 2x2 CVPixelBuffer")
+    }
+
+    /// Controlled `StreamTransport` for deterministic supervisor tests.
+    struct FakeTransportHandle {
+        health: Mutex<StreamHealth>,
+        mode_accepts: AtomicBool,
+        modes_seen: Mutex<Vec<SurfaceMode>>,
+        dropped: AtomicBool,
+        sink: FrameSink,
+    }
+
+    impl FakeTransportHandle {
+        fn set_health(&self, h: StreamHealth) {
+            *self.health.lock().unwrap() = h;
+        }
+
+        fn emit_frame(&self) -> bool {
+            self.sink.publish(tiny_pixel_buffer())
+        }
+
+        fn is_dropped(&self) -> bool {
+            self.dropped.load(Ordering::Acquire)
+        }
+
+        fn modes_seen(&self) -> Vec<SurfaceMode> {
+            self.modes_seen.lock().unwrap().clone()
+        }
+    }
+
+    struct FakeStreamTransport {
+        handle: Arc<FakeTransportHandle>,
+    }
+
+    impl StreamTransport for FakeStreamTransport {
+        fn health(&mut self) -> StreamHealth {
+            self.handle.health.lock().unwrap().clone()
+        }
+
+        fn set_mode(&mut self, mode: SurfaceMode) -> bool {
+            self.handle.modes_seen.lock().unwrap().push(mode);
+            self.handle.mode_accepts.load(Ordering::Acquire)
+        }
+    }
+
+    impl Drop for FakeStreamTransport {
+        fn drop(&mut self) {
+            self.handle.sink.halt();
+            self.handle.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    type FakeOpener =
+        Box<dyn FnMut(usize, StreamCtx) -> Result<Box<dyn StreamTransport>, StreamFault>>;
+
+    /// Synchronous test harness mirroring `start_stream_supervisor`'s exact
+    /// `TierPolicy` + `StreamTransport` state transitions.
+    struct TestSupervisor {
+        tier_names: Vec<&'static str>,
+        policy: TierPolicy,
+        active: Option<TransportSlot>,
+        probe: Option<TransportSlot>,
+        degraded_notice: Option<PhoneStreamNotice>,
+        last_fault: Option<StreamFault>,
+        notice: Option<PhoneStreamNotice>,
+        latest: Arc<LatestPhoneFrame>,
+        wake_tx: mpsc::UnboundedSender<PhoneId>,
+        mode: SurfaceMode,
+        opener: FakeOpener,
+    }
+
+    impl TestSupervisor {
+        fn new(tier_names: Vec<&'static str>, opener: FakeOpener) -> Self {
+            let (wake_tx, _rx) = mpsc::unbounded();
+            let policy = TierPolicy::new(tier_names.len());
+            Self {
+                tier_names,
+                policy,
+                active: None,
+                probe: None,
+                degraded_notice: None,
+                last_fault: None,
+                notice: None,
+                latest: Arc::new(LatestPhoneFrame::new()),
+                wake_tx,
+                mode: SurfaceMode::Viewer,
+                opener,
+            }
+        }
+
+        fn drop_active(&mut self) {
+            if let Some(s) = self.active.take() {
+                s.drop_sync();
+            }
+        }
+
+        fn drop_probe(&mut self) {
+            if let Some(s) = self.probe.take() {
+                s.drop_sync();
+            }
+        }
+
+        fn start(&mut self, now: Duration) {
+            let act = self.policy.step(TierEvent::Start, now);
+            self.run_actions(act, now);
+        }
+
+        fn retry(&mut self, now: Duration) {
+            self.drop_active();
+            self.drop_probe();
+            self.degraded_notice = None;
+            self.last_fault = None;
+            self.notice = None;
+            let act = self.policy.step(TierEvent::Retry, now);
+            self.run_actions(act, now);
+        }
+
+        fn set_mode(&mut self, mode: SurfaceMode, now: Duration) {
+            self.mode = mode;
+            let mut act = TierAction::None;
+            if let Some(slot) = self.active.as_mut()
+                && !slot.transport.as_mut().unwrap().set_mode(mode)
+            {
+                let tier_idx = slot.tier_idx;
+                let tier_gen = slot.generation;
+                self.drop_active();
+                let sink = FrameSink::new(
+                    self.latest.clone(),
+                    self.latest.epoch(),
+                    self.wake_tx.clone(),
+                    "test:phone".into(),
+                );
+                let sink_handle = sink.clone();
+                match (self.opener)(tier_idx, StreamCtx { sink, mode }) {
+                    Ok(transport) => {
+                        self.active = Some(TransportSlot {
+                            tier_idx,
+                            tier_name: self.tier_names[tier_idx],
+                            generation: tier_gen,
+                            transport: Some(transport),
+                            sink: sink_handle,
+                            live: false,
+                        });
+                    }
+                    Err(fault) => {
+                        sink_handle.halt();
+                        if tier_idx == 0 {
+                            self.degraded_notice = fault.notice.clone();
+                        }
+                        self.last_fault = Some(fault);
+                        act = self.policy.step(
+                            TierEvent::Fault {
+                                generation: tier_gen,
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
+            self.run_actions(act, now);
+        }
+
+        fn tick(&mut self, now: Duration) {
+            let mut act = TierAction::None;
+            if let Some(slot) = self.active.as_mut() {
+                match slot.transport.as_mut().unwrap().health() {
+                    StreamHealth::Starting => slot.live = false,
+                    StreamHealth::Live => {
+                        let was_live = slot.live;
+                        slot.live = true;
+                        if !was_live {
+                            if slot.tier_idx == 0 {
+                                self.degraded_notice = None;
+                                self.notice = None;
+                            } else {
+                                self.notice = self.degraded_notice.clone();
+                            }
+                            act = self.policy.step(
+                                TierEvent::Live {
+                                    generation: slot.generation,
+                                },
+                                now,
+                            );
+                        }
+                    }
+                    StreamHealth::Ended(fault) => {
+                        let tier_idx = slot.tier_idx;
+                        let tier_gen = slot.generation;
+                        self.drop_active();
+                        if tier_idx == 0 {
+                            self.degraded_notice = fault.notice.clone();
+                        }
+                        self.last_fault = Some(fault);
+                        act = self.policy.step(
+                            TierEvent::Fault {
+                                generation: tier_gen,
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
+            if act == TierAction::None
+                && let Some(slot) = self.probe.as_mut()
+            {
+                match slot.transport.as_mut().unwrap().health() {
+                    StreamHealth::Starting => {}
+                    StreamHealth::Live => {
+                        slot.live = true;
+                        act = self.policy.step(
+                            TierEvent::Live {
+                                generation: slot.generation,
+                            },
+                            now,
+                        );
+                    }
+                    StreamHealth::Ended(fault) => {
+                        let probe_gen = slot.generation;
+                        self.drop_probe();
+                        if fault.notice.is_some() {
+                            self.degraded_notice = fault.notice.clone();
+                            self.notice = self.degraded_notice.clone();
+                        }
+                        self.last_fault = Some(fault);
+                        act = self.policy.step(
+                            TierEvent::Fault {
+                                generation: probe_gen,
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
+            if act == TierAction::None {
+                act = self.policy.step(TierEvent::Tick, now);
+            }
+            self.run_actions(act, now);
+        }
+
+        fn run_actions(&mut self, mut act: TierAction, now: Duration) {
+            for _ in 0..self.tier_names.len().saturating_add(3) {
+                match act {
+                    TierAction::None => break,
+                    TierAction::Open {
+                        tier: tier_idx,
+                        generation: tier_gen,
+                    } => {
+                        self.drop_active();
+                        self.drop_probe();
+                        let sink = FrameSink::new(
+                            self.latest.clone(),
+                            self.latest.epoch(),
+                            self.wake_tx.clone(),
+                            "test:phone".into(),
+                        );
+                        let sink_handle = sink.clone();
+                        match (self.opener)(
+                            tier_idx,
+                            StreamCtx {
+                                sink,
+                                mode: self.mode,
+                            },
+                        ) {
+                            Ok(mut transport) => match transport.health() {
+                                StreamHealth::Live => {
+                                    if tier_idx == 0 {
+                                        self.degraded_notice = None;
+                                        self.notice = None;
+                                    } else {
+                                        self.notice = self.degraded_notice.clone();
+                                    }
+                                    self.active = Some(TransportSlot {
+                                        tier_idx,
+                                        tier_name: self.tier_names[tier_idx],
+                                        generation: tier_gen,
+                                        transport: Some(transport),
+                                        sink: sink_handle,
+                                        live: true,
+                                    });
+                                    act = self.policy.step(
+                                        TierEvent::Live {
+                                            generation: tier_gen,
+                                        },
+                                        now,
+                                    );
+                                }
+                                StreamHealth::Starting => {
+                                    if tier_idx > 0 {
+                                        self.notice = self.degraded_notice.clone();
+                                    }
+                                    self.active = Some(TransportSlot {
+                                        tier_idx,
+                                        tier_name: self.tier_names[tier_idx],
+                                        generation: tier_gen,
+                                        transport: Some(transport),
+                                        sink: sink_handle,
+                                        live: false,
+                                    });
+                                    act = TierAction::None;
+                                }
+                                StreamHealth::Ended(fault) => {
+                                    sink_handle.halt();
+                                    drop(transport);
+                                    if tier_idx == 0 {
+                                        self.degraded_notice = fault.notice.clone();
+                                    }
+                                    self.last_fault = Some(fault);
+                                    act = self.policy.step(
+                                        TierEvent::Fault {
+                                            generation: tier_gen,
+                                        },
+                                        now,
+                                    );
+                                }
+                            },
+                            Err(fault) => {
+                                sink_handle.halt();
+                                if tier_idx == 0 {
+                                    self.degraded_notice = fault.notice.clone();
+                                }
+                                self.last_fault = Some(fault);
+                                act = self.policy.step(
+                                    TierEvent::Fault {
+                                        generation: tier_gen,
+                                    },
+                                    now,
+                                );
+                            }
+                        }
+                    }
+                    TierAction::Promote {
+                        tier: tier_idx,
+                        generation: probe_gen,
+                    } => {
+                        self.drop_probe();
+                        let sink = FrameSink::new(
+                            self.latest.clone(),
+                            self.latest.epoch(),
+                            self.wake_tx.clone(),
+                            "test:phone".into(),
+                        );
+                        let sink_handle = sink.clone();
+                        match (self.opener)(
+                            tier_idx,
+                            StreamCtx {
+                                sink,
+                                mode: self.mode,
+                            },
+                        ) {
+                            Ok(mut transport) => match transport.health() {
+                                StreamHealth::Live => {
+                                    self.probe = Some(TransportSlot {
+                                        tier_idx,
+                                        tier_name: self.tier_names[tier_idx],
+                                        generation: probe_gen,
+                                        transport: Some(transport),
+                                        sink: sink_handle,
+                                        live: true,
+                                    });
+                                    act = self.policy.step(
+                                        TierEvent::Live {
+                                            generation: probe_gen,
+                                        },
+                                        now,
+                                    );
+                                }
+                                StreamHealth::Starting => {
+                                    self.probe = Some(TransportSlot {
+                                        tier_idx,
+                                        tier_name: self.tier_names[tier_idx],
+                                        generation: probe_gen,
+                                        transport: Some(transport),
+                                        sink: sink_handle,
+                                        live: false,
+                                    });
+                                    act = TierAction::None;
+                                }
+                                StreamHealth::Ended(fault) => {
+                                    sink_handle.halt();
+                                    drop(transport);
+                                    if fault.notice.is_some() {
+                                        self.degraded_notice = fault.notice.clone();
+                                        self.notice = self.degraded_notice.clone();
+                                    }
+                                    self.last_fault = Some(fault);
+                                    act = self.policy.step(
+                                        TierEvent::Fault {
+                                            generation: probe_gen,
+                                        },
+                                        now,
+                                    );
+                                }
+                            },
+                            Err(fault) => {
+                                sink_handle.halt();
+                                if fault.notice.is_some() {
+                                    self.degraded_notice = fault.notice.clone();
+                                    self.notice = self.degraded_notice.clone();
+                                }
+                                self.last_fault = Some(fault);
+                                act = self.policy.step(
+                                    TierEvent::Fault {
+                                        generation: probe_gen,
+                                    },
+                                    now,
+                                );
+                            }
+                        }
+                    }
+                    TierAction::CommitPromotion { .. } => {
+                        self.drop_active();
+                        self.active = self.probe.take();
+                        self.degraded_notice = None;
+                        self.notice = None;
+                        act = TierAction::None;
+                    }
+                    TierAction::DropActiveKeepProbe { .. } => {
+                        self.drop_active();
+                        self.active = self.probe.take();
+                        act = TierAction::None;
+                    }
+                    TierAction::Unavailable { .. } => {
+                        self.drop_active();
+                        self.drop_probe();
+                        self.notice = combine_unavailable_notice(
+                            self.degraded_notice.as_ref(),
+                            self.last_fault.as_ref(),
+                        );
+                        act = TierAction::None;
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
-    fn window_cap_action_reconfigures_on_resize_or_rotation_and_handles_ambiguity() {
-        let portrait = (9.0, 39.0, 428.0, 930.0);
-        let jitter = (9.5, 39.4, 428.5, 929.5);
-        let landscape = (9.0, 39.0, 930.0, 428.0);
-        assert_eq!(
-            window_cap_action(false, 42, portrait, &StreamWindow::Unique(42, portrait)),
-            WindowCapAction::Healthy
+    fn supervisor_fault_fallback_promotion_retry_and_drop_stops_publishing() {
+        type TierHandles = Arc<Mutex<Vec<(usize, Arc<FakeTransportHandle>)>>>;
+        let handles: TierHandles = Arc::default();
+        let tier0_opens = Arc::new(AtomicUsize::new(0));
+        let handles_in = handles.clone();
+        let tier0_opens_in = tier0_opens.clone();
+
+        let mut sup = TestSupervisor::new(
+            vec!["cmio", "wda-mjpeg"],
+            Box::new(move |tier, ctx| {
+                if tier == 0 {
+                    let n = tier0_opens_in.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // First open: Camera permission denied.
+                        return Err(StreamFault {
+                            notice: Some(PhoneStreamNotice::CameraPermissionDenied),
+                            detail: "denied".into(),
+                        });
+                    }
+                    if n == 1 {
+                        // First 15 s promotion probe: still denied.
+                        return Err(StreamFault {
+                            notice: Some(PhoneStreamNotice::CameraPermissionDenied),
+                            detail: "still denied".into(),
+                        });
+                    }
+                }
+                let h = Arc::new(FakeTransportHandle {
+                    health: Mutex::new(StreamHealth::Starting),
+                    mode_accepts: AtomicBool::new(true),
+                    modes_seen: Mutex::new(Vec::new()),
+                    dropped: AtomicBool::new(false),
+                    sink: ctx.sink,
+                });
+                handles_in.lock().unwrap().push((tier, h.clone()));
+                Ok(Box::new(FakeStreamTransport { handle: h }))
+            }),
         );
-        assert_eq!(
-            window_cap_action(false, 42, portrait, &StreamWindow::Unique(42, jitter)),
-            WindowCapAction::Healthy
+
+        // 1) Start at t=0s: tier 0 fails -> tier 1 opens immediately with degraded notice.
+        sup.start(Duration::from_secs(0));
+        assert_eq!(sup.active.as_ref().map(|s| s.tier_name), Some("wda-mjpeg"));
+        assert_eq!(sup.notice, Some(PhoneStreamNotice::CameraPermissionDenied));
+        let tier1_h = handles.lock().unwrap()[0].1.clone();
+        assert!(tier1_h.emit_frame());
+        tier1_h.set_health(StreamHealth::Live);
+        sup.tick(Duration::from_secs(1));
+        assert!(sup.active.as_ref().unwrap().live);
+        assert_eq!(sup.latest.count(), 1);
+
+        // 2) Mode change applies in place without restarting tier 1.
+        sup.set_mode(SurfaceMode::Peek, Duration::from_secs(2));
+        assert_eq!(tier1_h.modes_seen(), vec![SurfaceMode::Peek]);
+        assert!(!tier1_h.is_dropped());
+
+        // 3) At t=15s: promotion probe fails -> tier 1 keeps streaming seamlessly.
+        sup.tick(Duration::from_secs(15));
+        assert_eq!(tier0_opens.load(Ordering::SeqCst), 2);
+        assert_eq!(sup.active.as_ref().map(|s| s.tier_name), Some("wda-mjpeg"));
+        assert!(!tier1_h.is_dropped());
+        assert!(tier1_h.emit_frame());
+        assert_eq!(sup.latest.count(), 2);
+
+        // 4) At t=30s: second promotion probe opens tier 0 (Starting) while tier 1 stays live.
+        sup.tick(Duration::from_secs(30));
+        assert_eq!(tier0_opens.load(Ordering::SeqCst), 3);
+        assert!(sup.probe.is_some());
+        assert!(!tier1_h.is_dropped());
+        let tier0_h = handles.lock().unwrap()[1].1.clone();
+
+        // Tier 0 delivers a frame and goes Live -> promotion commits, tier 1 drops, notice clears.
+        assert!(tier0_h.emit_frame());
+        tier0_h.set_health(StreamHealth::Live);
+        sup.tick(Duration::from_secs(31));
+        assert_eq!(sup.active.as_ref().map(|s| s.tier_name), Some("cmio"));
+        assert!(sup.probe.is_none());
+        assert_eq!(sup.notice, None);
+        assert!(tier1_h.is_dropped());
+
+        // Drop-stops-publishing invariant: dropped tier 1 cannot publish any further frames.
+        let count_before = sup.latest.count();
+        assert!(!tier1_h.emit_frame());
+        assert_eq!(sup.latest.count(), count_before);
+
+        // 5) Explicit retry drops current tier 0 and reopens tier 0 fresh.
+        sup.retry(Duration::from_secs(32));
+        assert!(tier0_h.is_dropped());
+        assert!(!tier0_h.emit_frame());
+        assert_eq!(tier0_opens.load(Ordering::SeqCst), 4);
+        assert_eq!(sup.active.as_ref().map(|s| s.tier_name), Some("cmio"));
+    }
+
+    #[test]
+    fn supervisor_set_mode_false_reopens_current_tier_and_all_tiers_failed_combines_notice() {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let opens_in = opens.clone();
+        let handles: Arc<Mutex<Vec<Arc<FakeTransportHandle>>>> = Arc::default();
+        let handles_in = handles.clone();
+
+        let mut sup = TestSupervisor::new(
+            vec!["cmio", "wda-mjpeg"],
+            Box::new(move |tier, ctx| {
+                let n = opens_in.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let h = Arc::new(FakeTransportHandle {
+                        health: Mutex::new(StreamHealth::Live),
+                        mode_accepts: AtomicBool::new(false),
+                        modes_seen: Mutex::new(Vec::new()),
+                        dropped: AtomicBool::new(false),
+                        sink: ctx.sink,
+                    });
+                    handles_in.lock().unwrap().push(h.clone());
+                    return Ok(Box::new(FakeStreamTransport { handle: h }));
+                }
+                if tier == 0 {
+                    return Err(StreamFault {
+                        notice: Some(PhoneStreamNotice::CameraPermissionDenied),
+                        detail: "denied".into(),
+                    });
+                }
+                Err(StreamFault {
+                    notice: Some(PhoneStreamNotice::StreamUnavailable {
+                        detail: "port 9100 refused".into(),
+                        needs_camera: false,
+                    }),
+                    detail: "port 9100 refused".into(),
+                })
+            }),
         );
-        // Same window ID with rotated/resized source_rect > 1 pt must reconfigure live.
+
+        sup.start(Duration::from_secs(0));
+        assert_eq!(sup.active.as_ref().map(|s| s.tier_name), Some("cmio"));
+
+        // set_mode returns false -> reopens tier 0 -> fails (CameraDenied) ->
+        // falls back to tier 1 -> fails (port 9100 refused) -> Unavailable with needs_camera=true.
+        sup.set_mode(SurfaceMode::Peek, Duration::from_secs(1));
+        assert!(handles.lock().unwrap()[0].is_dropped());
+        assert!(sup.policy.is_unavailable());
         assert_eq!(
-            window_cap_action(false, 42, portrait, &StreamWindow::Unique(42, landscape)),
-            WindowCapAction::Reconfigure
-        );
-        assert_eq!(
-            window_cap_action(false, 42, portrait, &StreamWindow::Unique(99, portrait)),
-            WindowCapAction::Start
-        );
-        assert_eq!(
-            window_cap_action(true, 42, portrait, &StreamWindow::Unique(42, portrait)),
-            WindowCapAction::Start
-        );
-        // Invalid lookup (ambiguous, failed peer check, or unverified simulator
-        // UDID/window) MUST tear down an active SCStream immediately so the
-        // supervisor falls back to UDID-based simctl capture.
-        assert_eq!(
-            window_cap_action(
-                false,
-                42,
-                portrait,
-                &StreamWindow::Invalid("ambiguous".into())
-            ),
-            WindowCapAction::StopAndPoll
-        );
-        assert_eq!(
-            window_cap_action(true, 42, portrait, &StreamWindow::Invalid("simctl".into())),
-            WindowCapAction::StopAndPoll
-        );
-        assert_eq!(
-            window_cap_action(true, 42, portrait, &StreamWindow::NotFound),
-            WindowCapAction::StopAndPoll
-        );
-        assert_eq!(
-            window_cap_action(false, 42, portrait, &StreamWindow::NotFound),
-            WindowCapAction::Healthy
+            sup.notice,
+            Some(PhoneStreamNotice::StreamUnavailable {
+                detail: "port 9100 refused".into(),
+                needs_camera: true,
+            })
         );
     }
 
     #[test]
-    fn mjpeg_timeout_action_clears_push_active_at_4s_and_breaks_at_10s_even_if_active() {
-        assert_eq!(mjpeg_timeout_action(1, true), MjpegTimeoutAction::Continue);
-        assert_eq!(mjpeg_timeout_action(7, true), MjpegTimeoutAction::Continue);
+    fn drop_stops_publishing_under_concurrent_producer_thread() {
+        let latest = Arc::new(LatestPhoneFrame::new());
+        let (tx, _rx) = mpsc::unbounded();
+        let sink = FrameSink::new(latest.clone(), latest.epoch(), tx, "test:concurrent".into());
+        let stop_thread = Arc::new(AtomicBool::new(false));
+        let sink_worker = sink.clone();
+        let stop_worker = stop_thread.clone();
+
+        struct ThreadedTransport {
+            sink: FrameSink,
+        }
+        impl StreamTransport for ThreadedTransport {
+            fn health(&mut self) -> StreamHealth {
+                StreamHealth::Live
+            }
+        }
+        impl Drop for ThreadedTransport {
+            fn drop(&mut self) {
+                self.sink.halt();
+            }
+        }
+
+        let transport = Box::new(ThreadedTransport { sink });
+        let worker = std::thread::spawn(move || {
+            while !stop_worker.load(Ordering::Relaxed) {
+                let _ = sink_worker.publish(tiny_pixel_buffer());
+                std::thread::yield_now();
+            }
+        });
+
+        // Wait until at least one frame has published.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while latest.count() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(latest.count() > 0);
+
+        // Drop transport while producer thread keeps calling `sink.publish()`.
+        drop(transport);
+        let count_after_drop = latest.count();
+        std::thread::sleep(Duration::from_millis(20));
         assert_eq!(
-            mjpeg_timeout_action(8, true),
-            MjpegTimeoutAction::MarkInactive
+            latest.count(),
+            count_after_drop,
+            "zero frames may publish after StreamTransport::drop returns"
         );
-        assert_eq!(mjpeg_timeout_action(8, false), MjpegTimeoutAction::Continue);
-        assert_eq!(
-            mjpeg_timeout_action(19, false),
-            MjpegTimeoutAction::Continue
-        );
-        // 10s (20 x 500ms timeouts) must break regardless of push_active.
-        assert_eq!(mjpeg_timeout_action(20, true), MjpegTimeoutAction::Break);
-        assert_eq!(mjpeg_timeout_action(20, false), MjpegTimeoutAction::Break);
+
+        stop_thread.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
     }
 
     #[test]
-    fn scrcpy_wait_action_nudges_at_3s_and_times_out_at_6s() {
-        assert_eq!(
-            scrcpy_wait_action(Duration::from_millis(2999), false),
-            ScrcpyWaitAction::Wait
-        );
-        assert_eq!(
-            scrcpy_wait_action(Duration::from_secs(3), false),
-            ScrcpyWaitAction::SendReset
-        );
-        assert_eq!(
-            scrcpy_wait_action(Duration::from_secs(3), true),
-            ScrcpyWaitAction::Wait
-        );
-        assert_eq!(
-            scrcpy_wait_action(Duration::from_millis(5999), true),
-            ScrcpyWaitAction::Wait
-        );
-        assert_eq!(
-            scrcpy_wait_action(Duration::from_secs(6), true),
-            ScrcpyWaitAction::Timeout
-        );
-    }
-
-    #[test]
-    fn latest_slot_rejects_stale_epoch_stores_after_clear() {
+    fn latest_slot_rejects_stale_epoch_stores_after_clear_and_bump() {
         let slot = LatestSlot::<u32>::new();
         let e0 = slot.epoch();
         assert!(slot.store(10, e0));
         assert_eq!(slot.get_copy(), Some(10));
         assert_eq!(slot.count(), 1);
 
-        slot.clear();
-        assert_eq!(slot.get_copy(), None);
+        slot.bump_epoch();
+        assert_eq!(slot.get_copy(), Some(10));
         let e1 = slot.epoch();
         assert_ne!(e0, e1);
-
-        // In-flight decode/capture holding the pre-clear epoch must be rejected.
         assert!(!slot.store(99, e0));
-        assert_eq!(slot.get_copy(), None);
-        assert_eq!(slot.count(), 1);
 
-        let installed = AtomicBool::new(true);
-        let broken = AtomicBool::new(false);
-        assert!(!slot.store_if_active(88, &installed, &broken, e0));
+        slot.clear();
         assert_eq!(slot.get_copy(), None);
+        let e2 = slot.epoch();
+        assert_ne!(e1, e2);
 
-        // Fresh epoch succeeds.
-        assert!(slot.store_if_active(42, &installed, &broken, e1));
+        let halted = AtomicBool::new(false);
+        assert!(!slot.store_if_active(88, &halted, None, e1));
+        assert!(slot.store_if_active(42, &halted, None, e2));
         assert_eq!(slot.get_copy(), Some(42));
         assert_eq!(slot.count(), 2);
+
+        slot.halt(&halted);
+        assert!(!slot.store_if_active(77, &halted, None, e2));
+        assert_eq!(slot.get_copy(), Some(42));
     }
 
     #[test]
-    fn retry_preserves_wants_while_bumping_generation_and_recovery_resets_backoff() {
+    fn retry_preserves_wants_and_debug_exposes_both_transport_and_tier() {
         let mut streams = PhoneStreams::new();
         let id = "ios-usb:udid-1".to_string();
-        let mut wants = HashMap::new();
-        wants.insert("viewer", 90);
-        wants.insert("peek", 1200);
-        wants.insert("card", 250);
-        streams.entries.insert(
-            id.clone(),
-            PhoneEntry {
-                info: sample_info(&id, true),
-                wants,
-                latest: Arc::new(LatestPhoneFrame::new()),
-                transport: None,
-                notice: Some(PhoneStreamNotice::CameraPermissionDenied),
-                running: true,
-                generation: 1,
-                recovery_seq: 0,
-                refits: Arc::default(),
-            },
-        );
+        let mut entry = PhoneEntry::new(Some(sample_info(&id, PhoneRoute::IosWda, true)));
+        entry.wants.insert("viewer", 90);
+        entry.wants.insert("peek", 1200);
+        entry.wants.insert("card", 250);
+        entry.active_tier = Some("wda-mjpeg");
+        entry.active_live = true;
+        entry.notice = Some(PhoneStreamNotice::CameraPermissionDenied);
+        entry.running = true;
+        entry.generation = 1;
+        streams.entries.insert(id.clone(), entry);
         streams.next_generation = 2;
 
-        let new_gen = streams
+        let dbg = streams.debug();
+        assert_eq!(dbg[&id]["transport"], "mjpeg");
+        assert_eq!(dbg[&id]["tier"], "wda-mjpeg");
+        assert_eq!(dbg[&id]["live"], true);
+        assert_eq!(dbg[&id]["notice"], "camera_denied");
+        assert!(streams.has_live_stream(&id));
+
+        let (new_gen, _rx) = streams
             .prepare_retry(&id)
             .expect("active wants should schedule new supervisor");
         assert_eq!(new_gen, 2);
@@ -3319,204 +2267,95 @@ mod tests {
         assert_eq!(entry.generation, 2);
         assert_eq!(entry.recovery_seq, 1);
         assert!(entry.notice.is_none());
+        assert!(entry.active_tier.is_none());
+        assert!(!entry.active_live);
         assert!(entry.running);
         assert_eq!(entry.wants.get("viewer"), Some(&90));
         assert_eq!(entry.wants.get("peek"), Some(&1200));
         assert_eq!(entry.wants.get("card"), Some(&250));
 
-        // Transition available: true -> false clears latest + bumps epoch + requests PhoneFrame emit.
+        // Transition available: true -> false clears latest + bumps epoch.
         let epoch_before = entry.latest.epoch();
-        assert!(streams.apply_info_update(&sample_info(&id, false)));
+        assert!(streams.apply_info_update(&sample_info(&id, PhoneRoute::IosWda, false)));
         let entry = streams.entries.get(&id).unwrap();
         assert!(entry.latest.epoch() > epoch_before);
         let seq_before_recovery = entry.recovery_seq;
 
-        // Transition available: false -> true bumps recovery_seq so backoff resets.
-        assert!(!streams.apply_info_update(&sample_info(&id, true)));
+        // Transition available: false -> true bumps recovery_seq.
+        assert!(!streams.apply_info_update(&sample_info(&id, PhoneRoute::IosWda, true)));
         let entry = streams.entries.get(&id).unwrap();
         assert_eq!(entry.recovery_seq, seq_before_recovery + 1);
 
         // Empty wants: prepare_retry bumps generation without starting a supervisor.
         streams.entries.get_mut(&id).unwrap().wants.clear();
-        assert_eq!(streams.prepare_retry(&id), None);
+        assert!(streams.prepare_retry(&id).is_none());
         let entry = streams.entries.get(&id).unwrap();
         assert_eq!(entry.generation, 3);
         assert!(!entry.running);
     }
 
     #[test]
-    fn latest_jpeg_overwrites_stale_frames_and_recycles_buffers() {
-        let slot = LatestJpeg::new();
-        let mut f1 = slot.take_buf(16);
-        f1.extend_from_slice(b"\xFF\xD8frame1\xFF\xD9");
-        let ptr1 = f1.as_ptr() as usize;
-        assert!(slot.publish(f1));
-
-        let mut f2 = slot.take_buf(16);
-        f2.extend_from_slice(b"\xFF\xD8frame2\xFF\xD9");
-        // Overwriting f1 immediately returns f1's buffer to the recycle pool.
-        assert!(slot.publish(f2));
-
-        let taken = slot.take().expect("should yield latest frame");
-        assert_eq!(taken, b"\xFF\xD8frame2\xFF\xD9");
-        slot.recycle_buf(taken);
-
-        // Next buffer allocation reuses one of the recycled allocations (including f1).
-        let reused = slot.take_buf(16);
-        assert!(reused.is_empty());
-        assert!(
-            reused.as_ptr() as usize == ptr1 || reused.capacity() >= 16,
-            "recycle pool should hand back cleared buffer"
-        );
-        slot.recycle_buf(reused);
-
-        slot.close();
-        assert_eq!(slot.take(), None);
-        assert!(!slot.publish(b"\xFF\xD8late\xFF\xD9".to_vec()));
-    }
-
-    #[test]
-    fn mjpeg_stream_parser_parses_content_length_and_fallback_soi_eoi() {
-        let slot = LatestJpeg::new();
-        let mut parser = MjpegStreamParser::new();
-        let mut frames = Vec::new();
-
-        let jpg_exif = b"\xFF\xD8\xFF\xE1\x00\x0A\xFF\xD8EXIF\xFF\xD9BODY\xFF\xD9".to_vec();
-        let stream_bytes = format!(
-            "HTTP/1.0 200 OK\r\nContent-Type: multipart/x-mixed-replace;boundary=--B\r\n\r\n\
-             --B\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
-            jpg_exif.len()
-        );
-        let mut wire = stream_bytes.into_bytes();
-        wire.extend_from_slice(&jpg_exif);
-        wire.extend_from_slice(b"\r\n--B\r\nContent-Type: image/jpeg\r\n\r\n\xFF\xD8NO_CL\xFF\xD9");
-
-        // Feed in small irregular slices to exercise split headers and split bodies.
-        for chunk in wire.chunks(7) {
-            assert!(parser.feed(chunk, &slot, |f| {
-                frames.push(f);
-                true
-            }));
-        }
-        assert_eq!(frames.len(), 2);
-        assert_eq!(frames[0], jpg_exif);
-        assert_eq!(frames[1], b"\xFF\xD8NO_CL\xFF\xD9");
-    }
-
-    #[test]
-    fn sync_surface_mode_updates_mjpeg_max_dim_in_place_without_restarting() {
-        let max_dim = Arc::new(AtomicU32::new(mjpeg_max_dim(false)));
-        let entry = PhoneEntry {
-            info: sample_info("ios-usb:udid-1", true),
-            wants: HashMap::from([("peek", 1200)]),
-            latest: Arc::new(LatestPhoneFrame::new()),
-            transport: Some(ActiveTransport {
-                stop: Arc::new(AtomicBool::new(false)),
-                push_active: Arc::new(AtomicBool::new(true)),
-                window_capture: None,
-                window_broken: None,
-                ios_capture: None,
-                ios_capture_halted: None,
-                scrcpy: None,
-                scrcpy_phone: None,
-                mjpeg: Some(MjpegState {
-                    max_dim: max_dim.clone(),
-                    ended: Arc::new(AtomicBool::new(false)),
-                    latest_jpeg: Arc::new(LatestJpeg::new()),
-                    stop_notify: Arc::new(Notify::new()),
-                    last_error: Arc::new(Mutex::new(None)),
-                }),
-            }),
-            notice: None,
-            running: true,
-            generation: 1,
-            recovery_seq: 0,
-            refits: Arc::default(),
-        };
-
-        assert_eq!(max_dim.load(Ordering::Relaxed), 420);
-        entry.sync_surface_mode(true);
-        assert_eq!(max_dim.load(Ordering::Relaxed), 1440);
-        assert!(
-            !entry
-                .transport
-                .as_ref()
-                .unwrap()
-                .stop
-                .load(Ordering::Acquire),
-            "switching Peek -> Viewer must not stop or reconnect MJPEG"
-        );
-        entry.sync_surface_mode(false);
-        assert_eq!(max_dim.load(Ordering::Relaxed), 420);
-    }
-
-    #[test]
-    fn cmio_auth_and_error_notices_map_to_actionable_viewer_states() {
-        assert_eq!(cmio_notice_for_auth(CameraAuth::Authorized), None);
+    fn stream_notice_retry_labels_distinguish_camera_cmio_and_remote_unavailable() {
         assert_eq!(
-            cmio_notice_for_auth(CameraAuth::Denied),
-            Some(PhoneStreamNotice::CameraPermissionDenied)
+            PhoneStreamNotice::CameraPermissionDenied.retry_label_en_zh(),
+            ("Open Camera Settings", "打开相机设置")
         );
         assert_eq!(
-            cmio_notice_for_auth(CameraAuth::Restricted),
-            Some(PhoneStreamNotice::CameraPermissionRestricted)
+            PhoneStreamNotice::CmioInUseByOtherApp.retry_label_en_zh(),
+            ("Retry 60 FPS", "重试 60 FPS")
         );
         assert_eq!(
-            cmio_notice_for_auth(CameraAuth::NotDetermined),
-            Some(PhoneStreamNotice::CameraPermissionPending)
+            PhoneStreamNotice::CmioNoFramesTimeout.retry_label_en_zh(),
+            ("Retry 60 FPS", "重试 60 FPS")
         );
-
-        let in_use = CaptureStartError {
-            kind: CaptureErrorKind::InUseByOtherApp,
-            message: "busy".into(),
-        };
         assert_eq!(
-            cmio_notice_for_error(&in_use),
-            PhoneStreamNotice::CmioInUseByOtherApp
-        );
-        assert!(!cmio_notice_for_error(&in_use).is_camera_permission());
-        assert_eq!(cmio_notice_for_error(&in_use).code(), "cmio_in_use");
-
-        let ambig = CaptureStartError {
-            kind: CaptureErrorKind::AmbiguousDevice,
-            message: "two phones".into(),
-        };
-        assert_eq!(
-            cmio_notice_for_error(&ambig),
-            PhoneStreamNotice::CmioAmbiguousDevice
-        );
-
-        let denied = CaptureStartError {
-            kind: CaptureErrorKind::CameraDenied,
-            message: "denied".into(),
-        };
-        assert!(cmio_notice_for_error(&denied).is_camera_permission());
-
-        // When MJPEG also fails (no Tier 3 HTTP `/screenshot` polling),
-        // local USB with denied Camera keeps `needs_camera: true` so the user
-        // gets a direct Camera Settings action, while authorized/remote iOS
-        // surfaces the concrete MJPEG failure.
-        let denied_unavail =
-            ios_stream_unavailable_notice(true, CameraAuth::Denied, Some("port 9100 refused"));
-        assert_eq!(
-            denied_unavail,
             PhoneStreamNotice::StreamUnavailable {
                 detail: "port 9100 refused".into(),
                 needs_camera: true,
             }
+            .retry_label_en_zh(),
+            ("Open Camera Settings", "打开相机设置")
         );
-        assert!(denied_unavail.is_camera_permission());
-        assert_eq!(denied_unavail.code(), "stream_unavailable");
-
-        let remote_unavail =
-            ios_stream_unavailable_notice(false, CameraAuth::Denied, Some("connection refused"));
         assert_eq!(
-            remote_unavail,
             PhoneStreamNotice::StreamUnavailable {
                 detail: "connection refused".into(),
                 needs_camera: false,
             }
+            .retry_label_en_zh(),
+            ("Retry", "重试")
         );
-        assert!(!remote_unavail.is_camera_permission());
+    }
+
+    #[test]
+    fn combine_unavailable_notice_preserves_camera_tcc_requirement_only_when_relevant() {
+        let mjpeg_fault = StreamFault {
+            notice: Some(PhoneStreamNotice::StreamUnavailable {
+                detail: "port 9100 refused".into(),
+                needs_camera: false,
+            }),
+            detail: "port 9100 refused".into(),
+        };
+        assert_eq!(
+            combine_unavailable_notice(
+                Some(&PhoneStreamNotice::CameraPermissionDenied),
+                Some(&mjpeg_fault)
+            ),
+            Some(PhoneStreamNotice::StreamUnavailable {
+                detail: "port 9100 refused".into(),
+                needs_camera: true,
+            })
+        );
+        assert_eq!(
+            combine_unavailable_notice(None, Some(&mjpeg_fault)),
+            Some(PhoneStreamNotice::StreamUnavailable {
+                detail: "port 9100 refused".into(),
+                needs_camera: false,
+            })
+        );
+        let cd_fault = StreamFault {
+            notice: None,
+            detail: "CoreDevice stream not connected yet (Phase 3a)".into(),
+        };
+        assert_eq!(combine_unavailable_notice(None, Some(&cd_fault)), None);
     }
 }

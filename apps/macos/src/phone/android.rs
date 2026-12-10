@@ -1,12 +1,17 @@
 //! Android phone backend via ADB (USB, wireless TCP/IP, and Android Emulators).
 
+use super::driver::{Changed, PhoneDriver, PhoneError};
 use super::scrcpy::PerformOutcome;
-use super::{ActionKind, ActionOutput, ActionRequest, PhoneShot, WarnThrottle, frame};
+use super::setup::{SetupAction, SetupPlan, plan_for_android};
+use super::{ActionKind, ActionOutput, ActionRequest, DirectInput, PhoneShot, WarnThrottle, frame};
 use agent_screen_model::phone::{
-    AdbSource, AndroidLaunch, PhoneInfo, PhoneKey, PhonePlatform, adb_ascii_chunks,
+    AdbSource, AndroidLaunch, PhoneId, PhoneInfo, PhoneKey, PhonePlatform, adb_ascii_chunks,
     adb_resolution_warning, adb_server_version_mismatch_line, android_id, android_launch_target,
     is_adb_transport_error, is_app_bundle_exe_path, scroll_to_swipe, select_adb_candidate,
     sh_single_quote,
+};
+use agent_screen_model::phone_caps::{
+    PhoneCaps, PointerMode, WheelMode, android_keycode, base_caps,
 };
 use agent_screen_model::phone_tree::{PhoneTree, parse_android_xml};
 use base64::Engine;
@@ -837,8 +842,9 @@ pub fn ui_tree(serial: &str) -> Result<PhoneTree, String> {
     parse_android_xml(&text)
 }
 
-/// Execute an action on an Android device.
-pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, String> {
+/// Execute an action on an Android device without taking the post-action
+/// screenshot (owned by `hub::perform`).
+fn perform_action(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, String> {
     let serial = &info.serial;
     let mut note = None;
     let mut apps = None;
@@ -849,15 +855,94 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
         perform_adb(info, req, &mut note, &mut apps)
     })?;
 
-    let shot = if req.screenshot {
-        if !matches!(req.kind, ActionKind::ListApps) {
-            std::thread::sleep(Duration::from_millis(120));
+    Ok(ActionOutput {
+        note,
+        apps,
+        shot: None,
+    })
+}
+
+pub(crate) struct AndroidDriver;
+
+impl PhoneDriver for AndroidDriver {
+    fn discover(&self) -> Vec<PhoneInfo> {
+        let mut devs = discover();
+        super::remote::merge_remote_android(&mut devs);
+        devs
+    }
+
+    fn caps(&self, info: &PhoneInfo) -> PhoneCaps {
+        let mut caps = base_caps(info.route);
+        if super::scrcpy::is_live(&info.serial) {
+            caps.pointer = PointerMode::Live;
+            caps.wheel = WheelMode::Live;
         }
-        Some(capture(serial)?)
-    } else {
-        None
-    };
-    Ok(ActionOutput { note, apps, shot })
+        caps
+    }
+
+    fn setup(&self, info: &PhoneInfo, retrying: bool) -> Option<SetupPlan> {
+        plan_for_android(info, retrying)
+    }
+
+    fn run_setup(
+        &self,
+        info: &PhoneInfo,
+        action: SetupAction,
+        changed: Changed,
+    ) -> Result<(), PhoneError> {
+        match action {
+            SetupAction::RestartAdb => {
+                if let Err(err) = std::thread::Builder::new()
+                    .name("phone-restart-adb".into())
+                    .spawn(move || {
+                        if let Err(err) = restart_server() {
+                            log::warn!("android: restart adb failed: {err}");
+                        }
+                        changed();
+                    })
+                {
+                    return Err(PhoneError::failed(format!(
+                        "failed to start adb restart task: {err}"
+                    )));
+                }
+                Ok(())
+            }
+            SetupAction::Retry | SetupAction::RetryEndpoint => {
+                super::remote::retry_endpoint(&info.id);
+                changed();
+                Ok(())
+            }
+            _ => Err(PhoneError::unsupported(
+                "setup action does not apply to Android",
+            )),
+        }
+    }
+
+    fn capture(&self, info: &PhoneInfo) -> Result<PhoneShot, PhoneError> {
+        capture(&info.serial).map_err(PhoneError::failed)
+    }
+
+    fn ui_tree(&self, info: &PhoneInfo) -> Result<PhoneTree, PhoneError> {
+        ui_tree(&info.serial).map_err(PhoneError::failed)
+    }
+
+    fn perform(&self, info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, PhoneError> {
+        perform_action(info, req).map_err(PhoneError::failed)
+    }
+
+    fn live_input(&self, info: &PhoneInfo, input: DirectInput) -> Result<(), PhoneError> {
+        super::scrcpy::dispatch_direct(info, input).map_err(PhoneError::failed)
+    }
+
+    fn release(&self, _id: &PhoneId) {}
+
+    fn disconnect(&self, _id: &PhoneId) {}
+
+    fn debug(&self) -> serde_json::Value {
+        serde_json::json!({
+            "adbSource": adb_resolved().map(|(src, _)| src.as_str()),
+        })
+    }
 }
 
 /// Finish an action the live session was asked for first. `adb` runs it only
@@ -970,8 +1055,7 @@ fn perform_adb(
             let key_str = req.key.as_deref().ok_or("key is required for key")?;
             let key = PhoneKey::parse(key_str)
                 .ok_or_else(|| format!("unsupported phone key: {key_str}"))?;
-            let code = key
-                .android_keycode()
+            let code = android_keycode(key)
                 .ok_or_else(|| format!("key {key_str} has no Android keycode"))?
                 .to_string();
             run_adb_checked(serial, &["shell", "input", "keyevent", &code], CMD_TIMEOUT)?;

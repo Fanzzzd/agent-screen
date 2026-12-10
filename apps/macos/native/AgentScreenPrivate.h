@@ -181,11 +181,14 @@ void as_ios_capture_stop(void * _Nullable handle);
 /// Ensure capture is stopped, then release the opaque handle.
 void as_ios_capture_destroy(void * _Nullable handle);
 
-// MARK: - VideoToolbox hardware decoders (H.264 + JPEG)
+// MARK: - VideoToolbox hardware decoders (H.264 + HEVC + JPEG)
 
 void *ASVideoDecoderCreate(void);
 void ASVideoDecoderDestroy(void * _Nullable raw);
 int32_t ASVideoDecoderConfigureH264(void * _Nullable raw, const uint8_t *sps, size_t sps_len,
+                                    const uint8_t *pps, size_t pps_len);
+int32_t ASVideoDecoderConfigureHEVC(void * _Nullable raw, const uint8_t *vps, size_t vps_len,
+                                    const uint8_t *sps, size_t sps_len,
                                     const uint8_t *pps, size_t pps_len);
 CVPixelBufferRef _Nullable ASVideoDecoderDecodeAvcc(void * _Nullable raw, const uint8_t *data, size_t len,
                                                     int32_t * _Nullable status_out);

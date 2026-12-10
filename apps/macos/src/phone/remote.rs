@@ -10,8 +10,8 @@
 //!   and MJPEG ports onto TCP (default `127.0.0.1` for `eramesh export set`,
 //!   or `--bind eramesh` / `--bind tailscale` / `--bind <IP>`).
 
-use super::{WarnThrottle, android, ios_usb, run_cmd_with_timeout};
-use agent_screen_model::phone::{PhoneInfo, PhonePlatform, is_adb_not_connected_error};
+use super::{WarnThrottle, android, ios_usb, run_cmd_with_timeout, runtime};
+use agent_screen_model::phone::{PhoneInfo, PhonePlatform, PhoneRoute, is_adb_not_connected_error};
 use agent_screen_model::remote_phone::{
     DEFAULT_MJPEG_PORT, DEFAULT_WDA_PORT, MeshNetwork, MeshSnapshot, RemoteEndpoint, RemoteKind,
     RemotePhones, classify_host_network, classify_socks5_reply, encode_socks5_connect_request,
@@ -269,7 +269,7 @@ fn ensure_android_proxy_bridge(ep: &RemoteEndpoint, proxy_addr: &str) -> Result<
     let proxy = proxy_addr.to_string();
     let target_host = ep.host.clone();
     let target_port = ep.port;
-    let (local_addr, abort) = ios_usb::rt().block_on(async move {
+    let (local_addr, abort) = runtime::rt().block_on(async move {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| format!("bind local ADB EraMesh bridge failed: {e}"))?;
@@ -890,6 +890,7 @@ fn merge_remote_android_with<D, C, R>(
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&id);
             let existing = &mut all[idx];
+            existing.route = PhoneRoute::AdbEndpoint;
             if ep.name.is_some() || ep.network != MeshNetwork::Direct {
                 let badge = ep.network.label();
                 if !existing.name.contains(badge) {
@@ -959,7 +960,7 @@ pub(super) fn merge_remote_android(all: &mut Vec<PhoneInfo>) {
         if let Some(proxy_addr) = select_eramesh_socks5_proxy(&ep.host, &mesh) {
             let pid = ep.phone_id();
             let warn_key = format!("eramesh-adb-proxy:{pid}");
-            let preflight = ios_usb::rt().block_on(connect_via_socks5(
+            let preflight = runtime::rt().block_on(connect_via_socks5(
                 proxy_addr,
                 &ep.host,
                 ep.port,
@@ -2027,7 +2028,7 @@ pub fn share_ios_cli(args: &[String]) -> i32 {
         ShareBindTarget::Ip(ip) => ip,
     };
 
-    let res: Result<(), String> = ios_usb::rt().block_on(async move {
+    let res: Result<(), String> = runtime::rt().block_on(async move {
         let http_addr = SocketAddr::new(bind_ip, cfg.http_port);
         let mjpeg_addr = SocketAddr::new(bind_ip, cfg.mjpeg_port);
         let http_listener = TcpListener::bind(http_addr)
@@ -2093,7 +2094,8 @@ pub fn share_ios_cli(args: &[String]) -> i32 {
             }),
         ));
 
-        let wda_handle = if cfg.start_wda && !ios_usb::probe_now_async(&norm_udid).await {
+        let usb_target = ios_usb::WdaTarget::usb_wda(&norm_udid);
+        let wda_handle = if cfg.start_wda && !ios_usb::probe_now_async(&usb_target).await {
             eprintln!("Starting WebDriverAgent on {norm_udid} via idevice XCTest...");
             match ios_usb::start_installed_wda_async(&norm_udid, Duration::from_secs(30)).await {
                 ios_usb::IdeviceWdaStart::Started(h) => {
@@ -2642,7 +2644,7 @@ mod tests {
 
     #[test]
     fn reconnecting_usb_provider_requeries_once_and_caches_new_device() {
-        ios_usb::rt().block_on(async {
+        runtime::rt().block_on(async {
             let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let echo_addr = echo_listener.local_addr().unwrap();
             let accept_task = tokio::spawn(async move {
@@ -2690,7 +2692,7 @@ mod tests {
 
     #[test]
     fn forward_loop_enforces_semaphore_cap_connect_timeout_and_cancellation() {
-        ios_usb::rt().block_on(async {
+        runtime::rt().block_on(async {
             // 1. Echo relay + Semaphore(1) enforcement.
             let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let backend_addr = backend.local_addr().unwrap();
@@ -2787,7 +2789,7 @@ mod tests {
 
     #[test]
     fn share_ios_async_preflight_runs_inside_rt_block_on_without_panic() {
-        ios_usb::rt().block_on(async {
+        runtime::rt().block_on(async {
             // Bind and immediately release an ephemeral port so connection is
             // refused quickly while exercising `probe_now_async` inside the
             // shared Tokio runtime.
@@ -2795,13 +2797,14 @@ mod tests {
             let port = listener.local_addr().unwrap().port();
             drop(listener);
             let serial = format!("remote://127.0.0.1:{port}");
-            assert!(!ios_usb::probe_now_async(&serial).await);
+            let target = ios_usb::WdaTarget::remote_wda(&serial);
+            assert!(!ios_usb::probe_now_async(&target).await);
         });
     }
 
     #[test]
     fn connect_via_socks5_handles_success_host_unreachable_and_refused() {
-        ios_usb::rt().block_on(async {
+        runtime::rt().block_on(async {
             async fn spawn_mock_socks5(reply_code: u8) -> (String, tokio::task::JoinHandle<()>) {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = listener.local_addr().unwrap().to_string();
