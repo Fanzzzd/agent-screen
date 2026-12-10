@@ -19,8 +19,8 @@ mod wizard;
 
 pub use autonomy::mode_name;
 pub use displays::{park_detail, park_segments};
-pub(crate) use widgets::button;
 
+use super::kit::{self, key_button};
 use super::shell::{Shell, tell};
 use super::theme::{self, Theme};
 use crate::i18n::t;
@@ -820,7 +820,7 @@ impl Setup {
                     .role(Role::TabList)
                     .tab_index(0)
                     .rounded(px(9.))
-                    .focus_visible(move |s| s.shadow(vec![widgets::ring_shadow(ring)]))
+                    .focus_visible(move |s| s.shadow(vec![kit::ring_shadow(ring)]))
                     .on_key_down(move |e: &KeyDownEvent, _, cx| {
                         let down = match e.keystroke.key.as_str() {
                             "down" => true,
@@ -895,14 +895,14 @@ impl Setup {
                     .flex()
                     .flex_none()
                     .gap(px(8.))
-                    .child(widgets::key_button(
+                    .child(key_button(
                         "setup-move-cancel",
                         t("Cancel", "取消"),
                         None,
                         theme,
                         move |cx| tell(&cancel, cx, |shell, cx| shell.cancel_move(cx)),
                     ))
-                    .child(widgets::key_button(
+                    .child(key_button(
                         "setup-move-replace",
                         t("Replace", "替换"),
                         Some(theme.orange),
@@ -913,7 +913,7 @@ impl Setup {
                     ))
                     .into_any_element()
             }
-            step => widgets::key_button(
+            step => key_button(
                 "setup-move",
                 if matches!(step, MoveStep::Failed(_)) {
                     t("Try Again", "重试")

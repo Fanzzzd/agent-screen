@@ -242,7 +242,7 @@ pub(super) fn debug_input_observer(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Va
 }
 
 pub(super) fn debug_card(cx: &mut AsyncApp) -> Result<Value, ControlError> {
-    let (width, buttons) = crate::ui::help_card::painted_buttons();
+    let (width, buttons) = crate::ui::cards::help::painted_buttons();
     let buttons: Map<String, Value> = buttons
         .into_iter()
         .map(|(id, r)| (id.to_string(), json!(r)))
@@ -276,7 +276,7 @@ pub(super) fn debug_card(cx: &mut AsyncApp) -> Result<Value, ControlError> {
         "update": update,
         "width": width,
         "buttons": buttons,
-        "queueHeight": crate::ui::help_card::queue_height(),
+        "queueHeight": crate::ui::cards::help::queue_height(),
         "key": state.get("key"),
         "cardKeys": state.get("cardKeys"),
         "highlighted": state.get("highlighted"),

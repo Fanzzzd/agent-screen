@@ -2,9 +2,9 @@ use super::input_queue::{MIN_QUEUE_HEIGHT, queue_max_height};
 use super::{By, Shell, offset, rect, thumbnail_pixels};
 use crate::mac::native;
 use crate::model::DisplayId;
+use crate::ui::cards::help::{self, HelpCard};
+use crate::ui::cards::resumed;
 use crate::ui::device_card;
-use crate::ui::help_card::{self, HelpCard};
-use crate::ui::resumed_card;
 use agent_screen_model::card;
 use agent_screen_model::phone::PhoneCard;
 use agent_screen_model::request::Kind;
@@ -91,7 +91,7 @@ impl Shell {
             .notices
             .front()
             .filter(|_| want)
-            .map(|n| resumed_card::Shown {
+            .map(|n| resumed::Shown {
                 display: n.display,
                 agent: n.agent.clone(),
                 reason: n.reason.clone(),
@@ -115,10 +115,7 @@ impl Shell {
             self.resumed_card_shown = false;
             return;
         };
-        let (w, h) = (
-            f64::from(help_card::WIDTH),
-            f64::from(resumed_card::height()),
-        );
+        let (w, h) = (f64::from(help::WIDTH), f64::from(resumed::height()));
         let anchor = self.anchor();
         let (mid, top) = (
             anchor.origin.x + anchor.size.width / 2.0,
@@ -307,11 +304,11 @@ impl Shell {
                     let size = info.logical_size();
                     self.phone_streams
                         .update(cx, |s, cx| s.want(info, "card", 250, cx));
-                    help_card::height(size, false)
+                    help::height(size, false)
                 }
-                None => help_card::REQUEST_HEIGHT,
+                None => help::REQUEST_HEIGHT,
             };
-            let (w, h) = (f64::from(help_card::WIDTH), f64::from(h));
+            let (w, h) = (f64::from(help::WIDTH), f64::from(h));
             let anchor = self.anchor();
             let (mid, top) = (
                 anchor.origin.x + anchor.size.width / 2.0,
@@ -354,16 +351,16 @@ impl Shell {
         // change after the next paint refits it (`fit_card`).
         let (w, h) = if input {
             (
-                f64::from(help_card::WIDTH),
-                f64::from(help_card::queue_height().clamp(MIN_QUEUE_HEIGHT, max_height)),
+                f64::from(help::WIDTH),
+                f64::from(help::queue_height().clamp(MIN_QUEUE_HEIGHT, max_height)),
             )
         } else {
             (
-                f64::from(help_card::WIDTH),
+                f64::from(help::WIDTH),
                 f64::from(if request {
-                    help_card::REQUEST_HEIGHT
+                    help::REQUEST_HEIGHT
                 } else {
-                    help_card::height(size, answers)
+                    help::height(size, answers)
                 }),
             )
         };
@@ -433,7 +430,7 @@ impl Shell {
         let max = self
             .host_screen()
             .map_or(640.0, |(_, visible)| queue_max_height(visible));
-        let h = f64::from(help_card::queue_height().clamp(MIN_QUEUE_HEIGHT, max));
+        let h = f64::from(help::queue_height().clamp(MIN_QUEUE_HEIGHT, max));
         if (h - placed.size.height).abs() < 0.5 {
             return;
         }

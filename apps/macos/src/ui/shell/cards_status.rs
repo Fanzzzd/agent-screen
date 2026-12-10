@@ -2,10 +2,7 @@ use super::{Shell, offset, rect};
 use crate::i18n::t;
 use crate::mac::native;
 use crate::mac::update;
-use crate::ui::crash_card;
-use crate::ui::help_card;
-use crate::ui::report_card;
-use crate::ui::update_card;
+use crate::ui::cards;
 use agent_screen_model::report::{Filed, Filing, Via};
 use gpui::Context;
 use std::time::Duration;
@@ -82,7 +79,10 @@ impl Shell {
         if !self.crash_preview {
             crate::crash::mark_shown();
         }
-        let (w, h) = (f64::from(help_card::WIDTH), f64::from(crash_card::height()));
+        let (w, h) = (
+            f64::from(cards::help::WIDTH),
+            f64::from(cards::crash::height()),
+        );
         let anchor = self.anchor();
         let (mid, top) = (
             anchor.origin.x + anchor.size.width / 2.0,
@@ -254,7 +254,7 @@ impl Shell {
             .reports
             .pending()
             .filter(|_| free)
-            .map(|p| report_card::Shown {
+            .map(|p| cards::report::Shown {
                 id: p.id,
                 agent: p.filing.agent.clone(),
                 title: p.filing.title.clone(),
@@ -281,8 +281,8 @@ impl Shell {
             return;
         };
         let (w, h) = (
-            f64::from(help_card::WIDTH),
-            f64::from(report_card::height(want.expanded)),
+            f64::from(cards::help::WIDTH),
+            f64::from(cards::report::height(want.expanded)),
         );
         let anchor = self.anchor();
         let (mid, top) = (
@@ -400,7 +400,7 @@ impl Shell {
             .update_notice
             .showing()
             .filter(|_| free)
-            .map(|version| update_card::Shown {
+            .map(|version| cards::update::Shown {
                 version: version.to_string(),
                 warn: (self.update_notice.warned() && agents > 0).then_some(agents),
             });
@@ -425,8 +425,8 @@ impl Shell {
             return;
         };
         let (w, h) = (
-            f64::from(help_card::WIDTH),
-            f64::from(update_card::height()),
+            f64::from(cards::help::WIDTH),
+            f64::from(cards::update::height()),
         );
         let anchor = self.anchor();
         let (mid, top) = (

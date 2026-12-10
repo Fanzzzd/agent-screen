@@ -3,47 +3,14 @@
 //! reach shows the same focus ring.
 
 use crate::i18n::t;
+use crate::ui::kit::{Keyboard, key_button};
 use crate::ui::theme::Theme;
 use gpui::{
-    AnyElement, App, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, Toggled,
-    div, prelude::FluentBuilder, px, svg,
+    AnyElement, App, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, Toggled, div,
+    prelude::FluentBuilder, px, svg,
 };
 use std::rc::Rc;
-
-/// A button the keyboard reaches: Tab stops on it, Return or Space
-/// presses it, and a ring shows it has the keyboard.
-pub trait Keyboard: StatefulInteractiveElement + Styled + Sized {
-    fn keyboard(self, action: impl Fn(&mut App) + 'static, theme: &Theme) -> Self {
-        let action = Rc::new(action);
-        let press = action.clone();
-        let ring = theme.accent;
-        self.tab_index(0)
-            // A ring outside the control, so the layout doesn't move.
-            .focus_visible(move |s| s.shadow(vec![ring_shadow(ring)]))
-            .on_click(move |_, _, cx| action(cx))
-            .on_key_down(move |e: &KeyDownEvent, _, cx| {
-                if matches!(e.keystroke.key.as_str(), "enter" | "space")
-                    && !e.keystroke.modifiers.modified()
-                {
-                    press(cx);
-                    cx.stop_propagation();
-                }
-            })
-    }
-}
-
-impl Keyboard for gpui::Stateful<gpui::Div> {}
-
-pub fn ring_shadow(color: Hsla) -> gpui::BoxShadow {
-    gpui::BoxShadow {
-        color,
-        offset: gpui::point(px(0.), px(0.)),
-        blur_radius: px(0.),
-        spread_radius: px(2.),
-        inset: false,
-    }
-}
 
 fn inset_shadow(color: Hsla, width: f32) -> gpui::BoxShadow {
     gpui::BoxShadow {
@@ -53,86 +20,6 @@ fn inset_shadow(color: Hsla, width: f32) -> gpui::BoxShadow {
         spread_radius: px(width),
         inset: true,
     }
-}
-
-/// A pill button, as in the other windows: plain, or filled with
-/// `prominent`.
-pub(crate) fn button(
-    id: &'static str,
-    title: SharedString,
-    prominent: Option<Hsla>,
-    theme: &Theme,
-    action: impl Fn(&mut App) + 'static,
-) -> impl IntoElement {
-    button_base(id, title.clone(), prominent, theme)
-        .on_click(move |_, _, cx| action(cx))
-        .child(title)
-}
-
-/// A Settings button: 28 pt, filled with `prominent` (blue for the next
-/// step, orange for a fix, red for a dangerous confirmation), and the
-/// keyboard reaches it.
-pub fn key_button(
-    id: impl Into<ElementId>,
-    title: impl Into<SharedString>,
-    prominent: Option<Hsla>,
-    theme: &Theme,
-    action: impl Fn(&mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    let title = title.into();
-    button_base(id, title.clone(), prominent, theme)
-        .keyboard(action, theme)
-        .child(title)
-}
-
-/// As `key_button`, greyed out and inert while `enabled` is false.
-pub fn key_button_if(
-    id: impl Into<ElementId>,
-    title: impl Into<SharedString>,
-    prominent: Option<Hsla>,
-    enabled: bool,
-    theme: &Theme,
-    action: impl Fn(&mut App) + 'static,
-) -> AnyElement {
-    let title = title.into();
-    if enabled {
-        key_button(id, title, prominent, theme, action).into_any_element()
-    } else {
-        button_base(id, title.clone(), None, theme)
-            .opacity(0.4)
-            .child(title)
-            .into_any_element()
-    }
-}
-
-fn button_base(
-    id: impl Into<ElementId>,
-    title: SharedString,
-    prominent: Option<Hsla>,
-    theme: &Theme,
-) -> gpui::Stateful<gpui::Div> {
-    let (bg, hover, fg) = match prominent {
-        Some(color) => (color.opacity(0.9), color, gpui::white()),
-        None => (theme.control, theme.control_hover, theme.label),
-    };
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(title)
-        .flex_none()
-        .h(px(28.))
-        .px(px(14.))
-        .flex()
-        .items_center()
-        .rounded_full()
-        .bg(bg)
-        .hover(move |s| s.bg(hover))
-        .active(|s| s.opacity(0.7))
-        .text_size(px(12.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(fg)
-        .whitespace_nowrap()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
 /// A list row's button: 24 pt.

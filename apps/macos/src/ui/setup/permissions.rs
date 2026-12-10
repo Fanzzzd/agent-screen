@@ -7,6 +7,7 @@ use super::{Blocks, ResetStep, Setup};
 use crate::i18n::t;
 use crate::mac::notify;
 use crate::mac::permissions::Permission;
+use crate::ui::kit::key_button;
 use crate::ui::shell::tell;
 use crate::ui::theme::Theme;
 use gpui::{AnyElement, IntoElement, ParentElement, Styled, div, px};
@@ -89,7 +90,7 @@ impl Setup {
         let blue = accent.then_some(theme.accent);
         let action = if stuck {
             let reset = shell.clone();
-            widgets::key_button(
+            key_button(
                 "setup-reset-still-off",
                 t("Reset & Reopen…", "重置并重启…"),
                 blue,
@@ -98,7 +99,7 @@ impl Setup {
             )
             .into_any_element()
         } else if restart_here {
-            widgets::key_button(
+            key_button(
                 "setup-restart",
                 t("Reopen Agent Screen", "重新打开 Agent Screen"),
                 blue,
@@ -110,7 +111,7 @@ impl Setup {
             widgets::done(t("On", "已开启"), theme)
         } else {
             let next = self.next() == Some(p);
-            widgets::key_button(
+            key_button(
                 grant_id,
                 if waiting {
                     t("Open Settings Again…", "重新打开设置…")
@@ -176,7 +177,7 @@ impl Setup {
         let action = match self.notifications {
             notify::Auth::Allowed => widgets::done(t("On", "已开启"), theme),
             notify::Auth::Unknown => div().into_any_element(),
-            auth => widgets::key_button(
+            auth => key_button(
                 "setup-notifications",
                 if auth == notify::Auth::Denied {
                     t("Open Settings…", "打开设置…")
@@ -207,14 +208,14 @@ impl Setup {
             .flex()
             .justify_end()
             .gap(px(8.))
-            .child(widgets::key_button(
+            .child(key_button(
                 "setup-reset-cancel",
                 t("Cancel", "取消"),
                 None,
                 theme,
                 move |cx| tell(&cancel, cx, |shell, cx| shell.cancel_reset(cx)),
             ))
-            .child(widgets::key_button(
+            .child(key_button(
                 "setup-reset-go",
                 t("Reset & Reopen", "重置并重启"),
                 Some(theme.orange),

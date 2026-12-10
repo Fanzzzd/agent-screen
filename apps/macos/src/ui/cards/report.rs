@@ -5,12 +5,12 @@
 //! Now and Turn Off. Open on GitHub opens this report's form and no other.
 //! The Help Card goes first: this card waits while that one shows.
 
-use super::help_card::{
+use crate::i18n::t;
+use crate::ui::kit::{
     self, BUTTONS, GAP, PADDING, RADIUS, REASON, TITLE, Tone, card_button, reason_text, title_row,
 };
-use super::shell::{Shell, tell};
-use super::theme;
-use crate::i18n::t;
+use crate::ui::shell::{Shell, tell};
+use crate::ui::theme;
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, Role,
     SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,
@@ -75,7 +75,7 @@ impl ReportCard {
         let Some(shown) = self.shown.clone() else {
             return div().into_any_element();
         };
-        let zh = help_card::zh();
+        let zh = kit::zh();
         let id = shown.id;
         let (open, later, off, more) = (
             self.shell.clone(),

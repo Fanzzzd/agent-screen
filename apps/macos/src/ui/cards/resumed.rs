@@ -6,13 +6,13 @@
 //! another way. Notices from several displays show one after another;
 //! one waits while the Help Card or Peek shows.
 
-use super::help_card::{
-    self, BUTTONS, GAP, PADDING, RADIUS, REASON, TITLE, Tone, card_button, reason_text, title_row,
-};
-use super::shell::{Shell, tell};
-use super::theme;
 use crate::i18n::t;
 use crate::model::DisplayId;
+use crate::ui::kit::{
+    self, BUTTONS, GAP, PADDING, RADIUS, REASON, TITLE, Tone, card_button, reason_text, title_row,
+};
+use crate::ui::shell::{Shell, tell};
+use crate::ui::theme;
 use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, Render, Role, SharedString,
     StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,
@@ -56,7 +56,7 @@ impl Render for ResumedCard {
 impl ResumedCard {
     fn card(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::theme(window);
-        let zh = help_card::zh();
+        let zh = kit::zh();
         let Some(shown) = self.shown.clone() else {
             return div().id("resumed-card");
         };

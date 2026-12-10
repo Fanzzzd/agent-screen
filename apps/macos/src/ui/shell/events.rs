@@ -5,7 +5,7 @@ use crate::mac::native::{self, Native};
 use crate::mac::notify::Note;
 use crate::mac::{notify, update, windows};
 use crate::model::{DisplayId, EndReason};
-use crate::ui::help_card;
+use crate::ui::cards;
 use crate::ui::peek;
 use crate::ui::pointer;
 use agent_screen_model::request::{Ask, Kind};
@@ -296,7 +296,7 @@ impl Shell {
                     display.id,
                     display.agent_name(),
                     task,
-                    Some(Note::Input(help_card::request_text(
+                    Some(Note::Input(cards::help::request_text(
                         &core.input_queue,
                         input,
                     ))),

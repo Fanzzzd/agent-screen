@@ -7,7 +7,7 @@ use crate::mac::native::{MenuAction, Native};
 use crate::mac::permissions::{self, Permission};
 use crate::mac::{assist, cg, update};
 use crate::model::DisplayId;
-use crate::ui::help_card;
+use crate::ui::cards;
 use crate::ui::input_bar;
 use crate::ui::setup;
 use crate::ui::viewer::WindowMenu;
@@ -98,7 +98,7 @@ impl Shell {
                 self.hide_peek(cx);
                 let approval = self.core.read(cx).input_queue.queue.approval();
                 self.answer_input(approval, true, cx);
-                help_card::preview_running();
+                cards::help::preview_running();
                 self.core.update(cx, |_, cx| cx.notify());
                 self.sync_card(cx);
             }
@@ -398,7 +398,7 @@ impl Shell {
                 }
             }
             "card-give-window" => {
-                let button = help_card::painted_button("help-give");
+                let button = crate::ui::kit::painted_button("help-give");
                 self.card_give(id, button, cx);
             }
             // The Viewer's and Peek's Revoke, as a click presses it.

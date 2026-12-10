@@ -1,5 +1,6 @@
 //! Peek: the strip of live thumbnails that drops out of the menu bar icon.
 
+use super::kit;
 use super::pointer;
 use super::shell::{Shell, tell};
 use super::status::{AccessLine, Status, Wait};
@@ -665,7 +666,7 @@ fn tile(
         })
         .tooltip({
             let text = format!("{label}\n{}", status.long);
-            move |_, cx| super::shell::hint(text.clone(), cx)
+            move |_, cx| kit::hint(text.clone(), cx)
         })
         .tooltip_show_delay(super::shell::TILE_HINT_DELAY)
         .w(px(width))
@@ -728,10 +729,8 @@ fn tile(
                                 .id(gpui::ElementId::Name(format!("close-{id}").into()))
                                 .role(Role::Button)
                                 .aria_label(t("Close Display", "关闭显示器"))
-                                .tooltip(|_, cx| {
-                                    super::shell::hint(t("Close Display", "关闭显示器"), cx)
-                                })
-                                .tooltip_show_delay(super::shell::HINT_DELAY)
+                                .tooltip(|_, cx| kit::hint(t("Close Display", "关闭显示器"), cx))
+                                .tooltip_show_delay(kit::HINT_DELAY)
                                 // A 17 pt disc in a 22 pt hit area.
                                 .absolute()
                                 .top(px(4.))
@@ -793,9 +792,7 @@ fn tile(
                                     .size(px(6.))
                                     .rounded_full()
                                     .bg(theme.red)
-                                    .tooltip(|_, cx| {
-                                        super::shell::hint(t("Recording", "录制中"), cx)
-                                    }),
+                                    .tooltip(|_, cx| kit::hint(t("Recording", "录制中"), cx)),
                             )
                         })
                         .child(
@@ -932,7 +929,7 @@ fn phone_tile(
         .group(group.clone())
         .role(Role::Button)
         .aria_label(tf!("{label}, {status_text}", "{label}，{status_text}"))
-        .tooltip(move |_, cx| super::shell::hint(tooltip_text.clone(), cx))
+        .tooltip(move |_, cx| kit::hint(tooltip_text.clone(), cx))
         .tooltip_show_delay(super::shell::TILE_HINT_DELAY)
         .w(px(width))
         .flex()
@@ -979,10 +976,8 @@ fn phone_tile(
                                 ))
                                 .role(Role::Button)
                                 .aria_label(t("Remove Device", "移除设备"))
-                                .tooltip(|_, cx| {
-                                    super::shell::hint(t("Remove Device", "移除设备"), cx)
-                                })
-                                .tooltip_show_delay(super::shell::HINT_DELAY)
+                                .tooltip(|_, cx| kit::hint(t("Remove Device", "移除设备"), cx))
+                                .tooltip_show_delay(kit::HINT_DELAY)
                                 // A 17 pt disc in a 22 pt hit area, matching display tiles.
                                 .absolute()
                                 .top(px(4.))
@@ -1209,8 +1204,8 @@ fn access_pill(
         .text_size(px(10.))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(color)
-        .tooltip(move |_, cx| super::shell::hint(hint.clone(), cx))
-        .tooltip_show_delay(super::shell::HINT_DELAY)
+        .tooltip(move |_, cx| kit::hint(hint.clone(), cx))
+        .tooltip_show_delay(kit::HINT_DELAY)
         .child(
             svg()
                 .path("icons/give.svg")
@@ -1355,8 +1350,8 @@ fn add_tiles(
                     .group(group)
                     .role(Role::Button)
                     .aria_label(label)
-                    .tooltip(move |_, cx| super::shell::hint(label, cx))
-                    .tooltip_show_delay(super::shell::HINT_DELAY)
+                    .tooltip(move |_, cx| kit::hint(label, cx))
+                    .tooltip_show_delay(kit::HINT_DELAY)
                     .w_full()
                     .flex_1()
                     .rounded(px(9.))

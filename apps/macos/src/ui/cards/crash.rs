@@ -5,10 +5,10 @@
 //! drops it. It waits while the Help Card, the Resumed card, the Bug
 //! Report Card or Peek shows.
 
-use super::help_card::{BUTTONS, GAP, PADDING, RADIUS, TITLE, Tone, card_button, title_row};
-use super::shell::{Shell, tell};
-use super::theme;
 use crate::i18n::t;
+use crate::ui::kit::{BUTTONS, GAP, PADDING, RADIUS, TITLE, Tone, card_button, title_row};
+use crate::ui::shell::{Shell, tell};
+use crate::ui::theme;
 use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, Render, Role, SharedString,
     StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,

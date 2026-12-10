@@ -28,18 +28,18 @@ mod window_menus;
 #[cfg(test)]
 include!("tests.rs");
 
-use super::crash_card::CrashCard;
+use super::cards::crash::CrashCard;
+use super::cards::help::HelpCard;
+use super::cards::report::{self, ReportCard};
+use super::cards::resumed::ResumedCard;
+use super::cards::update::UpdateCard;
 use super::device_card::DeviceCard;
 use super::displays::Displays;
-use super::help_card::HelpCard;
 use super::input_bar::InputBar;
 use super::peek::{self as peek_ui, Peek};
 use super::recordings::Recordings;
-use super::report_card::{self, ReportCard};
-use super::resumed_card::ResumedCard;
 use super::setup::{self as setup_ui, Setup};
 use super::stream::Streams;
-use super::update_card::UpdateCard;
 use super::viewer::Viewer;
 use super::window_picker::{self, WindowPicker};
 use crate::core::Core;
@@ -56,10 +56,7 @@ use agent_screen_model::phone::{PhoneCard, PhoneId};
 use agent_screen_model::report::Reports;
 use agent_screen_model::request::RequestId;
 use agent_screen_model::takeover_end::Notices;
-use gpui::{
-    AnyView, App, AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString,
-    Styled, WeakEntity, Window, WindowHandle, div, px,
-};
+use gpui::{App, Context, Entity, WeakEntity, WindowHandle};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::NSWindow;
@@ -126,35 +123,11 @@ pub fn current() -> Option<WeakEntity<Shell>> {
     CURRENT.with(|c| c.borrow().as_ref().map(Entity::downgrade))
 }
 
-/// A hover hint.
-struct Hint(SharedString);
-
-impl Render for Hint {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        // The same dark bubble in light and dark mode, like a macOS tooltip
-        // over media.
-        div()
-            .px(px(8.))
-            .py(px(4.))
-            .rounded(px(6.))
-            .max_w(px(360.))
-            .bg(gpui::black().opacity(0.85))
-            .text_size(px(12.))
-            .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(gpui::white())
-            .child(self.0.clone())
-    }
-}
-
-/// How long the pointer rests on a control before its hint shows.
-pub const HINT_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+// `ui/viewer.rs` and `ui/device_card.rs` still reach the hint through here.
+pub(crate) use crate::ui::kit::{HINT_DELAY, hint};
 
 /// Hints over thumbnails wait longer, so scanning the tiles shows none.
 pub const TILE_HINT_DELAY: std::time::Duration = std::time::Duration::from_millis(800);
-
-pub fn hint(text: impl Into<SharedString>, cx: &mut App) -> AnyView {
-    cx.new(|_| Hint(text.into())).into()
-}
 
 /// A window being dragged by its title bar, from the user's desktop.
 struct Drag {
@@ -250,7 +223,7 @@ pub struct Shell {
     card_frame: Option<NSRect>,
     /// The Bug Report Card (ADR 0024), and the report it shows.
     report_card: Option<(WindowHandle<ReportCard>, Retained<NSWindow>)>,
-    report_shown: Option<report_card::Shown>,
+    report_shown: Option<report::Shown>,
     /// The card shows the whole report, not just its title.
     report_expanded: bool,
     /// The Resumed card (ADR 0027), the notices it shows in turn, and

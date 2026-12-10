@@ -15,7 +15,7 @@
 //! becomes key and after a display change, so it confirms the link once
 //! the user is back.
 
-use super::help_card::{Tone, button};
+use super::kit::{Tone, button};
 use super::setup::{park_detail, park_segments};
 use super::shell::{Shell, tell};
 use super::theme::{self, Theme};

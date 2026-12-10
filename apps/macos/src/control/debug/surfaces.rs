@@ -155,7 +155,7 @@ pub(super) async fn debug_show(
             surface.as_str(),
             "input-queue-allow" | "input-queue-decline" | "input-bar-stop"
         ) {
-            crate::ui::help_card::preview_steps(Vec::new());
+            crate::ui::cards::help::preview_steps(Vec::new());
         }
     }
     // The card for a menu item an Electron app needs a real click
@@ -260,7 +260,7 @@ pub(super) async fn debug_show(
                 )
                 .map_err(ControlError::invalid)?;
             c.input_queue.detach(request);
-            crate::ui::help_card::preview_steps(plans.map(|plan| (id, plan)).collect());
+            crate::ui::cards::help::preview_steps(plans.map(|plan| (id, plan)).collect());
             cx.notify();
             Ok(())
         })?;
