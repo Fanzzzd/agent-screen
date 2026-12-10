@@ -139,6 +139,7 @@ const PREVIEW_SURFACES: &[&str] = &[
     "setup-duplicate",
     "setup-escape",
     "setup-pane-agents",
+    "setup-pane-app-notes",
     "setup-pane-autonomy",
     "setup-pane-displays",
     "setup-pane-overview",
@@ -524,6 +525,7 @@ mod tests {
         }
         for surface in [
             "setup-pane-displays",
+            "setup-pane-app-notes",
             "setup-jump:client-codex",
             "transitTile",
         ] {

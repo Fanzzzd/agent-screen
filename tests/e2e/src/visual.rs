@@ -93,6 +93,8 @@ pub fn catalog() -> Vec<Shot> {
             &["setup-pane-autonomy"],
         ),
         shot("setup-pane-displays", &["setup-pane-displays"], &[]),
+        // The e2e instance's App Notes: the built-in ones (ADR 0037).
+        shot("setup-pane-app-notes", &["setup-pane-app-notes"], &[]),
         // With an update as if downloaded, which never installs: the
         // update-card shot's made-up update installs on a timer.
         shot("setup-pane-updates", &["setup-update-pending"], &[]),

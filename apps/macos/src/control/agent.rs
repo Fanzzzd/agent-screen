@@ -850,6 +850,14 @@ async fn handle_one(
         }
     };
     let result: Result<Value, ControlError> = match method {
+        // App Notes (ADR 0037): Settings shows them, so a change redraws it.
+        m if super::app_notes::handles(m) => {
+            let (reply, changed) = super::app_notes::handle(m, &p)?;
+            if changed {
+                core.update(cx, |_, cx| cx.notify());
+            }
+            Ok(reply)
+        }
         "useDisplay" => use_display(&core, connection, &p, cx).await,
         "createDisplay" => {
             let mut reply = create_display(&core, connection, &p, cx).await?;
@@ -1572,7 +1580,11 @@ async fn handle_one(
             });
             Ok(json!({ "handedOver": handed_over.unwrap_or(false) }))
         }
-        "placeWindow" => return place_window_action(&core, &p, cx).await,
+        "placeWindow" => {
+            let mut reply = place_window_action(&core, &p, cx).await?;
+            add_app_note_placed(&mut reply, cx).await;
+            return Ok(reply);
+        }
         "windowState" => window_state_action(&core, &p, cx).await,
         "waitForChange" => wait_for_change(&core, connection, &p, cx).await,
         "cancelWaitForChange" => {
@@ -1596,6 +1608,12 @@ async fn handle_one(
             let target = p.string("open").map(|t| open_target(&t)).transpose()?;
             let start = Start::parse(&p)?;
             let launched = launch(&core, id, &name, target.as_deref(), &start, cx).await?;
+            // The window's App Note (ADR 0037), shown once per session.
+            let window_pid = launched.window.as_ref().map(|w| w.target.pid);
+            let bundle = match window_pid {
+                Some(pid) => off(cx, move || app::bundle_id(pid)).await,
+                None => None,
+            };
             let mut reply = match launched.window {
                 Some(w) => json!({
                     "window": in_shot(w.json(), display_scale(&core, id, cx)),
@@ -1606,6 +1624,12 @@ async fn handle_one(
             };
             if launched.shared {
                 reply["shared"] = json!(true);
+            }
+            if let Some(bundle) = &bundle {
+                reply["bundleId"] = json!(bundle);
+            }
+            if let Some(note) = crate::app_notes::reply_value(bundle.as_deref()) {
+                reply["appNote"] = note;
             }
             if let Some(turn) = &launched.turns {
                 reply["turns"] = window_turn::value(std::slice::from_ref(turn));
@@ -3639,8 +3663,41 @@ async fn window_state_action(
     result["truncated"] = json!(snapshot.truncated);
     result["depthLimited"] = json!(snapshot.depth_limited);
     result["root"] = json!(scope.root);
+    // The window's app and its App Note (ADR 0037): the MCP server shows
+    // the note once per session.
+    let bundle = off(cx, move || app::bundle_id(target.pid)).await;
+    if let Some(bundle) = &bundle {
+        result["window"]["bundleId"] = json!(bundle);
+    }
+    if let Some(note) = crate::app_notes::reply_value(bundle.as_deref()) {
+        result["appNote"] = note;
+    }
     add_strayed(core, id, &mut result, cx);
     Ok(result)
+}
+
+/// The placed window's app and its App Note (ADR 0037), on a
+/// `placeWindow` reply that names the window.
+async fn add_app_note_placed(reply: &mut Map<String, Value>, cx: &mut AsyncApp) {
+    let Some(window) = reply
+        .get("windowId")
+        .or_else(|| reply.get("window")?.get("windowId"))
+        .and_then(Value::as_u64)
+        .and_then(|w| u32::try_from(w).ok())
+    else {
+        return;
+    };
+    let bundle = off(cx, move || {
+        windows::find_any(window).and_then(|w| app::bundle_id(w.target.pid))
+    })
+    .await;
+    let Some(bundle) = bundle else {
+        return;
+    };
+    if let Some(note) = crate::app_notes::reply_value(Some(&bundle)) {
+        reply.insert("appNote".into(), note);
+    }
+    reply.insert("bundleId".into(), json!(bundle));
 }
 
 async fn element_action(

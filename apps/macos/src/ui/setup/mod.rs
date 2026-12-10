@@ -1,5 +1,5 @@
-//! The Settings window: a sidebar of six panes (Overview, Permissions,
-//! Autonomy, Agents, Agent Displays, Updates), or on first launch a
+//! The Settings window: a sidebar of seven panes (Overview, Permissions,
+//! Autonomy, Agents, Agent Displays, App Notes, Updates), or on first launch a
 //! three-step wizard in its place.
 //!
 //! It opens on its own when a permission is missing at launch, and from
@@ -8,6 +8,7 @@
 //! The rules behind what shows where are in `agent_screen_model::settings`.
 
 mod agents;
+mod app_notes;
 mod autonomy;
 mod displays;
 mod overview;
@@ -100,6 +101,8 @@ pub struct Setup {
     pub reports_on: bool,
     /// Returned windows wait on the Transit Display (ADR 0031).
     pub transit_on: bool,
+    /// Every app's note (ADR 0037).
+    pub app_notes: agent_screen_model::app_notes::AppNotes,
     /// The bundle runs from the disk image, Downloads or a translocated
     /// copy: a banner asks to move it first.
     pub temporary: Option<Temporary>,
@@ -405,6 +408,7 @@ impl Setup {
             update: UpdateState::default(),
             reports_on: true,
             transit_on: false,
+            app_notes: crate::app_notes::all(),
             temporary: None,
             moving: MoveStep::Idle,
             reset: ResetStep::Idle,
@@ -620,6 +624,7 @@ impl Render for Setup {
                 Pane::Autonomy => self.autonomy_pane(&mut blocks, &theme),
                 Pane::Agents => self.agents_pane(&mut blocks, &theme),
                 Pane::Displays => self.displays_pane(&mut blocks, &theme),
+                Pane::AppNotes => self.app_notes_pane(&mut blocks, &theme),
                 Pane::Updates => self.updates(&mut blocks, &theme),
             }
             None
@@ -710,7 +715,7 @@ impl Render for Setup {
 }
 
 impl Setup {
-    /// The six panes, each with its mark, and the version at the foot.
+    /// The seven panes, each with its mark, and the version at the foot.
     fn sidebar(&self, theme: &Theme) -> AnyElement {
         let facts = self.facts();
         let pairs = self.pairs();
@@ -722,6 +727,7 @@ impl Setup {
                 Pane::Autonomy => ("icons/autonomy.svg", t("Autonomy", "自主模式")),
                 Pane::Agents => ("icons/clients.svg", "Agent"),
                 Pane::Displays => ("icons/display.svg", t("Agent Displays", "Agent 显示器")),
+                Pane::AppNotes => ("icons/note.svg", t("App Notes", "应用笔记")),
                 Pane::Updates => ("icons/update.svg", t("Updates", "更新")),
             };
             let on = self.pane == pane;
