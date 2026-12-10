@@ -92,16 +92,30 @@ jobs:
 
           # Apex serves 200 with HSTS.
           home_headers="$(curl -fsSI --retry 3 https://agentscreen.app/)"
-          echo "$home_headers" | grep -qi '^strict-transport-security:'
+          grep -qi '^strict-transport-security:' <<<"$home_headers" \
+            || { echo "::error::missing HSTS header on /"; exit 1; }
 
           # /404 returns HTTP 404 (not 200).
           status_404="$(curl -sS -o /dev/null -w '%{http_code}' https://agentscreen.app/404)"
           [[ "$status_404" == "404" ]] || { echo "::error::/404 returned $status_404"; exit 1; }
 
-          # /download redirects 302 to the pinned DMG.
-          dl_headers="$(curl -sSI https://agentscreen.app/download)"
-          echo "$dl_headers" | grep -qE '^HTTP/[0-9.]+ 302'
-          echo "$dl_headers" | grep -qi "AgentScreen-${latest}\.dmg"
+          # /download redirects 302 to the pinned DMG. Retry briefly while
+          # Cloudflare propagates the new Worker version across edge PoPs.
+          dl_ok=0
+          for attempt in 1 2 3 4 5 6; do
+            dl_headers="$(curl -sSI https://agentscreen.app/download)"
+            if grep -qE '^HTTP/[0-9.]+ 302' <<<"$dl_headers" && grep -qi "AgentScreen-${latest}\.dmg" <<<"$dl_headers"; then
+              dl_ok=1
+              break
+            fi
+            echo "Waiting for /download to point at AgentScreen-${latest}.dmg (attempt $attempt)..."
+            sleep 5
+          done
+          if [[ "$dl_ok" != "1" ]]; then
+            echo "::error::/download did not redirect to AgentScreen-${latest}.dmg"
+            echo "$dl_headers"
+            exit 1
+          fi
 
           # Byte ranges work on /media/ (required by Safari).
           status_range="$(curl -sS -o /dev/null -w '%{http_code}' -r 0-1023 https://agentscreen.app/media/compare-display.mp4)"
