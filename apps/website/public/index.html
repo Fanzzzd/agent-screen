@@ -33,7 +33,7 @@
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="preload" as="image" href="/media/hero.webp?v=fcb02548e0" type="image/webp" media="(min-width: 601px)" fetchpriority="high">
 <link rel="preload" as="image" href="/media/hero-m.webp?v=8085a60bce" type="image/webp" media="(max-width: 600px)" fetchpriority="high">
-<link rel="stylesheet" href="/styles.css?v=35ad55d576">
+<link rel="stylesheet" href="/styles.css?v=0363efe27e">
 <script defer src="/analytics.js?v=5352d39d38"></script>
 <script type="application/ld+json">
 {
@@ -221,51 +221,62 @@
 
   <section class="compare" aria-labelledby="compare-h">
     <h2 id="compare-h">Keep your desktop, your real apps, and your&nbsp;control.</h2>
-    <div class="cards">
-      <div class="card ours">
-        <h3><img src="/logo-dark.svg" alt="" width="20" height="19">Agent Screen</h3>
-        <dl>
-          <div><dt>Keep your mouse and keyboard</dt><dd class="yes">Yes (background first; asks if an app needs the pointer)</dd></div>
-          <div><dt>Real apps, logins, VPN &amp; local builds</dt><dd class="yes">Yes</dd></div>
-          <div><dt>Off-screen display per session</dt><dd class="yes">Yes (up to 4/session; shared apps take turns)</dd></div>
-          <div><dt>Works with any MCP agent</dt><dd class="yes">Yes</dd></div>
-          <div><dt>Watch and take over</dt><dd class="yes">Peek, Help Cards, 1-click Takeover</dd></div>
-          <div><dt>OS-level security sandbox</dt><dd class="no">No (runs as your user; private macOS APIs)</dd></div>
-        </dl>
-      </div>
-      <div class="card">
-        <h3>Foreground computer use (e.g. Claude)</h3>
-        <dl>
-          <div><dt>Keep your mouse and keyboard</dt><dd class="no">No</dd></div>
-          <div><dt>Real apps, logins, VPN &amp; local builds</dt><dd>Yes</dd></div>
-          <div><dt>Off-screen display per session</dt><dd class="no">No</dd></div>
-          <div><dt>Works with any MCP agent</dt><dd class="no">Claude only</dd></div>
-          <div><dt>Watch and take over</dt><dd>Watch your own screen</dd></div>
-          <div><dt>OS-level security sandbox</dt><dd class="no">No</dd></div>
-        </dl>
-      </div>
-      <div class="card">
-        <h3>Background host drivers (cua-driver, Codex App)</h3>
-        <dl>
-          <div><dt>Keep your mouse and keyboard</dt><dd>Yes (supported apps)</dd></div>
-          <div><dt>Real apps, logins, VPN &amp; local builds</dt><dd>Yes</dd></div>
-          <div><dt>Off-screen display per session</dt><dd class="no">No (host desktop windows)</dd></div>
-          <div><dt>Works with any MCP agent</dt><dd><code>cua-driver</code>: yes; Codex App: Codex only</dd></div>
-          <div><dt>Watch and take over</dt><dd>Overlays or CLI</dd></div>
-          <div><dt>OS-level security sandbox</dt><dd class="no">No</dd></div>
-        </dl>
-      </div>
-      <div class="card">
-        <h3>Virtual machines (Cua Spaces, UTM, Tart)</h3>
-        <dl>
-          <div><dt>Keep your mouse and keyboard</dt><dd>Yes</dd></div>
-          <div><dt>Real apps, logins, VPN &amp; local builds</dt><dd class="no">Set up or teleport</dd></div>
-          <div><dt>Off-screen display per session</dt><dd>One VM each</dd></div>
-          <div><dt>Works with any MCP agent</dt><dd>Depends on runtime</dd></div>
-          <div><dt>Watch and take over</dt><dd>VM window</dd></div>
-          <div><dt>OS-level security sandbox</dt><dd class="yes">Yes</dd></div>
-        </dl>
-      </div>
+    <div class="compare-wrap">
+      <table class="compare-table">
+        <thead>
+          <tr>
+            <th></th>
+            <th class="ours"><span class="ours-head"><img src="/logo-dark.svg" alt="" width="18" height="17">Agent Screen</span></th>
+            <th>Foreground<span>e.g. Claude Computer Use</span></th>
+            <th>Host drivers<span>cua-driver, Codex App</span></th>
+            <th>Virtual machines<span>Cua Spaces, UTM, Tart</span></th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Keep mouse &amp; keyboard</td>
+            <td class="ours yes">Yes<small>asks if an app needs pointer</small></td>
+            <td class="no">No</td>
+            <td>Yes<small>supported apps</small></td>
+            <td>Yes</td>
+          </tr>
+          <tr>
+            <td>Real apps, VPN &amp; logins</td>
+            <td class="ours yes">Yes</td>
+            <td>Yes</td>
+            <td>Yes</td>
+            <td class="no">Set up or teleport</td>
+          </tr>
+          <tr>
+            <td>Off-screen display / session</td>
+            <td class="ours yes">Yes<small>up to 4; shared apps take turns</small></td>
+            <td class="no">No</td>
+            <td class="no">No<small>host desktop windows</small></td>
+            <td>One VM each</td>
+          </tr>
+          <tr>
+            <td>Any MCP agent</td>
+            <td class="ours yes">Yes</td>
+            <td class="no">Claude only</td>
+            <td>cua-driver: yes<small>Codex App: Codex only</small></td>
+            <td>Varies</td>
+          </tr>
+          <tr>
+            <td>Watch &amp; take over</td>
+            <td class="ours yes">Peek, Help Cards, 1-click</td>
+            <td>Your own screen</td>
+            <td>Overlays / CLI</td>
+            <td>VM window</td>
+          </tr>
+          <tr>
+            <td>OS security sandbox</td>
+            <td class="ours no">No<small>your user; private macOS APIs</small></td>
+            <td class="no">No</td>
+            <td class="no">No</td>
+            <td class="yes">Yes</td>
+          </tr>
+        </tbody>
+      </table>
     </div>
     <p class="how"><strong>How it works on macOS today.</strong> Each session gets a virtual display through CGVirtualDisplay, and clicks and keys go straight to the app's process through SkyLight and Accessibility (asking before borrowing your pointer when an app refuses background input). <a href="/virtual-display/">Architecture &rarr;</a></p>
   </section>

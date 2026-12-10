@@ -263,18 +263,75 @@ main > .hero { max-width: 1360px; padding-top: 56px; text-align: center; }
 /* Comparison */
 
 .compare h2 { max-width: 900px; }
-.cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 48px; }
-.card { background: var(--raise); border: 1px solid var(--line); border-radius: 20px; padding: 26px 26px 10px; }
-.card h3 { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; color: var(--secondary); font-size: 17px; }
-.card.ours { background: linear-gradient(180deg, #16243a, #121219 70%); border-color: rgba(10, 132, 255, 0.45); }
-.card.ours h3 { color: var(--label); }
-.card dl { margin: 0; }
-.card dl > div { padding: 12px 0; border-top: 1px solid var(--line); }
-.card dt { font-size: 13.5px; color: var(--secondary); }
-.card dd { margin: 2px 0 0; font-size: 16.5px; font-weight: 600; color: var(--body); }
-.card dd.no { color: #8e8e93; font-weight: 500; }
-.card dd.yes { color: var(--label); }
-.how { color: var(--body); font-size: 17px; max-width: 860px; margin: 36px 0 0; }
+.compare-wrap {
+  margin-top: 32px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: var(--raise);
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.compare-table {
+  width: 100%;
+  min-width: 720px;
+  border-collapse: collapse;
+  font-size: 14.5px;
+  text-align: left;
+}
+.compare-table th, .compare-table td {
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: middle;
+}
+.compare-table tr:last-child td { border-bottom: 0; }
+.compare-table thead th {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--secondary);
+  background: rgba(255, 255, 255, 0.025);
+  line-height: 1.3;
+}
+.compare-table thead th span:not(.ours-head) {
+  display: block;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--secondary);
+  opacity: 0.85;
+  margin-top: 2px;
+}
+.compare-table th.ours, .compare-table td.ours {
+  background: rgba(10, 132, 255, 0.09);
+  border-left: 1px solid rgba(10, 132, 255, 0.3);
+  border-right: 1px solid rgba(10, 132, 255, 0.3);
+}
+.compare-table thead th.ours {
+  color: var(--label);
+  background: rgba(10, 132, 255, 0.16);
+}
+.compare-table thead th.ours .ours-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--label);
+}
+.compare-table td:first-child {
+  color: var(--label);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.compare-table td { color: var(--body); line-height: 1.4; }
+.compare-table td.yes { color: var(--label); font-weight: 600; }
+.compare-table td.no { color: #8e8e93; }
+.compare-table td small {
+  display: block;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--secondary);
+  margin-top: 1px;
+}
+.how { color: var(--body); font-size: 16.5px; max-width: 860px; margin: 24px 0 0; }
 .how strong { color: var(--label); font-weight: 600; }
 
 /* Platforms and roadmap */
@@ -401,8 +458,6 @@ footer { border-top: 1px solid var(--line); }
   .also { grid-template-columns: 1fr; gap: 24px; }
   main > .limits { grid-template-columns: 1fr; gap: 40px; }
   .roadmap-grid { grid-template-columns: 1fr; }
-  .cards { grid-template-columns: 1fr; }
-  .card.ours { order: -1; }
 }
 
 @media (max-width: 600px) {
@@ -427,14 +482,9 @@ footer { border-top: 1px solid var(--line); }
   border: 1px solid rgba(255, 255, 255, 0.08); z-index: -1;
 }
 .film video { aspect-ratio: 4 / 3; border-radius: 12px; }
-  .cards { grid-template-columns: 1fr; gap: 12px; margin-top: 32px; }
-  .card { padding: 18px 16px 6px; border-radius: 16px; }
-  .card.ours { grid-column: auto; }
-  .card h3 { font-size: 16px; margin-bottom: 8px; }
-  .card dl > div { padding: 10px 0; }
-  .card dt { font-size: 12.5px; }
-  .card dd { font-size: 15px; }
-  .card.ours dl { display: block; }
+  .compare-wrap { margin-top: 24px; border-radius: 14px; }
+  .compare-table { font-size: 13.5px; }
+  .compare-table th, .compare-table td { padding: 10px 12px; }
   .features { gap: 96px; }
   .f-text p, .sub, .fleet-head p { font-size: 17px; }
   .f-video { border-radius: 12px; }
